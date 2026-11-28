@@ -845,6 +845,7 @@ target = "test:pipeline"
 contracts = ["xtask-pipeline"]
 requires = []
 paths = ["xtask/**"]
+group = "pipeline"
 
 [suites.xtask-ci]
 tier = "component"
@@ -1128,6 +1129,9 @@ max_threads = 4
 
 [groups.apple]
 max_threads = 1
+
+[groups.pipeline]
+max_threads = 2
 
 [release]
 assets = ["awman-linux-amd64", "awman-linux-arm64", "awman-macos-arm64", "awman-windows-amd64.exe"]

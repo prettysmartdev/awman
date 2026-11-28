@@ -1,7 +1,5 @@
 //! Actual executable sessions; synthetic agents exist only as guest mounts.
 use super::*;
-#[path = "timing.rs"]
-mod timing;
 use awman_test_support::fixtures::RepoBuilder;
 use awman_test_support::Exit;
 

@@ -1,7 +1,5 @@
 //! Exact-asset sessions on an explicitly granted, owned container service.
-use super::{artifact, runtime_owned, sandbox};
-#[path = "timing.rs"]
-mod timing;
+use super::{artifact, runtime_owned, sandbox, timing};
 use awman_test_support::capability::{AppleContainers, Docker, GuestFixtures};
 use awman_test_support::fixtures::RepoBuilder;
 use awman_test_support::{Exit, TestSandbox};
