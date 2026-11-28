@@ -24,20 +24,23 @@ source /etc/os-release
 [[ "$ID:$VERSION_ID" == debian:12 ]] || { echo 'Portable browser libraries require Debian 12.' >&2; exit 1; }
 runtime="$cache/linux"
 mkdir -p "$runtime/lists/partial" "$runtime/archives/partial" "$runtime/root"
-apt_options=(-o "Dir::State::lists=$runtime/lists" -o "Dir::Cache::archives=$runtime/archives" -o Debug::NoLocking=1)
-apt-get "${apt_options[@]}" update
-# Use the dependency list shipped by the pinned Playwright package, keeping the
+# APT_CONFIG rather than -o flags, so Playwright's own apt-get calls below
+# read the same checkout-local package lists.
+cat > "$runtime/apt.conf" <<APT
+Dir::State::lists "$runtime/lists";
+Dir::Cache::archives "$runtime/archives";
+Debug::NoLocking "1";
+APT
+export APT_CONFIG="$runtime/apt.conf"
+apt-get update
+# Ask the pinned Playwright package which packages this host lacks, keeping the
 # portable runtime aligned with the same browsers the gate actually executes.
-mapfile -t packages < <(node <<'NODE'
-const { deps } = require('./web/e2e/node_modules/playwright-core/lib/server/registry/nativeDeps.js');
-const arch = process.arch === 'arm64' ? 'arm64' : 'x64';
-const selected = deps[`debian12-${arch}`];
-if (!selected) throw new Error('Unsupported Playwright platform');
-console.log([...new Set([...selected.chromium, ...selected.firefox, 'fonts-liberation', 'fonts-noto-color-emoji'])].join('\n'));
-NODE
-)
-[[ ${#packages[@]} -gt 0 ]]
-apt-get "${apt_options[@]}" --download-only --no-install-recommends -y install "${packages[@]}"
+# The dry run exits non-zero when anything is missing.
+report=$(npm --prefix web/e2e exec -- playwright install-deps --dry-run chromium firefox) ||
+    [[ $report == *'Missing system dependencies'* ]]
+mapfile -t packages < <(sed -n 's/^  \([a-z0-9][a-z0-9+.-]*\)$/\1/p' <<<"$report")
+packages+=(fonts-liberation fonts-noto-color-emoji)
+apt-get --download-only --no-install-recommends -y install "${packages[@]}"
 for package in "$runtime/archives/"*.deb; do
     dpkg-deb -x "$package" "$runtime/root"
 done
