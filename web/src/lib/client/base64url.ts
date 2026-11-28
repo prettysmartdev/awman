@@ -11,9 +11,9 @@ export function encodeBase64Url(bytes: Uint8Array): string {
 }
 
 /** Decode canonical unpadded base64url; null for anything else. */
-export function decodeBase64Url(text: string): Uint8Array | null {
+export function decodeBase64Url(text: string): Uint8Array<ArrayBuffer> | null {
   if (typeof text !== 'string' || !B64U_RE.test(text) || text.length % 4 === 1) return null;
-  let bytes: Uint8Array;
+  let bytes: Uint8Array<ArrayBuffer>;
   try {
     const standard = text.replace(/-/g, '+').replace(/_/g, '/');
     bytes = decodeBase64(standard + '='.repeat((4 - (standard.length % 4)) % 4));

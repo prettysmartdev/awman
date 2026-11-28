@@ -161,7 +161,7 @@ retention without traffic, owner authentication, canonical redirects, missing-IP
 counts, HTML security headers, exported fields and scans of persisted state,
 exports, static-binding requests and sanitized errors for raw IPs/digests/secrets.
 The test asset directory is isolated here; tests never need or modify `web/out`.
-Vitest 4 and the current Cloudflare Vitest plugin are pinned with Wrangler for
+Vitest 5 and the current Cloudflare Vitest plugin are pinned with Wrangler for
 reproducibility. No production runtime dependency is bundled.
 
 Cloudflare references used for this setup:
