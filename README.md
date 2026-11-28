@@ -36,6 +36,7 @@ Use `awman` in whichever way fits the task: the [CLI](docs/14-command-reference.
 - **Isolation lets you stay hands off, safely:** Agents run in microVMs or containers and can only access the mounted project. Optional [overlays](docs/08-overlays.md) grant extra directories, skills, or environment variables only where needed. Workflows execute in an isolated Git worktree or fresh clone.
 - **Continuous checks so everything stays green:** Workflow steps can run tests, commit and push changes, open a PR, and wait for CI results. Failing checks can automatically trigger an `on_failure` agent.
 - **Delegate routine work to your squad:** The built-in [squad](docs/12-squad.md) can watch for any real world condition like new issues or failing PRs, and launch dynamic workflows automatically.
+- **Return to a running task:** Attach to a squad run from the CLI or TUI and catch up with recent terminal output. The squad's run history shows the workflow steps and their outcomes.
 - **Fan out and get more done:** The [`awman` API](docs/09-api-and-remote-mode.md) supports scripts, webhooks, and remote worker setups on any server or cloud.
 
 ## Take work from a queue
@@ -45,6 +46,7 @@ Use `awman` in whichever way fits the task: the [CLI](docs/14-command-reference.
 ## Get started
 
 You'll need a project in a git repo, an account for your chosen agent(s), and a supported runtime such as Docker, Apple Containers, or the builtin microVM runtime: [supported runtimes](docs/11-runtimes.md).
+Experimental Docker Sandboxes support is available on Apple Silicon macOS and Linux x86_64.
 
 ```sh
 curl -s https://prettysmart.dev/install/awman.sh | sh
@@ -82,6 +84,7 @@ awman exec workflow --dynamic --work-item ./path/to/spec.md
 | [Turn a GitHub issue into a work item](docs/10-github-integration.md) | `awman new spec --work-item github:84` |
 | [Update a spec, workflow, skill, or agent](docs/03-agent-sessions.md#editing-existing-artifacts) | `awman edit spec 42 --amend` |
 | [Set up recurring squad work](docs/12-squad.md) | `awman squad add --interview` |
+| [Rejoin a running terminal](docs/03-agent-sessions.md) | `awman attach <term-id>` / `awman squad attach <task>` |
 | [Watch and manage live sessions](docs/02-using-the-tui.md) | `awman` |
 | [Serve work through the API](docs/09-api-and-remote-mode.md#running-the-api-server) | `awman config set daemon.features.worker.enabled true`<br>`awman config set daemon.features.worker.push.workDirs.allow "$PWD"`<br>`awman daemon start --background` |
 | [Pull jobs from a work server](docs/17-workers-and-work-servers.md#link-a-work-server) | `awman link https://work.example.com --name team` |

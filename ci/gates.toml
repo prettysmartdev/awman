@@ -1048,9 +1048,9 @@ verified_record = "third_party/msb-payloads/aarch64-apple-darwin"
 tiers = ["guest"]
 
 [previous_release.aarch64-apple-darwin]
-version = "v0.13.0"
+version = "v0.14.0"
 asset = "awman-macos-arm64"
-sha256 = "c952d15ecb630e84e878df272eaeb75ee57b186c810a27cc071601e2d7d16794"
+sha256 = "f91589865fe695672ef2f1b18ff95effaae92f044e7cbcebee6af745bc5552e6"
 
 [[shipped_switch]]
 name = "AWMAN_TEST_ISOLATION"

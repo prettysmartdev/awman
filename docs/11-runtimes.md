@@ -1,6 +1,6 @@
 # Runtimes
 
-awman v0.14 supports Docker, Apple Containers, Docker Sandboxes and the builtin microVM runtime. The runtime controls how agent processes are isolated from your host machine. These use the same `awman` commands, workflow files, and agent names. Docker Sandboxes (`sbx`) and `builtin` are experimental.
+awman v0.14.1 supports Docker, Apple Containers, Docker Sandboxes and the builtin microVM runtime. The runtime controls how agent processes are isolated from your host machine. These use the same `awman` commands, workflow files, and agent names. Docker Sandboxes (`sbx`) and `builtin` are experimental.
 
 Preparation output follows the same rules on every runtime: reusing a ready
 image is quiet, and progress describes work that is needed. Docker and Apple
@@ -25,6 +25,7 @@ Set the runtime in your global config (`runtime.kind` is a global-only key):
 ```sh
 awman config set runtime.kind docker                   # default
 awman config set runtime.kind apple         # macOS 26+ only
+awman config set runtime.kind sbx --global # experimental, Apple Silicon or Linux x86_64
 awman config set runtime.kind builtin     # experimental, Apple Silicon or Linux x86_64 with KVM; see below
 ```
 

@@ -65,7 +65,7 @@ Supported terminals can show awman's activity and agent status in their tab bar.
 ┌─── command ──────────────────────────────────────────────────┐
 │ > _                                                           │
 └───────────────────────────────────────────────────────────────┘
-  init  ·  ready  ·  chat  ·  specs
+  init  ·  ready  ·  chat  ·  new
 ```
 
 The TUI is composed of three areas:

@@ -38,6 +38,15 @@ awman ready
 
 This checks the runtime, images, and agent authentication. If you need images before logging in, use `awman ready --prepare-only`; it reports authentication as **not checked**. See [Agent sessions](03-agent-sessions.md#preparing-images-without-authentication-ready---prepare-only).
 
+Docker is the default runtime. If you use Docker Sandboxes on Apple Silicon macOS or Linux x86_64, select the experimental `sbx` runtime globally, then check readiness again:
+
+```sh
+awman config set runtime.kind sbx --global
+awman ready --agent claude
+```
+
+See [Docker Sandboxes](11-runtimes.md#docker-sandboxes-experimental) for its prerequisites and supported agents.
+
 ## Start an agent
 
 ```sh
