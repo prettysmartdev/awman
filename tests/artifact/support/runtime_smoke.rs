@@ -1,5 +1,7 @@
 //! Exact-asset sessions on an explicitly granted, owned container service.
 use super::{artifact, runtime_owned, sandbox};
+#[path = "timing.rs"]
+mod timing;
 use awman_test_support::capability::{AppleContainers, Docker, GuestFixtures};
 use awman_test_support::fixtures::RepoBuilder;
 use awman_test_support::{Exit, TestSandbox};
@@ -36,7 +38,14 @@ struct Owned<'a> {
 }
 impl Owned<'_> {
     fn clean(&mut self) -> anyhow::Result<()> {
-        runtime_owned::reconcile(&self.r, &self.cli, &self.out)?;
+        let span = timing::Span::new(
+            self.cli.sandbox,
+            "check.cleanup",
+            "test-owned-object-reconcile",
+        );
+        let result = runtime_owned::reconcile(&self.r, &self.cli, &self.out);
+        span.finish(result.is_ok());
+        result?;
         self.cleaned = true;
         Ok(())
     }
@@ -199,6 +208,7 @@ pub fn smoke(runtime: &str, id: &'static str) {
     .unwrap();
     // ImagesOnly retains runtime selection and prepare/build, and cannot invoke
     // a host provider ping. The synthetic executable is never on host PATH.
+    let ready_span = timing::Span::new(&s, "check.ready", "runtime-prepare-only");
     let ready = s
         .command(&a.exe)
         .current_dir(repo.path())
@@ -210,6 +220,8 @@ pub fn smoke(runtime: &str, id: &'static str) {
         serde_json::from_slice::<Value>(&ready.stdout).unwrap()["ready"],
         true
     );
+    ready_span.finish(true);
+    let run_span = timing::Span::new(&s, "check.run", "synthetic-session-and-mount-audit");
     let mut task = s
         .command(&a.exe)
         .current_dir(repo.path())
@@ -258,6 +270,7 @@ pub fn smoke(runtime: &str, id: &'static str) {
     assert!(stdout.contains("GUEST_OS=Linux"), "{stdout}");
     assert!(stderr.contains("guest-stderr"), "{stderr}");
     drop(task);
+    run_span.finish(true);
     owned.clean().unwrap();
     std::fs::write(out.join("runtime-smoke.json"), serde_json::to_vec_pretty(&json!({
         "schema":1,"runtime":runtime,"owner":owned.r.owner,"project":owned.r.project,

@@ -1,8 +1,10 @@
 //! Required lightweight SBX obligations join the existing release seal.
 mod cleanup;
 pub(crate) mod fake;
+pub(crate) mod timing;
 pub(crate) use cleanup::cleanup_attempt;
 pub(crate) mod sbx;
+use super::timing::{Binding as TimingBinding, EventInput, Outcome};
 use super::{
     error::{Step, Stop},
     plan::Plan,
@@ -263,11 +265,47 @@ pub(crate) fn verify(ctx: &Ctx) -> Step {
     for h in &frozen(ctx)?.hosts {
         verify_one(ctx, &h.id)?;
         outcome(&h.id, &ctx.j.sbx_smoke[&h.id])?;
-        let current = ctx.w.hosts.sbx_smoke_identity(&target(h))?;
         let r = &ctx.j.sbx_smoke[&h.id];
-        if r.cli_sha256.as_ref() != Some(&current.sha256)
-            || r.cli_version.as_ref() != Some(&current.version)
+        let span = ctx.timing_begin(
+            EventInput::interval("seal", "seal.sbx-identity", TimingBinding::check(&h.id))
+                .datum("recorded_cli_sha256", serde_json::json!(r.cli_sha256)),
+        );
+        let current = ctx.w.hosts.sbx_smoke_identity(&target(h));
+        let matched = current.as_ref().is_ok_and(|c| {
+            r.cli_sha256.as_ref() == Some(&c.sha256) && r.cli_version.as_ref() == Some(&c.version)
+        });
+        let data = serde_json::Map::from_iter([
+            (
+                "recorded_cli_sha256".into(),
+                serde_json::json!(r.cli_sha256),
+            ),
+            (
+                "current_cli_sha256".into(),
+                serde_json::json!(current.as_ref().ok().map(|c| &c.sha256)),
+            ),
+        ]);
+        if !current
+            .as_ref()
+            .err()
+            .is_some_and(|e| e.kind == super::error::Kind::Killed)
         {
+            ctx.timing_end_with(
+                span.as_deref(),
+                if matched {
+                    Outcome::Succeeded
+                } else {
+                    Outcome::Blocked
+                },
+                if matched {
+                    None
+                } else {
+                    Some("sbx-smoke-blocked")
+                },
+                data,
+            );
+        }
+        let _current = current?;
+        if !matched {
             return Err(Stop::new(
                 "sbx-smoke-blocked",
                 format!(
@@ -311,6 +349,15 @@ pub(crate) fn resume(ctx: &mut Ctx) -> Step {
                 ctx.j.phases.remove(p);
             }
             ctx.save()?;
+        } else {
+            ctx.timing_event(
+                EventInput::reuse("native", "check.reuse", TimingBinding::check(&h.id))
+                    .datum(
+                        "reused_from_event_id",
+                        serde_json::json!(timing::previous_check_end(ctx, &h.id)),
+                    )
+                    .datum("raw_sha256", r.report_sha256.clone()),
+            );
         }
     }
     selection_check(ctx, ctx.sbx_explicit_host.as_deref())?;
@@ -341,12 +388,44 @@ pub(crate) fn tick(ctx: &mut Ctx) -> Step {
             if !worker.is_finished() {
                 continue;
             }
+            let result_span = ctx.timing_begin(
+                EventInput::interval("native", "check.result", TimingBinding::check(id))
+                    .with_parent(timing::open(ctx, id, "check").as_deref()),
+            );
             let result = ctx
                 .sbx_workers
                 .remove(id)
                 .unwrap()
                 .join()
                 .unwrap_or_else(|_| Err(Stop::new("sbx-smoke-invalid", "SBX worker panicked")));
+            timing::import(ctx, &ctx.store.path(&format!("sbx-smoke/{id}")), id);
+            let measured_outcome = match &result {
+                Ok(r) if r.outcome == "passed" => Outcome::Succeeded,
+                Ok(r) if r.outcome == "blocked" => Outcome::Blocked,
+                Err(e)
+                    if matches!(
+                        e.kind,
+                        super::error::Kind::Killed | super::error::Kind::Interrupted
+                    ) =>
+                {
+                    Outcome::Interrupted
+                }
+                _ => Outcome::Failed,
+            };
+            let result_data = match &result {
+                Ok(r) => serde_json::Map::from_iter([
+                    ("raw_sha256".into(), serde_json::json!(r.report_sha256)),
+                    ("service_cli_sha256".into(), serde_json::json!(r.cli_sha256)),
+                    (
+                        "host_identity_sha256".into(),
+                        serde_json::json!(r.host.get("hostname_sha256")),
+                    ),
+                ]),
+                Err(e) => {
+                    serde_json::Map::from_iter([("reason".into(), serde_json::json!(e.code))])
+                }
+            };
+            ctx.timing_end(result_span.as_deref(), measured_outcome, result_data);
             match result {
                 Ok(r) => {
                     ctx.timing("native", "result", &format!("{id} {}", r.outcome));
@@ -363,14 +442,64 @@ pub(crate) fn tick(ctx: &mut Ctx) -> Step {
                         super::error::Kind::Killed | super::error::Kind::Interrupted
                     ) =>
                 {
-                    return Err(e)
+                    release_slot(ctx, id, Outcome::Interrupted);
+                    return Err(e);
                 }
                 Err(e) => ctx.deferred.push(Stop {
                     message: format!("{id}: {}", e.message),
                     ..e
                 }),
             }
+            release_slot(ctx, id, measured_outcome);
             continue;
+        }
+        let p = ctx
+            .plan
+            .sbx_smoke
+            .iter()
+            .find(|p| p.id == *id)
+            .expect("frozen plan");
+        let binding = TimingBinding {
+            check_id: Some(id.clone()),
+            asset: Some(p.asset.clone()),
+            host_id: Some(h.host.clone()),
+            check_attempt: Some(timing::next_attempt(ctx, id)),
+            asset_sha256: ctx.j.builds.get(&p.asset).and_then(|b| b.sha256.clone()),
+            commit: Some(ctx.j.commit.clone()),
+            tree: Some(ctx.j.tree.clone()),
+            manifest_sha256: Some(ctx.j.manifest_sha256.clone()),
+            plan_sha256: Some(ctx.j.plan_sha256.clone()),
+            policy_sha256: Some(ctx.j.policy_sha256.clone()),
+            ..Default::default()
+        };
+        let inputs_ready = ctx
+            .j
+            .builds
+            .get(&p.asset)
+            .is_some_and(|b| b.validated.is_some());
+        if inputs_ready && !timing::seen(ctx, id, "check.inputs-ready") {
+            ctx.timing_event(
+                EventInput::instant("native", "check.inputs-ready")
+                    .with_binding(binding.clone())
+                    .datum("kit", "not-applicable")
+                    .datum(
+                        "selected_sbx_hosts",
+                        serde_json::json!(frozen(ctx)?
+                            .hosts
+                            .iter()
+                            .map(|h| &h.id)
+                            .collect::<Vec<_>>()),
+                    )
+                    .datum("selection_sha256", frozen(ctx)?.sha256.clone())
+                    .datum(
+                        "selection_origin",
+                        if h.host == "ssh" {
+                            "explicit-linux-argument"
+                        } else {
+                            "mandatory-mac"
+                        },
+                    ),
+            );
         }
         // Two VM consumers per host. Linux SBX additionally waits for Docker.
         let active = ctx
@@ -390,38 +519,77 @@ pub(crate) fn tick(ctx: &mut Ctx) -> Step {
             })
             .count();
         let docker = crate::manifest::release_policy::DOCKER_NATIVE;
-        if active >= 2
-            || (h.host == "ssh"
-                && ctx.plan.native(docker).is_some()
-                && !ctx
-                    .j
-                    .native
-                    .get(docker)
-                    .is_some_and(|r| matches!(r.outcome.as_str(), "passed" | "failed"))
-                && !ctx
-                    .deferred
-                    .iter()
-                    .any(|d| d.message.starts_with(&format!("{docker}:"))))
-        {
+        let dependency_wait = h.host == "ssh"
+            && ctx.plan.native(docker).is_some()
+            && !ctx
+                .j
+                .native
+                .get(docker)
+                .is_some_and(|r| matches!(r.outcome.as_str(), "passed" | "failed"))
+            && !ctx
+                .deferred
+                .iter()
+                .any(|d| d.message.starts_with(&format!("{docker}:")));
+        if inputs_ready {
+            if dependency_wait {
+                timing::wait(ctx, id, "check.dependency-wait", binding.clone());
+            } else {
+                // Observe a zero-length wait when Docker finished before inputs arrived.
+                if h.host == "ssh" && !timing::seen(ctx, id, "check.dependency-wait") {
+                    timing::wait(ctx, id, "check.dependency-wait", binding.clone());
+                }
+                timing::close(ctx, id, "check.dependency-wait", Outcome::Succeeded);
+                timing::wait(ctx, id, "check.slot-wait", binding.clone());
+            }
+        }
+        if active >= 2 || dependency_wait {
             continue;
         }
         let Some(j) = job(ctx, id)? else { continue };
+        timing::close(ctx, id, "check.slot-wait", Outcome::Succeeded);
+        let lane = timing::slot(ctx, &h.host);
+        ctx.timing_begin(
+            EventInput::interval("native", "check", binding.clone())
+                .with_lane(&lane)
+                .datum("host_label", h.host.clone())
+                .datum("deadline_seconds", 1080_u64)
+                .datum("deadline_kind", "ceiling")
+                .datum(
+                    "lifecycle_deadline_seconds",
+                    if h.host == "local" {
+                        serde_json::json!(600)
+                    } else {
+                        serde_json::Value::Null
+                    },
+                )
+                .datum("ready_deadline_seconds", 420_u64)
+                .datum("fixture_state", "not-applicable")
+                .datum("image_state", "unknown")
+                .datum("template_state", "unknown")
+                .datum("selection_sha256", frozen(ctx)?.sha256.clone()),
+        );
+        ctx.timing_event(
+            EventInput::instant("native", "check.start")
+                .with_binding(binding)
+                .with_parent(timing::open(ctx, id, "check").as_deref())
+                .datum("stage", "worker-dispatch"),
+        );
         ctx.timing(
             "native",
             "start",
-            &format!(
-                "{id} on {} (1080 s deadline)",
-                h.destination.as_deref().unwrap_or("this Mac")
-            ),
+            &format!("{id} on {} (1080 s deadline)", h.host),
         );
         match ctx.w.hosts.sbx_smoke_start(j) {
             Ok(worker) => {
                 ctx.sbx_workers.insert(id.clone(), worker);
             }
-            Err(e) => ctx.deferred.push(Stop {
-                message: format!("{id}: {}", e.message),
-                ..e
-            }),
+            Err(e) => {
+                release_slot(ctx, id, Outcome::Failed);
+                ctx.deferred.push(Stop {
+                    message: format!("{id}: {}", e.message),
+                    ..e
+                });
+            }
         }
     }
     Ok(())
@@ -456,10 +624,22 @@ pub(crate) fn drain(ctx: &mut Ctx) {
         ctx.w
             .interrupted
             .store(true, std::sync::atomic::Ordering::SeqCst);
-        for (_, worker) in std::mem::take(&mut ctx.sbx_workers) {
+        for (id, worker) in std::mem::take(&mut ctx.sbx_workers) {
             let _ = worker.join();
+            timing::import(ctx, &ctx.store.path(&format!("sbx-smoke/{id}")), &id);
+            release_slot(ctx, &id, Outcome::Interrupted);
         }
     }
 }
 
 pub(crate) mod rehearsal;
+
+fn release_slot(ctx: &Ctx<'_>, id: &str, outcome: Outcome) {
+    ctx.timing_event(
+        EventInput::instant("native", "check.slot-released")
+            .with_binding(TimingBinding::check(id))
+            .with_parent(timing::open(ctx, id, "check").as_deref())
+            .with_outcome(outcome),
+    );
+    timing::close(ctx, id, "check", outcome);
+}

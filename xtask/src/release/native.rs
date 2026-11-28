@@ -25,6 +25,61 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 mod evidence;
+use super::runtime_smoke::timing as telemetry;
+use super::timing::{Binding, Data, EventInput, Outcome};
+
+fn timed<T>(job: &NativeJob, event: &str, stage: &str, work: impl FnOnce() -> Step<T>) -> Step<T> {
+    timed_data(job, event, stage, Data::new(), work)
+}
+fn timed_data<T>(
+    job: &NativeJob,
+    event: &str,
+    stage: &str,
+    data: Data,
+    work: impl FnOnce() -> Step<T>,
+) -> Step<T> {
+    let trace = telemetry::controller(job);
+    let span = trace.operation(
+        EventInput::interval("native", event, Binding::default())
+            .datum("stage", stage)
+            .with_data(data),
+    );
+    let result = work();
+    span.finish(step_outcome(&result));
+    trace.finish(result.is_ok());
+    result
+}
+
+/// The timing outcome of a step: interrupted or blocked work is never Failed.
+fn step_outcome<T>(result: &Step<T>) -> Outcome {
+    match result {
+        Ok(_) => Outcome::Succeeded,
+        Err(e) if e.kind == super::error::Kind::Blocked => Outcome::Blocked,
+        Err(e)
+            if matches!(
+                e.kind,
+                super::error::Kind::Interrupted | super::error::Kind::Killed
+            ) =>
+        {
+            Outcome::Interrupted
+        }
+        Err(_) => Outcome::Failed,
+    }
+}
+
+fn timed_cleanup(job: &NativeJob, work: impl FnOnce() -> Step<bool>) -> Step<bool> {
+    let trace = telemetry::controller(job);
+    let span = trace.span("check.cleanup", "local-supervisor-reconcile");
+    let result = work();
+    let passed = matches!(result, Ok(false));
+    span.finish(if passed {
+        Outcome::Succeeded
+    } else {
+        Outcome::Failed
+    });
+    trace.finish(passed);
+    result
+}
 
 /// Longest Unix socket path the kernel accepts on macOS (sun_path 104 incl. NUL).
 pub const SUN_PATH_MAX: usize = 103;
@@ -408,6 +463,12 @@ pub struct Intent {
     pub boot_id: String,
 }
 
+/// An earlier invocation left work for this job (a durable result, a lease
+/// or an intent), so `start` adopts or cleans it rather than launching anew.
+pub fn recorded_work(job: &NativeJob) -> bool {
+    durable(job).is_some() || lease_path(job).exists() || intent_path(job).exists()
+}
+
 fn lease_path(job: &NativeJob) -> PathBuf {
     job.out_dir.join("lease.json")
 }
@@ -514,8 +575,23 @@ fn new_lease(
 
 /// Record the lease, then retire the intent it replaces.
 fn confirm(job: &NativeJob, lease: &Lease) -> Step {
+    // Durable recovery identity first; telemetry never widens that window.
     write_json(&lease_path(job), lease)?;
     let _ = std::fs::remove_file(intent_path(job));
+    let trace = telemetry::controller(job);
+    trace.push(
+        EventInput::instant("native", "check.start")
+            .with_binding(Binding::default())
+            .datum("stage", "authenticated-worker-handshake")
+            .datum("host_label", job.plan.host.clone())
+            .datum(
+                "host_boot_identity_sha256",
+                super::util::sha256(lease.boot_id.as_bytes()),
+            )
+            .datum("deadline_seconds", job.deadline_seconds)
+            .datum("deadline_kind", "ceiling"),
+    );
+    trace.finish(true);
     Ok(())
 }
 
@@ -836,7 +912,29 @@ impl LocalHost {
             if let Some(p) = to.parent() {
                 private_dir(p)?;
             }
-            std::fs::copy(file, &to).map_err(|e| Stop::new("state-corrupt", e.to_string()))?;
+            timed_data(
+                job,
+                "check.transfer",
+                &format!("fixture-copy:{}", d.id),
+                serde_json::Map::from_iter([
+                    ("sha256".into(), serde_json::json!(d.sha256)),
+                    (
+                        "bytes".into(),
+                        serde_json::json!(std::fs::metadata(file).ok().map(|m| m.len())),
+                    ),
+                    ("direction".into(), "controller-to-allocation".into()),
+                    ("fixture_state".into(), "unknown".into()),
+                    (
+                        "state_source".into(),
+                        "verified-input-copy-current-sample".into(),
+                    ),
+                ]),
+                || {
+                    std::fs::copy(file, &to)
+                        .map_err(|e| Stop::new("state-corrupt", e.to_string()))?;
+                    Ok(())
+                },
+            )?;
             #[cfg(unix)]
             if d.id.starts_with("previous-release:") {
                 use std::os::unix::fs::PermissionsExt;
@@ -919,11 +1017,13 @@ impl LocalHost {
 
     /// Stop, remove and forget the leased allocation.
     fn discard(&self, job: &NativeJob, lease: &Lease) -> Step {
-        self.stop_owned(lease);
-        cleanup_runtime_allocation(job, Path::new(&lease.root))?;
-        self.remove_root(&lease.root, &lease.allocation);
-        forget(job);
-        Ok(())
+        timed(job, "check.cleanup", "local-discard-and-reconcile", || {
+            self.stop_owned(lease);
+            cleanup_runtime_allocation(job, Path::new(&lease.root))?;
+            self.remove_root(&lease.root, &lease.allocation);
+            forget(job);
+            Ok(())
+        })
     }
 }
 
@@ -1066,6 +1166,22 @@ impl NativeHost for LocalHost {
         if self.adopt_or_clean(job, world, &intent)? {
             return Ok(());
         }
+        // The local kit uses verified paths directly. Keep access separate
+        // from fixture copies rather than counting the launch envelope twice.
+        let trace = telemetry::controller(job);
+        let access = trace.operation(
+            EventInput::interval("native", "check.transfer", Binding::default())
+                .datum("stage", "local-asset-and-kit-direct-access")
+                .datum("disposition", "direct-path")
+                .datum("bytes", 0_u64),
+        );
+        let available = job.asset.is_file() && job.kit_dir.join("bin/xtask").is_file();
+        access.finish(if available {
+            Outcome::Succeeded
+        } else {
+            Outcome::Unknown
+        });
+        trace.finish(available);
         self.launch(job, world, &intent)
     }
 
@@ -1090,7 +1206,19 @@ impl NativeHost for LocalHost {
         let out = root.join("out");
         if out.join("exit").exists() {
             self.settle(&lease);
+            let sweep_trace = telemetry::controller(job);
+            let sweep = sweep_trace.span("check.cleanup", "local-owned-process-sweep");
             let leaked = self.stop_owned(&lease);
+            sweep.finish(if leaked.is_empty() {
+                Outcome::Succeeded
+            } else {
+                Outcome::Failed
+            });
+            sweep_trace.metadata(serde_json::Map::from_iter([(
+                "leaked".into(),
+                serde_json::json!(leaked.len()),
+            )]));
+            sweep_trace.finish(leaked.is_empty());
             if !out.join("result.json").exists() {
                 self.discard(job, &lease)?;
                 return Err(Stop::new(
@@ -1104,8 +1232,10 @@ impl NativeHost for LocalHost {
             if !leaked.is_empty() {
                 record_leak(job, &format!("pids {leaked:?}"))?;
             }
-            keep_evidence(&out, &job.out_dir)?;
-            if cleanup_runtime_allocation(job, &root)? {
+            timed(job, "check.transfer", "local-result-copy", || {
+                keep_evidence(&out, &job.out_dir)
+            })?;
+            if timed_cleanup(job, || cleanup_runtime_allocation(job, &root))? {
                 record_leak(job, "owned SBX sandbox survived the kit runner")?;
             }
             // Original raw evidence was retained before reconciliation.
@@ -1206,13 +1336,16 @@ alloc)
 fixture)
   root=$1; id=$2; sha=$3; url=$4; file=$5
   cache="$HOME/.cache/awman-release/fixtures"; mkdir -p -m 700 "$cache"
+  fixture_state=warm
   if [ ! -f "$cache/$sha" ] || [ "$(sha256sum "$cache/$sha" | cut -d' ' -f1)" != "$sha" ]; then
+    if [ ! -f "$cache/$sha" ]; then fixture_state=cold; else fixture_state=unknown; fi
     curl -fsSL --max-time 900 -o "$cache/$sha.part" "$url"
     [ "$(sha256sum "$cache/$sha.part" | cut -d' ' -f1)" = "$sha" ] || { echo "fixture $id digest mismatch" >&2; exit 3; }
     mv "$cache/$sha.part" "$cache/$sha"
   fi
   mkdir -p "$root/fixtures/$(dirname "$file")"; cp "$cache/$sha" "$root/fixtures/$file"
   case $file in previous-release/*) chmod 700 "$root/fixtures/$file";; esac
+  printf 'fixture_state=%s\nbytes=%s\n' "$fixture_state" "$(wc -c < "$root/fixtures/$file")"
   ;;
 receive)
   owned "$1" "$3"
@@ -1270,6 +1403,16 @@ cleanup)
   ;;
 esac
 "#;
+
+fn transfer_data(path: &Path, direction: &str) -> Data {
+    serde_json::Map::from_iter([
+        (
+            "bytes".into(),
+            serde_json::json!(std::fs::metadata(path).ok().map(|m| m.len())),
+        ),
+        ("direction".into(), direction.into()),
+    ])
+}
 
 fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
@@ -1453,7 +1596,9 @@ impl SshHost {
 
     /// Stop, remove and forget the leased allocation.
     fn discard(&self, job: &NativeJob, lease: &Lease) -> Step {
-        self.cleanup(&lease.root, &lease.allocation)?;
+        timed(job, "check.cleanup", "remote-supervisor-reconcile", || {
+            self.cleanup(&lease.root, &lease.allocation)
+        })?;
         forget(job);
         Ok(())
     }
@@ -1587,14 +1732,64 @@ impl NativeHost for SshHost {
             ));
         }
         for d in job.plan.downloads() {
-            self.ssh(&["fixture", root, &d.id, &d.sha256, &d.url, &d.file], None)?;
+            let trace = telemetry::controller(job);
+            let span = trace.operation(
+                EventInput::interval("native", "check.transfer", Binding::default())
+                    .datum("stage", "host-fixture-fetch")
+                    .datum("fixture", d.id.clone())
+                    .datum("sha256", d.sha256.clone())
+                    .datum("direction", "public-to-host"),
+            );
+            let result = self.ssh(&["fixture", root, &d.id, &d.sha256, &d.url, &d.file], None);
+            span.finish(step_outcome(&result));
+            if let Ok(bytes) = &result {
+                let facts = kv(bytes);
+                trace.metadata(serde_json::Map::from_iter([
+                    (
+                        "fixture_state".into(),
+                        serde_json::json!(facts
+                            .get("fixture_state")
+                            .map(String::as_str)
+                            .unwrap_or("unknown")),
+                    ),
+                    (
+                        "state_source".into(),
+                        "host-reported-cache-verification".into(),
+                    ),
+                    (
+                        "bytes".into(),
+                        serde_json::json!(facts.get("bytes").and_then(|s| s.parse::<u64>().ok())),
+                    ),
+                ]));
+            }
+            trace.finish(result.is_ok());
+            result?;
         }
-        self.ssh(
-            &["receive", root, "kit.tar", allocation],
-            Some(&job.kit_tar),
+        timed_data(
+            job,
+            "check.transfer",
+            "kit-upload",
+            transfer_data(&job.kit_tar, "controller-to-host"),
+            || {
+                self.ssh(
+                    &["receive", root, "kit.tar", allocation],
+                    Some(&job.kit_tar),
+                )
+            },
         )?;
-        self.ssh(&["receive", root, "asset", allocation], Some(&job.asset))?;
-        let started = self.ssh(&["start", root, &job.asset_sha256, allocation], None)?;
+        timed_data(
+            job,
+            "check.transfer",
+            "asset-upload",
+            transfer_data(&job.asset, "controller-to-host"),
+            || self.ssh(&["receive", root, "asset", allocation], Some(&job.asset)),
+        )?;
+        let started = timed(
+            job,
+            "check.transfer",
+            "worker-script-and-start-handshake",
+            || self.ssh(&["start", root, &job.asset_sha256, allocation], None),
+        )?;
         self.adopt(job, world, &intent, &started)
     }
 
@@ -1671,7 +1866,9 @@ impl NativeHost for SshHost {
             record_leak(job, &format!("{swept} on {}", self.destination))?;
         }
         let bundle = job.out_dir.join("remote-out.tar");
-        let bytes = self.ssh(&["collect", &lease.root, &lease.allocation], None)?;
+        let bytes = timed(job, "check.transfer", "result-download", || {
+            self.ssh(&["collect", &lease.root, &lease.allocation], None)
+        })?;
         std::fs::write(&bundle, bytes).map_err(|e| Stop::new("state-corrupt", e.to_string()))?;
         let unpacked = job.out_dir.join("remote-out");
         safe_extract(&bundle, &unpacked)
@@ -1693,6 +1890,20 @@ impl NativeHost for SshHost {
 /// Download pinned inputs into the private content-addressed cache and
 /// return verified local copies (local host only; the SSH host fetches its
 /// own by public URL and digest, so no file or credential is relayed).
+/// Every pinned fixture already carries its verified-size marker, so
+/// `fetch_downloads` will neither fetch nor rehash anything.
+pub fn downloads_cached(cache: &Path, plan: &NativePlan) -> bool {
+    plan.downloads().iter().all(|d| {
+        let size = std::fs::metadata(cache.join(&d.sha256))
+            .map(|m| m.len())
+            .ok();
+        size.is_some_and(|s| {
+            std::fs::read_to_string(cache.join(format!("{}.verified", d.sha256)))
+                .is_ok_and(|m| m.trim() == s.to_string())
+        })
+    })
+}
+
 pub fn fetch_downloads(
     forge: &dyn super::forge::Forge,
     cache: &Path,

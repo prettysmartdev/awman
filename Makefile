@@ -167,7 +167,7 @@ clean:
 # LINUX_HOST is passed only when explicitly supplied; Git config fallback is
 # for the required KVM/Docker host and must never select Linux SBX.
 RELEASE_ARGS = $(if $(VERSION),--version $(VERSION)) $(if $(LINUX_HOST),--linux-host $(LINUX_HOST))
-.PHONY: release release-status release-doctor release-abandon release-rehearse fixtures-pin
+.PHONY: release release-status release-doctor release-abandon release-rehearse release-timings fixtures-pin
 # One-time fixture preparation, separate from the timed release. Publishes a
 # fixtures-<main commit> prerelease, verifies both architectures and commits pins.
 fixtures-pin:
@@ -192,3 +192,8 @@ release-abandon:
 # Fault-injected rehearsal of the production state machine; no network.
 release-rehearse:
 	@cargo xtask release rehearse $(if $(REPEAT),--repeat $(REPEAT))
+
+# Read-only timing report. Quote LEDGER when the path contains spaces; repeat
+# with the CLI directly when combining multiple paths.
+release-timings:
+	@cargo xtask release timings $(if $(LEDGER),--ledger '$(LEDGER)') $(if $(filter 1,$(JSON)),--json)

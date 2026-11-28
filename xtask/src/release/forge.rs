@@ -92,6 +92,35 @@ pub struct ArtifactInfo {
     pub size: u64,
 }
 
+/// Attempt-specific Jobs API evidence. Missing source clocks stay missing.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StepTiming {
+    pub number: u32,
+    pub name: String,
+    pub status: String,
+    pub conclusion: Option<String>,
+    pub started_at: Option<DateTime<Utc>>,
+    pub completed_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct JobTiming {
+    pub id: u64,
+    pub run_id: u64,
+    pub run_attempt: u32,
+    pub name: String,
+    pub status: String,
+    pub conclusion: Option<String>,
+    pub created_at: Option<DateTime<Utc>>,
+    pub started_at: Option<DateTime<Utc>>,
+    pub completed_at: Option<DateTime<Utc>>,
+    pub runner_id: Option<u64>,
+    pub runner_name: Option<String>,
+    pub labels: Vec<String>,
+    pub runner_group_name: Option<String>,
+    pub steps: Vec<StepTiming>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AssetInfo {
     pub id: u64,
@@ -167,6 +196,10 @@ pub trait Forge {
     fn latest_run(&self, workflow: &str, branch: &str) -> Step<Option<RunInfo>>;
     fn run(&self, id: u64) -> Step<RunInfo>;
     fn jobs(&self, run_id: u64) -> Step<Vec<JobInfo>>;
+    /// Measurement only: unavailable metadata never changes release control.
+    fn job_timings(&self, _run_id: u64, _run_attempt: u32) -> anyhow::Result<Vec<JobTiming>> {
+        anyhow::bail!("job timing unavailable")
+    }
     /// Best-effort operator status, outside evidence and fault accounting.
     fn progress_snapshot(&self, _run_id: u64) -> Option<(RunInfo, Vec<JobInfo>)> {
         None

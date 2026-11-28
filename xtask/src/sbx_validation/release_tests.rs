@@ -579,6 +579,12 @@ fn unreadable_post_creation_cleanup_is_failed_not_retryable_blocked() {
     let report = run(&job).unwrap();
     assert_eq!(reason(&report), (Outcome::Failed, "cleanup"));
     assert!(
+        !crate::release::timing::read_trace(&job.out_dir.join("timing.json"))
+            .unwrap()
+            .complete,
+        "failed cleanup is never a complete timing trace"
+    );
+    assert!(
         job.out_dir.join("intent.json").exists(),
         "ownership intent remains for reconciliation"
     );
@@ -612,6 +618,14 @@ fn readiness_failures_fail_and_its_sandbox_is_removed_and_verified() {
             reason(&report),
             (Outcome::Failed, "readiness"),
             "{file}={text}"
+        );
+        let trace = crate::release::timing::read_trace(&job.out_dir.join("timing.json")).unwrap();
+        assert!(!trace.complete);
+        assert!(
+            trace.events.iter().any(|e| e.event == "check.ready"
+                && e.edge == crate::release::timing::Edge::End
+                && e.outcome == Some(crate::release::timing::Outcome::Failed)),
+            "invalid readiness must not be timed as passed"
         );
         f.clear(file);
     }
@@ -1199,4 +1213,35 @@ fn linux_unreachable_signed_out_and_occupied_hosts_block_without_mutation() {
     );
     fs::remove_dir_all(&foreign).unwrap();
     f.finish();
+}
+
+#[test]
+fn source_local_timing_preserves_the_executing_process_clock() {
+    let t = fixture(
+        "sbx_validation::release::tests::source_local_timing_preserves_the_executing_process_clock",
+    );
+    let job = t.mac("timing-clean");
+    let r = run(&job).unwrap();
+    assert!(r.passed(), "{:?}", r.reason);
+    let trace = crate::release::timing::read_trace(&job.out_dir.join("timing.json")).unwrap();
+    assert!(trace.complete);
+    for name in [
+        "check.transfer",
+        "check.run",
+        "check.ready",
+        "check.cleanup",
+    ] {
+        assert!(
+            trace.events.iter().any(|e| e.event == name
+                && e.edge == crate::release::timing::Edge::End
+                && e.outcome == Some(crate::release::timing::Outcome::Succeeded)),
+            "missing {name}"
+        );
+    }
+    assert!(trace.events.iter().all(|e| e
+        .stamp
+        .as_ref()
+        .is_some_and(|s| s.source == crate::release::timing::Source::HostReported
+            && s.monotonic_ns.is_some())));
+    t.finish();
 }

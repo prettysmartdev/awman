@@ -636,6 +636,25 @@ fn rehearse(id: &'static str, scenario: &str) {
         serde_json::from_slice(&std::fs::read(out_dir.join("report.json")).unwrap()).unwrap();
     let r = &report["scenarios"][0];
     assert_eq!(r["scenario"], scenario);
+    // Every rehearsal ledger is a fault-world sample: modelled, never
+    // percentile eligible, and no cohort publishes a percentile.
+    let timing = &r["timing"];
+    assert!(timing["error"].is_null(), "{scenario}: {}", timing["error"]);
+    let samples = timing["samples"].as_array().unwrap();
+    assert!(!samples.is_empty(), "{scenario}: no timing sample");
+    for s in samples {
+        assert_eq!(s["cohort_kind"], "fault-world", "{scenario}: {s}");
+        assert_eq!(s["percentile_eligible"], false, "{scenario}: {s}");
+        assert_ne!(s["breakdown"], "invalid", "{scenario}: {s}");
+    }
+    for c in timing["cohorts"].as_array().unwrap() {
+        assert_eq!(c["kind"], "fault-world", "{scenario}: {c}");
+        assert_eq!(c["n"], 0, "{scenario}: {c}");
+        assert!(
+            c["p50_ms"].is_null() && c["p95_ms"].is_null(),
+            "{scenario}: {c}"
+        );
+    }
     assert_eq!(
         r["passed"],
         true,
@@ -736,6 +755,8 @@ scenario_tests! {
     rehearse_public_assets_lost => "public-assets-lost",
     rehearse_tag_annotation_lost => "tag-annotation-lost",
     rehearse_merge_absorbs_policy => "merge-absorbs-policy",
+    rehearse_apple_service_blocked => "apple-service-blocked",
+    rehearse_seal_readback_conflict => "seal-readback-conflict",
     rehearse_runtime_sbx_supersede_interrupted => "runtime-sbx-supersede-interrupted",
     rehearse_runtime_native_supersede_interrupted => "runtime-native-supersede-interrupted",
     rehearse_runtime_native_duplicate_test => "runtime-native-duplicate-test",

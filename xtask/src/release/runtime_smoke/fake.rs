@@ -44,7 +44,81 @@ pub(crate) fn run(hosts: &FakeHosts, job: &SbxSmokeJob) -> Step<SbxSmokeRecord> 
     write_json(&job.out_dir.join("raw.json"), &raw)?;
     let r = record(job, &raw)?;
     write_json(&job.out_dir.join("report.json"), &r)?;
-    verify(job)
+    let verified = verify(job);
+    let passed = verified.is_ok() && r.outcome == "passed";
+    let binding = crate::release::timing::Binding {
+        check_id: Some(id.clone()),
+        asset: Some(job.binding.asset.clone()),
+        asset_sha256: Some(job.binding.asset_sha256.clone()),
+        ..Default::default()
+    };
+    let mut events = vec![];
+    for (i, name) in [
+        "check.transfer",
+        "check.run",
+        "check.ready",
+        "check.cleanup",
+    ]
+    .iter()
+    .enumerate()
+    {
+        for edge in [
+            crate::release::timing::Edge::Begin,
+            crate::release::timing::Edge::End,
+        ] {
+            let mut e =
+                crate::release::timing::EventInput::interval("native", name, Default::default());
+            e.edge = edge;
+            e.span_id = Some(i.to_string());
+            e.stamp = Some(crate::release::timing::Stamp {
+                at: Some(s.clock),
+                monotonic_ns: None,
+                clock_id: format!("fake:{id}"),
+                source: crate::release::timing::Source::HostReported,
+                measurement: crate::release::timing::Measurement::Modelled,
+                precision_ms: 1,
+                uncertainty_ms: None,
+                source_ref: None,
+            });
+            if edge == crate::release::timing::Edge::End {
+                e.outcome = Some(if passed {
+                    crate::release::timing::Outcome::Succeeded
+                } else if r.outcome == "blocked" {
+                    crate::release::timing::Outcome::Blocked
+                } else {
+                    crate::release::timing::Outcome::Failed
+                });
+            }
+            e.data.extend(serde_json::Map::from_iter([
+                ("fixture_state".into(), "not-applicable".into()),
+                ("image_state".into(), "unknown".into()),
+                ("template_state".into(), "unknown".into()),
+                (
+                    "host_identity_sha256".into(),
+                    serde_json::json!("f".repeat(64)),
+                ),
+                ("state_source".into(), "modelled".into()),
+            ]));
+            events.push(e);
+        }
+    }
+    if crate::release::timing::write_trace(
+        &job.out_dir.join("timing.json"),
+        &crate::release::timing::LocalTrace {
+            schema: 2,
+            binding,
+            clock_id: format!("fake:{id}"),
+            measurement: crate::release::timing::Measurement::Modelled,
+            events,
+            complete: passed,
+            loss_count: 0,
+        },
+    )
+    .is_err()
+    {
+        eprintln!("fake SBX timing INCOMPLETE");
+    }
+    verified
 }
 fn record(job: &SbxSmokeJob, v: &Value) -> Step<SbxSmokeRecord> {
     Ok(SbxSmokeRecord {

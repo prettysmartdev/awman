@@ -185,7 +185,7 @@ pub fn render(j: &Journal, w: Option<&World>, receipt: Result<(), String>) -> St
     }
     let active: f64 = j.invocations.iter().map(|i| i.monotonic_seconds).sum();
     s.push_str(&format!(
-        "timing: {} invocation(s), {active:.0} s of controller time (monotonic)\n",
+        "controller: {} invocation(s), {active:.0} s of controller time (monotonic)\n",
         j.invocations.len()
     ));
     if let Some(w) = w {
@@ -212,6 +212,10 @@ pub fn show(dir: &Path, w: Option<&World>) -> anyhow::Result<std::process::ExitC
     match store.load() {
         Ok(Some(j)) => {
             print!("{}", render(&j, w, receipt_state(&store, &j)));
+            println!(
+                "{}",
+                timing_line(dir, j.timing.as_ref().map(|m| m.sample_id.as_str()))
+            );
             Ok(std::process::ExitCode::SUCCESS)
         }
         Ok(None) => {
@@ -219,5 +223,53 @@ pub fn show(dir: &Path, w: Option<&World>) -> anyhow::Result<std::process::ExitC
             Ok(std::process::ExitCode::SUCCESS)
         }
         Err(stop) => Ok(stop.report()),
+    }
+}
+
+/// `timing: <verdict> (<reasons>); …` for the attempt directory, with the
+/// report command. Read-only; a measurement result never changes status.
+pub fn timing_line(dir: &Path, sample_id: Option<&str>) -> String {
+    let summary = match super::timing::load_ledgers(&[dir.join(super::timing::LEDGER_FILE)]) {
+        Ok(ledger) => {
+            let mut a =
+                super::timing::analyze(&ledger, &super::timing::ValidationOptions::default());
+            // The journal names this attempt's lineage; other lineages in
+            // the same directory (refused admissions) are not its status.
+            if let Some(id) = sample_id {
+                if a.samples.iter().any(|s| s.sample_id == id) {
+                    a.samples.retain(|s| s.sample_id == id);
+                }
+            }
+            super::timing::summary(&a)
+        }
+        Err(_) => "timing: UNMEASURED (no timing ledger recorded)".into(),
+    };
+    format!(
+        "{summary}\n  timing report: cargo xtask release timings --ledger {}",
+        dir.display()
+    )
+}
+
+#[cfg(test)]
+mod timing_tests {
+    use super::*;
+    use awman_test_support::TestSandbox;
+
+    #[test]
+    fn status_reports_unmeasured_and_legacy_timing_without_claiming_completeness() {
+        let s = TestSandbox::named("release::status::timing_line");
+        let line = timing_line(s.root(), None);
+        assert!(line.starts_with("timing: UNMEASURED"), "{line}");
+        assert!(line.contains("cargo xtask release timings --ledger"));
+        std::fs::write(
+            s.root().join(super::super::timing::LEDGER_FILE),
+            "{\"at\":\"2026-10-01T10:00:00+00:00\",\"phase\":\"preflight\",\"event\":\"start\",\"detail\":\"\"}\n",
+        )
+        .unwrap();
+        let line = timing_line(s.root(), None);
+        assert!(
+            line.starts_with("timing: INCOMPLETE (legacy-ledger"),
+            "{line}"
+        );
     }
 }

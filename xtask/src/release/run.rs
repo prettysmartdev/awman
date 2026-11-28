@@ -20,6 +20,7 @@ use super::journal::{
 use super::plan::Plan;
 use super::preflight;
 use super::progress::Progress;
+use super::timing::{lifecycle, Data, EventId, EventInput, Outcome, Recorder, SpanId};
 use super::util::{random_id, sha256_file, valid_ssh_destination, valid_version};
 use super::world::World;
 use std::collections::{BTreeMap, BTreeSet};
@@ -133,8 +134,54 @@ impl Ctx<'_> {
         }
     }
 
+    /// Compatibility diagnostic (`legacy.compat`); never a required boundary.
     pub fn timing(&self, phase: &str, event: &str, detail: &str) {
         self.store.timing(self.w.clock.now(), phase, event, detail);
+    }
+
+    /// Record one typed timing event (an instant, a reuse, or an imported
+    /// source edge with an explicit stamp).
+    pub fn timing_event(&self, input: EventInput) -> Option<EventId> {
+        self.store.timing_event(self.w.clock.now(), input)
+    }
+
+    /// Begin an interval; `None` only when no recorder is attached. Always
+    /// run the operation regardless, and pass the result to `timing_end`.
+    pub fn timing_begin(&self, input: EventInput) -> Option<SpanId> {
+        match self.store.timing_recorder() {
+            Some(r) => Some(r.begin(self.w.clock.now(), input)),
+            None => {
+                self.store.note_unrecorded();
+                None
+            }
+        }
+    }
+
+    /// End an interval begun by `timing_begin` (controller stamp). A missing
+    /// span latches the gap; it never creates an apparently complete interval.
+    pub fn timing_end(&self, span: Option<&str>, outcome: Outcome, data: Data) {
+        self.timing_end_with(span, outcome, None, data);
+    }
+
+    /// `timing_end` with a stable reason/stop code on the end edge.
+    pub fn timing_end_with(
+        &self,
+        span: Option<&str>,
+        outcome: Outcome,
+        reason_code: Option<&str>,
+        data: Data,
+    ) {
+        match (self.store.timing_recorder(), span) {
+            (Some(r), Some(span)) => {
+                r.end_with_reason(self.w.clock.now(), span, outcome, reason_code, data)
+            }
+            (Some(r), None) => r.end(self.w.clock.now(), "", outcome, data),
+            (None, _) => self.store.note_unrecorded(),
+        }
+    }
+
+    pub fn timing_recorder(&self) -> Option<Recorder> {
+        self.store.timing_recorder()
     }
 
     pub fn progress(&self, key: &str, detail: String) {
@@ -287,6 +334,7 @@ fn rebuild(
         linux_host: doc.linux_host.clone(),
         sbx_smoke: BTreeMap::new(),
         release: Default::default(),
+        timing: None,
     };
     j.sbx_selection = doc.sbx_selection.clone();
     let done = |j: &mut Journal, phase: &str| {
@@ -413,6 +461,27 @@ fn restore_sealed_evidence(
 /// a prepared environment.
 pub fn run(w: &World, root: &StateRoot, opts: &Options) -> Step {
     let invoked = std::time::Instant::now();
+    // The whole invocation is measured, including refused admission and
+    // resume checks (design 2.1); `doctor` is not a release attempt.
+    let timing = if opts.preflight_only {
+        None
+    } else {
+        lifecycle::open_invocation(w, root, opts.mode(), w.clock.now(), invoked)
+    };
+    let result = run_invocation(w, root, opts, invoked, timing.as_ref());
+    if let Some(t) = &timing {
+        lifecycle::close_invocation(w, t, &result);
+    }
+    result
+}
+
+fn run_invocation(
+    w: &World,
+    root: &StateRoot,
+    opts: &Options,
+    invoked: std::time::Instant,
+    timing: Option<&lifecycle::Invocation>,
+) -> Step {
     let bootstrap = Progress::start(
         "admission",
         opts.version.as_deref().unwrap_or("pending"),
@@ -573,10 +642,77 @@ pub fn run(w: &World, root: &StateRoot, opts: &Options) -> Step {
         }
     }
 
+    // ── timing identity (WI 0097 design 1.1) ────────────────────────────
+    // Attach this invocation's provisional ledger to the attempt ledger: a
+    // resumed attempt keeps its lineage, attempt and frozen context; a
+    // journal without timing identity (older, or rebuilt from the claim)
+    // recovers it from the surviving ledger or records the history loss.
+    let rec = timing.map(|t| t.recorder.clone());
+    if let Some(r) = &rec {
+        let kind = r.identity().context.kind;
+        let now = w.clock.now();
+        match journal.as_mut() {
+            Some(j) => {
+                let (meta, lost) = match j.timing.clone() {
+                    Some(m) => (m, false),
+                    None => match lifecycle::recover_meta(&store, &j.operation) {
+                        Some(m) => (m, false),
+                        None => {
+                            let mut m = lifecycle::new_meta(kind, None)?;
+                            m.context.selection = lifecycle::selection_of(j);
+                            (m, true)
+                        }
+                    },
+                };
+                let binding = lifecycle::binding_of(j, None);
+                let identity = lifecycle::identity_of(&meta, &r.identity().invocation_id, binding);
+                r.attach(&store.timing_path(), identity, now);
+                if lost {
+                    r.record(
+                        now,
+                        EventInput::instant("preflight", "ledger.history-lost")
+                            .with_reason(super::timing::reason::LEDGER_HISTORY_LOST)
+                            .datum("reason", "attempt state has no timing identity"),
+                    );
+                    if let Some(d) = j.decided_at {
+                        r.record(now, lifecycle::decision(d));
+                    }
+                }
+                j.timing = Some(meta);
+            }
+            None => {
+                let meta = lifecycle::new_meta(kind, None)?;
+                let identity =
+                    lifecycle::identity_of(&meta, &r.identity().invocation_id, Default::default());
+                r.attach(&store.timing_path(), identity, now);
+            }
+        }
+        store.attach_timing(r.clone());
+    }
+
     // ── explicit supersede of an unsealed attempt ───────────────────────
     if opts.supersede {
         if let Some(j) = journal.take() {
             supersede(w, &store, root, &j)?;
+            if let (Some(r), Some(old)) = (&rec, j.timing.as_ref()) {
+                // The archived ledger moved away: restart this attempt
+                // ledger, link old -> new, keep the lineage and its clock.
+                let now = w.clock.now();
+                let inv = r.identity().invocation_id;
+                let next = lifecycle::new_meta(r.identity().context.kind, Some(old))?;
+                r.attach(
+                    &store.timing_path(),
+                    lifecycle::identity_of(old, &inv, lifecycle::binding_of(&j, None)),
+                    now,
+                );
+                r.record(
+                    now,
+                    EventInput::instant("preflight", "attempt.superseded")
+                        .with_outcome(Outcome::Superseded)
+                        .datum("successor_attempt_id", next.attempt_id.clone()),
+                );
+                r.bind(lifecycle::identity_of(&next, &inv, Default::default()), now);
+            }
             // The new attempt keeps the claim chain (fast-forward).
             claim = w.forge.read_claim(&key)?;
             let generation = j.generation + 1;
@@ -652,6 +788,14 @@ pub fn run(w: &World, root: &StateRoot, opts: &Options) -> Step {
                 progress: None,
                 fresh: false,
             };
+            if let Some(m) = &ctx.j.timing {
+                let previous = m.invocation_ids.last().cloned().unwrap_or_default();
+                ctx.timing_event(
+                    EventInput::instant("preflight", "attempt.resumed")
+                        .datum("previous_invocation_id", previous)
+                        .datum("previous_invocations", m.invocation_ids.len() as u64),
+                );
+            }
             super::runtime_smoke::selection_check(&ctx, opts.linux_host.as_deref())?;
             check_linux_destination(ctx.j.linux_host.as_deref(), linux_host.as_deref())?;
             if took_over {
@@ -691,7 +835,11 @@ fn resume_checks(ctx: &mut Ctx) -> Step {
         &ctx.store.path("timings.jsonl").display().to_string(),
         true,
     );
-    ctx.timing("preflight", "start", "resume");
+    let recheck = ctx.timing_begin(EventInput::interval(
+        "preflight",
+        "resume.recheck",
+        Default::default(),
+    ));
     super::runtime_smoke::resume(ctx)?;
     // Reuse a passed SBX check only for the same currently qualified CLI and identity.
     // Sealed evidence is immutable and publication retries need no native host.
@@ -752,10 +900,14 @@ fn resume_checks(ctx: &mut Ctx) -> Step {
         ctx.linux_host.as_deref(),
         &ctx.store.path("fixtures"),
     );
-    ctx.timing(
-        "preflight",
-        if r.is_ok() { "finish" } else { "stop" },
-        "resume",
+    ctx.timing_end_with(
+        recheck.as_deref(),
+        match &r {
+            Ok(()) => Outcome::Succeeded,
+            Err(s) => lifecycle::outcome_of(s.kind),
+        },
+        r.as_ref().err().map(|s| s.code.as_str()),
+        Data::new(),
     );
     progress.end(if r.is_ok() { "finished" } else { "blocked" });
     r
@@ -785,48 +937,98 @@ fn start_new(
         &store.path("timings.jsonl").display().to_string(),
         false,
     );
-    store.timing(now, "preflight", "start", "new attempt");
-    // The nonce exists before admission so a disposable rehearsal's
-    // `rehearsal-*` tag name is what admission and rule checks examine.
-    let nonce = random_id()?[..8].to_string();
-    let tag_name = if opts.rehearsal_repo.is_some() {
-        format!("rehearsal-{version}-{nonce}")
-    } else {
-        version.to_string()
+    // Timing: decision, context and attempt identity, then the admission
+    // interval (`Journal::started` semantics) until preflight completes.
+    let mut meta = store.timing_recorder().map(|r| {
+        let id = r.identity();
+        super::journal::TimingMeta {
+            sample_id: id.sample_id,
+            attempt_id: id.attempt_id,
+            supersedes_attempt_id: id.supersedes_attempt_id,
+            invocation_ids: vec![id.invocation_id],
+            context: id.context,
+            context_sha256: None,
+        }
+    });
+    let admission_span = match (store.timing_recorder(), meta.as_mut()) {
+        (Some(r), Some(m)) => {
+            if let Some(d) = opts.decided_at {
+                r.record(now, lifecycle::decision(d));
+            }
+            let context = lifecycle::snapshot_context(w, &store, m);
+            let id = r.identity();
+            r.bind(
+                lifecycle::identity_of(m, &id.invocation_id, id.binding),
+                now,
+            );
+            r.record(now, context);
+            r.record(
+                now,
+                EventInput::instant("admission", "attempt.opened").datum("generation", generation),
+            );
+            Some(r.begin(
+                now,
+                EventInput::interval("admission", "admission", Default::default()),
+            ))
+        }
+        _ => None,
     };
-    let (head, main) = preflight::admit(w, repo, version, &tag_name, opts.rehearse)?;
-    let src = w.source.checkout(&head.commit, &store.path("src"))?;
-    let bytes = w.tools.release_plan(&src)?;
-    let (plan, plan_sha256) = Plan::parse(&bytes)?;
-    let all: BTreeSet<&'static str> = PHASES.iter().copied().collect();
-    let natives: Vec<&str> = plan.native.iter().map(|n| n.id.as_str()).collect();
-    if linux_host.is_none() && plan.native.iter().any(|n| n.host == "ssh") {
-        return Err(Stop::new(
-            "linux-host-missing",
-            "the Linux native check needs a KVM host and no LINUX_HOST is set",
-        ));
+    let admitted = (|| {
+        // The nonce exists before admission so a disposable rehearsal's
+        // `rehearsal-*` tag name is what admission and rule checks examine.
+        let nonce = random_id()?[..8].to_string();
+        let tag_name = if opts.rehearsal_repo.is_some() {
+            format!("rehearsal-{version}-{nonce}")
+        } else {
+            version.to_string()
+        };
+        let (head, main) = preflight::admit(w, repo, version, &tag_name, opts.rehearse)?;
+        let src = w.source.checkout(&head.commit, &store.path("src"))?;
+        let bytes = w.tools.release_plan(&src)?;
+        let (plan, plan_sha256) = Plan::parse(&bytes)?;
+        let all: BTreeSet<&'static str> = PHASES.iter().copied().collect();
+        let natives: Vec<&str> = plan.native.iter().map(|n| n.id.as_str()).collect();
+        if linux_host.is_none() && plan.native.iter().any(|n| n.host == "ssh") {
+            return Err(Stop::new(
+                "linux-host-missing",
+                "the Linux native check needs a KVM host and no LINUX_HOST is set",
+            ));
+        }
+        preflight::check(
+            w,
+            repo,
+            &plan,
+            &src,
+            &tag_name,
+            opts.rehearse,
+            &preflight::Remaining {
+                phases: all,
+                natives,
+            },
+            linux_host.as_deref(),
+            &store.path("fixtures"),
+        )?;
+        super::runtime_smoke::preflight(
+            w,
+            &plan,
+            &super::runtime_smoke::selection(opts.linux_host.as_deref())?,
+            &BTreeMap::new(),
+        )?;
+        Ok((nonce, tag_name, head, main, bytes, plan, plan_sha256))
+    })();
+    if let (Some(r), Some(span)) = (store.timing_recorder(), &admission_span) {
+        match &admitted {
+            Ok(_) => r.end(w.clock.now(), span, Outcome::Succeeded, Data::new()),
+            Err(s) => r.end_with_reason(
+                w.clock.now(),
+                span,
+                lifecycle::outcome_of(s.kind),
+                Some(&s.code),
+                Data::new(),
+            ),
+        }
     }
-    preflight::check(
-        w,
-        repo,
-        &plan,
-        &src,
-        &tag_name,
-        opts.rehearse,
-        &preflight::Remaining {
-            phases: all,
-            natives,
-        },
-        linux_host.as_deref(),
-        &store.path("fixtures"),
-    )?;
-    super::runtime_smoke::preflight(
-        w,
-        &plan,
-        &super::runtime_smoke::selection(opts.linux_host.as_deref())?,
-        &BTreeMap::new(),
-    )?;
-    store.timing(w.clock.now(), "preflight", "finish", "new attempt");
+    let (nonce, _tag_name, head, main, bytes, plan, plan_sha256) = admitted?;
     progress.end("finished");
     if let Some(h) = &linux_host {
         w.source.config_set("awman.release.linuxHost", h);
@@ -877,8 +1079,13 @@ fn start_new(
         linux_host: linux_host.clone(),
         sbx_smoke: BTreeMap::new(),
         release: Default::default(),
+        timing: None,
     };
     j.sbx_selection = Some(super::runtime_smoke::selection(opts.linux_host.as_deref())?);
+    if let Some(m) = meta.as_mut() {
+        m.context.selection = lifecycle::selection_of(&j);
+    }
+    j.timing = meta;
     j.phases.insert(
         "preflight".into(),
         PhaseRecord {
@@ -897,6 +1104,27 @@ fn start_new(
         },
     );
     store.save(&j)?;
+    if let (Some(r), Some(m)) = (store.timing_recorder(), j.timing.as_ref()) {
+        // The pinned inventory is what completeness is judged against.
+        let now = w.clock.now();
+        let binding = lifecycle::binding_of(&j, Some(&controller_sha256()));
+        r.bind(
+            lifecycle::identity_of(m, &r.identity().invocation_id, binding.clone()),
+            now,
+        );
+        let inventory = super::timing::expected_path(&plan, m.context.selection);
+        let mut pinned = EventInput::instant("pin", "attempt.pinned")
+            .with_binding(binding)
+            .datum("requirement_set", super::timing::REQUIREMENT_SET)
+            .datum(
+                "inventory",
+                serde_json::to_value(&inventory).unwrap_or_default(),
+            );
+        if let Some(sel) = &j.sbx_selection {
+            pinned = pinned.datum("selection_sha256", sel.sha256.clone());
+        }
+        r.record(now, pinned);
+    }
     let mut ctx = Ctx {
         w,
         store,
@@ -918,13 +1146,13 @@ fn start_new(
     drive(&mut ctx)
 }
 
-fn finish_phase(ctx: &mut Ctx, phase: &str) -> Step {
+fn finish_phase(ctx: &mut Ctx, phase: &str, span: Option<&str>) -> Step {
     let now = ctx.w.clock.now();
     let rec = ctx.j.phases.entry(phase.into()).or_default();
     rec.status = Status::Done;
     rec.finished = Some(now);
     rec.error = None;
-    ctx.timing(phase, "finish", "");
+    ctx.timing_end(span, Outcome::Succeeded, Data::new());
     if let Some(progress) = ctx.progress.take() {
         progress.end("finished");
     }
@@ -1030,16 +1258,28 @@ pub fn drive(ctx: &mut Ctx) -> Step {
         Err(s) => s.code.clone(),
     };
     let seconds = ctx.invoked.elapsed().as_secs_f64();
+    let recorder = ctx.timing_recorder();
+    // The actual UTC at entry when known; never reconstructed from the
+    // monotonic clock against a (possibly virtual) wall clock.
+    let started = recorder
+        .as_ref()
+        .map(Recorder::invocation_started)
+        .unwrap_or_else(|| now - chrono::Duration::milliseconds((seconds * 1000.0) as i64));
+    if let (Some(r), Some(m)) = (&recorder, ctx.j.timing.as_mut()) {
+        let id = r.identity().invocation_id;
+        if !m.invocation_ids.contains(&id) {
+            m.invocation_ids.push(id);
+        }
+    }
+    if result.is_ok() && ctx.j.rehearsal {
+        // REHEARSE=1 ends after its owned draft cleanup; never a publication.
+        ctx.timing_event(EventInput::instant("cleanup", "prepublication.complete"));
+    }
     ctx.j.invocations.push(super::journal::Invocation {
-        started: now - chrono::Duration::milliseconds((seconds * 1000.0) as i64),
+        started,
         monotonic_seconds: seconds,
         outcome: outcome.clone(),
     });
-    ctx.timing(
-        "invocation",
-        "finish",
-        &format!("{outcome} after {seconds:.1} s (monotonic)"),
-    );
     let (minutes, missed) = ctx.j.target(now);
     if missed {
         // Never a reason to discard work: completed phases stay recorded and
@@ -1066,6 +1306,7 @@ fn drive_phases(ctx: &mut Ctx) -> Step {
     // `pin` ends when the remote claim exists; a driver killed between the
     // journal write and the claim creates it on resume.
     if !ctx.j.done("pin") {
+        let span = ctx.timing_begin(EventInput::interval("pin", "phase", Default::default()));
         ctx.progress = Some(Progress::start(
             "pin",
             &ctx.j.version,
@@ -1076,6 +1317,12 @@ fn drive_phases(ctx: &mut Ctx) -> Step {
         ));
         ctx.w.forge.checkpoint("pin")?;
         if let Err(e) = ctx.update_claim(None) {
+            ctx.timing_end_with(
+                span.as_deref(),
+                lifecycle::outcome_of(e.kind),
+                Some(&e.code),
+                Data::new(),
+            );
             return Err(if e.code == "state-foreign" {
                 Stop::new(
                     "attempt-locked",
@@ -1085,7 +1332,7 @@ fn drive_phases(ctx: &mut Ctx) -> Step {
                 e
             });
         }
-        finish_phase(ctx, "pin")?;
+        finish_phase(ctx, "pin", span.as_deref())?;
     }
     let rehearsal_skips = ["confirm", "land", "tag", "publish", "verify"];
     for &phase in PHASES {
@@ -1100,6 +1347,13 @@ fn drive_phases(ctx: &mut Ctx) -> Step {
                 phase,
                 "push" | "collect" | "land" | "tag" | "publish" | "verify"
             ) {
+                ctx.timing_event(
+                    EventInput::reuse(phase, "phase", Default::default())
+                        .datum("reason", "completed in an earlier invocation"),
+                );
+                if phase == "confirm" {
+                    super::phases::seal::confirm_reused(ctx);
+                }
                 continue;
             }
             let probe = Progress::start(
@@ -1115,6 +1369,10 @@ fn drive_phases(ctx: &mut Ctx) -> Step {
             );
             if still_done(ctx, phase)? {
                 probe.end("retained");
+                ctx.timing_event(
+                    EventInput::reuse(phase, "phase", Default::default())
+                        .datum("reason", "re-probed and retained"),
+                );
                 continue;
             }
             probe.end("reopening");
@@ -1125,7 +1383,7 @@ fn drive_phases(ctx: &mut Ctx) -> Step {
         let resumed = rec.status != Status::Pending;
         rec.status = Status::Running;
         rec.started.get_or_insert(now);
-        ctx.timing(phase, "start", "");
+        let span = ctx.timing_begin(EventInput::interval(phase, "phase", Default::default()));
         ctx.progress = Some(Progress::start(
             phase,
             &ctx.j.version,
@@ -1142,10 +1400,11 @@ fn drive_phases(ctx: &mut Ctx) -> Step {
             .w
             .forge
             .checkpoint(phase)
-            .and_then(|_| super::phases::run(ctx, phase));
+            .and_then(|_| super::phases::run(ctx, phase, span.as_deref()));
         match result {
-            Ok(()) => finish_phase(ctx, phase)?,
+            Ok(()) => finish_phase(ctx, phase, span.as_deref())?,
             Err(stop) if stop.kind == Kind::Killed => {
+                // Like SIGKILL: nothing more is recorded.
                 if let Some(progress) = ctx.progress.take() {
                     progress.end("interrupted");
                 }
@@ -1166,7 +1425,12 @@ fn drive_phases(ctx: &mut Ctx) -> Step {
                     message: stop.message.clone(),
                     remedy: stop.remedy.clone(),
                 });
-                ctx.timing(phase, "stop", &stop.code);
+                ctx.timing_end_with(
+                    span.as_deref(),
+                    lifecycle::outcome_of(stop.kind),
+                    Some(&stop.code),
+                    Data::new(),
+                );
                 ctx.save()?;
                 return Err(stop);
             }
@@ -1213,6 +1477,18 @@ fn print_timings(ctx: &Ctx) {
         }
     }
     println!("  timings: {}", ctx.store.path("timings.jsonl").display());
+    let health = ctx.store.timing_health();
+    if health.dirty {
+        // The release itself is complete; only its measurement is not.
+        println!(
+            "  timing: INCOMPLETE ({})",
+            health
+                .reasons
+                .first()
+                .map(String::as_str)
+                .unwrap_or("ledger health dirty")
+        );
+    }
 }
 
 /// Keep the old attempt's record; delete only its owned, unsealed draft.
@@ -1241,7 +1517,14 @@ fn supersede(w: &World, store: &Store, root: &StateRoot, j: &Journal) -> Step {
         j.generation
     ));
     std::fs::create_dir_all(&archive).map_err(anyhow::Error::from)?;
-    for f in ["state.json", "plan.json", "timings.jsonl"] {
+    // Timing context, health and the ledger move with the archived state.
+    for f in [
+        "state.json",
+        "plan.json",
+        "timings.jsonl",
+        super::timing::HEALTH_FILE,
+        lifecycle::CONTEXT_SNAPSHOT,
+    ] {
         let _ = std::fs::rename(store.path(f), archive.join(f));
     }
     for d in [

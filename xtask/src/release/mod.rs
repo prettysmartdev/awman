@@ -27,6 +27,9 @@ pub mod run;
 pub(crate) mod runtime_smoke;
 pub(crate) mod sbx;
 mod status;
+pub mod timing;
+#[path = "timing/report.rs"]
+mod timing_report;
 pub mod util;
 mod workflows;
 pub mod world;
@@ -46,8 +49,10 @@ usage: cargo xtask release <subcommand> [args]
                                            allowlisted disposable repository
   doctor [--linux-host user@host]          prerequisites only; changes nothing (make release-doctor)
   status [--version vX.Y.Z]                phase table, first error, recovery (make release-status)
+  timings --ledger PATH [--ledger PATH ...] [--json]
+                                           read-only timing report (make release-timings)
   abandon --version vX.Y.Z                 delete this attempt's draft, claim and state
-  rehearse [--repeat N] [--scenario NAME] [--out DIR] [--list]
+  rehearse [--repeat N] [--scenario NAME] [--out DIR] [--keep] [--list]
                                            fault-injected rehearsal, no network (make release-rehearse)
   check-workflows [--root DIR]             permission closure and release.yml contract
   produce | kit-pack | smoke | build-record  steps of release.yml (hosted runners)
@@ -158,6 +163,7 @@ pub fn run(args: &[String]) -> anyhow::Result<ExitCode> {
         rest: rest.to_vec(),
     };
     match subcommand.as_str() {
+        "timings" => timing_report::run(rest),
         "run" | "doctor" => {
             let opts = run::Options {
                 version: a.value("--version")?,

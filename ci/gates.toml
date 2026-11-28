@@ -836,6 +836,7 @@ requires = []
 paths = ["xtask/**"]
 
 # Includes changed-on-resume, changed-before-seal and tampered-on-requalification SBX rehearsals.
+# Every rehearsal scenario also asserts its fault-world timing outcome (WI 0097).
 [suites.xtask-pipeline]
 tier = "component"
 kind = "nextest"

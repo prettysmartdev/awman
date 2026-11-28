@@ -5,6 +5,14 @@
 //! new process would. Virtual release durations are **modelled** from scripted
 //! latencies; monotonic wall time around the driver is measured separately and
 //! neither is wall-clock publication evidence.
+//!
+//! After every run the scenario's timing ledgers are analysed exactly as
+//! `release timings` does (`rehearse_timing.rs`): each sample must be a
+//! modelled `fault-world` sample that never yields a percentile, and the
+//! release lineage must match the scenario's [`want`] entry (outcome,
+//! COMPLETE/INCOMPLETE breakdown, attempt classification, recovery time and
+//! the original decision kept across resumes). `--keep` retains each final
+//! world under `OUT/worlds/<scenario>` for `release timings --ledger`.
 
 use super::error::Stop;
 use super::forge_dir::{self, Dir, Fault, Store};
@@ -16,8 +24,16 @@ use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::Instant;
 
+#[path = "rehearse_timing.rs"]
+pub mod timing;
+pub use timing::Summary as TimingSummary;
+
 pub const VERSION: &str = "v0.15.0";
 pub const LINUX_HOST: &str = "build@kvm1";
+/// Modelled preparation time between the decision and the first invocation.
+pub const DECISION_LEAD_MINUTES: i64 = 3;
+/// Modelled operator delay before each resumed invocation.
+pub const RESUME_DELAY_MINUTES: i64 = 2;
 const PLAN: &str = include_str!("../../tests/release_contract/fixtures/release-plan.json");
 // Explicit optional-SBX scenarios retain all qualification/cleanup refusals.
 const PLAN_WITH_SBX: &str =
@@ -1125,6 +1141,72 @@ pub fn scenarios() -> Vec<Scenario> {
                 e
             },
         },
+        Scenario {
+            // A blocked Apple container service: the required Apple check
+            // cannot pass, so nothing is sealed and no finish is timed.
+            name: "apple-service-blocked",
+            setup: |s| {
+                let n = s.script.native.get_mut("native.macos-arm64-apple").unwrap();
+                n.outcome = Some("blocked".into());
+                n.reason_code = Some("apple-container-unavailable".into());
+            },
+            calls: vec![call(Some("native-blocked"))],
+            check: |w, s| {
+                let mut e = Vec::new();
+                expect(&mut e, !published(s), "published without the Apple check");
+                expect(
+                    &mut e,
+                    !w.join(format!("state/{VERSION}/evidence/receipt.json"))
+                        .exists(),
+                    "receipt without the Apple check",
+                );
+                e
+            },
+        },
+        Scenario {
+            // The driver dies after an upload is committed; before the resume
+            // another actor rewrites that draft asset. The readback sees other
+            // bytes, the seal stops and nothing is frozen or published.
+            name: "seal-readback-conflict",
+            setup: |s| {
+                s.faults
+                    .push(fault("upload_asset", 2, "crash-after-commit"))
+            },
+            calls: vec![
+                call(Some("killed")),
+                Call {
+                    before: |w| {
+                        Dir {
+                            path: w.to_path_buf(),
+                        }
+                        .with(|s| {
+                            if let Some(a) = s
+                                .releases
+                                .iter_mut()
+                                .filter(|r| r.tag == VERSION && r.draft)
+                                .flat_map(|r| r.assets.iter_mut())
+                                .find(|a| a.state == "uploaded")
+                            {
+                                a.digest = Some("f".repeat(64));
+                            }
+                        });
+                    },
+                    opts: plain,
+                    expect: Some("upload-conflict"),
+                },
+            ],
+            check: |w, s| {
+                let mut e = Vec::new();
+                expect(&mut e, !published(s), "published over a readback conflict");
+                expect(
+                    &mut e,
+                    !w.join(format!("state/{VERSION}/evidence/receipt.json"))
+                        .exists(),
+                    "receipt over a readback conflict",
+                );
+                e
+            },
+        },
     ];
     scenarios.extend(super::runtime_smoke::rehearsal::scenarios());
     scenarios
@@ -1254,6 +1336,8 @@ pub struct Outcome {
     pub recovery_wall_ms: f64,
     pub recovery_modelled_minutes: Option<f64>,
     pub stops: Vec<Value>,
+    /// What `release timings` sees over this run's state root.
+    pub timing: TimingSummary,
 }
 
 fn tagged_fingerprint(s: &Store) -> Value {
@@ -1303,7 +1387,13 @@ pub fn run_one(sc: &Scenario, world: &Path, seed: Option<u64>) -> Outcome {
     let mut stops = Vec::new();
     let mut recovery_wall_ms = 0.0;
     let mut expected_tag: Option<Value> = None;
+    let mut first_call_ms = 0u64;
     for (i, c) in sc.calls.iter().enumerate() {
+        if i > 0 {
+            // Modelled operator reaction before each resume: the pause must
+            // appear as recovery time and inside decision-to-verified.
+            dir.with(|s| s.clock += chrono::Duration::minutes(RESUME_DELAY_MINUTES));
+        }
         (c.before)(world);
         // A scenario's own hook may damage the published tag or assets (an
         // external actor); the invariant is that the *driver* never does.
@@ -1315,6 +1405,9 @@ pub fn run_one(sc: &Scenario, world: &Path, seed: Option<u64>) -> Outcome {
         }
         let mut opts = Options {
             linux_host: Some(LINUX_HOST.into()),
+            // The operator's DECIDED_AT, given once: resumes must keep it from
+            // the journal and ledger rather than restart the timing clock.
+            decided_at: (i == 0).then(|| start - chrono::Duration::minutes(DECISION_LEAD_MINUTES)),
             ..Default::default()
         };
         (c.opts)(&mut opts);
@@ -1323,6 +1416,10 @@ pub fn run_one(sc: &Scenario, world: &Path, seed: Option<u64>) -> Outcome {
         let result =
             StateRoot::new(world.join("state")).and_then(|root| run::run(&w, &root, &opts));
         let call_wall = call_start.elapsed().as_secs_f64() * 1000.0;
+        if i == 0 {
+            first_call_ms = (dir.load().clock - start).num_milliseconds().max(0) as u64
+                + (DECISION_LEAD_MINUTES * 60_000) as u64;
+        }
         if i > 0 && sc.calls[..i].iter().any(|prior| prior.expect.is_some()) {
             recovery_wall_ms += call_wall;
         }
@@ -1392,6 +1489,21 @@ pub fn run_one(sc: &Scenario, world: &Path, seed: Option<u64>) -> Outcome {
         None
     };
     failures.extend((sc.check)(world, &store));
+    let timing = timing::summarize(&world.join("state"));
+    failures.extend(timing::universal(&timing));
+    // Ad-hoc scenarios (focused tests) assert their own timing; the
+    // rehearse command requires an entry for every registered one.
+    if let Some(w) = want(sc.name) {
+        let lead_ms = (DECISION_LEAD_MINUTES * 60_000) as u64;
+        let run = timing::Run {
+            resumes: sc.calls.len().saturating_sub(1),
+            lead_ms,
+            delay_ms: (RESUME_DELAY_MINUTES * 60_000) as u64,
+            elapsed_ms: (store.clock - start).num_milliseconds().max(0) as u64 + lead_ms,
+            first_call_ms,
+        };
+        failures.extend(timing::check(&timing, &w, &run));
+    }
     Outcome {
         failures,
         codes,
@@ -1402,6 +1514,7 @@ pub fn run_one(sc: &Scenario, world: &Path, seed: Option<u64>) -> Outcome {
         recovery_wall_ms,
         recovery_modelled_minutes,
         stops,
+        timing,
     }
 }
 
@@ -1434,6 +1547,14 @@ pub fn run(args: &[String]) -> anyhow::Result<std::process::ExitCode> {
     }
     std::fs::create_dir_all(&out)?;
     let work = tempfile::Builder::new().prefix("work-").tempdir_in(&out)?;
+    // `--keep` retains each scenario's final world (state root and timing
+    // ledgers) under OUT/worlds/<scenario> for `release timings --ledger`.
+    let keep = args.iter().any(|a| a == "--keep");
+    let worlds = out.join("worlds");
+    if keep {
+        let _ = std::fs::remove_dir_all(&worlds);
+        std::fs::create_dir_all(&worlds)?;
+    }
     let mut report = Vec::new();
     let mut md = String::from(
         "# Release rehearsal (layer 1, fault-injected, measured overhead and modelled time)\n\n",
@@ -1450,11 +1571,18 @@ pub fn run(args: &[String]) -> anyhow::Result<std::process::ExitCode> {
         let mut recovery_wall_ms = Vec::new();
         let mut recovery_modelled_minutes = Vec::new();
         let mut failures = Vec::new();
+        if want(sc.name).is_none() {
+            failures.push(format!("no timing expectation for scenario {}", sc.name));
+        }
         let mut first: Option<Outcome> = None;
         for i in 0..repeat {
             let o = run_one(
                 sc,
-                &work.path().join(sc.name),
+                &if keep {
+                    worlds.join(sc.name)
+                } else {
+                    work.path().join(sc.name)
+                },
                 Some(0x9e37_79b9 + i as u64 * 7919),
             );
             minutes.push(o.minutes);
@@ -1513,7 +1641,8 @@ pub fn run(args: &[String]) -> anyhow::Result<std::process::ExitCode> {
             "orchestration_wall_ms": {"samples": wall_ms, "p50": nearest_rank(&wall_ms, 0.5), "p95": nearest_rank(&wall_ms, 0.95)},
             "recovery_wall_ms": {"samples": recovery_wall_ms, "p50": nearest_rank(&recovery_wall_ms, 0.5), "p95": nearest_rank(&recovery_wall_ms, 0.95)},
             "recovery_modelled_minutes": if recovery_modelled_minutes.is_empty() { Value::Null } else { json!({"samples": recovery_modelled_minutes, "p50": nearest_rank(&recovery_modelled_minutes, 0.5), "p95": nearest_rank(&recovery_modelled_minutes, 0.95)}) },
-            "modelled_minutes": {"samples": minutes, "p50": nearest_rank(&minutes, 0.5), "p95": nearest_rank(&minutes, 0.95)}}));
+            "modelled_minutes": {"samples": minutes, "p50": nearest_rank(&minutes, 0.5), "p95": nearest_rank(&minutes, 0.95)},
+            "timing": first.timing.to_json()}));
     }
     let doc = json!({"schema": 1, "kind": "mixed", "orchestration_wall": "measured-monotonic", "virtual_clock": "modelled", "percentile": "nearest-rank ceil(p*N)", "scenarios": report});
     std::fs::write(out.join("report.json"), serde_json::to_vec_pretty(&doc)?)?;
@@ -1525,4 +1654,130 @@ pub fn run(args: &[String]) -> anyhow::Result<std::process::ExitCode> {
     } else {
         std::process::ExitCode::from(1)
     })
+}
+
+/// The timing outcome each scenario must produce (WI 0097). Every scenario,
+/// including the runtime-owned ones, must be listed: an unlisted scenario
+/// fails rather than passing without a timing assertion.
+///
+/// `complete` / `incomplete` is the validator's breakdown verdict; it never
+/// changes the release result. A killed invocation always leaves the
+/// breakdown incomplete; a stop with a code followed by a resume can stay
+/// complete when every edge was recorded (a lost response is an explicit
+/// `unknown` span closed by the later reconciliation).
+pub fn want(name: &str) -> Option<timing::Want> {
+    use timing::Resume::{HistoryLost, Killed, Reverified, Stopped, Superseded};
+    use timing::Want;
+    const NONE: timing::Resume = timing::Resume::None;
+    let w = Want::new;
+    Some(match name {
+        // Clean paths: COMPLETE critical path over the whole inventory.
+        "clean" | "experimental-sbx-does-not-gate-release" | "verify-retry" => Want::complete(6),
+        "runtime-sbx-mac-only-with-saved-linux-host" => Want::complete(5),
+        // Duplicate/reused hosted checkpoints and in-process automatic
+        // recovery (failed-only CI rerun, transport retry, lost tag
+        // response): still one complete invocation.
+        "clean-reuse" | "transient-ci" | "transport-step-retry" | "tag-response-lost" => {
+            Want::complete(6)
+        }
+        // A lost dispatch response leaves that dispatch edge unknown.
+        "dispatch-response-lost" => w("verified", "incomplete", NONE),
+        // Lost upload responses: two stopped invocations, then the seal
+        // reconciles the committed upload; recovery covers both pauses.
+        "upload-partial" => Want {
+            resume: Stopped,
+            ..Want::complete(6)
+        },
+        "publish-retry" | "main-moved" | "controller-checkout-changed" => {
+            w("verified", "complete", Stopped)
+        }
+        // Finished, then re-verified on a later call: the first receipt is
+        // the finish; a later failure never removes it.
+        "receipt-lost" | "public-assets-lost" | "tag-annotation-lost" => {
+            w("verified", "complete", Reverified)
+        }
+        // Host loss: blocked mid-run, resumed to a verified release.
+        "host-lost-midway" | "runtime-sbx-linux-blocked" => w("verified", "incomplete", Stopped),
+        "host-unreachable-preflight" | "runtime-sbx-linux-preflight-blocked" => {
+            w("blocked", "incomplete", NONE)
+        }
+        // Killed invocations resumed to verification.
+        "native-interrupted"
+        | "killed-before-claim"
+        | "interrupted-collect"
+        | "hosted-evidence-lost"
+        | "runtime-smokes-pass-and-resume"
+        | "runtime-sbx-interrupted"
+        | "runtime-sbx-selection-omit-complete"
+        | "sbx-interrupted"
+        // Changed SBX identity requalified after a kill.
+        | "sbx-qualification-changed-on-resume"
+        | "runtime-sbx-cli-changed" => w("verified", "incomplete", Killed),
+        "runtime-sbx-supersede-interrupted" | "runtime-native-supersede-interrupted" => {
+            w("verified", "incomplete", Superseded)
+        }
+        "journal-lost" => w("verified", "incomplete", HistoryLost),
+        // Legacy optional-SBX fixture pins 5 kits / 7 checks, which is not
+        // the release-current-v2 inventory: never a complete sample.
+        "sbx-pass" => w("verified", "incomplete", NONE),
+        // Blocked Apple/Docker/SBX services and failed hosted starts.
+        "apple-service-blocked"
+        | "runtime-docker-blocked"
+        | "sbx-prerequisite-blocked"
+        | "sbx-kit-blocked"
+        | "build-startup-failure" => w("blocked", "incomplete", NONE),
+        // Policy/confirmation refusals after a complete prefix.
+        "main-moved-policy" | "main-conflict" | "merge-absorbs-policy" => {
+            w("blocked", "complete", Stopped)
+        }
+        "runtime-sbx-selection-drop-unfinished" => w("blocked", "incomplete", Stopped),
+        // Killed, then the resume refuses: changed selection, expired
+        // evidence, lost hosted proof, seal/readback conflict.
+        "runtime-sbx-selection-substitution"
+        | "runtime-sbx-selection-add"
+        | "hosted-evidence-unrecoverable"
+        | "expired-journal-lost"
+        | "expired-after-tag"
+        | "seal-readback-conflict" => w("blocked", "incomplete", Killed),
+        // Asset/kit provenance mismatch, duplicate results and tampering
+        // found on resume after a kill.
+        "runtime-native-duplicate-test"
+        | "runtime-native-stale-kit"
+        | "runtime-native-stale-asset"
+        | "runtime-sbx-duplicate-step"
+        | "runtime-sbx-stale-asset"
+        | "runtime-sbx-packet-tampered-before-seal"
+        | "runtime-sbx-tampered"
+        | "runtime-docker-tampered"
+        | "sbx-evidence-tampered"
+        | "sbx-retained-proof-tampered-on-requalification" => w("failed", "incomplete", Killed),
+        // Failures in a single invocation.
+        "sbx-qualification-changed-before-seal"
+        | "missing-native-test"
+        | "runtime-apple-missing-test"
+        | "runtime-sbx-cleanup-failure"
+        | "runtime-sbx-missing-step" => w("failed", "incomplete", NONE),
+        "verify-mismatch" | "missing-build-record" => w("failed", "complete", NONE),
+        // Failures that persist across a resume.
+        "sbx-product-failed" | "native-failed" | "runtime-sbx-failed-task" | "runtime-sbx-timeout" => {
+            w("failed", "incomplete", Stopped)
+        }
+        "product-ci" | "tag-elsewhere" => w("failed", "complete", Stopped),
+        // A second controller is refused before it holds any state.
+        "second-owner" => w(timing::REFUSED, "incomplete", NONE),
+        _ => return None,
+    })
+}
+
+#[cfg(test)]
+mod timing_registry_tests {
+    #[test]
+    fn every_registered_scenario_has_a_timing_expectation() {
+        let missing: Vec<_> = super::scenarios()
+            .iter()
+            .map(|s| s.name)
+            .filter(|n| super::want(n).is_none())
+            .collect();
+        assert!(missing.is_empty(), "no timing expectation: {missing:?}");
+    }
 }

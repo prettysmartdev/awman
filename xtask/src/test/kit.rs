@@ -333,6 +333,11 @@ pub(super) fn run(args: &[String]) -> Result<ExitCode> {
         std::iter::once("kit-run".to_string()).chain(args.iter().cloned()),
     )?;
     std::fs::create_dir_all(&a.out)?;
+    let timing = crate::release::runtime_smoke::timing::Trace::new(
+        a.out.join("timing.json"),
+        Default::default(),
+        crate::release::timing::Source::HostReported,
+    );
     let started = chrono::Utc::now();
     let mut result = serde_json::json!({"schema":1,"native_id":null,"commit":null,"tree":null,"artifact_sha256":a.artifact_sha256,"kit_sha256":null,"outcome":"blocked","reason":null,"reason_code":"kit-corrupt","tests":[],"host":{"os":std::env::consts::OS,"arch":std::env::consts::ARCH,"os_build":null},"started":started,"finished":null});
     let mut runtime_service: Option<RuntimeService> = None;
@@ -340,6 +345,21 @@ pub(super) fn run(args: &[String]) -> Result<ExitCode> {
     let checked = (|| -> Result<()> {
         let root = a.kit.canonicalize()?;
         let kit: Kit = serde_json::from_slice(&std::fs::read(root.join("kit.json"))?)?;
+        let binding = crate::release::timing::Binding {
+            check_id: Some(kit.native_id.clone()),
+            commit: Some(kit.commit.clone()),
+            tree: Some(kit.tree.clone()),
+            manifest_sha256: Some(kit.manifest_sha256.clone()),
+            plan_sha256: Some(kit.plan_sha256.clone()),
+            policy_sha256: Some(kit.policy_sha256.clone()),
+            asset_sha256: Some(a.artifact_sha256.clone()),
+            kit_metadata_sha256: Some(digest::sha256_file(&root.join("kit.json"))?),
+            ..Default::default()
+        };
+        timing.binding(binding.clone());
+        if crate::release::util::write_json(&a.out.join("timing-binding.json"), &binding).is_err() {
+            eprintln!("runtime helper timing binding INCOMPLETE");
+        }
         sbx_check |= kit.native_id == crate::manifest::release_policy::SBX_NATIVE;
         ensure!(
             a.native.as_ref().is_none_or(|id| id == &kit.native_id),
@@ -508,6 +528,14 @@ pub(super) fn run(args: &[String]) -> Result<ExitCode> {
                 && String::from_utf8_lossy(&version.stdout).contains(&kit.nextest_version),
             "kit-corrupt: runner version mismatch"
         );
+        timing.push(
+            crate::release::timing::EventInput::instant("native", "check.start")
+                .datum("fixture_state", "unknown")
+                .datum("image_state", "unknown")
+                .datum("template_state", "unknown")
+                .datum("state_source", "not-observed")
+                .datum("kit_deadline_seconds", kit.budget_seconds),
+        );
         let qualification = if sbx_check {
             Some(crate::release::sbx::probe()?)
         } else {
@@ -621,6 +649,7 @@ pub(super) fn run(args: &[String]) -> Result<ExitCode> {
             ensure!(got == kit.tests, "kit-corrupt: JUnit inventory differs");
             Ok((status, records))
         })();
+        let cleanup_span = timing.span("check.cleanup", "kit-reconciliation-and-process-sweep");
         let cleaned = if sbx_check {
             crate::release::sbx::cleanup(&a.out, &a.tmproot)
         } else {
@@ -634,6 +663,7 @@ pub(super) fn run(args: &[String]) -> Result<ExitCode> {
         let swept = isolation.finish();
         enforce_cleanup(cleaned, swept)?;
         enforce_cleanup(runtime_cleaned, Ok(()))?;
+        cleanup_span.finish(crate::release::timing::Outcome::Succeeded);
         if let Some(service) = &runtime_service {
             ensure!(
                 result["service"]["cli_sha256"] == digest::sha256_file(&service.cli)?,
@@ -703,6 +733,25 @@ pub(super) fn run(args: &[String]) -> Result<ExitCode> {
     result["host"]["os_build"] =
         serde_json::json!(os.map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()));
     result["finished"] = serde_json::json!(chrono::Utc::now());
+    timing.helpers(&a.out);
+    timing.metadata(serde_json::Map::from_iter([
+        (
+            "host_identity_sha256".into(),
+            result["host"]["hostname_sha256"].clone(),
+        ),
+        (
+            "host_label".into(),
+            serde_json::json!(if result["native_id"]
+                .as_str()
+                .is_some_and(|id| id.contains("macos"))
+            {
+                "release-mac"
+            } else {
+                "release-linux"
+            }),
+        ),
+    ]));
+    timing.finish(code == 0);
     let path = a.out.join("result.json");
     let tmp = a.out.join("result.json.tmp");
     let mut options = std::fs::OpenOptions::new();

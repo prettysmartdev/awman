@@ -149,6 +149,211 @@ pub struct Run {
     pub materialized: bool,
     #[serde(default)]
     pub artifacts: Vec<u64>,
+    /// Immutable previous attempt evidence survives failed-job reruns/resume.
+    #[serde(default)]
+    pub timing_history: BTreeMap<u32, Vec<JobTiming>>,
+}
+
+fn modelled_job_id(run_id: u64, attempt: u32, index: usize) -> u64 {
+    run_id * 10 + u64::from(attempt.saturating_sub(1)) * 1_000_000_000 + index as u64
+}
+
+fn modelled_jobs(run: &Run) -> Vec<JobTiming> {
+    if run.fail.as_deref() == Some("startup") {
+        return vec![];
+    }
+    let ci = run.info.workflow == "ci.yml";
+    let asset = run.inputs.get("asset").map(String::as_str).unwrap_or("");
+    let runner = match asset {
+        "awman-macos-arm64" => "macos-15",
+        "awman-windows-amd64.exe" => "windows-2025",
+        "awman-linux-arm64" => "ubuntu-24.04-arm",
+        _ => "ubuntu-22.04",
+    };
+    let doc: serde_yaml::Value =
+        serde_yaml::from_str(include_str!("../../../.github/workflows/release.yml"))
+            .expect("generated release workflow");
+    let start = run.attempt_started + chrono::Duration::seconds(run.queue_s as i64);
+    let total_ms = run.run_s as i64 * 1000;
+    let mut jobs = Vec::new();
+    for (i, role) in ["produce", "validate"].iter().enumerate() {
+        // Scripted failures occur in validate (or the CI gate). Rerun only
+        // failed jobs, preserving the original produce/test job in history.
+        // The attempt inventory still lists it, carried over with its own
+        // (earlier) attempt number and no new execution.
+        if run.info.attempt > 1 && i == 0 {
+            let original = run.timing_history.get(&1).and_then(|h| h.first().cloned());
+            jobs.push(original.unwrap_or_else(|| JobTiming {
+                id: modelled_job_id(run.info.id, 1, 0),
+                run_id: run.info.id,
+                run_attempt: 1,
+                name: if ci {
+                    "test (linux-x64-default)".into()
+                } else {
+                    format!("Produce {asset}")
+                },
+                status: "completed".into(),
+                conclusion: Some("success".into()),
+                created_at: None,
+                started_at: None,
+                completed_at: Some(run.attempt_started),
+                runner_id: None,
+                runner_name: None,
+                labels: vec![runner.into()],
+                runner_group_name: None,
+                steps: vec![],
+            }));
+            continue;
+        }
+        let begin = start
+            + chrono::Duration::milliseconds(if i == 0 || run.info.attempt > 1 {
+                0
+            } else {
+                total_ms * 65 / 100
+            });
+        let finish = start
+            + chrono::Duration::milliseconds(if i == 0 {
+                total_ms * 60 / 100
+            } else {
+                total_ms
+            });
+        let failed = i == 1 && run.fail.is_some();
+        let steps: Vec<(String, bool)> = if ci {
+            vec![
+                ("Set up job".into(), false),
+                (
+                    if i == 0 { "Run tests" } else { "Verify gate" }.into(),
+                    false,
+                ),
+                ("Complete job".into(), false),
+            ]
+        } else {
+            let mut rows = vec![("Set up job".into(), false)];
+            for step in doc["jobs"][*role]["steps"]
+                .as_sequence()
+                .into_iter()
+                .flatten()
+            {
+                let name = step["name"]
+                    .as_str()
+                    .map(str::to_string)
+                    .unwrap_or_else(|| {
+                        format!("Run {}", step["uses"].as_str().unwrap_or("unknown"))
+                    });
+                let condition = step["if"].as_str().unwrap_or("");
+                let mut skipped = false;
+                for selected in ["awman-macos-arm64", "awman-linux-amd64"] {
+                    if condition.contains(selected) && selected != asset {
+                        skipped = true;
+                    }
+                }
+                if (name.contains("native kit")
+                    || name.starts_with("Native ")
+                    || name.starts_with("Test-runner install for")
+                    || name.starts_with("Pack native kit"))
+                    && !matches!(asset, "awman-macos-arm64" | "awman-linux-amd64")
+                {
+                    skipped = true;
+                }
+                rows.push((name, skipped));
+            }
+            rows.push(("Complete job".into(), false));
+            rows
+        };
+        let count = steps.iter().filter(|(_, skipped)| !skipped).count().max(1) as i64;
+        let mut index = 0;
+        let steps = steps
+            .into_iter()
+            .enumerate()
+            .map(|(n, (name, skipped))| {
+                let from = begin
+                    + chrono::Duration::milliseconds(
+                        (finish - begin).num_milliseconds() * index / count,
+                    );
+                if !skipped {
+                    index += 1;
+                }
+                let to = begin
+                    + chrono::Duration::milliseconds(
+                        (finish - begin).num_milliseconds() * index / count,
+                    );
+                let failure_step = if ci {
+                    name == "Verify gate"
+                } else if run.fail.as_deref() == Some("transport") {
+                    name == "Validated release asset"
+                } else {
+                    name == "Exact-asset smoke, entrypoints and access-reduction suites"
+                };
+                StepTiming {
+                    number: n as u32 + 1,
+                    name,
+                    status: "completed".into(),
+                    conclusion: Some(
+                        if skipped {
+                            "skipped"
+                        } else if failed && failure_step {
+                            "failure"
+                        } else {
+                            "success"
+                        }
+                        .into(),
+                    ),
+                    started_at: (!skipped).then_some(from),
+                    completed_at: (!skipped).then_some(to),
+                }
+            })
+            .collect();
+        jobs.push(JobTiming {
+            id: modelled_job_id(run.info.id, run.info.attempt, i),
+            run_id: run.info.id,
+            run_attempt: run.info.attempt,
+            name: if ci {
+                if i == 0 {
+                    "test (linux-x64-default)"
+                } else {
+                    "gate"
+                }
+                .into()
+            } else {
+                format!("{} {asset}", if i == 0 { "Produce" } else { "Validate" })
+            },
+            status: "completed".into(),
+            conclusion: Some(if failed { "failure" } else { "success" }.into()),
+            created_at: Some(if i == 1 && run.info.attempt == 1 {
+                start + chrono::Duration::milliseconds(total_ms * 60 / 100)
+            } else {
+                run.attempt_started
+            }),
+            started_at: Some(begin),
+            completed_at: Some(finish),
+            runner_id: Some(100 + i as u64),
+            runner_name: Some(format!("Hosted Agent {i}")),
+            labels: vec![runner.into()],
+            runner_group_name: Some("GitHub Actions".into()),
+            steps,
+        });
+    }
+    if ci {
+        // A successful real CI run reports unselected matrix cells and
+        // disabled jobs as skipped, with no steps and unordered clocks.
+        jobs.push(JobTiming {
+            id: modelled_job_id(run.info.id, run.info.attempt, 2),
+            run_id: run.info.id,
+            run_attempt: run.info.attempt,
+            name: "lint".into(),
+            status: "completed".into(),
+            conclusion: Some("skipped".into()),
+            created_at: Some(run.attempt_started),
+            started_at: Some(run.attempt_started + chrono::Duration::seconds(1)),
+            completed_at: Some(run.attempt_started),
+            runner_id: None,
+            runner_name: None,
+            labels: vec![],
+            runner_group_name: None,
+            steps: vec![],
+        });
+    }
+    jobs
 }
 
 impl Default for RunInfo {
@@ -760,6 +965,7 @@ impl Forge for DirForge {
                     fail: script.fail.get(&1).cloned(),
                     materialized: false,
                     artifacts: vec![],
+                    timing_history: BTreeMap::new(),
                 });
                 Ok(())
             })
@@ -810,7 +1016,7 @@ impl Forge for DirForge {
             .into_iter()
             .enumerate()
             .map(|(i, name)| JobInfo {
-                id: id * 10 + i as u64,
+                id: modelled_job_id(id, run.info.attempt, i),
                 name: name.into(),
                 status: run.info.status.clone(),
                 conclusion: run.info.conclusion.clone(),
@@ -852,7 +1058,7 @@ impl Forge for DirForge {
                             && r.fail.is_some()
                             && i == names.len() - 1;
                         JobInfo {
-                            id: run_id * 10 + i as u64,
+                            id: modelled_job_id(run_id, r.info.attempt, i),
                             name: n.to_string(),
                             status: r.info.status.clone(),
                             conclusion: if r.info.status != "completed" {
@@ -887,12 +1093,33 @@ impl Forge for DirForge {
         })
     }
 
+    fn job_timings(&self, run_id: u64, run_attempt: u32) -> anyhow::Result<Vec<JobTiming>> {
+        // Read-only telemetry is outside fault/call accounting, just like
+        // progress_snapshot. It never advances the scripted release world.
+        let state = self.dir.load();
+        let run = state
+            .runs
+            .iter()
+            .find(|r| r.info.id == run_id)
+            .ok_or_else(|| anyhow::anyhow!("run timing unavailable"))?;
+        if run_attempt == run.info.attempt {
+            anyhow::ensure!(run.info.completed(), "run timing not terminal");
+            Ok(modelled_jobs(run))
+        } else {
+            run.timing_history
+                .get(&run_attempt)
+                .cloned()
+                .ok_or_else(|| anyhow::anyhow!("prior attempt timing unavailable"))
+        }
+    }
+
     fn rerun_failed(&self, run_id: u64) -> Step {
         around(&self.dir, "rerun_failed", || {
             self.dir.with(|s| {
                 let now = s.clock;
                 let script = s.script.clone();
                 if let Some(r) = s.runs.iter_mut().find(|r| r.info.id == run_id) {
+                    r.timing_history.insert(r.info.attempt, modelled_jobs(r));
                     r.info.attempt += 1;
                     r.attempt_started = now;
                     let sc = if r.info.workflow == "ci.yml" {
@@ -1347,6 +1574,9 @@ pub struct ScriptPrompt {
 }
 
 impl Prompt for ScriptPrompt {
+    fn mode(&self) -> &'static str {
+        "scripted"
+    }
     fn confirm(&self, summary: &str) -> bool {
         std::fs::write(self.dir.path.join("last-summary.txt"), summary).ok();
         self.dir.with(|s| {
@@ -1630,6 +1860,7 @@ impl NativeHost for FakeHost {
             super::runtime_smoke::fake::native(job, &mut body)?;
         }
         let result = job.out_dir.join("result.json");
+        super::runtime_smoke::timing::modelled_native(job, world.clock.now(), outcome == "passed");
         std::fs::write(&result, serde_json::to_vec_pretty(&body).unwrap())
             .map_err(|e| Stop::new("state-corrupt", e.to_string()))?;
         std::fs::write(job.out_dir.join("exit"), exit.to_string())
@@ -1801,5 +2032,79 @@ impl Store {
                     ..Default::default()
                 });
         }
+    }
+}
+
+#[cfg(test)]
+mod timing_tests {
+    use super::*;
+
+    #[test]
+    fn fake_jobs_include_real_step_names_for_both_kits_and_keep_reruns_distinct() {
+        let start: DateTime<Utc> = "2026-11-28T12:00:00Z".parse().unwrap();
+        let mut run = Run {
+            info: RunInfo {
+                id: 9,
+                attempt: 1,
+                workflow: "release.yml".into(),
+                status: "completed".into(),
+                conclusion: Some("failure".into()),
+                ..Default::default()
+            },
+            inputs: BTreeMap::from([("asset".into(), "awman-linux-amd64".into())]),
+            attempt_started: start,
+            queue_s: 10,
+            run_s: 200,
+            fail: Some("transport".into()),
+            ..Default::default()
+        };
+        let previous = modelled_jobs(&run);
+        assert_eq!(previous.len(), 2);
+        let names = previous[0]
+            .steps
+            .iter()
+            .filter(|s| s.conclusion.as_deref() != Some("skipped"))
+            .map(|s| s.name.as_str())
+            .collect::<Vec<_>>();
+        for required in [
+            "Native kit payload fetch",
+            "Native kit payload verify",
+            "Native kit test-runner install",
+            "Native test kit (selected artifact target only)",
+            "Attest the native kit",
+            "Checkpoint the native kit",
+            "Test-runner install for native.linux-x64-docker",
+            "Native test kit native.linux-x64-docker",
+            "Attest native kit native.linux-x64-docker",
+            "Checkpoint native kit native.linux-x64-docker",
+        ] {
+            assert!(names.contains(&required), "missing {required}");
+        }
+        assert!(!names.contains(&"Native test kit native.macos-arm64-apple"));
+        assert!(previous[0].completed_at <= previous[1].started_at);
+        assert!(previous
+            .iter()
+            .flat_map(|j| &j.steps)
+            .all(|s| s.started_at <= s.completed_at));
+        run.timing_history.insert(1, previous.clone());
+        run.info.attempt = 2;
+        run.attempt_started = start + chrono::Duration::seconds(300);
+        run.fail = None;
+        let retry = modelled_jobs(&run);
+        // Validate re-ran; produce is listed but carried over from attempt 1.
+        assert_eq!(retry.len(), 2);
+        assert_eq!(retry[0], previous[0]);
+        assert_eq!(retry[1].run_attempt, 2);
+        assert_ne!(retry[1].id, previous[1].id);
+        assert_eq!(run.timing_history[&1], previous);
+        assert_eq!(retry[1].conclusion.as_deref(), Some("success"));
+        run.info.attempt = 1;
+        run.inputs
+            .insert("asset".into(), "awman-macos-arm64".into());
+        assert!(modelled_jobs(&run)[0]
+            .steps
+            .iter()
+            .any(|s| s.name == "Native test kit native.macos-arm64-apple"
+                && s.conclusion.as_deref() == Some("success")));
     }
 }
