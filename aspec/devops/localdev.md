@@ -198,9 +198,9 @@ to a pin is a manifest change reviewed together with its digest.
 ### Web gate
 
 `make test-web` runs the web and edge checks, builds the daemon, and runs the
-Playwright acceptance suite in Chromium and Firefox. It requires Node.js 22.13
+Playwright acceptance suite in Chromium and Firefox. It requires Node.js 22.22.2
 or later and npm, in addition to Rust. `Dockerfile.dev` includes a pinned Node
-22 release and Playwright 1.58.2 with both browsers and their system libraries.
+22 release and Playwright 1.65.1 with both browsers and their system libraries.
 These tools live in the image rather than a temporary agent home, so teardown
 shells have the same prerequisites. Keep the image's Playwright version aligned
 with `web/e2e/package.json` and rebuild the development image after changing it.

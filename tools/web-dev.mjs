@@ -46,7 +46,7 @@ if (tailnetRelay) console.log(`Web app: http://${ip}:3000 (tailnet)`);
 const env = { ...process.env, NEXT_TELEMETRY_DISABLED: '1' };
 if (tailnetRelay) env.WEB_DEV_TAILNET_IP = ip;
 // Load Next through Node: the installed .bin/next launcher may lack execute permission.
-const child = spawn(process.execPath, [next, 'dev', '--hostname', '127.0.0.1', '--port', '3000'], { cwd: webDir, stdio: 'inherit', env });
+const child = spawn(process.execPath, [next, 'dev', '--webpack', '--hostname', '127.0.0.1', '--port', '3000'], { cwd: webDir, stdio: 'inherit', env });
 const stop = signal => { child.kill(signal); localRelay?.close(); tailnetRelay?.close(); };
 process.on('SIGINT', () => stop('SIGINT'));
 process.on('SIGTERM', () => stop('SIGTERM'));

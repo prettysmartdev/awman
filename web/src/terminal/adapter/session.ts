@@ -23,6 +23,8 @@ import { DomRenderer, readViewport, viewportLinks, type RowModel } from './rende
 /** Bytes buffered while the WASM core loads; a later snapshot supersedes them. */
 export const MAX_PENDING_BYTES = 8 * 1024 * 1024;
 const MAX_DRAIN = 256;
+/** A theme change is the host's doing: never queue the mode 2031 report for it. */
+const QUIET_THEME = { quiet: true } as const;
 
 export interface SessionCallbacks {
   onTitle?(title: string): void;
@@ -94,7 +96,7 @@ export class TerminalSession {
       .then(core => {
         if (this.disposed) return core.dispose?.();
         this.core = core;
-        core.setThemeColors?.(this.theme);
+        core.setThemeColors?.(this.theme, QUIET_THEME);
         const queued = this.pending;
         this.pending = [];
         this.pendingBytes = 0;
@@ -179,7 +181,7 @@ export class TerminalSession {
         this.size = { cols: item.cols, rows: item.rows };
         core.init(item.cols, item.rows);
         core.setScrollbackLines?.(clampScrollback(this.options.scrollbackLines));
-        core.setThemeColors?.(this.theme);
+        core.setThemeColors?.(this.theme, QUIET_THEME);
         this.viewportOffset = 0;
         core.writeRaw(item.screen);
         this.callbacks.onChange?.();
@@ -230,7 +232,7 @@ export class TerminalSession {
 
   setTheme(theme: 'light' | 'dark'): void {
     this.theme = themeColors(theme);
-    this.core?.setThemeColors?.(this.theme);
+    this.core?.setThemeColors?.(this.theme, QUIET_THEME);
     this.requestPaint();
   }
 

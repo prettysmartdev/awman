@@ -1,6 +1,6 @@
 # Browser acceptance runner
 
-This isolated npm package pins Playwright 1.58.2, TypeScript 5.8.3 and Node
+This isolated npm package pins Playwright 1.65.1, TypeScript 7.0.2 and Node
 types. It drives the exported web app (`web/out`) and the real daemon binary; it
 does not implement or replace the web app.
 

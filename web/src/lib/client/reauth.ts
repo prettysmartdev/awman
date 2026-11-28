@@ -29,7 +29,7 @@ const EXPIRES_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
  * `awman.browser.reauth.v1 || 0x00`, then eleven `u32be(len) || utf8` strings:
  * POST, the complete path and the challenge fields in C3 order, verbatim.
  */
-export function transcript(challenge: BrowserReauthChallenge): Uint8Array {
+export function transcript(challenge: BrowserReauthChallenge): Uint8Array<ArrayBuffer> {
   const encoder = new TextEncoder();
   const parts = [
     'POST',

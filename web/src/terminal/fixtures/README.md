@@ -46,7 +46,9 @@ violations) and renders OSC 8 cells as `<a href target=_blank>`. awman uses the
 headless core plus its own renderer (`adapter/renderer.ts`: `textContent`,
 class names, CSSOM colours, no anchors).
 
-**Decision:** `@wterm/ghostty` + `@wterm/core`, pinned to exactly **0.5.10**.
+**Decision:** `@wterm/ghostty` + `@wterm/core`, pinned to exactly **0.6.1**. The
+comparison above was run on 0.5.10; `fixtures.test.ts` replays the same fixtures
+against the pinned version.
 
 ## WASM and CSP
 

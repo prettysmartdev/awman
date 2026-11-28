@@ -15,7 +15,7 @@ if ! command -v npm >/dev/null || ! command -v node >/dev/null; then
         Linux:aarch64)
             node_arch=arm64
             node_sha=2babb9eb5264860d540849f4b064a6fbdebcdc323657d9d382ce23d313fd5e09 ;;
-        *) echo 'Install Node.js >=22.13 and npm before running the web gate.' >&2; exit 1 ;;
+        *) echo 'Install Node.js >=22.22.2 and npm before running the web gate.' >&2; exit 1 ;;
     esac
     if [[ ! -x "$cache/node/bin/node" || ! -f "$cache/node/bin/npm" ]]; then
         mkdir -p "$cache"

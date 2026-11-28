@@ -58,8 +58,8 @@ describe('terminal lane policy', () => {
 
   it('pins the wterm packages exactly and does not depend on the DOM/React renderer', () => {
     const pkg = JSON.parse(readFileSync(join(WEB, 'package.json'), 'utf8')) as { dependencies: Record<string, string> };
-    expect(pkg.dependencies['@wterm/core']).toBe('0.5.10');
-    expect(pkg.dependencies['@wterm/ghostty']).toBe('0.5.10');
+    expect(pkg.dependencies['@wterm/core']).toBe('0.6.1');
+    expect(pkg.dependencies['@wterm/ghostty']).toBe('0.6.1');
     expect(pkg.dependencies['@wterm/dom']).toBeUndefined();
     expect(pkg.dependencies['@wterm/react']).toBeUndefined();
   });

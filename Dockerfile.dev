@@ -62,7 +62,7 @@ RUN case "$(dpkg --print-architecture)" in \
 # Match web/e2e/package.json. Browser binaries and their system libraries must
 # survive a fresh agent HOME, just like the compiler and Node installation.
 ENV PLAYWRIGHT_BROWSERS_PATH=/opt/ms-playwright
-RUN npm exec --yes --package=playwright@1.58.2 -- playwright install --with-deps chromium firefox \
+RUN npm exec --yes --package=playwright@1.65.1 -- playwright install --with-deps chromium firefox \
     && chmod -R a+rX /opt/ms-playwright \
     && npm cache clean --force \
     && rm -rf /var/lib/apt/lists/*
