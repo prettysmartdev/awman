@@ -182,6 +182,24 @@ cli_after=
 uname -r > "$logs/os-build"
 host=$(uname -n | sha256sum); host=${host%% *}
 : > "$logs/steps"
+: > "$logs/timings" || true
+# Host-reported UTC (1 s resolution) and boot-scoped monotonic time (10 ms).
+# Timing failures never short-circuit runtime work or owned cleanup.
+timing_clock="linux:$(cat /proc/sys/kernel/random/boot_id):$"
+timing_begin() {
+    timing_at=$(date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || true)
+    timing_ns=$(awk '{printf "%.0f", $1 * 1000000000}' /proc/uptime 2>/dev/null || true)
+}
+timing_end() {
+    timing_end_at=$(date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || true)
+    timing_end_ns=$(awk '{printf "%.0f", $1 * 1000000000}' /proc/uptime 2>/dev/null || true)
+    test -n "$timing_ns" && test -n "$timing_end_ns" || return 0
+    if test -s "$logs/timings"; then printf ',' >> "$logs/timings" || true; fi
+    printf '{"event":"%s","stage":"%s","begin_at":"%s","begin_ns":%s,"end_at":"%s","end_ns":%s,"exit":%s}' "$1" "$2" "$timing_at" "$timing_ns" "$timing_end_at" "$timing_end_ns" "$3" >> "$logs/timings" || true
+}
+
+timing_started_at=$(date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || true)
+timing_started_ns=$(awk '{printf "%.0f", $1 * 1000000000}' /proc/uptime 2>/dev/null || true)
 
 step() {
     phase=$1
@@ -189,7 +207,10 @@ step() {
     limit=$step_secs
     test "$phase" = create && limit=$create_secs
     printf 'release-sbx-linux: %s started\n' "$phase" >&2
+    timing_begin
     if timeout -k 5s "$limit" "$@" > "$logs/$phase.stdout" 2> "$logs/$phase.stderr"; then code=0; else code=$?; fi
+    case "$phase" in remove | cleanup) timing_event=check.cleanup ;; *) timing_event=check.run ;; esac
+    timing_end "$timing_event" "$phase" "$code"
     if test -s "$logs/steps"; then printf ',' >> "$logs/steps"; fi
     printf '"%s":%s' "$phase" "$code" >> "$logs/steps"
     if test "$code" -eq 0; then
@@ -204,7 +225,9 @@ call() {
     label=$1; limit=$2
     shift 2
     printf 'release-sbx-linux: %s started\n' "$label" >&2
+    timing_begin
     if timeout -k 5s "$limit" "$@" > "$logs/$label.stdout" 2> "$logs/$label.stderr"; then code=0; else code=$?; fi
+    timing_end check.cleanup "$label" "$code"
     printf 'release-sbx-linux: %s exit %s\n' "$label" "$code" >&2
     return "$code"
 }
@@ -236,7 +259,9 @@ finish() {
     printf '"cli":%s,"cli_version":"%s","cli_sha256":"%s","cli_sha256_after":"%s",' "$(b64s "$cli")" "$version" "$cli_sha" "$cli_after"
     printf '"exit":%s,"blocked":"%s","guest_round_trip":%s,"sandbox_claimed":%s,"ready_claimed":%s,"steps":{' "$result" "$blocked" "$round_trip" "$created" "$ready_ran"
     cat "$logs/steps"
-    printf '},"session":%s,"inspection":%s,"cleanup":%s,' "$(b64 "$logs/session.stdout")" "$(b64 "$logs/inspect.stdout")" "$(b64 "$logs/cleanup.stdout")"
+    printf '} ,"timing_clock":"%s","timing_started_at":"%s","timing_started_ns":%s,"timings":[' "$timing_clock" "$timing_started_at" "${timing_started_ns:-null}"
+    cat "$logs/timings" 2>/dev/null || true
+    printf '],"session":%s,"inspection":%s,"cleanup":%s,' "$(b64 "$logs/session.stdout")" "$(b64 "$logs/inspect.stdout")" "$(b64 "$logs/cleanup.stdout")"
     printf '"host_probe":%s,"guest_probe":%s,' "$(b64 "$workspace/.host-probe")" "$(b64 "$workspace/.guest-probe")"
     printf '"os_build":%s,"hostname_sha256":"%s","asset_sha256":"%s","asset_version":%s,' "$(b64 "$logs/os-build")" "$host" "$asset_now" "$(b64 "$logs/asset-version.stdout")"
     printf '"ready_sandbox":"%s","ready":{"ran":%s,"exit":%s,"error":"%s",' "$ready_sandbox" "$ready_ran" "$ready_exit" "$ready_error"
@@ -310,7 +335,9 @@ unset ANTHROPIC_API_KEY CLAUDE_CODE_OAUTH_TOKEN OPENAI_API_KEY GEMINI_API_KEY GO
 export AWMAN_HOME="$root/awman-home"
 call asset-version 20 "$root/awman" --version || true
 ready_ran=true
+timing_begin
 if (cd "$root/repo" && timeout -k 5s "$ready_secs" "$root/awman" ready --agent "$agent" --prepare-only --json > "$logs/ready.stdout" 2> "$logs/ready.stderr"); then ready_exit=0; else ready_exit=$?; fi
+timing_end check.ready prepare-only "$ready_exit"
 unset AWMAN_HOME
 test "$(digest "$root/awman")" = "$asset_now" || { ready_error=asset-changed; exit 1; }
 test "$ready_exit" -eq 0 || { ready_error=readiness; exit 1; }

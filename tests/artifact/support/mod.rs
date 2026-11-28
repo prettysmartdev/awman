@@ -3,6 +3,7 @@
 pub mod runtime_owned;
 pub mod runtime_smoke;
 pub mod session;
+mod timing;
 use awman_test_support::capability::{Offline, ReleaseArtifact};
 use awman_test_support::{Granted, Leak, OwnedCommand, TestCase, TestSandbox};
 use std::path::{Path, PathBuf};

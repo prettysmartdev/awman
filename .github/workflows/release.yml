@@ -95,17 +95,38 @@ jobs:
       - name: Build once (cache-free) and sign once
         if: ${{ steps.checkpoint.outputs.reuse_asset != 'true' }}
         run: cargo run --locked --quiet -p xtask --target-dir "$XTASK_TARGET" -- release produce --asset "$ASSET" --plan "$RUNNER_TEMP/plan.json" --out out
-      - name: Native test kit (selected artifact target only)
+      - name: Native kit payload fetch
         if: ${{ steps.checkpoint.outputs.reuse_kit != 'true' && steps.checkpoint.outputs.native != '' }}
         env:
           NATIVE: ${{ steps.checkpoint.outputs.native }}
         run: |
           triple=$(jq -r --arg asset "$ASSET" '.assets[] | select(.asset == $asset) | .triple' "$RUNNER_TEMP/plan.json")
           bash tools/msb-payloads/fetch.sh "$triple"
+      - name: Native kit payload verify
+        if: ${{ steps.checkpoint.outputs.reuse_kit != 'true' && steps.checkpoint.outputs.native != '' }}
+        env:
+          NATIVE: ${{ steps.checkpoint.outputs.native }}
+        run: |
+          triple=$(jq -r --arg asset "$ASSET" '.assets[] | select(.asset == $asset) | .triple' "$RUNNER_TEMP/plan.json")
           bash tools/msb-payloads/verify.sh "$triple"
+      - name: Native kit test-runner install
+        if: ${{ steps.checkpoint.outputs.reuse_kit != 'true' && steps.checkpoint.outputs.native != '' }}
+        env:
+          NATIVE: ${{ steps.checkpoint.outputs.native }}
+        run: |
           mkdir -p out
           cargo run --locked --quiet -p xtask --target-dir "$XTASK_TARGET" -- test install-runner
+      - name: Native test kit (selected artifact target only)
+        if: ${{ steps.checkpoint.outputs.reuse_kit != 'true' && steps.checkpoint.outputs.native != '' }}
+        env:
+          NATIVE: ${{ steps.checkpoint.outputs.native }}
+        run: |
           cargo run --locked --quiet -p xtask --target-dir "$XTASK_TARGET" -- test kit --native "$NATIVE" --commit "$COMMIT" --out "$RUNNER_TEMP/kit"
+      - name: Native kit pack
+        if: ${{ steps.checkpoint.outputs.reuse_kit != 'true' && steps.checkpoint.outputs.native != '' }}
+        env:
+          NATIVE: ${{ steps.checkpoint.outputs.native }}
+        run: |
           cargo run --locked --quiet -p xtask --target-dir "$XTASK_TARGET" -- release kit-pack --dir "$RUNNER_TEMP/kit" --out "out/native-kit-$NATIVE.tar"
       - name: Attest the shipping bytes
         if: ${{ steps.checkpoint.outputs.reuse_asset != 'true' }}
@@ -148,12 +169,18 @@ jobs:
           count=$(printf '%s' "$artifacts" | jq --arg name "native-kit-native.linux-x64-docker" '[.artifacts[] | select(.name == $name and .expired == false)] | length')
           [ "$expired" -eq 0 ] && [ "$count" -le 1 ] || { echo 'expired or ambiguous native kit checkpoint' >&2; exit 1; }
           echo "reuse=$([ "$count" -eq 1 ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
-      - name: Native test kit native.linux-x64-docker
+      - name: Test-runner install for native.linux-x64-docker
         if: ${{ inputs.asset == 'awman-linux-amd64' && steps.native_linux_x64_docker.outputs.reuse != 'true' }}
         run: |
           mkdir -p out
           cargo run --locked --quiet -p xtask --target-dir "$XTASK_TARGET" -- test install-runner
+      - name: Native test kit native.linux-x64-docker
+        if: ${{ inputs.asset == 'awman-linux-amd64' && steps.native_linux_x64_docker.outputs.reuse != 'true' }}
+        run: |
           cargo run --locked --quiet -p xtask --target-dir "$XTASK_TARGET" -- test kit --native 'native.linux-x64-docker' --commit "$COMMIT" --out "$RUNNER_TEMP/kit-native.linux-x64-docker"
+      - name: Pack native kit native.linux-x64-docker
+        if: ${{ inputs.asset == 'awman-linux-amd64' && steps.native_linux_x64_docker.outputs.reuse != 'true' }}
+        run: |
           cargo run --locked --quiet -p xtask --target-dir "$XTASK_TARGET" -- release kit-pack --dir "$RUNNER_TEMP/kit-native.linux-x64-docker" --out 'out/native-kit-native.linux-x64-docker.tar'
       - name: Attest native kit native.linux-x64-docker
         if: ${{ inputs.asset == 'awman-linux-amd64' && steps.native_linux_x64_docker.outputs.reuse != 'true' }}
@@ -179,12 +206,18 @@ jobs:
           count=$(printf '%s' "$artifacts" | jq --arg name "native-kit-native.macos-arm64-apple" '[.artifacts[] | select(.name == $name and .expired == false)] | length')
           [ "$expired" -eq 0 ] && [ "$count" -le 1 ] || { echo 'expired or ambiguous native kit checkpoint' >&2; exit 1; }
           echo "reuse=$([ "$count" -eq 1 ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
-      - name: Native test kit native.macos-arm64-apple
+      - name: Test-runner install for native.macos-arm64-apple
         if: ${{ inputs.asset == 'awman-macos-arm64' && steps.native_macos_arm64_apple.outputs.reuse != 'true' }}
         run: |
           mkdir -p out
           cargo run --locked --quiet -p xtask --target-dir "$XTASK_TARGET" -- test install-runner
+      - name: Native test kit native.macos-arm64-apple
+        if: ${{ inputs.asset == 'awman-macos-arm64' && steps.native_macos_arm64_apple.outputs.reuse != 'true' }}
+        run: |
           cargo run --locked --quiet -p xtask --target-dir "$XTASK_TARGET" -- test kit --native 'native.macos-arm64-apple' --commit "$COMMIT" --out "$RUNNER_TEMP/kit-native.macos-arm64-apple"
+      - name: Pack native kit native.macos-arm64-apple
+        if: ${{ inputs.asset == 'awman-macos-arm64' && steps.native_macos_arm64_apple.outputs.reuse != 'true' }}
+        run: |
           cargo run --locked --quiet -p xtask --target-dir "$XTASK_TARGET" -- release kit-pack --dir "$RUNNER_TEMP/kit-native.macos-arm64-apple" --out 'out/native-kit-native.macos-arm64-apple.tar'
       - name: Attest native kit native.macos-arm64-apple
         if: ${{ inputs.asset == 'awman-macos-arm64' && steps.native_macos_arm64_apple.outputs.reuse != 'true' }}
@@ -229,10 +262,12 @@ jobs:
             --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release.yml" \
             --source-digest "$COMMIT" --deny-self-hosted-runners
           chmod +x "in/$ASSET"
-      - name: Exact-asset smoke, entrypoints and access-reduction suites
+      - name: Validation test-runner install
         run: |
           cargo run --locked --quiet -p xtask --target-dir "$RUNNER_TEMP/xtask-target" -- gates release-plan > "$RUNNER_TEMP/plan.json"
           cargo run --locked --quiet -p xtask --target-dir "$RUNNER_TEMP/xtask-target" -- test install-runner
+      - name: Exact-asset smoke, entrypoints and access-reduction suites
+        run: |
           cargo run --locked --quiet -p xtask --target-dir "$RUNNER_TEMP/xtask-target" -- release smoke --asset "$ASSET" \
             --plan "$RUNNER_TEMP/plan.json" --artifact "in/$ASSET" --evidence "$RUNNER_TEMP/evidence"
       - name: Build record (bytes, commit, ABI, version, complete smoke inventory)

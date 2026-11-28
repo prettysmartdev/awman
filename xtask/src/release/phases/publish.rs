@@ -2,14 +2,23 @@
 //! 7.5, 7.13, 7.16). Landing, tagging and publishing are the only
 //! irreversible steps; each first re-reads the claim, the sealed draft,
 //! evidence validity and publication policy.
+//!
+//! Each operation and verification substep is timed into the release timing
+//! ledger. The release's timing finish is `receipt.created`, recorded only
+//! after the first receipt is written, hashed and saved in the journal.
 
-use super::seal::{expiry, load_seal};
+use super::seal::{data, expiry, load_seal, measure, size_data, timed, timed_end};
 use crate::release::error::{stop, Step, Stop};
-use crate::release::evidence::{parse_sha256sums, tag_message, tag_seal, Receipt, ReceiptAsset};
+use crate::release::evidence::{
+    parse_sha256sums, tag_message, tag_seal, Receipt, ReceiptAsset, Seal,
+};
 use crate::release::forge::{Ancestry, Merge, RefWrite, ReleaseInfo};
 use crate::release::plan::Plan;
 use crate::release::run::Ctx;
+use crate::release::timing::{lifecycle, Binding, Data, EventInput, Outcome};
 use crate::release::util::{sha256_file, write_json};
+use serde_json::json;
+use std::path::Path;
 
 fn main_ref(ctx: &Ctx) -> String {
     format!("heads/{}", ctx.repo.default_branch)
@@ -202,32 +211,85 @@ fn guard(ctx: &mut Ctx, step: &str) -> Step<ReleaseInfo> {
     Ok(d)
 }
 
-pub fn land(ctx: &mut Ctx) -> Step {
+/// One irreversible step, or its reconciliation with what already happened,
+/// timed as a whole. `op` reports how the step was satisfied, and leaves
+/// `unanswered` set while a remote write has had no response.
+fn operation(
+    ctx: &mut Ctx,
+    parent: Option<&str>,
+    phase: &str,
+    event: &str,
+    op: fn(&mut Ctx, &mut bool) -> Step<Data>,
+) -> Step {
+    let binding = Binding {
+        release_id: ctx.j.release.draft_id,
+        seal_sha256: ctx.j.release.seal_sha256.clone(),
+        ..Default::default()
+    };
+    let span = timed(ctx, parent, EventInput::interval(phase, event, binding));
+    let mut unanswered = false;
+    let result = op(ctx, &mut unanswered);
+    match &result {
+        Err(s) if unanswered && s.code == "network" => ctx.timing_end_with(
+            span.as_deref(),
+            Outcome::Unknown,
+            Some(&s.code),
+            Data::new(),
+        ),
+        _ => timed_end(
+            ctx,
+            span.as_deref(),
+            &result,
+            result.as_ref().ok().cloned().unwrap_or_default(),
+        ),
+    }
+    result.map(|_| ())
+}
+
+fn satisfied(disposition: &str) -> Data {
+    data([("disposition", disposition.into())])
+}
+
+pub fn land(ctx: &mut Ctx, parent: Option<&str>) -> Step {
+    operation(ctx, parent, "land", "publish.land", land_main)
+}
+
+fn land_main(ctx: &mut Ctx, unanswered: &mut bool) -> Step<Data> {
     guard(ctx, "land")?;
+    let performed = |method: &str| {
+        let mut d = satisfied("performed");
+        d.insert("method".into(), method.into());
+        d
+    };
     for _ in 0..3 {
         let main = ctx.w.forge.get_ref(&main_ref(ctx))?.unwrap_or_default();
         match ctx.w.forge.compare(&main, &ctx.j.commit)? {
             Ancestry::Identical | Ancestry::Behind => {
                 ctx.j.release.landed_main = Some(main);
                 ctx.save()?;
-                return policy(ctx);
+                policy(ctx)?;
+                return Ok(satisfied("retained"));
             }
             Ancestry::Ahead => {
-                if let RefWrite::Done(_) =
-                    ctx.w.forge.fast_forward(&main_ref(ctx), &ctx.j.commit)?
-                {
+                *unanswered = true;
+                let written = ctx.w.forge.fast_forward(&main_ref(ctx), &ctx.j.commit)?;
+                *unanswered = false;
+                if let RefWrite::Done(_) = written {
                     ctx.j.release.landed_main = Some(ctx.j.commit.clone());
                     ctx.save()?;
-                    return policy(ctx);
+                    policy(ctx)?;
+                    return Ok(performed("fast-forward"));
                 }
             }
             Ancestry::Diverged => {
                 let msg = format!("Merge release {} ({})", ctx.j.version, &ctx.j.commit[..12]);
-                match ctx
+                *unanswered = true;
+                let merged = ctx
                     .w
                     .forge
-                    .merge(&ctx.repo.default_branch, &ctx.j.commit, &msg)?
-                {
+                    .merge(&ctx.repo.default_branch, &ctx.j.commit, &msg)?;
+                *unanswered = false;
+                match merged {
                     Merge::Merged(oid) => {
                         // Only R and its assets are release-validated.
                         ctx.store.log(
@@ -238,7 +300,8 @@ pub fn land(ctx: &mut Ctx) -> Step {
                         // change on main: recheck the landed tip itself.
                         ctx.j.release.landed_main = Some(oid);
                         ctx.save()?;
-                        return policy(ctx);
+                        policy(ctx)?;
+                        return Ok(performed("merge"));
                     }
                     Merge::UpToDate => {}
                     Merge::Conflict => stop!(
@@ -266,12 +329,17 @@ fn tag_matches(ctx: &Ctx, seal: &str) -> Step<Option<bool>> {
     }))
 }
 
-pub fn tag(ctx: &mut Ctx) -> Step {
+pub fn tag(ctx: &mut Ctx, parent: Option<&str>) -> Step {
+    operation(ctx, parent, "tag", "publish.tag", tag_main)
+}
+
+fn tag_main(ctx: &mut Ctx, unanswered: &mut bool) -> Step<Data> {
     let seal = load_seal(ctx)?.digest();
     match tag_matches(ctx, &seal)? {
         Some(true) => {
             ctx.j.release.tag = true;
-            return ctx.save();
+            ctx.save()?;
+            return Ok(satisfied("retained"));
         }
         Some(false) => stop!(
             "tag-foreign",
@@ -293,15 +361,21 @@ pub fn tag(ctx: &mut Ctx) -> Step {
             ctx.repo.default_branch
         );
     }
+    *unanswered = true;
     let created = ctx.w.forge.create_tag(
         &ctx.j.tag_name(),
         &ctx.j.commit,
         &tag_message(&ctx.j.version, &seal),
     );
+    *unanswered = created.is_err();
     match (created, tag_matches(ctx, &seal)?) {
-        (_, Some(true)) => {
+        (created, Some(true)) => {
             ctx.j.release.tag = true;
-            ctx.save()
+            ctx.save()?;
+            Ok(satisfied(match created {
+                Ok(_) => "performed",
+                Err(_) => "recovered-after-lost-response",
+            }))
         }
         (_, Some(false)) => stop!(
             "tag-foreign",
@@ -317,7 +391,11 @@ pub fn tag(ctx: &mut Ctx) -> Step {
     }
 }
 
-pub fn publish(ctx: &mut Ctx) -> Step {
+pub fn publish(ctx: &mut Ctx, parent: Option<&str>) -> Step {
+    operation(ctx, parent, "publish", "publish.promote", promote)
+}
+
+fn promote(ctx: &mut Ctx, unanswered: &mut bool) -> Step<Data> {
     let seal = load_seal(ctx)?.digest();
     if tag_matches(ctx, &seal)? != Some(true) {
         stop!(
@@ -328,27 +406,93 @@ pub fn publish(ctx: &mut Ctx) -> Step {
     }
     if !draft(ctx)?.draft {
         ctx.j.release.published = true;
-        return ctx.save();
+        ctx.save()?;
+        return Ok(satisfied("retained"));
     }
     guard(ctx, "publish")?;
     let id = ctx.j.release.draft_id.unwrap_or_default();
-    if let Err(e) = ctx.w.forge.publish(id) {
+    let mut disposition = "performed";
+    let published = ctx.w.forge.publish(id);
+    *unanswered = published.is_err();
+    if let Err(e) = published {
+        // The re-read, not the response, says whether it was published.
         if draft(ctx)?.draft {
             return Err(Stop::new("publish-failed", e.message));
         }
+        disposition = "recovered-after-lost-response";
     }
     if draft(ctx)?.draft {
         stop!("publish-failed", "release {id} is still a draft");
     }
     ctx.j.release.published = true;
-    ctx.save()
+    ctx.save()?;
+    Ok(satisfied(disposition))
 }
 
-/// Anonymous download of every sealed file; digests against the seal and
-/// `SHA256SUMS`; attestations; tag target. Never changes release assets.
-pub fn verify(ctx: &mut Ctx) -> Step {
-    let seal = load_seal(ctx)?;
-    let receipt_path = ctx.store.path("evidence/receipt.json");
+/// One sealed file as seen from the public release.
+fn public_binding(release_id: u64, asset_id: Option<u64>, name: &str, sha: &str) -> Binding {
+    Binding {
+        release_id: Some(release_id),
+        release_asset_id: asset_id,
+        asset: Some(name.into()),
+        asset_sha256: Some(sha.into()),
+        ..Default::default()
+    }
+}
+
+/// One anonymous download, with up to two backed-off retries. Every attempt
+/// and every wait is its own interval.
+fn download_public(
+    ctx: &Ctx,
+    parent: Option<&str>,
+    binding: Binding,
+    url: &str,
+    dest: &Path,
+) -> Step {
+    let mut last = None;
+    for attempt in 0..3 {
+        let span = timed(
+            ctx,
+            parent,
+            EventInput::interval("verify", "verify.public-download", binding.clone())
+                .datum("retry_index", attempt)
+                .datum("anonymous", true)
+                // Without any query, which may carry a signed token.
+                .datum("url", url.split(['?', '#']).next().unwrap_or_default()),
+        );
+        let result = ctx.w.forge.download_public(url, dest);
+        let transferred = match &result {
+            Ok(()) => size_data(dest),
+            Err(_) => Data::new(),
+        };
+        timed_end(ctx, span.as_deref(), &result, transferred);
+        match result {
+            Ok(()) => {
+                last = None;
+                break;
+            }
+            Err(e) => {
+                let wait = timed(
+                    ctx,
+                    parent,
+                    EventInput::interval("verify", "retry.wait", binding.clone())
+                        .datum("retry_index", attempt)
+                        .datum("reason", e.code.clone()),
+                );
+                last = Some(e);
+                ctx.w.clock.sleep(10 * (attempt + 1));
+                ctx.timing_end(wait.as_deref(), Outcome::Succeeded, Data::new());
+            }
+        }
+    }
+    match last {
+        Some(e) => Err(Stop::new("verify-unavailable", e.message)),
+        None => Ok(()),
+    }
+}
+
+/// The published release and tag still name the sealed commit.
+fn public_identity(ctx: &mut Ctx, seal: &Seal) -> Step<ReleaseInfo> {
     let release = draft(ctx)?;
     if release.draft {
         stop!("publish-failed", "release {} is not published", release.id);
@@ -360,9 +504,29 @@ pub fn verify(ctx: &mut Ctx) -> Step {
             ctx.j.version
         );
     }
+    Ok(release)
+}
+
+/// Anonymous download of every sealed file; digests against the seal and
+/// `SHA256SUMS`; attestations; tag target. Never changes release assets.
+pub fn verify(ctx: &mut Ctx, parent: Option<&str>) -> Step {
+    let seal = load_seal(ctx)?;
+    let receipt_path = ctx.store.path("evidence/receipt.json");
+    let identity = EventInput::interval(
+        "verify",
+        "verify.identity",
+        Binding {
+            release_id: Some(seal.release_id),
+            seal_sha256: Some(seal.digest()),
+            commit: Some(ctx.j.commit.clone()),
+            ..Default::default()
+        },
+    );
+    let release = measure(ctx, parent, identity, |ctx| public_identity(ctx, &seal))?;
     let dir = ctx.store.path("verify");
     crate::release::util::private_dir(&dir)?;
     let mut assets = Vec::new();
+    let mut verified = Vec::new();
     let mut downloaded = std::collections::BTreeMap::new();
     for s in &seal.assets {
         let url = release
@@ -377,55 +541,80 @@ pub fn verify(ctx: &mut Ctx) -> Step {
                 )
             })?;
         let dest = dir.join(&s.name);
-        let mut last = None;
-        for attempt in 0..3 {
-            match ctx.w.forge.download_public(&url, &dest) {
-                Ok(()) => {
-                    last = None;
-                    break;
-                }
-                Err(e) => {
-                    last = Some(e);
-                    ctx.w.clock.sleep(10 * (attempt + 1));
-                }
+        let binding = public_binding(release.id, Some(s.asset_id), &s.name, &s.sha256);
+        download_public(ctx, parent, binding.clone(), &url, &dest)?;
+        let span = timed(
+            ctx,
+            parent,
+            EventInput::interval("verify", "verify.hash", binding).with_data(size_data(&dest)),
+        );
+        let hashed = sha256_file(&dest).map_err(Stop::from).and_then(|got| {
+            if got != s.sha256 {
+                stop!(
+                    "verify-mismatch",
+                    "public {} is {} but the sealed bytes are {}",
+                    s.name,
+                    &got[..12],
+                    &s.sha256[..12]
+                );
             }
-        }
-        if let Some(e) = last {
-            return Err(Stop::new("verify-unavailable", e.message));
-        }
-        let got = sha256_file(&dest)?;
-        if got != s.sha256 {
-            stop!(
-                "verify-mismatch",
-                "public {} is {} but the sealed bytes are {}",
-                s.name,
-                &got[..12],
-                &s.sha256[..12]
-            );
-        }
+            Ok(got)
+        });
+        timed_end(ctx, span.as_deref(), &hashed, Data::new());
+        let got = hashed?;
         downloaded.insert(s.name.clone(), dest);
+        verified.push(json!({"name": s.name, "release_asset_id": s.asset_id, "sha256": got}));
         assets.push(ReceiptAsset {
             name: s.name.clone(),
             url,
             sha256: got,
         });
     }
-    let sums =
-        std::fs::read_to_string(&downloaded[&ctx.plan.checksums]).map_err(anyhow::Error::from)?;
-    let sums = parse_sha256sums(&sums)
-        .ok_or_else(|| Stop::new("verify-mismatch", "public SHA256SUMS is malformed"))?;
+    let checksums = EventInput::interval("verify", "verify.checksums", Binding::default());
+    let sums = measure(ctx, parent, checksums, |ctx| {
+        let sums = std::fs::read_to_string(&downloaded[&ctx.plan.checksums])
+            .map_err(anyhow::Error::from)?;
+        parse_sha256sums(&sums)
+            .ok_or_else(|| Stop::new("verify-mismatch", "public SHA256SUMS is malformed"))
+    })?;
     for a in &ctx.plan.assets {
         let path = &downloaded[&a.asset];
-        if sums.get(&a.asset).map(String::as_str) != Some(sha256_file(path)?.as_str()) {
-            stop!(
-                "verify-mismatch",
-                "public {} does not match SHA256SUMS",
-                a.asset
-            );
-        }
-        ctx.w
-            .forge
-            .verify_attestation(path, &ctx.plan.release_workflow, &ctx.j.commit)?;
+        let sealed = seal.assets.iter().find(|s| s.name == a.asset);
+        let binding = Binding {
+            release_id: Some(release.id),
+            release_asset_id: sealed.map(|s| s.asset_id),
+            asset: Some(a.asset.clone()),
+            asset_sha256: sealed.map(|s| s.sha256.clone()),
+            ..Default::default()
+        };
+        let span = timed(
+            ctx,
+            parent,
+            EventInput::interval("verify", "verify.checksums", binding.clone()),
+        );
+        let listed: Step = sha256_file(path).map_err(Stop::from).and_then(|got| {
+            if sums.get(&a.asset) != Some(&got) {
+                stop!(
+                    "verify-mismatch",
+                    "public {} does not match SHA256SUMS",
+                    a.asset
+                );
+            }
+            Ok(())
+        });
+        timed_end(ctx, span.as_deref(), &listed, Data::new());
+        listed?;
+        let span = timed(
+            ctx,
+            parent,
+            EventInput::interval("verify", "verify.attestation", binding),
+        );
+        let attested =
+            ctx.w
+                .forge
+                .verify_attestation(path, &ctx.plan.release_workflow, &ctx.j.commit);
+        timed_end(ctx, span.as_deref(), &attested, Data::new());
+        attested?;
     }
     let receipt = Receipt {
         schema: 1,
@@ -438,9 +627,49 @@ pub fn verify(ctx: &mut Ctx) -> Step {
         assets,
         verified_at: ctx.w.clock.now(),
     };
-    write_json(&receipt_path, &receipt)?;
-    ctx.j.release.receipt_sha256 = Some(sha256_file(&receipt_path)?);
-    ctx.save()
+    // Only the first receipt of an attempt is its finish; a later
+    // re-verification is measured but never moves it.
+    let first = ctx.j.release.receipt_sha256.is_none();
+    let write = EventInput::interval(
+        "verify",
+        "verify.receipt-write",
+        Binding {
+            release_id: Some(release.id),
+            seal_sha256: Some(receipt.seal_sha256.clone()),
+            ..Default::default()
+        },
+    )
+    .datum(
+        "reason",
+        if first {
+            "first-receipt"
+        } else {
+            "re-verification"
+        },
+    );
+    let receipt_sha256 = measure(ctx, parent, write, |ctx| {
+        write_json(&receipt_path, &receipt)?;
+        let sha = sha256_file(&receipt_path)?;
+        ctx.j.release.receipt_sha256 = Some(sha.clone());
+        ctx.save()?;
+        Ok(sha)
+    })?;
+    if first {
+        let binding = Binding {
+            release_id: Some(release.id),
+            seal_sha256: Some(receipt.seal_sha256),
+            receipt_sha256: Some(receipt_sha256),
+            ..lifecycle::binding_of(&ctx.j, Some(&ctx.controller_sha256))
+        };
+        ctx.timing_event(
+            EventInput::instant("verify", "receipt.created")
+                .with_binding(binding)
+                .with_outcome(Outcome::Succeeded)
+                .datum("tag", receipt.tag)
+                .datum("inventory", verified),
+        );
+    }
+    Ok(())
 }
 
 /// Remove disposable local copies; keep the journal, evidence, logs and

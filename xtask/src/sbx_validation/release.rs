@@ -26,6 +26,11 @@ use super::lifecycle::{
 };
 use super::linux::{forward_progress_with, ssh_command_with};
 use crate::evidence::digest;
+use crate::release::runtime_smoke::timing::Trace;
+use crate::release::timing::{
+    Binding as TimingBinding, EventInput as TimingEvent, Outcome as TimingOutcome,
+    Source as TimingSource,
+};
 use crate::release::util::{
     private_dir, read_json, valid_ssh_destination, write_atomic, write_json,
 };
@@ -971,10 +976,43 @@ fn fresh(job: &SbxSmokeJob) -> Result<SbxSmokeReport> {
     let t0 = Instant::now();
     write_atomic(&job.out_dir.join("binding.json"), &job.binding.canonical()?)?;
     let mut report = new_report(job, started)?;
+    let timing = Trace::new(
+        job.out_dir.join("timing.json"),
+        timing_binding(job),
+        if matches!(job.target, Target::Local) {
+            TimingSource::HostReported
+        } else {
+            TimingSource::ControllerMonotonic
+        },
+    );
+    timing.push(
+        TimingEvent::instant("native", "check.start")
+            .datum("deadline_seconds", job.binding.budget_seconds)
+            .datum("deadline_kind", "ceiling")
+            .datum("fixture_state", "not-applicable")
+            .datum("template_state", "unknown")
+            .datum("image_state", "unknown")
+            .datum("state_source", "not-observed"),
+    );
     let result = match &job.target {
-        Target::Local => run_local(job, &mut report, t0),
-        Target::Ssh { destination } => run_ssh(job, destination, &mut report, t0),
+        Target::Local => run_local(job, &mut report, t0, &timing),
+        Target::Ssh { destination } => run_ssh(job, destination, &mut report, t0, &timing),
     };
+    timing.metadata(serde_json::Map::from_iter([
+        (
+            "host_identity_sha256".into(),
+            serde_json::json!(report.host.get("hostname_sha256")),
+        ),
+        (
+            "host_label".into(),
+            serde_json::json!(if matches!(job.target, Target::Local) {
+                "release-mac"
+            } else {
+                "release-linux"
+            }),
+        ),
+    ]));
+    timing.finish(result.is_ok() && report.passed());
     if let Err(error) = result {
         if is::<Interrupted>(&error) {
             // Remove what exists now; the intent stays for the next resume.
@@ -1044,7 +1082,7 @@ fn update_claims(job: &SbxSmokeJob, sandbox: bool, ready: bool) -> Result<()> {
 
 // ───────────────────────────── Mac ─────────────────────────────
 
-fn run_local(job: &SbxSmokeJob, r: &mut SbxSmokeReport, t0: Instant) -> Result<()> {
+fn run_local(job: &SbxSmokeJob, r: &mut SbxSmokeReport, t0: Instant, timing: &Trace) -> Result<()> {
     let b = &job.binding;
     r.host = local_host();
     let (os, arch) = triple_parts(&b.triple).context("unsupported triple")?;
@@ -1097,7 +1135,15 @@ fn run_local(job: &SbxSmokeJob, r: &mut SbxSmokeReport, t0: Instant) -> Result<(
             update_claims(job, true, false)?;
             intent = true;
         }
-        let bytes = invoke(
+        let span = timing.span(
+            if matches!(step, "remove" | "cleanup") {
+                "check.cleanup"
+            } else {
+                "check.run"
+            },
+            step,
+        );
+        let result = invoke(
             &cli,
             &workspace,
             &lifecycle,
@@ -1106,7 +1152,13 @@ fn run_local(job: &SbxSmokeJob, r: &mut SbxSmokeReport, t0: Instant) -> Result<(
             &mut steps,
             "release sbx [macOS]",
             &deadlines,
-        )?;
+        );
+        span.finish(if result.is_ok() {
+            TimingOutcome::Succeeded
+        } else {
+            TimingOutcome::Failed
+        });
+        let bytes = result?;
         if step == "version" {
             let version = crate::release::sbx::version(&String::from_utf8_lossy(&bytes));
             if !version
@@ -1138,7 +1190,7 @@ fn run_local(job: &SbxSmokeJob, r: &mut SbxSmokeReport, t0: Instant) -> Result<(
         classify_local(r, &lifecycle, &name, &error);
     }
     if r.passed() {
-        readiness_local(job, r, &cli, &ready_dir, &repo, overall)?;
+        readiness_local(job, r, &cli, &ready_dir, &repo, overall, timing)?;
     }
     if intent {
         audit(job, r)?;
@@ -1292,6 +1344,7 @@ fn readiness_local(
     ready_dir: &Path,
     repo: &Path,
     overall: Instant,
+    timing: &Trace,
 ) -> Result<()> {
     let b = &job.binding;
     let interrupted = Some(job.interrupted.as_ref());
@@ -1310,7 +1363,13 @@ fn readiness_local(
         )?;
         Ok((code, fs::read(stdout)?))
     };
+    let access = timing.span("check.transfer", "local-exact-asset-hash-and-access");
     let asset_sha = digest::sha256_file(&job.asset_path)?;
+    access.finish(if asset_sha == b.asset_sha256 {
+        TimingOutcome::Succeeded
+    } else {
+        TimingOutcome::Failed
+    });
     r.asset_sha256 = Some(asset_sha.clone());
     if asset_sha != b.asset_sha256 {
         r.fail(
@@ -1377,6 +1436,7 @@ fn readiness_local(
     let mut ready = readiness_command(&job.asset_path, repo, &home, cli);
     ready.args(ready_argv(&b.ready_agent));
     let deadline = (Instant::now() + Duration::from_secs(b.ready_budget_seconds)).min(overall);
+    let ready_span = timing.span("check.ready", "prepare-only");
     let exit = match to_files(
         &mut ready,
         &ready_dir.join("ready.stdout"),
@@ -1424,7 +1484,15 @@ fn readiness_local(
             ),
         );
     }
+    ready_span.finish(
+        if exit == Some(0) && result.ready && result.runtime_kind.as_deref() == Some("sbx") {
+            TimingOutcome::Succeeded
+        } else {
+            TimingOutcome::Failed
+        },
+    );
     r.ready = Some(result);
+    let cleanup_span = timing.span("check.cleanup", "ready-sandbox-and-scratch");
     // The readiness sandbox did not exist before; remove it if it does now.
     if let Ok((0, bytes)) = listing("post") {
         if listing_contains(&bytes, &r.ready_sandbox).unwrap_or(false) {
@@ -1458,6 +1526,11 @@ fn readiness_local(
             );
         }
     }
+    cleanup_span.finish(if r.reason_code.as_deref() == Some("cleanup") {
+        TimingOutcome::Failed
+    } else {
+        TimingOutcome::Succeeded
+    });
     Ok(())
 }
 
@@ -1489,6 +1562,7 @@ fn run_ssh(
     destination: &str,
     r: &mut SbxSmokeReport,
     t0: Instant,
+    timing: &Trace,
 ) -> Result<()> {
     let b = &job.binding;
     let (os, arch) = triple_parts(&b.triple).context("unsupported triple")?;
@@ -1518,6 +1592,7 @@ fn run_ssh(
     write_intent(job, r, &format!("{root}/workspace"), Some(root.clone()))?;
 
     // 1. Stage the owned root (refuses an existing path).
+    let transfer = timing.span("check.transfer", "worker-script-and-stage");
     match ssh_call(
         job,
         destination,
@@ -1550,6 +1625,7 @@ fn run_ssh(
         }
         Err(e) => return Err(e),
     }
+    transfer.finish(TimingOutcome::Succeeded);
     // 2. Upload the exact asset on stdin (into the 0700 root only we own).
     let asset_sha = digest::sha256_file(&job.asset_path)?;
     if asset_sha != b.asset_sha256 {
@@ -1561,6 +1637,20 @@ fn run_ssh(
         return audit(job, r);
     }
     let target = format!("{root}/awman");
+    let transfer = timing.operation(
+        TimingEvent::interval("native", "check.transfer", TimingBinding::default())
+            .datum("stage", "exact-asset-upload")
+            .datum("direction", "controller-to-host")
+            .datum(
+                "bytes",
+                fs::metadata(&job.asset_path)
+                    .ok()
+                    .map(|m| m.len())
+                    .map(serde_json::Value::from)
+                    .unwrap_or_default(),
+            )
+            .datum("sha256", b.asset_sha256.clone()),
+    );
     match ssh_call(
         job,
         destination,
@@ -1586,6 +1676,7 @@ fn run_ssh(
         }
         Err(e) => return Err(e),
     }
+    transfer.finish(TimingOutcome::Succeeded);
     // 3. Lifecycle + readiness in one bounded session.
     let lifecycle = job.out_dir.join("lifecycle");
     let ready_dir = job.out_dir.join("ready");
@@ -1665,10 +1756,23 @@ fn run_ssh(
         unreachable(r);
         return audit(job, r);
     }
-    let receipt: Option<Value> =
-        serde_json::from_slice(&fs::read(lifecycle.join("receipt.json"))?).ok();
+    let collection = timing.span("check.transfer", "streamed-receipt-file-readback");
+    let receipt_bytes = fs::read(lifecycle.join("receipt.json"))?;
+    let receipt: Option<Value> = serde_json::from_slice(&receipt_bytes).ok();
+    collection.finish(if receipt.is_some() {
+        TimingOutcome::Succeeded
+    } else {
+        TimingOutcome::Failed
+    });
     match receipt {
-        Some(receipt) => absorb_receipt(r, &receipt, &ready_dir, code, b)?,
+        Some(receipt) => {
+            let parsed = absorb_receipt(r, &receipt, &ready_dir, code, b);
+            let ready_passed = r.ready.as_ref().is_some_and(|ready| {
+                ready.exit == Some(0) && ready.ready && ready.runtime_kind.as_deref() == Some("sbx")
+            });
+            timing.remote(&receipt, ready_passed);
+            parsed?;
+        }
         None if code.is_some() => {
             if code == Some(2) {
                 r.block(
@@ -2070,6 +2174,15 @@ pub(crate) fn reconcile(job: &SbxSmokeJob) -> Result<bool> {
 
 /// The post-check audit: `reconcile.json`. Anything removed here leaked.
 fn audit(job: &SbxSmokeJob, r: &mut SbxSmokeReport) -> Result<()> {
+    let trace = Trace::new(
+        job.out_dir.join(format!(
+            "timing-controller-audit-{}.json",
+            crate::release::util::random_id().unwrap_or_else(|_| std::process::id().to_string())
+        )),
+        timing_binding(job),
+        TimingSource::ControllerMonotonic,
+    );
+    let span = trace.span("check.cleanup", "owned-object-audit");
     let intent: Intent = read_json(&job.out_dir.join("intent.json"))?;
     let entry = match sweep(job, &intent) {
         Ok(sweep) => {
@@ -2113,6 +2226,12 @@ fn audit(job: &SbxSmokeJob, r: &mut SbxSmokeReport) -> Result<()> {
                    "leaked": null, "error": format!("{error:#}")})
         }
     };
+    span.finish(if entry["leaked"] == 0 && entry["error"].is_null() {
+        TimingOutcome::Succeeded
+    } else {
+        TimingOutcome::Failed
+    });
+    trace.finish(entry["leaked"] == 0 && entry["error"].is_null());
     write_json(&job.out_dir.join("reconcile.json"), &entry)
 }
 
@@ -2416,3 +2535,18 @@ fn verify_pass(job: &SbxSmokeJob, report: &SbxSmokeReport) -> Result<()> {
 #[cfg(all(test, unix))]
 #[path = "release_tests.rs"]
 mod tests;
+
+fn timing_binding(job: &SbxSmokeJob) -> TimingBinding {
+    let b = &job.binding;
+    TimingBinding {
+        check_id: Some(b.obligation.clone()),
+        asset: Some(b.asset.clone()),
+        asset_sha256: Some(b.asset_sha256.clone()),
+        commit: Some(b.commit.clone()),
+        tree: Some(b.tree.clone()),
+        manifest_sha256: Some(b.manifest_sha256.clone()),
+        plan_sha256: Some(b.plan_sha256.clone()),
+        policy_sha256: Some(b.policy_sha256.clone()),
+        ..Default::default()
+    }
+}

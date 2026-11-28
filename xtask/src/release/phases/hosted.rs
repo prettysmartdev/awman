@@ -1,18 +1,796 @@
 //! `push`, `dispatch`, `collect` and `native` (design 3.3, 3.4, 7.6, 7.7).
 
 use crate::release::error::{stop, Step, Stop};
-use crate::release::forge::{RefWrite, RunInfo};
+use crate::release::forge::{ArtifactInfo, JobTiming, RefWrite, RunInfo};
 use crate::release::journal::{Dispatch, KitRecord};
 use crate::release::native::{self, NativeJob};
 use crate::release::run::Ctx;
+use crate::release::timing::{
+    self, Binding, Data, Edge, EventInput, LocalTrace, Measurement, Outcome, Stamp,
+};
 use crate::release::util::{read_json, sha256, sha256_file};
 use crate::release::world::VerifiedCi;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Upper bound for hosted work in one invocation; the state is kept.
 const HOSTED_LIMIT_MINUTES: i64 = 150;
 /// How long a dispatched run may take to become visible.
 const VISIBILITY_SECONDS: i64 = 180;
+
+fn hosted_binding(item: &str) -> Binding {
+    if item == "ci" {
+        Binding {
+            job_role: Some("ci".into()),
+            ..Default::default()
+        }
+    } else {
+        Binding::asset(item.trim_start_matches("build."))
+    }
+}
+
+/// Timing errors are evidence gaps, never release-control errors.
+fn timing_gap(ctx: &Ctx, binding: Binding, reason: &str) {
+    ctx.timing_event(
+        EventInput::instant("hosted", "recorder.diagnostic")
+            .with_binding(binding)
+            .with_reason(timing::reason::SOURCE_EVIDENCE_MISSING)
+            .datum("reason", reason),
+    );
+}
+
+fn controller_wait(ctx: &Ctx, seconds: u64, why: &str) {
+    let span = ctx.timing_begin(
+        EventInput::interval("hosted", "controller.wait", Binding::default())
+            .datum("reason", why)
+            .datum("requested_seconds", seconds),
+    );
+    ctx.w.clock.sleep(seconds);
+    ctx.timing_end(span.as_deref(), Outcome::Succeeded, Data::new());
+}
+
+fn observe_attempt(ctx: &Ctx, item: &str, run: &RunInfo) {
+    if run.attempt <= 1 {
+        return;
+    }
+    if history_events(ctx, "hosted.retry").iter().any(|e| {
+        e.input.event == "hosted.retry"
+            && e.input.binding.run_id == Some(run.id)
+            && e.input.binding.run_attempt == Some(run.attempt)
+            && e.input.data.get("stage").and_then(|v| v.as_str()) == Some("attempt-observed")
+    }) {
+        return;
+    }
+    ctx.timing_event(
+        EventInput::instant("hosted", "hosted.retry")
+            .with_binding(Binding {
+                run_id: Some(run.id),
+                run_attempt: Some(run.attempt),
+                ..hosted_binding(item)
+            })
+            .datum("stage", "attempt-observed")
+            .datum("status", run.status.clone())
+            .datum("previous_attempt", run.attempt - 1),
+    );
+}
+
+fn reuse_artifact(ctx: &Ctx, event: &str, binding: Binding) {
+    let original = history_events(ctx, event).into_iter().rev().find(|e| {
+        e.input.event == event
+            && e.input.edge == Edge::End
+            && e.input.binding.asset == binding.asset
+            && e.input.binding.kit_id == binding.kit_id
+            && e.input.binding.artifact_id == binding.artifact_id
+    });
+    if original.is_none() {
+        timing_gap(
+            ctx,
+            binding.clone(),
+            "retained artifact has no original transfer/verification timing",
+        );
+    }
+    ctx.timing_event(
+        EventInput::reuse("hosted", event, binding)
+            .datum("reused_from_event_id", original.map(|e| e.event_id))
+            .datum("disposition", "retained-bytes-matched-recorded-digests"),
+    );
+}
+
+/// Whether this invocation already recorded `event` for exactly this
+/// asset/kit/run identity (per-poll rechecks are timed once per invocation).
+fn recorded_this_invocation(ctx: &Ctx, event: &str, binding: &Binding) -> bool {
+    let Some(recorder) = ctx.timing_recorder() else {
+        return false;
+    };
+    let invocation = recorder.identity().invocation_id;
+    history_events(ctx, event).iter().any(|e| {
+        e.input.event == event
+            && e.invocation_id == invocation
+            && e.input.binding.asset == binding.asset
+            && e.input.binding.kit_id == binding.kit_id
+            && e.input.binding.job_role == binding.job_role
+            && e.input.binding.run_id == binding.run_id
+            && e.input.binding.run_attempt == binding.run_attempt
+    })
+}
+
+/// Compare retained bytes with their recorded digests. The first comparison
+/// in an invocation is timed; a mismatch is a failed verification
+/// (`retained-bytes-mismatch`), never a succeeded one.
+fn retained_hash(ctx: &Ctx, binding: Binding, compare: impl FnOnce() -> bool) -> bool {
+    if recorded_this_invocation(ctx, "artifact.hash", &binding) {
+        return compare();
+    }
+    let span = ctx.timing_begin(EventInput::interval("hosted", "artifact.hash", binding));
+    let matched = compare();
+    let mut data = Data::new();
+    data.insert("matched".into(), matched.into());
+    ctx.timing_end_with(
+        span.as_deref(),
+        if matched {
+            Outcome::Succeeded
+        } else {
+            Outcome::Failed
+        },
+        (!matched).then_some("retained-bytes-mismatch"),
+        data,
+    );
+    matched
+}
+
+fn measured<T>(ctx: &Ctx, event: &str, binding: Binding, op: impl FnOnce() -> Step<T>) -> Step<T> {
+    let parent = binding
+        .check_id
+        .as_deref()
+        .and_then(|id| check_open(ctx, id, "check"));
+    measured_in(ctx, event, binding, parent.as_deref(), op)
+}
+
+fn measured_in<T>(
+    ctx: &Ctx,
+    event: &str,
+    binding: Binding,
+    parent: Option<&str>,
+    op: impl FnOnce() -> Step<T>,
+) -> Step<T> {
+    let span = ctx.timing_begin(
+        EventInput::interval(
+            if event.starts_with("check.") {
+                "native"
+            } else {
+                "hosted"
+            },
+            event,
+            binding,
+        )
+        .with_parent(parent),
+    );
+    let result = op();
+    if result
+        .as_ref()
+        .err()
+        .is_some_and(|e| e.kind == crate::release::error::Kind::Killed)
+    {
+        return result;
+    }
+    let outcome = match &result {
+        Ok(_) => Outcome::Succeeded,
+        Err(e) => stop_outcome(e),
+    };
+    ctx.timing_end_with(
+        span.as_deref(),
+        outcome,
+        result.as_ref().err().map(|e| e.code.as_str()),
+        Data::new(),
+    );
+    result
+}
+
+fn stop_outcome(e: &Stop) -> Outcome {
+    match e.kind {
+        crate::release::error::Kind::Killed | crate::release::error::Kind::Interrupted => {
+            Outcome::Interrupted
+        }
+        crate::release::error::Kind::Blocked => Outcome::Blocked,
+        _ => Outcome::Failed,
+    }
+}
+
+fn artifact_binding(
+    ctx: &Ctx,
+    asset: &str,
+    run: &RunInfo,
+    artifact: &ArtifactInfo,
+    kit: Option<&str>,
+) -> Binding {
+    let checkpoint_role = match kit {
+        None => "validate.checkpoint",
+        Some(id) if ctx.plan.asset(asset).and_then(|a| a.native.as_deref()) == Some(id) => {
+            "kit.primary.checkpoint"
+        }
+        Some(_) => "kit.additional.checkpoint",
+    };
+    // Artifact API has no creation-attempt field. Attribute a retained kit
+    // to its observed successful checkpoint, never the later validator rerun.
+    let attempt = history_events(ctx, "hosted.step")
+        .into_iter()
+        .filter(|e| {
+            e.input.event == "hosted.step"
+                && e.input.edge == Edge::End
+                && e.input.outcome == Some(Outcome::Succeeded)
+                && e.input.binding.run_id == Some(run.id)
+                && e.input.binding.asset.as_deref() == Some(asset)
+                && e.input.binding.kit_id.as_deref() == kit
+                && e.input.data.get("role").and_then(|v| v.as_str()) == Some(checkpoint_role)
+        })
+        .filter_map(|e| e.input.binding.run_attempt)
+        .min();
+    Binding {
+        run_id: Some(run.id),
+        run_attempt: attempt,
+        artifact_id: Some(artifact.id),
+        kit_id: kit.map(str::to_string),
+        ..Binding::asset(asset)
+    }
+}
+
+fn download(ctx: &Ctx, binding: Binding, artifact: &ArtifactInfo, dir: &std::path::Path) -> Step {
+    let span = ctx.timing_begin(
+        EventInput::interval("hosted", "artifact.download", binding.clone())
+            .datum("bytes", artifact.size)
+            .datum("artifact_digest", artifact.digest.clone())
+            .datum("method", "actions-artifact-download-and-unzip"),
+    );
+    let result = ctx
+        .w
+        .forge
+        .download_artifact(binding.run_id.unwrap_or_default(), artifact, dir);
+    if result
+        .as_ref()
+        .err()
+        .is_some_and(|e| e.kind == crate::release::error::Kind::Killed)
+    {
+        return result;
+    }
+    ctx.timing_end_with(
+        span.as_deref(),
+        result
+            .as_ref()
+            .map(|_| Outcome::Succeeded)
+            .unwrap_or_else(stop_outcome),
+        result.as_ref().err().map(|e| e.code.as_str()),
+        Data::new(),
+    );
+    result
+}
+
+fn api_outcome(conclusion: Option<&str>) -> Outcome {
+    match conclusion {
+        Some("success") => Outcome::Succeeded,
+        Some("skipped" | "neutral") => Outcome::NotApplicable,
+        Some("cancelled") => Outcome::Interrupted,
+        Some("failure" | "timed_out" | "action_required" | "startup_failure") => Outcome::Failed,
+        _ => Outcome::Unknown,
+    }
+}
+
+/// Semantic names are pinned workflow names, not heuristic command parsing.
+fn step_role(name: &str, kits: &[(String, bool)]) -> (String, Option<String>) {
+    let role = match name {
+        "Build once (cache-free) and sign once" => "produce.build-sign",
+        "Attest the shipping bytes" => "produce.asset-attest",
+        "Checkpoint the shipping bytes" => "produce.asset-checkpoint",
+        "Exact produced bytes (never rebuilt here)" => "validate.download",
+        "Verify provenance before executing anything" => "validate.authenticate",
+        "Exact-asset smoke, entrypoints and access-reduction suites" => "validate.exact-asset",
+        "Build record (bytes, commit, ABI, version, complete smoke inventory)" => "validate.record",
+        "Validated release asset" => "validate.checkpoint",
+        "Raw smoke evidence" => "validate.raw-evidence",
+        _ => "other",
+    };
+    for (id, primary) in kits {
+        let prefix = if *primary {
+            "kit.primary"
+        } else {
+            "kit.additional"
+        };
+        let suffix = if *primary {
+            match name {
+                "Native test kit (selected artifact target only)" => Some("build"),
+                "Attest the native kit" => Some("attest"),
+                "Checkpoint the native kit" => Some("checkpoint"),
+                "Native kit payload fetch" => Some("payload-fetch"),
+                "Native kit payload verify" => Some("payload-verify"),
+                "Native kit test-runner install" => Some("install-runner"),
+                "Native kit pack" => Some("pack"),
+                _ => None,
+            }
+        } else if name == format!("Checkpoint availability for {id}") {
+            Some("lookup")
+        } else if name == format!("Native test kit {id}") {
+            Some("build")
+        } else if name == format!("Attest native kit {id}") {
+            Some("attest")
+        } else if name == format!("Checkpoint native kit {id}") {
+            Some("checkpoint")
+        } else if name == format!("Test-runner install for {id}") {
+            Some("install-runner")
+        } else if name == format!("Pack native kit {id}") {
+            Some("pack")
+        } else {
+            None
+        };
+        if let Some(suffix) = suffix {
+            return (format!("{prefix}.{suffix}"), Some(id.clone()));
+        }
+    }
+    (
+        if name == "Validation test-runner install" {
+            "validate.install-runner"
+        } else {
+            role
+        }
+        .into(),
+        None,
+    )
+}
+
+fn api_event(
+    event: &str,
+    edge: Edge,
+    span: Option<&str>,
+    binding: Binding,
+    at: Option<chrono::DateTime<chrono::Utc>>,
+    source_ref: &str,
+) -> EventInput {
+    let mut input = EventInput::instant("hosted", event)
+        .with_binding(binding)
+        .with_stamp(Stamp::api(at, Some(source_ref.into())));
+    input.edge = edge;
+    input.span_id = span.map(str::to_string);
+    if at.is_none() && edge != Edge::NotApplicable {
+        input.reason_code = Some(timing::reason::SOURCE_TIME_MISSING.into());
+    }
+    input
+}
+
+/// Pure API -> core mapping, shared by real and fault-world collectors.
+fn jobs_trace(
+    binding: Binding,
+    jobs: &[JobTiming],
+    kits: &[(String, bool)],
+    source_ref: &str,
+    modelled: bool,
+    carried: &BTreeSet<u64>,
+) -> LocalTrace {
+    let mut events = Vec::new();
+    let requested = binding.run_attempt.unwrap_or(1);
+    // A job listed under this attempt that belongs to an earlier attempt
+    // (its own run_attempt is lower, or an earlier inventory already timed
+    // the same job ID) was not re-run: its clock belongs to that attempt.
+    let is_carried = |j: &JobTiming| j.run_attempt < requested || carried.contains(&j.id);
+    // GitHub reports a skipped job (unselected matrix cell, disabled lint)
+    // with an empty step list and no execution; it claims no duration.
+    let is_skipped = |j: &JobTiming| j.conclusion.as_deref() == Some("skipped");
+    let executed = jobs
+        .iter()
+        .filter(|j| !is_carried(j) && !is_skipped(j))
+        .collect::<Vec<_>>();
+    let mut complete = !executed.is_empty();
+    let job_start = |j: &JobTiming| format!("job:{}:{}:{}", j.run_id, j.run_attempt, j.id);
+    let is_produce =
+        |j: &JobTiming| j.name.eq_ignore_ascii_case("produce") || j.name.starts_with("Produce ");
+    for job in jobs {
+        let role = if binding.job_role.as_deref() == Some("ci") {
+            "ci"
+        } else if is_produce(job) {
+            "produce"
+        } else if job.name.eq_ignore_ascii_case("validate") || job.name.starts_with("Validate ") {
+            "validate"
+        } else {
+            "unknown"
+        };
+        let b = Binding {
+            job_id: Some(job.id),
+            job_role: Some(role.into()),
+            runner_id: job.runner_id,
+            ..binding.clone()
+        };
+        let span = job_start(job);
+        let metadata = serde_json::json!({ "source_name": job.name, "status": job.status,
+            "conclusion": job.conclusion, "runner_name": job.runner_name,
+            "runner_group_name": job.runner_group_name, "runner_labels": job.labels });
+        let data = metadata.as_object().unwrap().clone();
+        if is_carried(job) || is_skipped(job) {
+            // A carried-over marker is stamped with the job's own finish (the
+            // moment its earlier-attempt result became reusable).
+            let (edge, outcome, at, why) = if is_carried(job) {
+                (
+                    Edge::Reuse,
+                    Outcome::Reused,
+                    job.completed_at,
+                    "listed under this attempt but not re-run; timed in its own attempt",
+                )
+            } else {
+                (
+                    Edge::NotApplicable,
+                    Outcome::NotApplicable,
+                    None,
+                    "API reports skipped job; no execution duration claimed",
+                )
+            };
+            events.push(
+                api_event("hosted.job", edge, None, b, at, source_ref)
+                    .with_outcome(outcome)
+                    .with_data(data)
+                    .datum("job_run_attempt", job.run_attempt)
+                    .datum("reason", why),
+            );
+            continue;
+        }
+        events.push(
+            api_event(
+                "hosted.job.queued",
+                Edge::Instant,
+                None,
+                b.clone(),
+                job.created_at,
+                source_ref,
+            )
+            .with_data(data.clone())
+            .datum("created_at", job.created_at.map(|t| t.to_rfc3339()))
+            .datum(
+                "queue_basis",
+                "API created_at; scheduler enqueue not independently reported",
+            ),
+        );
+        events.push(
+            api_event(
+                "hosted.job",
+                Edge::Begin,
+                Some(&span),
+                b.clone(),
+                job.started_at,
+                source_ref,
+            )
+            .with_data(data.clone()),
+        );
+        events.push(
+            api_event(
+                "hosted.job",
+                Edge::End,
+                Some(&span),
+                b.clone(),
+                job.completed_at,
+                source_ref,
+            )
+            .with_outcome(api_outcome(job.conclusion.as_deref()))
+            .with_data(data),
+        );
+        complete &= job.started_at.is_some()
+            && job.completed_at.is_some()
+            && !job.steps.is_empty()
+            && role != "unknown";
+        // GitHub's created_at may precede needs completion. Queue attribution
+        // is explicitly an estimate when only terminal inventory was observed.
+        // Only a predecessor executed in this same attempt releases this job;
+        // a carried-over produce job finished in an earlier attempt.
+        let predecessor = (role == "validate")
+            .then(|| executed.iter().copied().find(|j| is_produce(j)))
+            .flatten();
+        let released = predecessor.and_then(|j| j.completed_at).or(job.created_at);
+        if let Some(dependency) = predecessor {
+            let dependency_span = format!("{span}:dependency");
+            let until = job
+                .created_at
+                .zip(dependency.completed_at)
+                .map(|(created, completed)| created.max(completed));
+            for (edge, at) in [(Edge::Begin, job.created_at), (Edge::End, until)] {
+                let mut e = api_event(
+                    "hosted.job.dependency-wait",
+                    edge,
+                    Some(&dependency_span),
+                    b.clone(),
+                    at,
+                    source_ref,
+                )
+                .datum("predecessor_job_id", dependency.id)
+                .datum("basis", "created-to-needs-release estimate");
+                e.stamp.as_mut().unwrap().measurement = Measurement::Estimated;
+                events.push(e);
+            }
+        }
+        let queue = format!("{span}:queue");
+        for (edge, at) in [(Edge::Begin, released), (Edge::End, job.started_at)] {
+            let mut e = api_event(
+                "hosted.job.queue",
+                edge,
+                Some(&queue),
+                b.clone(),
+                at,
+                source_ref,
+            )
+            .datum("queue_lower_at", released.map(|t| t.to_rfc3339()))
+            .datum("queue_upper_at", job.started_at.map(|t| t.to_rfc3339()))
+            .datum("queue_basis", "dependency-release-to-start estimate");
+            e.stamp.as_mut().unwrap().measurement = Measurement::Estimated;
+            events.push(e.with_outcome(Outcome::Succeeded));
+        }
+        for step in &job.steps {
+            let (role, kit) = step_role(&step.name, kits);
+            let b = Binding {
+                step_number: Some(step.number),
+                kit_id: kit,
+                ..b.clone()
+            };
+            let step_span = format!("{span}:step:{}", step.number);
+            let skipped = step.conclusion.as_deref() == Some("skipped");
+            if skipped {
+                events.push(
+                    api_event(
+                        "hosted.step",
+                        Edge::NotApplicable,
+                        None,
+                        b,
+                        step.started_at,
+                        source_ref,
+                    )
+                    .with_parent(Some(&span))
+                    .with_outcome(Outcome::NotApplicable)
+                    .datum("role", role)
+                    .datum("source_name", step.name.clone())
+                    .datum(
+                        "reason",
+                        "API reports skipped; no execution duration claimed",
+                    ),
+                );
+                continue;
+            }
+            complete &= step.started_at.is_some() && step.completed_at.is_some();
+            for (edge, at) in [
+                (Edge::Begin, step.started_at),
+                (Edge::End, step.completed_at),
+            ] {
+                events.push(
+                    api_event(
+                        "hosted.step",
+                        edge,
+                        Some(&step_span),
+                        b.clone(),
+                        at,
+                        source_ref,
+                    )
+                    .with_parent(Some(&span))
+                    .with_outcome(api_outcome(step.conclusion.as_deref()))
+                    .datum("role", role.clone())
+                    .datum("source_name", step.name.clone())
+                    .datum("status", step.status.clone())
+                    .datum("conclusion", step.conclusion.clone())
+                    .datum("granularity", "jobs-api-step")
+                    .datum(
+                        "aggregate",
+                        matches!(role.as_str(), "produce.build-sign" | "validate.exact-asset"),
+                    ),
+                );
+            }
+        }
+    }
+    let finish = executed
+        .iter()
+        .map(|j| j.completed_at)
+        .collect::<Option<Vec<_>>>()
+        .and_then(|v| v.into_iter().max());
+    let started = executed.iter().filter_map(|j| j.created_at).min();
+    let span = format!(
+        "run:{}:{}",
+        binding.run_id.unwrap_or_default(),
+        binding.run_attempt.unwrap_or_default()
+    );
+    events.push(api_event(
+        "hosted.run",
+        Edge::Begin,
+        Some(&span),
+        binding.clone(),
+        started,
+        source_ref,
+    ));
+    events.push(
+        api_event(
+            "hosted.run",
+            Edge::End,
+            Some(&span),
+            binding.clone(),
+            finish,
+            source_ref,
+        )
+        .with_outcome(
+            if !executed.is_empty()
+                && executed
+                    .iter()
+                    .all(|j| j.conclusion.as_deref() == Some("success"))
+            {
+                Outcome::Succeeded
+            } else {
+                Outcome::Failed
+            },
+        ),
+    );
+    LocalTrace {
+        schema: timing::EVENT_SCHEMA,
+        binding,
+        clock_id: "github-actions-api".into(),
+        measurement: if modelled {
+            Measurement::Modelled
+        } else {
+            Measurement::SourceObserved
+        },
+        events,
+        complete,
+        loss_count: 0,
+    }
+}
+
+/// Bounded re-reads of an unsettled or failed job inventory.
+const INVENTORY_TRIES: u32 = 3;
+const INVENTORY_RETRY_SECONDS: u64 = 5;
+
+/// Every executed job and step has a terminal clock (skipped ones claim none).
+fn settled(jobs: &[JobTiming]) -> bool {
+    jobs.iter()
+        .filter(|j| j.conclusion.as_deref() != Some("skipped"))
+        .all(|j| {
+            j.completed_at.is_some()
+                && j.steps
+                    .iter()
+                    .filter(|s| s.conclusion.as_deref() != Some("skipped"))
+                    .all(|s| s.completed_at.is_some())
+        })
+}
+
+/// Job IDs an attempt's trace timed itself (not carried-over or skipped).
+fn timed_jobs(trace: &LocalTrace) -> Vec<u64> {
+    trace
+        .events
+        .iter()
+        .filter(|e| e.event == "hosted.job" && e.edge == Edge::Begin)
+        .filter_map(|e| e.binding.job_id)
+        .collect()
+}
+
+fn collect_job_timings(ctx: &Ctx, item: &str, run: &RunInfo) {
+    let Some(recorder) = ctx.timing_recorder() else {
+        return;
+    };
+    let base = Binding {
+        workflow: Some(run.workflow.clone()),
+        workflow_sha256: ctx
+            .w
+            .source
+            .file_at(
+                &ctx.j.commit,
+                &format!(".github/workflows/{}", run.workflow),
+            )
+            .ok()
+            .flatten()
+            .map(|bytes| sha256(&bytes)),
+        run_id: Some(run.id),
+        ..hosted_binding(item)
+    };
+    // Recover every prior attempt on resume, and collect before rerun so
+    // failed jobs cannot disappear into the latest-attempt view.
+    let mut carried = BTreeSet::new();
+    for attempt in 1..=run.attempt {
+        let binding = Binding {
+            run_attempt: Some(attempt),
+            ..base.clone()
+        };
+        let result = (|| -> anyhow::Result<()> {
+            let dir = ctx.store.path("evidence/hosted");
+            crate::release::util::private_dir(&dir)?;
+            let trace_path = dir.join(format!("{}-{attempt}-trace.json", run.id));
+            if trace_path.exists() {
+                carried.extend(timed_jobs(&timing::read_trace(&trace_path)?));
+                timing::import_trace(&recorder, ctx.w.clock.now(), &trace_path, &binding, None)?;
+                return Ok(());
+            }
+            // A transient API failure, or an inventory read the instant the
+            // run completed (null terminal clocks), is retried a bounded
+            // number of times before it becomes a permanent, cached gap.
+            let mut tries = 0;
+            let (retrieved_at, jobs) = loop {
+                tries += 1;
+                let retrieved_at = ctx.w.clock.now();
+                match ctx.w.forge.job_timings(run.id, attempt) {
+                    Ok(jobs) if settled(&jobs) || tries >= INVENTORY_TRIES => {
+                        break (retrieved_at, jobs)
+                    }
+                    Err(e) if tries >= INVENTORY_TRIES => return Err(e),
+                    // An interrupt is honoured now, never delayed by a retry.
+                    Err(e) if ctx.w.interrupted().is_err() => return Err(e),
+                    _ => controller_wait(ctx, INVENTORY_RETRY_SECONDS, "job-inventory-settle"),
+                }
+            };
+            // Jobs carried over from an earlier attempt keep their own
+            // run_attempt; a later attempt never appears in this inventory.
+            anyhow::ensure!(
+                jobs.iter()
+                    .all(|j| j.run_id == run.id && (1..=attempt).contains(&j.run_attempt)),
+                "job identity mismatch"
+            );
+            let bytes = serde_json::to_vec(
+                &serde_json::json!({"run": run, "requested_attempt": attempt, "jobs": jobs}),
+            )?;
+            let digest = sha256(&bytes);
+            let rel = format!("evidence/hosted/{digest}-jobs.json");
+            crate::release::util::write_atomic(&ctx.store.path(&rel), &bytes)?;
+            crate::release::util::write_json(
+                &dir.join(format!("{}-{attempt}-retrieval.json", run.id)),
+                &serde_json::json!({
+                    "retrieved_at": retrieved_at, "retrieved_finished_at": ctx.w.clock.now(),
+                    "source": if ctx.w.production { "github-api-reported" } else { "modelled" },
+                    "endpoint": format!("repos/{}/actions/runs/{}/attempts/{attempt}/jobs?per_page=100", ctx.j.repo, run.id),
+                    "raw_path": rel, "raw_sha256": digest,
+                }),
+            )?;
+            let kits = ctx
+                .plan
+                .native
+                .iter()
+                .filter(|n| binding.asset.as_deref() == Some(&n.asset))
+                .map(|n| {
+                    (
+                        n.id.clone(),
+                        ctx.plan.asset(&n.asset).and_then(|a| a.native.as_ref()) == Some(&n.id),
+                    )
+                })
+                .collect::<Vec<_>>();
+            let mut trace = jobs_trace(
+                binding.clone(),
+                &jobs,
+                &kits,
+                &rel,
+                !ctx.w.production,
+                &carried,
+            );
+            carried.extend(timed_jobs(&trace));
+            if attempt == 1 {
+                // The run API creation clock is distinct from job creation.
+                // Legacy RunInfo cannot represent a null clock: its epoch
+                // sentinel must not become a fabricated release timestamp.
+                let created = (run.created.timestamp() > 0).then_some(run.created);
+                if let Some(e) = trace
+                    .events
+                    .iter_mut()
+                    .find(|e| e.event == "hosted.run" && e.edge == Edge::Begin)
+                {
+                    e.stamp = Some(Stamp::api(created, Some(rel.clone())));
+                    if created.is_none() {
+                        e.reason_code = Some(timing::reason::SOURCE_TIME_MISSING.into());
+                        trace.complete = false;
+                    }
+                }
+            }
+            if attempt > 1 {
+                ctx.timing_event(
+                    EventInput::instant("hosted", "hosted.retry")
+                        .with_binding(binding.clone())
+                        .datum("stage", "historical-attempt-collected")
+                        .datum("previous_attempt", attempt - 1)
+                        .datum("jobs_sha256", digest.clone()),
+                );
+            }
+            timing::write_trace(&trace_path, &trace)?;
+            timing::import_trace(&recorder, ctx.w.clock.now(), &trace_path, &binding, None)?;
+            Ok(())
+        })();
+        if result.is_err() {
+            timing_gap(
+                ctx,
+                binding,
+                "attempt-specific job timing collection failed; see retained snapshot if present",
+            );
+        }
+    }
+}
 
 fn branch(ctx: &Ctx) -> String {
     ctx.j.push_ref.trim_start_matches("heads/").to_string()
@@ -115,6 +893,23 @@ fn attach(ctx: &mut Ctx, s: &Slot, runs: &[RunInfo]) -> Step {
         Slot::Ci => "ci",
         Slot::Build(a) => a.as_str(),
     };
+    for run in runs {
+        ctx.timing_event(
+            EventInput::instant("hosted", "hosted.run.attached")
+                .with_binding(Binding {
+                    run_id: Some(run.id),
+                    run_attempt: Some(run.attempt),
+                    workflow: Some(run.workflow.clone()),
+                    ..hosted_binding(name)
+                })
+                .datum("canonical_run_id", canonical)
+                .datum("duplicate", run.id != canonical)
+                .datum("created_at", run.created.to_rfc3339()),
+        );
+        if run.completed() {
+            collect_job_timings(ctx, name, run);
+        }
+    }
     ctx.progress(
         name,
         format!(
@@ -137,6 +932,19 @@ fn reuse_ci(ctx: &mut Ctx) -> Step<bool> {
     runs.sort_by_key(|r| std::cmp::Reverse(r.id));
     for run in runs.into_iter().take(5) {
         if let Ok(v) = verify_ci(ctx, &run) {
+            collect_job_timings(ctx, "ci", &run);
+            ctx.timing_event(
+                EventInput::reuse(
+                    "hosted",
+                    "hosted.dispatch",
+                    Binding {
+                        run_id: Some(run.id),
+                        run_attempt: Some(run.attempt),
+                        ..hosted_binding("ci")
+                    },
+                )
+                .datum("verified_evidence_sha256", sha256(&v.1)),
+            );
             ctx.j.ci.dispatch = Dispatch {
                 key: key(ctx, &Slot::Ci),
                 acked: true,
@@ -199,7 +1007,30 @@ pub fn dispatch(ctx: &mut Ctx) -> Step {
         if ctx.w.forge.workflow_revision(&wf, &git_ref)?.is_none() {
             stop!("workflow-missing", "{wf} does not exist at {git_ref}");
         }
-        match ctx.w.forge.dispatch(&wf, &git_ref, &inputs(ctx, s)) {
+        let span = ctx.timing_begin(
+            EventInput::interval("hosted", "hosted.dispatch", hosted_binding(name))
+                .datum("workflow", wf.clone())
+                .datum("key", key(ctx, s)),
+        );
+        let result = ctx.w.forge.dispatch(&wf, &git_ref, &inputs(ctx, s));
+        if result
+            .as_ref()
+            .err()
+            .is_some_and(|e| e.kind == crate::release::error::Kind::Killed)
+        {
+            return result;
+        }
+        ctx.timing_end_with(
+            span.as_deref(),
+            match &result {
+                Ok(()) => Outcome::Succeeded,
+                Err(e) if e.code == "network" => Outcome::Unknown,
+                Err(e) => stop_outcome(e),
+            },
+            result.as_ref().err().map(|e| e.code.as_str()),
+            Data::new(),
+        );
+        match result {
             Ok(()) => {
                 slot(ctx, s).acked = true;
                 ctx.save()?;
@@ -238,12 +1069,52 @@ pub fn dispatch(ctx: &mut Ctx) -> Step {
             );
         }
         ctx.w.interrupted()?;
-        ctx.w.clock.sleep(5);
+        controller_wait(ctx, 5, "dispatch-visibility");
     }
     ctx.update_claim(None)
 }
 
 fn verify_ci(ctx: &mut Ctx, run: &RunInfo) -> Step<(VerifiedCi, Vec<u8>)> {
+    let binding = Binding {
+        run_id: Some(run.id),
+        run_attempt: Some(run.attempt),
+        ..hosted_binding("ci")
+    };
+    let span = ctx.timing_begin(
+        EventInput::interval("hosted", "artifact.authenticate", binding.clone())
+            .datum("aggregate", true)
+            .datum(
+                "operations",
+                serde_json::json!(["download", "authenticate", "record-verify"]),
+            ),
+    );
+    let result = verify_ci_inner(ctx, run);
+    if !result
+        .as_ref()
+        .err()
+        .is_some_and(|e| e.kind == crate::release::error::Kind::Killed)
+    {
+        ctx.timing_end_with(
+            span.as_deref(),
+            result
+                .as_ref()
+                .map(|_| Outcome::Succeeded)
+                .unwrap_or_else(stop_outcome),
+            result.as_ref().err().map(|e| e.code.as_str()),
+            Data::new(),
+        );
+    }
+    if let Ok((_, bytes)) = &result {
+        ctx.timing_event(
+            EventInput::instant("hosted", "artifact.available")
+                .with_binding(binding)
+                .datum("verified_evidence_sha256", sha256(bytes)),
+        );
+    }
+    result
+}
+
+fn verify_ci_inner(ctx: &mut Ctx, run: &RunInfo) -> Step<(VerifiedCi, Vec<u8>)> {
     ctx.event(&format!("verifying CI evidence for run {}", run.id));
     let src = ctx.source_dir()?;
     let out = ctx
@@ -459,7 +1330,11 @@ fn failed_run(ctx: &mut Ctx, item: &str, run: &RunInfo, product_code: &str) -> S
                 || (j.failed_steps.is_empty() && j.conclusion.as_deref() != Some("timed_out"))
         });
     if !infra {
-        stop!("build-infrastructure", "{item}: run {} ended `{conclusion}` without a classifiable cause; inspect it before retrying", run.id);
+        stop!(
+            "build-infrastructure",
+            "{item}: run {} ended `{conclusion}` without a classifiable cause; inspect it before retrying",
+            run.id
+        );
     }
     if ctx.retried.insert(item.to_string()) {
         ctx.store.log(
@@ -469,7 +1344,47 @@ fn failed_run(ctx: &mut Ctx, item: &str, run: &RunInfo, product_code: &str) -> S
                 run.id, run.attempt
             ),
         );
-        ctx.w.forge.rerun_failed(run.id)?;
+        ctx.timing_event(
+            EventInput::instant("hosted", "hosted.retry")
+                .with_binding(Binding {
+                    run_id: Some(run.id),
+                    run_attempt: Some(run.attempt),
+                    ..hosted_binding(item)
+                })
+                .datum("stage", "before-rerun")
+                .datum("classification", "transport")
+                .datum(
+                    "failed_job_ids",
+                    serde_json::json!(failed.iter().map(|j| j.id).collect::<Vec<_>>()),
+                ),
+        );
+        let result = ctx.w.forge.rerun_failed(run.id);
+        if result
+            .as_ref()
+            .err()
+            .is_some_and(|e| e.kind == crate::release::error::Kind::Killed)
+        {
+            return result;
+        }
+        ctx.timing_event(
+            EventInput::instant("hosted", "hosted.retry")
+                .with_binding(Binding {
+                    run_id: Some(run.id),
+                    run_attempt: Some(run.attempt),
+                    ..hosted_binding(item)
+                })
+                .with_outcome(if result.is_ok() {
+                    Outcome::Succeeded
+                } else {
+                    Outcome::Unknown
+                })
+                .datum("stage", "rerun-response")
+                .datum(
+                    "response_code",
+                    result.as_ref().err().map(|e| e.code.clone()),
+                ),
+        );
+        result?;
         match item {
             "ci" => ctx.j.ci.auto_retried = true,
             a => {
@@ -509,7 +1424,14 @@ fn ensure_ci_evidence(ctx: &mut Ctx) -> Step {
     let Some(recorded) = ctx.j.ci.verified_sha256.clone() else {
         stop!("state-corrupt", "CI evidence was never verified");
     };
-    if sha256_file(&ci_evidence_path(ctx)).ok().as_deref() == Some(recorded.as_str()) {
+    let ci_binding = Binding {
+        run_id: ctx.j.ci.dispatch.run_id,
+        run_attempt: Some(ctx.j.ci.run_attempt),
+        ..hosted_binding("ci")
+    };
+    if retained_hash(ctx, ci_binding, || {
+        sha256_file(&ci_evidence_path(ctx)).ok().as_deref() == Some(recorded.as_str())
+    }) {
         return Ok(());
     }
     let id = ctx
@@ -523,6 +1445,7 @@ fn ensure_ci_evidence(ctx: &mut Ctx) -> Step {
         &format!("retained CI evidence of run {id} is missing or altered; re-verifying it"),
     );
     let run = ctx.w.forge.run(id)?;
+    collect_job_timings(ctx, "ci", &run);
     if !run.succeeded() || run.attempt != ctx.j.ci.run_attempt {
         stop!(
             "hosted-evidence-missing",
@@ -551,8 +1474,25 @@ fn ensure_build_evidence(ctx: &mut Ctx, asset: &str) -> Step {
     let kept = ctx.store.path(&format!("assets/{asset}"));
     let dir = ctx.store.path(&format!("assets/{asset}.d"));
     let build_json = dir.join("build.json");
+    let binding = Binding {
+        run_id: b.dispatch.run_id,
+        run_attempt: Some(b.run_attempt),
+        artifact_id: b.artifact_id,
+        asset_sha256: Some(sha.clone()),
+        ..Binding::asset(asset)
+    };
     let intact = |p: &std::path::Path, want: &str| sha256_file(p).ok().as_deref() == Some(want);
-    if intact(&kept, &sha) && intact(&dir.join(asset), &sha) && intact(&build_json, &json_sha) {
+    let matches = retained_hash(ctx, binding.clone(), || {
+        intact(&kept, &sha) && intact(&dir.join(asset), &sha) && intact(&build_json, &json_sha)
+    });
+    if matches {
+        // Reuse and availability are one fact per invocation, not per poll.
+        if !recorded_this_invocation(ctx, "artifact.available", &binding) {
+            reuse_artifact(ctx, "artifact.download", binding.clone());
+            ctx.timing_event(
+                EventInput::instant("hosted", "artifact.available").with_binding(binding),
+            );
+        }
         return Ok(());
     }
     let (Some(run_id), Some(artifact_id)) = (b.dispatch.run_id, b.artifact_id) else {
@@ -575,7 +1515,7 @@ fn ensure_build_evidence(ctx: &mut Ctx, asset: &str) -> Step {
         );
     };
     let _ = std::fs::remove_dir_all(&dir);
-    ctx.w.forge.download_artifact(run_id, &a, &dir)?;
+    download(ctx, binding.clone(), &a, &dir)?;
     if !intact(&dir.join(asset), &sha) || !intact(&build_json, &json_sha) {
         stop!(
             "build-evidence-invalid",
@@ -584,10 +1524,13 @@ fn ensure_build_evidence(ctx: &mut Ctx, asset: &str) -> Step {
     }
     let v: serde_json::Value = read_json(&build_json)
         .map_err(|e| Stop::new("build-evidence-invalid", format!("{asset}: {e:#}")))?;
-    check_build_json(ctx, asset, &sha, b.size, &v)?;
+    measured(ctx, "artifact.record-verify", binding.clone(), || {
+        check_build_json(ctx, asset, &sha, b.size, &v)
+    })?;
     if !intact(&kept, &sha) {
         std::fs::copy(dir.join(asset), &kept).map_err(anyhow::Error::from)?;
     }
+    ctx.timing_event(EventInput::instant("hosted", "artifact.available").with_binding(binding));
     Ok(())
 }
 
@@ -613,9 +1556,11 @@ fn step_ci(ctx: &mut Ctx) -> Step<bool> {
         .run_id
         .ok_or_else(|| Stop::new("state-corrupt", "CI run was never pinned"))?;
     let run = ctx.w.forge.run(id)?;
+    observe_attempt(ctx, "ci", &run);
     if !run.completed() {
         return Ok(false);
     }
+    collect_job_timings(ctx, "ci", &run);
     if !run.succeeded() {
         failed_run(ctx, "ci", &run, "ci-failed")?;
         return Ok(false);
@@ -627,21 +1572,19 @@ fn step_ci(ctx: &mut Ctx) -> Step<bool> {
     Ok(true)
 }
 
-/// The service-side stage of a hosted run in the timing ledger: when the
-/// service created it (dispatch accepted, queue begins) and when its final
-/// attempt finished (design 7.12).
+/// Preserve the service-observation marker used by older status readers.
+/// Source clocks and durations come exclusively from the imported trace.
 fn service_stage(ctx: &Ctx, item: &str, run: &RunInfo) {
-    ctx.timing(
-        "collect",
-        "service",
-        &format!(
-            "{item} run {} attempt {} created {} finished {} ({} s)",
-            run.id,
-            run.attempt,
-            run.created.to_rfc3339(),
-            run.updated.to_rfc3339(),
-            (run.updated - run.created).num_seconds()
-        ),
+    collect_job_timings(ctx, item, run);
+    ctx.timing_event(
+        EventInput::instant("hosted", "recorder.diagnostic")
+            .with_binding(Binding {
+                run_id: Some(run.id),
+                run_attempt: Some(run.attempt),
+                ..hosted_binding(item)
+            })
+            .datum("event", "service")
+            .datum("source", "attempt-specific-jobs-api"),
     );
 }
 
@@ -705,9 +1648,11 @@ fn step_build(ctx: &mut Ctx, asset: &str) -> Step<bool> {
         .run_id
         .ok_or_else(|| Stop::new("state-corrupt", format!("{asset} run was never pinned")))?;
     let run = ctx.w.forge.run(id)?;
+    observe_attempt(ctx, asset, &run);
     if !run.completed() {
         return Ok(false);
     }
+    collect_job_timings(ctx, asset, &run);
     if !run.succeeded() {
         failed_run(ctx, &format!("build.{asset}"), &run, "build-failed")?;
         return Ok(false);
@@ -740,7 +1685,8 @@ fn step_build(ctx: &mut Ctx, asset: &str) -> Step<bool> {
         a.id
     ));
     let _ = std::fs::remove_dir_all(&dir);
-    ctx.w.forge.download_artifact(id, &a, &dir)?;
+    let mut binding = artifact_binding(ctx, asset, &run, &a, None);
+    download(ctx, binding.clone(), &a, &dir)?;
     let file = dir.join(asset);
     if !file.is_file() {
         stop!(
@@ -757,15 +1703,23 @@ fn step_build(ctx: &mut Ctx, asset: &str) -> Step<bool> {
             a.id
         );
     }
-    let sha = sha256_file(&file)?;
+    let sha = measured(ctx, "artifact.hash", binding.clone(), || {
+        Ok(sha256_file(&file)?)
+    })?;
+    binding.asset_sha256 = Some(sha.clone());
     let size = std::fs::metadata(&file).map_err(anyhow::Error::from)?.len();
     let v: serde_json::Value = read_json(&build_json)
         .map_err(|e| Stop::new("build-evidence-invalid", format!("{asset}: {e:#}")))?;
-    check_build_json(ctx, asset, &sha, size, &v)?;
-    let attestation =
+    measured(ctx, "artifact.record-verify", binding.clone(), || {
+        check_build_json(ctx, asset, &sha, size, &v)
+    })?;
+    let attestation = measured(ctx, "artifact.authenticate", binding.clone(), || {
         ctx.w
             .forge
-            .verify_attestation(&file, &ctx.plan.release_workflow, &ctx.j.commit)?;
+            .verify_attestation(&file, &ctx.plan.release_workflow, &ctx.j.commit)
+    })?;
+    // Hashed once: the timing row and the build record share the digest.
+    let build_json_sha256 = sha256_file(&build_json)?;
     let kept = ctx.store.path(&format!("assets/{asset}"));
     std::fs::copy(&file, &kept).map_err(anyhow::Error::from)?;
     #[cfg(unix)]
@@ -774,6 +1728,12 @@ fn step_build(ctx: &mut Ctx, asset: &str) -> Step<bool> {
         std::fs::set_permissions(&kept, std::fs::Permissions::from_mode(0o700))
             .map_err(anyhow::Error::from)?;
     }
+    ctx.timing_event(
+        EventInput::instant("hosted", "artifact.available")
+            .with_binding(binding.clone())
+            .datum("bytes", size)
+            .datum("build_json_sha256", build_json_sha256.clone()),
+    );
     let mut kit = None;
     let mut additional_kits = BTreeMap::new();
     let ids: Vec<_> = ctx
@@ -798,7 +1758,10 @@ fn step_build(ctx: &mut Ctx, asset: &str) -> Step<bool> {
         })?;
         let kdir = ctx.store.path(&format!("kits/{nid}.d"));
         let _ = std::fs::remove_dir_all(&kdir);
-        ctx.w.forge.download_artifact(id, &ka, &kdir)?;
+        let mut kb = artifact_binding(ctx, asset, &run, &ka, Some(&nid));
+        kb.asset_sha256 = Some(sha.clone());
+        kb.kit_id = Some(nid.clone());
+        download(ctx, kb.clone(), &ka, &kdir)?;
         let tar = kdir.join(format!("{}.tar", n.kit_artifact));
         if !tar.is_file() {
             stop!(
@@ -809,38 +1772,95 @@ fn step_build(ctx: &mut Ctx, asset: &str) -> Step<bool> {
             );
         }
         // Verify before extracting or executing anything (design 7.3).
-        let att =
-            ctx.w
-                .forge
-                .verify_attestation(&tar, &ctx.plan.release_workflow, &ctx.j.commit)?;
-        let ksha = sha256_file(&tar)?;
-        native::safe_extract(&tar, &ctx.store.path(&format!("kits/{nid}")))?;
-        let k = native::check_kit(&ctx.store.path(&format!("kits/{nid}")), &n, &ctx.j.commit)?;
-        if k.tree != ctx.j.tree
-            || k.manifest_sha256 != ctx.j.manifest_sha256
-            || k.plan_sha256 != ctx.j.plan_sha256
-            || k.policy_sha256 != ctx.j.policy_sha256
-        {
-            stop!(
-                "kit-invalid",
-                "{nid}: kit source or policy differs from the pinned release plan"
-            );
+        // Authentication includes resolving and validating attested metadata;
+        // hash/unpack/record children refine this aggregate envelope.
+        let auth_span = ctx.timing_begin(
+            EventInput::interval("hosted", "artifact.authenticate", kb.clone())
+                .datum("aggregate", true),
+        );
+        let result = (|| -> Step<KitRecord> {
+            let att =
+                ctx.w
+                    .forge
+                    .verify_attestation(&tar, &ctx.plan.release_workflow, &ctx.j.commit)?;
+            let ksha = measured_in(
+                ctx,
+                "artifact.hash",
+                kb.clone(),
+                auth_span.as_deref(),
+                || Ok(sha256_file(&tar)?),
+            )?;
+            kb.kit_archive_sha256 = Some(ksha.clone());
+            measured_in(
+                ctx,
+                "artifact.unpack",
+                kb.clone(),
+                auth_span.as_deref(),
+                || native::safe_extract(&tar, &ctx.store.path(&format!("kits/{nid}"))),
+            )?;
+            measured_in(
+                ctx,
+                "artifact.record-verify",
+                kb.clone(),
+                auth_span.as_deref(),
+                || {
+                    let k = native::check_kit(
+                        &ctx.store.path(&format!("kits/{nid}")),
+                        &n,
+                        &ctx.j.commit,
+                    )?;
+                    if k.tree != ctx.j.tree
+                        || k.manifest_sha256 != ctx.j.manifest_sha256
+                        || k.plan_sha256 != ctx.j.plan_sha256
+                        || k.policy_sha256 != ctx.j.policy_sha256
+                    {
+                        stop!(
+                            "kit-invalid",
+                            "{nid}: kit source or policy differs from the pinned release plan"
+                        );
+                    }
+                    if let Some(suffix) = k.socket_suffix_bytes {
+                        if n.host == "local"
+                            && ctx.w.production
+                            && !native::LocalHost::new().socket_budget_ok(suffix)
+                        {
+                            stop!("mac-host", "the kit needs {suffix} socket path bytes below the private root; the canonical root is too long");
+                        }
+                    }
+                    Ok(())
+                },
+            )?;
+            Ok(KitRecord {
+                artifact_id: ka.id,
+                sha256: ksha,
+                metadata_sha256: sha256_file(&ctx.store.path(&format!("kits/{nid}/kit.json")))?,
+                attestation: att,
+            })
+        })();
+        if let Ok(record) = &result {
+            kb.kit_metadata_sha256 = Some(record.metadata_sha256.clone());
         }
-        // The kit declares how deep its harness nests sockets (incident I1).
-        if let Some(suffix) = k.socket_suffix_bytes {
-            if n.host == "local"
-                && ctx.w.production
-                && !native::LocalHost::new().socket_budget_ok(suffix)
-            {
-                stop!("mac-host", "the kit needs {suffix} socket path bytes below the private root; the canonical root is too long");
+        if !result
+            .as_ref()
+            .err()
+            .is_some_and(|e| e.kind == crate::release::error::Kind::Killed)
+        {
+            if let Some(span) = auth_span {
+                let mut end = EventInput::interval("hosted", "artifact.authenticate", kb.clone())
+                    .with_outcome(
+                        result
+                            .as_ref()
+                            .map(|_| Outcome::Succeeded)
+                            .unwrap_or_else(stop_outcome),
+                    );
+                end.edge = Edge::End;
+                end.span_id = Some(span);
+                end.reason_code = result.as_ref().err().map(|e| e.code.clone());
+                ctx.timing_event(end);
             }
         }
-        let record = KitRecord {
-            artifact_id: ka.id,
-            sha256: ksha,
-            metadata_sha256: sha256_file(&ctx.store.path(&format!("kits/{nid}/kit.json")))?,
-            attestation: att,
-        };
+        let record = result?;
+        ctx.timing_event(EventInput::instant("hosted", "artifact.available").with_binding(kb));
         if ctx.plan.asset(asset).and_then(|a| a.native.as_ref()) == Some(&nid) {
             kit = Some(record);
         } else {
@@ -852,13 +1872,14 @@ fn step_build(ctx: &mut Ctx, asset: &str) -> Step<bool> {
     rec.sha256 = Some(sha);
     rec.size = size;
     rec.attestation = Some(attestation);
-    rec.build_json_sha256 = Some(sha256_file(&build_json)?);
+    rec.build_json_sha256 = Some(build_json_sha256);
     rec.kit = kit;
     rec.additional_kits = additional_kits;
     rec.run_attempt = run.attempt;
     rec.validated = Some(run.updated);
     service_stage(ctx, &format!("build.{asset}"), &run);
     ctx.save()?;
+    ctx.timing_event(EventInput::instant("hosted", "asset.inputs-released").with_binding(binding));
     Ok(true)
 }
 
@@ -878,7 +1899,15 @@ pub(crate) fn job(ctx: &Ctx, id: &str) -> Step<Option<NativeJob>> {
     let out_dir = ctx.store.path(&format!("native/{id}"));
     crate::release::util::private_dir(&out_dir)?;
     let downloads = if n.host == "local" {
-        native::fetch_downloads(ctx.w.forge.as_ref(), &ctx.store.path("fixtures"), &n)?
+        let cache = ctx.store.path("fixtures");
+        let fetch = || native::fetch_downloads(ctx.w.forge.as_ref(), &cache, &n);
+        // Polls and seal-phase rechecks reuse verified fixtures; only an
+        // actual fetch (or rehash) is a transfer worth a timing row.
+        if native::downloads_cached(&cache, &n) {
+            fetch()?
+        } else {
+            measured(ctx, "check.transfer", Binding::check(id), fetch)?
+        }
     } else {
         vec![]
     };
@@ -902,6 +1931,191 @@ pub(crate) fn job(ctx: &Ctx, id: &str) -> Step<Option<NativeJob>> {
         deadline_seconds: n.budget_seconds + 300,
         plan: n,
     }))
+}
+
+fn history_events(ctx: &Ctx, prefix: &str) -> Vec<timing::Event> {
+    let Some(recorder) = ctx.timing_recorder() else {
+        return vec![];
+    };
+    match std::fs::read_to_string(recorder.ledger_path()) {
+        Ok(text) => {
+            // Recorder JSON is compact. Filter candidate catalogue names before
+            // decoding large hosted inventories on every scheduler tick; the
+            // parsed core Event remains the authority for all matching below.
+            let needle = format!("\"event\":\"{prefix}");
+            text.lines()
+                .filter(|line| line.contains(&needle))
+                .filter_map(|line| serde_json::from_str::<timing::Event>(line).ok())
+                .filter(|e| e.input.event.starts_with(prefix))
+                .collect()
+        }
+        Err(_) => {
+            recorder.latch_loss("native scheduler timing lookup");
+            vec![]
+        }
+    }
+}
+
+fn scheduler_events(ctx: &Ctx) -> Vec<timing::Event> {
+    let Some(recorder) = ctx.timing_recorder() else {
+        return vec![];
+    };
+    history_events(ctx, "check")
+        .into_iter()
+        .filter(|e| e.invocation_id == recorder.identity().invocation_id)
+        .collect()
+}
+
+fn check_open(ctx: &Ctx, id: &str, event: &str) -> Option<String> {
+    let events = scheduler_events(ctx);
+    events
+        .iter()
+        .rev()
+        .find(|e| {
+            e.input.event == event
+                && e.input.edge == Edge::Begin
+                && e.input.binding.check_id.as_deref() == Some(id)
+                && !events
+                    .iter()
+                    .any(|end| end.input.edge == Edge::End && end.input.span_id == e.input.span_id)
+        })
+        .and_then(|e| e.input.span_id.clone())
+}
+
+fn check_seen(ctx: &Ctx, id: &str, event: &str) -> bool {
+    scheduler_events(ctx)
+        .iter()
+        .any(|e| e.input.event == event && e.input.binding.check_id.as_deref() == Some(id))
+}
+
+fn check_binding(ctx: &Ctx, job: &NativeJob) -> Binding {
+    let build = ctx.j.builds.get(&job.plan.asset);
+    let kit = build.and_then(|b| {
+        if ctx
+            .plan
+            .asset(&job.plan.asset)
+            .and_then(|a| a.native.as_deref())
+            == Some(&job.plan.id)
+        {
+            b.kit.as_ref()
+        } else {
+            b.additional_kits.get(&job.plan.id)
+        }
+    });
+    let previous = history_events(ctx, "check")
+        .into_iter()
+        .filter(|e| {
+            e.input.event == "check"
+                && e.input.edge == Edge::Begin
+                && e.input.binding.check_id.as_deref() == Some(&job.plan.id)
+        })
+        .filter_map(|e| e.input.binding.check_attempt)
+        .max()
+        .unwrap_or(0);
+    // Resuming work an earlier invocation started (its durable result,
+    // lease or intent) continues that attempt; only a new launch is a new one.
+    let continuing = check_open(ctx, &job.plan.id, "check").is_some()
+        || (previous > 0 && native::recorded_work(job));
+    Binding {
+        check_id: Some(job.plan.id.clone()),
+        host_id: Some(job.plan.host.clone()),
+        check_attempt: Some(if continuing { previous } else { previous + 1 }),
+        asset: Some(job.plan.asset.clone()),
+        asset_sha256: Some(job.asset_sha256.clone()),
+        kit_id: Some(job.plan.id.clone()),
+        kit_archive_sha256: kit.map(|k| k.sha256.clone()),
+        kit_metadata_sha256: Some(job.kit_sha256.clone()),
+        ..Default::default()
+    }
+}
+
+/// The envelope an earlier invocation opened for this same check attempt,
+/// when this invocation is adopting its recorded work.
+fn adopted_envelope(ctx: &Ctx, job: &NativeJob, binding: &Binding) -> Option<String> {
+    if ctx.hosts.contains_key(&job.plan.id) || !native::recorded_work(job) {
+        return None;
+    }
+    let invocation = ctx.timing_recorder()?.identity().invocation_id;
+    history_events(ctx, "check")
+        .into_iter()
+        .find(|e| {
+            e.input.event == "check"
+                && e.input.edge == Edge::Begin
+                && e.invocation_id != invocation
+                && e.input.binding.check_id == binding.check_id
+                && e.input.binding.check_attempt == binding.check_attempt
+        })
+        .map(|e| e.event_id)
+}
+
+fn native_import(ctx: &Ctx, job: &NativeJob) {
+    let parent = check_open(ctx, &job.plan.id, "check");
+    if !import_native_traces(ctx, job, parent.as_deref(), false) {
+        timing_gap(
+            ctx,
+            Binding::check(&job.plan.id),
+            "native runtime timing.json missing",
+        );
+    }
+}
+
+/// Import the check's retained traces under `parent`; `controller_only`
+/// imports just the controller's own transport traces. Each trace is imported
+/// once (by digest), so traces left by a superseded launch are imported
+/// unparented before a new envelope opens and never attach to it. Returns
+/// whether the runtime `timing.json` was seen.
+fn import_native_traces(
+    ctx: &Ctx,
+    job: &NativeJob,
+    parent: Option<&str>,
+    controller_only: bool,
+) -> bool {
+    let Some(recorder) = ctx.timing_recorder() else {
+        return true;
+    };
+    // Bind to the exact asset and kit bytes, not just the check ID.
+    let expected = Binding {
+        asset_sha256: Some(job.asset_sha256.clone()),
+        kit_metadata_sha256: Some(job.kit_sha256.clone()),
+        ..Binding::check(&job.plan.id)
+    };
+    let mut found = false;
+    if let Ok(entries) = std::fs::read_dir(&job.out_dir) {
+        for file in entries.flatten() {
+            let name = file.file_name();
+            let name = name.to_string_lossy();
+            if (name == "timing.json" && !controller_only)
+                || (name.starts_with("timing-controller-") && name.ends_with(".json"))
+            {
+                found |= name == "timing.json";
+                if timing::import_trace(
+                    &recorder,
+                    ctx.w.clock.now(),
+                    &file.path(),
+                    &expected,
+                    parent,
+                )
+                .is_err()
+                {
+                    recorder.latch_loss("native source timing import");
+                }
+            }
+        }
+    }
+    found
+}
+
+fn native_release(ctx: &Ctx, id: &str, outcome: Outcome) {
+    let span = check_open(ctx, id, "check");
+    ctx.timing_event(
+        EventInput::instant("native", "check.slot-released")
+            .with_binding(Binding::check(id))
+            .with_parent(span.as_deref())
+            .with_outcome(outcome),
+    );
+    if span.is_some() {
+        ctx.timing_end(span.as_deref(), outcome, Data::new());
+    }
 }
 
 /// Recheck durable operator evidence before freezing it into the release.
@@ -969,6 +2183,20 @@ fn natives_tick(ctx: &mut Ctx) -> Step {
             continue;
         }
         let Some(job) = job(ctx, &id)? else { continue };
+        let binding = check_binding(ctx, &job);
+        let adopted = adopted_envelope(ctx, &job, &binding);
+        // An adopted attempt's inputs were ready (and its slot granted) in
+        // the invocation that launched it; never restamp them at resume.
+        if adopted.is_none() && !check_seen(ctx, &id, "check.inputs-ready") {
+            ctx.timing_event(
+                EventInput::instant("native", "check.inputs-ready").with_binding(binding.clone()),
+            );
+            ctx.timing_begin(EventInput::interval(
+                "native",
+                "check.slot-wait",
+                binding.clone(),
+            ));
+        }
         if !ctx.hosts.contains_key(&id) {
             let active = ctx
                 .hosts
@@ -1004,60 +2232,116 @@ fn natives_tick(ctx: &mut Ctx) -> Step {
                 .log("native", &format!("{id} runs on {}", host.describe()));
             ctx.progress(&id, format!("native {id}: starting"));
             ctx.hosts.insert(id.clone(), host);
+            let events = scheduler_events(ctx);
+            let occupied: Vec<_> = events
+                .iter()
+                .filter(|e| {
+                    e.input.event == "check"
+                        && e.input.edge == Edge::Begin
+                        && e.input.binding.host_id.as_deref() == Some(&job.plan.host)
+                        && !events.iter().any(|end| {
+                            end.input.edge == Edge::End && end.input.span_id == e.input.span_id
+                        })
+                })
+                .filter_map(|e| e.input.lane.as_deref())
+                .collect();
+            let lane = if occupied.contains(&"0") { "1" } else { "0" };
+            if let Some(wait) = check_open(ctx, &id, "check.slot-wait") {
+                ctx.timing_end(Some(&wait), Outcome::Succeeded, Data::new());
+            }
+            let mut envelope = EventInput::interval("native", "check", binding.clone())
+                .with_lane(lane)
+                .datum("deadline_seconds", job.deadline_seconds);
+            if adopted.is_none() {
+                // Transport traces of a superseded launch are not this attempt's.
+                import_native_traces(ctx, &job, None, true);
+            }
+            if let Some(original) = adopted {
+                envelope = envelope
+                    .datum("adopted", true)
+                    .datum("reused_from_event_id", original.clone())
+                    .with_predecessors(vec![original]);
+            }
+            ctx.timing_begin(envelope);
         }
         let host = &ctx.hosts[&id];
-        let result = host.start(&job, ctx.w).and_then(|_| host.poll(&job, ctx.w));
+        let result = host.start(&job, ctx.w).and_then(|_| {
+            if !check_seen(ctx, &id, "check.start") {
+                ctx.timing_event(
+                    EventInput::instant("native", "check.start")
+                        .with_binding(binding.clone())
+                        .with_parent(check_open(ctx, &id, "check").as_deref())
+                        .datum("stage", "start-or-adopt"),
+                );
+            }
+            host.poll(&job, ctx.w)
+        });
         match result {
             Ok(None) => {}
-            Ok(Some((path, exit))) => match native::verify_result(&job, &path, exit) {
-                Ok(rec) => {
-                    ctx.progress(&id, format!("native {id}: passed"));
-                    ctx.timing("native", "result", &format!("{id} passed"));
-                    ctx.j.native.insert(id.clone(), rec);
-                    ctx.save()?;
-                }
-                Err(stop) => {
-                    // A failed/invalid result is retained for review but
-                    // never counts as passed.
-                    let retained = ctx.store.path(&format!(
-                        "native/{id}-rejected-{}",
-                        crate::release::util::random_id()?
-                    ));
-                    std::fs::rename(&job.out_dir, &retained).map_err(anyhow::Error::from)?;
-                    crate::release::util::private_dir(&job.out_dir)?;
-                    let kept = retained.join(path.file_name().ok_or_else(|| {
-                        Stop::new("native-result-invalid", "result has no file name")
-                    })?);
-                    if matches!(
-                        stop.kind,
-                        crate::release::error::Kind::Failed | crate::release::error::Kind::Blocked
-                    ) {
-                        ctx.j.native.insert(
-                            id.clone(),
-                            crate::release::journal::NativeRecord {
-                                outcome: if stop.kind == crate::release::error::Kind::Failed {
-                                    "failed"
-                                } else {
-                                    "blocked"
-                                }
-                                .into(),
-                                result_sha256: sha256_file(&kept).unwrap_or_default(),
-                                asset_sha256: job.asset_sha256.clone(),
-                                kit_sha256: job.kit_sha256.clone(),
-                                reason: Some(stop.message.clone()),
-                                ..Default::default()
-                            },
-                        );
+            Ok(Some((path, exit))) => {
+                let result = measured(ctx, "check.result", binding, || {
+                    native::verify_result(&job, &path, exit)
+                });
+                native_import(ctx, &job);
+                let outcome = result
+                    .as_ref()
+                    .map(|_| Outcome::Succeeded)
+                    .unwrap_or_else(stop_outcome);
+                match result {
+                    Ok(rec) => {
+                        ctx.progress(&id, format!("native {id}: passed"));
+                        ctx.j.native.insert(id.clone(), rec);
                         ctx.save()?;
+                        // Succeeded only once the passing record is durable.
+                        native_release(ctx, &id, outcome);
                     }
-                    ctx.deferred.push(Stop {
-                        message: format!("{id}: {}", stop.message),
-                        ..stop
-                    });
+                    Err(stop) => {
+                        native_release(ctx, &id, outcome);
+                        // A failed/invalid result is retained for review but
+                        // never counts as passed.
+                        let retained = ctx.store.path(&format!(
+                            "native/{id}-rejected-{}",
+                            crate::release::util::random_id()?
+                        ));
+                        std::fs::rename(&job.out_dir, &retained).map_err(anyhow::Error::from)?;
+                        crate::release::util::private_dir(&job.out_dir)?;
+                        let kept = retained.join(path.file_name().ok_or_else(|| {
+                            Stop::new("native-result-invalid", "result has no file name")
+                        })?);
+                        if matches!(
+                            stop.kind,
+                            crate::release::error::Kind::Failed
+                                | crate::release::error::Kind::Blocked
+                        ) {
+                            ctx.j.native.insert(
+                                id.clone(),
+                                crate::release::journal::NativeRecord {
+                                    outcome: if stop.kind == crate::release::error::Kind::Failed {
+                                        "failed"
+                                    } else {
+                                        "blocked"
+                                    }
+                                    .into(),
+                                    result_sha256: sha256_file(&kept).unwrap_or_default(),
+                                    asset_sha256: job.asset_sha256.clone(),
+                                    kit_sha256: job.kit_sha256.clone(),
+                                    reason: Some(stop.message.clone()),
+                                    ..Default::default()
+                                },
+                            );
+                            ctx.save()?;
+                        }
+                        ctx.deferred.push(Stop {
+                            message: format!("{id}: {}", stop.message),
+                            ..stop
+                        });
+                    }
                 }
-            },
+            }
             Err(stop) if stop.kind == crate::release::error::Kind::Killed => return Err(stop),
             Err(stop) => {
+                native_import(ctx, &job);
+                native_release(ctx, &id, stop_outcome(&stop));
                 if stop.kind == crate::release::error::Kind::Failed {
                     ctx.j.native.insert(
                         id.clone(),
@@ -1102,7 +2386,7 @@ pub fn collect(ctx: &mut Ctx) -> Step {
                 "hosted work is still unfinished after {HOSTED_LIMIT_MINUTES} min; runs are kept"
             );
         }
-        ctx.w.clock.sleep(ctx.w.poll_seconds);
+        controller_wait(ctx, ctx.w.poll_seconds, "hosted-poll");
     }
 }
 
@@ -1141,7 +2425,7 @@ pub fn native_phase(ctx: &mut Ctx) -> Step {
             // Report the first cause; completed checks stay recorded.
             return Err(ctx.deferred.remove(0));
         }
-        ctx.w.clock.sleep(ctx.w.poll_seconds.min(10));
+        controller_wait(ctx, ctx.w.poll_seconds.min(10), "native-poll");
     }
 }
 
@@ -1156,4 +2440,308 @@ pub(crate) fn verify_sbx_retained(ctx: &Ctx) -> Step {
         stop!("native-result-invalid", "SBX evidence changed");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod timing_tests {
+    use super::*;
+    use crate::release::forge::StepTiming;
+    use crate::release::timing::{Identity, Recorder, RecorderConfig, Source, Verdict};
+    use awman_test_support::TestSandbox;
+
+    fn job() -> JobTiming {
+        let t = |s| Some(timing::validate::testkit::t(s));
+        JobTiming {
+            id: 42,
+            run_id: 9,
+            run_attempt: 2,
+            name: "Produce awman-macos-arm64".into(),
+            status: "completed".into(),
+            conclusion: Some("success".into()),
+            created_at: t(0),
+            started_at: t(10),
+            completed_at: t(30),
+            runner_id: Some(7),
+            runner_name: Some("Hosted Agent".into()),
+            labels: vec!["macos-15".into()],
+            runner_group_name: Some("GitHub Actions".into()),
+            steps: vec![StepTiming {
+                number: 3,
+                name: "Native test kit native.macos-arm64-apple".into(),
+                status: "completed".into(),
+                conclusion: Some("success".into()),
+                started_at: t(11),
+                completed_at: t(29),
+            }],
+        }
+    }
+    fn binding() -> Binding {
+        Binding {
+            run_id: Some(9),
+            run_attempt: Some(2),
+            ..Binding::asset("awman-macos-arm64")
+        }
+    }
+
+    #[test]
+    fn skipped_ci_jobs_claim_no_interval_and_do_not_fail_a_successful_run() {
+        // Shape of a real successful CI run: unselected matrix cells are
+        // "skipped" with empty steps and clocks that may run backwards.
+        let t = |s| Some(timing::validate::testkit::t(s));
+        let mut ran = job();
+        ran.name = "Test (ubuntu-22.04)".into();
+        let mut skipped = job();
+        skipped.id = 43;
+        skipped.name = "Lint".into();
+        skipped.conclusion = Some("skipped".into());
+        skipped.started_at = t(20);
+        skipped.completed_at = t(19);
+        skipped.steps.clear();
+        let ci = Binding {
+            job_role: Some("ci".into()),
+            ..binding()
+        };
+        let trace = jobs_trace(
+            ci,
+            &[ran, skipped],
+            &[],
+            "jobs.json",
+            false,
+            &BTreeSet::new(),
+        );
+        assert!(trace.complete);
+        let jobs = trace
+            .events
+            .iter()
+            .filter(|e| e.event == "hosted.job" && e.binding.job_id == Some(43))
+            .collect::<Vec<_>>();
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].edge, Edge::NotApplicable);
+        let end = trace
+            .events
+            .iter()
+            .find(|e| e.event == "hosted.run" && e.edge == Edge::End)
+            .unwrap();
+        assert_eq!(end.outcome, Some(Outcome::Succeeded));
+        assert_eq!(end.stamp.as_ref().unwrap().at, t(30));
+    }
+
+    #[test]
+    fn rerun_inventories_time_only_jobs_executed_in_the_requested_attempt() {
+        let t = |s| Some(timing::validate::testkit::t(s));
+        let mut produce = job();
+        produce.name = "produce".into();
+        produce.run_attempt = 1;
+        let mut validate = job();
+        validate.id = 44;
+        validate.name = "validate".into();
+        validate.created_at = t(100);
+        validate.started_at = t(110);
+        validate.completed_at = t(130);
+        // Both API shapes: the carried job keeps attempt 1, or is re-listed
+        // under attempt 2 with an ID an earlier inventory already timed.
+        let relisted = JobTiming {
+            run_attempt: 2,
+            ..produce.clone()
+        };
+        for (jobs, carried) in [
+            (vec![produce.clone(), validate.clone()], BTreeSet::new()),
+            (vec![relisted, validate.clone()], BTreeSet::from([42])),
+        ] {
+            let trace = jobs_trace(binding(), &jobs, &[], "jobs.json", false, &carried);
+            let of = |id: u64| {
+                trace
+                    .events
+                    .iter()
+                    .filter(move |e| e.binding.job_id == Some(id))
+                    .collect::<Vec<_>>()
+            };
+            let produce_rows = of(42);
+            assert_eq!(produce_rows.len(), 1);
+            assert_eq!(produce_rows[0].edge, Edge::Reuse);
+            assert!(of(44)
+                .iter()
+                .all(|e| e.event != "hosted.job.dependency-wait"));
+            let queue = of(44)
+                .into_iter()
+                .find(|e| e.event == "hosted.job.queue" && e.edge == Edge::Begin)
+                .unwrap();
+            assert_eq!(queue.stamp.as_ref().unwrap().at, t(100));
+            let begin = trace
+                .events
+                .iter()
+                .find(|e| e.event == "hosted.run" && e.edge == Edge::Begin)
+                .unwrap();
+            assert_eq!(begin.stamp.as_ref().unwrap().at, t(100));
+        }
+    }
+
+    #[test]
+    fn hosted_jobs_map_attempts_runners_and_both_kit_identities_without_command_guesses() {
+        let kits = vec![
+            ("native.macos-arm64".into(), true),
+            ("native.macos-arm64-apple".into(), false),
+        ];
+        let trace = jobs_trace(
+            binding(),
+            &[job()],
+            &kits,
+            "evidence/jobs.json",
+            false,
+            &BTreeSet::new(),
+        );
+        assert!(trace.complete);
+        let step = trace
+            .events
+            .iter()
+            .find(|e| e.event == "hosted.step" && e.edge == Edge::Begin)
+            .unwrap();
+        assert_eq!(step.data["role"], "kit.additional.build");
+        assert_eq!(
+            step.binding.kit_id.as_deref(),
+            Some("native.macos-arm64-apple")
+        );
+        assert_eq!(
+            (
+                step.binding.run_id,
+                step.binding.run_attempt,
+                step.binding.job_id,
+                step.binding.step_number
+            ),
+            (Some(9), Some(2), Some(42), Some(3))
+        );
+        assert_eq!(
+            step.stamp.as_ref().unwrap().source,
+            Source::GithubApiReported
+        );
+        assert_eq!(
+            step.stamp.as_ref().unwrap().source_ref.as_deref(),
+            Some("evidence/jobs.json")
+        );
+        let job_event = trace
+            .events
+            .iter()
+            .find(|e| e.event == "hosted.job")
+            .unwrap();
+        assert_eq!(
+            job_event.data["runner_labels"],
+            serde_json::json!(["macos-15"])
+        );
+        assert_eq!(
+            step_role("Native test kit (selected artifact target only)", &kits),
+            (
+                "kit.primary.build".into(),
+                Some("native.macos-arm64".into())
+            )
+        );
+        let linux = vec![
+            ("native.linux-x64".into(), true),
+            ("native.linux-x64-docker".into(), false),
+        ];
+        assert_eq!(
+            step_role("Attest native kit native.linux-x64-docker", &linux),
+            (
+                "kit.additional.attest".into(),
+                Some("native.linux-x64-docker".into())
+            )
+        );
+        assert_eq!(
+            step_role("Native kit payload verify", &linux).0,
+            "kit.primary.payload-verify"
+        );
+        let modelled = jobs_trace(
+            binding(),
+            &[job()],
+            &kits,
+            "evidence/jobs.json",
+            true,
+            &BTreeSet::new(),
+        );
+        assert_eq!(modelled.measurement, Measurement::Modelled);
+    }
+
+    #[test]
+    fn missing_hosted_steps_import_as_incomplete_instead_of_zero_time_success() {
+        let s = TestSandbox::named("release::hosted::missing-step-timing");
+        let mut job = job();
+        job.steps.clear();
+        let trace = jobs_trace(
+            binding(),
+            &[job],
+            &[],
+            "evidence/jobs.json",
+            false,
+            &BTreeSet::new(),
+        );
+        assert!(!trace.complete);
+        let path = s.root().join("trace.json");
+        timing::write_trace(&path, &trace).unwrap();
+        let ledger = s.root().join("timings.jsonl");
+        let recorder = Recorder::open(RecorderConfig {
+            ledger: ledger.clone(),
+            identity: Identity {
+                sample_id: "sample".into(),
+                attempt_id: "attempt".into(),
+                invocation_id: "invocation".into(),
+                ..Default::default()
+            },
+            invocation_utc: timing::validate::testkit::t(40),
+            invocation_instant: std::time::Instant::now(),
+            real_world: true,
+        })
+        .unwrap();
+        timing::import_trace(
+            &recorder,
+            timing::validate::testkit::t(40),
+            &path,
+            &binding(),
+            None,
+        )
+        .unwrap();
+        let validation = timing::validate(
+            &timing::load_ledgers(&[ledger]).unwrap(),
+            &Default::default(),
+        );
+        assert_eq!(validation.samples[0].breakdown, Verdict::Incomplete);
+        assert!(validation.samples[0]
+            .reasons
+            .iter()
+            .any(|d| d.code == timing::reason::SOURCE_EVIDENCE_MISSING));
+    }
+
+    #[test]
+    fn missing_step_finish_stays_null_and_skipped_steps_claim_no_execution() {
+        let mut job = job();
+        job.steps[0].completed_at = None;
+        let trace = jobs_trace(
+            binding(),
+            &[job.clone()],
+            &[],
+            "jobs.json",
+            false,
+            &BTreeSet::new(),
+        );
+        assert!(!trace.complete);
+        let end = trace
+            .events
+            .iter()
+            .find(|e| e.event == "hosted.step" && e.edge == Edge::End)
+            .unwrap();
+        assert_eq!(end.stamp.as_ref().unwrap().at, None);
+        assert_eq!(
+            end.reason_code.as_deref(),
+            Some(timing::reason::SOURCE_TIME_MISSING)
+        );
+        job.steps[0].conclusion = Some("skipped".into());
+        job.steps[0].started_at = None;
+        let trace = jobs_trace(binding(), &[job], &[], "jobs.json", false, &BTreeSet::new());
+        assert!(trace
+            .events
+            .iter()
+            .any(|e| e.event == "hosted.step" && e.edge == Edge::NotApplicable));
+        assert!(!trace
+            .events
+            .iter()
+            .any(|e| e.event == "hosted.step" && e.edge == Edge::Begin));
+    }
 }

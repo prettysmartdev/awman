@@ -323,13 +323,20 @@ make release [VERSION=vX.Y.Z] [LINUX_HOST=user@host] [YES=1] \
              [DECIDED_AT=<RFC 3339 time>] [REHEARSAL_REPO=<owner/repo>]
 ```
 
-`DECIDED_AT` records when release preparation began; the one-hour target is
-measured from it (otherwise from admission). Every invocation is kept in the
-timing ledger with its monotonic duration and outcome, including interrupted
-and failed ones, and the hosted runs' service creation and finish times are
-recorded. A release that takes longer than 60 minutes still finishes, but
-the output, the confirmation summary, `release-status` and `timings.jsonl`
-mark the performance target **MISSED**.
+`DECIDED_AT` records the release decision, taken before version, notes and
+documentation preparation, for example `DECIDED_AT=2026-12-01T09:00:00Z`. The
+one-hour target is measured from it (otherwise from admission). Pass the same
+value on every invocation of the release, including resumes and `SUPERSEDE=1`.
+The value present when the attempt is pinned is kept, so a resume cannot add or
+correct it; superseding with a different value makes the timing sample invalid.
+A release without it works normally but has no decision-to-verification
+measurement.
+
+A release that takes longer than 60 minutes still finishes, but the output, the
+confirmation summary, `release-status` and `timings.jsonl` mark the performance
+target **MISSED**. That live marker counts whole elapsed minutes above 60; the
+[timing report](#release-timing) counts exactly 60 minutes or more as not under
+an hour.
 
 | Phase | What happens |
 |---|---|
@@ -381,9 +388,17 @@ observed, including Actions run links and active steps when available. A
 heartbeat appears at least every 30 seconds while a phase is running, including
 during a blocking service call. Evidence verification and draft reconciliation
 report each item; uploads include file sizes. The only private paths printed are
-the operator's phase log and timing ledger locations. Credentials, tokens, raw
-command output and other private paths remain in the private attempt state.
+the operator's phase log and timing ledger locations, and in `release-status`
+the attempt directory named in its timing report command. Credentials, tokens,
+raw command output and other private paths remain in the private attempt state.
 The publication prompt has a prominent heading.
+
+A successful run ends with the elapsed minutes since the decision (or since
+admission), any **MISSED** line, the number of invocations and their controller
+time, each phase's duration and the `timings.jsonl` path. If the ledger could not
+record everything, it also prints `timing: INCOMPLETE (<reason>)`, and a failed
+write warns once with `release: warning: timing …`. These concern the measurement
+only: they never change the release result, its recovery or its exit code.
 
 On any stop, preceding progress messages are permitted. The final two lines
 are exactly one primary error and its recovery instruction:
@@ -505,17 +520,95 @@ SBX was selected, the SBX limits sentence, and the age and result of the latest
 including one not started or still running, is also listed as BLOCKED; read the
 first error and its logs before repairing a service. A published release without a
 receipt is reported as published but unverified. `release-abandon` is refused
-once the tag exists and never deletes a draft or claim it does not own.
+once the tag exists and never deletes a draft or claim it does not own. It
+deletes the attempt's timing ledger with the rest of its state, so
+[copy it first](release-measurements.md#collecting-real-samples) if the attempt
+is a timing sample.
+
+`release-status` also shows the controller invocation count and time, and ends
+with one timing line and the command for the full report:
+
+| Timing line begins | Meaning |
+|---|---|
+| `timing: COMPLETE` | A verified release with a complete breakdown; the line adds the minutes from decision to verification when a valid decision was recorded |
+| `timing: <OUTCOME>; not a complete success sample` | The trace is complete but the outcome, such as a prepublication rehearsal or a stopped attempt, is not a verified release |
+| `timing: INCOMPLETE (…)` | Required records are missing or unclosed, with up to three reason codes shown |
+| `timing: INVALID (…)` | Records contradict each other, for example `clock-skew` or `decision-changed` |
+| `timing: UNMEASURED` | No timing ledger was recorded |
+
+`COMPLETE` does not by itself make a sample count towards p50 or p95; see
+[eligibility](release-measurements.md#completeness-and-eligibility).
 
 Private attempt state lives under `$AWMAN_RELEASE_STATE`, or
 `$(git rev-parse --git-common-dir)/awman-release/`. It is private to the clone,
 survives `cargo clean`, and holds the journal, exact plan bytes, verified
-downloads, native results, SBX evidence, release evidence and `timings.jsonl`.
+downloads, native results, SBX evidence, release evidence and the timing records.
 A lost state directory recovers the SBX selection from the remote claim and,
-once sealed, the native and SBX records from the sealed evidence. The journal is a cache,
+once sealed, the native and SBX records from the sealed evidence. Lost timing
+history is not recovered: the measurement is marked incomplete. The journal is a cache,
 never proof; the remote claim and the seal are the authority. The remote claim
 is the branch `awman-release-state/<version>`, kept as an audit record after
 publication.
+
+## Release timing
+
+Every `make release` invocation, including refused, failed, blocked and
+interrupted ones, is recorded in a private timing ledger. `release-doctor`,
+`release-status` and the report itself are not recorded. The ledger is a
+measurement record only: it never authorizes publication, changes recovery or
+substitutes for release evidence, and it is not uploaded with the release.
+
+| Under the private state root | Contents |
+|---|---|
+| `<attempt>/timings.jsonl` | The attempt's events: phases, hosted jobs and steps, artifact transfers, real-host checks and waits, seal steps, confirmation, publication, verification and the receipt |
+| `<attempt>/timing-health.json` | Whether any record was lost |
+| `<attempt>/timing-context.json` | The operator's declared environment and cold/warm condition, as read at admission |
+| `<attempt>/evidence/hosted/`, `<attempt>/evidence/timing/` | Retained timing sources: GitHub job records and imported traces |
+| `timing-invocations/<id>/` | Each invocation's records from before it is attached to an attempt, including refused admissions |
+| `superseded-<version>-…/` | The ledger of an attempt replaced by `SUPERSEDE=1` |
+
+`<attempt>` is `vX.Y.Z`, `rehearsal-vX.Y.Z` or `disposable-vX.Y.Z`.
+
+To measure a release, pass `DECIDED_AT` and, before starting it, declare its
+conditions in a JSON file named by the clone's local Git config:
+
+```sh
+git config --local awman.release.timingContext /absolute/path/context.json
+```
+
+The [file format and the sampling procedure](release-measurements.md#collecting-real-samples)
+are in the measurements document. Without a declared context the release is
+unaffected, but its condition is `unknown` and it cannot count towards a
+percentile.
+
+### Timing report
+
+```sh
+make release-timings                                    # this clone's state root
+make release-timings LEDGER=/absolute/path              # a state root, attempt directory or JSONL file
+make release-timings LEDGER='/path with spaces' JSON=1  # JSON; add -s to make when redirecting
+cargo xtask release timings --ledger /first --ledger /second [--json]
+```
+
+The report is read-only and needs no GitHub access. Without a path it reads the
+clone's state root, so outside a Git checkout pass one. A directory is searched
+for timing ledgers, including superseded and per-invocation ones, without
+following symlinks.
+
+The text output shows, per sample, its cohort, SBX selection, condition, outcome,
+completeness with reasons, the main durations and the critical path with each
+segment's source; then each cohort's sample count, percentiles, failures and
+target verdicts. Samples are marked `REAL-MEASURED` only when they qualify for a
+percentile, otherwise `SOURCE-OBSERVED` or `MODELLED`. With fewer than 10
+qualifying samples p50 and p95 are blank and `UNMEASURED`. Selection rollups,
+which acceptance is judged on, and the detailed component timings are in the JSON
+output only. JSON includes local file paths.
+
+Exit 0 means a report was produced, whatever it says, including `MISS` and
+`UNMEASURED`. Exit 2 means bad arguments, no readable input or an output failure.
+A ledger written before the current format still loads, as a historical,
+incomplete record. Definitions and acceptance rules are in
+[release-measurements.md](release-measurements.md).
 
 ## Rehearsal
 
@@ -540,7 +633,10 @@ hosts and their Apple Containers, Docker and SBX services. Run it once without
 `LINUX_HOST` (saved host, SBX on the Mac only) and once with it (Linux SBX
 selected) to exercise both selections. A finished rehearsal keeps its local
 state; remove it with `make release-abandon VERSION=vX.Y.Z REHEARSE=1`, after
-copying any evidence you want, before starting the next one. It pushes to a `rehearsal/<nonce>` branch, uses a separate claim,
+copying any evidence and timing ledger you want, before starting the next one.
+Rerunning an abandoned rehearsal on the same commit and version adopts its
+earlier hosted runs; use a new commit when the builds must run again, as a timing
+sample requires. It pushes to a `rehearsal/<nonce>` branch, uses a separate claim,
 builds a draft, then stops before landing and deletes its draft. It can never
 land, tag or publish (`rehearsal-refused`). It needs `release.yml` and the
 current `ci.yml` on the default branch. It measures prepublication work only.

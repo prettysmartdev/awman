@@ -76,11 +76,14 @@ pub fn exec(
     agent: &str,
     prompt: &str,
 ) -> awman_test_support::process::Output {
-    run_exact(s, exe)
+    let span = timing::Span::new(s, "check.run", "offline-session");
+    let out = run_exact(s, exe)
         .current_dir(repo)
         .env("AWMAN_TEST_BUILTIN", "1")
         .args(["exec", "prompt", "-n", "--agent", agent, prompt])
-        .run()
+        .run();
+    span.finish(out.exit.success() || out.exit == Exit::Code(37));
+    out
 }
 pub fn boot(s: &TestSandbox, exe: &Path, archive: &Path) {
     let repo = prepare(s, archive, "claude", "#!/bin/sh\nIFS= read -r prompt\nprintf 'GUEST_UID=%s\\n' \"$(id -u)\"\nprintf 'GUEST_PROMPT=%s\\n' \"$prompt\"\necho guest-stderr >&2\nexit 37\n");
@@ -95,6 +98,7 @@ pub fn boot(s: &TestSandbox, exe: &Path, archive: &Path) {
     assert!(String::from_utf8_lossy(&out.stderr).contains("guest-stderr"));
 }
 pub fn ready(s: &TestSandbox, exe: &Path, repo: &Path) {
+    let span = timing::Span::new(s, "check.ready", "offline-guest-prepare");
     let out = run_exact(s, exe)
         .current_dir(repo)
         .env("AWMAN_TEST_BUILTIN", "1")
@@ -109,6 +113,7 @@ pub fn ready(s: &TestSandbox, exe: &Path, repo: &Path) {
         out.stdout_text(),
         out.stderr_text()
     );
+    span.finish(true);
 }
 /// Probe configuration syntax using only config commands in a private home.
 /// Published predecessors can predate the runtime.kind schema. This adapts test

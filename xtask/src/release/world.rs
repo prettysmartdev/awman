@@ -78,6 +78,11 @@ pub trait Clock {
 pub trait Prompt {
     /// Show the summary and ask for publication confirmation.
     fn confirm(&self, summary: &str) -> bool;
+    /// How the answer is obtained, recorded with the confirmation timing
+    /// (`interactive`, `yes-flag`, `scripted`). Unknown unless stated.
+    fn mode(&self) -> &'static str {
+        "unknown"
+    }
 }
 
 /// Creates the host for one native check. Production chooses `LocalHost`
@@ -388,6 +393,13 @@ pub struct TtyPrompt {
 }
 
 impl Prompt for TtyPrompt {
+    fn mode(&self) -> &'static str {
+        if self.yes {
+            "yes-flag"
+        } else {
+            "interactive"
+        }
+    }
     fn confirm(&self, summary: &str) -> bool {
         println!("{summary}");
         if self.yes {

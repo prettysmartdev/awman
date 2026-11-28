@@ -274,4 +274,61 @@ mod tests {
         let bad = text.replace("'ubuntu-22.04' }}", "'self-hosted' }}");
         assert!(!release_contract(&bad).is_empty());
     }
+
+    #[test]
+    fn timing_step_splits_preserve_the_ordered_release_commands_and_kit_conditions() {
+        let template =
+            include_str!("../gates/render/workflows/release.yml").replace("@@EXTRA_NATIVE@@", "");
+        let original: Value = serde_yaml::from_str(&template).unwrap();
+        let rendered: Value =
+            serde_yaml::from_str(include_str!("../../../.github/workflows/release.yml")).unwrap();
+        let commands = |doc: &Value, role: &str| {
+            doc["jobs"][role]["steps"]
+                .as_sequence()
+                .unwrap()
+                .iter()
+                .take_while(|step| {
+                    !step["name"]
+                        .as_str()
+                        .unwrap_or("")
+                        .starts_with("Checkpoint availability for")
+                })
+                .filter_map(|step| step["run"].as_str())
+                .flat_map(|script| script.lines())
+                .map(str::trim)
+                // The triple is resolved again in the new verify step because
+                // GitHub runs each step in a new shell. Command inputs agree.
+                .filter(|line| !line.is_empty() && !line.starts_with("triple="))
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        };
+        for role in ["produce", "validate"] {
+            assert_eq!(
+                commands(&original, role),
+                commands(&rendered, role),
+                "{role}"
+            );
+        }
+        let steps = rendered["jobs"]["produce"]["steps"].as_sequence().unwrap();
+        let original_condition = original["jobs"]["produce"]["steps"]
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .find(|step| step["name"] == "Native test kit (selected artifact target only)")
+            .unwrap()["if"]
+            .clone();
+        for name in [
+            "Native kit payload fetch",
+            "Native kit payload verify",
+            "Native kit test-runner install",
+            "Native kit pack",
+        ] {
+            let step = steps.iter().find(|step| step["name"] == name).unwrap();
+            assert_eq!(step["if"], original_condition);
+            assert_eq!(
+                step["env"]["NATIVE"],
+                "${{ steps.checkpoint.outputs.native }}"
+            );
+        }
+    }
 }

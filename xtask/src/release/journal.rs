@@ -238,6 +238,9 @@ pub struct Journal {
     pub(crate) sbx_smoke: BTreeMap<String, super::runtime_smoke::sbx::SbxSmokeRecord>,
     #[serde(default)]
     pub release: ReleaseRecord,
+    /// Timing ledger identity (WI 0097); absent in older journals.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timing: Option<TimingMeta>,
 }
 
 impl Journal {
@@ -331,6 +334,11 @@ impl StateRoot {
 
 pub struct Store {
     pub dir: PathBuf,
+    /// The attempt's timing recorder (design 1.4), attached after admission
+    /// recovery; `None` for read-only views and before attachment.
+    timing: std::sync::Mutex<Option<super::timing::Recorder>>,
+    /// Timing observations that had no recorder or could not be written.
+    unrecorded: std::sync::atomic::AtomicU64,
     #[cfg(unix)]
     _lock: Option<nix::fcntl::Flock<std::fs::File>>,
     #[cfg(windows)]
@@ -416,6 +424,8 @@ impl Store {
         .ok();
         Ok(Store {
             dir: dir.to_path_buf(),
+            timing: Default::default(),
+            unrecorded: Default::default(),
             _lock: Some(lock),
         })
     }
@@ -424,6 +434,8 @@ impl Store {
     pub fn view(dir: &Path) -> Store {
         Store {
             dir: dir.to_path_buf(),
+            timing: Default::default(),
+            unrecorded: Default::default(),
             _lock: None,
         }
     }
@@ -457,17 +469,92 @@ impl Store {
         self.dir.join(rel)
     }
 
-    /// Append one timing event (design 7.12). Wall-clock timestamps survive
-    /// interruptions, so a resumed attempt keeps its total elapsed time.
+    pub fn timing_path(&self) -> PathBuf {
+        self.dir.join(super::timing::LEDGER_FILE)
+    }
+
+    /// Attach the attempt's timing recorder (replacing any previous one).
+    pub fn attach_timing(&self, recorder: super::timing::Recorder) {
+        *self.timing.lock().unwrap_or_else(|p| p.into_inner()) = Some(recorder);
+    }
+
+    pub fn timing_recorder(&self) -> Option<super::timing::Recorder> {
+        self.timing
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    /// Record one structured timing event. Without a recorder nothing can
+    /// be written; the miss is counted and timing health turns dirty.
+    pub fn timing_event(
+        &self,
+        now: DateTime<Utc>,
+        input: super::timing::EventInput,
+    ) -> Option<super::timing::EventId> {
+        match self.timing_recorder() {
+            Some(r) => r.record(now, input),
+            None => {
+                self.note_unrecorded();
+                None
+            }
+        }
+    }
+
+    pub(crate) fn note_unrecorded(&self) {
+        self.unrecorded
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub fn timing_health(&self) -> super::timing::TimingHealth {
+        let unrecorded = self.unrecorded.load(std::sync::atomic::Ordering::Relaxed);
+        let mut h = match self.timing_recorder() {
+            Some(r) => r.health(),
+            None => super::timing::TimingHealth {
+                loss_count: 0,
+                dirty: true,
+                reasons: vec!["no timing recorder attached".into()],
+            },
+        };
+        if unrecorded > 0 {
+            h.loss_count += unrecorded;
+            h.dirty = true;
+            h.reasons.push(format!(
+                "{unrecorded} timing observation(s) had no recorder"
+            ));
+        }
+        h
+    }
+
+    /// Compatibility adapter for the original `{at, phase, event, detail}`
+    /// call shape (design 8). With a recorder this is a schema-2
+    /// `legacy.compat` diagnostic carrying the original strings in `data`;
+    /// it never satisfies a required boundary. Without one (read-only
+    /// views) the original pre-schema line is appended, which marks that
+    /// ledger legacy/incomplete. A failed write is counted, never silent.
     pub fn timing(&self, now: DateTime<Utc>, phase: &str, event: &str, detail: &str) {
+        if let Some(r) = self.timing_recorder() {
+            let input = super::timing::EventInput::instant(phase, "legacy.compat")
+                .datum("phase", phase)
+                .datum("event", event)
+                .datum("detail", detail);
+            r.record(now, input);
+            return;
+        }
         use std::io::Write;
         let line = serde_json::json!({"at": now.to_rfc3339(), "phase": phase, "event": event, "detail": detail});
-        if let Ok(mut f) = std::fs::OpenOptions::new()
+        let written = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
-            .open(self.dir.join("timings.jsonl"))
-        {
-            let _ = writeln!(f, "{line}");
+            .open(self.timing_path())
+            .and_then(|mut f| writeln!(f, "{line}"));
+        if let Err(e) = written {
+            if self.unrecorded.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+                eprintln!(
+                    "release: warning: timing ledger write failed ({e}); timing is INCOMPLETE"
+                );
+            }
+            self.note_unrecorded();
         }
     }
 
@@ -500,6 +587,54 @@ mod tests {
         ] {
             assert_ne!(base, other);
         }
+    }
+
+    #[test]
+    fn compat_timing_is_loss_aware_with_and_without_a_recorder() {
+        use crate::release::timing::{EventInput, Identity, Recorder, RecorderConfig};
+        let s = awman_test_support::TestSandbox::named("release::journal::compat_timing");
+        let now: DateTime<Utc> = "2026-11-28T10:00:00Z".parse().unwrap();
+        // Without a recorder: the original pre-schema line (legacy).
+        let view = Store::view(&s.root().join("v"));
+        std::fs::create_dir_all(&view.dir).unwrap();
+        view.timing(now, "target", "missed", "61 min");
+        let text = std::fs::read_to_string(view.timing_path()).unwrap();
+        assert!(text.contains("\"event\":\"missed\"") && !text.contains("schema"));
+        assert!(view
+            .timing_event(now, EventInput::instant("x", "decision"))
+            .is_none());
+        assert!(
+            view.timing_health().dirty,
+            "a typed event with no recorder is a gap"
+        );
+        // A failed legacy write is counted, never silent.
+        let broken = Store::view(&s.root().join("b"));
+        std::fs::create_dir_all(broken.timing_path()).unwrap();
+        broken.timing(now, "p", "e", "");
+        assert_eq!(broken.timing_health().loss_count, 1);
+        // With a recorder: a schema-2 diagnostic keeping the original strings.
+        let store = Store::view(&s.root().join("r"));
+        let r = Recorder::open(RecorderConfig {
+            ledger: store.timing_path(),
+            identity: Identity {
+                invocation_id: "i".into(),
+                ..Default::default()
+            },
+            invocation_utc: now,
+            invocation_instant: std::time::Instant::now(),
+            real_world: true,
+        })
+        .unwrap();
+        store.attach_timing(r);
+        store.timing(now, "target", "missed", "61 min");
+        let line = std::fs::read_to_string(store.timing_path()).unwrap();
+        let v: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
+        assert_eq!(
+            (v["schema"].as_u64(), v["event"].as_str()),
+            (Some(2), Some("legacy.compat"))
+        );
+        assert_eq!(v["data"]["event"], "missed");
+        assert!(!store.timing_health().dirty);
     }
 
     #[test]
@@ -538,4 +673,25 @@ impl Journal {
         let minutes = (now - self.clock_start()).num_minutes();
         (minutes, minutes > TARGET_MINUTES)
     }
+}
+
+/// Timing identity of an attempt, kept across invocations (design 1.1).
+/// Optional so journals written before it remain loadable.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct TimingMeta {
+    /// Decision lineage: kept through resume and same-decision supersede.
+    pub sample_id: String,
+    /// This attempt (a superseding generation gets a new one).
+    pub attempt_id: String,
+    #[serde(default)]
+    pub supersedes_attempt_id: Option<String>,
+    /// Every controller invocation that recorded into this attempt.
+    #[serde(default)]
+    pub invocation_ids: Vec<String>,
+    /// Frozen measurement context (cohort kind, selection, condition).
+    #[serde(default)]
+    pub context: super::timing::CohortKey,
+    /// Digest of the snapshotted operator context file, if any.
+    #[serde(default)]
+    pub context_sha256: Option<String>,
 }

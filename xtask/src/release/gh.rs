@@ -169,6 +169,66 @@ fn time(v: &Value, k: &str) -> chrono::DateTime<chrono::Utc> {
         .unwrap_or_default()
 }
 
+/// Whitelist public timing fields; never retain URLs, tokens or logs.
+fn job_timing(v: &Value, run_id: u64, attempt: u32) -> anyhow::Result<JobTiming> {
+    let optional_time = |v: &Value, key: &str| {
+        v[key]
+            .as_str()
+            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+            .map(|t| t.with_timezone(&chrono::Utc))
+    };
+    let id = v["id"]
+        .as_u64()
+        .ok_or_else(|| anyhow::anyhow!("job ID missing"))?;
+    anyhow::ensure!(v["run_id"].as_u64() == Some(run_id), "job run ID differs");
+    // An attempt inventory may list jobs carried over (not re-run) from an
+    // earlier attempt; they keep their own attempt, never a later one.
+    let job_attempt = v["run_attempt"]
+        .as_u64()
+        .and_then(|n| u32::try_from(n).ok())
+        .filter(|n| (1..=attempt).contains(n))
+        .ok_or_else(|| anyhow::anyhow!("job attempt differs"))?;
+    let steps = v["steps"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|step| {
+            Ok(StepTiming {
+                number: step["number"]
+                    .as_u64()
+                    .and_then(|n| u32::try_from(n).ok())
+                    .ok_or_else(|| anyhow::anyhow!("step number missing"))?,
+                name: s(step, "name"),
+                status: s(step, "status"),
+                conclusion: step["conclusion"].as_str().map(str::to_string),
+                started_at: optional_time(step, "started_at"),
+                completed_at: optional_time(step, "completed_at"),
+            })
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    Ok(JobTiming {
+        id,
+        run_id,
+        run_attempt: job_attempt,
+        name: s(v, "name"),
+        status: s(v, "status"),
+        conclusion: v["conclusion"].as_str().map(str::to_string),
+        created_at: optional_time(v, "created_at"),
+        started_at: optional_time(v, "started_at"),
+        completed_at: optional_time(v, "completed_at"),
+        runner_id: v["runner_id"].as_u64(),
+        runner_name: v["runner_name"].as_str().map(str::to_string),
+        runner_group_name: v["runner_group_name"].as_str().map(str::to_string),
+        labels: v["labels"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|v| v.as_str().map(str::to_string))
+            .collect(),
+        steps,
+    })
+}
+
 fn run_info(v: &Value) -> RunInfo {
     let path = s(v, "path");
     RunInfo {
@@ -520,6 +580,20 @@ impl Forge for GhForge {
                 }),
             })
             .collect())
+    }
+
+    fn job_timings(&self, run_id: u64, run_attempt: u32) -> anyhow::Result<Vec<JobTiming>> {
+        // Paginate this specific attempt, never the mutable latest-jobs view.
+        self.paginate(
+            &format!(
+                "repos/{{repo}}/actions/runs/{run_id}/attempts/{run_attempt}/jobs?per_page=100"
+            ),
+            ".jobs[]",
+        )
+        .map_err(|e| anyhow::anyhow!("job timing unavailable: {}", e.code))?
+        .iter()
+        .map(|v| job_timing(v, run_id, run_attempt))
+        .collect()
     }
 
     fn progress_snapshot(&self, run_id: u64) -> Option<(RunInfo, Vec<JobInfo>)> {
@@ -934,6 +1008,29 @@ fn evaluate_rules(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn jobs_api_missing_clocks_stay_missing_and_identity_is_attempt_specific() {
+        let value = json!({"id": 42, "run_id": 9, "run_attempt": 3,
+            "name": "Produce awman-macos-arm64", "status": "completed", "conclusion": "success",
+            "updated_at": "2026-11-28T12:00:00Z", "labels": ["macos-15"],
+            "steps": [{"number": 1, "name": "Build once (cache-free) and sign once", "status": "completed",
+                "conclusion": "success", "started_at": "bad-clock"}],
+            "check_run_url": "https://private.invalid/credential-must-not-be-retained"});
+        let job = job_timing(&value, 9, 3).unwrap();
+        assert_eq!(job.created_at, None);
+        assert_eq!(job.completed_at, None); // updated_at is never a finish.
+        assert_eq!(job.steps[0].started_at, None);
+        assert_eq!(job.steps[0].completed_at, None);
+        assert_eq!(job.labels, ["macos-15"]);
+        assert!(!serde_json::to_string(&job)
+            .unwrap()
+            .contains("credential-must-not-be-retained"));
+        assert!(job_timing(&value, 9, 2).is_err());
+        // A job carried over from attempt 3 into attempt 4 keeps attempt 3.
+        assert_eq!(job_timing(&value, 9, 4).unwrap().run_attempt, 3);
+        assert!(job_timing(&value, 8, 3).is_err());
+    }
 
     #[test]
     fn http_status_and_ruleset_patterns_are_parsed_conservatively() {
