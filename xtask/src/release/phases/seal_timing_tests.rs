@@ -349,7 +349,7 @@ fn a_failed_verification_yields_no_finish_time() {
 }
 
 #[test]
-fn only_the_first_successful_verification_finishes_the_sample() {
+fn unavailable_verification_leaves_the_sample_unfinished() {
     let r = Release::new("release::publish::timing::verify_resume");
     r.stop_before_verify();
     for nth in 1..=3 {
@@ -373,7 +373,12 @@ fn only_the_first_successful_verification_finishes_the_sample() {
             .count(),
         3
     );
+}
 
+#[test]
+fn successful_verification_finishes_the_sample() {
+    let r = Release::new("release::publish::timing::verify_success");
+    r.stop_before_verify();
     r.resume().unwrap();
     let verified = r.sample();
     assert_eq!(finishes(&verified), 1);
@@ -387,7 +392,15 @@ fn only_the_first_successful_verification_finishes_the_sample() {
     let binding = &receipt.input.binding;
     assert!(binding.receipt_sha256.is_some() && binding.seal_sha256.is_some());
     assert_eq!(receipt.input.data["inventory"].as_array().unwrap().len(), 6);
+}
 
+#[test]
+fn re_verification_keeps_the_first_finish() {
+    let r = Release::new("release::publish::timing::re_verify");
+    r.stop_before_verify();
+    r.resume().unwrap();
+    let verified = r.sample();
+    let finish = verified.finish.clone().unwrap();
     // A lost receipt is verified again; that never moves the finish.
     std::fs::remove_file(r.state("evidence/receipt.json")).unwrap();
     r.resume().unwrap();

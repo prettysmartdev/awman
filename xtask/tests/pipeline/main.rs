@@ -534,7 +534,7 @@ fn a_second_clone_is_locked_out_until_an_explicit_takeover() {
 }
 
 #[test]
-fn supersede_starts_a_new_unsealed_generation_and_is_refused_after_the_seal() {
+fn supersede_starts_a_new_unsealed_generation() {
     let w = W::new("pipeline::release::supersede");
     w.edit(|s| s["script"]["builds"]["awman-linux-arm64"]["fail"] = json!({"1": "product"}));
     w.release(&[]).stopped(1, "FAILED", "build-failed");
@@ -546,7 +546,10 @@ fn supersede_starts_a_new_unsealed_generation_and_is_refused_after_the_seal() {
         10,
         "a new generation has new operation keys"
     );
+}
 
+#[test]
+fn supersede_is_refused_after_the_seal() {
     let sealed = W::new("pipeline::release::supersede_sealed");
     sealed.edit(|s| s["script"]["confirm"] = json!(false));
     sealed.release(&[]).stopped(2, "BLOCKED", "not-confirmed");
