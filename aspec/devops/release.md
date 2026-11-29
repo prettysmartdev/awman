@@ -127,7 +127,9 @@ dedicated identity or credential provisioning.
   blocked by the check even if the probe passes.
 - Only when [Linux SBX is selected](#sbx-host-selection): `sbx` 0.54.0 or newer
   on the SSH account's noninteractive `PATH`, signed in as that account, plus
-  `base64` and `mktemp`.
+  `base64` and `mktemp`. Its active Docker Buildx builder must export OCI
+  archives, as required by SBX kit validation. A `docker-container` builder or
+  the Docker driver with the containerd image store can provide this.
 - No Cargo, checkout or GitHub credential is needed on it.
 
 `LINUX_HOST` is stored in `git config --local awman.release.linuxHost` after
@@ -146,7 +148,7 @@ readiness repository setup does not clear them.
 | Apple Containers | `container system status` | 20 s | `apple-service-unavailable` |
 | Linux boot host | architecture, `/dev/kvm`, tools, seccomp, free disk | SSH connect 8 s | `linux-host-unreachable`, `linux-host-prerequisite` |
 | Linux Docker | architecture, tools, free disk, `docker version` reaching a server | 20 s | `docker-daemon-unavailable`, or the Linux host codes |
-| SBX, each selected host | CLI fingerprint, `sbx --version` at least 0.54.0, `sbx --no-input ls --json`; Linux must be x86_64 | 20 s per command | `sbx-smoke-blocked`, with the reason code in the message |
+| SBX, each selected host | CLI fingerprint, `sbx --version` at least 0.54.0, `sbx --no-input ls --json`; Linux must be x86_64 and its Docker Buildx builder must export a small OCI archive | 45 s for the Linux OCI probe, 20 s per SBX command | `sbx-smoke-blocked`, with the reason code in the message |
 
 **Release prep**
 
@@ -476,6 +478,7 @@ attempt selected Linux SBX), then run the same `make release` command.
 | `docker-daemon-unavailable` | On the Linux host install or start Docker, give the SSH account access to the socket (for example through the `docker` group, then a new login) and check `ssh user@host docker version`. If the engine is not on the default socket, set `DOCKER_HOST` for noninteractive SSH sessions. |
 | `sbx-cli-missing`, `sbx-cli-too-old` | Install or upgrade `sbx` to 0.54.0 or newer on the named host's `PATH` (over SSH, the noninteractive `PATH`). |
 | `sbx-not-signed-in` | Run `sbx login` on the named host as that account; `sbx --no-input ls --json` must succeed. |
+| `sbx-builder-unavailable` | On the Linux host, select a Docker Buildx builder that exports OCI archives, for example `docker buildx create --name awman-sbx --driver docker-container --use --bootstrap` as the SSH account, then rerun `make release-doctor LINUX_HOST=user@host`. |
 | `sbx-name-occupied` | A sandbox or remote directory with a name the check needs already exists. A pre-existing lifecycle sandbox name or remote directory is refused before use; inspect it before removing it yourself. A sandbox already holding the readiness name is currently removed by the post-check cleanup and the check reports FAILED, so keep nothing under that name. |
 | `linux-host-unreachable`, `linux-host-prerequisite` | Restore noninteractive SSH or install the named tool; the host must be Linux x86_64. |
 | `sbx-selection-changed` | Restore the frozen `LINUX_HOST` choice (see [SBX host selection](#sbx-host-selection)). |

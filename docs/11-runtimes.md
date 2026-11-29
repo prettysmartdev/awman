@@ -706,12 +706,14 @@ runtime is substituted.
 | Apple Containers | the Apple Silicon release Mac | The `container` CLI on `PATH` and its service running: `container system status` succeeds |
 | Docker | the Linux x86_64 release host, reached over SSH | A Docker Engine on that host. The SSH account runs `docker version` without a password, using `DOCKER_HOST` from its noninteractive environment or the default socket `/var/run/docker.sock`. A Docker context alone is not used |
 | Docker Sandboxes, always | the release Mac | `sbx` **0.54.0 or newer** on `PATH`, signed in (`sbx login`); `sbx ls --json` succeeds |
-| Docker Sandboxes, optional | the Linux release host | The same `sbx` version and sign-in for the SSH account, on its noninteractive `PATH`. Linux x86_64 only |
+| Docker Sandboxes, optional | the Linux release host | The same `sbx` version and sign-in for the SSH account, on its noninteractive `PATH`. Linux x86_64 only. Its active Docker Buildx builder must export OCI archives for SBX kit validation |
 
 The release version requirement for `sbx` is higher than the one for
 [using the runtime](#docker-sandboxes-experimental). The Linux host also needs
 KVM for the builtin boot check. `make release-doctor` probes these services
-without creating containers or sandboxes; the full prerequisite list is in the
+without creating release test containers or sandboxes. When Linux Docker Sandboxes
+is selected, it builds a small OCI archive to verify the active Buildx builder;
+this may start a configured `docker-container` builder. The full prerequisite list is in the
 repository's [release runbook](../aspec/devops/release.md#prerequisites-the-prepared-environment).
 
 ### Selecting Linux Docker Sandboxes

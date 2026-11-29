@@ -668,14 +668,23 @@ fn probe_with(
             (identity, listing)
         }
         Target::Ssh { destination } => {
-            let mut c = ssh_command_with(ssh_program, destination, &["sh", "-s", "--", "probe"])
+            let args = if session {
+                vec!["sh", "-s", "--", "probe", "--oci-export"]
+            } else {
+                vec!["sh", "-s", "--", "probe"]
+            };
+            let mut c = ssh_command_with(ssh_program, destination, &args)
                 .map_err(|e| err("linux-host-prerequisite", format!("{e:#}")))?;
             let stdin = stdin_file(SCRIPT.as_bytes())
                 .map_err(|e| err("linux-host-prerequisite", format!("{e:#}")))?;
             let (code, out) = capture(
                 &mut c,
                 Some(stdin),
-                Duration::from_secs(PROBE_SECS + 10),
+                Duration::from_secs(if session {
+                    PROBE_SECS + 60
+                } else {
+                    PROBE_SECS + 10
+                }),
                 None,
                 "ssh",
             )
@@ -701,7 +710,7 @@ fn probe_with(
                     ))
                 }
             }
-            let parsed = (|| -> Result<(CliIdentity, Option<Vec<u8>>, String, String)> {
+            let parsed = (|| -> Result<(CliIdentity, Option<Vec<u8>>, String, String, Option<i64>, String)> {
                 let v: Value = serde_json::from_slice(&out)?;
                 let text = |k: &str| -> Result<String> {
                     Ok(
@@ -723,6 +732,8 @@ fn probe_with(
                     listing,
                     text("os")?,
                     text("arch")?,
+                    v["oci_export"].as_i64(),
+                    text("oci_error")?,
                 ))
             })()
             .map_err(|e| {
@@ -731,7 +742,7 @@ fn probe_with(
                     format!("{destination}: unreadable probe: {e:#}"),
                 )
             })?;
-            let (identity, listing, os, arch) = parsed;
+            let (identity, listing, os, arch, oci_export, oci_error) = parsed;
             if os != "Linux" || arch != linux_arch {
                 return Err(err(
                     "linux-host-prerequisite",
@@ -742,6 +753,18 @@ fn probe_with(
                 return Err(err(
                     "sbx-cli-missing",
                     format!("sbx is not on the SSH account PATH of {destination}"),
+                ));
+            }
+            if session
+                && version_at_least(&identity.version, min)
+                && oci_export != Some(0)
+                && listing.is_some()
+            {
+                return Err(err(
+                    "sbx-builder-unavailable",
+                    format!(
+                        "{destination}: Docker Buildx cannot export OCI images for SBX kits: {oci_error}; select a builder that supports OCI export before release"
+                    ),
                 ));
             }
             (

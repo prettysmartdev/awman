@@ -4,7 +4,7 @@
 # provider key. Every free-text field in a receipt is base64 so the receipt is
 # always valid JSON; the controller decodes and verifies it.
 #
-#   probe
+#   probe    [--oci-export]
 #   stage    <name> <root>
 #   run      <name> <nonce> <root> <asset-sha256> <agent> <ready-sandbox> <arch> <min-version> <ready-secs> <step-secs> <create-secs>
 #   list     <name> <root>
@@ -79,6 +79,7 @@ need() {
 
 case "$mode" in
 probe)
+    case "${2:-}" in '' | --oci-export) ;; *) exit 2 ;; esac
     need uname sha256sum base64 timeout mktemp
     tmp=$(mktemp -d "${TMPDIR:-/tmp}/awman-sbx-probe.XXXXXXXX")
     trap 'rm -rf "$tmp"' EXIT
@@ -92,8 +93,22 @@ probe)
     else
         cli=
     fi
+    builder=null
+    if test "${2:-}" = --oci-export && test "$session" = 0; then
+        mkdir "$tmp/context"
+        printf 'FROM scratch\nCOPY marker /marker\n' > "$tmp/context/Dockerfile"
+        printf 'awman release builder probe\n' > "$tmp/context/marker"
+        if timeout -k 5s 45 docker buildx build --output "type=oci,dest=$tmp/probe.oci.tar" "$tmp/context" < /dev/null > "$tmp/builder.stdout" 2> "$tmp/builder.stderr" && test -s "$tmp/probe.oci.tar"; then
+            builder=0
+        else
+            builder=1
+            if test ! -s "$tmp/builder.stderr"; then
+                printf 'Docker Buildx produced no OCI archive\n' > "$tmp/builder.stderr"
+            fi
+        fi
+    fi
     printf '{"schema":1,"os":%s,"arch":%s,"os_build":%s,"hostname_sha256":"%s",' "$(b64 "$tmp/os")" "$(b64 "$tmp/arch")" "$(b64 "$tmp/build")" "$host"
-    printf '"cli":%s,"cli_version":"%s","cli_sha256":"%s","session":%s,"listing":%s}\n' "$(b64s "$cli")" "$version" "$sha" "$session" "$(b64 "$tmp/listing")"
+    printf '"cli":%s,"cli_version":"%s","cli_sha256":"%s","session":%s,"listing":%s,"oci_export":%s,"oci_error":%s}\n' "$(b64s "$cli")" "$version" "$sha" "$session" "$(b64 "$tmp/listing")" "$builder" "$(b64 "$tmp/builder.stderr")"
     exit 0
     ;;
 stage)
