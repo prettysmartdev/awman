@@ -3,19 +3,19 @@
   "repository_id": 1180183833,
   "version": "v0.14.1",
   "mode": "production",
-  "commit": "4bac2220eecb7288ba8396c06e9847c576fe8dfc",
-  "tree": "a167959bf34efd899dcda7268b37a9b74b59a80c",
+  "commit": "b669fdc1b7c727b0364cbbc7f8fbc1d747a010cb",
+  "tree": "2d954e8af685e3ca6f21afc4d17dd61b0bc95bfb",
   "base_main": "d9f07ecbfd93f2ef6434b66fdcdcaa1c24212691",
   "plan_sha256": "20793dd5beff2fc845c0ef89287299e2c05d58d67bd5de1845e589f95a0d0b7d",
   "policy_sha256": "bfffd86ea76722f545ee7cdc80eded7fb0a4e4a3dc531c646c06cd6a41f64528",
-  "generation": 6,
-  "operation": "5642308010a4dcc50e56a4e2ae2d86a40a02f4b1763891a444a1f56d5afaaabc",
-  "nonce": "91c84a6d",
+  "generation": 7,
+  "operation": "26179f1bfb1b6edd1f74529ab360a534e7f7cf0c8b8b4c93b93264fe2f91b43e",
+  "nonce": "5a484500",
   "push_ref": "heads/release/v0.14.1",
   "owner": {
     "id": "782de7cdc74eff5a7d140cd3c6f5897c",
     "host": "cohix-studio.localdomain",
-    "pid": 46442
+    "pid": 58626
   },
   "sbx_selection": {
     "schema": 1,
@@ -35,15 +35,10 @@
   },
   "linux_host": "debian@148.113.136.44",
   "previous_owners": [],
-  "ci_run": 46272516015,
-  "build_runs": {
-    "awman-linux-amd64": 46272520345,
-    "awman-linux-arm64": 46272524671,
-    "awman-macos-arm64": 46272529238,
-    "awman-windows-amd64.exe": 46272533572
-  },
+  "ci_run": null,
+  "build_runs": {},
   "draft_id": null,
   "seal_sha256": null,
-  "started": "2026-11-29T14:22:32.334627Z",
+  "started": "2026-11-29T14:48:33.449080Z",
   "decided_at": null
 }
