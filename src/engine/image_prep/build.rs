@@ -37,7 +37,7 @@ impl AgentImagePreparer {
     /// Take the cross-process build lock on `reference` in `store`. When
     /// another awman process holds it (e.g. a running `awman ready --build`),
     /// say so before waiting rather than block silently.
-    pub(super) async fn build_lock(
+    pub(crate) async fn build_lock(
         &self,
         store: BuildStoreKey,
         reference: String,

@@ -92,21 +92,13 @@ impl AgentImagePreparer {
                         Ok(runtime.inspect_image(tag)?.map(|image| image.id))
                     })?;
                 let mut recipe = None;
-                let base = if reference == parent_ref {
-                    None
-                } else {
-                    runtime.inspect_image(&parent)?
-                };
-                if let Some(base) = base {
+                if reference != parent_ref && runtime.inspect_image(&parent)?.is_some() {
                     let bytes = std::fs::read(&request.dockerfile)
                         .map_err(|e| EngineError::io(&request.dockerfile, e))?;
-                    let immutable = if runtime.runtime_name() == "apple-containers" {
-                        &parent
-                    } else {
-                        &base.id
-                    };
+                    // BuildKit cannot resolve a local Docker image ID in FROM.
+                    // The parent lease above keeps this tag fixed during the build.
                     let text =
-                        crate::data::image_inputs::bind_project_base(&bytes, &parent, immutable)
+                        crate::data::image_inputs::bind_project_base(&bytes, &parent, &parent)
                             .map_err(EngineError::Config)?;
                     let pinned = tempfile::NamedTempFile::new()
                         .map_err(|e| EngineError::io(&request.dockerfile, e))?;

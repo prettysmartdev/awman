@@ -206,6 +206,16 @@ where
         let Some(bytes) = read_optional(&dockerfile)? else {
             continue;
         };
+        // Keep the parent tag fixed while inspecting it and building its
+        // dependent agent image. BuildKit cannot use a local image ID in FROM.
+        let _project_lease = preparer
+            .build_lock(
+                store.clone(),
+                AgentImagePreparer::normalize_build_reference(&project_tag),
+                sink,
+            )
+            .await
+            .map_err(EngineError::Other)?;
         // The project image actually installed now: rebuilt above, or the
         // previous one kept after a failed rebuild.
         let project_id = match runtime.inspect_image(&project_tag) {
@@ -227,14 +237,7 @@ where
         else {
             continue;
         };
-        // Apple Containers builds resolve their local project tag, while
-        // Docker can pin the exact inspected image across an interleaved retag.
-        let base = if runtime.runtime_name() == "apple-containers" {
-            &project_tag
-        } else {
-            &project_id
-        };
-        let text = crate::data::image_inputs::bind_project_base(&bytes, &project_tag, base)
+        let text = crate::data::image_inputs::bind_project_base(&bytes, &project_tag, &project_tag)
             .map_err(EngineError::Config)?;
         let recipes = inputs.data_home.join("image-recipes");
         crate::data::fs::private_files::create_private_dir(&recipes)?;
@@ -571,7 +574,7 @@ mod project_tag_tests {
         )
         .unwrap()
         .unwrap();
-        let project_id = runtime.install(&project_tag, Some(project_inputs.as_str()));
+        runtime.install(&project_tag, Some(project_inputs.as_str()));
         let tag = agent_image_tag(&root, "claude");
         let context = ImageBuildContext {
             git_root: root.clone(),
@@ -586,7 +589,7 @@ mod project_tag_tests {
         )
         .await
         .unwrap();
-        assert!(runtime.recipes.lock().unwrap()[0].starts_with(&format!("FROM {project_id}\n")));
+        assert!(runtime.recipes.lock().unwrap()[0].starts_with(&format!("FROM {project_tag}\n")));
 
         std::fs::write(
             &agent_file,
@@ -608,7 +611,7 @@ mod project_tag_tests {
         .unwrap();
         let recipes = runtime.recipes.lock().unwrap();
         assert_eq!(recipes.len(), 2);
-        assert!(recipes[1].starts_with(&format!("FROM {project_id}\n")));
+        assert!(recipes[1].starts_with(&format!("FROM {project_tag}\n")));
         s.finish();
     }
 }
