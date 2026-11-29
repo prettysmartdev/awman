@@ -128,7 +128,7 @@ fn production_world(yes: bool, interrupted: Arc<AtomicBool>) -> anyhow::Result<w
             checkout: root,
         }),
         source: Box::new(source),
-        tools: Box::new(world::ExeTools),
+        tools: Box::new(world::LocalTools),
         clock: Box::new(world::SystemClock),
         prompt: Box::new(world::TtyPrompt { yes }),
         hosts: Box::new(native::RealHosts::new()?),

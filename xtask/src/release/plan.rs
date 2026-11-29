@@ -1,7 +1,7 @@
 //! The release plan: JSON produced by `cargo xtask gates release-plan`
-//! (gates-owned schema 1, design 5.4(b) and 7.15). The release module never
-//! links the manifest code; it runs its own executable and validates the
-//! output here. Required fields have no defaults; only unknown optional
+//! (gates-owned schema 1, design 5.4(b) and 7.15). The release module
+//! receives and validates the same JSON bytes from the gates-owned planner.
+//! Required fields have no defaults; only unknown optional
 //! fields of a supported schema are ignored.
 
 use super::error::{Step, Stop};

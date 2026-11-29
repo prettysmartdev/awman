@@ -77,7 +77,8 @@ the Linux host when `LINUX_HOST` was explicitly set as the attempt was pinned
 (`[release.sbx_smoke.*]` in the manifest). The SBX provider artifact smoke is an
 opt-in diagnostic and does not gate release. (5) Anonymous verification of the
 published bytes. Nothing else blocks. CI evidence is verified by
-`cargo xtask gates verify-release-evidence`, and native and SBX results are
+the same gates-owned verifier exposed by `cargo xtask gates verify-release-evidence`,
+called in process by the release controller; native and SBX results are
 re-derived from their raw files by the release command; neither is trusted from
 a summary. The new Apple and Docker suites appear in no gate cell, so the
 `release` gate's cell set is unchanged.

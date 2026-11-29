@@ -9,7 +9,7 @@ use super::native::NativeHost;
 use super::plan::NativePlan;
 use chrono::{DateTime, Utc};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, ExitCode};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
@@ -323,34 +323,27 @@ impl Source for GitSource {
     }
 }
 
-/// Runs this executable's own `gates` commands (design 5.4: JSON, no Rust
-/// dependency on the manifest modules).
-pub struct ExeTools;
+/// Uses the gates-owned planner and verifier in this process. The JSON contract
+/// stays the same, without depending on a second executable launch mid-release.
+pub struct LocalTools;
 
-impl Tools for ExeTools {
+impl Tools for LocalTools {
     fn release_plan(&self, root: &Path) -> Step<Vec<u8>> {
-        let exe = std::env::current_exe().map_err(|e| Stop::new("tool-missing", e.to_string()))?;
-        let out = Command::new(exe)
-            .args(["gates", "release-plan", "--root"])
-            .arg(root)
-            .output()
-            .map_err(|e| Stop::new("tool-missing", e.to_string()))?;
-        if !out.status.success() {
-            let err = String::from_utf8_lossy(&out.stderr);
-            let line = err
-                .lines()
-                .last()
-                .unwrap_or("release-plan failed")
-                .trim()
-                .to_string();
-            let code = if line.contains("pending") || line.contains("pin") {
+        let result =
+            crate::manifest::load(root).and_then(|m| crate::gates::release_plan::create(&m));
+        let plan = result.map_err(|e| {
+            let message = format!("{e:#}");
+            let code = if message.contains("pending") || message.contains("pin") {
                 "pin-pending"
             } else {
                 "manifest-stale"
             };
-            return Err(Stop::new(code, line));
-        }
-        Ok(out.stdout)
+            Stop::new(code, message)
+        })?;
+        let mut bytes = serde_json::to_vec_pretty(&plan)
+            .map_err(|e| Stop::new("manifest-stale", e.to_string()))?;
+        bytes.push(b'\n');
+        Ok(bytes)
     }
 
     fn verify_ci(
@@ -361,19 +354,50 @@ impl Tools for ExeTools {
         run_id: u64,
         out: &Path,
     ) -> Step<(i32, Vec<u8>)> {
-        let exe = std::env::current_exe().map_err(|e| Stop::new("tool-missing", e.to_string()))?;
-        let status = Command::new(exe)
-            .args(["gates", "verify-release-evidence", "--root"])
-            .arg(root)
-            .arg("--plan")
-            .arg(plan)
-            .args(["--repo", repo, "--run-id", &run_id.to_string(), "--out"])
-            .arg(out)
-            .status()
-            .map_err(|e| Stop::new("tool-missing", e.to_string()))?;
-        let code = status.code().unwrap_or(2);
+        let status = crate::gates::release_verify::run(root, plan, repo, run_id, out)
+            .map_err(|e| Stop::new("ci-unavailable", format!("CI evidence verifier: {e:#}")))?;
+        let code = if status == ExitCode::SUCCESS {
+            0
+        } else if status == ExitCode::from(1) {
+            1
+        } else {
+            2
+        };
         let bytes = std::fs::read(out).unwrap_or_default();
         Ok((code, bytes))
+    }
+}
+
+#[cfg(test)]
+mod local_tools_tests {
+    use super::{LocalTools, Tools};
+
+    #[test]
+    fn plan_keeps_the_gate_json_contract() {
+        let bytes = LocalTools.release_plan(&crate::gates::root()).unwrap();
+        assert!(bytes.ends_with(b"\n"));
+        let plan: crate::release::plan::Plan = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(plan.schema, 1);
+        assert_eq!(plan.gate, "release");
+    }
+
+    #[test]
+    fn verifier_returns_an_evidence_envelope_without_spawning_xtask() {
+        let scratch = tempfile::tempdir().unwrap();
+        let out = scratch.path().join("verified.json");
+        let (code, bytes) = LocalTools
+            .verify_ci(
+                &crate::gates::root(),
+                &scratch.path().join("missing-plan.json"),
+                "prettysmartdev/awman",
+                1,
+                &out,
+            )
+            .unwrap();
+        assert_eq!(code, 2);
+        assert_eq!(bytes, std::fs::read(out).unwrap());
+        let envelope: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(envelope["reason_code"], "evidence-unavailable");
     }
 }
 
