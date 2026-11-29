@@ -484,8 +484,8 @@ mod stale_images {
     }
 
     #[tokio::test]
-    async fn interleaved_project_retag_cannot_change_the_hashed_agent_parent() {
-        let s = TestSandbox::for_test(TestCase::component("command::commands::workflow_preflight::image_contracts::stale_images::interleaved_project_retag_cannot_change_the_hashed_agent_parent"));
+    async fn project_build_lease_keeps_the_hashed_agent_parent_stable() {
+        let s = TestSandbox::for_test(TestCase::component("command::commands::workflow_preflight::image_contracts::stale_images::project_build_lease_keeps_the_hashed_agent_parent_stable"));
         let repo = repo(&s);
         repo.install_fresh();
         let parent = repo.runtime.id(&repo.project_tag()).unwrap();
@@ -500,23 +500,37 @@ mod stale_images {
         repo.runtime
             .hold
             .store(true, std::sync::atomic::Ordering::SeqCst);
-        let retag = async {
+        let data_home = crate::data::fs::data_paths::data_home(&repo.env).unwrap();
+        let locks = crate::data::image_build_lock::ImageBuildLockStore::under_data_home(&data_home);
+        let store = crate::engine::agent::image_freshness::runtime_build_store(
+            repo.runtime.as_ref(),
+            &repo.env,
+        );
+        let project_ref = crate::engine::image_prep::AgentImagePreparer::normalize_build_reference(
+            &repo.project_tag(),
+        );
+        let finish_build = async {
             repo.runtime.build_entered.notified().await;
-            repo.runtime
-                .install(&repo.project_tag(), Some("other-commit"));
+            assert!(
+                locks.try_lock(&store, &project_ref).unwrap().is_none(),
+                "the project tag must stay leased while its agent image builds"
+            );
             repo.runtime.release();
         };
         let mut seen = Seen::default();
-        let (result, ()) = tokio::join!(repo.setup(&mut seen), retag);
+        let (result, ()) = tokio::join!(repo.setup(&mut seen), finish_build);
         result.unwrap();
+        let lease = locks.try_lock(&store, &project_ref).unwrap().unwrap();
+        repo.runtime
+            .install(&repo.project_tag(), Some("other-commit"));
+        drop(lease);
         let recipes = repo.runtime.recipes.lock().unwrap();
         assert_eq!(recipes.len(), 1);
         assert!(
-            recipes[0].contains(&format!("FROM {parent}\n")),
+            recipes[0].contains(&format!("FROM {}\n", repo.project_tag())),
             "{}",
             recipes[0]
         );
-        assert!(!recipes[0].contains(&format!("FROM {}", repo.project_tag())));
         assert_eq!(
             repo.runtime.label(&repo.agent_tag()).as_deref(),
             Some(expected.as_str())
