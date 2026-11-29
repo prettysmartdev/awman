@@ -30,8 +30,13 @@
   },
   "linux_host": "debian@148.113.136.44",
   "previous_owners": [],
-  "ci_run": null,
-  "build_runs": {},
+  "ci_run": 46283382162,
+  "build_runs": {
+    "awman-linux-amd64": 46283385782,
+    "awman-linux-arm64": 46283389242,
+    "awman-macos-arm64": 46283392509,
+    "awman-windows-amd64.exe": 46283395949
+  },
   "draft_id": null,
   "seal_sha256": null,
   "started": "2026-11-29T16:19:25.635579Z",
