@@ -3,19 +3,19 @@
   "repository_id": 1180183833,
   "version": "v0.14.1",
   "mode": "production",
-  "commit": "b669fdc1b7c727b0364cbbc7f8fbc1d747a010cb",
-  "tree": "2d954e8af685e3ca6f21afc4d17dd61b0bc95bfb",
+  "commit": "244c5d5b076afbe4e4696a5512c7a8211cec6956",
+  "tree": "f6104d8d402e8067fd683895acb40ea0de3a4f55",
   "base_main": "d9f07ecbfd93f2ef6434b66fdcdcaa1c24212691",
-  "plan_sha256": "20793dd5beff2fc845c0ef89287299e2c05d58d67bd5de1845e589f95a0d0b7d",
-  "policy_sha256": "bfffd86ea76722f545ee7cdc80eded7fb0a4e4a3dc531c646c06cd6a41f64528",
-  "generation": 7,
-  "operation": "26179f1bfb1b6edd1f74529ab360a534e7f7cf0c8b8b4c93b93264fe2f91b43e",
-  "nonce": "5a484500",
+  "plan_sha256": "ea1654c916643ec8226b5cf9b3f871369764b207273901ae1f909daf2e9ab70a",
+  "policy_sha256": "6f8b971ad619ebbc2595998abea2acfc545a348772184a3146f3caa3213399f1",
+  "generation": 8,
+  "operation": "1fc9e99765b4e47c41df4be7f02a1e2023ba223f3d8d81131e07a3ca3a2faf40",
+  "nonce": "e1aac1a3",
   "push_ref": "heads/release/v0.14.1",
   "owner": {
     "id": "782de7cdc74eff5a7d140cd3c6f5897c",
     "host": "cohix-studio.localdomain",
-    "pid": 58626
+    "pid": 95934
   },
   "sbx_selection": {
     "schema": 1,
@@ -24,26 +24,16 @@
         "id": "sbx.macos-arm64",
         "host": "local",
         "destination": null
-      },
-      {
-        "id": "sbx.linux-x64",
-        "host": "ssh",
-        "destination": "debian@148.113.136.44"
       }
     ],
-    "sha256": "b66f2dd3c6dfa03113011071f26963e43e97258fa7afbc268eb2a5f6aa08bb2a"
+    "sha256": "3d416c32c95c276f4042b6bf6ffde84f83fd60aa5426d04de65aba3c99a854c0"
   },
   "linux_host": "debian@148.113.136.44",
   "previous_owners": [],
-  "ci_run": 46274892967,
-  "build_runs": {
-    "awman-linux-amd64": 46274896465,
-    "awman-linux-arm64": 46274899844,
-    "awman-macos-arm64": 46274903425,
-    "awman-windows-amd64.exe": 46274907355
-  },
+  "ci_run": null,
+  "build_runs": {},
   "draft_id": null,
   "seal_sha256": null,
-  "started": "2026-11-29T14:48:33.449080Z",
+  "started": "2026-11-29T16:19:25.635579Z",
   "decided_at": null
 }

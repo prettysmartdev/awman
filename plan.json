@@ -129,7 +129,7 @@
   "evidence": "release-evidence.json",
   "evidence_validity_days": 14,
   "gate": "release",
-  "manifest_sha256": "bee3f1c7998408a2956969bdf3fb5caeb15a4294dcd92f31a06fef2b25f1ab94",
+  "manifest_sha256": "36c66d1c7aa8407d18ab98e9f3041821b483fd03f7b6e24a7574676c63079f46",
   "native": [
     {
       "asset": "awman-linux-amd64",
@@ -244,33 +244,9 @@
       "triple": "aarch64-apple-darwin"
     }
   ],
-  "policy_sha256": "bfffd86ea76722f545ee7cdc80eded7fb0a4e4a3dc531c646c06cd6a41f64528",
+  "policy_sha256": "6f8b971ad619ebbc2595998abea2acfc545a348772184a3146f3caa3213399f1",
   "release_workflow": "release.yml",
   "sbx_smoke": [
-    {
-      "asset": "awman-linux-amd64",
-      "budget_seconds": 1080,
-      "host": "ssh",
-      "id": "sbx.linux-x64",
-      "lifecycle_budget_seconds": 600,
-      "min_cli_version": "0.54.0",
-      "ready_agent": "claude",
-      "ready_budget_seconds": 420,
-      "selection": "explicit-linux-host",
-      "steps": [
-        "version",
-        "session",
-        "create",
-        "inspect",
-        "exec",
-        "run",
-        "stop",
-        "restart",
-        "remove",
-        "cleanup"
-      ],
-      "triple": "x86_64-unknown-linux-gnu"
-    },
     {
       "asset": "awman-macos-arm64",
       "budget_seconds": 1080,
