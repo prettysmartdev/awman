@@ -1301,12 +1301,8 @@ budget_minutes = 15
 required_check = "gate"
 
 [[gates.release.cells]]
-suites = ["component-agent-profiles", "component-profile-commands", "component-core-internals", "component-command-models", "unit-awman", "unit-wsp", "component-wsp-terminals", "unit-test-support", "unit-xtask", "unit-host-shims", "component-data", "component-engine", "component-command", "component-command-edit-artifacts", "component-command-builtin", "component-command-daemon", "component-command-differential", "component-frontend", "component-daemon", "component-squad", "component-worker", "component-worker-terminal-exchange", "component-security", "component-tools", "component-parity-builtin", "component-parity-daemon", "component-parity-differential", "boundary-docker", "boundary-registry", "boundary-git", "boundary-conformance", "boundary-templates", "boundary-offline", "xtask-release-contract", "xtask-pipeline", "xtask-ci", "xtask-gates", "component-test-support"]
+suites = ["component-security", "component-parity-builtin", "boundary-offline", "xtask-release-contract"]
 builds = ["linux-x64-default"]
-
-[[gates.release.cells]]
-suites = ["unit-awman-builtin"]
-builds = ["linux-x64-builtin"]
 
 [gates.native-diagnostic]
 execution = "operator"

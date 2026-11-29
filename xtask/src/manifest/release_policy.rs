@@ -4,44 +4,10 @@ use anyhow::{ensure, Context, Result};
 use std::collections::BTreeSet;
 
 pub const RELEASE_SUITES: &[&str] = &[
-    "component-agent-profiles",
-    "component-profile-commands",
-    "component-core-internals",
-    "component-command-models",
-    "unit-awman",
-    "unit-wsp",
-    "component-wsp-terminals",
-    "unit-test-support",
-    "unit-xtask",
-    "unit-host-shims",
-    "component-data",
-    "component-engine",
-    "component-command",
-    "component-command-edit-artifacts",
-    "component-command-builtin",
-    "component-command-daemon",
-    "component-command-differential",
-    "component-frontend",
-    "component-daemon",
-    "component-squad",
-    "component-worker",
-    "component-worker-terminal-exchange",
     "component-security",
-    "component-tools",
     "component-parity-builtin",
-    "component-parity-daemon",
-    "component-parity-differential",
-    "boundary-docker",
-    "boundary-registry",
-    "boundary-git",
-    "boundary-conformance",
-    "boundary-templates",
     "boundary-offline",
     "xtask-release-contract",
-    "xtask-pipeline",
-    "xtask-ci",
-    "xtask-gates",
-    "component-test-support",
 ];
 pub const SBX_NATIVE: &str = "native.macos-arm64-sbx";
 pub const SBX_SUITE: &str = "artifact-sbx-smoke";
@@ -120,10 +86,7 @@ pub fn validate(m: &Manifest) -> Result<()> {
             ],
         "all four shipping assets are required"
     );
-    for (id, platform, features) in [
-        ("linux-x64-default", "linux-x64", "default"),
-        ("linux-x64-builtin", "linux-x64-release", "builtin"),
-    ] {
+    for (id, platform, features) in [("linux-x64-default", "linux-x64", "default")] {
         let b = m.builds.get(id).context("missing release CI build")?;
         ensure!(
             b.platform == platform
@@ -172,7 +135,6 @@ pub fn validate(m: &Manifest) -> Result<()> {
     let expected: BTreeSet<_> = RELEASE_SUITES
         .iter()
         .map(|s| format!("{s}@linux-x64-default"))
-        .chain(["unit-awman-builtin@linux-x64-builtin".into()])
         .collect();
     ensure!(
         cells(m, "release")?

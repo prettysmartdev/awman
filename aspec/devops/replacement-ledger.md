@@ -54,9 +54,10 @@ missing row or a silently shrunk filter. The summary of what blocks, what moved
 and where it runs is in [cicd.md](cicd.md#gates); the accepted residual risks
 are in [release.md](release.md#residual-risks).
 
-Retained as release blockers: the 39-cell `release` gate, exact-byte smoke of
-all four assets, and the two native checks. Moved to `pr`/`main`/`nightly`:
-macOS and Windows host suites, lint, web, musl, arm64 builtin units. Moved to
+Retained as release blockers: the four-cell `release` gate, exact-byte smoke of
+all four assets, four native checks and selected SBX smokes. Moved to
+`pr`/`main`/`nightly`: the other Linux unit, component, boundary and xtask suites,
+macOS and Windows host suites, lint, web, musl and arm64 builtin units. Moved to
 `nightly-artifacts` and `nightly-kit`: artifact dependency, helper and policy
 scans and kit relocation. Moved to the operator-run `native-diagnostic`: guest
 breadth, soak, Apple and Linux boundaries and Linux replacement and upgrade.

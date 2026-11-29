@@ -55,7 +55,7 @@ twice.
 |---|---|---|
 | `pr` | pull requests and merge groups | every lint (fmt, clippy, architecture, hygiene, shell, workflows, deny, notice), doctests, the web app, the `unit` and `component` tiers on Linux x86_64, macOS arm64 and Windows x86_64, the `boundary` tier on Linux with Docker, the builtin-feature unit tests on Linux arm64, the xtask, release-contract, pipeline and CI-helper suites, and a static musl build smoke |
 | `main` | pushes to `main`, or `workflow_dispatch` with `gate=main` | the full hosted `pr` gate; no hardware runner is required |
-| `release` | `workflow_dispatch` with `gate=release` and a `key`, started by `make release` | the narrow 39-cell blocking set: Linux x86_64 default unit, component, security, parity, Docker/registry/Git boundary, offline, template and xtask suites, plus the Linux x86_64 builtin unit suite. It inherits no lint, web, Windows, macOS, arm64 builtin or musl work |
+| `release` | `workflow_dispatch` with `gate=release` and a `key`, started by `make release` | four Linux x86_64 default cells: security, builtin parity, offline boundary and release contract. The remaining unit, component, boundary and xtask suites run in `pr`, `main` and `nightly` and are advisory for unmerged release source |
 | `nightly` | 03:23 UTC schedule | everything in `main`, plus hosted soak suites and the nightly modes below |
 | `nightly-artifacts` | nightly | six artifact suites (smoke, entrypoints, switches, dependency/helper scan, upgrade policy, measurement) on each of the four shipping target and feature configurations |
 | `nightly-kit` | nightly | the standalone native-kit relocation contract |

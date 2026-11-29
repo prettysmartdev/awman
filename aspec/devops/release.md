@@ -668,6 +668,11 @@ a release without blocking it:
   web, musl and dependency or helper-scan result in changes that never ran the
   broad `pr`/`main` gate. Those run on pull requests and `main` and nightly, and
   are shown as advisory lines at confirmation.
+- The release CI gate runs only `component-security`, `component-parity-builtin`,
+  `boundary-offline` and `xtask-release-contract` on Linux x86_64 default. The
+  remaining Linux unit, component, boundary and xtask suites, including the
+  builtin unit archive, run in `pr`, `main` and `nightly`; they are advisory for
+  unmerged release source. A regression found there may require a later fix.
 - Per-agent guest breadth, builder/strategy, soak, Docker, registry and Git
   boundaries, and Linux replacement and extended persisted-state upgrade
   coverage run only in the operator-run native diagnostic (`make validate-native`

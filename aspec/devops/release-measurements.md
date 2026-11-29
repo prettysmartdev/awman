@@ -597,12 +597,15 @@ over-hour runs, and a review.
   the fault world: real timing is UNMEASURED (n=0).
 - Coverage moved out of the release blocking path includes native guest `boot`,
   `exec`, `import`, `network`, `builder`, `strategy` and test-build `upgrade`
-  checks; builtin unit suites on the Mac; Apple Containers boundary checks; Linux
-  executable-replacement checks; and artifact dependency scan, upgrade-policy and
-  size checks. These remain diagnostic, scheduled or on-demand coverage as
-  defined by the release design, so regressions in them can be detected later.
+  checks; the broader Linux unit, component, boundary and xtask suites (including
+  the Linux builtin unit archive); builtin unit suites on the Mac; Apple
+  Containers boundary checks; Linux executable-replacement checks; and artifact
+  dependency scan, upgrade-policy and size checks. These remain diagnostic,
+  scheduled or on-demand coverage as defined by the release design, so
+  regressions in them can be detected later.
 - Blocking security and isolation evidence remains the hosted
-  `component-security` and parity checks, the exact-asset switch smoke, native
+  `component-security`, `component-parity-builtin` and `boundary-offline` checks,
+  the release contract, the exact-asset switch smoke, native
   offline session boot on the shipped Mac and Linux assets, and the mount and
   ownership audits of the Apple Containers, Docker and SBX smokes. This preserves
   the agent-host isolation requirement; it does not replace the moved per-agent
