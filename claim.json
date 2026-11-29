@@ -15,7 +15,7 @@
   "owner": {
     "id": "782de7cdc74eff5a7d140cd3c6f5897c",
     "host": "cohix-studio.localdomain",
-    "pid": 95934
+    "pid": 30404
   },
   "sbx_selection": {
     "schema": 1,
@@ -37,8 +37,8 @@
     "awman-macos-arm64": 46283392509,
     "awman-windows-amd64.exe": 46283395949
   },
-  "draft_id": null,
-  "seal_sha256": null,
+  "draft_id": 462518419,
+  "seal_sha256": "4282246736beacc402ff3ffdbe1926ff0b61a2b13f95b568d0b6af7edbda8857",
   "started": "2026-11-29T16:19:25.635579Z",
   "decided_at": null
 }
