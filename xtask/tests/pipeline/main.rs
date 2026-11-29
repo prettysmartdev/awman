@@ -800,60 +800,71 @@ fn every_rehearsal_scenario_has_a_test() {
     assert_eq!(listed, SCENARIOS);
 }
 
-#[test]
-fn incomplete_or_failed_evidence_never_validates_a_release() {
-    // Each world lacks one required piece; none may reach the seal.
-    type Case = (
-        &'static str,
-        &'static str,
-        fn(&mut Value),
-        i32,
-        &'static str,
+fn assert_invalid_evidence_stops_before_seal(
+    id: &'static str,
+    what: &'static str,
+    edit: fn(&mut Value),
+    code: i32,
+    stop: &'static str,
+) {
+    let w = W::new(id);
+    w.edit(edit);
+    let label = if code == 1 { "FAILED" } else { "BLOCKED" };
+    w.release(&[]).stopped(code, label, stop);
+    let s = w.store();
+    assert!(
+        s["releases"].as_array().unwrap().is_empty(),
+        "{what}: a draft was created"
     );
-    let cases: [Case; 4] = [
-        (
-            "pipeline::release::no_build_record",
-            "build.json",
-            |s| s["script"]["builds"]["awman-linux-amd64"]["missing"] = json!("build.json"),
-            1,
-            "build-evidence-invalid",
-        ),
-        (
-            "pipeline::release::short_smoke",
-            "smoke inventory",
-            |s| s["script"]["builds"]["awman-windows-amd64.exe"]["missing"] = json!("smoke-test"),
-            1,
-            "build-evidence-invalid",
-        ),
-        (
-            "pipeline::release::short_native",
-            "native inventory",
-            |s| s["script"]["native"]["native.linux-x64"]["omit_test"] = json!(true),
-            1,
-            "native-result-invalid",
-        ),
-        (
-            "pipeline::release::blocked_native",
-            "blocked native check",
-            |s| {
-                s["script"]["native"]["native.macos-arm64"]["outcome"] = json!("blocked");
-                s["script"]["native"]["native.macos-arm64"]["reason_code"] = json!("no-hypervisor");
-            },
-            2,
-            "native-blocked",
-        ),
-    ];
-    for (id, what, edit, code, stop) in cases {
-        let w = W::new(id);
-        w.edit(edit);
-        let label = if code == 1 { "FAILED" } else { "BLOCKED" };
-        w.release(&[]).stopped(code, label, stop);
-        let s = w.store();
-        assert!(
-            s["releases"].as_array().unwrap().is_empty(),
-            "{what}: a draft was created"
-        );
-        assert!(s["tags"].as_object().unwrap().is_empty(), "{what}: tagged");
-        assert_eq!(w.calls("rerun "), 0, "{what}: retried");
-    }
+    assert!(s["tags"].as_object().unwrap().is_empty(), "{what}: tagged");
+    assert_eq!(w.calls("rerun "), 0, "{what}: retried");
+}
+
+// Each world lacks one required piece; none may reach the seal. Keep the
+// scenarios in separate tests so each has its own component-tier deadline.
+#[test]
+fn missing_build_record_never_validates_a_release() {
+    assert_invalid_evidence_stops_before_seal(
+        "pipeline::release::no_build_record",
+        "build.json",
+        |s| s["script"]["builds"]["awman-linux-amd64"]["missing"] = json!("build.json"),
+        1,
+        "build-evidence-invalid",
+    );
+}
+
+#[test]
+fn short_smoke_never_validates_a_release() {
+    assert_invalid_evidence_stops_before_seal(
+        "pipeline::release::short_smoke",
+        "smoke inventory",
+        |s| s["script"]["builds"]["awman-windows-amd64.exe"]["missing"] = json!("smoke-test"),
+        1,
+        "build-evidence-invalid",
+    );
+}
+
+#[test]
+fn short_native_never_validates_a_release() {
+    assert_invalid_evidence_stops_before_seal(
+        "pipeline::release::short_native",
+        "native inventory",
+        |s| s["script"]["native"]["native.linux-x64"]["omit_test"] = json!(true),
+        1,
+        "native-result-invalid",
+    );
+}
+
+#[test]
+fn blocked_native_never_validates_a_release() {
+    assert_invalid_evidence_stops_before_seal(
+        "pipeline::release::blocked_native",
+        "blocked native check",
+        |s| {
+            s["script"]["native"]["native.macos-arm64"]["outcome"] = json!("blocked");
+            s["script"]["native"]["native.macos-arm64"]["reason_code"] = json!("no-hypervisor");
+        },
+        2,
+        "native-blocked",
+    );
 }
