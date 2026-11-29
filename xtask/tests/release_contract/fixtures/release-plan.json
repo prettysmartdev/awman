@@ -265,30 +265,6 @@
       "lifecycle_budget_seconds": 600,
       "ready_budget_seconds": 420,
       "budget_seconds": 1080
-    },
-    {
-      "id": "sbx.linux-x64",
-      "asset": "awman-linux-amd64",
-      "triple": "x86_64-unknown-linux-gnu",
-      "host": "ssh",
-      "selection": "explicit-linux-host",
-      "steps": [
-        "version",
-        "session",
-        "create",
-        "inspect",
-        "exec",
-        "run",
-        "stop",
-        "restart",
-        "remove",
-        "cleanup"
-      ],
-      "ready_agent": "claude",
-      "min_cli_version": "0.54.0",
-      "lifecycle_budget_seconds": 600,
-      "ready_budget_seconds": 420,
-      "budget_seconds": 1080
     }
   ]
 }

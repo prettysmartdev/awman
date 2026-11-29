@@ -478,7 +478,7 @@ SBX smoke have different purposes.
 
 ### Required release checks
 
-`make release` runs four native checks and the selected SBX smokes on the
+`make release` runs four native checks and the Mac SBX smoke on the
 attested release bytes, on operator machines. The native checks use a prebuilt,
 digest-bound kit produced by the hosted `release.yml` build (a standalone
 `xtask`, the pinned nextest, the compiled artifact test target and its fake
@@ -516,11 +516,11 @@ digests all reconcile with the attested kit; the Apple and Docker results also
 need their bound service identity and ownership, session and cleanup documents.
 
 The SBX smoke is not a kit, a test suite or a capability. It is declared in
-`[release.sbx_smoke.*]` in `ci/gates.toml` (`sbx.macos-arm64` always,
-`sbx.linux-x64` only for an explicit `LINUX_HOST`) and implemented in
+`[release.sbx_smoke.*]` in `ci/gates.toml` (`sbx.macos-arm64` always) and implemented in
 `xtask/src/sbx_validation/release.rs`, sharing the shell-sandbox lifecycle with
 `make validate-sbx` and adding `awman ready --prepare-only` through the exact
-asset. It needs `sbx` 0.54.0 or newer. It proves no provider authentication,
+asset. Linux SBX coverage is a separate diagnostic and does not block release.
+The release smoke needs `sbx` 0.54.0 or newer. It proves no provider authentication,
 effective agent policy or successful provider task. The provider diagnostic
 `artifact-sbx-smoke` stays optional (`required = false`) and cannot satisfy it.
 

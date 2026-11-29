@@ -102,15 +102,6 @@ const FAKE_CLAUDE: &str = "#!/bin/sh\ntouch '@STATE@/claude-ran'\n";
 const FAKE_X64_UNAME: &str =
     "#!/bin/sh\nif test \"$1\" = -m; then printf 'x86_64\\n'; else exec /usr/bin/uname \"$@\"; fi\n";
 
-const FAKE_DOCKER: &str = r#"#!/bin/sh
-D='@STATE@'
-test "$1" = buildx && test "$2" = build || exit 64
-test -f "$D/no-oci-export" && { printf 'OCI exporter is not supported for the docker driver\n' >&2; exit 1; }
-for arg in "$@"; do
-    case "$arg" in type=oci,dest=*) printf 'oci' > "${arg#type=oci,dest=}" ;; esac
-done
-"#;
-
 struct Fixture {
     s: TestSandbox,
     state: PathBuf,
@@ -145,17 +136,15 @@ fn fixture(id: &'static str) -> Fixture {
             .replace("@BIN@", s.bin().to_str().unwrap())
             .replace("@TMP@", s.tmp().to_str().unwrap())
     };
-    let (bin, sbx_text, ssh_text, claude_text, awman_text, docker_text) = (
+    let (bin, sbx_text, ssh_text, claude_text, awman_text) = (
         s.bin(),
         fill(FAKE_SBX),
         fill(FAKE_SSH),
         fill(FAKE_CLAUDE),
         fill(FAKE_AWMAN),
-        fill(FAKE_DOCKER),
     );
     let sbx = install(&mut s, "sbx", &bin, &sbx_text);
     let ssh = install(&mut s, "ssh", &bin, &ssh_text);
-    install(&mut s, "docker", &bin, &docker_text);
     install(&mut s, "claude", &bin, &claude_text);
     let asset_dir = s.work().join("assets");
     fs::create_dir_all(&asset_dir).unwrap();
@@ -975,29 +964,6 @@ fn linux_sbx_child_cannot_consume_streamed_probe() {
         "{}",
         linux_failure_details(&job, &report)
     );
-    assert!(f.sandboxes().is_empty());
-    f.finish();
-}
-
-#[cfg(target_os = "linux")]
-#[test]
-fn linux_sbx_preflight_rejects_a_builder_without_oci_export() {
-    let f = fixture(
-        "sbx_validation::release::tests::linux_sbx_preflight_rejects_a_builder_without_oci_export",
-    );
-    f.flag("no-oci-export");
-    let job = f.linux("builder-preflight");
-    let error = probe_with(
-        &job.target,
-        "0.54.0",
-        &f.sbx,
-        &f.ssh,
-        std::env::consts::ARCH,
-        true,
-    )
-    .unwrap_err();
-    assert_eq!(error.0, "sbx-builder-unavailable");
-    assert!(error.1.contains("OCI exporter is not supported"));
     assert!(f.sandboxes().is_empty());
     f.finish();
 }

@@ -50,7 +50,9 @@ pub(crate) fn validate_plan(plan: &Plan) -> Step {
             ));
         }
     }
-    if plan.sbx_smoke.len() != 2 {
+    // Accept the previous two-host plan only to reconcile a superseded attempt.
+    // The manifest planner now emits the Mac declaration alone.
+    if !matches!(plan.sbx_smoke.len(), 1 | 2) {
         return Err(bad());
     }
     for (id, asset, triple, host, selection) in [
@@ -69,7 +71,12 @@ pub(crate) fn validate_plan(plan: &Plan) -> Step {
             "explicit-linux-host",
         ),
     ] {
-        let p = plan.sbx_smoke.iter().find(|p| p.id == id).ok_or_else(bad)?;
+        let Some(p) = plan.sbx_smoke.iter().find(|p| p.id == id) else {
+            if id == SBX_SMOKE_LINUX && plan.sbx_smoke.len() == 1 {
+                continue;
+            }
+            return Err(bad());
+        };
         if p.asset != asset
             || p.triple != triple
             || p.host != host
@@ -88,8 +95,39 @@ pub(crate) fn validate_plan(plan: &Plan) -> Step {
     Ok(())
 }
 
-pub(crate) fn selection(explicit: Option<&str>) -> Step<SbxSelection> {
-    sbx::select(SBX_SMOKE_MAC, SBX_SMOKE_LINUX, explicit)
+#[cfg(test)]
+mod legacy_plan_tests {
+    use super::*;
+
+    #[test]
+    fn previous_linux_sbx_plan_remains_readable_for_supersede_cleanup() {
+        let mut plan: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../tests/release_contract/fixtures/release-plan.json"
+        ))
+        .unwrap();
+        plan["sbx_smoke"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({
+                "id": SBX_SMOKE_LINUX,
+                "asset": "awman-linux-amd64",
+                "triple": "x86_64-unknown-linux-gnu",
+                "host": "ssh",
+                "selection": "explicit-linux-host",
+                "steps": SBX_SMOKE_STEPS,
+                "ready_agent": "claude",
+                "min_cli_version": "0.54.0",
+                "lifecycle_budget_seconds": 600,
+                "ready_budget_seconds": 420,
+                "budget_seconds": 1080
+            }));
+        let bytes = serde_json::to_vec(&plan).unwrap();
+        assert_eq!(Plan::parse(&bytes).unwrap().0.sbx_smoke.len(), 2);
+    }
+}
+
+pub(crate) fn selection() -> Step<SbxSelection> {
+    sbx::select(SBX_SMOKE_MAC, SBX_SMOKE_LINUX, None)
         .map_err(|e| Stop::new("sbx-selection-changed", e.to_string()))
 }
 fn frozen<'a>(ctx: &'a Ctx<'_>) -> Step<&'a SbxSelection> {
@@ -99,12 +137,15 @@ fn frozen<'a>(ctx: &'a Ctx<'_>) -> Step<&'a SbxSelection> {
             "attempt has no frozen SBX selection; supersede the old attempt",
         )
     })?;
-    let explicit = s
+    let legacy_linux_host = s
         .hosts
         .iter()
         .find(|h| h.host == "ssh")
         .and_then(|h| h.destination.as_deref());
-    if *s != selection(explicit)? {
+    if *s
+        != sbx::select(SBX_SMOKE_MAC, SBX_SMOKE_LINUX, legacy_linux_host)
+            .map_err(|e| Stop::new("state-corrupt", e.to_string()))?
+    {
         return Err(Stop::new("state-corrupt", "invalid frozen SBX selection"));
     }
     Ok(s)
@@ -117,8 +158,14 @@ fn target(h: &sbx::SbxHostSelection) -> Target {
         None => Target::Local,
     }
 }
-pub(crate) fn selection_check(ctx: &Ctx, explicit: Option<&str>) -> Step {
+pub(crate) fn selection_check(ctx: &Ctx) -> Step {
     let s = frozen(ctx)?;
+    if s.hosts.iter().any(|h| h.host == "ssh") {
+        return Err(Stop::new(
+            "sbx-selection-changed",
+            "this attempt selected Linux SBX, which is outside the release; run make release SUPERSEDE=1",
+        ));
+    }
     // Only verified complete evidence permits omission of an already completed Linux host.
     let mut passed = std::collections::BTreeSet::new();
     for (id, r) in &ctx.j.sbx_smoke {
@@ -129,7 +176,7 @@ pub(crate) fn selection_check(ctx: &Ctx, explicit: Option<&str>) -> Step {
             passed.insert(id.clone());
         }
     }
-    s.admits(&selection(explicit)?, &passed)
+    s.admits(&selection()?, &passed)
         .map_err(|m| Stop::new("sbx-selection-changed", m))
 }
 pub(crate) fn preflight(
@@ -360,7 +407,7 @@ pub(crate) fn resume(ctx: &mut Ctx) -> Step {
             );
         }
     }
-    selection_check(ctx, ctx.sbx_explicit_host.as_deref())?;
+    selection_check(ctx)?;
     preflight(ctx.w, &ctx.plan, frozen(ctx)?, &ctx.j.sbx_smoke)
 }
 

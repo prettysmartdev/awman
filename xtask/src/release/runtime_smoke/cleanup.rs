@@ -26,7 +26,6 @@ pub(crate) fn cleanup_attempt(w: &World, store: &Store, journal: &Journal) -> St
         plan,
         repo: w.forge.repo()?,
         linux_host: None,
-        sbx_explicit_host: None,
         previous_owners: vec![],
         deferred: vec![],
         retried: BTreeSet::new(),

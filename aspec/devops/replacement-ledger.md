@@ -55,7 +55,7 @@ and where it runs is in [cicd.md](cicd.md#gates); the accepted residual risks
 are in [release.md](release.md#residual-risks).
 
 Retained as release blockers: the four-cell `release` gate, exact-byte smoke of
-all four assets, four native checks and selected SBX smokes. Moved to
+all four assets, four native checks and the Mac SBX smoke. Moved to
 `pr`/`main`/`nightly`: the other Linux unit, component, boundary and xtask suites,
 macOS and Windows host suites, lint, web, musl and arm64 builtin units. Moved to
 `nightly-artifacts` and `nightly-kit`: artifact dependency, helper and policy

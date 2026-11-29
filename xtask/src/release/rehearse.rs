@@ -1672,13 +1672,13 @@ pub fn want(name: &str) -> Option<timing::Want> {
     let w = Want::new;
     Some(match name {
         // Clean paths: COMPLETE critical path over the whole inventory.
-        "clean" | "experimental-sbx-does-not-gate-release" | "verify-retry" => Want::complete(6),
-        "runtime-sbx-mac-only-with-saved-linux-host" => Want::complete(5),
+        "clean" | "experimental-sbx-does-not-gate-release" | "verify-retry" => Want::complete(5),
+        "runtime-sbx-mac-only-with-explicit-linux-host" => Want::complete(5),
         // Duplicate/reused hosted checkpoints and in-process automatic
         // recovery (failed-only CI rerun, transport retry, lost tag
         // response): still one complete invocation.
         "clean-reuse" | "transient-ci" | "transport-step-retry" | "tag-response-lost" => {
-            Want::complete(6)
+            Want::complete(5)
         }
         // A lost dispatch response leaves that dispatch edge unknown.
         "dispatch-response-lost" => w("verified", "incomplete", NONE),
@@ -1686,7 +1686,7 @@ pub fn want(name: &str) -> Option<timing::Want> {
         // reconciles the committed upload; recovery covers both pauses.
         "upload-partial" => Want {
             resume: Stopped,
-            ..Want::complete(6)
+            ..Want::complete(5)
         },
         "publish-retry" | "main-moved" | "controller-checkout-changed" => {
             w("verified", "complete", Stopped)
@@ -1697,23 +1697,19 @@ pub fn want(name: &str) -> Option<timing::Want> {
             w("verified", "complete", Reverified)
         }
         // Host loss: blocked mid-run, resumed to a verified release.
-        "host-lost-midway" | "runtime-sbx-linux-blocked" => w("verified", "incomplete", Stopped),
-        "host-unreachable-preflight" | "runtime-sbx-linux-preflight-blocked" => {
-            w("blocked", "incomplete", NONE)
-        }
+        "host-lost-midway" => w("verified", "incomplete", Stopped),
+        "host-unreachable-preflight" => w("blocked", "incomplete", NONE),
         // Killed invocations resumed to verification.
         "native-interrupted"
         | "killed-before-claim"
         | "interrupted-collect"
         | "hosted-evidence-lost"
         | "runtime-smokes-pass-and-resume"
-        | "runtime-sbx-interrupted"
-        | "runtime-sbx-selection-omit-complete"
         | "sbx-interrupted"
         // Changed SBX identity requalified after a kill.
         | "sbx-qualification-changed-on-resume"
         | "runtime-sbx-cli-changed" => w("verified", "incomplete", Killed),
-        "runtime-sbx-supersede-interrupted" | "runtime-native-supersede-interrupted" => {
+        "runtime-native-supersede-interrupted" => {
             w("verified", "incomplete", Superseded)
         }
         "journal-lost" => w("verified", "incomplete", HistoryLost),
@@ -1730,12 +1726,9 @@ pub fn want(name: &str) -> Option<timing::Want> {
         "main-moved-policy" | "main-conflict" | "merge-absorbs-policy" => {
             w("blocked", "complete", Stopped)
         }
-        "runtime-sbx-selection-drop-unfinished" => w("blocked", "incomplete", Stopped),
         // Killed, then the resume refuses: changed selection, expired
         // evidence, lost hosted proof, seal/readback conflict.
-        "runtime-sbx-selection-substitution"
-        | "runtime-sbx-selection-add"
-        | "hosted-evidence-unrecoverable"
+        "hosted-evidence-unrecoverable"
         | "expired-journal-lost"
         | "expired-after-tag"
         | "seal-readback-conflict" => w("blocked", "incomplete", Killed),
@@ -1747,21 +1740,16 @@ pub fn want(name: &str) -> Option<timing::Want> {
         | "runtime-sbx-duplicate-step"
         | "runtime-sbx-stale-asset"
         | "runtime-sbx-packet-tampered-before-seal"
-        | "runtime-sbx-tampered"
         | "runtime-docker-tampered"
         | "sbx-evidence-tampered"
         | "sbx-retained-proof-tampered-on-requalification" => w("failed", "incomplete", Killed),
         // Failures in a single invocation.
         "sbx-qualification-changed-before-seal"
         | "missing-native-test"
-        | "runtime-apple-missing-test"
-        | "runtime-sbx-cleanup-failure"
-        | "runtime-sbx-missing-step" => w("failed", "incomplete", NONE),
+        | "runtime-apple-missing-test" => w("failed", "incomplete", NONE),
         "verify-mismatch" | "missing-build-record" => w("failed", "complete", NONE),
         // Failures that persist across a resume.
-        "sbx-product-failed" | "native-failed" | "runtime-sbx-failed-task" | "runtime-sbx-timeout" => {
-            w("failed", "incomplete", Stopped)
-        }
+        "sbx-product-failed" | "native-failed" => w("failed", "incomplete", Stopped),
         "product-ci" | "tag-elsewhere" => w("failed", "complete", Stopped),
         // A second controller is refused before it holds any state.
         "second-owner" => w(timing::REFUSED, "incomplete", NONE),

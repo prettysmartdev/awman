@@ -178,7 +178,7 @@ pub fn render(j: &Journal, w: Option<&World>, receipt: Result<(), String>) -> St
             ));
         }
         if !selection.hosts.iter().any(|h| h.host == "ssh") {
-            s.push_str("  sbx.linux-x64: NOT SELECTED (LINUX_HOST was not explicit)\n");
+            s.push_str("  sbx.linux-x64: NOT IN RELEASE\n");
         }
         s.push_str(super::runtime_smoke::sbx::LIMITS);
         s.push('\n');

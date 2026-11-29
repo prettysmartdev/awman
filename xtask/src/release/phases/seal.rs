@@ -846,7 +846,7 @@ pub fn confirm(ctx: &mut Ctx, parent: Option<&str>) -> Step {
         .as_ref()
         .is_some_and(|selection| !selection.hosts.iter().any(|h| h.host == "ssh"))
     {
-        s.push_str("  sbx.linux-x64: NOT SELECTED (LINUX_HOST was not explicit)\n");
+        s.push_str("  sbx.linux-x64: NOT IN RELEASE\n");
     }
     s.push_str(crate::release::runtime_smoke::sbx::LIMITS);
     s.push('\n');

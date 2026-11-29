@@ -1,6 +1,6 @@
 //! Release-contract faults for the lightweight obligations (no service claims).
 use crate::release::{
-    forge_dir::{Dir, Fault, NativeScript, Store},
+    forge_dir::{Dir, Fault, Store},
     rehearse::{Call, Scenario, VERSION},
     run::Options,
 };
@@ -14,10 +14,11 @@ fn call(expect: Option<&'static str>) -> Call {
         expect,
     }
 }
+#[cfg(test)]
 fn inject(s: &mut Store, outcome: &str, reason: &str) {
     s.script.sbx_smoke.insert(
-        "sbx.linux-x64".into(),
-        NativeScript {
+        "sbx.macos-arm64".into(),
+        crate::release::forge_dir::NativeScript {
             outcome: Some(outcome.into()),
             reason_code: Some(reason.into()),
             ..Default::default()
@@ -51,7 +52,7 @@ fn expect(errors: &mut Vec<String>, ok: bool, message: &str) {
 }
 fn once(_: &Path, s: &Store) -> Vec<String> {
     let mut errors = vec![];
-    for id in ["sbx.macos-arm64", "sbx.linux-x64"] {
+    for id in ["sbx.macos-arm64"] {
         if count(s, &format!("sbx-smoke-run {id}")) != 1 {
             errors.push(format!("{id} reran or was skipped"));
         }
@@ -63,32 +64,6 @@ fn once(_: &Path, s: &Store) -> Vec<String> {
 }
 pub(crate) fn scenarios() -> Vec<Scenario> {
     vec![
-        Scenario {
-            name: "runtime-sbx-supersede-interrupted",
-            setup: |s| {
-                s.faults.push(Fault {
-                    op: "sbx_smoke:sbx.linux-x64".into(),
-                    nth: 1,
-                    effect: "crash".into(),
-                })
-            },
-            calls: vec![
-                call(Some("killed")),
-                Call {
-                    opts: |o| o.supersede = true,
-                    ..call(None)
-                },
-            ],
-            check: |_, s| {
-                if count(s, "sbx-smoke-reconcile sbx.linux-x64") == 1
-                    && count(s, "sbx-smoke-run sbx.linux-x64") == 2
-                {
-                    vec![]
-                } else {
-                    vec!["supersede discarded unfinished SBX ownership".into()]
-                }
-            },
-        },
         Scenario {
             name: "runtime-native-supersede-interrupted",
             setup: |s| {
@@ -233,16 +208,13 @@ pub(crate) fn scenarios() -> Vec<Scenario> {
             check: once,
         },
         Scenario {
-            name: "runtime-sbx-mac-only-with-saved-linux-host",
+            name: "runtime-sbx-mac-only-with-explicit-linux-host",
             setup: |s| {
                 s.source
                     .config
                     .insert("awman.release.linuxHost".into(), "build@kvm1".into());
             },
-            calls: vec![Call {
-                opts: |o| o.linux_host = None,
-                ..call(None)
-            }],
+            calls: vec![call(None)],
             check: |_, s| {
                 if count(s, "sbx-smoke-run sbx.macos-arm64") == 1
                     && count(s, "sbx-smoke-run sbx.linux-x64") == 0
@@ -250,170 +222,9 @@ pub(crate) fn scenarios() -> Vec<Scenario> {
                 {
                     vec![]
                 } else {
-                    vec!["saved host selected Linux SBX or omitted Docker".into()]
+                    vec!["explicit Linux host selected SBX or omitted Docker".into()]
                 }
             },
-        },
-        Scenario {
-            name: "runtime-sbx-linux-blocked",
-            setup: |s| inject(s, "blocked", "sbx-not-signed-in"),
-            calls: vec![
-                call(Some("sbx-smoke-blocked")),
-                Call {
-                    before: |w| Dir { path: w.into() }.with(|s| s.script.sbx_smoke.clear()),
-                    ..call(None)
-                },
-            ],
-            check: |_, s| {
-                if count(s, "sbx-smoke-run sbx.macos-arm64") == 1
-                    && count(s, "sbx-smoke-run sbx.linux-x64") == 2
-                {
-                    vec![]
-                } else {
-                    vec!["blocked Linux SBX was dropped or Mac reran".into()]
-                }
-            },
-        },
-        Scenario {
-            name: "runtime-sbx-linux-preflight-blocked",
-            setup: |s| {
-                s.script
-                    .sbx_smoke_unavailable
-                    .insert("sbx.linux-x64".into(), "sbx-not-signed-in".into());
-            },
-            calls: vec![call(Some("sbx-smoke-blocked"))],
-            check: |_, s| {
-                if count(s, "dispatch ") == 0 {
-                    vec![]
-                } else {
-                    vec!["dispatched before selected SBX probe passed".into()]
-                }
-            },
-        },
-        Scenario {
-            name: "runtime-sbx-failed-task",
-            setup: |s| inject(s, "failed", "readiness"),
-            calls: vec![
-                call(Some("sbx-smoke-failed")),
-                call(Some("sbx-smoke-failed")),
-            ],
-            check: halted,
-        },
-        Scenario {
-            name: "runtime-sbx-timeout",
-            setup: |s| inject(s, "failed", "timeout"),
-            calls: vec![
-                call(Some("sbx-smoke-failed")),
-                call(Some("sbx-smoke-failed")),
-            ],
-            check: halted,
-        },
-        Scenario {
-            name: "runtime-sbx-cleanup-failure",
-            setup: |s| inject(s, "failed", "cleanup"),
-            calls: vec![call(Some("sbx-smoke-failed"))],
-            check: halted,
-        },
-        Scenario {
-            name: "runtime-sbx-missing-step",
-            setup: |s| {
-                s.script.sbx_smoke.insert(
-                    "sbx.linux-x64".into(),
-                    NativeScript {
-                        omit_test: true,
-                        ..Default::default()
-                    },
-                );
-            },
-            calls: vec![call(Some("sbx-smoke-invalid"))],
-            check: halted,
-        },
-        Scenario {
-            name: "runtime-sbx-interrupted",
-            setup: |s| {
-                s.faults.push(Fault {
-                    op: "sbx_smoke:sbx.linux-x64".into(),
-                    nth: 1,
-                    effect: "crash".into(),
-                })
-            },
-            calls: vec![call(Some("killed")), call(None)],
-            check: |_, s| {
-                if count(s, "sbx-smoke-reconcile sbx.linux-x64") == 1
-                    && count(s, "sbx-smoke-run sbx.macos-arm64") == 1
-                {
-                    vec![]
-                } else {
-                    vec!["interrupted SBX did not reconcile only the unfinished host".into()]
-                }
-            },
-        },
-        Scenario {
-            name: "runtime-sbx-selection-substitution",
-            setup: freeze,
-            calls: vec![
-                call(Some("killed")),
-                Call {
-                    opts: |o| o.linux_host = Some("build@other".into()),
-                    ..call(Some("sbx-selection-changed"))
-                },
-            ],
-            check: halted,
-        },
-        Scenario {
-            name: "runtime-sbx-selection-drop-unfinished",
-            setup: |s| inject(s, "blocked", "sbx-not-signed-in"),
-            calls: vec![
-                call(Some("sbx-smoke-blocked")),
-                Call {
-                    opts: |o| o.linux_host = None,
-                    ..call(Some("sbx-selection-changed"))
-                },
-            ],
-            check: halted,
-        },
-        Scenario {
-            name: "runtime-sbx-selection-omit-complete",
-            setup: freeze,
-            calls: vec![
-                call(Some("killed")),
-                Call {
-                    opts: |o| o.linux_host = None,
-                    ..call(None)
-                },
-            ],
-            check: once,
-        },
-        Scenario {
-            name: "runtime-sbx-selection-add",
-            setup: |s| {
-                freeze(s);
-                s.source
-                    .config
-                    .insert("awman.release.linuxHost".into(), "build@kvm1".into());
-            },
-            calls: vec![
-                Call {
-                    opts: |o| o.linux_host = None,
-                    ..call(Some("killed"))
-                },
-                call(Some("sbx-selection-changed")),
-            ],
-            check: halted,
-        },
-        Scenario {
-            name: "runtime-sbx-tampered",
-            setup: freeze,
-            calls: vec![
-                call(Some("killed")),
-                Call {
-                    before: |w| {
-                        std::fs::write(path(w, "sbx-smoke/sbx.linux-x64/raw.json"), "{}").unwrap();
-                    },
-                    ..call(Some("sbx-smoke-invalid"))
-                },
-            ],
-            check: halted,
         },
         Scenario {
             name: "runtime-sbx-cli-changed",
@@ -430,7 +241,7 @@ pub(crate) fn scenarios() -> Vec<Scenario> {
             ],
             check: |_, s| {
                 if count(s, "sbx-smoke-run sbx.macos-arm64") == 2
-                    && count(s, "sbx-smoke-run sbx.linux-x64") == 2
+                    && count(s, "sbx-smoke-run sbx.linux-x64") == 0
                     && count(s, "native-run ") == 4
                 {
                     vec![]
@@ -489,7 +300,7 @@ fn native_result(w: &Path, change: fn(&mut serde_json::Value)) {
     crate::release::util::write_json(&file, &v).unwrap();
 }
 fn sbx_result(w: &Path, change: fn(&mut serde_json::Value)) {
-    let file = path(w, "sbx-smoke/sbx.linux-x64/raw.json");
+    let file = path(w, "sbx-smoke/sbx.macos-arm64/raw.json");
     let mut v: serde_json::Value = crate::release::util::read_json(&file).unwrap();
     change(&mut v);
     crate::release::util::write_json(&file, &v).unwrap();
@@ -559,30 +370,14 @@ mod timing_tests {
         assert!(allocated.at() >= end.at());
     }
     #[test]
-    fn linux_sbx_dependency_wait_ends_after_docker_releases_its_slot() {
-        let (_s, events) = run("release::runtime_smoke::rehearsal::timing_tests::linux_sbx_dependency_wait_ends_after_docker_releases_its_slot", delayed, None);
-        let begin = boundary(
-            &events,
-            "sbx.linux-x64",
-            "check.dependency-wait",
-            Edge::Begin,
-        );
-        let end = boundary(&events, "sbx.linux-x64", "check.dependency-wait", Edge::End);
-        let docker = boundary(&events, "native.linux-x64-docker", "check", Edge::End);
-        let sbx = boundary(&events, "sbx.linux-x64", "check", Edge::Begin);
-        assert!(end.at().unwrap() > begin.at().unwrap());
-        assert!(end.at() >= docker.at());
-        assert!(sbx.at() >= end.at());
-    }
-    #[test]
     fn fake_cleanup_failure_retains_incomplete_timing_and_no_success_duration() {
         let (s, events) = run("release::runtime_smoke::rehearsal::timing_tests::fake_cleanup_failure_retains_incomplete_timing_and_no_success_duration", |s| inject(s, "failed", "cleanup"), Some("sbx-smoke-failed"));
         let world = s.work().join("timing-world");
         let trace =
-            timing::read_trace(&path(&world, "sbx-smoke/sbx.linux-x64/timing.json")).unwrap();
+            timing::read_trace(&path(&world, "sbx-smoke/sbx.macos-arm64/timing.json")).unwrap();
         assert!(!trace.complete);
         assert_eq!(
-            boundary(&events, "sbx.linux-x64", "check.cleanup", Edge::End)
+            boundary(&events, "sbx.macos-arm64", "check.cleanup", Edge::End)
                 .input
                 .outcome,
             Some(timing::Outcome::Failed)

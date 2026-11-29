@@ -52,7 +52,6 @@ pub struct Ctx<'a> {
     pub plan: Plan,
     pub repo: RepoInfo,
     pub linux_host: Option<String>,
-    pub sbx_explicit_host: Option<String>,
     pub previous_owners: Vec<Owner>,
     /// Native errors held back so hosted work keeps going (design 3.4).
     pub deferred: Vec<Stop>,
@@ -777,7 +776,6 @@ fn run_invocation(
                 plan,
                 repo,
                 linux_host: frozen_linux_host,
-                sbx_explicit_host: opts.linux_host.clone(),
                 previous_owners,
                 deferred: Vec::new(),
                 retried: BTreeSet::new(),
@@ -796,7 +794,7 @@ fn run_invocation(
                         .datum("previous_invocations", m.invocation_ids.len() as u64),
                 );
             }
-            super::runtime_smoke::selection_check(&ctx, opts.linux_host.as_deref())?;
+            super::runtime_smoke::selection_check(&ctx)?;
             check_linux_destination(ctx.j.linux_host.as_deref(), linux_host.as_deref())?;
             if took_over {
                 // Record the new owner (and keep the old one) before any mutation.
@@ -1011,7 +1009,7 @@ fn start_new(
         super::runtime_smoke::preflight(
             w,
             &plan,
-            &super::runtime_smoke::selection(opts.linux_host.as_deref())?,
+            &super::runtime_smoke::selection()?,
             &BTreeMap::new(),
         )?;
         Ok((nonce, tag_name, head, main, bytes, plan, plan_sha256))
@@ -1081,7 +1079,7 @@ fn start_new(
         release: Default::default(),
         timing: None,
     };
-    j.sbx_selection = Some(super::runtime_smoke::selection(opts.linux_host.as_deref())?);
+    j.sbx_selection = Some(super::runtime_smoke::selection()?);
     if let Some(m) = meta.as_mut() {
         m.context.selection = lifecycle::selection_of(&j);
     }
@@ -1132,7 +1130,6 @@ fn start_new(
         plan,
         repo: repo.clone(),
         linux_host,
-        sbx_explicit_host: opts.linux_host.clone(),
         previous_owners,
         deferred: Vec::new(),
         retried: BTreeSet::new(),
@@ -1598,7 +1595,7 @@ fn doctor(
     super::runtime_smoke::preflight(
         w,
         &plan,
-        &super::runtime_smoke::selection(opts.linux_host.as_deref())?,
+        &super::runtime_smoke::selection()?,
         &BTreeMap::new(),
     )?;
     println!(

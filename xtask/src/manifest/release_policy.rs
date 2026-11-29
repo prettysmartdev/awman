@@ -316,25 +316,16 @@ pub fn validate(m: &Manifest) -> Result<()> {
         );
     }
     ensure!(
-        m.release.sbx_smoke.len() == 2,
-        "exactly two SBX readiness declarations required"
+        m.release.sbx_smoke.len() == 1,
+        "exactly one SBX readiness declaration required"
     );
-    for (id, asset, triple, host, selection) in [
-        (
-            SBX_SMOKE_MAC,
-            "awman-macos-arm64",
-            "aarch64-apple-darwin",
-            "local",
-            "always",
-        ),
-        (
-            SBX_SMOKE_LINUX,
-            "awman-linux-amd64",
-            "x86_64-unknown-linux-gnu",
-            "ssh",
-            "explicit-linux-host",
-        ),
-    ] {
+    for (id, asset, triple, host, selection) in [(
+        SBX_SMOKE_MAC,
+        "awman-macos-arm64",
+        "aarch64-apple-darwin",
+        "local",
+        "always",
+    )] {
         let s = m
             .release
             .sbx_smoke
@@ -550,7 +541,7 @@ mod tests {
     }
     #[test]
     fn readiness_rejects_changed_host_asset_selection_steps_agent_and_budgets() {
-        for id in [SBX_SMOKE_MAC, SBX_SMOKE_LINUX] {
+        for id in [SBX_SMOKE_MAC] {
             for field in [
                 "asset",
                 "triple",
@@ -585,12 +576,12 @@ mod tests {
             }
         }
         let mut m = manifest();
-        m.release.sbx_smoke.remove(SBX_SMOKE_LINUX);
+        m.release.sbx_smoke.remove(SBX_SMOKE_MAC);
         assert!(validate(&m).is_err());
         let mut m = manifest();
         m.release.sbx_smoke.insert(
-            "sbx.linux-arm64".into(),
-            m.release.sbx_smoke[SBX_SMOKE_LINUX].clone(),
+            SBX_SMOKE_LINUX.into(),
+            m.release.sbx_smoke[SBX_SMOKE_MAC].clone(),
         );
         assert!(validate(&m).is_err());
         let text = std::str::from_utf8(include_bytes!("../../../ci/gates.toml")).unwrap();
