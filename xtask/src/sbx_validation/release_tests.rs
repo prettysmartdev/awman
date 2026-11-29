@@ -20,6 +20,7 @@ test -f "$D/fail-$cmd" && exit 1
 case "$cmd" in
 ls)
     test -f "$D/signed-out" && exit 1
+    test -f "$D/consume-stdin" && cat > /dev/null
     count=$(cat "$D/ls-count" 2>/dev/null || echo 0); count=$((count + 1)); printf '%s' "$count" > "$D/ls-count"
     test "$(cat "$D/fail-ls-at" 2>/dev/null || echo 0)" -ne "$count" || exit 1
     printf '['
@@ -945,6 +946,24 @@ fn linux_x64_architecture_reaches_the_remote_lifecycle() {
         linux_failure_details(&job, &report)
     );
     assert_eq!(report.host.get("arch").map(String::as_str), Some("x86_64"));
+    assert!(f.sandboxes().is_empty());
+    f.finish();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_sbx_child_cannot_consume_streamed_probe() {
+    let f =
+        fixture("sbx_validation::release::tests::linux_sbx_child_cannot_consume_streamed_probe");
+    f.flag("consume-stdin");
+    let job = f.linux("stdin-fence");
+    let report = run(&job).unwrap();
+    assert_eq!(
+        reason(&report),
+        (Outcome::Passed, ""),
+        "{}",
+        linux_failure_details(&job, &report)
+    );
     assert!(f.sandboxes().is_empty());
     f.finish();
 }

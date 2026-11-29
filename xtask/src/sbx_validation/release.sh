@@ -87,8 +87,8 @@ probe)
     cli=; version=; sha=; session=null
     if cli=$(cli_path); then
         sha=$(digest "$cli")
-        if timeout -k 5s 20 "$cli" --version > "$tmp/version" 2> "$tmp/version.stderr"; then version=$(parse_version "$tmp/version"); fi
-        if timeout -k 5s 20 "$cli" --no-input ls --json > "$tmp/listing" 2> "$tmp/listing.stderr"; then session=0; else session=$?; fi
+        if timeout -k 5s 20 "$cli" --version < /dev/null > "$tmp/version" 2> "$tmp/version.stderr"; then version=$(parse_version "$tmp/version"); fi
+        if timeout -k 5s 20 "$cli" --no-input ls --json < /dev/null > "$tmp/listing" 2> "$tmp/listing.stderr"; then session=0; else session=$?; fi
     else
         cli=
     fi
@@ -115,7 +115,7 @@ list)
     trap 'rm -rf "$tmp"' EXIT
     code=127
     if cli=$(cli_path); then
-        if timeout -k 5s 60 "$cli" --no-input ls --json > "$tmp/listing" 2> "$tmp/listing.stderr"; then code=0; else code=$?; fi
+        if timeout -k 5s 60 "$cli" --no-input ls --json < /dev/null > "$tmp/listing" 2> "$tmp/listing.stderr"; then code=0; else code=$?; fi
     fi
     test "$code" -eq 0 || rm -f "$tmp/listing"
     printf '{"schema":1,"listing_exit":%s,"listing":%s,"root":"%s"}\n' "$code" "$(b64 "$tmp/listing")" "$(root_state "$root" "$name")"
@@ -134,7 +134,7 @@ remove)
         cli=$(cli_path) || { printf 'sbx is not on the SSH account PATH\n' >&2; exit 2; }
         for sandbox in "$@"; do
             safe "$sandbox"
-            timeout -k 5s 60 "$cli" --no-input rm --force "$sandbox" || result=1
+            timeout -k 5s 60 "$cli" --no-input rm --force "$sandbox" < /dev/null || result=1
         done
     fi
     # Only a root whose owner file names this check is removed.
@@ -208,7 +208,8 @@ step() {
     test "$phase" = create && limit=$create_secs
     printf 'release-sbx-linux: %s started\n' "$phase" >&2
     timing_begin
-    if timeout -k 5s "$limit" "$@" > "$logs/$phase.stdout" 2> "$logs/$phase.stderr"; then code=0; else code=$?; fi
+    # The probe is streamed through `sh -s`; children must not read its script.
+    if timeout -k 5s "$limit" "$@" < /dev/null > "$logs/$phase.stdout" 2> "$logs/$phase.stderr"; then code=0; else code=$?; fi
     case "$phase" in remove | cleanup) timing_event=check.cleanup ;; *) timing_event=check.run ;; esac
     timing_end "$timing_event" "$phase" "$code"
     if test -s "$logs/steps"; then printf ',' >> "$logs/steps"; fi
@@ -226,7 +227,7 @@ call() {
     shift 2
     printf 'release-sbx-linux: %s started\n' "$label" >&2
     timing_begin
-    if timeout -k 5s "$limit" "$@" > "$logs/$label.stdout" 2> "$logs/$label.stderr"; then code=0; else code=$?; fi
+    if timeout -k 5s "$limit" "$@" < /dev/null > "$logs/$label.stdout" 2> "$logs/$label.stderr"; then code=0; else code=$?; fi
     timing_end check.cleanup "$label" "$code"
     printf 'release-sbx-linux: %s exit %s\n' "$label" "$code" >&2
     return "$code"
@@ -336,7 +337,7 @@ export AWMAN_HOME="$root/awman-home"
 call asset-version 20 "$root/awman" --version || true
 ready_ran=true
 timing_begin
-if (cd "$root/repo" && timeout -k 5s "$ready_secs" "$root/awman" ready --agent "$agent" --prepare-only --json > "$logs/ready.stdout" 2> "$logs/ready.stderr"); then ready_exit=0; else ready_exit=$?; fi
+if (cd "$root/repo" && timeout -k 5s "$ready_secs" "$root/awman" ready --agent "$agent" --prepare-only --json < /dev/null > "$logs/ready.stdout" 2> "$logs/ready.stderr"); then ready_exit=0; else ready_exit=$?; fi
 timing_end check.ready prepare-only "$ready_exit"
 unset AWMAN_HOME
 test "$(digest "$root/awman")" = "$asset_now" || { ready_error=asset-changed; exit 1; }
