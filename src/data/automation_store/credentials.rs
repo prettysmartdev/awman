@@ -161,18 +161,21 @@ impl AutomationStore {
         command: &CommandId,
         intent: &CredentialUpdateIntent,
     ) -> Result<Option<CredentialUpdateOperation>> {
-        let c = self
+        let mut c = self
             .conn
             .lock()
             .map_err(|_| invalid("database lock poisoned"))?;
-        let saved:Option<(String,String)>=c.query_row("SELECT command_id,intent_json FROM agent_credential_updates WHERE owner_key=? AND command_id=? AND request_id=?",params![owner,command,intent.request_id.to_string()],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
+        // Both dedup tables must be read from one snapshot. Another
+        // connection may commit an identical reservation between the reads.
+        let tx = c.transaction_with_behavior(TransactionBehavior::Deferred)?;
+        let saved:Option<(String,String)>=tx.query_row("SELECT command_id,intent_json FROM agent_credential_updates WHERE owner_key=? AND command_id=? AND request_id=?",params![owner,command,intent.request_id.to_string()],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
         if let Some((cmd, raw)) = saved {
             if cmd != command.as_str() || decode::<CredentialUpdateIntent>(&raw)? != *intent {
                 return Err(invalid("idempotency_conflict"));
             }
-            return operation(&c, owner, command, intent.request_id);
+            return operation(&tx, owner, command, intent.request_id);
         }
-        let exists:bool=c.query_row("SELECT EXISTS(SELECT 1 FROM agent_request_dedup WHERE owner_key=? AND execution_id=? AND request_id=?)",params![owner,intent.execution_id,intent.request_id.to_string()],|r|r.get(0))?;
+        let exists:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM agent_request_dedup WHERE owner_key=? AND execution_id=? AND request_id=?)",params![owner,intent.execution_id,intent.request_id.to_string()],|r|r.get(0))?;
         if exists {
             return Err(invalid("idempotency_conflict"));
         }
