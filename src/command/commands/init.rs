@@ -226,14 +226,33 @@ impl InitCommand {
             level: MessageLevel::Info,
             text: format!("init: resolved git root at {:?}", session.git_root()),
         });
-        let options = InitEngineOptions {
-            agent: agent_name,
-            run_aspec_setup: self.flags.aspec,
-            git_root: session.git_root().to_path_buf(),
-            // Prompt copy is Layer 2's and reaches Layer 1 through the options
-            // struct, because an engine cannot name a Layer 2 type (F-19).
-            dockerfile_setup_prompt: crate::command::prompts::dockerfile_setup(),
-        };
+        // Prompt copy is Layer 2's and reaches Layer 1 through the options
+        // struct, because an engine cannot name a Layer 2 type (F-19).
+        let mut options = InitEngineOptions::for_repo(
+            agent_name,
+            self.flags.aspec,
+            session.git_root().to_path_buf(),
+            crate::command::prompts::dockerfile_setup(),
+        );
+        // A session pinned to project-owned setup initializes the project
+        // folder, never a bound repository, and its audit is the project
+        // refresh audit over every bound repository (as `project setup`).
+        // A plan that cannot be admitted leaves the audit unlaunchable; the
+        // engine then reports a launch failure instead of mounting one repo.
+        options.setup_root = crate::engine::image_prep::image_setup_root(&session);
+        if options.setup_root.is_project_owned() {
+            match crate::command::project::setup::project_audit_scope(
+                &session,
+                &self.engines,
+                &options.agent,
+            ) {
+                Ok(scope) => options.audit = Some(scope),
+                Err(e) => frontend.write_message(UserMessage {
+                    level: MessageLevel::Warning,
+                    text: format!("init: the project refresh audit is unavailable: {e}"),
+                }),
+            }
+        }
         frontend.write_message(UserMessage {
             level: MessageLevel::Info,
             text: format!("init: configuring agent '{}'", &self.flags.agent),

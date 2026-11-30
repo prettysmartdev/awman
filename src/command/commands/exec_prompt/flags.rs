@@ -33,6 +33,18 @@ impl super::ExecPromptCommand {
     /// whitespace-only positional prompt is normalised to `None`; the
     /// prompt-or-work-item requirement is checked at run time.
     pub fn from_input(ctx: &BuildContext) -> Result<Self, CommandError> {
+        if ctx.session.project_membership().is_some()
+            && matches!(
+                ctx.caller.frontend(),
+                crate::command::dispatch::catalogue::FrontendKind::Daemon {
+                    feature: crate::data::daemon_state::FeatureName::Worker,
+                    ..
+                }
+            )
+            && ctx.session.lease_images().is_none()
+        {
+            return Err(CommandError::ProjectRemoteMissing { reason:"project_job_admission_required: named API jobs need a target-owned invocation snapshot".into() });
+        }
         // Only `--prerequisite-identity` exists on a prompt. An API client may only
         // narrow what the server grants, exactly as for `exec workflow`.
         use crate::command::commands::workflow_prerequisites as prerequisites_flow;

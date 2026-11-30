@@ -39,10 +39,12 @@ fn error(e: HostError) -> Response {
     }
     .into_response()
 }
+#[allow(clippy::too_many_arguments)] // axum extractors
 async fn handle(
     State(api): State<Arc<DaemonApi>>,
     axum::Extension(op): axum::Extension<Operation>,
     browser: Option<axum::Extension<BrowserPrincipal>>,
+    principal: Option<axum::Extension<crate::data::daemon_state::Principal>>,
     params: Option<Path<HashMap<String, String>>>,
     Query(pairs): Query<Vec<(String, String)>>,
     headers: axum::http::HeaderMap,
@@ -50,6 +52,25 @@ async fn handle(
 ) -> Response {
     let host = api.runtime.engine_host();
     let params = params.map(|Path(p)| p).unwrap_or_default();
+    if super::projects::is_project_operation(op) {
+        // Project operations read and write files: off the async workers.
+        let api = Arc::clone(&api);
+        let principal = principal.map(|axum::Extension(p)| p);
+        let browser = browser.is_some();
+        return tokio::task::spawn_blocking(move || {
+            super::projects::handle(
+                &api,
+                op,
+                principal.as_ref(),
+                browser,
+                &params,
+                &pairs,
+                &body,
+            )
+        })
+        .await
+        .unwrap_or_else(|e| ApiError::internal(e.to_string()).into_response());
+    }
     if op == Operation::EngineCatalogue {
         let value = crate::command::daemon_api::web_projections::catalogue();
         let etag = format!("\"{}\"", value["etag"].as_str().unwrap());

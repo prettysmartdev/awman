@@ -1,5 +1,6 @@
 //! Keyed durable repo context: typed list/get/put/delete for the core
-//! `/v1/contexts/{key}` routes.
+//! `/v1/contexts/{key}` routes. Its locking and precondition rules are shared
+//! with `project_api`.
 //!
 //! Layer 2 owns key parsing, path validation (through Layer 0's
 //! `ContextKey`/`ContextRelPath`), `If-Match` handling and the concurrency
@@ -40,14 +41,14 @@ impl KeyLocks {
     /// Entries kept before idle locks are pruned.
     const PRUNE_AT: usize = 1024;
 
-    fn shared() -> Self {
+    pub(super) fn shared() -> Self {
         static MAP: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
         Self {
             map: MAP.get_or_init(Default::default),
         }
     }
 
-    fn for_dir(&self, dir: &std::path::Path) -> Arc<Mutex<()>> {
+    pub(super) fn for_dir(&self, dir: &std::path::Path) -> Arc<Mutex<()>> {
         let mut map = self.map.lock().unwrap_or_else(|e| e.into_inner());
         if map.len() >= Self::PRUNE_AT {
             map.retain(|_, lock| Arc::strong_count(lock) > 1);
@@ -136,19 +137,19 @@ impl RepoContextService {
     }
 }
 
-fn parse_path(raw: &str) -> Result<ContextRelPath, ContextApiError> {
+pub(super) fn parse_path(raw: &str) -> Result<ContextRelPath, ContextApiError> {
     ContextRelPath::parse(raw).map_err(|e| ContextApiError::InvalidPath(e.to_string()))
 }
 
 /// What an `If-Match` header asks for.
 #[derive(Debug, PartialEq, Eq)]
-enum Condition {
+pub(super) enum Condition {
     None,
     Exists,
     Sha256(String),
 }
 
-fn parse_if_match(raw: Option<&str>) -> Result<Condition, ContextApiError> {
+pub(super) fn parse_if_match(raw: Option<&str>) -> Result<Condition, ContextApiError> {
     let Some(raw) = raw.map(str::trim) else {
         return Ok(Condition::None);
     };
@@ -170,7 +171,7 @@ fn parse_if_match(raw: Option<&str>) -> Result<Condition, ContextApiError> {
 
 /// Turn the header into a store precondition. Runs under the key lock, so
 /// `*` cannot race another API writer.
-fn resolve_condition(
+pub(super) fn resolve_condition(
     _store: &RepoContextStore,
     _path: &ContextRelPath,
     condition: Condition,
@@ -183,7 +184,7 @@ fn resolve_condition(
 }
 
 /// Fixed, path-free messages for every store failure.
-fn store_error(error: ContextStoreError) -> ContextApiError {
+pub(super) fn store_error(error: ContextStoreError) -> ContextApiError {
     match error {
         ContextStoreError::NotFound => ContextApiError::NotFound("context file not found".into()),
         ContextStoreError::PreconditionFailed { expected, actual } => {
@@ -203,7 +204,7 @@ fn store_error(error: ContextStoreError) -> ContextApiError {
         // Carries host paths: Layer 3 answers `internal` with a fixed message
         // and never renders this error.
         ContextStoreError::Data(error) => {
-            tracing::error!(%error, "Repo context storage failed");
+            tracing::error!(%error, "Context storage failed");
             ContextApiError::Data(error)
         }
     }

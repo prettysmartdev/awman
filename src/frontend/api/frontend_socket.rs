@@ -58,13 +58,18 @@ pub(super) async fn upgrade(
         return ApiError::invalid_request("frontend WebSockets require awman.frontend.v1")
             .into_response();
     }
+    // WI 0045: an API key is never the local owner for project authority.
+    let api_key = matches!(
+        principal,
+        crate::data::daemon_state::Principal::ApiKey { .. }
+    );
     let host = api.runtime.engine_host().clone();
     // Only the real subprotocol is selected; a browser's `awman.ticket.<t>`
     // offer is never echoed.
     ws.protocols([FRONTEND_SUBPROTOCOL])
         .max_message_size(MAX_FRAME_BYTES)
         .max_frame_size(MAX_FRAME_BYTES)
-        .on_upgrade(move |socket| serve_frontend_socket(socket, host, id, grant))
+        .on_upgrade(move |socket| serve_frontend_socket(socket, host, id, grant, api_key))
 }
 async fn refuse(socket: &mut WebSocket, code: &str, message: &str) {
     let _ = socket
@@ -122,6 +127,7 @@ pub(super) async fn serve_frontend_socket(
     host: Arc<EngineInstanceHost>,
     id: InstanceId,
     grant: Option<GrantWatch>,
+    api_key: bool,
 ) {
     let browser = grant.is_some();
     let mut incoming = Codec::new();
@@ -175,7 +181,10 @@ pub(super) async fn serve_frontend_socket(
         return;
     }
     let (tx, mut rx) = tokio::sync::mpsc::channel(4096);
-    let session = match host.attach_frontend_as(id, hello, tx, grant.clone()).await {
+    let session = match host
+        .attach_frontend_for(id, hello, tx, grant.clone(), api_key)
+        .await
+    {
         Ok(session) => session,
         // The grant ended before admission finished: the same 1008 close
         // a live socket gets, with nothing admitted.
@@ -305,7 +314,7 @@ mod tests {
                             if let Some(start) = start {
                                 let _ = start.await;
                             }
-                            serve_frontend_socket(socket, host, id, Some(grant)).await
+                            serve_frontend_socket(socket, host, id, Some(grant), false).await
                         })
                 }),
             );

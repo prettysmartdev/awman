@@ -71,6 +71,11 @@ pub struct WorkflowStep {
     /// this, never clear it (see [`WorkflowStep::workspace_access`]).
     #[serde(default)]
     pub read_only_workspace: bool,
+    /// Named projects only: the bound repository slug this step starts in.
+    /// Every repository stays mounted; this selects only the working
+    /// directory (`/workspace/repos/<slug>`). Absent = the project's primary.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo: Option<String>,
 }
 
 impl WorkflowStep {
@@ -191,6 +196,10 @@ fn default_add_all() -> bool {
 pub struct SetupStepEntry {
     #[serde(default)]
     pub overlays: Option<Vec<String>>,
+    /// Named projects only: the bound repository slug whose checkout is this
+    /// entry's container working directory. Absent = the primary.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo: Option<String>,
     #[serde(default)]
     pub abort_on_failure: bool,
     #[serde(default)]
@@ -204,6 +213,10 @@ pub struct SetupStepEntry {
 pub struct TeardownStepEntry {
     #[serde(default)]
     pub overlays: Option<Vec<String>>,
+    /// Named projects only: the bound repository slug whose checkout is this
+    /// entry's container working directory. Absent = the primary.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo: Option<String>,
     #[serde(default)]
     pub abort_on_failure: bool,
     #[serde(default)]
@@ -322,6 +335,90 @@ impl Workflow {
         Ok(wf)
     }
 
+    /// Every `repo` selector on agent, setup and teardown steps, with a
+    /// human-readable location for diagnostics.
+    pub fn repo_selectors(&self) -> Vec<(String, &str)> {
+        let mut out = Vec::new();
+        for step in &self.steps {
+            if let Some(repo) = step.repo.as_deref() {
+                out.push((format!("step '{}'", step.name), repo));
+            }
+        }
+        for (i, entry) in self.setup.iter().enumerate() {
+            if let Some(repo) = entry.repo.as_deref() {
+                out.push((format!("setup step {i}"), repo));
+            }
+        }
+        for (i, entry) in self.teardown.iter().enumerate() {
+            if let Some(repo) = entry.repo.as_deref() {
+                out.push((format!("teardown step {i}"), repo));
+            }
+        }
+        out
+    }
+
+    /// Validate `repo` selectors against the invocation's bound slugs.
+    ///
+    /// `slugs` is `None` for a Default-project session, where any selector is
+    /// an error (there are no bindings to select). In a named project an
+    /// unknown slug is an error. Git fetch/publishing setup and teardown steps
+    /// (`pull_branch`, `push_branch`, `create_pull_request`, `poll_ci`) may
+    /// not select a secondary repository: the run's credential grants are
+    /// scoped to the primary repository and are never shared with another.
+    pub fn validate_repo_selectors(
+        &self,
+        slugs: Option<&[String]>,
+        primary: Option<&str>,
+    ) -> Result<(), DataError> {
+        let selectors = self.repo_selectors();
+        let Some(slugs) = slugs else {
+            if let Some((location, repo)) = selectors.first() {
+                return Err(DataError::WorkflowState(format!(
+                    "{location}: `repo = \"{repo}\"` is only valid in a named project; this session has no bound repositories"
+                )));
+            }
+            return Ok(());
+        };
+        for (location, repo) in &selectors {
+            if !slugs.iter().any(|s| s == repo) {
+                return Err(DataError::WorkflowState(format!(
+                    "{location}: unknown project repository `{repo}` (bound: {})",
+                    slugs.join(", ")
+                )));
+            }
+        }
+        let secondary = |repo: &Option<String>| repo.as_deref().is_some_and(|r| primary != Some(r));
+        for (i, entry) in self.setup.iter().enumerate() {
+            if secondary(&entry.repo)
+                && matches!(
+                    entry.step,
+                    SetupStep::PullBranch { .. } | SetupStep::PollCi { .. }
+                )
+            {
+                return Err(DataError::WorkflowState(format!(
+                    "setup step {i}: Git fetch/CI steps cannot select secondary repository `{}`; workflow credential grants cover only the primary repository",
+                    entry.repo.as_deref().unwrap_or_default()
+                )));
+            }
+        }
+        for (i, entry) in self.teardown.iter().enumerate() {
+            if secondary(&entry.repo)
+                && matches!(
+                    entry.step,
+                    TeardownStep::PushBranch { .. }
+                        | TeardownStep::CreatePullRequest { .. }
+                        | TeardownStep::PollCi { .. }
+                )
+            {
+                return Err(DataError::WorkflowState(format!(
+                    "teardown step {i}: publishing steps cannot select secondary repository `{}`; workflow credential grants cover only the primary repository",
+                    entry.repo.as_deref().unwrap_or_default()
+                )));
+            }
+        }
+        Ok(())
+    }
+
     /// Convenience: read and parse a workflow from disk.
     pub fn load(path: &Path) -> Result<Self, DataError> {
         let format = detect_format(path)?;
@@ -351,6 +448,8 @@ struct RawStep {
     abort_on_failure: bool,
     #[serde(default)]
     read_only_workspace: bool,
+    #[serde(default)]
+    repo: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -421,6 +520,7 @@ fn raw_to_steps(raw: Vec<RawStep>) -> Result<Vec<WorkflowStep>, DataError> {
             overlays: r.overlays,
             abort_on_failure: r.abort_on_failure,
             read_only_workspace: r.read_only_workspace,
+            repo: r.repo,
         });
     }
     if steps.is_empty() {

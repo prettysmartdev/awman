@@ -236,7 +236,8 @@ pub(super) const CHAT: CommandSpec = CommandSpec {
 
 /// `--global` / `--repo` / `--task <name>`: which file `config set` and
 /// `config unset` write. Without one the key's own scope picks the file.
-const CONFIG_SCOPE_FLAGS: [FlagSpec; 3] = [
+const CONFIG_SCOPE_FLAGS: [FlagSpec; 4] = [
+    CONFIG_PROJECT_FLAG,
     FlagSpec {
         long: "global",
         short: None,
@@ -244,7 +245,7 @@ const CONFIG_SCOPE_FLAGS: [FlagSpec; 3] = [
         kind: FlagKind::Bool,
         default: FlagDefault::Bool(false),
         frontends: FrontendVisibility::All,
-        conflicts_with: &["repo", "task"],
+        conflicts_with: &["repo", "task", "project"],
         implies: &[],
         optional: true,
     },
@@ -255,7 +256,7 @@ const CONFIG_SCOPE_FLAGS: [FlagSpec; 3] = [
         kind: FlagKind::Bool,
         default: FlagDefault::Bool(false),
         frontends: FrontendVisibility::All,
-        conflicts_with: &["global", "task"],
+        conflicts_with: &["global", "task", "project"],
         implies: &[],
         optional: true,
     },
@@ -266,12 +267,24 @@ const CONFIG_SCOPE_FLAGS: [FlagSpec; 3] = [
         kind: FlagKind::OptionalString,
         default: FlagDefault::None,
         frontends: FrontendVisibility::All,
-        conflicts_with: &["global", "repo"],
+        conflicts_with: &["global", "repo", "project"],
         implies: &[],
         optional: true,
     },
 ];
 
+const CONFIG_PROJECT_FLAG: FlagSpec = FlagSpec {
+    long: "project",
+    short: None,
+    help: "Use the named project's configuration.",
+    kind: FlagKind::OptionalString,
+    // Read commands do not register write-scope flags; the write flags themselves conflict with project.
+    default: FlagDefault::None,
+    frontends: FrontendVisibility::All,
+    conflicts_with: &[],
+    implies: &[],
+    optional: true,
+};
 const CONFIG_JSON_FLAG: FlagSpec = FlagSpec {
     long: "json",
     short: None,
@@ -299,7 +312,7 @@ pub(super) const CONFIG: CommandSpec = CommandSpec {
     help: "Show, get, set and unset configuration keys (bare `config` is `config show`).",
     long_help: None,
     arguments: &[],
-    flags: &[CONFIG_JSON_FLAG],
+    flags: &[CONFIG_JSON_FLAG, CONFIG_PROJECT_FLAG],
     api_availability: ApiAvailability::Disabled,
     build: crate::command::dispatch::build::config,
     gateway_need: GatewayNeed::None,
@@ -320,7 +333,7 @@ pub(super) const CONFIG_SHOW: CommandSpec = CommandSpec {
            comes from, and its type.",
     long_help: None,
     arguments: &[],
-    flags: &[CONFIG_JSON_FLAG],
+    flags: &[CONFIG_JSON_FLAG, CONFIG_PROJECT_FLAG],
     api_availability: ApiAvailability::Disabled,
     build: crate::command::dispatch::build::config,
     gateway_need: GatewayNeed::None,
@@ -338,7 +351,7 @@ pub(super) const CONFIG_GET: CommandSpec = CommandSpec {
     help: "Show one key's global, repo and effective value and where it comes from.",
     long_help: None,
     arguments: &[CONFIG_KEY_ARGUMENT],
-    flags: &[CONFIG_JSON_FLAG],
+    flags: &[CONFIG_JSON_FLAG, CONFIG_PROJECT_FLAG],
     api_availability: ApiAvailability::Disabled,
     build: crate::command::dispatch::build::config,
     gateway_need: GatewayNeed::None,

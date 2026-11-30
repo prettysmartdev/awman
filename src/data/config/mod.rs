@@ -79,3 +79,5 @@ pub use workflows::{DynamicConfig, WorkflowsConfig};
 pub use worktree::{MergeFixConfig, OnDirtyMergeTarget, OnMergeFailure, WorktreeConfig};
 
 pub use crate::data::fs::data_paths::AWMAN_HOME;
+
+pub use effective::{MountedRepoPolicy, ProjectConfigSource, ProjectLayer};

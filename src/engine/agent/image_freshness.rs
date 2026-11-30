@@ -56,6 +56,10 @@ pub struct SessionImageInputs {
     pub env: EnvSnapshot,
     /// Root of the per-user build-lease directory.
     pub data_home: PathBuf,
+    /// The typed project-owned setup root, when the images belong to one:
+    /// tags and repo labels then come from its pinned identity, and
+    /// `git_root` is that project folder (the only build context).
+    pub setup_root: Option<crate::data::project::SetupRoot>,
 }
 
 impl SessionImageInputs {
@@ -65,6 +69,7 @@ impl SessionImageInputs {
             project_dockerfile: config.dockerfile_path(git_root),
             env: config.env().clone(),
             data_home: crate::data::fs::data_paths::data_home(config.env())?,
+            setup_root: None,
         })
     }
 
@@ -72,6 +77,49 @@ impl SessionImageInputs {
     /// Dockerfile. A squad directory task builds from its task-owned image
     /// context (WI 0105), whatever `runtime.dockerfile` says and wherever its
     /// working tree is mounted from.
+    /// Inputs for a typed setup root (see
+    /// [`crate::engine::image_prep::image_setup_root`]): a project-owned root
+    /// builds from the project folder with project-family tags; a repository
+    /// root is [`Self::for_repo`].
+    pub fn for_setup_root(
+        root: &crate::data::project::SetupRoot,
+        config: &EffectiveConfig,
+    ) -> Result<Self, EngineError> {
+        let mut inputs = Self::for_repo(root.path(), config)?;
+        if root.is_project_owned() {
+            inputs.setup_root = Some(root.clone());
+        }
+        Ok(inputs)
+    }
+
+    /// Inputs for `session`'s image setup root.
+    pub fn for_session(session: &crate::data::session::Session) -> Result<Self, EngineError> {
+        Self::for_setup_root(
+            &crate::engine::image_prep::image_setup_root(session),
+            &session.effective_config(),
+        )
+    }
+
+    fn project_tag(&self) -> String {
+        match &self.setup_root {
+            Some(root) => crate::data::image_tags::setup_project_image_tag(root),
+            None => project_image_tag(&self.git_root),
+        }
+    }
+
+    fn agent_tag(&self, agent: &str) -> String {
+        match &self.setup_root {
+            Some(root) => crate::data::image_tags::setup_agent_image_tag(root, agent),
+            None => agent_image_tag(&self.git_root, agent),
+        }
+    }
+
+    fn runtime_request(&self, tag: &str, dockerfile: &Path) -> BuildRequest {
+        let mut request = BuildRequest::runtime(tag, dockerfile, &self.git_root, false);
+        request.setup_root = self.setup_root.clone();
+        request
+    }
+
     pub fn at(
         image_root: &Path,
         project_dockerfile: &Path,
@@ -82,6 +130,7 @@ impl SessionImageInputs {
             project_dockerfile: project_dockerfile.to_path_buf(),
             env: env.clone(),
             data_home: crate::data::fs::data_paths::data_home(env)?,
+            setup_root: None,
         })
     }
 }
@@ -155,15 +204,34 @@ where
         },
     );
     let store = runtime_build_store(runtime.as_ref(), &inputs.env);
-    let repo = crate::engine::image_prep::repo_key(&inputs.git_root, &inputs.env);
+    let preparer = match &inputs.setup_root {
+        Some(root) => preparer.with_setup_root(root.clone()),
+        None => preparer,
+    };
+    let repo = match &inputs.setup_root {
+        Some(root) => crate::engine::image_prep::setup_repo_key(root, &inputs.env),
+        None => crate::engine::image_prep::repo_key(&inputs.git_root, &inputs.env),
+    };
     let root = inputs.git_root.as_path();
 
     // Project image first: every agent image is layered on it and keyed on
     // its id.
-    let project_tag = project_image_tag(root);
-    if let Some(expected) =
-        crate::engine::image_prep::project_inputs_from_disk(root, &inputs.project_dockerfile)?
-    {
+    let project_tag = inputs.project_tag();
+    // A project-owned recipe is agent-writable: read it once (bounded, no
+    // link, regular file), hash those bytes and build exactly them from a
+    // private copy, so a concurrent swap cannot change what is built under
+    // the recorded inputs label (security review M8/M9).
+    let staged_project = match &inputs.setup_root {
+        Some(_) => stage_project_recipe(&inputs.data_home, root, &inputs.project_dockerfile)?,
+        None => None,
+    };
+    let project_expected = match (&inputs.setup_root, &staged_project) {
+        (Some(_), staged) => staged.as_ref().map(|s| s.hash.clone()),
+        (None, _) => {
+            crate::engine::image_prep::project_inputs_from_disk(root, &inputs.project_dockerfile)?
+        }
+    };
+    if let Some(expected) = project_expected {
         if let Some(installed) = image_decision(
             &preparer,
             runtime.as_ref(),
@@ -172,8 +240,14 @@ where
             missing,
             sink,
         )? {
-            let request =
-                BuildRequest::runtime(&project_tag, &inputs.project_dockerfile, root, false);
+            let request = match &staged_project {
+                Some(staged) => {
+                    let mut request = inputs.runtime_request(&project_tag, staged.file.path());
+                    request.use_staged_recipe(staged.file.path());
+                    request
+                }
+                None => inputs.runtime_request(&project_tag, &inputs.project_dockerfile),
+            };
             rebuild(
                 &preparer,
                 ImageBuildSpec {
@@ -203,7 +277,13 @@ where
     let paths = RepoDockerfilePaths::new(root);
     for agent in agents {
         let dockerfile = paths.agent_dockerfile(agent);
-        let Some(bytes) = read_optional(&dockerfile)? else {
+        // A project folder is agent-writable: never copy what a linked
+        // recipe points at into a build.
+        let recipe = match &inputs.setup_root {
+            Some(_) => read_setup_recipe(root, agent)?,
+            None => read_optional(&dockerfile)?,
+        };
+        let Some(bytes) = recipe else {
             continue;
         };
         // Keep the parent tag fixed while inspecting it and building its
@@ -229,7 +309,7 @@ where
                 break;
             }
         };
-        let tag = agent_image_tag(root, agent);
+        let tag = inputs.agent_tag(agent);
         let expected =
             crate::data::image_inputs::agent_inputs_hash_in(root, agent, &bytes, &project_id);
         let Some(installed) =
@@ -248,7 +328,8 @@ where
         // it builds (`<recipe>.dockerignore`), and it takes precedence over the
         // context root's. Keep the agent recipe's policy for the pinned copy.
         let _ignore = pin_recipe_ignore(root, agent, pinned.path())?;
-        let request = BuildRequest::runtime(&tag, pinned.path(), root, false);
+        let mut request = inputs.runtime_request(&tag, pinned.path());
+        request.use_staged_recipe(pinned.path());
         rebuild(
             &preparer,
             ImageBuildSpec {
@@ -272,6 +353,102 @@ where
 }
 
 /// Removes the pinned recipe's ignore file when the build is done.
+/// A project base recipe read once and copied privately (M8/M9).
+struct StagedProjectRecipe {
+    file: tempfile::NamedTempFile,
+    _ignore: Option<PinnedIgnore>,
+    hash: InputsHash,
+}
+
+/// Largest project recipe awman reads.
+const MAX_PROJECT_RECIPE_BYTES: u64 = 1 << 20;
+
+/// Read a regular, unlinked, bounded file without blocking on a FIFO or
+/// device. `Ok(None)` when it does not exist.
+pub(crate) fn read_setup_file_bounded(
+    path: &std::path::Path,
+    limit: u64,
+) -> Result<Option<Vec<u8>>, EngineError> {
+    use std::io::Read;
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = match options.open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(EngineError::io(path, e)),
+    };
+    let meta = file.metadata().map_err(|e| EngineError::io(path, e))?;
+    if !meta.is_file() {
+        return Err(EngineError::Config(format!(
+            "{} must be a regular file",
+            path.display()
+        )));
+    }
+    let mut bytes = Vec::new();
+    file.take(limit + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| EngineError::io(path, e))?;
+    if bytes.len() as u64 > limit {
+        return Err(EngineError::Config(format!(
+            "{} is larger than {limit} bytes",
+            path.display()
+        )));
+    }
+    Ok(Some(bytes))
+}
+
+fn stage_project_recipe(
+    data_home: &std::path::Path,
+    root: &std::path::Path,
+    dockerfile: &std::path::Path,
+) -> Result<Option<StagedProjectRecipe>, EngineError> {
+    let Some(bytes) = read_setup_file_bounded(dockerfile, MAX_PROJECT_RECIPE_BYTES)? else {
+        return Ok(None);
+    };
+    let rel = dockerfile
+        .strip_prefix(root)
+        .unwrap_or(dockerfile)
+        .to_string_lossy()
+        .into_owned();
+    let hash = crate::data::image_inputs::project_inputs_at(
+        Some(&bytes),
+        &crate::data::image_inputs::DirBuildContext::new(root),
+        &rel,
+    )
+    .hash;
+    let recipes = data_home.join("image-recipes");
+    crate::data::fs::private_files::create_private_dir(&recipes)?;
+    let file =
+        tempfile::NamedTempFile::new_in(&recipes).map_err(|e| EngineError::io(&recipes, e))?;
+    std::fs::write(file.path(), &bytes).map_err(|e| EngineError::io(file.path(), e))?;
+    // Keep a recipe-specific ignore policy beside the private copy.
+    let mut ignore_name = dockerfile.as_os_str().to_owned();
+    ignore_name.push(".dockerignore");
+    let ignore = match read_setup_file_bounded(
+        std::path::Path::new(&ignore_name),
+        MAX_PROJECT_RECIPE_BYTES,
+    )? {
+        Some(policy) => {
+            let mut target = file.path().as_os_str().to_owned();
+            target.push(".dockerignore");
+            let target = std::path::PathBuf::from(target);
+            std::fs::write(&target, policy).map_err(|e| EngineError::io(&target, e))?;
+            Some(PinnedIgnore(target))
+        }
+        None => None,
+    };
+    Ok(Some(StagedProjectRecipe {
+        file,
+        _ignore: ignore,
+        hash,
+    }))
+}
+
 struct PinnedIgnore(std::path::PathBuf);
 
 impl Drop for PinnedIgnore {
@@ -513,6 +690,24 @@ pub(crate) fn failure_reason(error: &EngineError) -> String {
     }
 }
 
+/// A project-owned setup's agent recipe, read without following any link.
+fn read_setup_recipe(root: &Path, agent: &str) -> Result<Option<Vec<u8>>, EngineError> {
+    use crate::data::image_inputs::{BuildContext, ContextEntry, DirBuildContext};
+    let context = DirBuildContext::new(root);
+    let rel = format!(".awman/Dockerfile.{agent}");
+    match context.kind(&rel) {
+        ContextEntry::File => context
+            .read(&rel)
+            .map(Some)
+            .map_err(|e| EngineError::io(root.join(&rel), e)),
+        ContextEntry::Missing => Ok(None),
+        _ => Err(EngineError::Config(format!(
+            "{} must be a regular file",
+            root.join(&rel).display()
+        ))),
+    }
+}
+
 fn read_optional(path: &Path) -> Result<Option<Vec<u8>>, EngineError> {
     match std::fs::read(path) {
         Ok(bytes) => Ok(Some(bytes)),
@@ -603,6 +798,7 @@ mod project_tag_tests {
                 project_dockerfile: root.join("Dockerfile.dev"),
                 env,
                 data_home,
+                setup_root: None,
             },
             &["claude".into()],
             &mut crate::engine::image_prep::contracts::Sink::default(),
@@ -878,6 +1074,7 @@ mod prepare_tests {
             project_dockerfile: root.join("Dockerfile.dev"),
             env,
             data_home: sandbox.root().join("data"),
+            setup_root: None,
         };
         Case {
             _sandbox: sandbox,

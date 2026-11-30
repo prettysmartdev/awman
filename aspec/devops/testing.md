@@ -354,6 +354,15 @@ A test's id is `<package>::<target> <module path>::<test name>`, for example
 | `tests/artifact/entrypoints/`, `deps_scan/`, `signed_boot/`, `apple_smoke/`, `docker_smoke/`, `sbx_smoke/`, `upgrade_policy/`, `smoke/`, `switches/`, `measure/` | the directory name | `artifact-*` |
 | inline `#[cfg(test)]` in a crate | the crate's module path | `unit-<crate>` |
 
+A feature that spans domains keeps one sub-module per domain rather than a new
+top-level module or suite: project tests (WI 0045) live in
+`tests/component/<domain>/project/` (`data::project::`, `command::project::`,
+`engine::project::`, `daemon::project::`, `security::project::`) and are selected
+by their domain's existing suite. Real-runtime project acceptance (several
+repository mounts plus the `/awman/project` setup mount, and the explicit refusal
+on a runtime without that capability) belongs to the existing `boundary` and
+`guest` directories and requests the matching capability; it adds no tier.
+
 Test function names describe the behaviour and its outcome
 (`sandbox_refusal_precedes_task_allocation_and_every_runtime_call`), not the
 function under test. A test that must pass for a release is registered by id in a
@@ -361,6 +370,18 @@ function under test. A test that must pass for a release is registered by id in 
 row fails `cargo xtask gates check`.
 
 ## How to add a test
+
+**Revised after adversarial review (WI 0045 acceptance).** Project coverage must include racing
+setup symlinks/reparse points, hardlinks, protected auxiliary Git mounts, alternate writable aliases,
+approval laundering, unauthorized UUID-based context access, direct metadata overrides, mounted-repo
+policy intersection, immutable image/config/definition retry and queue behavior, forged agent-visible
+state, same-workflow concurrent runs, changed source identities, per-step cwd/agent prompt agreement,
+named-project planning writes, all-binding session isolation, secondary teardown publishing, native
+and web old/new negotiation, same-cwd instance isolation, lifecycle-lease deletion and post-create
+audit cancellation. Exercise complete foreground/background phase mounts on Docker, Apple and builtin;
+assert SBX/WSP refusal before allocation. Use existing domain suites and registered boundary/guest
+capabilities. Missing infrastructure is blocked evidence. Design review alone does not claim runtime
+test success; implementation runs the applicable manifest gates and architecture checks.
 
 1. **Pick the lowest tier that can prove it.** Pure logic → inline unit test next
    to the code. A command, engine or frontend behaviour against fakes →

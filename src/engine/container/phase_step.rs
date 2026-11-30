@@ -107,3 +107,51 @@ impl PhaseStepContainerSpec<'_> {
         options
     }
 }
+
+/// Runtime-neutral project authority for either foreground or background phases.
+pub struct ProjectPhaseSpec<'a> {
+    pub view: &'a crate::data::project::ProjectLaunchView,
+    pub image: &'a str,
+    pub overlays: &'a [OverlaySpec],
+    pub env: &'a HashMap<String, String>,
+    pub builtin_launch: Option<&'a crate::data::config::builtin_launch::BuiltinLaunchSettings>,
+}
+impl PhaseStepContainerSpec<'_> {
+    pub fn project_options(
+        &self,
+        project: &ProjectPhaseSpec<'_>,
+    ) -> Result<
+        crate::engine::container::options::ResolvedContainerOptions,
+        crate::engine::error::EngineError,
+    > {
+        if self.workdir != project.view.cwd()
+            || self.image != project.image
+            || self.env != project.env
+            || self.overlays != project.overlays
+            || self.builtin_launch != project.builtin_launch
+        {
+            return Err(crate::engine::error::EngineError::Config(
+                "phase image/cwd/settings differ from project launch view".into(),
+            ));
+        }
+        let mut options = self.options();
+        options.retain(|o| {
+            !matches!(
+                o,
+                ContainerOption::WorkingDir(_) | ContainerOption::Overlay(_)
+            )
+        });
+        options.extend(crate::engine::container::options::project_workspace_options(project.view));
+        options.extend(
+            project
+                .overlays
+                .iter()
+                .cloned()
+                .map(ContainerOption::Overlay),
+        );
+        let mut resolved =
+            crate::engine::container::options::ResolvedContainerOptions::resolve(options)?;
+        resolved.mount_guard = Some(project.view.plan().mount_guard());
+        Ok(resolved)
+    }
+}

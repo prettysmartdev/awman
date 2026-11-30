@@ -29,7 +29,7 @@ impl AgentImagePreparer {
         let sync = crate::engine::agent::provision_agent_dockerfile(
             &def,
             &crate::data::RepoDockerfilePaths::new(git_root),
-            &crate::data::image_tags::project_image_tag(git_root),
+            &self.project_tag(),
         )
         .await?;
         for warning in &sync.warnings {

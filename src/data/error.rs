@@ -10,6 +10,20 @@ use uuid::Uuid;
 
 #[derive(Debug, Error)]
 pub enum DataError {
+    #[error("config revision conflict at {path}: expected {expected}, found {actual}")]
+    RevisionConflict {
+        path: PathBuf,
+        expected: String,
+        actual: String,
+    },
+    #[error("incompatible policy for {slug}: {key}: {reason}")]
+    IncompatibleRepoPolicy {
+        slug: String,
+        key: String,
+        reason: String,
+    },
+    #[error(transparent)]
+    Project(#[from] crate::data::project::ProjectStoreError),
     #[error("profile path is busy; retry after the concurrent operation finishes")]
     ProfileLockBusy,
     #[error("git root not found for working directory {working_dir}")]

@@ -35,6 +35,14 @@ pub enum ImageRetryClass {
 
 #[derive(Debug, Error)]
 pub enum EngineError {
+    #[error("this session belongs to a project but the launch carries no project workspace plan")]
+    ProjectPlanMissing,
+    #[error("project prompt cannot be delivered to {agent}: {reason}")]
+    ProjectPromptUndeliverable { agent: String, reason: String },
+    #[error("agent {agent} cannot access the required project directories")]
+    ProjectAgentDirsUnsupported { agent: String },
+    #[error(transparent)]
+    ProjectWorkspace(#[from] crate::data::project::ProjectWorkspaceError),
     #[error("agent '{agent}' cannot resume: {reason}")]
     NativeResumeUnsupported { agent: String, reason: String },
     /// The exec transport ended without a trustworthy process exit status.

@@ -39,6 +39,8 @@ class Clock {
 }
 
 async function setup(hello: Partial<HelloOptions> = {}, client = ticketClient()) {
+  // Connection startup checks the daemon's feature inventory before ticketing.
+  client.status = async () => ({ capabilities: [] }) as unknown as Awaited<ReturnType<DaemonClient['status']>>;
   const hub = new SocketHub();
   const clock = new Clock();
   const connection = new FrontendConnection(
@@ -356,6 +358,7 @@ describe('FrontendConnection: reload-safe primary resume', () => {
   const BOUND = { ...GRANT, reauth: { credentialId: 'Z'.repeat(42) + 'E', daemonEpoch: 'Gs9c1yhW-SA6P6HLQUsNew', listenerEpoch: 'C0tOZXEBuALBXtZAsgmDCg' } };
   function boundClient(): DaemonClient & { ticketCalls: number } {
     const client = new DaemonClient(BOUND, new HttpTransport(async () => new Response('{}', { status: 500 }))) as DaemonClient & { ticketCalls: number };
+    client.status = async () => ({ capabilities: [] }) as unknown as Awaited<ReturnType<DaemonClient['status']>>;
     client.ticketCalls = 0;
     client.ticket = async () => {
       client.ticketCalls += 1;

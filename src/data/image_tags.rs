@@ -161,6 +161,33 @@ fn squad_task_slug(git_root: &Path) -> Option<String> {
     valid.then(|| slug.to_string())
 }
 
+/// Project-owned resource families use the pinned identity, never editable file inference.
+pub fn setup_project_image_tag(root: &crate::data::project::SetupRoot) -> String {
+    match root {
+        crate::data::project::SetupRoot::Repo { root } => project_image_tag(root),
+        crate::data::project::SetupRoot::Project {
+            project_id,
+            dir_name,
+            ..
+        } => format!("awman-project-{}-{}:latest", dir_name, project_id.short()),
+    }
+}
+pub fn setup_agent_image_tag(root: &crate::data::project::SetupRoot, agent: &str) -> String {
+    match root {
+        crate::data::project::SetupRoot::Repo { root } => agent_image_tag(root, agent),
+        crate::data::project::SetupRoot::Project {
+            project_id,
+            dir_name,
+            ..
+        } => format!(
+            "awman-project-{}-{}-{}:latest",
+            dir_name,
+            project_id.short(),
+            sanitize_image_name(agent)
+        ),
+    }
+}
+
 #[cfg(test)]
 mod lease_tag_tests {
     use super::*;

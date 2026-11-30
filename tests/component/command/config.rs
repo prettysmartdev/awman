@@ -136,6 +136,9 @@ fn builtin_init_config_journey_uses_the_nested_runtime_contract() {
 fn every_config_key_has_a_command_row_or_a_declared_map_container() {
     let mut empty = serde_json::json!({});
     for key in CONFIG_KEYS {
+        if key.scope == awman::data::config::KeyScope::ProjectMeta {
+            continue;
+        }
         awman::data::config::config_json::set_config_field(
             &mut empty,
             &key.path.replace('*', "example"),
@@ -143,6 +146,7 @@ fn every_config_key_has_a_command_row_or_a_declared_map_container() {
         );
     }
     let rows = collect_config_rows(&ConfigDocs {
+        project: None,
         global: &empty,
         repo: &empty,
         effective: &empty,
@@ -150,6 +154,9 @@ fn every_config_key_has_a_command_row_or_a_declared_map_container() {
     });
     let names: BTreeSet<_> = rows.iter().map(|r| r.field.as_str()).collect();
     for key in CONFIG_KEYS {
+        if key.scope == awman::data::config::KeyScope::ProjectMeta {
+            continue;
+        }
         let concrete = key.path.replace('*', "example");
         let expected = if key.path == "workServers.*.labels.*" {
             "workServers.example.labels"

@@ -36,12 +36,13 @@ impl ReadyEngine {
         &mut self,
         frontend: &mut dyn ReadyFrontend,
     ) -> Result<(), EngineError> {
-        let mut agents: Vec<String> =
-            crate::data::repo_dockerfile_paths::RepoDockerfilePaths::new(self.session.git_root())
-                .discover_agent_dockerfiles()
-                .into_iter()
-                .map(|(name, _)| name)
-                .collect();
+        let mut agents: Vec<String> = crate::data::repo_dockerfile_paths::RepoDockerfilePaths::new(
+            crate::engine::image_prep::image_setup_root(&self.session).path(),
+        )
+        .discover_agent_dockerfiles()
+        .into_iter()
+        .map(|(name, _)| name)
+        .collect();
         agents.push(self.options.agent.as_str().to_string());
         agents.sort();
         agents.dedup();
@@ -190,7 +191,6 @@ impl ReadyEngine {
         &mut self,
         frontend: &mut dyn ReadyFrontend,
     ) -> Result<ReadyPhase, EngineError> {
-        use crate::data::image_tags::{agent_image_tag, project_image_tag};
         use crate::data::repo_dockerfile_paths::RepoDockerfilePaths;
         use crate::data::templates;
 
@@ -203,7 +203,16 @@ impl ReadyEngine {
             ));
         }
         frontend.report_phase(&self.phase);
-        let git_root = self.session.git_root().to_path_buf();
+        // Dockerfiles, tags and build contexts come from the session's image
+        // setup root: its git root, or its project-owned folder (named after
+        // the pinned project identity, never another bound repository).
+        let setup = crate::engine::image_prep::image_setup_root(&self.session);
+        let git_root = setup.path().to_path_buf();
+        let project_image_tag =
+            |_: &std::path::Path| crate::data::image_tags::setup_project_image_tag(&setup);
+        let agent_image_tag = |_: &std::path::Path, agent: &str| {
+            crate::data::image_tags::setup_agent_image_tag(&setup, agent)
+        };
         let _ = &self.git_engine;
         let _ = &self.overlay_engine;
 
@@ -331,8 +340,8 @@ impl ReadyEngine {
                 &project_image_tag(&git_root),
             )
             .await?;
-            let inputs = crate::engine::agent::image_freshness::SessionImageInputs::for_repo(
-                &git_root,
+            let inputs = crate::engine::agent::image_freshness::SessionImageInputs::for_setup_root(
+                &setup,
                 &self.session.effective_config(),
             )?;
             crate::engine::agent::image_freshness::refresh_stale_images(
@@ -347,8 +356,12 @@ impl ReadyEngine {
         let next = match &self.phase {
             ReadyPhase::Preflight => {
                 // Issue 23: Check aspec folder and work-items config presence.
+                // Project-owned setup has neither aspec/ nor .awman/config.json:
+                // its settings file is the project folder's config.json.
                 let aspec_dir = git_root.join("aspec");
-                if aspec_dir.exists() {
+                if setup.is_project_owned() {
+                    self.summary.aspec_folder = StepStatus::Skipped;
+                } else if aspec_dir.exists() {
                     self.summary.aspec_folder = StepStatus::Done;
                 } else {
                     self.summary.aspec_folder = StepStatus::Warn("aspec/ folder not found".into());
@@ -359,7 +372,7 @@ impl ReadyEngine {
                     });
                 }
                 // Repo config: .awman/config.json
-                let repo_config = git_root.join(".awman").join("config.json");
+                let repo_config = setup.config_path();
                 if repo_config.exists() {
                     self.summary.work_items_config = StepStatus::Done;
                 } else {
@@ -470,7 +483,8 @@ impl ReadyEngine {
                     let dockerfile_path = self.preparer.project_dockerfile().to_path_buf();
                     let result = self
                         .coordinated_build(
-                            crate::engine::container::BuildRequest::runtime(
+                            setup_build_request(
+                                &setup,
                                 &tag,
                                 &dockerfile_path,
                                 &git_root,
@@ -548,7 +562,8 @@ impl ReadyEngine {
                     .report_step_status(&ReadyStep::BuildAgentImage.into(), StepStatus::Running);
                 let result = self
                     .coordinated_build(
-                        crate::engine::container::BuildRequest::runtime(
+                        setup_build_request(
+                            &setup,
                             &tag,
                             &agent_dockerfile,
                             &git_root,
@@ -627,7 +642,8 @@ impl ReadyEngine {
                         );
                         let agent_result = self
                             .coordinated_build(
-                                crate::engine::container::BuildRequest::runtime(
+                                setup_build_request(
+                                    &setup,
                                     &other_tag,
                                     agent_path,
                                     &git_root,
@@ -805,6 +821,21 @@ impl ReadyEngine {
                     self.phase = ReadyPhase::RebuildingAfterAudit;
                     return Ok(self.phase.clone());
                 }
+                // A named project's refresh audit must see every bound repository
+                // and the project setup mount; that is `project setup --audit`,
+                // never this single-repository audit.
+                if self.options.refresh && self.session.project_membership().is_some() {
+                    let reason = "ready --refresh does not audit a named project; run \
+                                  `awman project setup --audit` in the project"
+                        .to_string();
+                    frontend.write_message(crate::data::message::UserMessage {
+                        level: crate::data::message::MessageLevel::Warning,
+                        text: reason.clone(),
+                    });
+                    self.summary.audit = StepStatus::Failed(reason);
+                    self.phase = ReadyPhase::RebuildingAfterAudit;
+                    return Ok(self.phase.clone());
+                }
                 // Issue 7: When --refresh is not set, skip the audit entirely.
                 if !self.options.refresh {
                     self.summary.audit = StepStatus::Skipped;
@@ -950,7 +981,8 @@ impl ReadyEngine {
                                 .report_step_status(&SetupStep::output(line), StepStatus::Running);
                         };
                         let result = self.runtime.build_image(
-                            &crate::engine::container::BuildRequest::runtime(
+                            &setup_build_request(
+                                &setup,
                                 &tag,
                                 &dockerfile_path_clone,
                                 &git_root,
@@ -1019,10 +1051,7 @@ impl ReadyEngine {
                                                     level: crate::data::message::MessageLevel::Warning, text: warning,
                                                 });
                                             }
-                                            let agent_tag =
-                                                crate::data::image_tags::agent_image_tag(
-                                                    &git_root, agent,
-                                                );
+                                            let agent_tag = agent_image_tag(&git_root, agent);
                                             let mut agent_sink = |line: &str| {
                                                 frontend.report_step_status(
                                                     &SetupStep::output(line),
@@ -1030,7 +1059,8 @@ impl ReadyEngine {
                                                 );
                                             };
                                             let result = self.runtime.build_image(
-                                                &crate::engine::container::BuildRequest::runtime(
+                                                &setup_build_request(
+                                                    &setup,
                                                     &agent_tag,
                                                     &entry.path(),
                                                     &git_root,
@@ -1150,7 +1180,7 @@ impl ReadyEngine {
             Ok(_) => {
                 self.summary.agent_image = StepStatus::Done;
                 self.summary.image_source = Some(StepStatus::Done);
-                let tag = crate::data::image_tags::agent_image_tag(git_root, &agent);
+                let tag = self.preparer.agent_tag(&agent);
                 self.verify_agent_cli(frontend, &tag);
             }
             Err(msg) => self.record_import_failure(msg),
@@ -1160,10 +1190,11 @@ impl ReadyEngine {
     pub(super) async fn prepare_agent_image(
         &mut self,
         frontend: &mut dyn ReadyFrontend,
-        git_root: &std::path::Path,
+        // Tags come from the preparer's setup root; kept for call-site symmetry.
+        _image_root: &std::path::Path,
         agent: &str,
     ) -> Result<StepStatus, String> {
-        let tag = crate::data::image_tags::agent_image_tag(git_root, agent);
+        let tag = self.preparer.agent_tag(agent);
         // Decided from configuration alone, before the source is contacted:
         // only an image with no usable source gets the missing-source text.
         let missing = self.missing_source_message(&tag, agent);
@@ -1271,11 +1302,11 @@ impl ReadyEngine {
     /// Idempotent per tag.
     fn record_requested_image_failure(
         &mut self,
-        git_root: &std::path::Path,
+        _image_root: &std::path::Path,
         agent: &str,
         message: String,
     ) {
-        let tag = crate::data::image_tags::agent_image_tag(git_root, agent);
+        let tag = self.preparer.agent_tag(agent);
         if self
             .summary
             .image_results
@@ -1336,4 +1367,22 @@ fn dockerfile_hash(path: &std::path::Path) -> Option<u64> {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     contents.hash(&mut hasher);
     Some(hasher.finish())
+}
+
+/// A runtime build request for `setup`'s image family. A project-owned root
+/// carries its typed identity, so tags/labels follow the pinned project and
+/// the backend asserts the context is exactly the project folder.
+fn setup_build_request(
+    setup: &crate::data::project::SetupRoot,
+    tag: &str,
+    dockerfile: &std::path::Path,
+    context: &std::path::Path,
+    no_cache: bool,
+) -> crate::engine::container::BuildRequest {
+    let mut request =
+        crate::engine::container::BuildRequest::runtime(tag, dockerfile, context, no_cache);
+    if setup.is_project_owned() {
+        request.setup_root = Some(setup.clone());
+    }
+    request
 }

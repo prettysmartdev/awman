@@ -10,6 +10,7 @@ use crate::engine::{
 };
 use std::sync::Arc;
 pub struct LaunchPlan {
+    pub project_workspace: Option<crate::data::project::ProjectLaunchView>,
     pub mount_guard: Option<crate::data::mount_authority::MountSourceGuard>,
     pub spec: SandboxSpec,
     pub command: ExecRequest,
@@ -65,6 +66,10 @@ impl Instance {
             owner: self.owner.clone(),
             armed: true,
         };
+        if let Some(view) = &self.plan.project_workspace {
+            view.verify_sources()
+                .map_err(|e| EngineError::Config(e.to_string()))?;
+        }
         if let Some(guard) = &self.plan.mount_guard {
             guard
                 .verify()

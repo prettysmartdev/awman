@@ -162,6 +162,27 @@ pub fn with_read_only_workspace_section(
     }
 }
 
+/// The read-only notice uses the same exact guest paths as the project mount plan.
+pub fn read_only_project_prompt_line(
+    plan: &crate::data::project::ResolvedProjectWorkspace,
+    outputs_mounted: bool,
+    writable_contexts: &[String],
+) -> String {
+    let paths = plan
+        .repos()
+        .iter()
+        .map(|r| r.guest_path.display().to_string())
+        .chain(
+            plan.setup_mount()
+                .map(|s| s.guest_path.display().to_string()),
+        )
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!("The project mounts ({paths}) are read-only: you can inspect but cannot create, change or delete files there. Use /tmp for disposable scratch files. {}{}",
+        if outputs_mounted { "Write durable results under /awman/output. " } else { "" },
+        if writable_contexts.is_empty() { String::new() } else { format!("Writable context directories: {}.", writable_contexts.join(", ")) })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

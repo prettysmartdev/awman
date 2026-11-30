@@ -56,8 +56,23 @@ pub struct DirectorySpec {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ContextScope {
     Global,
+    /// Knowledge shared by one named project's repositories and sessions.
+    Project,
     Repo,
     Workflow,
+}
+
+impl ContextScope {
+    /// Position in the context union and in the combined system prompt:
+    /// global → project → repo → workflow.
+    pub fn prompt_rank(self) -> u8 {
+        match self {
+            ContextScope::Global => 0,
+            ContextScope::Project => 1,
+            ContextScope::Repo => 2,
+            ContextScope::Workflow => 3,
+        }
+    }
 }
 
 /// Specification for a skill overlay: all skills or a named one.
@@ -290,18 +305,19 @@ fn parse_single_typed_overlay(
         }
         "context" => {
             if args.is_empty() {
-                return Err("context() requires a scope argument: context(global), context(repo), or context(workflow)".to_string());
+                return Err("context() requires a scope argument: context(global), context(project), context(repo), or context(workflow)".to_string());
             }
             let parts: Vec<&str> = args.splitn(2, ':').collect();
             let (scope_str, raw_key) = parts[0].trim().split_once('@').map_or((parts[0].trim(), None), |(scope, key)| (scope, Some(key)));
             let scope = match scope_str {
                 "global" => ContextScope::Global,
+                "project" => ContextScope::Project,
                 "repo" => ContextScope::Repo,
                 "workflow" => ContextScope::Workflow,
                 other => {
                     return Err(format!(
                         "unknown context scope '{other}' in '{expr}'; \
-                         supported scopes: global, repo, workflow"
+                         supported scopes: global, project, repo, workflow"
                     ));
                 }
             };
@@ -550,6 +566,106 @@ mod context_key_tests {
         ] {
             assert!(parse_overlay_list(raw).is_err(), "{raw}");
         }
+    }
+}
+
+#[cfg(test)]
+mod project_context_scope_tests {
+    use super::*;
+
+    fn context(raw: &str) -> ContextOverlaySpec {
+        match parse_overlay_list(raw).unwrap().remove(0) {
+            TypedOverlay::Context(spec) => spec,
+            other => panic!("expected context, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn project_scope_parses_with_default_and_explicit_permissions() {
+        for (raw, permission) in [
+            ("context(project)", OverlayPermission::ReadWrite),
+            ("context(project:ro)", OverlayPermission::ReadOnly),
+            ("context(project:rw)", OverlayPermission::ReadWrite),
+            (" context( project : ro ) ", OverlayPermission::ReadOnly),
+        ] {
+            let spec = context(raw);
+            assert_eq!(spec.scope, ContextScope::Project, "{raw}");
+            assert_eq!(spec.permission, permission, "{raw}");
+            assert!(spec.key.is_none(), "{raw}");
+        }
+        let list = parse_overlay_list("context(project),context(repo:ro)").unwrap();
+        assert_eq!(list.len(), 2);
+    }
+
+    #[test]
+    fn malformed_project_scopes_are_refused() {
+        for raw in [
+            "context(project@key)",
+            "context(project:rwx)",
+            "context(project:)",
+            "context(project:ro:rw)",
+            "context(Project)",
+            "context(projects)",
+        ] {
+            assert!(parse_overlay_list(raw).is_err(), "{raw}");
+        }
+        for raw in ["context()", "context(team)"] {
+            let error = parse_overlay_list(raw).unwrap_err();
+            assert!(error.contains("project"), "{raw}: {error}");
+        }
+    }
+
+    #[test]
+    fn union_order_is_global_project_repo_workflow() {
+        let mut scopes = [
+            ContextScope::Workflow,
+            ContextScope::Repo,
+            ContextScope::Project,
+            ContextScope::Global,
+        ];
+        scopes.sort_by_key(|scope| scope.prompt_rank());
+        assert_eq!(
+            scopes,
+            [
+                ContextScope::Global,
+                ContextScope::Project,
+                ContextScope::Repo,
+                ContextScope::Workflow,
+            ]
+        );
+    }
+
+    #[test]
+    fn the_first_source_of_each_scope_selects_its_permission() {
+        let config = EffectiveConfig::resolve(
+            crate::data::config::ConfigLayers::default(),
+            Default::default(),
+            crate::data::config::EnvSnapshot::empty(),
+        )
+        .unwrap();
+        let flags = parse_overlay_list("context(project:ro),context(repo)").unwrap();
+        let workflow = ["context(project:rw)".to_string()];
+        let step = [
+            "context(repo:ro)".to_string(),
+            "context(global:ro)".to_string(),
+        ];
+        let collected = config
+            .collected_overlays(flags, Some(&workflow), Some(&step))
+            .unwrap();
+        let mut got: Vec<_> = collected
+            .context_overlays
+            .iter()
+            .map(|spec| (spec.scope, spec.permission))
+            .collect();
+        got.sort_by_key(|(scope, _)| scope.prompt_rank());
+        assert_eq!(
+            got,
+            [
+                (ContextScope::Global, OverlayPermission::ReadOnly),
+                (ContextScope::Project, OverlayPermission::ReadOnly),
+                (ContextScope::Repo, OverlayPermission::ReadWrite),
+            ]
+        );
     }
 }
 

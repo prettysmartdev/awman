@@ -6,5 +6,6 @@ pub mod evaluation;
 pub mod gateway;
 pub mod indicator;
 pub mod overlay_summary;
+pub mod project;
 pub mod runtime_guard;
 pub mod supervisor;

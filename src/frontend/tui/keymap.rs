@@ -8,6 +8,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 pub enum Action {
     // ── Global ──────────────────────────────────────────────────────────
     OpenNewTabDialog,
+    ProjectNavigation,
     PreviousTab,
     NextTab,
     CloseTabOrQuit,
@@ -145,6 +146,7 @@ pub fn map_key(key: KeyEvent, ctx: FocusContext, overview_hscroll_active: bool) 
     // is handled specially in the event loop.
     if ctrl {
         match key.code {
+            KeyCode::Char('p') if ctx != FocusContext::Dialog => return Action::ProjectNavigation,
             KeyCode::Char('t') => return Action::OpenNewTabDialog,
             KeyCode::Char('a') if ctx != FocusContext::Dialog => return Action::PreviousTab,
             KeyCode::Char('d') if ctx != FocusContext::Dialog => return Action::NextTab,
@@ -306,5 +308,109 @@ fn map_dialog_key(key: KeyEvent, ctrl: bool) -> Action {
         KeyCode::Left => Action::CursorLeft,
         KeyCode::Right => Action::CursorRight,
         _ => Action::None,
+    }
+}
+
+/// Sidebar selection owns unmodified arrows only. Shift-Up/Down never
+/// navigate projects; Shift-Left/Right retain overview scrolling elsewhere.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ProjectSelectionKey {
+    Previous,
+    Next,
+    Confirm,
+    Cancel,
+    None,
+}
+pub fn map_project_selection_key(key: KeyEvent) -> ProjectSelectionKey {
+    match (key.code, key.modifiers) {
+        (KeyCode::Up, KeyModifiers::NONE) => ProjectSelectionKey::Previous,
+        (KeyCode::Down, KeyModifiers::NONE) => ProjectSelectionKey::Next,
+        (KeyCode::Enter, KeyModifiers::NONE) | (KeyCode::Char('p'), KeyModifiers::CONTROL) => {
+            ProjectSelectionKey::Confirm
+        }
+        (KeyCode::Esc, KeyModifiers::NONE) => ProjectSelectionKey::Cancel,
+        _ => ProjectSelectionKey::None,
+    }
+}
+
+#[cfg(test)]
+mod project_key_tests {
+    use super::*;
+    #[test]
+    fn project_chord_precedes_pty_but_yields_to_modals() {
+        let key = KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL);
+        for focus in [
+            FocusContext::CommandBox,
+            FocusContext::ExecutionWindow,
+            FocusContext::ContainerMaximized,
+            FocusContext::SquadList,
+        ] {
+            assert_eq!(map_key(key, focus, false), Action::ProjectNavigation);
+        }
+        assert_eq!(map_key(key, FocusContext::Dialog, false), Action::None);
+    }
+    #[test]
+    fn selection_accepts_only_plain_arrows_and_preserves_overview_bindings() {
+        for modifiers in [
+            KeyModifiers::SHIFT,
+            KeyModifiers::CONTROL,
+            KeyModifiers::ALT,
+        ] {
+            for key in [KeyCode::Up, KeyCode::Down] {
+                assert_eq!(
+                    map_project_selection_key(KeyEvent::new(key, modifiers)),
+                    ProjectSelectionKey::None
+                );
+            }
+        }
+        assert_eq!(
+            map_project_selection_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE)),
+            ProjectSelectionKey::Previous
+        );
+        assert_eq!(
+            map_project_selection_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE)),
+            ProjectSelectionKey::Next
+        );
+        assert_eq!(
+            map_project_selection_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+            ProjectSelectionKey::Confirm
+        );
+        assert_eq!(
+            map_project_selection_key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL)),
+            ProjectSelectionKey::Confirm
+        );
+        assert_eq!(
+            map_project_selection_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
+            ProjectSelectionKey::Cancel
+        );
+        assert_eq!(
+            map_key(
+                KeyEvent::new(KeyCode::Left, KeyModifiers::SHIFT),
+                FocusContext::ContainerMaximized,
+                true
+            ),
+            Action::ScrollWorkflowOverviewLeft
+        );
+        assert_eq!(
+            map_key(
+                KeyEvent::new(KeyCode::Right, KeyModifiers::SHIFT),
+                FocusContext::ContainerMaximized,
+                true
+            ),
+            Action::ScrollWorkflowOverviewRight
+        );
+        let up = KeyEvent::new(KeyCode::Up, KeyModifiers::SHIFT);
+        assert_eq!(
+            map_key(up, FocusContext::ContainerMaximized, true),
+            Action::ForwardToPty(up)
+        );
+        assert_eq!(
+            map_key(
+                KeyEvent::new(KeyCode::Up, KeyModifiers::NONE),
+                FocusContext::CommandBox,
+                false
+            ),
+            Action::FocusExecutionWindow
+        );
     }
 }

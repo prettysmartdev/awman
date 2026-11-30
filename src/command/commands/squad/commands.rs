@@ -359,6 +359,7 @@ pub enum SquadOutcome {
 }
 
 pub struct SquadCommand {
+    project: Option<crate::data::project::ProjectLaunchRef>,
     sub: SquadSubcommand,
     gateway: Option<Box<dyn TaskGateway>>,
     engines: Engines,
@@ -397,6 +398,7 @@ impl SquadCommand {
             engines,
             local_user,
             env: EnvSnapshot::empty(),
+            project: None,
         }
     }
 
@@ -404,6 +406,19 @@ impl SquadCommand {
     pub fn with_env(mut self, env: EnvSnapshot) -> Self {
         self.env = env;
         self
+    }
+
+    pub fn with_project_session(
+        mut self,
+        session: &crate::data::session::Session,
+    ) -> Result<Self, CommandError> {
+        if session.project_membership().is_some() {
+            let pin = session.project().ok_or(CommandError::ProjectPlanMissing)?;
+            let mut reference = pin.launch_ref(String::new());
+            reference.admission_token = None;
+            self.project = Some(reference);
+        }
+        Ok(self)
     }
 
     pub fn subcommand(&self) -> &SquadSubcommand {
@@ -460,13 +475,14 @@ impl SquadCommand {
             },
             _ => return Err(CommandError::unknown_command(&ctx.path())),
         };
-        Ok(Self::for_caller(
+        Self::for_caller(
             sub,
             ctx.boxed_gateway(),
             ctx.engines.clone(),
             ctx.caller.local_user(),
         )
-        .with_env(ctx.session.env().clone()))
+        .with_env(ctx.session.env().clone())
+        .with_project_session(&ctx.session)
     }
 }
 
@@ -646,6 +662,7 @@ impl Command for SquadCommand {
             engines,
             local_user,
             env,
+            project,
         } = self;
         // An empty cwd means the snapshot carries none (as `current_dir`
         // failing did before): no parent-mount comparison is possible.
@@ -721,7 +738,10 @@ impl Command for SquadCommand {
                                 &env,
                             )?;
                         }
-                        let task = gateway.create(req).await?;
+                        let task = match project {
+                            Some(project) => gateway.create_project(req, project).await?,
+                            None => gateway.create(req).await?,
+                        };
                         warn_unmet_env(frontend.as_mut(), &task, TaskChange::Created);
                         Ok(SquadOutcome::Task(task))
                     }

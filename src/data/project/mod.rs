@@ -1,0 +1,27 @@
+//! Project identity, configuration records and private persistence (Layer 0).
+pub mod id;
+pub mod metadata;
+pub mod paths;
+pub mod store;
+pub use id::*;
+pub use metadata::*;
+pub use store::*;
+pub mod approval;
+pub mod lease;
+pub use approval::*;
+pub use lease::*;
+pub mod instance_state;
+pub mod pin;
+pub mod prompt_data;
+pub mod setup_root;
+pub use instance_state::*;
+pub use pin::*;
+pub use setup_root::*;
+#[cfg(test)]
+pub(crate) mod testing;
+#[cfg(test)]
+mod tests;
+pub mod workspace;
+pub use workspace::*;
+pub mod run;
+pub use run::*;

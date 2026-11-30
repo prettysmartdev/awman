@@ -39,6 +39,8 @@ pub const REPO_CONFIG_SUBDIR: &str = ".awman";
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ConfigFile {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<crate::data::project::ProjectMetadata>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agents: Option<AgentsConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runtime: Option<RuntimeConfig>,
@@ -81,7 +83,9 @@ impl ConfigFile {
     pub fn load(path: &Path, kind: FileKind) -> Result<Self, DataError> {
         match std::fs::read_to_string(path) {
             Ok(text) => Self::parse(&text, kind, path),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && kind != FileKind::Project => {
+                Ok(Self::default())
+            }
             Err(e) => Err(DataError::io(path, e)),
         }
     }
@@ -103,6 +107,9 @@ impl ConfigFile {
         let content = serde_json::to_string_pretty(self)
             .map_err(|e| DataError::ConfigSerialize { source: e })?;
         match kind {
+            FileKind::Project => Err(DataError::Other(
+                "project files must be written through ProjectStore with a revision".into(),
+            )),
             FileKind::Repo => {
                 // `<git_root>/.awman/config.json`: confine the write to the root.
                 let root = path
@@ -135,6 +142,12 @@ impl ConfigFile {
         fields::validate_document(&value, kind).map_err(|e| key_error(e, path))?;
         let file: Self =
             serde_json::from_value(value).map_err(|e| DataError::config_parse(path, e))?;
+        if kind == FileKind::Project && file.project.is_none() {
+            return Err(DataError::Other(format!(
+                "{}: missing project metadata",
+                path.display()
+            )));
+        }
         file.validate_semantics()
             .map_err(|e| DataError::Other(format!("{}: {e}", path.display())))?;
         Ok(file)
@@ -144,6 +157,11 @@ impl ConfigFile {
     /// entries, leader syntax, guidance entries, prerequisite values, builtin
     /// resources and image sources, required URLs of map entries.
     pub fn validate_semantics(&self) -> Result<(), DataError> {
+        if let Some(project) = &self.project {
+            project
+                .validate()
+                .map_err(|e| DataError::Other(e.to_string()))?;
+        }
         if let Some(work_items) = &self.work_items {
             work_items
                 .validate_providers()

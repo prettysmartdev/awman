@@ -19,7 +19,7 @@
 
 use std::ffi::OsStr;
 use std::fs::{File, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Component, Path, PathBuf, Prefix};
 use std::sync::OnceLock;
@@ -31,6 +31,7 @@ const OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 const BACKUP_SEMANTICS: u32 = 0x0200_0000;
 const ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
 const SHARE_READ_WRITE: u32 = 0x1 | 0x2;
+const MAX_CONFIG_BYTES: u64 = 4 * 1024 * 1024;
 
 /// The native operations behind Windows private files. Plain `fn` pointers
 /// over std types, so a provider built against another copy of this library
@@ -48,6 +49,8 @@ pub struct WindowsNative {
     pub verify: fn(&File) -> io::Result<Option<String>>,
     /// The normalized path the system resolves for an open handle.
     pub final_path: fn(&File) -> io::Result<PathBuf>,
+    /// Volume, file index and hard-link count from the opened handle.
+    pub file_identity: fn(&File) -> io::Result<(u64, u64, u32)>,
     /// Rename an open file to a leaf name in its own directory, replacing
     /// the existing entry rather than writing through it.
     pub rename: fn(&File, &OsStr) -> io::Result<()>,
@@ -71,6 +74,7 @@ fn native() -> Result<WindowsNative, DataError> {
         create_file: awman_host_shims::private_create_file,
         verify: awman_host_shims::private_verify,
         final_path: awman_host_shims::private_final_path,
+        file_identity: awman_host_shims::private_open_file_identity,
         rename: awman_host_shims::publish_private_file,
     }));
     #[cfg(not(test))]
@@ -208,6 +212,80 @@ fn check(native: &WindowsNative, path: &Path, object: &File) -> Result<(), DataE
 fn check_leaf(pins: &Pins, path: &Path, object: &File) -> Result<(), DataError> {
     pins.check_parent(path, object)?;
     check(&pins.native, path, object)
+}
+
+/// Stable identity of a real directory, checked through pinned ancestors and
+/// the opened directory handle rather than a later path lookup.
+pub(super) fn directory_identity(path: &Path) -> Result<String, DataError> {
+    let native = native()?;
+    let (abs, mut pins) = pin_ancestors(native, path)?;
+    let directory = pins.pin(&abs)?.ok_or_else(|| absent(&abs))?;
+    let (volume, index, _) = (native.file_identity)(directory).map_err(|e| io_err(path, e))?;
+    Ok(format!("{volume}:{index}"))
+}
+
+/// Project and repository config may be agent-writable, so only the traversal
+/// and file type are verified here; private-file ACL rules do not apply.
+pub(super) fn read_regular_file_beneath(
+    root: &Path,
+    path: &Path,
+) -> Result<Option<Vec<u8>>, DataError> {
+    let relative = path
+        .strip_prefix(root)
+        .map_err(|_| refused(path, "is outside its config root"))?;
+    if !relative
+        .components()
+        .all(|part| matches!(part, Component::Normal(_)))
+        || relative.as_os_str().is_empty()
+    {
+        return Err(refused(path, "is not a plain path under its config root"));
+    }
+    let native = native()?;
+    let (abs, pins) = match pin_ancestors(native, path) {
+        Ok(pinned) => pinned,
+        Err(error) if is_absent(&error) => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    // No delete or write sharing: a concurrent replacement or edit fails
+    // closed while the exact opened bytes are read and hashed.
+    let mut file = match OpenOptions::new()
+        .read(true)
+        .share_mode(0x1)
+        .custom_flags(OPEN_REPARSE_POINT | BACKUP_SEMANTICS)
+        .open(&abs)
+    {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(io_err(path, e)),
+    };
+    pins.check_parent(path, &file)?;
+    let before = file.metadata().map_err(|e| io_err(path, e))?;
+    let before_identity = (native.file_identity)(&file).map_err(|e| io_err(path, e))?;
+    if !before.is_file()
+        || before.file_attributes() & ATTRIBUTE_REPARSE_POINT != 0
+        || before_identity.2 != 1
+        || before.len() > MAX_CONFIG_BYTES
+    {
+        return Err(refused(path, "is not a single-link regular config file"));
+    }
+    let mut bytes = Vec::new();
+    Read::by_ref(&mut file)
+        .take(MAX_CONFIG_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| io_err(path, e))?;
+    let after = file.metadata().map_err(|e| io_err(path, e))?;
+    let after_identity = (native.file_identity)(&file).map_err(|e| io_err(path, e))?;
+    if bytes.len() as u64 != before.len()
+        || before.len() != after.len()
+        || before.last_write_time() != after.last_write_time()
+        || before_identity != after_identity
+    {
+        return Err(refused(
+            path,
+            "changed while its config bytes were being read",
+        ));
+    }
+    Ok(Some(bytes))
 }
 
 pub(super) fn create_private_dir(dir: &Path) -> Result<(), DataError> {

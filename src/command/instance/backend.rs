@@ -196,4 +196,33 @@ pub trait InstanceBackend: Send + Sync {
     /// Open and register the squad tab's session.
     fn open_squad_session(&self) -> Result<Session, SquadStartError>;
     fn set_squad_gateway(&self, gateway: std::sync::Arc<dyn TaskGateway>);
+
+    // ── Projects (WI 0045) ──────────────────────────────────────────────
+    /// The instance's project grouping. Backends without project support
+    /// report Default only (the sidebar stays hidden).
+    fn projects(&self) -> crate::data::instance_snapshot::ProjectsProjection {
+        crate::data::instance_snapshot::ProjectsProjection::default()
+    }
+    /// One project operation (list, validate, create, edit, approve,
+    /// delete, select, close, reorder). Errors carry a stable `code` and
+    /// per-field issues so the wizard keeps its input.
+    fn project_request(
+        &self,
+        _request: crate::data::frontend_protocol::ProjectRequest,
+    ) -> crate::data::frontend_protocol::ProjectResult {
+        crate::data::frontend_protocol::ProjectResult::error(
+            "project_unavailable",
+            "this engine does not support projects",
+        )
+    }
+    /// Open a tab in a named project (inherits all bindings; starts in the
+    /// chosen primary/subdirectory).
+    fn open_project_tab(
+        &self,
+        _request: super::OpenProjectTabRequest,
+    ) -> Result<OpenedTab, CommandError> {
+        Err(CommandError::Other(
+            "this engine does not support projects".into(),
+        ))
+    }
 }

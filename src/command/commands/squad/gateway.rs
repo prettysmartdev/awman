@@ -343,6 +343,16 @@ pub trait TaskGateway: Send + Sync {
     }
 
     async fn create(&self, req: CreateTask) -> Result<Task, CommandError>;
+    /// A named task may never fall through to the legacy single-directory create.
+    async fn create_project(
+        &self,
+        _req: CreateTask,
+        _project: crate::data::project::ProjectLaunchRef,
+    ) -> Result<Task, CommandError> {
+        Err(CommandError::ProjectRemoteMissing {
+            reason: "target squad gateway does not support admitted project tasks".into(),
+        })
+    }
     /// Apply an edit to an existing task, returning it as it now stands.
     async fn update(&self, name: &str, req: UpdateTask) -> Result<Task, CommandError>;
     async fn list(&self) -> Result<Vec<Task>, CommandError>;

@@ -46,6 +46,8 @@ dir(/shared/fixtures:/workspace/fixtures:rw)
 
 If the host path does not exist when you launch the session, awman exits with an error before launching any container — this catches typos and missing prerequisites (such as `~/.ssh`) early instead of letting Docker silently auto-create an empty mount source.
 
+`dir()` never mounts awman's own state: the config home (global configuration and the projects folder), the data home (approval, trust and lease records) or a directory that contains one, such as your home directory. The shared knowledge stores under `<awman home>/context/global` and `context/repo` are the exception, and project context stores are reached only through [`context(project)`](#contextproject-and-repository-context-in-a-project). In a named project, `dir()` also refuses credential stores (`~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.password-store`, `~/.docker`, `~/.kube` and similar); use `ssh()` or `env()` instead. The same checks apply to setup and teardown containers.
+
 ### `ssh()`
 
 Mounts your SSH key directory into the container for Git operations and SSH-based tools.
@@ -166,17 +168,20 @@ Context overlays combine a **directory mount** (persistent files on the host) wi
 context(SCOPE[@KEY][:ro|rw])
 ```
 
-- `SCOPE` — one of `global`, `repo`, or `workflow`:
+- `SCOPE` — one of `global`, `project`, `repo`, or `workflow`:
   - `global` — persistent cross-project developer preferences (`~/.awman/context/global/`)
-  - `repo` — project-specific context (`~/.awman/context/repo/{owner}/{repo}/`, derived from the `origin` remote and lowercased; `_local/{dirname}` when there is no remote)
+  - `project` — knowledge shared across the repositories of a named [project](01-concepts.md#projects) (`~/.awman/context/project/<project-id>/`); see [`context(project)`](#contextproject-and-repository-context-in-a-project)
+  - `repo` — repository-specific context (`~/.awman/context/repo/{owner}/{repo}/`, derived from the `origin` remote and lowercased; `_local/{dirname}` when there is no remote)
   - `workflow` — per-workflow shared workspace for multi-agent coordination (`~/.awman/context/workflows/<run-id>/`)
-- `@KEY` — optional, `repo` only. Selects a **keyed** repo context instead of the one inferred from the `origin` remote (see [Keyed repo context](#keyed-repo-context)). `context(global@x)` and `context(workflow@x)` are rejected.
+- `@KEY` — optional, `repo` only. Selects a **keyed** repo context instead of the one inferred from the `origin` remote (see [Keyed repo context](#keyed-repo-context)). `context(global@x)`, `context(project@x)` and `context(workflow@x)` are rejected.
 - `permission` — optional; `ro` (read-only) or `rw` (read-write, default).
 
 **Examples:**
 ```
 context(global)        # personal preferences, read-write
-context(repo)          # project context, read-write
+context(repo)          # repository context, read-write
+context(project)       # named-project context, read-write
+context(project:ro)    # named-project context, read-only
 context(workflow:ro)   # workflow workspace, read-only
 context(global:rw)     # personal preferences, explicit read-write
 context(repo@shared-notes)     # keyed repo context, read-write
@@ -195,9 +200,31 @@ Most agents natively support system prompt injection. If your agent does not (a 
 
 **Note on `rw` vs `ro`:**
 
-- `context(global)` and `context(repo)` default to `rw` because they are designed for agents to write accumulated knowledge back for future sessions.
+- `context(global)`, `context(project)` and `context(repo)` default to `rw` because they are designed for agents to write accumulated knowledge back for future sessions.
 - `context(workflow)` is typically `rw` so agents can share state between steps.
 - Use `:ro` for read-only access if you want to ensure agents cannot modify the context directory (e.g. in CI/CD or shared environments).
+
+#### `context(project)` and repository context in a project
+
+`context(project)` gives every session in a named project one shared directory, for decisions and conventions that span its repositories. Use it alongside `context(repo)`, which stays specific to a repository:
+
+```json
+{ "overlays": ["context(project)", "context(repo)"] }
+```
+
+| Overlay | Mounted at | Host directory |
+|---|---|---|
+| `context(project)` | `/awman/context/project` | `~/.awman/context/project/<project-id>/` |
+| `context(repo)`, primary repository | `/awman/context/repo` | That repository's usual context directory |
+| `context(repo)`, each other repository | `/awman/context/repos/<slug>` | That repository's usual context directory |
+
+- **Named projects only.** In the Default project, `context(project)` is refused with `context(project) requires a named project`. A workflow that uses it anywhere is checked before its first step.
+- **One directory per project.** It follows the project, not its name or repositories: renaming it, changing the primary, using worktrees or running again all see the same notes. Another project gets another directory, even if it shares a repository. Deleting the project keeps the directory.
+- **`context(repo)` covers every repository.** The others get the same permission as the primary, and the agent is told where each is mounted. A key (`context(repo@<key>)`) names the primary repository's directory only.
+- **Read-only runs.** Under `--plan` or `--read-only-workspace`, the project and repository contexts are mounted read-only, whatever permission you asked for. Global and workflow contexts keep their own permission.
+- **Use the overlay, not `dir()`.** A `dir()` overlay cannot mount the project context storage.
+
+Squad tasks and work-server leases cannot use `context(project)`.
 
 #### Keyed repo context
 
@@ -224,11 +251,14 @@ Overlays can be configured in these places, and awman reads them in this order:
 | Order | Source | Example |
 |-------|--------|---------|
 | 1 | Global config `~/.awman/config.json` | `"overlays": ["dir(~/shared:/mnt/shared:ro)"]` |
-| 2 | Per-repo config `.awman/config.json` | `"overlays": ["skill(lint)"]` |
-| 3 | `AWMAN_OVERLAYS` environment variable (the derived variable for the `overlays` key) | `export AWMAN_OVERLAYS="dir(/data:/mnt:ro),env(TOKEN)"` |
-| 4 | `--overlay` CLI flags | `--overlay "ssh()" --overlay "env(GITHUB_TOKEN)"` |
-| 5 | Workflow-level `overlays` | `overlays = ["context(repo)"]` at the top of a workflow file |
-| 6 | Per-step overlays in workflows | `overlays = ["ssh()"]` in TOML |
+| 2 | [Project config](07-configuration.md#projects), in a named project | `"overlays": ["context(project)"]` |
+| 3 | Per-repo config `.awman/config.json` (in a named project, the primary repository's; skipped with project-owned setup) | `"overlays": ["skill(lint)"]` |
+| 4 | `AWMAN_OVERLAYS` environment variable (the derived variable for the `overlays` key) | `export AWMAN_OVERLAYS="dir(/data:/mnt:ro),env(TOKEN)"` |
+| 5 | `--overlay` CLI flags | `--overlay "ssh()" --overlay "env(GITHUB_TOKEN)"` |
+| 6 | Workflow-level `overlays` | `overlays = ["context(repo)"]` at the top of a workflow file |
+| 7 | Per-step overlays in workflows | `overlays = ["ssh()"]` in TOML |
+
+In a named project, the repositories are already mounted at `/workspace/repos/<slug>` (see [the project layout](03-agent-sessions.md#what-is-mounted)). An overlay whose container path would cover or sit inside one of those mounts, `/awman/project`, `/awman/context/project` or `/awman/context/repos` is refused.
 
 ---
 
@@ -259,7 +289,7 @@ Environment variable names are deduplicated by name. If multiple sources list th
 
 ### Context overlays
 
-Context overlays use **union** semantics — all specified scopes are mounted and all prompts are combined. If the same scope appears in multiple sources (e.g. `context(global)` in both global config and a step's overlays), it is mounted once, with the permission (and, for `repo`, the key) from the first source that named it. The combined system prompt always presents scopes in the order: global, repo, workflow.
+Context overlays use **union** semantics — all specified scopes are mounted and all prompts are combined. If the same scope appears in multiple sources (e.g. `context(global)` in both global config and a step's overlays), it is mounted once, with the permission (and, for `repo`, the key) from the first source that named it. The combined system prompt always presents scopes in the order: global, project, repo, workflow.
 
 ---
 
@@ -577,11 +607,12 @@ A context overlay is three things at once:
 2. **A system prompt** — automatically injected into the agent's instructions, explaining the context and what files to expect.
 3. **A unified syntax** — expressed as `context(scope[:permission])`, just like every other overlay.
 
-The three scopes:
+The four scopes:
 
 | Scope | Location | Purpose | Shared across |
 |-------|----------|---------|----------------|
 | **global** | `~/.awman/context/global/` | Personal coding preferences, style rules, recurring mistakes to avoid | All projects and workflows |
+| **project** | `~/.awman/context/project/<project-id>/` | Cross-repository decisions and conventions | All sessions in one named [project](01-concepts.md#projects) |
 | **repo** | `~/.awman/context/repo/{owner}/{repo}/` | Project-specific architecture notes, gotchas, accumulated team knowledge | All agents working on this repo |
 | **workflow** | `~/.awman/context/workflows/<run-id>/` (one per workflow run) | Shared state and coordination between steps in a multi-agent workflow | All steps in the same workflow run |
 
@@ -597,7 +628,9 @@ for how this location is selected and preserved.
 
 **Global context** (`context(global)`) — standing guidance that applies everywhere: personal coding style, common gotchas you've learned to avoid, architectural patterns you always want followed, links to frequently-referenced docs. Example: a `~/.awman/context/global/coding-style.md` that says "Always use async/await, never callbacks." Every agent you run, in any project, reads it.
 
-**Repo context** (`context(repo)`) — project-specific knowledge worth preserving: architecture decisions unique to this codebase, known workarounds and technical debt, team conventions that differ from your personal style, notes from previous agent sessions ("we tried X, it failed because Y"). Example: after an agent refactors your auth layer, you add notes to `~/.awman/context/repo/myorg/myproject/auth-layer.md` so the next agent avoids the pitfalls the previous one discovered.
+**Project context** (`context(project)`) — knowledge that belongs to several repositories at once: the contract between a service and its clients, release order, shared naming. Keep knowledge about a single repository in its repository context.
+
+**Repo context** (`context(repo)`) — repository-specific knowledge worth preserving: architecture decisions unique to this codebase, known workarounds and technical debt, team conventions that differ from your personal style, notes from previous agent sessions ("we tried X, it failed because Y"). Example: after an agent refactors your auth layer, you add notes to `~/.awman/context/repo/myorg/myproject/auth-layer.md` so the next agent avoids the pitfalls the previous one discovered.
 
 Resuming a workflow reuses its invocation's scratch files, including notes from previous attempts or commands. A fresh invocation gets a separate directory. Context reads support an awman home reached through a symbolic link; links inside the context tree are refused.
 
@@ -615,6 +648,8 @@ permissions still apply.
 When you use `context()`, awman automatically injects a section into the agent's system prompt explaining the context directory and what to do with it. The exact wording may vary slightly; the shapes are:
 
 **Global context prompt** — explains that `/awman/context/global` is the developer's personal, cross-project workspace, instructs the agent to read all files at the start of the task, and encourages it to write back significant insights or mistakes for future sessions.
+
+**Project context prompt** — explains that `/awman/context/project` holds knowledge shared across the project's repositories, states whether it is writable, and asks the agent to read it first and (when writable) record cross-repository decisions there.
 
 **Repo context prompt** — explains that `/awman/context/repo` holds knowledge specific to the current project, maintained collaboratively by the developer and prior agents, and instructs the agent to read it for orientation and write back decisions and discoveries.
 
@@ -771,7 +806,7 @@ A malformed overlay expression stops the command before any container launches. 
 invalid overlay spec 'notvalid': expected 'host:container' or 'host:container:perm', got 'notvalid'
 invalid overlay spec 'skill()': skill() requires an argument; use skill(*) to mount all skills or skill(name) for a specific named skill
 invalid overlay spec 'env(A, B)': env() takes one argument; use separate env() calls for multiple vars
-invalid overlay spec 'context()': context() requires a scope argument: context(global), context(repo), or context(workflow)
+invalid overlay spec 'context()': context() requires a scope argument: context(global), context(project), context(repo), or context(workflow)
 invalid overlay spec 'context(global@x)': a context key is allowed only with repo scope
 invalid overlay spec 'context(global:rx)': unknown permission 'rx' in 'context(global:rx)'; expected 'ro' or 'rw'
 ```
@@ -869,7 +904,7 @@ overlays = ["skill(review)"]
 - Only use `:rw` when the task genuinely requires write access to that directory.
 - Environment variable overlays are masked in displayed commands (values shown as `***`) to avoid leaking secrets in logs.
 - SSH keys are always mounted read-only — the agent cannot modify or replace your keys, only use them for authentication.
-- **Context overlays (`rw` default):** Because `context(global)` and `context(repo)` default to read-write, agents can persist files to your host that will be automatically injected into future agent runs. This is intentional — it allows agents to accumulate and refine knowledge. Use `:ro` (e.g. `context(repo:ro)`) if you want read-only context in CI/CD or shared environments. See [Context overlays in depth](#context-overlays-in-depth) for more details on managing context.
+- **Context overlays (`rw` default):** Because `context(global)`, `context(project)` and `context(repo)` default to read-write, agents can persist files to your host that will be automatically injected into future agent runs. This is intentional — it allows agents to accumulate and refine knowledge. Use `:ro` (e.g. `context(repo:ro)`) if you want read-only context in CI/CD or shared environments. See [Context overlays in depth](#context-overlays-in-depth) for more details on managing context.
 
 See [Security & Isolation](04-security-and-isolation.md) for additional details on container transparency and isolation.
 
@@ -920,7 +955,8 @@ If you see this error for a path that should exist, check:
 
 ### Context directory not visible in container
 
-- Is `context(global)`, `context(repo)`, or `context(workflow)` configured?
+- Is `context(global)`, `context(project)`, `context(repo)`, or `context(workflow)` configured?
+- `context(project)` needs a tab in a named project.
 - Check the full Docker command printed before the session — it should include `-v` mounts for `/awman/context/...`.
 - The context directory is auto-created if it doesn't exist. If directory creation fails (permission denied), awman will report an error.
 

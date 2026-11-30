@@ -686,6 +686,13 @@ impl ConfigOverrides {
     ) -> Result<Self, KeyError> {
         let mut pairs: Vec<(String, Value)> = Vec::new();
         for (var, raw) in env.config_vars() {
+            if var == "AWMAN_PROJECT" || var.starts_with("AWMAN_PROJECT_") {
+                return Err(KeyError::Scope {
+                    path: var,
+                    allowed: "a project config file via typed project operations",
+                    found: "environment",
+                });
+            }
             if raw.trim().is_empty() {
                 continue;
             }

@@ -851,6 +851,7 @@ impl WorkflowEngine {
             overlays: spec.extra_overlays,
             abort_on_failure: false,
             read_only_workspace: false,
+            repo: None,
         };
 
         let phase = match self.state.current_phase {

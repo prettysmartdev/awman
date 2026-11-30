@@ -45,10 +45,11 @@ export function ShellLayout({ slots, inspector, narrowPanel, onNarrowPanelChange
     return () => { document.removeEventListener('keydown', escape); if (previous?.isConnected && (document.activeElement === document.body || node?.contains(document.activeElement))) previous.focus(); };
   }, [inspector]);
   return <div className="shell" data-narrow-panel={narrowPanel} data-inspector={inspector ?? 'none'}>
-    <header className="shell-app-bar glass">{slots.appBar}</header>
+    <header className="shell-app-bar glass">{slots.compactProjects}{slots.appBar}</header>
     <div className="shell-context-bar glass">{slots.contextBar}</div>
     <div className="shell-agent-chip glass">{slots.activeAgent}</div>
     <div className="shell-body">
+      {slots.projectStrip}
       <main className="shell-stage" aria-label="Workspace stage">{slots.stage}</main>
       {inspector && <aside className="shell-inspector" aria-label={`${inspector} inspector`} tabIndex={-1} ref={drawer}>
         {slots.inspector}

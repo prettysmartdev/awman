@@ -27,3 +27,5 @@ mod process_config;
 mod store_unification;
 
 mod session_lifecycle;
+
+mod project;

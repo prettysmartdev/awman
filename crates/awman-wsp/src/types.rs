@@ -121,7 +121,7 @@ pub enum WorkKind {
 /// their own, which a worker ignores. Only what a worker must act on,
 /// `exec`, repository `credentials`, `outputs` and `affinity`, is decoded
 /// strictly, so a requirement it does not know is refused rather than skipped.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct WorkItem {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context: Option<ItemContext>,
@@ -147,6 +147,67 @@ pub struct WorkItem {
     pub priority: i32,
     #[serde(default)]
     pub affinity: Affinity,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct DefaultWorkItem {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<ItemContext>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow_context: Option<ItemWorkflowContext>,
+    #[serde(default)]
+    pub summary: Option<String>,
+    pub id: String,
+    pub title: String,
+    pub kind: WorkKind,
+    pub body: String,
+    #[serde(default)]
+    pub source: Option<Source>,
+    pub repo: Repo,
+    pub exec: Exec,
+    #[serde(default)]
+    pub push: Option<Push>,
+    #[serde(default)]
+    pub outputs: Option<Outputs>,
+    #[serde(default)]
+    pub labels: BTreeMap<String, String>,
+    #[serde(default)]
+    pub priority: i32,
+    #[serde(default)]
+    pub affinity: Affinity,
+}
+
+impl<'de> Deserialize<'de> for WorkItem {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct Wire {
+            #[serde(default)]
+            project: Option<serde_json::Value>,
+            #[serde(flatten)]
+            item: DefaultWorkItem,
+        }
+        let Wire { project, item } = Wire::deserialize(deserializer)?;
+        if project.is_some() {
+            return Err(serde::de::Error::custom("project_lease_unsupported: this worker cannot provision project bindings and persistent setup"));
+        }
+        Ok(Self {
+            context: item.context,
+            workflow_context: item.workflow_context,
+            summary: item.summary,
+            id: item.id,
+            title: item.title,
+            kind: item.kind,
+            body: item.body,
+            source: item.source,
+            repo: item.repo,
+            exec: item.exec,
+            push: item.push,
+            outputs: item.outputs,
+            labels: item.labels,
+            priority: item.priority,
+            affinity: item.affinity,
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -557,6 +618,8 @@ pub mod codes {
     pub const CREDENTIALS_LOST: &str = "credentials_lost";
 }
 pub mod features {
+    /// Reserved; no worker advertises multi-repository lease provisioning yet.
+    pub const LEASE_PROJECTS: &str = "lease_projects";
     pub const LEASE_CONTEXT: &str = "lease_context";
     pub const LEASE_WORKFLOW_CONTEXT: &str = "lease_workflow_context";
     pub const TERMINAL: &str = "terminal";

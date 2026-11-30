@@ -140,3 +140,77 @@ impl WorkflowStateStore {
         }
     }
 }
+
+/// The private state root for a named project's workflow run over
+/// `session_root` (its worktree or checkout): under the data home, keyed by
+/// the project's UUID and the run root, and outside every container mount
+/// (behaviour review F04). Two projects that share a primary repository
+/// never see each other's progress, and nothing is written into a bound
+/// repository.
+pub fn project_state_root(
+    env: &crate::data::config::env::EnvSnapshot,
+    pin: &crate::data::project::ProjectPin,
+    session_root: &Path,
+) -> Result<PathBuf, DataError> {
+    // The key also names the project revision the run was admitted with
+    // (behaviour review F03): a paused run is offered for resume only while
+    // the project's metadata and configuration are unchanged, so its
+    // remaining steps never run under settings or bindings it was not
+    // admitted with. After a change the run starts fresh (see
+    // [`discard_superseded_project_states`]).
+    let root = project_state_parent(env, pin, session_root)?.join(revision_key(pin));
+    crate::data::fs::private_files::create_private_dir(&root)?;
+    Ok(root)
+}
+
+/// Remove the saved state of runs over `session_root` that were admitted
+/// under an earlier project revision. Returns whether any of them held
+/// workflow progress, so the caller can say that a paused run was not
+/// resumed because the project changed.
+pub fn discard_superseded_project_states(
+    env: &crate::data::config::env::EnvSnapshot,
+    pin: &crate::data::project::ProjectPin,
+    session_root: &Path,
+) -> Result<bool, DataError> {
+    let parent = project_state_parent(env, pin, session_root)?;
+    let current = revision_key(pin);
+    let entries = match std::fs::read_dir(&parent) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(DataError::io(&parent, e)),
+    };
+    let mut had_progress = false;
+    for entry in entries.flatten() {
+        if entry.file_name().to_string_lossy() == current {
+            continue;
+        }
+        let path = entry.path();
+        // Only plain directories awman created; never follow a link.
+        if !entry.file_type().is_ok_and(|t| t.is_dir()) {
+            continue;
+        }
+        let workflows = path.join(".awman").join("workflows");
+        had_progress |= std::fs::read_dir(&workflows)
+            .map(|mut d| d.next().is_some())
+            .unwrap_or(false);
+        std::fs::remove_dir_all(&path).map_err(|e| DataError::io(&path, e))?;
+    }
+    Ok(had_progress)
+}
+
+fn project_state_parent(
+    env: &crate::data::config::env::EnvSnapshot,
+    pin: &crate::data::project::ProjectPin,
+    session_root: &Path,
+) -> Result<PathBuf, DataError> {
+    let root_hash = &sha256_hex(session_root.to_string_lossy().as_bytes())[..16];
+    Ok(crate::data::fs::data_paths::data_home(env)?
+        .join("project-workflow-state")
+        .join(pin.project_id.to_string())
+        .join(root_hash))
+}
+
+fn revision_key(pin: &crate::data::project::ProjectPin) -> String {
+    let key = format!("{}\n{}", pin.metadata_digest, pin.config_revision);
+    sha256_hex(key.as_bytes())[..16].to_string()
+}

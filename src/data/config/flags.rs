@@ -9,7 +9,7 @@ use std::path::PathBuf;
 /// Flag-derived overrides that Layer 0 honours when computing the effective config.
 ///
 /// Every field is `None` when the user did not pass the corresponding flag.
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct FlagConfig {
     /// `--leader agent::model`, resolved as the dynamic-workflow Flag source.
     pub leader: Option<String>,
@@ -46,26 +46,26 @@ impl FlagConfig {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum IdentityFlag {
     Host,
     Fixed { name: String, email: String },
     Deny,
 }
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum SshFlag {
     Key(PathBuf),
     All,
     Deny,
 }
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum TokenFlag {
     Env(String),
     Acquire,
     Secret(String),
     Deny,
 }
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PrerequisiteFlags {
     pub identity: Option<IdentityFlag>,
     pub ssh: Option<SshFlag>,

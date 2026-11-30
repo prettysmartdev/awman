@@ -1,0 +1,674 @@
+//! Revision-checked project catalogue. Discovery is read-only and isolates corrupt entries.
+use super::{
+    approval::{AuthorizedProjectAccess, ProjectAction, ProjectApprovalStore},
+    lease::ProjectLeaseStore,
+    *,
+};
+use crate::data::{
+    config::{
+        env::EnvSnapshot,
+        file::{ConfigFile, FileKind},
+    },
+    error::DataError,
+    fs::{config_file, data_paths, hash::sha256_hex, private_files},
+};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::BTreeMap,
+    fs::File,
+    path::{Path, PathBuf},
+};
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct ProjectRevision(String);
+impl ProjectRevision {
+    pub fn of_bytes(bytes: &[u8]) -> Self {
+        Self(sha256_hex(bytes))
+    }
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+impl std::fmt::Display for ProjectRevision {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProjectStatus {
+    Ready,
+    NeedsApproval,
+}
+#[derive(Debug, Clone)]
+pub struct ProjectRecord {
+    pub dir_name: ProjectDirName,
+    pub dir: PathBuf,
+    pub config_path: PathBuf,
+    pub metadata: ProjectMetadata,
+    pub settings: ConfigFile,
+    pub revision: ProjectRevision,
+    pub status: ProjectStatus,
+}
+#[derive(Debug, Clone)]
+pub struct MalformedProject {
+    pub dir_name: String,
+    pub dir: PathBuf,
+    pub error: ProjectStoreError,
+}
+#[derive(Debug, Clone, Default)]
+pub struct ProjectDiscovery {
+    pub projects: Vec<ProjectRecord>,
+    pub malformed: Vec<MalformedProject>,
+}
+pub struct NewProject {
+    pub name: ProjectName,
+    pub repos: Vec<RepoBinding>,
+    pub primary_repo_id: RepoBindingId,
+    pub setup_source: SetupSource,
+}
+#[derive(Debug, Clone, thiserror::Error)]
+pub enum ProjectStoreError {
+    #[error("project not found: {0}")]
+    NotFound(String),
+    #[error("project name already exists: {0}")]
+    NameConflict(String),
+    #[error("project directory already exists: {0}")]
+    DirConflict(String),
+    #[error("duplicate project UUID: {0}")]
+    DuplicateId(ProjectId),
+    #[error(transparent)]
+    Validation(#[from] ProjectValidationError),
+    #[error("malformed project at {path}: {reason}")]
+    Malformed { path: PathBuf, reason: String },
+    #[error("unsupported project schema {found} at {path}")]
+    UnsupportedSchema { path: PathBuf, found: u32 },
+    #[error("project revision conflict: expected {expected}, found {actual}")]
+    RevisionConflict {
+        expected: ProjectRevision,
+        actual: ProjectRevision,
+    },
+    #[error("unsafe project symlink: {path}")]
+    SymlinkEscape { path: PathBuf },
+    #[error("project I/O at {path}: {reason}")]
+    Io { path: PathBuf, reason: String },
+    #[error("project needs explicit authorization: {0}")]
+    NeedsApproval(String),
+    #[error("project is in use: {0}")]
+    InUse(String),
+}
+impl ProjectStoreError {
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::NotFound(_) => "project_not_found",
+            Self::NameConflict(_) => "project_name_conflict",
+            Self::DirConflict(_) => "project_dir_conflict",
+            Self::DuplicateId(_) => "project_duplicate_id",
+            Self::Validation(e) => e.code(),
+            Self::Malformed { .. } => "project_malformed",
+            Self::UnsupportedSchema { .. } => "project_schema_unsupported",
+            Self::RevisionConflict { .. } => "project_revision_conflict",
+            Self::SymlinkEscape { .. } => "project_symlink_escape",
+            Self::Io { .. } => "project_io",
+            Self::NeedsApproval(_) => "project_needs_approval",
+            Self::InUse(_) => "project_in_use",
+        }
+    }
+}
+fn io(path: &Path, e: impl std::fmt::Display) -> ProjectStoreError {
+    ProjectStoreError::Io {
+        path: path.into(),
+        reason: e.to_string(),
+    }
+}
+#[derive(Debug, Clone)]
+pub struct ProjectStore {
+    projects_dir: PathBuf,
+    approvals: ProjectApprovalStore,
+    leases: ProjectLeaseStore,
+}
+impl ProjectStore {
+    pub fn from_env(env: &EnvSnapshot) -> Result<Self, DataError> {
+        Ok(Self {
+            projects_dir: data_paths::projects_dir(env)?,
+            approvals: ProjectApprovalStore::from_env(env)?,
+            leases: ProjectLeaseStore::from_env(env)?,
+        })
+    }
+    pub fn projects_dir(&self) -> &Path {
+        &self.projects_dir
+    }
+    pub fn project_dir(&self, name: &ProjectDirName) -> PathBuf {
+        self.projects_dir.join(name.as_str())
+    }
+    fn real_dir(path: &Path) -> Result<(), ProjectStoreError> {
+        match std::fs::symlink_metadata(path) {
+            Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => Ok(()),
+            Ok(_) => Err(ProjectStoreError::SymlinkEscape { path: path.into() }),
+            Err(e) => Err(io(path, e)),
+        }
+    }
+    fn read_record(&self, name: &ProjectDirName) -> Result<ProjectRecord, ProjectStoreError> {
+        Self::real_dir(&self.projects_dir)?;
+        let dir = self.project_dir(name);
+        Self::real_dir(&dir)?;
+        let artifacts = dir.join(".awman");
+        if std::fs::symlink_metadata(&artifacts).is_ok() {
+            Self::real_dir(&artifacts)?;
+        }
+        let path = dir.join("config.json");
+        if std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink()) {
+            return Err(ProjectStoreError::SymlinkEscape { path });
+        }
+        let (text, _) = config_file::read_config_file_with_revision(&self.projects_dir, &path)
+            .map_err(|e| io(&path, e))?
+            .ok_or_else(|| ProjectStoreError::NotFound(name.to_string()))?;
+        let raw: serde_json::Value =
+            serde_json::from_str(&text).map_err(|e| ProjectStoreError::Malformed {
+                path: path.clone(),
+                reason: e.to_string(),
+            })?;
+        if let Some(v) = raw
+            .pointer("/project/schemaVersion")
+            .and_then(serde_json::Value::as_u64)
+        {
+            if v != PROJECT_SCHEMA_VERSION as u64 {
+                return Err(ProjectStoreError::UnsupportedSchema {
+                    path,
+                    found: v.min(u32::MAX as u64) as u32,
+                });
+            }
+        }
+        let settings = ConfigFile::parse(&text, FileKind::Project, &path).map_err(|e| {
+            ProjectStoreError::Malformed {
+                path: path.clone(),
+                reason: e.to_string(),
+            }
+        })?;
+        let metadata = settings
+            .project
+            .clone()
+            .expect("project file validation requires metadata");
+        let status = if self
+            .approvals
+            .matches(metadata.id, &metadata.digest(), &dir)
+        {
+            ProjectStatus::Ready
+        } else {
+            ProjectStatus::NeedsApproval
+        };
+        Ok(ProjectRecord {
+            dir_name: name.clone(),
+            dir,
+            config_path: path,
+            metadata,
+            settings,
+            revision: ProjectRevision::of_bytes(text.as_bytes()),
+            status,
+        })
+    }
+    pub fn discover(&self) -> ProjectDiscovery {
+        let mut result = ProjectDiscovery::default();
+        match std::fs::symlink_metadata(&self.projects_dir) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return result,
+            Err(e) => {
+                result.malformed.push(MalformedProject {
+                    dir_name: String::new(),
+                    dir: self.projects_dir.clone(),
+                    error: io(&self.projects_dir, e),
+                });
+                return result;
+            }
+            Ok(meta) if !meta.is_dir() || meta.file_type().is_symlink() => {
+                result.malformed.push(MalformedProject {
+                    dir_name: String::new(),
+                    dir: self.projects_dir.clone(),
+                    error: ProjectStoreError::SymlinkEscape {
+                        path: self.projects_dir.clone(),
+                    },
+                });
+                return result;
+            }
+            Ok(_) => {}
+        }
+        let entries = match std::fs::read_dir(&self.projects_dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return result,
+            Err(e) => {
+                result.malformed.push(MalformedProject {
+                    dir_name: String::new(),
+                    dir: self.projects_dir.clone(),
+                    error: io(&self.projects_dir, e),
+                });
+                return result;
+            }
+        };
+        for entry in entries {
+            let entry = match entry {
+                Ok(e) => e,
+                Err(e) => {
+                    result.malformed.push(MalformedProject {
+                        dir_name: String::new(),
+                        dir: self.projects_dir.clone(),
+                        error: io(&self.projects_dir, e),
+                    });
+                    continue;
+                }
+            };
+            let name = entry.file_name().to_string_lossy().to_string();
+            if name.starts_with('.') {
+                continue;
+            }
+            match ProjectDirName::parse(&name)
+                .map_err(ProjectStoreError::from)
+                .and_then(|n| self.read_record(&n))
+            {
+                Ok(record) => result.projects.push(record),
+                Err(error) => result.malformed.push(MalformedProject {
+                    dir_name: name,
+                    dir: entry.path(),
+                    error,
+                }),
+            }
+        }
+        let mut ids = BTreeMap::new();
+        let mut names = BTreeMap::new();
+        let mut ready_ids = BTreeMap::new();
+        let mut ready_names = BTreeMap::new();
+        for p in &result.projects {
+            *ids.entry(p.metadata.id).or_insert(0) += 1;
+            *names.entry(p.metadata.name.collation_key()).or_insert(0) += 1;
+            if p.status == ProjectStatus::Ready {
+                *ready_ids.entry(p.metadata.id).or_insert(0) += 1;
+                *ready_names
+                    .entry(p.metadata.name.collation_key())
+                    .or_insert(0) += 1;
+            }
+        }
+        // Even a structurally invalid copy of a known UUID makes lookup ambiguous.
+        // Never grant the valid sibling simply because the duplicate failed validation.
+        for malformed in &result.malformed {
+            let path = malformed.dir.join("config.json");
+            if let Ok(Some(text)) = config_file::read_config_file_within(&self.projects_dir, &path)
+            {
+                if let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) {
+                    if let Some(id) = value
+                        .pointer("/project/id")
+                        .and_then(|v| v.as_str())
+                        .and_then(|s| s.parse::<ProjectId>().ok())
+                    {
+                        *ids.entry(id).or_insert(0) += 1;
+                    }
+                }
+            }
+        }
+        // A collision is resolved in favour of the one record whose approval
+        // matches (security review M10): approval binds the UUID to one
+        // canonical folder and identity, so an unapproved record that copies
+        // another project's name or UUID cannot make that project
+        // unlaunchable. With no single approved participant, every
+        // participant stays ambiguous.
+        let sole_ready = |p: &ProjectRecord| {
+            p.status == ProjectStatus::Ready
+                && ready_ids.get(&p.metadata.id).copied().unwrap_or(0) == 1
+                && ready_names
+                    .get(&p.metadata.name.collation_key())
+                    .copied()
+                    .unwrap_or(0)
+                    == 1
+        };
+        let mut valid = Vec::new();
+        for p in result.projects {
+            let error = if sole_ready(&p) {
+                None
+            } else if ids[&p.metadata.id] > 1 {
+                Some(ProjectStoreError::DuplicateId(p.metadata.id))
+            } else if names[&p.metadata.name.collation_key()] > 1 {
+                Some(ProjectStoreError::NameConflict(p.metadata.name.to_string()))
+            } else {
+                None
+            };
+            if let Some(error) = error {
+                result.malformed.push(MalformedProject {
+                    dir_name: p.dir_name.to_string(),
+                    dir: p.dir,
+                    error,
+                });
+            } else {
+                valid.push(p);
+            }
+        }
+        valid.sort_by_key(|p| p.dir_name.clone());
+        result.projects = valid;
+        result.malformed.sort_by(|a, b| a.dir_name.cmp(&b.dir_name));
+        result
+    }
+    pub fn load(&self, dir: &ProjectDirName) -> Result<ProjectRecord, ProjectStoreError> {
+        let discovery = self.discover();
+        if let Some(p) = discovery.projects.into_iter().find(|p| &p.dir_name == dir) {
+            return Ok(p);
+        }
+        if let Some(p) = discovery
+            .malformed
+            .into_iter()
+            .find(|p| p.dir_name == dir.as_str())
+        {
+            return Err(p.error);
+        }
+        Err(ProjectStoreError::NotFound(dir.to_string()))
+    }
+    pub fn find(&self, id: ProjectId) -> Result<ProjectRecord, ProjectStoreError> {
+        let discovery = self.discover();
+        if let Some(p) = discovery.projects.into_iter().find(|p| p.metadata.id == id) {
+            return Ok(p);
+        }
+        if discovery
+            .malformed
+            .iter()
+            .any(|p| matches!(p.error, ProjectStoreError::DuplicateId(other) if other == id))
+        {
+            return Err(ProjectStoreError::DuplicateId(id));
+        }
+        Err(ProjectStoreError::NotFound(id.to_string()))
+    }
+    /// A display-name match wins over a directory-name match, so one
+    /// project's name cannot shadow another project selected by its
+    /// directory name (security review M10).
+    pub fn find_by_name(&self, name: &str) -> Result<ProjectRecord, ProjectStoreError> {
+        let projects = self.discover().projects;
+        let wanted = name.trim().to_lowercase();
+        let by_name = projects
+            .iter()
+            .position(|p| p.metadata.name.as_str().to_lowercase() == wanted);
+        let by_dir = projects
+            .iter()
+            .position(|p| p.dir_name.as_str().eq_ignore_ascii_case(name.trim()));
+        by_name
+            .or(by_dir)
+            .map(|i| projects[i].clone())
+            .ok_or_else(|| ProjectStoreError::NotFound(name.into()))
+    }
+    fn catalogue_lock(&self) -> Result<File, ProjectStoreError> {
+        private_files::create_private_dir(&self.projects_dir)
+            .map_err(|e| io(&self.projects_dir, e))?;
+        let locks = self.projects_dir.join(".locks");
+        private_files::create_private_dir(&locks).map_err(|e| io(&locks, e))?;
+        private_files::lock_private_exclusive(&locks.join("catalogue.lock"), || Ok(()))
+            .map_err(|e| io(&locks, e))
+    }
+    fn project_lock(&self, name: &ProjectDirName) -> Result<File, ProjectStoreError> {
+        let path = self
+            .projects_dir
+            .join(".locks")
+            .join(format!("{name}.lock"));
+        private_files::lock_private_exclusive(&path, || Ok(())).map_err(|e| io(&path, e))
+    }
+    /// Creation persists an unapproved record. Only Layer 2 can supply an authorization proof.
+    pub fn create(&self, draft: NewProject) -> Result<ProjectRecord, ProjectStoreError> {
+        self.create_with_setup(draft, &mut |_| Ok(()))
+    }
+    /// Prepare the same staged folder committed to the catalogue. Failure removes only that stage.
+    pub fn create_with_setup(
+        &self,
+        draft: NewProject,
+        prepare: &mut dyn FnMut(&Path) -> Result<(), DataError>,
+    ) -> Result<ProjectRecord, ProjectStoreError> {
+        let _catalogue = self.catalogue_lock()?;
+        let existing = self.discover();
+        if existing
+            .projects
+            .iter()
+            .any(|p| p.metadata.name.collation_key() == draft.name.collation_key())
+        {
+            return Err(ProjectStoreError::NameConflict(draft.name.to_string()));
+        }
+        let id = ProjectId::new();
+        let metadata = ProjectMetadata {
+            schema_version: PROJECT_SCHEMA_VERSION,
+            id,
+            name: draft.name,
+            repos: draft.repos,
+            primary_repo_id: draft.primary_repo_id,
+            setup_source: draft.setup_source,
+        };
+        metadata.validate()?;
+        let taken = std::fs::read_dir(&self.projects_dir)
+            .map_err(|e| io(&self.projects_dir, e))?
+            .filter_map(Result::ok)
+            .filter_map(|e| {
+                ProjectDirName::parse(&e.file_name().to_string_lossy().to_ascii_lowercase()).ok()
+            })
+            .collect::<Vec<_>>();
+        let dir_name = ProjectDirName::derive(&metadata.name, id, &taken);
+        if std::fs::read_dir(&self.projects_dir)
+            .map_err(|e| io(&self.projects_dir, e))?
+            .filter_map(Result::ok)
+            .any(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .eq_ignore_ascii_case(dir_name.as_str())
+            })
+        {
+            return Err(ProjectStoreError::DirConflict(dir_name.to_string()));
+        }
+        let stage = self.projects_dir.join(format!(".staging-{id}"));
+        private_files::create_private_dir_new(&stage).map_err(|e| io(&stage, e))?;
+        let result = (|| {
+            let file = ConfigFile {
+                project: Some(metadata.clone()),
+                ..Default::default()
+            };
+            let text = serde_json::to_string_pretty(&file).map_err(|e| io(&stage, e))?;
+            config_file::write_config_file_if_revision(
+                &self.projects_dir,
+                &stage.join("config.json"),
+                &text,
+                None,
+            )
+            .map_err(|e| io(&stage, e))?;
+            prepare(&stage).map_err(|e| io(&stage, e))?;
+            let staged_path = stage.join("config.json");
+            let staged = config_file::read_config_file_within(&self.projects_dir, &staged_path)
+                .map_err(|e| io(&stage, e))?
+                .ok_or_else(|| ProjectStoreError::NotFound("staged configuration".into()))?;
+            let staged = ConfigFile::parse(&staged, FileKind::Project, &staged_path)
+                .map_err(|e| io(&stage, e))?;
+            if staged.project.as_ref() != Some(&metadata) {
+                return Err(ProjectStoreError::NeedsApproval(
+                    "staged setup cannot replace metadata".into(),
+                ));
+            }
+            std::fs::rename(&stage, self.project_dir(&dir_name)).map_err(|e| io(&stage, e))?;
+            self.read_record(&dir_name)
+        })();
+        if stage.exists() {
+            let _ = std::fs::remove_dir_all(&stage);
+        }
+        result
+    }
+    fn check_revision(
+        record: &ProjectRecord,
+        expected: &ProjectRevision,
+    ) -> Result<(), ProjectStoreError> {
+        if &record.revision != expected {
+            return Err(ProjectStoreError::RevisionConflict {
+                expected: expected.clone(),
+                actual: record.revision.clone(),
+            });
+        }
+        Ok(())
+    }
+    fn write(
+        &self,
+        record: &ProjectRecord,
+        settings: &ConfigFile,
+    ) -> Result<ProjectRecord, ProjectStoreError> {
+        ConfigFile::from_value(settings.to_value(), FileKind::Project).map_err(|e| {
+            ProjectStoreError::Malformed {
+                path: record.config_path.clone(),
+                reason: e.to_string(),
+            }
+        })?;
+        let text =
+            serde_json::to_string_pretty(settings).map_err(|e| io(&record.config_path, e))?;
+        config_file::write_config_file_if_revision(
+            &self.projects_dir,
+            &record.config_path,
+            &text,
+            Some(record.revision.as_str()),
+        )
+        .map_err(|e| match e {
+            DataError::RevisionConflict { .. } => ProjectStoreError::RevisionConflict {
+                expected: record.revision.clone(),
+                actual: self
+                    .read_record(&record.dir_name)
+                    .map(|r| r.revision)
+                    .unwrap_or_else(|_| ProjectRevision::of_bytes(b"")),
+            },
+            e => io(&record.config_path, e),
+        })?;
+        self.read_record(&record.dir_name)
+    }
+    pub fn update_settings(
+        &self,
+        id: ProjectId,
+        expected: &ProjectRevision,
+        edit: &mut dyn FnMut(&mut serde_json::Value) -> Result<(), DataError>,
+    ) -> Result<ProjectRecord, ProjectStoreError> {
+        let _use = self
+            .leases
+            .acquire_use(id)
+            .map_err(|e| ProjectStoreError::InUse(e.to_string()))?;
+        let _setup = self
+            .leases
+            .acquire_mutation(id)
+            .map_err(|e| ProjectStoreError::InUse(e.to_string()))?;
+        let _catalogue = self.catalogue_lock()?;
+        let record = self.find(id)?;
+        let _project = self.project_lock(&record.dir_name)?;
+        Self::check_revision(&record, expected)?;
+        let mut document = record.settings.to_value();
+        let original = document["project"].clone();
+        edit(&mut document).map_err(|e| io(&record.config_path, e))?;
+        if document.get("project") != Some(&original) {
+            return Err(ProjectStoreError::NeedsApproval(
+                "settings edit cannot change metadata".into(),
+            ));
+        }
+        let file = ConfigFile::from_value(document, FileKind::Project).map_err(|e| {
+            ProjectStoreError::Malformed {
+                path: record.config_path.clone(),
+                reason: e.to_string(),
+            }
+        })?;
+        self.write(&record, &file)
+    }
+    /// Metadata edits invalidate approval. Layer 2 must authorize the complete result afterwards.
+    pub fn update_metadata(
+        &self,
+        id: ProjectId,
+        expected: &ProjectRevision,
+        edit: &mut dyn FnMut(&mut ProjectMetadata) -> Result<(), ProjectValidationError>,
+    ) -> Result<ProjectRecord, ProjectStoreError> {
+        let _use = self
+            .leases
+            .acquire_use(id)
+            .map_err(|e| ProjectStoreError::InUse(e.to_string()))?;
+        let _setup = self
+            .leases
+            .acquire_mutation(id)
+            .map_err(|e| ProjectStoreError::InUse(e.to_string()))?;
+        let _catalogue = self.catalogue_lock()?;
+        let record = self.find(id)?;
+        let _project = self.project_lock(&record.dir_name)?;
+        Self::check_revision(&record, expected)?;
+        if record.status != ProjectStatus::Ready {
+            return Err(ProjectStoreError::NeedsApproval(
+                record.metadata.name.to_string(),
+            ));
+        }
+        let mut file = record.settings.clone();
+        let metadata = file.project.as_mut().expect("metadata");
+        edit(metadata)?;
+        metadata.validate()?;
+        if metadata.id != id {
+            return Err(ProjectStoreError::DuplicateId(metadata.id));
+        }
+        if self.discover().projects.iter().any(|p| {
+            p.metadata.id != id && p.metadata.name.collation_key() == metadata.name.collation_key()
+        }) {
+            return Err(ProjectStoreError::NameConflict(metadata.name.to_string()));
+        }
+        self.write(&record, &file)
+    }
+    pub fn approve_authorized(
+        &self,
+        access: &AuthorizedProjectAccess,
+    ) -> Result<ProjectRecord, ProjectStoreError> {
+        access
+            .require(access.project_id(), ProjectAction::Approve)
+            .map_err(|e| ProjectStoreError::NeedsApproval(e.to_string()))?;
+        let id = access.project_id();
+        let _use = self
+            .leases
+            .acquire_use(id)
+            .map_err(|e| ProjectStoreError::InUse(e.to_string()))?;
+        let _setup = self
+            .leases
+            .acquire_mutation(id)
+            .map_err(|e| ProjectStoreError::InUse(e.to_string()))?;
+        let _catalogue = self.catalogue_lock()?;
+        let record = self.find(id)?;
+        let _project = self.project_lock(&record.dir_name)?;
+        Self::check_revision(&record, access.revision())?;
+        access
+            .verify_record(&record)
+            .map_err(|e| ProjectStoreError::NeedsApproval(e.to_string()))?;
+        if record.metadata.digest() != access.metadata_digest() {
+            return Err(ProjectStoreError::NeedsApproval(
+                "authorization digest changed".into(),
+            ));
+        }
+        self.approvals
+            .record_authorized(access, &record.dir)
+            .map_err(|e| io(&record.dir, e))?;
+        let fresh = self.find(id)?;
+        Self::check_revision(&fresh, access.revision())?;
+        Ok(fresh)
+    }
+    /// A bare UUID/revision cannot authorize metadata.
+    pub fn approve(
+        &self,
+        _id: ProjectId,
+        _expected: &ProjectRevision,
+    ) -> Result<ProjectRecord, ProjectStoreError> {
+        Err(ProjectStoreError::NeedsApproval(
+            "use approve_authorized after Layer 2 binding authorization".into(),
+        ))
+    }
+    pub fn delete(
+        &self,
+        id: ProjectId,
+        expected: &ProjectRevision,
+    ) -> Result<(), ProjectStoreError> {
+        let _lifecycle = self
+            .leases
+            .acquire_delete(id)
+            .map_err(|e| ProjectStoreError::InUse(e.to_string()))?;
+        let _setup = self
+            .leases
+            .acquire_mutation(id)
+            .map_err(|e| ProjectStoreError::InUse(e.to_string()))?;
+        let _catalogue = self.catalogue_lock()?;
+        let record = self.find(id)?;
+        let _project = self.project_lock(&record.dir_name)?;
+        Self::check_revision(&record, expected)?;
+        // Only rename the exact catalogue entry. Never follow or remove a bound repository/context.
+        let tombstone = self
+            .projects_dir
+            .join(format!(".deleted-{}", uuid::Uuid::new_v4()));
+        std::fs::rename(&record.dir, &tombstone).map_err(|e| io(&record.dir, e))?;
+        self.approvals.remove(id).map_err(|e| io(&tombstone, e))?;
+        std::fs::remove_dir_all(&tombstone).map_err(|e| io(&tombstone, e))
+    }
+}

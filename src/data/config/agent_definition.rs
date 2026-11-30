@@ -83,6 +83,8 @@ pub const HOST_DIR_DENY_LIST: &[&str] = &[
 #[serde(deny_unknown_fields)]
 pub struct AgentDefinitionFile {
     #[serde(default)]
+    pub workspace: WorkspaceTable,
+    #[serde(default)]
     pub automation: Option<AutomationTable>,
     pub schema: u32,
     pub display_name: String,
@@ -478,6 +480,22 @@ impl AgentDefinitionFile {
     /// Return all semantic violations in field order. Filesystem checks live in the loader.
     pub fn validate(&self) -> Vec<String> {
         let mut problems = Vec::new();
+        if self.workspace.additional_dirs == AdditionalDirectories::Flag {
+            if !self
+                .workspace
+                .additional_dirs_flag
+                .as_ref()
+                .is_some_and(|f| {
+                    f.starts_with("--")
+                        && f.len() > 2
+                        && f.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+                })
+            {
+                problems.push("workspace.additional_dirs_flag must be a long CLI flag".into());
+            }
+        } else if self.workspace.additional_dirs_flag.is_some() {
+            problems.push("workspace.additional_dirs_flag requires additional_dirs = flag".into());
+        }
         for (field, value, cap) in [
             ("display_name", Some(&self.display_name), 256),
             ("description", self.description.as_ref(), 4096),
@@ -1092,4 +1110,21 @@ mod native_plan_tests {
 #[serde(deny_unknown_fields)]
 pub struct AutomationTable {
     pub adapter: crate::data::automation::AutomationAdapterKind,
+}
+
+/// Directory access is an approved custom-definition capability, never inferred.
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct WorkspaceTable {
+    #[serde(default)]
+    pub additional_dirs: AdditionalDirectories,
+    pub additional_dirs_flag: Option<String>,
+}
+#[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AdditionalDirectories {
+    Flag,
+    Unrestricted,
+    #[default]
+    Unsupported,
 }

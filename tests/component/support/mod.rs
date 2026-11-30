@@ -39,6 +39,12 @@ pub fn sandbox(id: &'static str) -> TestSandbox {
         );
     }
     let mut sandbox = TestSandbox::for_test(TestCase::component(id));
+    #[cfg(windows)]
+    {
+        // Project stores need the same owner-only home as production.
+        std::fs::remove_dir(sandbox.awman_home()).unwrap();
+        awman::data::fs::private_files::create_private_dir(&sandbox.awman_home()).unwrap();
+    }
     sandbox.register_exe("awman", awman_exe());
     sandbox.register_exe("fake-cli", fake_cli_exe());
     sandbox

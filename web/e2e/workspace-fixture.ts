@@ -35,6 +35,14 @@ source.tabs = Array.from({ length: Number(q.get('tabs') || 1) }, (_, i) => {
   return tab;
 });
 source.active_tab_hint = 'tab_0';
+const projectId = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee';
+if (q.get('projects') === '1' && source.tabs.length > 1) {
+  source.tabs[1].project_id = projectId;
+  source.projects = { revision: 1, sidebar_visible: true, selected: projectId, malformed: [], entries: [
+    { id: null, name: 'Default', abbreviation: 'D', status: { state: 'ready' }, tabs: ['tab_0'], last_tab: 'tab_0', attention: 0, setup_source: null, revision: null, repos: [] },
+    { id: projectId, name: 'Fixture project', abbreviation: 'FP', status: { state: 'ready' }, tabs: ['tab_1'], last_tab: 'tab_1', attention: 1, setup_source: 'primaryRepo', revision: 'fixture-rev', repos: [] },
+  ] };
+}
 for (const tab of source.tabs) {
   tab.session.cwd = '/workspace/projects/awman/feature/layout-fixture'; tab.yolo = null;
   const first = tab.slots[0];
@@ -59,6 +67,15 @@ const connection = {
   store, state: new Subject('open'), role: new Subject(q.get('role') || 'primary'), id: 'fixture', close() {}, send(frame) { sent.push(frame); },
   uiRequest: async request => { sent.push({ ui: request }); return {}; }, onFrame: () => () => {},
   queueRequest: async () => ({ result: 'snapshot', value: { items: [], loaded: true, new_since_seen: 0, for_you: 0 } }),
+  projectRequest: async request => {
+    sent.push({ project: request });
+    if (request.op === 'select') {
+      const snapshot = store.get().snapshot;
+      if (snapshot?.projects) store.applyDelta({ delta: 'projects', value: { ...snapshot.projects, selected: request.project_id } });
+      return { kind: 'selected', focus_tab: request.project_id ? 'tab_1' : 'tab_0' };
+    }
+    throw new Error('Unexpected project request in fixture');
+  },
 };
 window.__fixture = { store, connection, sent, resizes: [], terminals: [] };
 createRoot(document.getElementById('root')).render(<Workspace client={client} connection={connection} launchContext={null} squadAvailable={false} reconnect={() => {}} />);

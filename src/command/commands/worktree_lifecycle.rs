@@ -1073,3 +1073,411 @@ pub enum WorktreeName {
     /// GitHub issue number and sanitized title.
     GithubIssue(String),
 }
+
+impl WorktreeName {
+    /// The same name namespaced by a named project's directory name, so two
+    /// projects that share repositories and run identically named workflows
+    /// never address the same worktree paths or branches (behaviour review
+    /// F05). Project directory names are stable across renames.
+    pub fn in_project(&self, project: &crate::data::project::ProjectDirName) -> WorktreeName {
+        let base = match self {
+            WorktreeName::Workflow(name) | WorktreeName::GithubIssue(name) => name.clone(),
+            WorktreeName::WorkItem(number) => format!("wi-{number:04}"),
+        };
+        WorktreeName::Workflow(format!("{}-{base}", project.as_str()))
+    }
+}
+
+// ─── Named-project worktree isolation (WI 0045 §12.2) ────────────────────────
+
+/// One writable Git binding's isolated checkout within a project run.
+#[derive(Clone)]
+struct ProjectWorktreeEntry {
+    binding: crate::data::project::RepoBindingId,
+    slug: String,
+    original_root: PathBuf,
+    lifecycle: WorktreeLifecycle,
+    is_primary: bool,
+    /// Whether the run branch already existed when the run was planned. A
+    /// pre-existing branch may carry work this invocation did not create, so
+    /// rollback and finalization never delete it, even when the worktree
+    /// directory itself was created by this run.
+    branch_preexisted: bool,
+}
+
+/// A secondary checkout left on disk after a run, reported with its location.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct RetainedCheckout {
+    pub slug: String,
+    pub path: PathBuf,
+    pub branch: String,
+    pub dirty: bool,
+    pub ahead: bool,
+}
+
+/// Result of [`ProjectWorktreeSet::finalize_secondaries`]: the primary keeps
+/// its existing finalize path; secondaries are only ever reported.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+pub struct ProjectFinalizeOutcome {
+    pub retained: Vec<RetainedCheckout>,
+}
+
+/// Every writable Git binding of a named project gets its own isolated
+/// worktree, mounted at the binding's stable `/workspace/repos/<slug>` path.
+///
+/// The primary binding keeps the existing [`WorktreeLifecycle`] (its
+/// prompts, resume choice and merge/push/PR finalization). Secondary bindings
+/// are prepared without prompts, are never merged, pushed or removed
+/// automatically, and are reported at the end of the run.
+pub struct ProjectWorktreeSet {
+    git: Arc<GitEngine>,
+    run_id: uuid::Uuid,
+    entries: Vec<ProjectWorktreeEntry>,
+    checkouts: Vec<crate::data::project::RepoCheckout>,
+}
+
+impl ProjectWorktreeSet {
+    /// Decide the worktree for every binding before anything is created.
+    ///
+    /// A read-only run mounts the direct checkouts (no entries). A writable
+    /// run refuses any plain-directory binding (`project_worktree_plain_directory`)
+    /// because it cannot be isolated.
+    pub fn plan(
+        git: Arc<GitEngine>,
+        pin: &crate::data::project::ProjectPin,
+        run_id: uuid::Uuid,
+        name: &WorktreeName,
+        access: crate::data::workspace::WorkspaceAccess,
+    ) -> Result<Self, CommandError> {
+        let mut entries = Vec::new();
+        if !access.is_read_only() {
+            if let Some(plain) = pin.bindings.iter().find(|b| !b.is_git) {
+                return Err(CommandError::ProjectWorktreePlainDirectory {
+                    slug: plain.slug.to_string(),
+                });
+            }
+            for binding in &pin.bindings {
+                let lifecycle =
+                    WorktreeLifecycle::open(Arc::clone(&git), binding.host_root.clone(), name)?;
+                let branch_preexisted = git.branch_exists(&binding.host_root, lifecycle.branch());
+                entries.push(ProjectWorktreeEntry {
+                    binding: binding.id,
+                    slug: binding.slug.to_string(),
+                    original_root: binding.host_root.clone(),
+                    lifecycle,
+                    is_primary: binding.id == pin.primary,
+                    branch_preexisted,
+                });
+            }
+        }
+        Ok(Self {
+            git,
+            run_id,
+            entries,
+            checkouts: Vec::new(),
+        })
+    }
+
+    pub fn run_id(&self) -> uuid::Uuid {
+        self.run_id
+    }
+
+    /// `true` when this run isolates at least one binding.
+    pub fn is_isolated(&self) -> bool {
+        !self.entries.is_empty()
+    }
+
+    /// The primary binding's lifecycle, for the existing prompting prepare
+    /// and finalize paths. `None` for a read-only run.
+    pub fn primary_lifecycle(&self) -> Option<WorktreeLifecycle> {
+        self.entries
+            .iter()
+            .find(|e| e.is_primary)
+            .map(|e| e.lifecycle.clone())
+    }
+
+    /// Every checkout prepared so far, in project binding order.
+    pub fn checkouts(&self) -> &[crate::data::project::RepoCheckout] {
+        &self.checkouts
+    }
+
+    /// Prepare every binding: the primary through [`WorktreeLifecycle::prepare_with_existing`]
+    /// (with its usual questions), then every secondary. On the first failure
+    /// everything this call created and left unused is removed again; dirty,
+    /// committed-to or pre-existing worktrees are kept and reported.
+    pub async fn prepare(
+        &mut self,
+        frontend: &mut dyn WorktreeLifecycleFrontend,
+        choice: ExistingWorktreeChoice,
+    ) -> Result<Vec<crate::data::project::RepoCheckout>, CommandError> {
+        let Some(index) = self.entries.iter().position(|e| e.is_primary) else {
+            return Ok(Vec::new());
+        };
+        let existed = self.entries[index].lifecycle.worktree_path().exists();
+        let path = self.entries[index]
+            .lifecycle
+            .prepare_with_existing(frontend, choice)
+            .await?;
+        self.after_primary(path, !existed, frontend)
+    }
+
+    /// Record a primary worktree that the caller prepared through its own
+    /// frontend path, then prepare the secondaries (see [`Self::prepare`]).
+    /// `created` is whether that preparation created a new worktree; a
+    /// resumed or pre-existing primary is never removed by rollback.
+    pub fn after_primary(
+        &mut self,
+        primary_path: PathBuf,
+        created: bool,
+        sink: &mut dyn GitFrontend,
+    ) -> Result<Vec<crate::data::project::RepoCheckout>, CommandError> {
+        self.checkouts.clear();
+        let primary = self
+            .entries
+            .iter()
+            .find(|e| e.is_primary)
+            .cloned()
+            .ok_or_else(|| CommandError::Other("project worktree set has no primary".into()))?;
+        let primary_checkout = self.checkout_for(&primary, &primary_path, created, sink)?;
+        let primary_reused = !created;
+        let mut prepared = vec![(primary.binding, primary_checkout)];
+        for entry in self.entries.iter().filter(|e| !e.is_primary).cloned() {
+            match self.prepare_secondary(&entry, primary_reused, sink) {
+                Ok(checkout) => prepared.push((entry.binding, checkout)),
+                Err(error) => {
+                    let checkouts: Vec<_> = prepared.into_iter().map(|(_, c)| c).collect();
+                    let kept = self.rollback(&checkouts, sink);
+                    for retained in &kept {
+                        sink.write_message(UserMessage {
+                            level: MessageLevel::Warning,
+                            text: format!(
+                                "kept worktree for '{}' at {} (branch {}){}",
+                                retained.slug,
+                                retained.path.display(),
+                                retained.branch,
+                                if retained.dirty || retained.ahead {
+                                    " — it has changes"
+                                } else {
+                                    ""
+                                }
+                            ),
+                        });
+                    }
+                    return Err(match error {
+                        CommandError::WorktreeExists { .. } => error,
+                        other => CommandError::ProjectUnavailable {
+                            name: entry.slug.clone(),
+                            code: "project_worktree_failed",
+                            reason: format!(
+                                "preparing the worktree for repository '{}' failed: {other}",
+                                entry.slug
+                            ),
+                        },
+                    });
+                }
+            }
+        }
+        // Keep project binding order.
+        let mut ordered = Vec::new();
+        for entry in &self.entries {
+            if let Some((_, checkout)) = prepared.iter().find(|(b, _)| *b == entry.binding) {
+                ordered.push(checkout.clone());
+            }
+        }
+        self.checkouts = ordered.clone();
+        Ok(ordered)
+    }
+
+    fn checkout_for(
+        &self,
+        entry: &ProjectWorktreeEntry,
+        path: &Path,
+        created: bool,
+        sink: &mut dyn GitFrontend,
+    ) -> Result<crate::data::project::RepoCheckout, CommandError> {
+        let git_common_dir = self
+            .git
+            .validate_worktree_owner(&entry.original_root, path)?;
+        let base = self.git.head_commit_logged(path, sink).ok();
+        Ok(crate::data::project::RepoCheckout {
+            binding: entry.binding,
+            original_root: entry.original_root.clone(),
+            run_checkout: path.to_path_buf(),
+            branch: entry.lifecycle.branch().to_string(),
+            base,
+            git_common_dir,
+            created_by_run: created,
+        })
+    }
+
+    /// A secondary worktree is created fresh from the repository's HEAD. An
+    /// existing one is reused only when the primary was reused too (a resumed
+    /// run keeps its stable checkouts); otherwise another run may own it and
+    /// it is never shared.
+    fn prepare_secondary(
+        &self,
+        entry: &ProjectWorktreeEntry,
+        primary_reused: bool,
+        sink: &mut dyn GitFrontend,
+    ) -> Result<crate::data::project::RepoCheckout, CommandError> {
+        let path = entry.lifecycle.worktree_path().to_path_buf();
+        if path.exists() {
+            if !primary_reused {
+                return Err(CommandError::WorktreeExists {
+                    path,
+                    branch: entry.lifecycle.branch().to_string(),
+                });
+            }
+            sink.write_message(UserMessage {
+                level: MessageLevel::Info,
+                text: format!(
+                    "reusing worktree for repository '{}' at {}",
+                    entry.slug,
+                    path.display()
+                ),
+            });
+            return self.checkout_for(entry, &path, false, sink);
+        }
+        let dirty = self
+            .git
+            .uncommitted_files_logged(&entry.original_root, sink)?;
+        if !dirty.is_empty() {
+            sink.write_message(UserMessage {
+                level: MessageLevel::Warning,
+                text: format!(
+                    "repository '{}' has {} uncommitted file(s); its worktree starts from the last commit and does not include them",
+                    entry.slug,
+                    dirty.len()
+                ),
+            });
+        }
+        self.git.create_worktree_logged(
+            &entry.original_root,
+            &path,
+            entry.lifecycle.branch(),
+            sink,
+        )?;
+        match self.checkout_for(entry, &path, true, sink) {
+            Ok(checkout) => Ok(checkout),
+            Err(error) => {
+                // Created but unverifiable: remove only what this call made.
+                let _ = self
+                    .git
+                    .remove_worktree_logged(&entry.original_root, &path, sink);
+                if !entry.branch_preexisted {
+                    let _ = self.git.delete_branch_logged(
+                        &entry.original_root,
+                        entry.lifecycle.branch(),
+                        sink,
+                    );
+                }
+                Err(error)
+            }
+        }
+    }
+
+    /// Inspect a checkout: uncommitted files, and commits since its base.
+    fn inspect(
+        &self,
+        checkout: &crate::data::project::RepoCheckout,
+        sink: &mut dyn GitFrontend,
+    ) -> (bool, bool) {
+        let dirty = self
+            .git
+            .uncommitted_files_logged(&checkout.run_checkout, sink)
+            .map(|files| !files.is_empty())
+            // Unknown state is treated as dirty: never delete what cannot be checked.
+            .unwrap_or(true);
+        let head = self.git.head_commit_logged(&checkout.run_checkout, sink);
+        let ahead = match (&checkout.base, head) {
+            (Some(base), Ok(head)) => &head != base,
+            _ => true,
+        };
+        (dirty, ahead)
+    }
+
+    /// Remove the checkouts this attempt created that are still unused
+    /// (clean, no new commits). Everything else is kept and returned.
+    pub fn rollback(
+        &self,
+        checkouts: &[crate::data::project::RepoCheckout],
+        sink: &mut dyn GitFrontend,
+    ) -> Vec<RetainedCheckout> {
+        let mut kept = Vec::new();
+        for checkout in checkouts.iter().rev() {
+            let entry = self.entries.iter().find(|e| e.binding == checkout.binding);
+            let slug = entry.map(|e| e.slug.clone()).unwrap_or_default();
+            // Only a branch this run created may be deleted; a checkout with
+            // no matching entry is treated as pre-existing.
+            let branch_created = entry.is_some_and(|e| !e.branch_preexisted);
+            let (dirty, ahead) = self.inspect(checkout, sink);
+            if checkout.created_by_run && !dirty && !ahead {
+                let removed = self
+                    .git
+                    .remove_worktree_logged(&checkout.original_root, &checkout.run_checkout, sink)
+                    .and_then(|()| {
+                        if branch_created {
+                            self.git.delete_branch_logged(
+                                &checkout.original_root,
+                                &checkout.branch,
+                                sink,
+                            )
+                        } else {
+                            Ok(())
+                        }
+                    });
+                if removed.is_ok() {
+                    continue;
+                }
+            }
+            if checkout.run_checkout.exists() {
+                kept.push(RetainedCheckout {
+                    slug,
+                    path: checkout.run_checkout.clone(),
+                    branch: checkout.branch.clone(),
+                    dirty,
+                    ahead,
+                });
+            }
+        }
+        kept.reverse();
+        kept
+    }
+
+    /// End-of-run report for secondary checkouts. Automatic merge/push/PR is
+    /// the primary's [`WorktreeLifecycle::finalize`] only; secondaries are
+    /// never merged, pushed or removed here. An unused secondary created by
+    /// this run (clean, no commits) is removed; every other one is reported
+    /// with its location so its changes can be published explicitly.
+    pub fn finalize_secondaries(&self, sink: &mut dyn GitFrontend) -> ProjectFinalizeOutcome {
+        let secondaries: Vec<_> = self
+            .checkouts
+            .iter()
+            .filter(|c| {
+                self.entries
+                    .iter()
+                    .any(|e| e.binding == c.binding && !e.is_primary)
+            })
+            .cloned()
+            .collect();
+        let retained = self.rollback(&secondaries, sink);
+        for checkout in &retained {
+            sink.write_message(UserMessage {
+                level: MessageLevel::Info,
+                text: format!(
+                    "secondary repository '{}' changes are in worktree {} (branch {}{}); they were not merged, pushed or published automatically",
+                    checkout.slug,
+                    checkout.path.display(),
+                    checkout.branch,
+                    match (checkout.dirty, checkout.ahead) {
+                        (true, true) => ", new commits and uncommitted changes",
+                        (true, false) => ", uncommitted changes",
+                        (false, true) => ", new commits",
+                        (false, false) => "",
+                    }
+                ),
+            });
+        }
+        ProjectFinalizeOutcome { retained }
+    }
+}

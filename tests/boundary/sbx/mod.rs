@@ -736,6 +736,92 @@ fn sbx_reports_that_it_cannot_mount_the_workspace_read_only() {
     live.finish();
 }
 
+/// WI 0045: Docker Sandboxes cannot mount several repositories and the
+/// project setup folder, so a named project is refused while the launch is
+/// planned, and no sandbox is created.
+#[test]
+fn a_named_project_is_refused_before_any_sandbox_is_created() {
+    use awman::command::error::CommandError;
+    use awman::command::project::launch_plan::{resolve_launch_plan, LaunchPlanRequest};
+    use awman::command::project::ops::{
+        ProjectDraft, ProjectOperations, RepoDraft, RepoDraftSource,
+    };
+    use awman::command::project::session::{BindingAuthorizer, ProjectSessionBinder};
+    use awman::data::project::{ProjectStore, SetupSource};
+    use awman::data::session::{Session, SessionOpenOptions};
+    use awman::data::workspace::WorkspaceAccess;
+    use awman::engine::git::GitEngine;
+    use awman::engine::sandbox::SandboxRuntime;
+    let live = Live::new("sbx::a_named_project_is_refused_before_any_sandbox_is_created");
+    let env = support::env_snapshot(live.s());
+    let git = GitEngine::with_env(env.clone());
+    let store = ProjectStore::from_env(&env).unwrap();
+    let before = live.listed();
+    let second = RepoBuilder::new(live.s(), "second")
+        .file("README.md", "second repository\n")
+        .init()
+        .path()
+        .canonicalize()
+        .unwrap();
+    let record = ProjectOperations::new(&store, &git, &env, BindingAuthorizer::LocalOwner)
+        .create(&ProjectDraft {
+            name: "Refused".into(),
+            repos: [live.workspace.clone(), second]
+                .into_iter()
+                .map(|path| RepoDraft {
+                    slug: None,
+                    source: RepoDraftSource::Local { path },
+                    mount_scope: None,
+                })
+                .collect(),
+            primary: 0,
+            setup_source: SetupSource::Project,
+        })
+        .unwrap()
+        .record;
+    let binder = ProjectSessionBinder::new(&store, &git).with_env(&env);
+    let (membership, _) = binder
+        .membership_for_tab(
+            record.metadata.id,
+            None,
+            None,
+            &BindingAuthorizer::LocalOwner,
+        )
+        .unwrap();
+    let mut session = Session::open_at_git_root(
+        live.workspace.clone(),
+        live.workspace.clone(),
+        SessionOpenOptions {
+            env: Some(env.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    session.set_project_membership(membership).unwrap();
+    binder
+        .pin_for_invocation(&mut session, &BindingAuthorizer::LocalOwner)
+        .unwrap();
+    let runtime = SandboxRuntime::dsbx_in(env.clone())
+        .unwrap_or_else(|e| panic!("the sandbox runtime was refused on this platform: {e}"));
+    let refused = resolve_launch_plan(
+        &session,
+        &runtime,
+        &git,
+        LaunchPlanRequest {
+            access: WorkspaceAccess::ReadWrite,
+            agent: None,
+            other_guest_paths: vec![],
+            checkouts: &[],
+        },
+    );
+    assert!(
+        matches!(refused, Err(CommandError::ProjectRuntimeUnsupported { .. })),
+        "{refused:?}"
+    );
+    assert_eq!(live.listed(), before, "a sandbox was created");
+    live.finish();
+}
+
 #[test]
 fn claude_effective_plan_auto_yolo_and_deny_policy_are_observed() {
     let mut live = Live::new("sbx::claude_effective_plan_auto_yolo_and_deny_policy_are_observed");

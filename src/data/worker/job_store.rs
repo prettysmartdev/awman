@@ -57,6 +57,15 @@ impl JobStore {
         spec: &JobSpec,
         created_at: &str,
     ) -> Result<(), DataError> {
+        if let JobOrigin::Push { session_id, .. } = origin {
+            if self
+                .store
+                .get_session(session_id)?
+                .is_some_and(|s| s.project_id.is_some())
+            {
+                return Err(DataError::Other("project_job_admission_required: enqueue the target-owned project snapshot before accepting this command".into()));
+            }
+        }
         let (server, lease_id) = match origin {
             JobOrigin::Pull {
                 server, lease_id, ..
@@ -96,10 +105,63 @@ impl JobStore {
                 .optional()?)
         })?;
         row.map(|(origin, spec)| {
+            let envelope: crate::data::worker::ProjectJobSpec =
+                serde_json::from_str(&spec).map_err(json_err)?;
+            envelope.validate()?;
+            if envelope.project.is_some() {
+                return Err(DataError::Other(
+                    "project_job_admission_required: consume named jobs through project_job".into(),
+                ));
+            }
             Ok((
                 serde_json::from_str(&origin).map_err(json_err)?,
                 serde_json::from_str(&spec).map_err(json_err)?,
             ))
+        })
+        .transpose()
+    }
+
+    /// Persist a target-admitted job before publishing its queued command row.
+    /// Re-admission cannot replace a previously sealed job with different state.
+    pub fn insert_project_job(
+        &self,
+        command_id: &str,
+        origin: &JobOrigin,
+        spec: &crate::data::worker::ProjectJobSpec,
+        created_at: &str,
+    ) -> Result<(), DataError> {
+        spec.validate()?;
+        if spec.project.is_none() || !matches!(origin, JobOrigin::Push { .. }) {
+            return Err(DataError::Other(
+                "project job admission requires a named pushed job".into(),
+            ));
+        }
+        let origin_json = serde_json::to_string(origin).map_err(json_err)?;
+        let spec_json = serde_json::to_string(spec).map_err(json_err)?;
+        self.store.with_conn(|conn| {
+            conn.execute("INSERT INTO worker_jobs (command_id, origin_kind, origin, spec, created_at) VALUES (?1, 'push', ?2, ?3, ?4)", params![command_id, origin_json, spec_json, created_at])?;
+            Ok(())
+        })
+    }
+
+    pub fn project_job(
+        &self,
+        command_id: &str,
+    ) -> Result<Option<crate::data::worker::ProjectJobSpec>, DataError> {
+        let json: Option<String> = self.store.with_conn(|conn| {
+            Ok(conn
+                .query_row(
+                    "SELECT spec FROM worker_jobs WHERE command_id = ?1",
+                    params![command_id],
+                    |r| r.get(0),
+                )
+                .optional()?)
+        })?;
+        json.map(|json| {
+            let spec: crate::data::worker::ProjectJobSpec =
+                serde_json::from_str(&json).map_err(json_err)?;
+            spec.validate()?;
+            Ok(spec)
         })
         .transpose()
     }

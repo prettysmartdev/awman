@@ -268,6 +268,12 @@ fn refuse_undeliverable(
 /// Step 0 without the CLI: everything that can be refused from the options
 /// alone. Returns the route.
 fn validate_launch(options: &ResolvedSandboxOptions) -> Result<SbxRoute, EngineError> {
+    if options.workspace_identity.is_some() {
+        return Err(EngineError::UnsupportedOnRuntime {
+            runtime: "docker-sbx-experimental",
+            operation: "project workspace (multiple host mounts)",
+        });
+    }
     options.validate_tool_restrictions()?;
     let route = supported_route(&options.agent_id)?;
     refuse_undeliverable(&route, options)?;

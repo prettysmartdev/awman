@@ -16,6 +16,7 @@ use serde_json::Value;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum KeyScope {
+    ProjectMeta,
     Global,
     Repo,
     Task,
@@ -24,6 +25,7 @@ pub enum KeyScope {
 impl KeyScope {
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::ProjectMeta => "project metadata",
             Self::Global => "global",
             Self::Repo => "repo",
             Self::Task => "task",
@@ -33,12 +35,13 @@ impl KeyScope {
     /// The files a key of this scope may appear in, for error messages.
     pub fn allowed_files(self) -> &'static str {
         match self {
+            Self::ProjectMeta => "a project config file",
             Self::Global => "the global config file (<AWMAN_HOME>/config.json)",
             Self::Repo => {
-                "the global or repo config file (<AWMAN_HOME>/config.json, <repo>/.awman/config.json)"
+                "the global, project or repo config file (<AWMAN_HOME>/config.json, <AWMAN_HOME>/projects/<directory>/config.json, <repo>/.awman/config.json)"
             }
             Self::Task => {
-                "the global, repo or squad task config file (<AWMAN_HOME>/config.json, \
+                "the global, project, repo or squad task config file (<AWMAN_HOME>/config.json, \
                  <repo>/.awman/config.json, <AWMAN_HOME>/squad/tasks/<name>/config.json)"
             }
         }
@@ -49,6 +52,7 @@ impl KeyScope {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FileKind {
+    Project,
     Global,
     Repo,
     Task,
@@ -57,6 +61,7 @@ pub enum FileKind {
 impl FileKind {
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::Project => "a project config file",
             Self::Global => "the global config file",
             Self::Repo => "a repo config file",
             Self::Task => "a squad task config file",
@@ -66,9 +71,13 @@ impl FileKind {
     /// Whether a key of `scope` may appear in a file of this kind.
     pub fn admits(self, scope: KeyScope) -> bool {
         match self {
-            Self::Global => true,
-            Self::Repo => scope >= KeyScope::Repo,
-            Self::Task => scope == KeyScope::Task,
+            Self::Global => matches!(scope, KeyScope::Global | KeyScope::Repo | KeyScope::Task),
+            Self::Project => matches!(
+                scope,
+                KeyScope::ProjectMeta | KeyScope::Repo | KeyScope::Task
+            ),
+            Self::Repo => matches!(scope, KeyScope::Repo | KeyScope::Task),
+            Self::Task => matches!(scope, KeyScope::Task),
         }
     }
 }
@@ -215,6 +224,12 @@ use ValueKind::{Bool, Duration, Object, Size, StringList, StringMap};
 
 /// Every leaf, in `config show` display order.
 pub const CONFIG_KEYS: &[ConfigKey] = &[
+    row("project.schemaVersion", ValueKind::Int { min: Some(1), max: None }, "null", KeyScope::ProjectMeta, false, "Project metadata schema version."),
+    row("project.id", ValueKind::String, "null", KeyScope::ProjectMeta, false, "Stable project UUID."),
+    row("project.name", ValueKind::String, "null", KeyScope::ProjectMeta, false, "Project display name."),
+    row("project.repos", Object, "null", KeyScope::ProjectMeta, false, "Ordered repository bindings (managed by project operations)."),
+    row("project.primaryRepoId", ValueKind::String, "null", KeyScope::ProjectMeta, false, "Default primary binding UUID."),
+    row("project.setupSource", ValueKind::Enum(&["primaryRepo", "project"]), "null", KeyScope::ProjectMeta, false, "One source for the complete project setup."),
     // agents
     row(
         "agents.default",
@@ -1652,6 +1667,13 @@ pub fn resolve_env(var: &str, known_names: &dyn Fn(&str) -> Vec<String>) -> Opti
 /// Parse scalar/list input (`--set`, env, `config set`) by `kind`. The
 /// literal `null` resets the key to its default.
 pub fn parse_input(key: &ConfigKey, raw: &str) -> Result<Value, KeyError> {
+    if key.scope == KeyScope::ProjectMeta {
+        return Err(KeyError::Scope {
+            path: key.path.into(),
+            allowed: "typed project operations",
+            found: "environment/--set/config set",
+        });
+    }
     let invalid = |reason: String| KeyError::Value {
         path: key.path.to_string(),
         reason,
@@ -1734,6 +1756,16 @@ pub fn validate_value(key: &ConfigKey, value: &Value) -> Result<(), KeyError> {
     };
     if value.is_null() {
         return Ok(());
+    }
+    // Project bindings are opaque typed JSON, never scalar override input.
+    if key.path == "project.repos" {
+        return serde_json::from_value::<Vec<crate::data::project::RepoBinding>>(value.clone())
+            .map(|_| ())
+            .map_err(|e| {
+                invalid(format!(
+                    "expected an ordered list of repository bindings: {e}"
+                ))
+            });
     }
     match key.kind {
         ValueKind::Bool => {
@@ -1876,6 +1908,13 @@ pub fn validate_document(document: &Value, kind: FileKind) -> Result<(), KeyErro
             reason: format!("a config file must be a JSON object, got {document}"),
         });
     };
+    if object.contains_key("project") && kind != FileKind::Project {
+        return Err(KeyError::Scope {
+            path: "project".into(),
+            allowed: "a project config file",
+            found: kind.as_str(),
+        });
+    }
     walk(object, "", "", kind)?;
     if let Some(daemon) = document.get("daemon") {
         let config: super::daemon::DaemonConfig =
@@ -2063,6 +2102,11 @@ pub fn render_docs_table() -> String {
          |---|---|---|---|---|---|---|---|\n",
     );
     for key in CONFIG_KEYS {
+        // Metadata has no runtime/default/env override meaning. Its typed
+        // project schema is documented separately from the settings table.
+        if key.scope == KeyScope::ProjectMeta {
+            continue;
+        }
         let merge = if key.merge == Merge::Concat {
             " (additive)"
         } else {

@@ -8,11 +8,12 @@ awman has one configuration tree. Every setting is a dotted key such as `agents.
 
 | File | Path | Holds |
 |---|---|---|
-| Global | `$AWMAN_HOME/config.json` (default `~/.awman/config.json`) | Settings for every project on this machine, and the machine-level settings (runtime, daemon, remotes) |
-| Repository | `<git_root>/.awman/config.json` | Settings for one project; created by `awman init`; commit it so the team shares the setup |
+| Global | `$AWMAN_HOME/config.json` (default `~/.awman/config.json`) | Settings for everything on this machine, including the machine-level settings (runtime, daemon, remotes) |
+| Project | `<AWMAN_HOME>/projects/<folder>/config.json` | A named [project](#projects): its repositories, and settings for its sessions. The Default project has no file |
+| Repository | `<git_root>/.awman/config.json` | Settings for one repository; created by `awman init`; commit it so the team shares the setup |
 | Squad task | `<AWMAN_HOME>/squad/tasks/<name>/config.json` | Settings for one [squad](12-squad.md) task; written when you answer the agent and model questions in `awman squad add` |
 
-A running TUI tab or API session reloads the global and repository files before each command. Edits made after the session opened take effect on the next command. If a file is invalid, that command fails and the session keeps its last valid configuration until you fix the file.
+A running TUI tab or API session reloads its files (global, repository and, in a named project, project) before each command. Edits made after the session opened take effect on the next command. If a file is invalid, that command fails and the session keeps its last valid configuration until you fix the file.
 
 Each file is JSON that mirrors the dotted keys as nested objects. A key written as `agents.stuckTimeout` is stored as:
 
@@ -102,8 +103,10 @@ Fix the file (or restore the repository one from git) and try again. A key place
 For any setting, the highest-priority source that defines it wins:
 
 ```text
-command-line flag  >  --set  >  environment variable  >  squad task file  >  repo file  >  global file  >  built-in default
+command-line flag  >  --set  >  environment variable  >  squad task file  >  repo file  >  project file  >  global file  >  built-in default
 ```
+
+The project file exists only in a named project. If the project uses project-owned setup, the repo file is left out of this chain; see [Precedence in a named project](#precedence-in-a-named-project).
 
 - **Flags** such as `--agent`, `--model` or `--yolo` are per-invocation intent and beat everything for the setting they name.
 - **`--set key=value`** overrides one config key for one invocation. It is repeatable and accepted by every command. See [`--set`](#--set-and-derived-environment-variables).
@@ -114,9 +117,9 @@ command-line flag  >  --set  >  environment variable  >  squad task file  >  rep
 How values combine:
 
 - **Scalars, lists and maps replace; they don't merge.** A repo `agents.yolo.disallowedTools` list completely replaces the global one — even an empty list. To inherit the global list, omit the key from the repo file. A map such as `agents.flags` or `remote.targets` is replaced as a whole by a higher layer that sets it; to change one entry, set that entry's key (`agents.flags.codex`) — in a file, an entry the higher layer doesn't mention falls through only when the higher layer doesn't define the map at all. The exception is `tui.integrations`: each integration's block is resolved on its own, setting by setting, so a repo that sets `tui.integrations.rex.enabled` keeps every other integration's global settings (and Rex's other global settings).
-- **Two keys are additive.** `overlays` and `workflows.dynamic.guidance` concatenate across layers (global, then repo, then task, then environment, then `--set`), with duplicates dropped, keeping the first occurrence. `AWMAN_OVERLAYS=ssh()` therefore *adds* to the overlays in your files. The table below marks them "(additive)". `workflows.dynamic.guidance` may hold at most 50 entries after merging.
+- **Two keys are additive.** `overlays` and `workflows.dynamic.guidance` concatenate across layers (global, then project, then repo, then task, then environment, then `--set`), with duplicates dropped, keeping the first occurrence. `AWMAN_OVERLAYS=ssh()` therefore *adds* to the overlays in your files. The table below marks them "(additive)". `workflows.dynamic.guidance` may hold at most 50 entries after merging.
 - **`null` resets.** A `null` from a higher layer (`--set agents.default=null`) puts the key back to its built-in default.
-- **Scope limits where a key may live.** Each key has a scope. A `global` key may appear only in the global file. A `repo` key may appear in the global or repo file. A `task` key may also appear in a squad task file. Credential policy (`agents.auth.*`), `runtime.*`, `tui.*`, `daemon.*`, `workServers.*` and `remote.*` are never task scope.
+- **Scope limits where a key may live.** Each key has a scope. A `global` key may appear only in the global file. A `repo` key may appear in the global or repo file. A `task` key may also appear in a squad task file. A project file may hold the same settings as a repo file. Credential policy (`agents.auth.*`), `runtime.*`, `tui.*`, `daemon.*`, `workServers.*` and `remote.*` are never task scope.
 - **Repo files can only narrow trust-sensitive settings.** A repository file ships with the checkout and may be untrusted, so it cannot widen credential and network policy the global file sets: it may only narrow `runtime.builtin.network.*` (a stricter `mode`, a subset of the global `allow` list and `hostPorts`), and `workflows.prerequisites.*` follows the narrowing rules in [Workflow prerequisites](#workflow-prerequisites).
 
 ### Live and restart-only keys
@@ -152,6 +155,202 @@ A one-shot CLI command (`awman chat`, `awman exec …`) is its own process, so i
 A request that names the value the process already uses is accepted (equivalent durations such as `60s` and `1m` count as equal). A repository config file cannot hold `runtime.kind` at all; it is global-only. `awman config set` can still write a process-scoped key for the next start, but a reload does not apply it (`restart the daemon to apply`).
 
 An invalid or unavailable runtime is never replaced by Docker. If the global file is malformed, edit it directly. If it is valid but names a runtime this host cannot use, give the repair command a valid startup override, for example `awman --set runtime.kind=docker config set runtime.kind docker`.
+
+---
+
+## Projects
+
+A named [project](01-concepts.md#projects) groups several repositories and has its own configuration. Create one in the [TUI](02-using-the-tui.md#creating-a-project) or the [web app](20-webapp.md#projects). The Default project has no folder and no file: it uses the repository and global files described above.
+
+Named projects work on macOS and Linux, not Windows, and need a [runtime that supports them](11-runtimes.md#projects-and-runtimes).
+
+### The project folder
+
+Each project has a folder under `projects/` in awman's config home: `~/.awman/projects/<folder>/`, or the matching place under `AWMAN_HOME` or `XDG_CONFIG_HOME` (see [Where awman keeps its files](#where-awman-keeps-its-files)). The folder name is derived from the project name when the project is created and does not change if you rename the project.
+
+Its `config.json` has two parts:
+
+```json
+{
+  "project": {
+    "schemaVersion": 1,
+    "id": "6f1c2a9e-8d54-4b0a-9c1f-2e7b5a3d4c10",
+    "name": "Payments",
+    "repos": [
+      {
+        "id": "1b9d6bcd-bbfd-4b2d-9b5d-ab8dfbbd4bed",
+        "slug": "api",
+        "source": { "kind": "local", "root": "/home/me/code/api" },
+        "mountScope": "gitRoot"
+      },
+      {
+        "id": "7c9e6679-7425-40de-944b-e07fc1f90ae7",
+        "slug": "web",
+        "source": { "kind": "local", "root": "/home/me/code/web" },
+        "mountScope": "gitRoot"
+      }
+    ],
+    "primaryRepoId": "1b9d6bcd-bbfd-4b2d-9b5d-ab8dfbbd4bed",
+    "setupSource": "primaryRepo"
+  },
+  "agents": { "default": "claude" }
+}
+```
+
+- The **`project`** section defines the project: its name, repositories (`mountScope` is `gitRoot` or `directory`), primary repository and `setupSource` (`primaryRepo` or `project`). It decides what gets mounted, so awman manages it and requires [approval](#editing-and-approving-a-project) for outside changes. It cannot be set with `config set`, `--set` or environment variables.
+- Everything else is **ordinary settings**, using the same keys as a repository file. Global-only keys are rejected.
+
+### Precedence in a named project
+
+The highest source that defines a setting wins:
+
+| Setup source | Order, highest first |
+|---|---|
+| Primary repository | flag, `--set`, environment, **primary repo file**, **project file**, global file, default |
+| Project-owned | flag, `--set`, environment, **project file**, global file, default |
+
+The primary repository is the one chosen for the tab. Other repositories' files do not supply ordinary settings, and with project-owned setup neither does the primary's.
+
+Restrictions are the exception. In both modes, the `runtime.builtin.network.*` and `workflows.prerequisites.*` restrictions in the project file and in **every** bound repository's `.awman/config.json` apply together, within the limits your global settings allow. Adding or switching the primary repository cannot drop one. If they cannot be satisfied, the command stops and names the repository and key. A `runtime.builtin.stateDir` in any of these files must match the one the awman process is using.
+
+Relative paths in settings:
+
+- **Project-owned setup:** `runtime.dockerfile`, `workItems.dir` and `workItems.template` resolve from the project folder, whichever file or override set them. The Dockerfile must be inside that folder.
+- **Primary-repository setup:** paths resolve from the primary repository, except that a path set in the project file resolves from the project folder. Set `runtime.dockerfile` in the repository file only: the Dockerfile must be inside the primary repository, so a value in the project file is rejected.
+
+### Choosing the setup source
+
+A project makes **one** choice that covers its whole setup. There are no separate choices per file, and another bound repository can never be the source.
+
+| Comes from | Primary repository (`primaryRepo`, default) | Project-owned (`project`) |
+|---|---|---|
+| Settings | Primary repo's `.awman/config.json`, over the project file | The project folder's `config.json` |
+| Base Dockerfile | Primary repo's `Dockerfile.dev` | The project folder's `Dockerfile.dev` |
+| Agent Dockerfiles | Primary repo's `.awman/Dockerfile.<agent>` | The project folder's `.awman/Dockerfile.<agent>` |
+| Image build context | Primary repo | The project folder |
+| Images | The primary repo's usual images | `awman-project-<folder>-<id>:latest` and `awman-project-<folder>-<id>-<agent>:latest` |
+| [Custom agent](15-custom-agents.md) definitions | Primary repo | The project folder |
+| Home for the project's own workflow files | Primary repo | The project folder |
+
+With **primary-repository setup**, setup follows each tab's primary repository. Prepare the images as usual with `awman ready` in that repository.
+
+With **project-owned setup**, creating the project adds `config.json`, a `Dockerfile.dev` from awman's template, and `.awman/agents/`, `.awman/workflows/` and `.awman/skills/` to the project folder. Nothing is added to your repositories, and existing files are never overwritten. Agent Dockerfiles are added when first needed.
+
+If the selected source is missing a file or cannot be read, awman says so and stops. It never borrows the file from another repository or from the other source. Adding a repository or changing the primary does not change the setup source.
+
+> **Skills:** skills kept in the project folder are not yet made available to agents. Use [`skill()` overlays](08-overlays.md#skillname) for skills the project's agents need.
+
+### The project-folder build context
+
+With project-owned setup, images are built with the **project folder** as the build context:
+
+- `Dockerfile.dev` and `.awman/Dockerfile.<agent>` are read from that folder, and `.dockerignore` files there apply.
+- Repository code is **not** in the build context, so `COPY` cannot reach it. Repositories are mounted when a container runs. Install the project's tools in the image; fetch or install repository dependencies at run time.
+- Symlinks that lead out of the folder are refused.
+
+A new tab's `ready` prepares the images. On Docker and Apple Containers, `chat` and `exec prompt` build missing images and rebuild stale ones before launching, using the usual [freshness rules](11-runtimes.md#keeping-images-fresh-docker-and-apple-containers). `exec workflow` rebuilds stale images and prepares missing agent images, but needs the base image to exist already. On the builtin runtime, images come from your configured [image source](11-runtimes.md#image-sources) under the project's image names. To build or refresh them yourself, run `ready --build` or `project setup --build` in a project tab. The images are separate from your repositories' images and from other projects' images.
+
+### Editing setup with an agent
+
+With project-owned setup, every container in the project — chat, prompts, workflow steps, setup and teardown steps — also mounts the project folder at **`/awman/project`**. The agent is told where the setup files are, so you can simply ask, for example, "add `protoc` to the project Dockerfile". The mount is read-only under `--plan` or `--read-only-workspace`.
+
+Edits are saved to the project folder on your machine. They never change a container that is already running, or the settings of a command in progress:
+
+| What changed | When it takes effect |
+|---|---|
+| Settings in `config.json` | The next command reloads them |
+| `Dockerfile.dev` or an agent Dockerfile | The next time images are prepared: the next launch rebuilds a stale image, or run `ready --build` / `project setup --build` |
+| A [custom agent](15-custom-agents.md) definition or its Dockerfile | Needs your approval again before use |
+| The `project` section | The project needs [approval](#editing-and-approving-a-project) before it can run again |
+
+If the file stops being valid, the project's commands fail until you fix it. A paused workflow is offered for resume only while the project's settings and `project` section are unchanged; after a change, including one an agent made through `/awman/project`, the workflow starts again from the beginning. Every container of one workflow run uses the images its first container used: if an image is rebuilt while the workflow runs, its next step stops with "changed while this invocation was running" instead of switching images, and you rerun the workflow.
+
+Review these edits as you would changes to a repository's `.awman/config.json`: the settings can add overlays and agent flags to later runs.
+
+With primary-repository setup there is no `/awman/project` mount. Edit the setup files in the primary repository, at `/workspace/repos/<slug>/`.
+
+### Refreshing the Dockerfile with an agent
+
+With project-owned setup, an agent can write the project's Dockerfile for you from what all the repositories need. The wizard offers this right after creating the project. It is optional, and you can run it at any time, on a new or existing Dockerfile, by typing this in a project tab:
+
+```text
+project setup
+```
+
+| Flag | Effect |
+|---|---|
+| `--audit` | Run the refresh agent without asking |
+| `--no-audit` | Don't run it, and don't ask |
+| `--build` | Build the project's images, even when the agent is not run |
+| `--agent <name>` | Prepare and run with this agent instead of the configured default |
+
+With neither `--audit` nor `--no-audit`, you are asked; a run with nobody to ask declines. `init` in a project-owned project tab does the same (it skips the `aspec/` and work item questions).
+
+When you accept:
+
+1. awman creates the base and agent Dockerfiles if they are missing, keeping existing ones.
+2. It builds images from them, so the agent has somewhere to run.
+3. The agent runs with every bound repository at `/workspace/repos/<slug>` and the project folder at `/awman/project`. It is asked to check each repository's manifests, build and test commands, CI settings and tooling, then update the one base Dockerfile with pinned tools for the whole project, keep your useful customizations, and report requirements that conflict.
+4. awman rebuilds the base image, then the selected agent's image and those of the other agent Dockerfiles in the folder. An `.awman/Dockerfile.<name>` is built only when `<name>` is an agent awman knows and trusts (a built-in agent or an approved [custom agent](15-custom-agents.md)); any other is skipped with a warning. `project setup --build` follows the same rule.
+
+The result is one shared toolchain: every session in the project runs in an agent image built on that base image.
+
+The repositories are mounted read-only for the refresh agent; only the project folder at `/awman/project` is writable. If launching, the agent run or the rebuild fails, awman reports which, exits with an error, and keeps the project and its files so you can fix the problem and run it again. Declining launches nothing. The refresh needs an agent that [works in a project](03-agent-sessions.md#which-agents-work-in-a-project), such as Claude, Codex or Copilot.
+
+A primary-repository project has no project-wide refresh. To refresh its Dockerfile, run `ready --refresh` in a Default tab opened in that repository; that run sees only that repository.
+
+### Managing projects
+
+**Settings.** Use `--project` with the project's name or folder name:
+
+```sh
+awman config show --project Payments
+awman config get agents.default --project Payments
+awman config set agents.default codex --project Payments
+awman config unset agents.default --project Payments
+```
+
+A value that comes from the project file shows `project` as its source; `--json` also includes each project value and the setup source. Inside a project tab, name the project when you want to change it. With project-owned setup, `config set` and `config unset` without `--project` or `--global` refuse, because the repository file they would write is ignored; with primary-repository setup they write the primary repository's file. The TUI config dialog edits only global and repository files.
+
+`--project` is for the local owner: it is refused for a browser session and for a session admitted through an API key. `config show --project` and `config get --project` need an approved project, because they read each bound repository's settings.
+
+#### Editing and approving a project
+
+There are no dedicated commands or screens yet for renaming, changing or deleting a project. Use the [daemon API](09-api-and-remote-mode.md#awman-daemon-api) on the daemon's own computer. It needs the engine feature and a running daemon (restart one that was already running):
+
+```sh
+awman config set daemon.features.engine.enabled true --global
+awman daemon start --background
+awman daemon api --raw GET /v1/projects --json
+```
+
+The list gives each project's `id`, current `revision`, status and repository IDs. Every change names the revision, and awman rejects it if the project has changed since:
+
+```sh
+# Rename
+awman daemon api --raw PATCH /v1/projects/<id> \
+  --data '{"revision":"<revision>","edit":{"edit":"rename","name":"Billing"}}'
+
+# Approve changes made to the project section outside awman
+awman daemon api --raw POST /v1/projects/<id>/approve --data '{"revision":"<revision>"}'
+
+# Delete
+awman daemon api --raw DELETE '/v1/projects/<id>?revision=<revision>'
+```
+
+| `edit` object | Change |
+|---|---|
+| `{"edit":"rename","name":"…"}` | Rename |
+| `{"edit":"add_repo","repo":{"source":{"kind":"local","path":"/abs/path"}}}` | Add a repository (optional `slug` and `mount_scope`, `gitRoot` or `directory`, inside `repo`) |
+| `{"edit":"remove_repo","repo":"<repo id>"}` | Remove a repository (choose another primary first if it is the primary) |
+| `{"edit":"set_primary","repo":"<repo id>"}` | Change the default primary |
+| `{"edit":"set_setup_source","source":"project"}` | Change the setup source (`primaryRepo` or `project`). No setup files are copied; after switching to `project`, run `project setup` to create them |
+
+A project **needs approval** when its `project` section was changed by hand or by an agent. It stays listed but cannot run until you have reviewed the file and approved it; approval checks every repository again. A project must be approved before it can be edited.
+
+**Deleting** removes the project folder, including its settings and project-owned setup. It never deletes your repositories or [context directories](08-overlays.md#contextproject-and-repository-context-in-a-project). Deletion is refused while a `chat`, `exec prompt`, `exec workflow` or `project setup` refresh run is using the project; with a writable project folder, settings changes are refused too until that run ends. A TUI or web workspace that already listed the project may go on showing it as unavailable.
+
+If awman is killed during a run in a project, a lock record can be left behind. Deletion, and for a writable project-owned run also settings changes, then fail with an "in use" or "unreconciled" error. After making sure nothing is still running for the project, remove its records from `<home>/project-leases/<project id>/`, where `<home>` is awman's data home.
 
 ---
 
@@ -216,10 +415,11 @@ awman config set <key> <value>                # write to the file the key's scop
 awman config set <key> <value> --global       # force the global file
 awman config set <key> <value> --repo         # force this repository's file
 awman config set <key> <value> --task <name>  # a squad task's file (task-scope keys only)
-awman config unset <key> [--global|--repo|--task <name>]
+awman config set <key> <value> --project <name>  # a named project's file
+awman config unset <key> [--global|--repo|--task <name>|--project <name>]
 ```
 
-- `show` prints one row per key in a fixed order. `Source` names the layer that won: `default`, `global`, `repo`, `task`, `env` or `set`. `--task <name>` adds the task column. A `state` block at the end shows per-repository state (see [state.json](#statejson)), and a note says which runtimes are experimental.
+- `show` prints one row per key in a fixed order. `Source` names the layer that won: `default`, `global`, `project`, `repo`, `task`, `env` or `set`. `--task <name>` adds the task column. `--project <name>` reads a [named project's](#managing-projects) configuration. A `state` block at the end shows per-repository state (see [state.json](#statejson)), and a note says which runtimes are experimental.
 - `config set` picks the file by scope: a `global` key goes to the global file; a `repo` or `task` key goes to the repository file inside a Git repository and to the global file outside one. `--global`, `--repo` and `--task <name>` force a file. `--repo` outside a repository, and `--task` for a key that isn't task scope, are errors that name the files the key may live in. The command prints `wrote <path>`.
 - Values are parsed by the key's type: lists are comma-separated (`a,b,c`), maps are `k=v,k2=v2`, durations look like `500ms`, `30s`, `15m`, `2h`, and sizes look like `512MiB` or `4GiB`. A value that doesn't parse is rejected before anything is written.
 - Registry hosts and image tags are map names that may contain dots (`runtime.builtin.registries.ghcr.io`): everything after the map's prefix is one name, so `get`, `set` and `unset` address it as written. Once a named entry such as `workServers.prod` exists, `show` and `get` report the table default for each of its missing settings (source `default`).
@@ -278,6 +478,11 @@ Everything lives under one home directory:
 ```text
 $AWMAN_HOME/
   config.json                      global config
+  projects/<folder>/               named projects (under the config home)
+  context/                         context directories, including context/project/<id>/
+  project-approvals.json           which project definitions are approved
+  project-leases/<id>/             records of projects in use
+  project-instance-state/          each instance's selected project
   data/awman.db                    sessions, commands, runs and squad tasks
   data/repos/<repo-hash>/state.json
   daemon/                          Daemon log, named API key hashes, TLS material, sessions
@@ -568,6 +773,8 @@ By default awman builds the project base image from `<git_root>/Dockerfile.dev`.
 ```sh
 awman config set runtime.dockerfile docker/Dockerfile.base
 ```
+
+In a named project, the path is resolved and limited by the project's [setup source](#precedence-in-a-named-project).
 
 If the configured file doesn't exist, commands report the exact configured path rather than silently falling back to the default. `awman init` also offers to point at an existing Dockerfile interactively when no `Dockerfile.dev` is found.
 

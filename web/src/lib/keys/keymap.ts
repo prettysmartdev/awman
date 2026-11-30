@@ -342,6 +342,8 @@ function applies(binding: Binding, context: KeyContext, opts: MapOptions): boole
 export function map(event: KeyEventLike, context: KeyContext, opts: MapOptions = {}): WebAction | null {
   if (event.isComposing || event.metaKey) return null; // IME composition, OS/browser (Cmd) shortcuts
   const chord = chordOf(event);
+  // Browser print is reserved; never bind or forward Ctrl+P, including from a terminal.
+  if (chord.ctrl && !chord.alt && !chord.shift && chord.key === 'p') return null;
   // In text inputs Ctrl+A / Ctrl+D are editing keys; Alt+←/→ remain.
   const editingKey = opts.textInput && chord.ctrl && !chord.alt && (chord.key === 'a' || chord.key === 'd');
   for (const binding of BINDINGS) {

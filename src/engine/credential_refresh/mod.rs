@@ -110,11 +110,19 @@ pub(crate) fn register_container_leases(
     container: &str,
 ) -> Vec<CredentialLease> {
     if let Some(factory) = &options.lease_factory {
+        // A named-project launch's working directory and add-dirs are guest
+        // paths; register the plan's host roots too (security review M2).
         let roots = options
             .working_dir
             .iter()
             .cloned()
             .chain(options.agent_add_dirs.iter().map(|(_, p)| p.clone()))
+            .chain(
+                options
+                    .project_workspace
+                    .iter()
+                    .flat_map(|view| view.plan().host_roots()),
+            )
             .collect();
         factory.0.add_checkout_roots(roots);
     }

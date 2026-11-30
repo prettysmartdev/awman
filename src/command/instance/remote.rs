@@ -449,6 +449,13 @@ struct State {
     welcomed: bool,
     latency: Latency,
     assembler: SnapshotAssembler,
+    /// WI 0045: the engine acknowledged the project contract.
+    projects_supported: bool,
+    /// The latest project projection from the engine.
+    projects: crate::data::instance_snapshot::ProjectsProjection,
+    /// Callers waiting for a `ProjectResult`.
+    project_waiters:
+        HashMap<uuid::Uuid, std::sync::mpsc::Sender<crate::data::frontend_protocol::ProjectResult>>,
 }
 
 #[derive(Default)]
@@ -638,6 +645,81 @@ impl Drop for RemoteRun {
 // ─── The trait ──────────────────────────────────────────────────────────────
 
 impl InstanceBackend for RemoteInstanceBackend {
+    fn projects(&self) -> crate::data::instance_snapshot::ProjectsProjection {
+        self.shared.lock().projects.clone()
+    }
+
+    fn project_request(
+        &self,
+        request: crate::data::frontend_protocol::ProjectRequest,
+    ) -> crate::data::frontend_protocol::ProjectResult {
+        use crate::data::frontend_protocol::ProjectResult;
+        let request_id = uuid::Uuid::new_v4();
+        let (tx, rx) = std::sync::mpsc::channel();
+        {
+            let mut state = self.shared.lock();
+            if !state.projects_supported {
+                return ProjectResult::error(
+                    "project_unavailable",
+                    "the connected engine does not support projects; restart the daemon",
+                );
+            }
+            if let Some(loss) = &state.fatal {
+                return ProjectResult::error("project_unavailable", loss.to_string());
+            }
+            state.project_waiters.insert(request_id, tx);
+        }
+        self.shared.send(FrontendFrame::Project {
+            request_id,
+            request,
+        });
+        match rx.recv_timeout(REPLY_TIMEOUT) {
+            Ok(result) => result,
+            Err(_) => {
+                self.shared.lock().project_waiters.remove(&request_id);
+                ProjectResult::error(
+                    "project_unavailable",
+                    "the engine did not answer the project request",
+                )
+            }
+        }
+    }
+
+    fn open_project_tab(
+        &self,
+        request: super::OpenProjectTabRequest,
+    ) -> Result<OpenedTab, CommandError> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        {
+            let mut state = self.shared.lock();
+            if let Some(loss) = &state.fatal {
+                return Err(CommandError::Other(loss.to_string()));
+            }
+            if !state.projects_supported {
+                return Err(CommandError::Other(
+                    "the connected engine does not support projects; restart the daemon".into(),
+                ));
+            }
+            state.open_waiters.push_back(OpenWaiter {
+                reply: tx,
+                seed: None,
+            });
+        }
+        self.shared.send(FrontendFrame::OpenTab {
+            dir: PathBuf::new(),
+            options: OpenTabOptions {
+                startup: crate::data::frontend_protocol::StartupSpawn::Ready,
+                project: Some(crate::data::frontend_protocol::OpenTabProject {
+                    project_id: request.project_id,
+                    primary: request.primary,
+                    subdir: request.subdir,
+                }),
+                ..Default::default()
+            },
+        });
+        self.wait(rx, "open project tab")
+    }
+
     fn queue_source(
         &self,
         session: &Session,
@@ -1158,6 +1240,9 @@ struct Connection {
     snapshot: InstanceSnapshot,
     /// Frames that arrived after the snapshot during the handshake.
     early: Vec<EngineFrame>,
+    /// The engine supports the project contract and this connection
+    /// acknowledged it (WI 0045).
+    projects: bool,
 }
 
 /// Start the backend's private runtime thread; `reply` receives the backend
@@ -1232,10 +1317,12 @@ fn spawn_driver(open: RemoteOpen, reply: ConnectReply) -> Result<(), RemoteConne
                     frontend_id,
                     snapshot,
                     early,
+                    projects,
                 } = connection;
                 {
                     let mut state = shared.lock();
                     state.frontend_id = frontend_id;
+                    state.projects_supported = projects;
                     resync(&shared, &mut state, snapshot);
                     for frame in early {
                         handle_frame(&shared, &mut state, 0, frame);
@@ -1302,6 +1389,12 @@ async fn handshake(
     sender.send(&FrontendFrame::Hello(hello.clone())).await?;
     let mut frontend_id = None;
     let mut assembler = SnapshotAssembler::default();
+    // WI 0045: with a project-aware engine, acknowledge `projects` at once
+    // and use the full snapshot that answers the acknowledgement; the first
+    // (Default-only) snapshot is skipped so no named tab appears to end.
+    let mut projects = false;
+    let mut skip_snapshot = false;
+    let mut awaiting_full = false;
     loop {
         let Some((_, frame)) = receiver.next().await? else {
             return Err(FrontendStreamError::Transport(
@@ -1310,8 +1403,30 @@ async fn handshake(
         };
         match frame {
             EngineFrame::Welcome {
-                frontend_id: id, ..
-            } => frontend_id = Some(id),
+                frontend_id: id,
+                capabilities,
+                ..
+            } => {
+                frontend_id = Some(id);
+                if capabilities
+                    .iter()
+                    .any(|c| c == crate::data::frontend_protocol::PROJECTS_CAPABILITY)
+                {
+                    sender
+                        .send(&FrontendFrame::Capabilities {
+                            capabilities: vec![
+                                crate::data::frontend_protocol::PROJECTS_CAPABILITY.into()
+                            ],
+                        })
+                        .await?;
+                    projects = true;
+                    skip_snapshot = true;
+                }
+            }
+            EngineFrame::Snapshot(_) if frontend_id.is_some() && skip_snapshot => {
+                skip_snapshot = false;
+                awaiting_full = true;
+            }
             EngineFrame::Snapshot(snapshot) if frontend_id.is_some() => {
                 return Ok(Connection {
                     sender,
@@ -1319,16 +1434,23 @@ async fn handshake(
                     frontend_id: frontend_id.unwrap_or_default(),
                     snapshot,
                     early: Vec::new(),
+                    projects,
                 });
             }
             EngineFrame::SnapshotChunk { chunk, of, bytes } if frontend_id.is_some() => {
                 if let Some(snapshot) = assembler.push(chunk, of, &bytes)? {
+                    if skip_snapshot {
+                        skip_snapshot = false;
+                        awaiting_full = true;
+                        continue;
+                    }
                     return Ok(Connection {
                         sender,
                         receiver,
                         frontend_id: frontend_id.unwrap_or_default(),
                         snapshot,
                         early: Vec::new(),
+                        projects,
                     });
                 }
             }
@@ -1339,6 +1461,8 @@ async fn handshake(
                     message: format!("engine detached: {}", reason.as_str()),
                 })
             }
+            // Superseded by the full snapshot that is on its way.
+            _ if awaiting_full => {}
             other => {
                 return Err(ProtocolError::Malformed(format!(
                     "expected welcome and snapshot, got {}",
@@ -1469,6 +1593,7 @@ async fn drive(
                 let fatal = {
                     let mut state = shared.lock();
                     state.frontend_id = connection.frontend_id;
+                    state.projects_supported = connection.projects;
                     resync(&shared, &mut state, connection.snapshot);
                     for frame in connection.early {
                         handle_frame(&shared, &mut state, 0, frame);
@@ -1730,6 +1855,11 @@ fn handle_frame(shared: &Shared, state: &mut State, seq: Seq, frame: EngineFrame
             }
         }
         EngineFrame::Welcome { .. } => {}
+        EngineFrame::ProjectResult { request_id, result } => {
+            if let Some(waiter) = state.project_waiters.remove(&request_id) {
+                let _ = waiter.send(result);
+            }
+        }
         EngineFrame::Snapshot(snapshot) => resync(shared, state, snapshot),
         EngineFrame::SnapshotChunk { chunk, of, bytes } => {
             match state.assembler.push(chunk, of, &bytes) {
@@ -1894,6 +2024,7 @@ fn result_from_wire(result: &CommandResultWire) -> Result<CommandOutcome, Comman
 
 fn apply_delta(shared: &Shared, state: &mut State, delta: InstanceDelta) {
     match delta {
+        InstanceDelta::Projects(projection) => state.projects = projection,
         InstanceDelta::TabOpened(snapshot) => {
             if state.tabs.iter().any(|tab| tab.tab_id == snapshot.tab_id) {
                 return;
@@ -2022,6 +2153,7 @@ fn delta_tab(delta: &InstanceDelta) -> Option<&TabId> {
         | InstanceDelta::SquadHealth(_)
         | InstanceDelta::ActiveTabHint { .. }
         | InstanceDelta::DialogPending(_)
+        | InstanceDelta::Projects(_)
         | InstanceDelta::DialogResolved { .. } => None,
     }
 }
@@ -2271,6 +2403,7 @@ fn apply_tab_delta(address: &Path, tab: &mut RemoteTab, delta: InstanceDelta) {
         | InstanceDelta::SquadHealth(_)
         | InstanceDelta::ActiveTabHint { .. }
         | InstanceDelta::DialogPending(_)
+        | InstanceDelta::Projects(_)
         | InstanceDelta::DialogResolved { .. } => {}
     }
 }
@@ -2766,6 +2899,7 @@ fn register_tab(
 /// or the one after a reconnect (catching up on what the gap missed).
 fn resync(shared: &Shared, state: &mut State, snapshot: InstanceSnapshot) {
     set_squad_health(shared, &snapshot.squad_health);
+    state.projects = snapshot.projects.clone();
     // Tabs that ended during the gap.
     let live: HashSet<&TabId> = snapshot.tabs.iter().map(|tab| &tab.tab_id).collect();
     let mut gone = Vec::new();
@@ -3029,6 +3163,7 @@ fn frame_name(frame: &EngineFrame) -> &'static str {
     match frame {
         EngineFrame::WorkerQueue { .. } => "worker_queue",
         EngineFrame::Welcome { .. } => "welcome",
+        EngineFrame::ProjectResult { .. } => "project_result",
         EngineFrame::Snapshot(_) => "snapshot",
         EngineFrame::SnapshotChunk { .. } => "snapshot_chunk",
         EngineFrame::Delta(_) => "delta",

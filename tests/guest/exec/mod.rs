@@ -112,6 +112,24 @@ fn reattachment_shares_streams_without_killing_the_owner() {
         "{out}"
     );
 }
+/// WI 0045 backend acceptance in a builtin guest: two sibling repositories
+/// and the project-owned setup mount (reads, writes, primary cwd, read-only
+/// rejection, mounted worktree metadata, persistent setup edits and absence
+/// of parent, global and other-project files).
+#[test]
+fn two_repository_project_and_setup_mounts_are_isolated_in_the_guest() {
+    let s =
+        support::sandbox("exec::two_repository_project_and_setup_mounts_are_isolated_in_the_guest");
+    for name in ["api", "web"] {
+        awman_test_support::fixtures::RepoBuilder::new(&s, name)
+            .file("marker.txt", format!("{name}-marker\n"))
+            .file("src/lib.rs", "// source\n")
+            .init()
+            .worktree(&format!("{name}-run"), &format!("run-{name}"));
+    }
+    let out = support::scenario(&s, "project-mounts");
+    assert!(out.contains("PASS: project mounts probe builtin"), "{out}");
+}
 #[test]
 fn workspace_readonly_and_output_receipts_require_real_mounts() {
     let s = support::sandbox("exec::workspace_readonly_and_output_receipts_require_real_mounts");

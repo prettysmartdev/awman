@@ -86,7 +86,8 @@ pub fn validate(m: &Manifest) -> Result<()> {
             ],
         "all four shipping assets are required"
     );
-    for (id, platform, features) in [("linux-x64-default", "linux-x64", "default")] {
+    {
+        let (id, platform, features) = ("linux-x64-default", "linux-x64", "default");
         let b = m.builds.get(id).context("missing release CI build")?;
         ensure!(
             b.platform == platform
@@ -319,13 +320,14 @@ pub fn validate(m: &Manifest) -> Result<()> {
         m.release.sbx_smoke.len() == 1,
         "exactly one SBX readiness declaration required"
     );
-    for (id, asset, triple, host, selection) in [(
-        SBX_SMOKE_MAC,
-        "awman-macos-arm64",
-        "aarch64-apple-darwin",
-        "local",
-        "always",
-    )] {
+    {
+        let (id, asset, triple, host, selection) = (
+            SBX_SMOKE_MAC,
+            "awman-macos-arm64",
+            "aarch64-apple-darwin",
+            "local",
+            "always",
+        );
         let s = m
             .release
             .sbx_smoke

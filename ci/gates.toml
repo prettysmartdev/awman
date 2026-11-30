@@ -267,7 +267,7 @@ contracts = ["unit-awman"]
 requires = []
 paths = []
 always = true
-filter = "test(/^command::commands::exec_workflow::contract_tests::/) | test(/^command::commands::exec_workflow::factory::stuck_timeout_tests::/) | test(/^data::mount_authority::tests::/) | test(/^data::work_item_ref::tests::/) | test(/^data::config::work_items::tests::/) | test(/^engine::issue::http::url_tests::/) | test(/^command::work_item::resolver::key_tests::/) | test(/^command::work_item::draft_sync::timing_tests::/) | test(/^data::checkout_paths::tests::/) | test(/^data::workspace::tests::/) | test(/^data::workflow_definition::read_only_workspace_tests::/) | test(/^data::image_inputs::tests::/) | test(/^data::image_tags::lease_tag_tests::/) | test(/^data::worker::lease_images::tests::/) | test(/^data::execution_event::image_stale_tests::/) | test(/^data::config::work_servers::image_budget_tests::/) | test(/^engine::agent::image_freshness::failure_reason_tests::/) | test(/^engine::container::agent_argv::adapter_tests::/) | test(/^engine::container::agent_version::tests::/) | test(/^engine::agent_output::cursor_stream_json::tests::/) | test(/^engine::agent::session_seed::tests::/) | test(/^engine::sandbox::dsbx::backend::adapter_tail_tests::/) | test(/^data::agent_policy::tests::/) | test(/^data::agent_failure::tests::/) | test(/^data::automation::tests::/) | test(/^engine::agent::credential_routes::tests::/) | test(/^data::credential_update::tests::/) | test(/^data::preparation::tests::/) | test(/^data::settings_profile::tests::/) | test(/^data::ids::tests::/) | test(/^data::config::agents::automation_timeout_tests::/) | test(/^command::dispatch::catalogue::pending::tests::/) | test(/^command::dispatch::projections::optional_enum_tests::/) | test(/^command::dispatch::projections::raw_args::misplaced_flag_tests::/) | test(/^command::dispatch::outcomes::wait_failure_tests::/) | test(/^data::ready_summary::preparation_tests::/) | test(/^data::terminal::automation_frame_tests::/) | test(/^data::execution_event::automation_event_tests::/) | test(/^engine::agent::definition::native_plan_tests::/) | test(/^data::config::agent_definition::native_plan_tests::/) | test(/^command::automation::admission::tests::/) | test(/^command::automation::results::tests::/) | test(/^engine::agent::automation::osc7501::tests::/) | test(/^engine::agent::automation::observer::tests::/) | test(/^engine::agent::automation::tests::/) | test(/^command::daemon_api::capabilities::credential_enrollment_tests::/) | test(/^engine::remote::local::credential_wire_tests::/) | test(/^engine::auth::credential::protected_equality_tests::/) | test(/^frontend::render_helpers::tests::/) | test(/^engine::worker::terminal_relay::tests::/) | test(/^data::templates::tests::/) | test(/^engine::agent::sbx_contract::tests::/) | test(/^engine::agent::definition::sbx_tests::/) | test(/^engine::agent::first_party::sbx_matrix_tests::/) | test(/^engine::error::sbx_error_tests::/) | test(/^engine::sandbox::dsbx::cli::argv_tests::/) | test(/^engine::sandbox::dsbx::session_config::tests::/) | test(/^engine::sandbox::dsbx::auth::tests::/) | test(/^engine::sandbox::dsbx::ready::tests::/) | test(/^engine::terminal_hub::mirror::replay_tests::/) | test(/^engine::terminal_hub::subscription::history_tests::/) | test(/^data::terminal::history_frame_tests::/) | test(/^command::terminals::replay::replay_feed_tests::/) | test(/^data::fs::task_store::run_phase_tests::/) | test(/^frontend::tui::render::squad::phase_tests::/) | test(/^data::fs::run_workflow::tests::/) | test(/^data::dynamic_workflow_assets::image_recipe_prompt_tests::/)"
+filter = "test(/^command::commands::exec_workflow::contract_tests::/) | test(/^command::commands::exec_workflow::factory::stuck_timeout_tests::/) | test(/^data::mount_authority::tests::/) | test(/^data::work_item_ref::tests::/) | test(/^data::config::work_items::tests::/) | test(/^engine::issue::http::url_tests::/) | test(/^command::work_item::resolver::key_tests::/) | test(/^command::work_item::draft_sync::timing_tests::/) | test(/^data::checkout_paths::tests::/) | test(/^data::workspace::tests::/) | test(/^data::workflow_definition::read_only_workspace_tests::/) | test(/^data::image_inputs::tests::/) | test(/^data::image_tags::lease_tag_tests::/) | test(/^data::worker::lease_images::tests::/) | test(/^data::execution_event::image_stale_tests::/) | test(/^data::config::work_servers::image_budget_tests::/) | test(/^engine::agent::image_freshness::failure_reason_tests::/) | test(/^engine::container::agent_argv::adapter_tests::/) | test(/^engine::container::agent_version::tests::/) | test(/^engine::agent_output::cursor_stream_json::tests::/) | test(/^engine::agent::session_seed::tests::/) | test(/^engine::sandbox::dsbx::backend::adapter_tail_tests::/) | test(/^data::agent_policy::tests::/) | test(/^data::agent_failure::tests::/) | test(/^data::automation::tests::/) | test(/^engine::agent::credential_routes::tests::/) | test(/^data::credential_update::tests::/) | test(/^data::preparation::tests::/) | test(/^data::settings_profile::tests::/) | test(/^data::ids::tests::/) | test(/^data::config::agents::automation_timeout_tests::/) | test(/^command::dispatch::catalogue::pending::tests::/) | test(/^command::dispatch::projections::optional_enum_tests::/) | test(/^command::dispatch::projections::raw_args::misplaced_flag_tests::/) | test(/^command::dispatch::outcomes::wait_failure_tests::/) | test(/^data::ready_summary::preparation_tests::/) | test(/^data::terminal::automation_frame_tests::/) | test(/^data::execution_event::automation_event_tests::/) | test(/^engine::agent::definition::native_plan_tests::/) | test(/^data::config::agent_definition::native_plan_tests::/) | test(/^command::automation::admission::tests::/) | test(/^command::automation::results::tests::/) | test(/^engine::agent::automation::osc7501::tests::/) | test(/^engine::agent::automation::observer::tests::/) | test(/^engine::agent::automation::tests::/) | test(/^command::daemon_api::capabilities::credential_enrollment_tests::/) | test(/^engine::remote::local::credential_wire_tests::/) | test(/^engine::auth::credential::protected_equality_tests::/) | test(/^frontend::render_helpers::tests::/) | test(/^engine::worker::terminal_relay::tests::/) | test(/^data::templates::tests::/) | test(/^engine::agent::sbx_contract::tests::/) | test(/^engine::agent::definition::sbx_tests::/) | test(/^engine::agent::first_party::sbx_matrix_tests::/) | test(/^engine::error::sbx_error_tests::/) | test(/^engine::sandbox::dsbx::cli::argv_tests::/) | test(/^engine::sandbox::dsbx::session_config::tests::/) | test(/^engine::sandbox::dsbx::auth::tests::/) | test(/^engine::sandbox::dsbx::ready::tests::/) | test(/^engine::terminal_hub::mirror::replay_tests::/) | test(/^engine::terminal_hub::subscription::history_tests::/) | test(/^data::terminal::history_frame_tests::/) | test(/^command::terminals::replay::replay_feed_tests::/) | test(/^data::fs::task_store::run_phase_tests::/) | test(/^frontend::tui::render::squad::phase_tests::/) | test(/^data::fs::run_workflow::tests::/) | test(/^data::dynamic_workflow_assets::image_recipe_prompt_tests::/) | test(/^data::project::tests::/) | test(/^data::config::overlays::project_context_scope_tests::/) | test(/^engine::context_prompt::project_prompt_tests::/) | test(/^engine::sandbox::naming::project_identity_tests::/) | test(/^data::templates::audit_prompts::project_audit_prompt_tests::/) | test(/^frontend::tui::keymap::project_key_tests::/) | test(/^frontend::tui::dialogs::project_wizard::tests::/) | test(/^frontend::tui::render::projects::viewport_tests::/)"
 
 # Includes frontend::cli::wait_failure_tests and container::io_bridge::inactivity_tests.
 # WI 0070 native plan: also command::commands::launch_policy::agent_policy_tests,
@@ -284,7 +284,7 @@ contracts = ["component-core-internals"]
 requires = []
 paths = []
 always = true
-filter = "not (test(/^command::commands::exec_workflow::contract_tests::/) | test(/^command::commands::exec_workflow::factory::stuck_timeout_tests::/) | test(/^data::mount_authority::tests::/) | test(/^data::work_item_ref::tests::/) | test(/^data::config::work_items::tests::/) | test(/^engine::issue::http::url_tests::/) | test(/^command::work_item::resolver::key_tests::/) | test(/^command::work_item::draft_sync::timing_tests::/) | test(/^data::checkout_paths::tests::/) | test(/^data::workspace::tests::/) | test(/^data::workflow_definition::read_only_workspace_tests::/) | test(/^data::image_inputs::tests::/) | test(/^data::image_tags::lease_tag_tests::/) | test(/^data::worker::lease_images::tests::/) | test(/^data::execution_event::image_stale_tests::/) | test(/^data::config::work_servers::image_budget_tests::/) | test(/^engine::agent::image_freshness::failure_reason_tests::/) | test(/^engine::container::agent_argv::adapter_tests::/) | test(/^engine::container::agent_version::tests::/) | test(/^engine::agent_output::cursor_stream_json::tests::/) | test(/^engine::agent::session_seed::tests::/) | test(/^engine::sandbox::dsbx::backend::adapter_tail_tests::/) | test(/^data::agent_policy::tests::/) | test(/^data::agent_failure::tests::/) | test(/^data::automation::tests::/) | test(/^engine::agent::credential_routes::tests::/) | test(/^data::credential_update::tests::/) | test(/^data::preparation::tests::/) | test(/^data::settings_profile::tests::/) | test(/^data::ids::tests::/) | test(/^data::config::agents::automation_timeout_tests::/) | test(/^command::dispatch::catalogue::pending::tests::/) | test(/^command::dispatch::projections::optional_enum_tests::/) | test(/^command::dispatch::projections::raw_args::misplaced_flag_tests::/) | test(/^command::dispatch::outcomes::wait_failure_tests::/) | test(/^data::ready_summary::preparation_tests::/) | test(/^data::terminal::automation_frame_tests::/) | test(/^data::execution_event::automation_event_tests::/) | test(/^engine::agent::definition::native_plan_tests::/) | test(/^data::config::agent_definition::native_plan_tests::/) | test(/^command::automation::admission::tests::/) | test(/^command::automation::results::tests::/) | test(/^engine::agent::automation::osc7501::tests::/) | test(/^engine::agent::automation::observer::tests::/) | test(/^engine::agent::automation::tests::/) | test(/^command::daemon_api::capabilities::credential_enrollment_tests::/) | test(/^engine::remote::local::credential_wire_tests::/) | test(/^engine::auth::credential::protected_equality_tests::/) | test(/^frontend::render_helpers::tests::/) | test(/^engine::worker::terminal_relay::tests::/) | test(/^data::templates::tests::/) | test(/^engine::agent::sbx_contract::tests::/) | test(/^engine::agent::definition::sbx_tests::/) | test(/^engine::agent::first_party::sbx_matrix_tests::/) | test(/^engine::error::sbx_error_tests::/) | test(/^engine::sandbox::dsbx::cli::argv_tests::/) | test(/^engine::sandbox::dsbx::session_config::tests::/) | test(/^engine::sandbox::dsbx::auth::tests::/) | test(/^engine::sandbox::dsbx::ready::tests::/) | test(/^command::worker::terminal::tests::/) | test(/^engine::terminal_hub::mirror::replay_tests::/) | test(/^engine::terminal_hub::subscription::history_tests::/) | test(/^data::terminal::history_frame_tests::/) | test(/^command::terminals::replay::replay_feed_tests::/) | test(/^data::fs::task_store::run_phase_tests::/) | test(/^frontend::tui::render::squad::phase_tests::/) | test(/^data::fs::run_workflow::tests::/) | test(/^data::dynamic_workflow_assets::image_recipe_prompt_tests::/))"
+filter = "not (test(/^command::commands::exec_workflow::contract_tests::/) | test(/^command::commands::exec_workflow::factory::stuck_timeout_tests::/) | test(/^data::mount_authority::tests::/) | test(/^data::work_item_ref::tests::/) | test(/^data::config::work_items::tests::/) | test(/^engine::issue::http::url_tests::/) | test(/^command::work_item::resolver::key_tests::/) | test(/^command::work_item::draft_sync::timing_tests::/) | test(/^data::checkout_paths::tests::/) | test(/^data::workspace::tests::/) | test(/^data::workflow_definition::read_only_workspace_tests::/) | test(/^data::image_inputs::tests::/) | test(/^data::image_tags::lease_tag_tests::/) | test(/^data::worker::lease_images::tests::/) | test(/^data::execution_event::image_stale_tests::/) | test(/^data::config::work_servers::image_budget_tests::/) | test(/^engine::agent::image_freshness::failure_reason_tests::/) | test(/^engine::container::agent_argv::adapter_tests::/) | test(/^engine::container::agent_version::tests::/) | test(/^engine::agent_output::cursor_stream_json::tests::/) | test(/^engine::agent::session_seed::tests::/) | test(/^engine::sandbox::dsbx::backend::adapter_tail_tests::/) | test(/^data::agent_policy::tests::/) | test(/^data::agent_failure::tests::/) | test(/^data::automation::tests::/) | test(/^engine::agent::credential_routes::tests::/) | test(/^data::credential_update::tests::/) | test(/^data::preparation::tests::/) | test(/^data::settings_profile::tests::/) | test(/^data::ids::tests::/) | test(/^data::config::agents::automation_timeout_tests::/) | test(/^command::dispatch::catalogue::pending::tests::/) | test(/^command::dispatch::projections::optional_enum_tests::/) | test(/^command::dispatch::projections::raw_args::misplaced_flag_tests::/) | test(/^command::dispatch::outcomes::wait_failure_tests::/) | test(/^data::ready_summary::preparation_tests::/) | test(/^data::terminal::automation_frame_tests::/) | test(/^data::execution_event::automation_event_tests::/) | test(/^engine::agent::definition::native_plan_tests::/) | test(/^data::config::agent_definition::native_plan_tests::/) | test(/^command::automation::admission::tests::/) | test(/^command::automation::results::tests::/) | test(/^engine::agent::automation::osc7501::tests::/) | test(/^engine::agent::automation::observer::tests::/) | test(/^engine::agent::automation::tests::/) | test(/^command::daemon_api::capabilities::credential_enrollment_tests::/) | test(/^engine::remote::local::credential_wire_tests::/) | test(/^engine::auth::credential::protected_equality_tests::/) | test(/^frontend::render_helpers::tests::/) | test(/^engine::worker::terminal_relay::tests::/) | test(/^data::templates::tests::/) | test(/^engine::agent::sbx_contract::tests::/) | test(/^engine::agent::definition::sbx_tests::/) | test(/^engine::agent::first_party::sbx_matrix_tests::/) | test(/^engine::error::sbx_error_tests::/) | test(/^engine::sandbox::dsbx::cli::argv_tests::/) | test(/^engine::sandbox::dsbx::session_config::tests::/) | test(/^engine::sandbox::dsbx::auth::tests::/) | test(/^engine::sandbox::dsbx::ready::tests::/) | test(/^command::worker::terminal::tests::/) | test(/^engine::terminal_hub::mirror::replay_tests::/) | test(/^engine::terminal_hub::subscription::history_tests::/) | test(/^data::terminal::history_frame_tests::/) | test(/^command::terminals::replay::replay_feed_tests::/) | test(/^data::fs::task_store::run_phase_tests::/) | test(/^frontend::tui::render::squad::phase_tests::/) | test(/^data::fs::run_workflow::tests::/) | test(/^data::dynamic_workflow_assets::image_recipe_prompt_tests::/) | test(/^data::project::tests::/) | test(/^data::config::overlays::project_context_scope_tests::/) | test(/^engine::context_prompt::project_prompt_tests::/) | test(/^engine::sandbox::naming::project_identity_tests::/) | test(/^data::templates::audit_prompts::project_audit_prompt_tests::/) | test(/^frontend::tui::keymap::project_key_tests::/) | test(/^frontend::tui::dialogs::project_wizard::tests::/) | test(/^frontend::tui::render::projects::viewport_tests::/))"
 
 [suites.unit-wsp]
 tier = "unit"
@@ -349,6 +349,9 @@ requires = []
 paths = []
 always = true
 
+# WI 0045 project contracts are selected by their domain's first segment
+# (data|engine|command|daemon|security ::project::); cross-branch journeys are
+# command::project::journeys and security::project::setup_mount.
 # Includes data::automation_store: shared SQLite reservation/CAS/dedup, immutable
 # results and bounded lifecycle recovery (WI 0070 Part A).
 [suites.component-data]
@@ -358,7 +361,7 @@ package = "awman-cli"
 target = "test:component"
 contracts = ["component-data"]
 requires = []
-paths = ["tests/component/data/**", "src/data/**", "web/test/lib/fixtures/terminal-frames.json"]
+paths = ["tests/component/data/**", "src/data/**", "web/test/lib/fixtures/terminal-frames.json", "tests/component/data/project/**"]
 filter = "test(/^data::/) - test(/^data::agent_profiles::/)"
 
 # Includes engine::terminal: deferred EOF/drain, reconnect, replacement fences
@@ -370,7 +373,7 @@ package = "awman-cli"
 target = "test:component"
 contracts = ["component-engine"]
 requires = []
-paths = ["tests/component/engine/**", "src/engine/**", "src/data/terminal.rs", "src/command/terminals/**", "web/test/lib/fixtures/terminal-frames.json", "src/frontend/api/terminals.rs", "src/data/fs/squad_paths/**", "src/command/commands/squad/evaluation/**", "src/command/commands/squad/evaluation.rs", "src/command/commands/workflow_preflight.rs"]
+paths = ["tests/component/engine/**", "src/engine/**", "src/data/terminal.rs", "src/command/terminals/**", "web/test/lib/fixtures/terminal-frames.json", "src/frontend/api/terminals.rs", "src/data/fs/squad_paths/**", "src/command/commands/squad/evaluation/**", "src/command/commands/squad/evaluation.rs", "src/command/commands/workflow_preflight.rs", "src/data/project/**", "src/command/project/**"]
 filter = "test(/^engine::/)"
 
 # Includes command::{misplaced_flags,wait_failures,agent_version_policy}; the
@@ -382,7 +385,7 @@ package = "awman-cli"
 target = "test:component"
 contracts = ["component-command"]
 requires = []
-paths = ["tests/component/command/**", "src/command/**", "src/data/credential_update.rs", "src/data/automation_store/credentials*", "src/engine/credential_refresh/**", "src/engine/agent/credential_routes.rs"]
+paths = ["tests/component/command/**", "src/command/**", "src/data/credential_update.rs", "src/data/automation_store/credentials*", "src/engine/credential_refresh/**", "src/engine/agent/credential_routes.rs", "src/data/project/**", "src/data/session.rs", "src/data/workflow_definition.rs", "src/data/workflow_cleanup.rs", "src/data/config/**", "src/engine/init/**", "src/engine/remote/**", "src/engine/context_prompt.rs", "src/engine/container/**", "src/engine/agent/**", "src/engine/image_prep/**", "src/assets/dynamic/workflow-usage.md", "src/data/templates/audit_prompts.rs"]
 filter = "test(/^command::/) - test(/^command::settings_profiles::/) - test(/^command::native_resume::/) - test(/^command::builtin::/) - test(/^command::daemon::/) - test(/^command::differential::/) - test(/^command::models::/) - test(/^command::edit_artifacts::/)"
 
 [suites.component-command-edit-artifacts]
@@ -447,7 +450,7 @@ package = "awman-cli"
 target = "test:component"
 contracts = ["component-daemon"]
 requires = []
-paths = ["tests/component/daemon/**", "src/engine/daemon/**", "src/command/daemon/**", "src/frontend/daemon/**", "src/command/context/**", "src/command/daemon_api/**", "src/frontend/api/**", "src/data/context/**", "src/engine/workflow/context_files.rs"]
+paths = ["tests/component/daemon/**", "src/engine/daemon/**", "src/command/daemon/**", "src/frontend/daemon/**", "src/command/context/**", "src/command/daemon_api/**", "src/frontend/api/**", "src/data/context/**", "src/engine/workflow/context_files.rs", "src/command/project/**", "src/data/project/**", "src/data/worker/**", "src/command/worker/project.rs"]
 filter = "test(/^daemon::/)"
 
 [suites.component-squad]
@@ -487,7 +490,7 @@ package = "awman-cli"
 target = "test:component"
 contracts = ["component-security"]
 requires = []
-paths = ["tests/component/security/**", "src/command/**"]
+paths = ["tests/component/security/**", "src/command/**", "src/data/project/**", "src/data/mount_authority.rs", "src/engine/container/**", "src/engine/overlay/**", "src/engine/sandbox/**"]
 filter = "test(/^security::/)"
 
 [suites.component-tools]
@@ -535,6 +538,11 @@ paths = []
 filter = "test(/^parity::differential::/)"
 always = true
 
+# WI 0045 backend acceptance (two sibling repositories plus the project setup
+# mount): docker::project:: here, apple::a_two_repository_project_* in
+# boundary-apple, exec::two_repository_project_* in guest-exec (shared proof:
+# tests/boundary/support/project_mounts.rs). The refusal of a runtime without
+# the capability is sbx::a_named_project_is_refused_* in boundary-sbx.
 [suites.boundary-docker]
 tier = "boundary"
 kind = "nextest"
@@ -542,7 +550,7 @@ package = "awman-cli"
 target = "test:boundary"
 contracts = ["boundary-docker"]
 requires = ["docker"]
-paths = ["src/engine/**", "tests/boundary/**"]
+paths = ["src/engine/**", "tests/boundary/**", "src/command/project/**", "src/data/project/**"]
 filter = "test(/^docker::/)"
 group = "docker"
 
@@ -575,7 +583,7 @@ package = "awman-cli"
 target = "test:boundary"
 contracts = ["boundary-apple"]
 requires = ["apple-containers", "guest-fixtures"]
-paths = ["src/engine/**", "tests/boundary/**"]
+paths = ["src/engine/**", "tests/boundary/**", "src/command/project/**", "src/data/project/**"]
 filter = "test(/^apple::/)"
 group = "apple"
 
@@ -587,7 +595,7 @@ package = "awman-cli"
 target = "test:boundary"
 contracts = ["boundary-sbx"]
 requires = ["docker-sbx", "sbx-test-identity", "public-network"]
-paths = ["src/engine/**", "templates/sbx-v3/**", "tests/boundary/**"]
+paths = ["src/engine/**", "templates/sbx-v3/**", "tests/boundary/**", "src/command/project/**", "src/data/project/**"]
 filter = "test(/^sbx::/)"
 budget_seconds = 1800
 serial = true
@@ -635,7 +643,7 @@ package = "awman-cli"
 target = "test:guest"
 contracts = ["guest-exec"]
 requires = []
-paths = ["src/engine/**", "tests/guest/**"]
+paths = ["src/engine/**", "tests/guest/**", "src/command/project/**", "src/data/project/**", "tests/drivers/**", "tests/boundary/support/project_mounts.rs"]
 filter = "test(/^exec::/)"
 group = "vm"
 

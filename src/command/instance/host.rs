@@ -76,6 +76,8 @@ use super::{
 
 /// How often the host pumps every tab relay and advances lifecycle timers.
 pub const PUMP_INTERVAL: Duration = Duration::from_millis(50);
+/// How often an instance with project-aware frontends rediscovers projects.
+const PROJECT_REFRESH_INTERVAL: Duration = Duration::from_secs(2);
 
 /// Answered dialog ids remembered per instance, so a late answer gets
 /// `AlreadyAnswered { by }` rather than `not found`.
@@ -284,6 +286,9 @@ struct FrontendRecord {
     outbound: Option<tokio::sync::mpsc::Sender<EngineFrame>>,
     /// The frontend's agent-window size (D8).
     term_size: TermSize,
+    /// Acknowledged the `projects` capability (WI 0045). Until then the
+    /// frontend sees a Default-only instance.
+    projects: bool,
 }
 
 #[derive(Default)]
@@ -319,6 +324,10 @@ struct InstanceState {
     agents_context: Option<AgentsTuiContext>,
     active_tab_hint: Option<TabId>,
     notices: Vec<String>,
+    /// Revision of the last broadcast project projection.
+    projects_sent: Option<u64>,
+    /// When projects were last rediscovered.
+    projects_refreshed: Option<Instant>,
 }
 
 impl InstanceState {
@@ -349,14 +358,32 @@ impl InstanceState {
     /// whose queue is full or closed misses it; its socket adapter closes
     /// and reports the disconnect.
     fn broadcast(&self, frame: &EngineFrame, except: Option<&FrontendId>) {
+        let hidden = self.hidden_from_legacy(frame);
         for record in &self.frontends {
-            if Some(&record.summary.frontend_id) == except {
+            if Some(&record.summary.frontend_id) == except || (hidden && !record.projects) {
                 continue;
             }
             if let Some(outbound) = &record.outbound {
                 let _ = outbound.try_send(frame.clone());
             }
         }
+    }
+
+    /// Whether a frame must not reach a frontend without project support:
+    /// project deltas/results and anything about a named-project tab.
+    fn hidden_from_legacy(&self, frame: &EngineFrame) -> bool {
+        match frame {
+            EngineFrame::Delta(InstanceDelta::Projects(_)) | EngineFrame::ProjectResult { .. } => {
+                true
+            }
+            frame => frame
+                .tab_id()
+                .is_some_and(|tab| self.tab(tab).is_some_and(|t| t.project_id().is_some())),
+        }
+    }
+
+    fn frontend_supports_projects(&self, id: &FrontendId) -> bool {
+        self.frontend(id).is_some_and(|f| f.projects)
     }
 
     fn send_to(&self, id: &FrontendId, frame: EngineFrame) {
@@ -612,6 +639,8 @@ impl EngineInstanceHost {
                 agents_context: None,
                 active_tab_hint: None,
                 notices: Vec::new(),
+                projects_sent: None,
+                projects_refreshed: None,
             }),
         });
         self.instances
@@ -697,7 +726,63 @@ impl EngineInstanceHost {
             squad_health,
             pending_dialogs: state.pending.clone(),
             running_jobs: state.running_jobs(),
+            projects: Self::projects_of(state),
         }
+    }
+
+    /// The instance's project projection; attention = pending dialogs plus
+    /// stuck state per tab.
+    fn projects_of(state: &InstanceState) -> crate::data::instance_snapshot::ProjectsProjection {
+        let Some(instance) = state.instance.as_ref() else {
+            return Default::default();
+        };
+        let attention = |tab: &TabId| {
+            let dialogs = state.pending.iter().filter(|p| &p.tab_id == tab).count() as u32;
+            let stuck = state.tab(tab).is_some_and(|t| t.snapshot().stuck) as u32;
+            dialogs + stuck
+        };
+        instance.projects_projection(&attention)
+    }
+
+    /// What a frontend without project support may see: Default tabs only,
+    /// no project state. Named-project tabs are never relabelled Default.
+    fn legacy_snapshot(mut snapshot: InstanceSnapshot) -> InstanceSnapshot {
+        let named: Vec<TabId> = snapshot
+            .tabs
+            .iter()
+            .filter(|t| t.project_id.is_some())
+            .map(|t| t.tab_id.clone())
+            .collect();
+        snapshot.tabs.retain(|t| t.project_id.is_none());
+        snapshot
+            .pending_dialogs
+            .retain(|p| !named.contains(&p.tab_id));
+        if snapshot
+            .active_tab_hint
+            .as_ref()
+            .is_some_and(|t| named.contains(t))
+        {
+            snapshot.active_tab_hint = None;
+        }
+        snapshot.projects = crate::data::instance_snapshot::ProjectsProjection::default();
+        snapshot
+    }
+
+    /// Broadcast the project projection to project-aware frontends when it
+    /// changed (tabs opened/closed, selection, edits, discovery).
+    fn broadcast_projects(state: &mut InstanceState) {
+        if !state.frontends.iter().any(|f| f.projects) {
+            return;
+        }
+        let projection = Self::projects_of(state);
+        if state.projects_sent == Some(projection.revision) {
+            return;
+        }
+        state.projects_sent = Some(projection.revision);
+        state.broadcast(
+            &EngineFrame::Delta(InstanceDelta::Projects(projection)),
+            None,
+        );
     }
 
     /// Give every tab of a TUI instance the `agents` context (tab numbers,
@@ -1041,6 +1126,24 @@ impl EngineInstanceHost {
         outbound: tokio::sync::mpsc::Sender<EngineFrame>,
         authority: Option<GrantWatch>,
     ) -> Result<FrontendSession, AttachRefusal> {
+        self.attach_frontend_for(id, hello, outbound, authority, false)
+            .await
+    }
+
+    /// [`Self::attach_frontend_as`] that also records whether the caller
+    /// authenticated with an API key. An API-key frontend never gets the
+    /// local owner's project authority (WI 0045): a primary it starts has no
+    /// project launch roots, so binding, opening, approving and deleting
+    /// projects are refused, and its project frames and project tab opens
+    /// are refused even on an instance an owner started.
+    pub async fn attach_frontend_for(
+        &self,
+        id: InstanceId,
+        hello: Hello,
+        outbound: tokio::sync::mpsc::Sender<EngineFrame>,
+        authority: Option<GrantWatch>,
+        api_key: bool,
+    ) -> Result<FrontendSession, AttachRefusal> {
         let hosted = self.find(&id).ok_or(AttachRefusal::NotFound)?;
         let authority = authority.as_ref();
         let admitted = {
@@ -1063,7 +1166,7 @@ impl EngineInstanceHost {
                 self.end_unwelcomed(&hosted, QuitReason::NeverAttached);
                 return Err(AttachRefusal::GrantEnded(reason));
             }
-            match self.start_instance(&hosted, &hello).await {
+            match self.start_instance(&hosted, &hello, api_key).await {
                 Ok(outbox) => self.dispatch_presenter_events(&id, outbox),
                 Err(error) => {
                     self.end_unwelcomed(&hosted, QuitReason::NeverAttached);
@@ -1098,6 +1201,7 @@ impl EngineInstanceHost {
             frontend_id,
             instance_id: id,
             role,
+            api_key,
             done: false,
         })
     }
@@ -1187,6 +1291,7 @@ impl EngineInstanceHost {
                     summary,
                     outbound: Some(outbound.clone()),
                     term_size: hello.term_size,
+                    projects: false,
                 });
             }
         }
@@ -1201,9 +1306,19 @@ impl EngineInstanceHost {
                 protocol: FRONTEND_SUBPROTOCOL.to_string(),
                 build: self.build.clone(),
                 role,
+                capabilities: crate::data::frontend_protocol::ENGINE_FRONTEND_CAPABILITIES
+                    .iter()
+                    .map(|c| c.to_string())
+                    .collect(),
             },
         );
+        // Until the frontend acknowledges `projects`, it sees Default only.
         let snapshot = Self::snapshot_of(hosted, state);
+        let snapshot = if state.frontend_supports_projects(&frontend_id) {
+            snapshot
+        } else {
+            Self::legacy_snapshot(snapshot)
+        };
         match chunk_snapshot(&snapshot) {
             Ok(frames) => {
                 for frame in frames {
@@ -1237,6 +1352,7 @@ impl EngineInstanceHost {
         &self,
         hosted: &Arc<HostedInstance>,
         hello: &Hello,
+        api_key: bool,
     ) -> Result<Outbox, CommandError> {
         let (env, stale, roots) = if hello.kind == FrontendKindWire::Web {
             let contexts = self.launch_contexts();
@@ -1285,6 +1401,15 @@ impl EngineInstanceHost {
         let size = (hello.term_size.cols, hello.term_size.rows);
         let mut state = hosted.state();
         state.env = Some(env);
+        // A web primary may bind and open only directories inside its
+        // launch contexts (WI 0045 §11.2).
+        if hello.kind == FrontendKindWire::Web {
+            instance.set_project_launch_roots(Some(roots.clone()));
+        } else if api_key {
+            // An API key is not the local owner: no directory is a project
+            // launch root for it, so every binding is refused.
+            instance.set_project_launch_roots(Some(Vec::new()));
+        }
         state.context_roots = roots;
         state.notices = notices;
         if stale {
@@ -1448,42 +1573,61 @@ impl EngineInstanceHost {
                 web_context,
             )
         };
-        let dir = if let Some((roots, cwd)) = web_context {
-            if let Some(lease_id) = options.lease_id.as_deref() {
-                // The instance's own worker prepared this path for this exact
-                // lease. A browser cannot use the lease field to name any
-                // other directory outside its launch context.
-                let prepared = instance
-                    .prepared_lease_run(lease_id)
-                    .is_some_and(|run| run.cwd == dir);
-                if !prepared
-                    || options.startup != crate::data::frontend_protocol::StartupSpawn::None
-                {
-                    return Err(HostError::DirOutsideContext);
-                }
-                dir
-            } else {
-                super::launch_contexts::LaunchContextRegistry::resolve_dir(&roots, &cwd, &dir)
-                    .map_err(|_| HostError::DirOutsideContext)?
-            }
-        } else {
-            dir
-        };
         let kind = options.kind.clone();
-        let opened = if kind == TabKindWire::Squad {
-            let session = instance
-                .open_squad_session()
-                .map_err(|e| CommandError::Other(e.to_string()))?;
-            instance.opened(session, false, size)
-        } else {
-            instance.open_tab_with_startup(
-                OpenTabRequest {
-                    dir,
-                    options: SessionOpenOptions::default(),
+        let opened = if let Some(project) = options.project.clone() {
+            // WI 0045: the binding decides the directory; `dir` is ignored.
+            let supports = from.is_none_or(|f| hosted.state().frontend_supports_projects(f));
+            if !supports || kind == TabKindWire::Squad {
+                return Err(HostError::Command(CommandError::Other(
+                    "project tabs need a frontend that acknowledged the projects capability".into(),
+                )));
+            }
+            instance.open_project_tab(
+                super::OpenProjectTabRequest {
+                    project_id: project.project_id,
+                    primary: project.primary,
+                    subdir: project.subdir,
                     pty_size: size,
                 },
                 options.startup != crate::data::frontend_protocol::StartupSpawn::None,
             )?
+        } else {
+            let dir = if let Some((roots, cwd)) = web_context {
+                if let Some(lease_id) = options.lease_id.as_deref() {
+                    // The instance's own worker prepared this path for this exact
+                    // lease. A browser cannot use the lease field to name any
+                    // other directory outside its launch context.
+                    let prepared = instance
+                        .prepared_lease_run(lease_id)
+                        .is_some_and(|run| run.cwd == dir);
+                    if !prepared
+                        || options.startup != crate::data::frontend_protocol::StartupSpawn::None
+                    {
+                        return Err(HostError::DirOutsideContext);
+                    }
+                    dir
+                } else {
+                    super::launch_contexts::LaunchContextRegistry::resolve_dir(&roots, &cwd, &dir)
+                        .map_err(|_| HostError::DirOutsideContext)?
+                }
+            } else {
+                dir
+            };
+            if kind == TabKindWire::Squad {
+                let session = instance
+                    .open_squad_session()
+                    .map_err(|e| CommandError::Other(e.to_string()))?;
+                instance.opened(session, false, size)
+            } else {
+                instance.open_tab_with_startup(
+                    OpenTabRequest {
+                        dir,
+                        options: SessionOpenOptions::default(),
+                        pty_size: size,
+                    },
+                    options.startup != crate::data::frontend_protocol::StartupSpawn::None,
+                )?
+            }
         };
         let session_id = opened.session.id();
         let mut state = hosted.state();
@@ -1496,6 +1640,10 @@ impl EngineInstanceHost {
         }
         let mut outbox = Outbox::default();
         self.apply_events(&hosted, &mut state, events, &mut outbox);
+        if options.project.is_none() {
+            instance.record_default_tab(session_id);
+        }
+        Self::broadcast_projects(&mut state);
         drop(state);
         self.dispatch_presenter_events(id, outbox);
         Ok(tab_id)
@@ -1513,15 +1661,18 @@ impl EngineInstanceHost {
             .iter()
             .position(|t| t.tab_id() == tab_id)
             .ok_or(HostError::UnknownTab)?;
-        let mut relay = state.tabs.remove(idx);
-        instance.close_tab(&relay.session_id());
-        let mut events = relay.close();
+        // The relay stays listed while its closing frames go out, so frames
+        // about a named-project tab still skip legacy frontends.
+        instance.close_tab(&state.tabs[idx].session_id());
+        let mut events = state.tabs[idx].close();
         events.push(InstanceEvent::TabClosed {
             tab_id: tab_id.clone(),
         });
         self.resolve_tab_dialogs(&mut state, tab_id);
-        drop(relay);
         self.apply_events(&hosted, &mut state, events, &mut outbox);
+        let relay = state.tabs.remove(idx);
+        drop(relay);
+        Self::broadcast_projects(&mut state);
         let remaining = state.tabs.len();
         if let LifecycleAction::Quit(reason) = state.lifecycle.tab_closed(remaining) {
             self.end_locked(&hosted, &mut state, reason, &mut outbox);
@@ -1705,6 +1856,16 @@ impl EngineInstanceHost {
                     events.extend(Self::squad_health_change(&mut state, &instance));
                     Self::refresh_agents_context(&mut state);
                     self.apply_events(&hosted, &mut state, events, &mut outbox);
+                    // Pick up projects created or edited elsewhere.
+                    if state.frontends.iter().any(|f| f.projects)
+                        && state
+                            .projects_refreshed
+                            .is_none_or(|at| now.duration_since(at) >= PROJECT_REFRESH_INTERVAL)
+                    {
+                        state.projects_refreshed = Some(now);
+                        instance.refresh_projects();
+                        Self::broadcast_projects(&mut state);
+                    }
                 }
             }
             self.dispatch_presenter_events(&hosted.id, outbox);
@@ -2237,6 +2398,8 @@ pub struct FrontendSession {
     pub frontend_id: FrontendId,
     pub instance_id: InstanceId,
     pub role: FrontendRole,
+    /// Authenticated with an API key: never the local owner for projects.
+    api_key: bool,
     done: bool,
 }
 
@@ -2293,6 +2456,27 @@ impl FrontendSession {
         };
         let id = &self.instance_id;
         let me = &self.frontend_id;
+        // WI 0045: no observer (native or web) and no API-key frontend may
+        // open project tabs.
+        if (self.role == FrontendRole::Secondary || self.api_key)
+            && matches!(&frame, FrontendFrame::OpenTab { options, .. } if options.project.is_some())
+        {
+            if let Some(hosted) = host.find(id) {
+                hosted.state().send_to(
+                    me,
+                    EngineFrame::Notice {
+                        level: MessageLevel::Error,
+                        text: if self.role == FrontendRole::Secondary {
+                            crate::command::project::ops::ProjectOpError::observer().message
+                        } else {
+                            crate::command::project::ops::ProjectOpError::api_key_forbidden()
+                                .message
+                        },
+                    },
+                );
+            }
+            return Ok(());
+        }
         // A web secondary inherits the instance but cannot perform the
         // primary's close/quit actions. Native frontend behavior is unchanged.
         if self.role == FrontendRole::Secondary
@@ -2503,6 +2687,88 @@ impl FrontendSession {
                             outcome,
                         },
                     );
+                }
+            }
+            FrontendFrame::Capabilities { capabilities } => {
+                // WI 0045: a frontend opts in to the project contract. It
+                // then receives the hidden named-project tabs and the
+                // projection; a legacy frontend never sends this frame.
+                let wants = capabilities
+                    .iter()
+                    .any(|c| c == crate::data::frontend_protocol::PROJECTS_CAPABILITY);
+                if let Some(hosted) = host.find(id) {
+                    let mut state = hosted.state();
+                    let already = state.frontend_supports_projects(me);
+                    if let Some(record) = state
+                        .frontends
+                        .iter_mut()
+                        .find(|f| &f.summary.frontend_id == me)
+                    {
+                        record.projects = wants;
+                    }
+                    if wants && !already {
+                        // Replace the Default-only view wholesale: a full
+                        // snapshot (named tabs, their dialogs, projection).
+                        match chunk_snapshot(&EngineInstanceHost::snapshot_of(&hosted, &state)) {
+                            Ok(frames) => {
+                                for frame in frames {
+                                    state.send_to(me, frame);
+                                }
+                            }
+                            Err(error) => state.send_to(
+                                me,
+                                EngineFrame::Notice {
+                                    level: MessageLevel::Error,
+                                    text: format!("instance snapshot unavailable: {error}"),
+                                },
+                            ),
+                        }
+                    }
+                }
+            }
+            FrontendFrame::Project {
+                request_id,
+                request,
+            } => {
+                let observer = self.role == FrontendRole::Secondary;
+                let instance = host
+                    .find(id)
+                    .and_then(|hosted| hosted.state().instance.clone());
+                let result = match instance {
+                    // An API key never has the local owner's authority.
+                    Some(_)
+                        if self.api_key
+                            && matches!(
+                                request,
+                                crate::data::frontend_protocol::ProjectRequest::Create { .. }
+                                    | crate::data::frontend_protocol::ProjectRequest::Edit { .. }
+                                    | crate::data::frontend_protocol::ProjectRequest::Approve { .. }
+                                    | crate::data::frontend_protocol::ProjectRequest::Delete { .. }
+                            ) =>
+                    {
+                        crate::command::project::ops::ProjectOpError::api_key_forbidden()
+                            .to_result()
+                    }
+                    // Project operations read and write files: off the pump.
+                    Some(instance) => tokio::task::spawn_blocking(move || {
+                        instance.project_request(request, observer)
+                    })
+                    .await
+                    .unwrap_or_else(|e| {
+                        crate::data::frontend_protocol::ProjectResult::error(
+                            "project_unavailable",
+                            e.to_string(),
+                        )
+                    }),
+                    None => crate::data::frontend_protocol::ProjectResult::error(
+                        "not_found",
+                        "instance not found",
+                    ),
+                };
+                if let Some(hosted) = host.find(id) {
+                    let mut state = hosted.state();
+                    state.send_to(me, EngineFrame::ProjectResult { request_id, result });
+                    EngineInstanceHost::broadcast_projects(&mut state);
                 }
             }
             FrontendFrame::Quit => {

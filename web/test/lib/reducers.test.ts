@@ -38,6 +38,14 @@ describe('InstanceDelta reducers', () => {
     expect(after).not.toBe(frozen);
   });
 
+  it('replaces the daemon-owned project projection on a projects delta', () => {
+    const projection = { revision: 4, sidebar_visible: true, selected: 'project-1', malformed: [], entries: [
+      { id: null, name: 'Default', abbreviation: 'D', status: { state: 'ready' as const }, tabs: [], last_tab: null, attention: 0, setup_source: null, revision: null, repos: [] },
+      { id: 'project-1', name: 'Payments', abbreviation: 'P', status: { state: 'ready' as const }, tabs: ['tab_1'], last_tab: 'tab_1', attention: 2, setup_source: 'primaryRepo' as const, revision: 'rev-1', repos: [] },
+    ] };
+    expect(applyDelta(SNAPSHOT, { delta: 'projects', value: projection }).projects).toEqual(projection);
+  });
+
   it('every delta kind is handled (each one either changes state or is an explicit no-op)', () => {
     let state = deepFreeze(structuredClone(SNAPSHOT));
     for (const delta of deltas) {

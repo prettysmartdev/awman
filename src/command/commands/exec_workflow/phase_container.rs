@@ -38,6 +38,54 @@ use crate::engine::workflow::PhaseStepRef;
 /// ends at the process's EOF; this only bounds a reader that never does.
 const TRANSCRIPT_FLUSH_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// A named-project phase container's workspace: the invocation's one plan
+/// (every repository and the setup mount), with the entry's `repo` choosing
+/// only the working directory.
+#[derive(Clone, Copy)]
+pub(crate) struct PhaseProject<'a> {
+    pub plan: &'a Arc<crate::data::project::ResolvedProjectWorkspace>,
+    /// One `repo` selector per entry of this phase, by entry index.
+    pub repos: &'a [Option<String>],
+    /// Narrow every project mount to read-only for this container.
+    pub read_only: bool,
+}
+
+/// Agent label used for the plan view of a setup/teardown container. Phase
+/// containers run shell steps, never an agent, so no agent Dockerfile applies.
+const PHASE_VIEW_AGENT: &str = "phase";
+
+impl PhaseProject<'_> {
+    /// The per-container launch view for entry `index`.
+    pub(crate) fn view(
+        &self,
+        index: usize,
+    ) -> Result<crate::data::project::ProjectLaunchView, EngineError> {
+        let access = if self.read_only {
+            crate::data::workspace::WorkspaceAccess::ReadOnly
+        } else {
+            self.plan.access()
+        };
+        let cwd = match self.repos.get(index).cloned().flatten() {
+            None => self.plan.primary_cwd().to_path_buf(),
+            Some(slug) => self.plan.cwd_for_slug(&slug).ok_or_else(|| {
+                EngineError::Config(format!(
+                    "setup/teardown step selects unknown project repository '{slug}'"
+                ))
+            })?,
+        };
+        let view = crate::data::project::ProjectLaunchView::new(
+            Arc::clone(self.plan),
+            PHASE_VIEW_AGENT,
+            &cwd,
+            access,
+        )
+        .map_err(|e| EngineError::Config(e.to_string()))?;
+        view.verify_sources()
+            .map_err(|e| EngineError::Config(e.to_string()))?;
+        Ok(view)
+    }
+}
+
 pub(crate) struct PhaseContainerWorkspace {
     pub workdir: PathBuf,
     pub host_env: crate::data::config::env::EnvSnapshot,
@@ -60,6 +108,8 @@ pub(crate) struct PhaseContainerFactory<'a> {
     pub secret_env: &'a [(String, crate::engine::auth::credential::SecretString)],
     pub git_cache_seed: Option<&'a crate::data::secret::SecretString>,
     pub transport: Option<&'a Arc<crate::engine::git::remote_push::RemotePushGit>>,
+    /// Named projects: mount the invocation plan instead of `workdir`.
+    pub project: Option<PhaseProject<'a>>,
 }
 impl PhaseContainerFactory<'_> {
     pub fn build(
@@ -69,40 +119,60 @@ impl PhaseContainerFactory<'_> {
         overlays: &[OverlaySpec],
     ) -> Result<Box<dyn AgentExec>, EngineError> {
         let launch = self.agent_engine.builtin_launch_settings(self.session)?;
+        let view = self
+            .project
+            .as_ref()
+            .map(|project| project.view(step.index))
+            .transpose()?;
+        let workdir = view.as_ref().map_or(self.workdir, |view| view.cwd());
         let mut secret_env = self.secret_env.to_vec();
         // Caller overrides come last, including names also supplied by grants.
         secret_env.extend(env.secret_env.iter().cloned());
         let container: Box<dyn AgentExec> =
             if self.interactive && secret_env.is_empty() && self.git_cache_seed.is_none() {
-                Box::new(InteractivePhaseContainer::new(
-                    self.runtime.clone(),
-                    self.frontend.clone(),
-                    step,
-                    self.image,
-                    PhaseContainerWorkspace {
-                        workdir: self.workdir.to_path_buf(),
-                        host_env: self.session.env().clone(),
-                        env: env.env.clone(),
-                        overlays: overlays.to_vec(),
-                        builtin_launch: launch,
-                    },
-                ))
+                Box::new(
+                    InteractivePhaseContainer::new(
+                        self.runtime.clone(),
+                        self.frontend.clone(),
+                        step,
+                        self.image,
+                        PhaseContainerWorkspace {
+                            workdir: workdir.to_path_buf(),
+                            host_env: self.session.env().clone(),
+                            env: env.env.clone(),
+                            overlays: overlays.to_vec(),
+                            builtin_launch: launch,
+                        },
+                    )
+                    .with_project(view.clone()),
+                )
             } else {
                 let name = self
                     .name_prefix
                     .map(|prefix| format!("{prefix}phase-{}", uuid::Uuid::new_v4().simple()));
-                let background = self.runtime.start_background(
-                    &crate::engine::container::background::BackgroundLaunchRequest {
-                        labels: &[],
-                        secret_env: &secret_env,
-                        name: name.as_deref(),
-                        image: self.image,
-                        workdir: self.workdir,
-                        env,
-                        overlays,
-                        builtin_launch: launch.as_ref(),
-                    },
-                )?;
+                let request = crate::engine::container::background::BackgroundLaunchRequest {
+                    labels: &[],
+                    secret_env: &secret_env,
+                    name: name.as_deref(),
+                    image: self.image,
+                    workdir,
+                    env,
+                    overlays,
+                    builtin_launch: launch.as_ref(),
+                };
+                let background = match &view {
+                    None => self.runtime.start_background(&request)?,
+                    Some(view) => self.runtime.start_project_background(
+                        &request,
+                        &crate::engine::container::phase_step::ProjectPhaseSpec {
+                            view,
+                            image: self.image,
+                            overlays,
+                            env,
+                            builtin_launch: launch.as_ref(),
+                        },
+                    )?,
+                };
                 if let Some(seed) = self.git_cache_seed {
                     background.seed_git_credentials(seed)?;
                 }
@@ -164,6 +234,8 @@ pub(crate) struct InteractivePhaseContainer {
     step: PhaseStepRef,
     image: String,
     workspace: PhaseContainerWorkspace,
+    /// The named-project view; when set `workspace.workdir` is its guest cwd.
+    project: Option<crate::data::project::ProjectLaunchView>,
     failure_transcript: std::sync::Mutex<Option<PathBuf>>,
 }
 
@@ -181,8 +253,18 @@ impl InteractivePhaseContainer {
             step: step.clone(),
             image: image.to_string(),
             workspace,
+            project: None,
             failure_transcript: Default::default(),
         }
+    }
+
+    /// Mount the invocation's project plan instead of the single workspace.
+    pub(crate) fn with_project(
+        mut self,
+        view: Option<crate::data::project::ProjectLaunchView>,
+    ) -> Self {
+        self.project = view;
+        self
     }
 
     fn run(
@@ -190,18 +272,31 @@ impl InteractivePhaseContainer {
         command: &str,
         step_env: Option<&HashMap<String, String>>,
     ) -> Result<ExecOutput, EngineError> {
-        let instance = self.runtime.build_phase_step_in(
-            &PhaseStepContainerSpec {
-                builtin_launch: self.workspace.builtin_launch.as_ref(),
-                image: &self.image,
-                workdir: &self.workspace.workdir,
-                overlays: &self.workspace.overlays,
-                env: &self.workspace.env,
-                command,
-                step_env,
-            },
-            &self.workspace.host_env,
-        )?;
+        let spec = PhaseStepContainerSpec {
+            builtin_launch: self.workspace.builtin_launch.as_ref(),
+            image: &self.image,
+            workdir: &self.workspace.workdir,
+            overlays: &self.workspace.overlays,
+            env: &self.workspace.env,
+            command,
+            step_env,
+        };
+        let instance = match &self.project {
+            None => self
+                .runtime
+                .build_phase_step_in(&spec, &self.workspace.host_env)?,
+            Some(view) => self.runtime.build_project_phase_step_in(
+                &spec,
+                &crate::engine::container::phase_step::ProjectPhaseSpec {
+                    view,
+                    image: &self.image,
+                    overlays: &self.workspace.overlays,
+                    env: &self.workspace.env,
+                    builtin_launch: self.workspace.builtin_launch.as_ref(),
+                },
+                &self.workspace.host_env,
+            )?,
+        };
         self.run_instance(instance)
     }
 

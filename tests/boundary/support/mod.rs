@@ -63,4 +63,5 @@ pub fn env_snapshot(sandbox: &TestSandbox) -> EnvSnapshot {
     EnvSnapshot::from_full_env(env).with_invocation(sandbox.work(), vec!["awman".to_string()])
 }
 
+pub mod project_mounts;
 pub mod read_only;

@@ -70,10 +70,77 @@ awman daemon api launch_contexts.refresh id=<workspace-id>
 awman daemon api launch_contexts.delete id=<workspace-id>
 ```
 
+## Projects
+
+A [project](01-concepts.md#projects) groups tabs that work on the same set of
+repositories. It is different from a [workspace](#workspaces): a workspace is
+where the browser may open sessions, and a project is which repositories a
+session gets. Until you create a named project, every tab is in the
+**Default** project.
+
+### The project strip
+
+The strip down the left side lists **Default** first, then your named projects,
+each as a square with a one- or two-letter label. A round **+** at the bottom
+creates a project. Hover over a square to see the project's name.
+
+- The highlighted square is the selected project. Click another to switch; the
+  tab bar then shows that project's tabs and returns to the one you last used.
+- A dot at the bottom left means something is running in the project. A dot at
+  the top right means something needs your attention. A dimmed label means the
+  project cannot be used right now.
+- With the strip focused, the arrow keys move between projects and **Enter**
+  selects one.
+- On a narrow screen the strip becomes a project list with a **+** button in
+  the app bar.
+
+Tabs in other projects keep running while you view another. A read-only view
+cannot switch or create projects.
+
+### Create a project from the browser
+
+Every repository you add must be inside a [registered workspace](#workspaces).
+
+1. Choose **+**.
+2. Enter the project name and each repository's absolute path. A **slug** is
+   the folder name the repository gets in containers
+   (`/workspace/repos/<slug>`); leave it blank to have one suggested. For
+   **Mount scope**, keep **Detect automatically** for a repository root. For a
+   folder inside a repository, choose **Git repository root** or **This
+   directory only**.
+3. With more than one repository, mark the primary one.
+4. Choose the setup source: **Use primary repo** or **Create/use project-owned
+   setup** (see [Choosing the setup source](07-configuration.md#choosing-the-setup-source)).
+5. Choose **Validate and preview**, check the paths and any missing setup
+   files, then choose **Create project**.
+
+Then choose **Open first tab**, or **Done** to leave the project empty. For
+project-owned setup you can instead choose **Open first tab and run Dockerfile
+refresh agent**, which runs
+[`project setup --audit`](07-configuration.md#refreshing-the-dockerfile-with-an-agent).
+Creating a project does not move existing tabs.
+
+### Tabs in a project
+
+In a named project, **New tab** asks for the repository the tab starts in and
+an optional subdirectory. The tab gets all the project's repositories. In
+**Default**, **New tab** asks for a workspace root and a path inside it. Every
+**New tab** control works the same way, including the one in the tab list. When
+a project has no tabs, choose **Open first tab** to get the same picker. For what
+runs in a project, and which agents and runtimes support it, see
+[Agent sessions in a project](03-agent-sessions.md#agent-sessions-in-a-project).
+
+A project created in the TUI also appears here, but the browser can open and run
+it only if all its repositories are inside registered workspaces; other paths
+are hidden. The web app cannot rename, change, approve or delete projects; see
+[Managing projects](07-configuration.md#managing-projects). If your daemon is
+too old for projects, only Default is available: update awman.
+
 ## Getting around the workspace
 
 The workspace has one app bar across the top, a context bar below it, the
-stage in the middle, and the command box at the bottom.
+stage in the middle, and the command box at the bottom. The project strip runs
+down the left side.
 
 - **Tabs.** The app bar holds your tabs and a **+** button for a new one. Each
   tab has a close button and a tab menu. On a narrow screen the current tab is
@@ -256,7 +323,9 @@ shortcuts use alternatives or visible buttons: **Ctrl+T**, **Ctrl+W**, and
 **Ctrl+N** have **Alt+T**, **Alt+W**, and **Alt+N** alternatives; **Ctrl+Shift+C**
 is available as a button. When a text input has focus, the browser keeps
 **Ctrl+A** and **Ctrl+D** for editing; use **Alt+Left** and **Alt+Right** to
-switch tabs. The in-app shortcut list shows available alternatives.
+switch tabs. The in-app shortcut list shows available alternatives. The web
+app does not use the TUI's **Ctrl+P** for projects; the browser keeps it, and
+you use the [project strip](#the-project-strip) instead.
 
 The **Stop** button in the command box and **Actions → Stop command** always
 stop the running command (a workflow asks for confirmation first). **Ctrl+C** copies selected

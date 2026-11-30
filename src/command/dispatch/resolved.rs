@@ -616,6 +616,10 @@ pub struct BuildContext<'a> {
     /// API queue worker (`Dispatch::with_output_dir`); `None` means no
     /// outputs directory, which is what the CLI and TUI get.
     pub output_dir: Option<std::path::PathBuf>,
+    /// Whether this dispatcher acts with the local owner's project authority
+    /// (no web launch-context roots and no API-policy admission). Commands
+    /// that read or write a project by name (`config --project`) require it.
+    pub project_local_owner: bool,
 }
 
 impl BuildContext<'_> {

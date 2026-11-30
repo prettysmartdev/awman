@@ -696,10 +696,28 @@ impl SessionSetup {
                     self.plan.resolved_workdir.clone(),
                     SessionOpenOptions {
                         mount_authority: Some(authority.clone()),
+                        project: self.plan.project.as_ref().map(|p| p.pin.membership()),
                         ..Default::default()
                     },
                 )
                 .map(|session| (session, authority))
+        });
+        // WI 0045: pin the admitted project now, so every later invocation
+        // re-pins within exactly these authorities, and persist it.
+        let opened = opened.and_then(|(session, authority)| {
+            if let Some(admission) = &self.plan.project {
+                let mut guard = session.try_write().map_err(|_| {
+                    crate::data::error::DataError::Other("new session is locked".into())
+                })?;
+                guard.pin_project(admission.pin.clone(), &admission.record)?;
+                drop(guard);
+                self.store.set_project_membership(
+                    &self.session_id,
+                    Some(admission.pin.project_id),
+                    Some(&admission.pin),
+                )?;
+            }
+            Ok((session, authority))
         });
         // Persisted with the row so a restart can revalidate it; a session
         // whose authority is not durable is not set up.
@@ -971,8 +989,75 @@ pub fn restore_session(
         Ok(authority) => open(Some(authority)).or_else(|error| withdrawn(error.to_string())),
         Err(reason) => withdrawn(reason),
     }?;
+    let session = restore_project(store, record, policy, env, git, session);
     if let SessionMountAuthority::RevalidationRequired { reason } = session.mount_authority() {
         tracing::warn!(session_id = %record.id, workdir = %record.workdir, %reason, "Restored session needs its mount authority revalidated; launches are refused");
     }
     Ok(session)
+}
+
+/// WI 0045: restore a named-project session's membership and re-admit its
+/// pin under the current policy. A record without a project ID is Default.
+/// A present but unusable project never becomes Default: the session keeps
+/// its membership when known and every launch is refused until repaired.
+fn restore_project(
+    store: &SqliteSessionStore,
+    record: &crate::data::fs::api_db::SessionRecord,
+    policy: &crate::command::session_create::SessionCreatePolicy,
+    env: &crate::data::config::env::EnvSnapshot,
+    git: &dyn crate::data::session::GitRootResolver,
+    mut session: crate::data::session::Session,
+) -> crate::data::session::Session {
+    use crate::command::project::session::{BindingAuthorizer, ProjectSessionBinder};
+    use crate::data::project::{ProjectPin, ProjectStore};
+    let Some(project_id) = record.project_id.as_deref() else {
+        return session;
+    };
+    let pin = store
+        .project_pin(&record.id)
+        .ok()
+        .flatten()
+        .and_then(|text| ProjectPin::from_persisted(&text).ok())
+        .filter(|pin| pin.project_id.to_string() == project_id);
+    let Some(pin) = pin else {
+        session.require_mount_revalidation(format!(
+            "project {project_id}: the saved project pin is missing or unreadable"
+        ));
+        return session;
+    };
+    let membership = pin.membership();
+    if let Err(e) = session.set_project_membership(membership.clone()) {
+        session.require_mount_revalidation(format!("project {project_id}: {e}"));
+        return session;
+    }
+    let admitted = ProjectStore::from_env(env)
+        .map_err(crate::command::error::CommandError::from)
+        .and_then(|projects| {
+            ProjectSessionBinder::with_resolver(&projects, git)
+                .with_env(env)
+                .resolve_pin(&membership, &BindingAuthorizer::ApiPolicy { policy, git })
+        })
+        .and_then(|(fresh, current)| {
+            // Never widen: the restored session keeps its admitted roots.
+            if fresh
+                .bindings
+                .iter()
+                .any(|b| !pin.bindings.iter().any(|o| o.host_root == b.host_root))
+            {
+                return Err(
+                    crate::command::error::CommandError::ProjectBindingUnauthorized {
+                        slug: fresh.primary_binding().slug.to_string(),
+                        reason: "the project gained bindings after this session was admitted"
+                            .into(),
+                    },
+                );
+            }
+            session
+                .pin_project(fresh, &current)
+                .map_err(crate::command::error::CommandError::from)
+        });
+    if let Err(e) = admitted {
+        session.require_mount_revalidation(format!("project {project_id}: {e}"));
+    }
+    session
 }

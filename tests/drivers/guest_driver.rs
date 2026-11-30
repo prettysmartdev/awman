@@ -30,6 +30,10 @@ mod worker_mount_probe;
 #[path = "../guest/support/phase_runtime.rs"]
 mod phase_runtime;
 
+#[cfg(awman_builtin)]
+#[path = "../boundary/support/project_mounts.rs"]
+mod project_mounts;
+
 #[cfg(not(awman_builtin))]
 fn main() -> std::process::ExitCode {
     if awman_host_shims::dispatch_worker(std::env::vars_os(), std::env::args_os()) {
@@ -466,6 +470,23 @@ mod driver {
             .await
         } else if args.scenario == "worker-mount" {
             crate::worker_mount_probe::run(runtime.clone(), "builtin", &args.tag).await;
+            Ok(())
+        } else if args.scenario == "project-mounts" {
+            // The test prepares two repositories and their worktrees in
+            // `--work` before starting the driver.
+            let repo = |name: &str| args.work.join(name);
+            crate::project_mounts::prove_async(&crate::project_mounts::Proof {
+                runtime: runtime.clone(),
+                env: Env::from_process(),
+                image: &args.tag,
+                api: &repo("api"),
+                web: &repo("web"),
+                worktrees: [&repo("api-run"), &repo("web-run")],
+                git_in_image: false,
+                builtin: true,
+            })
+            .await;
+            println!("PASS: project mounts probe builtin");
             Ok(())
         } else {
             scenario(&runtime, &args).await

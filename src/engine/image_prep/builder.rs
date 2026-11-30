@@ -828,6 +828,8 @@ mod contracts {
             build_args: vec![],
             no_cache: false,
             cancel: Default::default(),
+            setup_root: None,
+            staged_recipe: None,
         };
         for error in [
             builder.probe(&target, &control).unwrap_err(),
@@ -1043,6 +1045,8 @@ mod contracts {
             build_args: vec![],
             no_cache: false,
             cancel: Default::default(),
+            setup_root: None,
+            staged_recipe: None,
         };
         let mut completion = Completion::default();
         prep.build_source(request, resolved.docker_endpoint.as_ref(), &mut completion)
@@ -1233,6 +1237,8 @@ mod contracts {
                 build_args: vec![],
                 no_cache: false,
                 cancel: Default::default(),
+                setup_root: None,
+                staged_recipe: None,
             };
             let mut lines = vec![];
             let error = builder

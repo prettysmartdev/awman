@@ -499,7 +499,9 @@ impl OverlayEngine {
     }
 
     /// Build the resolved overlay set for a request. Deduplicated by
-    /// canonicalized host path; most restrictive permission wins.
+    /// canonicalized host path; most restrictive permission wins. In a named
+    /// project each context directory keeps its own mount instead (see
+    /// `project_contexts`).
     pub fn build_overlays(
         &self,
         session: &Session,
@@ -548,6 +550,7 @@ impl OverlayEngine {
             .map_err(|e| EngineError::Config(format!("lease mount scope: {e}")))?;
         let mut by_key: HashMap<String, OverlaySpec> = HashMap::new();
         let mut staged_credentials = Vec::new();
+        let project_context_home = ProjectContextHome::resolve(session)?;
 
         // 1. User-supplied directory overlays.
         for (spec, command_authored) in request
@@ -569,6 +572,17 @@ impl OverlayEngine {
                 return Err(EngineError::Config(
                     "lease directory overlay must stay within its workspace".into(),
                 ));
+            }
+            project_context_home.refuse_source(&resolved.host_path)?;
+            // WI 0045: no general overlay, in any session or container kind
+            // (agents, setup/teardown phases, background steps), may mount
+            // awman's own state; a named project also refuses credential stores.
+            if !command_authored {
+                crate::engine::container::options::refuse_protected_overlay_source(
+                    &resolved.host_path,
+                    session.env(),
+                    session.project_membership().is_some(),
+                )?;
             }
             let key = OverlayPathResolver::conflict_key(&resolved.host_path);
             insert_or_merge(&mut by_key, key, resolved);
@@ -639,17 +653,20 @@ impl OverlayEngine {
         }
 
         // 4. Context-directory overlays.
-        for ctx in &request.context_overlays {
-            let spec = OverlaySpec {
-                host_path: ctx.host_path.clone(),
-                container_path: ctx.container_path.clone(),
-                permission: ctx.permission,
-            };
-            let key = OverlayPathResolver::conflict_key(&spec.host_path);
-            insert_or_merge(&mut by_key, key, spec);
-        }
-
-        let mut out: Vec<OverlaySpec> = by_key.into_values().collect();
+        let contexts = request.context_overlays.iter().map(|ctx| OverlaySpec {
+            host_path: ctx.host_path.clone(),
+            container_path: ctx.container_path.clone(),
+            permission: ctx.permission,
+        });
+        let mut out: Vec<OverlaySpec> = if session.project_membership().is_some() {
+            project_contexts::combine(by_key.into_values().collect(), contexts.collect())?
+        } else {
+            for spec in contexts {
+                let key = OverlayPathResolver::conflict_key(&spec.host_path);
+                insert_or_merge(&mut by_key, key, spec);
+            }
+            by_key.into_values().collect()
+        };
         for spec in &mut out {
             self.validate_mount_source(&spec.host_path)?;
             if lease_scope.is_some() {
@@ -664,7 +681,11 @@ impl OverlayEngine {
                 }
             }
         }
-        out.sort_by(|a, b| a.host_path.cmp(&b.host_path));
+        out.sort_by(|a, b| {
+            a.host_path
+                .cmp(&b.host_path)
+                .then_with(|| a.container_path.cmp(&b.container_path))
+        });
         Ok((out, staged_credentials))
     }
 
@@ -931,6 +952,8 @@ pub(crate) use agent_settings::overlaps_protected_root as seed_overlaps_protecte
 mod claude;
 mod credential_file;
 pub mod prerequisite_grants;
+mod project_contexts;
+use project_contexts::ProjectContextHome;
 mod skills;
 pub use skills::SkillStatus;
 

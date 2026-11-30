@@ -36,7 +36,7 @@ use crate::engine::ready::{ReadyEngine, ReadyFrontend};
 
 macro_rules! sandbox {
     ($name:literal) => {
-        TestSandbox::for_test(TestCase::component(concat!(
+        crate::data::project::testing::sandbox(TestCase::component(concat!(
             "command::commands::ready::source_setup_contracts::",
             $name
         )))
@@ -1423,4 +1423,72 @@ fn local_source_errors_are_final_before_formatting_and_remote_retries_stay_typed
         panic!("remote failure lost its type")
     };
     assert!(crate::engine::oci::retry::is_retryable(&error));
+}
+
+/// Behaviour review F09: in a project-owned tab the image-source prompt
+/// never offers the bound repository as a save scope (its settings would be
+/// ignored); a Default Git session still gets it.
+#[test]
+fn project_owned_tabs_never_offer_the_repository_scope() {
+    use crate::data::mount_authority::MountAuthority;
+    use crate::data::project::*;
+    let s = sandbox!("project_owned_tabs_never_offer_the_repository_scope");
+    let plain = session(&s, true);
+    assert_eq!(
+        super::source_setup::image_source_repo_root(&plain),
+        Some(s.work())
+    );
+    let env = env(&s);
+    let store = ProjectStore::from_env(&env).unwrap();
+    let root = s.work().canonicalize().unwrap();
+    let binding = RepoBinding {
+        id: RepoBindingId::new(),
+        slug: RepoSlug::parse("api").unwrap(),
+        source: BindingSource::Local { root: root.clone() },
+        mount_scope: BindingMountScope::Directory,
+    };
+    let record = store
+        .create(NewProject {
+            name: ProjectName::parse("Payments").unwrap(),
+            primary_repo_id: binding.id,
+            repos: vec![binding.clone()],
+            setup_source: SetupSource::Project,
+        })
+        .unwrap();
+    let proof = crate::data::project::approval::AuthorizedProjectAccess::checked(
+        &record,
+        "local-owner".into(),
+        crate::data::project::approval::ProjectAction::Approve,
+    )
+    .unwrap();
+    let record = store.approve_authorized(&proof).unwrap();
+    let pinned = PinnedBinding {
+        id: binding.id,
+        slug: binding.slug.clone(),
+        mount_scope: binding.mount_scope,
+        host_root: root.clone(),
+        authority: MountAuthority::local_invocation(&root),
+        is_git: true,
+    };
+    let pin = ProjectPin {
+        project_id: record.metadata.id,
+        name: record.metadata.name.clone(),
+        dir_name: record.dir_name.clone(),
+        config_revision: record.revision.clone(),
+        metadata_digest: record.metadata.digest(),
+        setup_source: SetupSource::Project,
+        setup_root: SetupRoot::Project {
+            root: record.dir.clone(),
+            project_id: record.metadata.id,
+            dir_name: record.dir_name.clone(),
+        },
+        bindings: vec![pinned.clone()],
+        primary: pinned.id,
+        subdir: None,
+    };
+    let mut tab = session(&s, true);
+    tab.set_project_membership(pin.membership()).unwrap();
+    tab.pin_project(pin, &record).unwrap();
+    assert_eq!(super::source_setup::image_source_repo_root(&tab), None);
+    s.finish();
 }

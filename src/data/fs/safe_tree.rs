@@ -178,8 +178,8 @@ pub(crate) mod platform {
     }
 
     #[cfg(not(target_os = "linux"))]
-    fn open_linked_regular_at(
-        dir: &OwnedFd,
+    pub(crate) fn open_linked_regular_at(
+        dir: &impl std::os::fd::AsFd,
         name: &std::ffi::OsStr,
         staging: &Path,
     ) -> io::Result<std::fs::File> {

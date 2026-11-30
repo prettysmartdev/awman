@@ -60,8 +60,8 @@ pub use metadata::publish_replacing as publish_private_file;
 #[cfg(windows)]
 pub use private_fs::{
     create_dir as private_create_dir, create_file as private_create_file,
-    final_path as private_final_path, source_identity as mount_source_identity,
-    verify as private_verify,
+    final_path as private_final_path, open_file_identity as private_open_file_identity,
+    source_identity as mount_source_identity, verify as private_verify,
 };
 
 /// Install the native Windows boundary used by `awman::data::fs::private_files`.
@@ -74,6 +74,7 @@ pub fn install_private_files() {
             create_file: private_fs::create_file,
             verify: private_fs::verify,
             final_path: private_fs::final_path,
+            file_identity: private_fs::open_file_identity,
             rename: metadata::publish_replacing,
         },
     );

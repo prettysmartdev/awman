@@ -66,7 +66,7 @@ impl AgentImagePreparer {
         let locks = self.build_locks.clone();
         let runtime = self.runtime.clone();
         let env = self.definition_env.clone();
-        let parent = crate::data::image_tags::project_image_tag(&request.context);
+        let parent = request.base_image_tag();
         let reference = crate::engine::image_prep::AgentImagePreparer::normalize_build_reference(
             &request.reference,
         );
@@ -93,8 +93,7 @@ impl AgentImagePreparer {
                     })?;
                 let mut recipe = None;
                 if reference != parent_ref && runtime.inspect_image(&parent)?.is_some() {
-                    let bytes = std::fs::read(&request.dockerfile)
-                        .map_err(|e| EngineError::io(&request.dockerfile, e))?;
+                    let bytes = request.read_recipe()?;
                     // BuildKit cannot resolve a local Docker image ID in FROM.
                     // The parent lease above keeps this tag fixed during the build.
                     let text =
@@ -104,7 +103,7 @@ impl AgentImagePreparer {
                         .map_err(|e| EngineError::io(&request.dockerfile, e))?;
                     std::fs::write(pinned.path(), text)
                         .map_err(|e| EngineError::io(pinned.path(), e))?;
-                    request.dockerfile = pinned.path().into();
+                    request.use_staged_recipe(pinned.path());
                     recipe = Some(pinned);
                 }
                 let result = runtime.build_image(&request, &mut |line| {
@@ -355,13 +354,7 @@ impl AgentImagePreparer {
     }
 
     pub(super) fn repo_labels(&self) -> std::collections::BTreeMap<String, String> {
-        [(
-            REPO_LABEL.into(),
-            repo_key(&self.context.git_root, &self.definition_env)
-                .as_str()
-                .into(),
-        )]
-        .into()
+        [(REPO_LABEL.into(), self.repo_key().as_str().into())].into()
     }
 }
 
@@ -430,6 +423,16 @@ pub(crate) fn runtime_store_key(
 }
 
 /// Resolve repository attribution once using the same environment as builds.
+/// The repo label for a typed setup root: `project-<uuid>` for project-owned
+/// setup (never inferred from the folder or its `config.json`), else the
+/// repository key of the root.
+pub fn setup_repo_key(
+    root: &crate::data::project::SetupRoot,
+    env: &crate::data::config::env::EnvSnapshot,
+) -> RepoKey {
+    RepoKey::for_setup_root(root, |path| repo_key(path, env))
+}
+
 pub fn repo_key(root: &std::path::Path, env: &crate::data::config::env::EnvSnapshot) -> RepoKey {
     let origin = crate::engine::git::GitEngine::with_env(env.clone())
         .remote_url(root, "origin")
@@ -458,7 +461,12 @@ pub(crate) fn label_build(
     if !labelled.labels.contains_key(REPO_LABEL) {
         labelled.labels.insert(
             REPO_LABEL.into(),
-            repo_key(&request.context, env).as_str().into(),
+            match &request.setup_root {
+                Some(root) => setup_repo_key(root, env),
+                None => repo_key(&request.context, env),
+            }
+            .as_str()
+            .into(),
         );
     }
     if labelled.labels.contains_key(INPUTS_LABEL) {
@@ -469,8 +477,7 @@ pub(crate) fn label_build(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) => return Err(EngineError::io(&request.dockerfile, e)),
     };
-    let agent_file = request.reference
-        != crate::data::image_tags::project_image_tag(&request.context)
+    let agent_file = request.reference != request.base_image_tag()
         && request
             .dockerfile
             .parent()
@@ -487,7 +494,7 @@ pub(crate) fn label_build(
                 request.dockerfile.display()
             ))
         })?;
-        let project_tag = crate::data::image_tags::project_image_tag(&request.context);
+        let project_tag = request.base_image_tag();
         let project_id = image_id(&project_tag)?.ok_or_else(|| {
             EngineError::Container(format!(
                 "project image {project_tag} is unavailable for agent input hashing"

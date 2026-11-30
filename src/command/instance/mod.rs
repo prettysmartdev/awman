@@ -34,6 +34,7 @@ pub mod lifecycle;
 pub mod local;
 pub mod output;
 pub mod per_command;
+pub mod projects;
 mod queue;
 pub mod relay;
 pub mod remote;
@@ -326,6 +327,11 @@ pub struct EngineInstance {
     kind: FrontendKind,
     hub: Option<Arc<crate::engine::terminal_hub::TerminalHub>>,
     executor: Option<Arc<crate::engine::daemon::executor::SharedExecutor>>,
+    /// Project grouping state, opened on first use (WI 0045).
+    projects: Mutex<Option<projects::InstanceProjects>>,
+    /// Launch-context roots of a web primary: project bindings must lie
+    /// inside them. `None` = the local owner (CLI/TUI).
+    project_roots: Mutex<Option<Vec<PathBuf>>>,
 }
 
 impl Drop for EngineInstance {
@@ -384,6 +390,8 @@ impl EngineInstance {
             lifecycle: Mutex::new(Lifecycle::default()),
             active_hint: Mutex::new(None),
             annotations: Mutex::new(Annotations::default()),
+            projects: Mutex::new(None),
+            project_roots: Mutex::new(None),
         })
     }
 
@@ -562,6 +570,14 @@ impl EngineInstance {
             if let Some(run) = tab.run {
                 lifecycle.retire(run);
             }
+            if let Some(projects) = self
+                .projects
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .as_mut()
+            {
+                projects.record_tab_closed(session_id);
+            }
         }
         if lifecycle.tabs.is_empty() {
             lifecycle.end();
@@ -630,6 +646,14 @@ impl EngineInstance {
     pub fn set_active_tab_hint(&self, session_id: &SessionId) {
         if let Ok(mut hint) = self.active_hint.lock() {
             *hint = Some(*session_id);
+        }
+        if let Some(projects) = self
+            .projects
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_mut()
+        {
+            projects.record_tab_focused(session_id);
         }
     }
 
@@ -784,7 +808,8 @@ impl EngineInstance {
         let path_owned: Vec<String> = parsed.path.clone();
         let session_for_state = Arc::clone(&session);
         let mut dispatch = Dispatch::new(frontend, session, self.engines.clone())
-            .with_cancellation(command_cancel.clone());
+            .with_cancellation(command_cancel.clone())
+            .with_project_roots(self.project_launch_roots());
         if let Some((source, run)) = picked {
             dispatch = dispatch.with_picked_lease(source, run);
         }
@@ -1016,3 +1041,280 @@ impl EngineInstance {
 }
 
 pub mod launch_contexts;
+
+// ─── Projects (WI 0045) ─────────────────────────────────────────────────────
+
+/// Open a tab inside a named project. The directory comes from the chosen
+/// binding (the project's default primary when `primary` is `None`).
+#[derive(Debug, Clone)]
+pub struct OpenProjectTabRequest {
+    pub project_id: crate::data::project::ProjectId,
+    pub primary: Option<crate::data::project::RepoBindingId>,
+    pub subdir: Option<String>,
+    pub pty_size: (u16, u16),
+}
+
+impl EngineInstance {
+    /// A web primary's launch-context roots; `None` = local owner.
+    pub fn set_project_launch_roots(&self, roots: Option<Vec<PathBuf>>) {
+        *self.project_roots.lock().unwrap_or_else(|p| p.into_inner()) = roots;
+    }
+    pub fn project_launch_roots(&self) -> Option<Vec<PathBuf>> {
+        self.project_roots
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    /// Run `f` on the instance's project state, opening it on first use.
+    pub fn with_projects<T>(
+        &self,
+        f: impl FnOnce(&mut projects::InstanceProjects) -> T,
+    ) -> Result<T, CommandError> {
+        let mut guard = self.projects.lock().unwrap_or_else(|p| p.into_inner());
+        if guard.is_none() {
+            let env = (self.env)();
+            let hint = env.cwd().display().to_string();
+            *guard = Some(projects::InstanceProjects::open_for_hint(
+                &env,
+                Some(&hint),
+            )?);
+        }
+        Ok(f(guard.as_mut().expect("opened above")))
+    }
+
+    fn live_sessions(&self) -> Vec<SessionId> {
+        self.tab_entries().into_iter().map(|(_, s)| s).collect()
+    }
+
+    /// Rediscover projects (external edits, other processes). Returns
+    /// whether anything changed.
+    pub fn refresh_projects(&self) -> bool {
+        let live = self.live_sessions();
+        self.with_projects(|p| p.refresh(&live)).unwrap_or(false)
+    }
+
+    /// The grouping projection over the flat tab list.
+    pub fn projects_projection(
+        &self,
+        attention: &dyn Fn(&TabId) -> u32,
+    ) -> crate::data::instance_snapshot::ProjectsProjection {
+        let tabs = self.tab_entries();
+        let roots = self.project_launch_roots();
+        let authorizer = match &roots {
+            None => crate::command::project::session::BindingAuthorizer::LocalOwner,
+            Some(roots) => {
+                crate::command::project::session::BindingAuthorizer::LaunchContext { roots }
+            }
+        };
+        self.with_projects(|p| p.projection(&tabs, attention, &authorizer))
+            .unwrap_or_else(|_| {
+                crate::data::instance_snapshot::ProjectsProjection::default_only(
+                    tabs.iter().map(|(t, _)| t.clone()).collect(),
+                    None,
+                )
+            })
+    }
+
+    /// The project a tab's session belongs to.
+    pub fn project_of_session(&self, session: &SessionId) -> crate::data::project::ProjectKey {
+        self.projects
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .map_or(crate::data::project::ProjectKey::Default, |p| {
+                p.project_of(session)
+            })
+    }
+
+    /// One project operation for this instance. `observer` callers (every
+    /// secondary frontend) may only list and validate.
+    pub fn project_request(
+        &self,
+        request: crate::data::frontend_protocol::ProjectRequest,
+        observer: bool,
+    ) -> crate::data::frontend_protocol::ProjectResult {
+        use crate::command::project::ops::{ProjectOpError, ProjectOperations};
+        use crate::command::project::session::BindingAuthorizer;
+        use crate::data::frontend_protocol::{
+            ProjectNextStep, ProjectRequest, ProjectResponse, ProjectResult,
+        };
+        use crate::data::project::{ProjectKey, ProjectStore, SetupSource};
+        if observer && request.is_mutation() {
+            return ProjectOpError::observer().to_result();
+        }
+        let env = (self.env)();
+        let store = match ProjectStore::from_env(&env) {
+            Ok(store) => store,
+            Err(e) => return ProjectResult::error("project_unavailable", e.to_string()),
+        };
+        let roots = self.project_launch_roots();
+        let authorizer = match &roots {
+            None => BindingAuthorizer::LocalOwner,
+            Some(roots) => BindingAuthorizer::LaunchContext { roots },
+        };
+        let view_authorizer = match &roots {
+            None => BindingAuthorizer::LocalOwner,
+            Some(roots) => BindingAuthorizer::LaunchContext { roots },
+        };
+        let ops = ProjectOperations::new(&store, &self.engines.git_engine, &env, authorizer);
+        let revision = crate::command::project::ops::revision_from_wire;
+        let live = self.live_sessions();
+        let ok = |response| ProjectResult::Ok { response };
+        let command_error = |e: CommandError| ProjectOpError::from(e).to_result();
+        let result = match request {
+            ProjectRequest::List => ok(ProjectResponse::List {
+                projects: ops.list().to_wire(&view_authorizer),
+            }),
+            ProjectRequest::Validate { draft } => ok(ProjectResponse::Validation {
+                validation: ops.validate(&draft.into()).to_wire(),
+            }),
+            ProjectRequest::Create { draft } => match ops.create(&draft.into()) {
+                Ok(view) => {
+                    let id = view.record.metadata.id;
+                    let _ = self.with_projects(|p| {
+                        p.refresh(&live);
+                        p.open_project(id);
+                        let _ = p.select(ProjectKey::Named(id), &live);
+                    });
+                    let mut next = vec![ProjectNextStep::FirstTab];
+                    if view.record.metadata.setup_source == SetupSource::Project {
+                        next.push(ProjectNextStep::RefreshAudit);
+                    }
+                    ok(ProjectResponse::Project {
+                        project: view.to_wire(&view_authorizer),
+                        next,
+                    })
+                }
+                Err(e) => e.to_result(),
+            },
+            ProjectRequest::Edit {
+                project_id,
+                revision: r,
+                edit,
+            } => match ops.edit(project_id, &revision(&r), edit.into()) {
+                Ok(view) => ok(ProjectResponse::Project {
+                    project: view.to_wire(&view_authorizer),
+                    next: vec![],
+                }),
+                Err(e) => e.to_result(),
+            },
+            ProjectRequest::Approve {
+                project_id,
+                revision: r,
+            } => match ops.approve(project_id, &revision(&r)) {
+                Ok(view) => ok(ProjectResponse::Project {
+                    project: view.to_wire(&view_authorizer),
+                    next: vec![],
+                }),
+                Err(e) => e.to_result(),
+            },
+            ProjectRequest::Delete {
+                project_id,
+                revision: r,
+            } => {
+                let tabs = live
+                    .iter()
+                    .filter(|s| self.project_of_session(s) == ProjectKey::Named(project_id))
+                    .count();
+                if tabs > 0 {
+                    command_error(CommandError::ProjectInUse {
+                        name: project_id.to_string(),
+                        sessions: tabs,
+                    })
+                } else {
+                    match ops.delete(project_id, &revision(&r)) {
+                        Ok(()) => {
+                            let _ = self.with_projects(|p| {
+                                let _ = p.close_project(project_id, false);
+                            });
+                            ok(ProjectResponse::Done)
+                        }
+                        Err(e) => e.to_result(),
+                    }
+                }
+            }
+            ProjectRequest::Select { project_id } => {
+                match self.with_projects(|p| p.select(project_id.into(), &live)) {
+                    Ok(Ok(focus)) => ok(ProjectResponse::Selected {
+                        focus_tab: focus.and_then(|s| self.tab_id_for(&s)),
+                    }),
+                    Ok(Err(e)) | Err(e) => command_error(e),
+                }
+            }
+            ProjectRequest::Close { project_id } => {
+                let has_tabs = live
+                    .iter()
+                    .any(|s| self.project_of_session(s) == ProjectKey::Named(project_id));
+                match self.with_projects(|p| p.close_project(project_id, has_tabs)) {
+                    Ok(Ok(())) => ok(ProjectResponse::Done),
+                    Ok(Err(e)) | Err(e) => command_error(e),
+                }
+            }
+            ProjectRequest::Reorder { order } => match self.with_projects(|p| p.reorder(order)) {
+                Ok(Ok(())) => ok(ProjectResponse::Done),
+                Ok(Err(e)) | Err(e) => command_error(e),
+            },
+        };
+        if matches!(result, ProjectResult::Ok { .. }) {
+            let _ = self.with_projects(|p| p.refresh(&live));
+        }
+        result
+    }
+
+    /// Open a tab in a named project: the tab inherits every binding and
+    /// starts in the chosen primary (and validated subdirectory).
+    pub fn open_project_tab(
+        &self,
+        request: OpenProjectTabRequest,
+        start_startup: bool,
+    ) -> Result<OpenedTab, CommandError> {
+        use crate::command::project::session::{BindingAuthorizer, ProjectSessionBinder};
+        let env = (self.env)();
+        let store = crate::data::project::ProjectStore::from_env(&env)?;
+        let roots = self.project_launch_roots();
+        let authorizer = match &roots {
+            None => BindingAuthorizer::LocalOwner,
+            Some(roots) => BindingAuthorizer::LaunchContext { roots },
+        };
+        let binder = ProjectSessionBinder::new(&store, &self.engines.git_engine).with_env(&env);
+        let (membership, pin) = binder.membership_for_tab(
+            request.project_id,
+            request.primary,
+            request.subdir,
+            &authorizer,
+        )?;
+        let root = pin.primary_binding().host_root.clone();
+        let dir = membership
+            .subdir
+            .as_ref()
+            .map_or_else(|| root.clone(), |s| root.join(s));
+        let opened = self.open_tab_with_startup(
+            OpenTabRequest {
+                dir,
+                options: SessionOpenOptions {
+                    project: Some(membership.clone()),
+                    ..Default::default()
+                },
+                pty_size: request.pty_size,
+            },
+            start_startup,
+        )?;
+        let session_id = opened.session.id();
+        self.with_projects(|p| p.record_tab_opened(session_id, Some(membership)))?;
+        Ok(opened)
+    }
+
+    /// Record a Default tab in the grouping (tabs opened through the
+    /// pre-project paths). Does nothing until project state is in use.
+    pub fn record_default_tab(&self, session: SessionId) {
+        if let Some(projects) = self
+            .projects
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_mut()
+        {
+            projects.record_tab_opened(session, None);
+        }
+    }
+}

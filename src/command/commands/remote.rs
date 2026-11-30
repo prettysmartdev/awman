@@ -479,9 +479,20 @@ async fn run_remote_exec(
         .map(crate::engine::auth::ApiKey::from_string);
     let client = build_remote_client(engines, &addr, api_key.as_ref())?;
 
-    let ExecJobResponse { command_id, .. } = client
-        .exec_job(&session_id, params.exec, &params.extra_args)
-        .await?;
+    let ExecJobResponse { command_id, .. } = if session.project_membership().is_some() {
+        let pin = session.project().ok_or(CommandError::ProjectPlanMissing)?;
+        let mut intent = pin.launch_ref(String::new());
+        intent.admission_token = None;
+        let request = params.exec.into_request(&params.extra_args);
+        let admitted = client.admit_project(&intent, &request).await?;
+        client
+            .submit_project_command(&session_id, &request, &admitted)
+            .await?
+    } else {
+        client
+            .exec_job(&session_id, params.exec, &params.extra_args)
+            .await?
+    };
 
     frontend.write_message(UserMessage {
         level: MessageLevel::Info,
@@ -898,43 +909,66 @@ async fn run_session_start(
 
     let session_type = flags.session_type.to_lowercase();
     let req =
-        match session_type.as_str() {
-            "local" => {
-                let workdir =
-                    flags
-                        .workdir
-                        .clone()
-                        .ok_or_else(|| CommandError::MissingRequiredArgument {
+        if session.project_membership().is_some() {
+            if flags.workdir.is_some() || flags.repo_url.is_some() || flags.branch.is_some() {
+                return Err(CommandError::ProjectRemoteMissing {
+                reason:
+                    "project sessions use target bindings; omit --workdir, --repo-url and --branch"
+                        .into(),
+            });
+            }
+            let pin = session.project().ok_or(CommandError::ProjectPlanMissing)?;
+            let mut intent = pin.launch_ref(String::new());
+            intent.admission_token = None;
+            let request = crate::engine::remote::client::StartCommandRequest {
+                interaction: None,
+                subcommand: "chat".into(),
+                args: Vec::new(),
+                labels: Default::default(),
+            };
+            let project = client.admit_project(&intent, &request).await?;
+            StartSessionRequest {
+                session_type: "local".into(),
+                project: Some(project),
+                ..Default::default()
+            }
+        } else {
+            match session_type.as_str() {
+                "local" => {
+                    let workdir = flags.workdir.clone().ok_or_else(|| {
+                        CommandError::MissingRequiredArgument {
                             command: vec!["remote".into(), "session".into(), "start".into()],
                             argument: "workdir".into(),
-                        })?;
-                StartSessionRequest {
-                    session_type: "local".into(),
-                    workdir: Some(workdir),
-                    repo_url: None,
-                    branch: None,
-                    ..Default::default()
-                }
-            }
-            "remote" => {
-                let repo_url = flags.repo_url.clone().ok_or_else(|| {
-                    CommandError::MissingRequiredArgument {
-                        command: vec!["remote".into(), "session".into(), "start".into()],
-                        argument: "repo-url".into(),
+                        }
+                    })?;
+                    StartSessionRequest {
+                        session_type: "local".into(),
+                        workdir: Some(workdir),
+                        repo_url: None,
+                        branch: None,
+                        ..Default::default()
                     }
-                })?;
-                StartSessionRequest {
-                    session_type: "remote".into(),
-                    workdir: None,
-                    repo_url: Some(repo_url),
-                    branch: flags.branch.clone(),
-                    ..Default::default()
                 }
-            }
-            other => {
-                return Err(CommandError::Other(format!(
-                    "--type must be 'local' or 'remote'; got '{other}'"
-                )));
+                "remote" => {
+                    let repo_url = flags.repo_url.clone().ok_or_else(|| {
+                        CommandError::MissingRequiredArgument {
+                            command: vec!["remote".into(), "session".into(), "start".into()],
+                            argument: "repo-url".into(),
+                        }
+                    })?;
+                    StartSessionRequest {
+                        session_type: "remote".into(),
+                        workdir: None,
+                        repo_url: Some(repo_url),
+                        branch: flags.branch.clone(),
+                        ..Default::default()
+                    }
+                }
+                other => {
+                    return Err(CommandError::Other(format!(
+                        "--type must be 'local' or 'remote'; got '{other}'"
+                    )));
+                }
             }
         };
 

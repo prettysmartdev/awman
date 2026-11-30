@@ -166,3 +166,8 @@ impl DataPaths {
             .map_err(|e| DataError::io(&self.root, e))
     }
 }
+
+/// Named project configuration folders under the configured config home.
+pub fn projects_dir(env: &EnvSnapshot) -> Result<PathBuf, DataError> {
+    Ok(config_home(env)?.join("projects"))
+}

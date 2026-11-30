@@ -100,6 +100,9 @@ pub struct OpenTabOptions {
     /// launch-context roots. The engine verifies the lease and exact path.
     #[serde(default)]
     pub lease_id: Option<String>,
+    /// Open the tab in a named project (WI 0045). Absent = Default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<OpenTabProject>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -164,6 +167,15 @@ pub enum FrontendFrame {
     Resize(TermSize),
     UiRequest(UiRequest),
     Quit,
+    /// Acknowledge capabilities the daemon advertised in `Welcome`.
+    Capabilities {
+        capabilities: Vec<String>,
+    },
+    /// A project operation (needs the `projects` capability).
+    Project {
+        request_id: uuid::Uuid,
+        request: ProjectRequest,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -265,6 +277,9 @@ pub enum EngineFrame {
         protocol: String,
         build: String,
         role: FrontendRole,
+        /// Optional features this daemon supports (WI 0045).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        capabilities: Vec<String>,
     },
     Snapshot(InstanceSnapshot), // when it fits
     SnapshotChunk {
@@ -307,6 +322,11 @@ pub enum EngineFrame {
         outcome: UiOutcome,
     },
     Detach(DetachReasonWire),
+    /// The answer to `FrontendFrame::Project`, sent only to its sender.
+    ProjectResult {
+        request_id: uuid::Uuid,
+        result: ProjectResult,
+    },
 }
 
 /// `{ "seq": n, "type": …, … }` — seq is flattened beside the frame.
@@ -595,6 +615,280 @@ impl SnapshotAssembler {
             result.map(Some)
         } else {
             Ok(None)
+        }
+    }
+}
+
+// ─── Projects (WI 0045) ─────────────────────────────────────────────────────
+//
+// Negotiation: a legacy-shaped `Hello` never carries capabilities. The daemon
+// lists what it supports in `Welcome.capabilities`; a frontend that wants the
+// project contract answers with `FrontendFrame::Capabilities`. Only then does
+// the daemon send `InstanceDelta::Projects`, named-project tabs and
+// `EngineFrame::ProjectResult` to it. A frontend that never acknowledges sees
+// a coherent Default-only instance.
+
+/// Frontend/daemon capability: project projection, frames and tabs.
+pub const PROJECTS_CAPABILITY: &str = "projects";
+/// Capabilities an engine host advertises in `Welcome`.
+pub const ENGINE_FRONTEND_CAPABILITIES: &[&str] = &[PROJECTS_CAPABILITY];
+
+/// `OpenTabOptions.project`: open the tab inside a named project. The host
+/// derives the directory from the binding; `OpenTab.dir` is ignored.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OpenTabProject {
+    pub project_id: crate::data::project::ProjectId,
+    /// Defaults to the project's primary binding.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub primary: Option<crate::data::project::RepoBindingId>,
+    /// Relative subdirectory of the chosen binding.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subdir: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum RepoDraftSourceWire {
+    Local {
+        path: PathBuf,
+    },
+    Remote {
+        repo_url: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        branch: Option<String>,
+    },
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RepoDraftWire {
+    /// Suggested from the root's basename when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slug: Option<String>,
+    pub source: RepoDraftSourceWire,
+    /// Required when a local path lies inside (but is not) a Git root.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mount_scope: Option<crate::data::project::BindingMountScope>,
+}
+/// Everything the creation wizard collects. Frontends keep it on error.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectDraftWire {
+    pub name: String,
+    pub repos: Vec<RepoDraftWire>,
+    /// Index into `repos` of the default primary.
+    #[serde(default)]
+    pub primary: usize,
+    #[serde(default)]
+    pub setup_source: crate::data::project::SetupSource,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "edit", rename_all = "snake_case")]
+pub enum ProjectEditWire {
+    Rename {
+        name: String,
+    },
+    AddRepo {
+        repo: RepoDraftWire,
+    },
+    RemoveRepo {
+        repo: crate::data::project::RepoBindingId,
+    },
+    SetPrimary {
+        repo: crate::data::project::RepoBindingId,
+    },
+    SetSetupSource {
+        source: crate::data::project::SetupSource,
+    },
+}
+/// Which wizard input an issue is about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "field", content = "index", rename_all = "snake_case")]
+pub enum ProjectFieldWire {
+    Name,
+    Repo(usize),
+    Slug(usize),
+    Primary,
+    SetupSource,
+    General,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectIssueWire {
+    pub code: String,
+    pub field: ProjectFieldWire,
+    pub message: String,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RepoPreviewWire {
+    pub slug: String,
+    /// Display path of the canonical root (or the remote URL).
+    pub root: String,
+    pub mount_scope: crate::data::project::BindingMountScope,
+    pub guest_path: String,
+    pub is_git: bool,
+    pub is_primary: bool,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectPreviewWire {
+    pub dir_name: String,
+    /// Where the project will be created (display).
+    pub project_dir: String,
+    pub repos: Vec<RepoPreviewWire>,
+    pub setup_source: crate::data::project::SetupSource,
+    /// The primary repo root or the project folder (display).
+    pub setup_origin: String,
+    pub requirements: crate::data::project::SetupRequirements,
+    /// The primary repo cannot supply the setup; offer project-owned.
+    pub offer_project_setup: bool,
+    /// Project-owned setup: offer the Dockerfile refresh agent after create.
+    pub offer_refresh_audit: bool,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectValidationWire {
+    pub ok: bool,
+    #[serde(default)]
+    pub issues: Vec<ProjectIssueWire>,
+    #[serde(default)]
+    pub preview: Option<ProjectPreviewWire>,
+}
+/// One stored project as a caller may see it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectViewWire {
+    pub id: crate::data::project::ProjectId,
+    pub name: String,
+    pub dir_name: String,
+    /// Display path of the project folder.
+    pub project_dir: String,
+    pub status: crate::data::instance_snapshot::ProjectEntryStatus,
+    /// The config revision every mutation must name.
+    pub revision: String,
+    pub setup_source: crate::data::project::SetupSource,
+    pub primary_repo_id: crate::data::project::RepoBindingId,
+    pub repos: Vec<crate::data::instance_snapshot::ProjectRepoView>,
+}
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectListWire {
+    pub projects: Vec<ProjectViewWire>,
+    #[serde(default)]
+    pub malformed: Vec<crate::data::instance_snapshot::MalformedProjectView>,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProjectNextStep {
+    /// Offer to open the project's first tab.
+    FirstTab,
+    /// Offer the Dockerfile refresh agent (`project setup --audit`).
+    RefreshAudit,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum ProjectRequest {
+    List,
+    Validate {
+        draft: ProjectDraftWire,
+    },
+    Create {
+        draft: ProjectDraftWire,
+    },
+    Edit {
+        project_id: crate::data::project::ProjectId,
+        revision: String,
+        edit: ProjectEditWire,
+    },
+    Approve {
+        project_id: crate::data::project::ProjectId,
+        revision: String,
+    },
+    Delete {
+        project_id: crate::data::project::ProjectId,
+        revision: String,
+    },
+    /// Instance state: select a project (`None` = Default).
+    Select {
+        #[serde(default)]
+        project_id: Option<crate::data::project::ProjectId>,
+    },
+    Close {
+        project_id: crate::data::project::ProjectId,
+    },
+    Reorder {
+        order: Vec<crate::data::project::ProjectId>,
+    },
+}
+impl ProjectRequest {
+    /// Whether the request changes projects or instance state. Observers
+    /// (every secondary frontend) may send only non-mutating requests.
+    pub fn is_mutation(&self) -> bool {
+        !matches!(self, Self::List | Self::Validate { .. })
+    }
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::List => "list",
+            Self::Validate { .. } => "validate",
+            Self::Create { .. } => "create",
+            Self::Edit { .. } => "edit",
+            Self::Approve { .. } => "approve",
+            Self::Delete { .. } => "delete",
+            Self::Select { .. } => "select",
+            Self::Close { .. } => "close",
+            Self::Reorder { .. } => "reorder",
+        }
+    }
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ProjectResponse {
+    List {
+        projects: ProjectListWire,
+    },
+    Validation {
+        validation: ProjectValidationWire,
+    },
+    Project {
+        project: ProjectViewWire,
+        /// What the frontend should offer next after `Create`.
+        #[serde(default)]
+        next: Vec<ProjectNextStep>,
+    },
+    /// `Select`: the tab to focus (the project's last selected tab).
+    Selected {
+        #[serde(default)]
+        focus_tab: Option<TabId>,
+    },
+    Done,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum ProjectResult {
+    Ok {
+        response: ProjectResponse,
+    },
+    /// The frontend keeps its wizard input and shows `issues` per field.
+    Error {
+        code: String,
+        message: String,
+        #[serde(default)]
+        issues: Vec<ProjectIssueWire>,
+    },
+}
+impl ProjectResult {
+    pub fn error(code: impl Into<String>, message: impl Into<String>) -> Self {
+        Self::Error {
+            code: code.into(),
+            message: message.into(),
+            issues: vec![],
+        }
+    }
+}
+
+impl EngineFrame {
+    /// The tab a frame is about, if any (see `InstanceDelta::tab_id`).
+    pub fn tab_id(&self) -> Option<&TabId> {
+        match self {
+            Self::CommandBytes { tab_id, .. }
+            | Self::CommandOutput { tab_id, .. }
+            | Self::CommandFinished { tab_id, .. }
+            | Self::DialogRequest { tab_id, .. }
+            | Self::ProgramStatus { tab_id, .. } => Some(tab_id),
+            Self::Delta(delta) => delta.tab_id(),
+            _ => None,
         }
     }
 }

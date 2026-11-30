@@ -332,6 +332,9 @@ pub enum RunParadigm {
 /// agent-aware consumer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgentDefinition {
+    pub additional_dirs: AdditionalDirsMode,
+    /// ACP support is independently evidenced; CLI flags never imply it.
+    pub acp_additional_dirs: bool,
     /// The automation adapter this definition selects (WI 0070). The sole
     /// source of provider-specific lifecycle/prompt mechanics; `None`
     /// declares automation and native resume unsupported.
@@ -2366,4 +2369,12 @@ mod sbx_tests {
             }
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum AdditionalDirsMode {
+    Flag(String),
+    Unrestricted,
+    #[default]
+    Unsupported,
 }

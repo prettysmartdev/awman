@@ -24,6 +24,7 @@ use crate::command::commands::ready::ReadyOutcome;
 use crate::command::commands::remote::{
     RemoteExecOutcome, RemoteOutcome, RemoteSessionKillOutcome, RemoteSessionStartOutcome,
 };
+use crate::command::project::setup::{AuditOutcome, ProjectSetupOutcome};
 use crate::command::CommandOutcome;
 use crate::frontend::render_helpers::format_table;
 
@@ -45,6 +46,8 @@ pub fn render(outcome: &CommandOutcome, json: bool) -> Option<String> {
         CommandOutcome::Agents(o) => super::agents::render_agents(o, json),
         CommandOutcome::Chat(o) => render_chat(o),
         CommandOutcome::Init(o) => render_init(o),
+        CommandOutcome::ProjectSetup(o) if json => Some(to_json(o)),
+        CommandOutcome::ProjectSetup(o) => Some(render_project_setup(o)),
         CommandOutcome::Ready(o) => render_ready(o),
         CommandOutcome::ExecPrompt(o) => render_exec_prompt(o),
         CommandOutcome::ExecWorkflow(o) if json => {
@@ -156,6 +159,32 @@ fn render_exec_workflow(o: &ExecWorkflowOutcome) -> Option<String> {
 
 fn render_init(_o: &InitOutcome) -> Option<String> {
     None
+}
+
+/// The init steps stream during the run; the refresh agent's result is stated
+/// apart from them, so a failure never reads as successful preparation.
+fn render_project_setup(o: &ProjectSetupOutcome) -> String {
+    match &o.audit {
+        AuditOutcome::NotOffered => "Project setup finished.".into(),
+        AuditOutcome::Declined => {
+            "Project setup finished; the Dockerfile refresh agent was not run.".into()
+        }
+        AuditOutcome::Completed => {
+            "Project setup finished; the Dockerfile refresh agent completed and the project \
+             images were rebuilt."
+                .into()
+        }
+        AuditOutcome::LaunchFailed(reason) => {
+            format!("The Dockerfile refresh agent could not be launched: {reason}")
+        }
+        AuditOutcome::AuditFailed(reason) => {
+            format!("The Dockerfile refresh agent failed: {reason}")
+        }
+        AuditOutcome::RebuildFailed(reason) => format!(
+            "The Dockerfile refresh agent completed, but rebuilding the project images failed: \
+             {reason}"
+        ),
+    }
 }
 
 fn render_ready(o: &ReadyOutcome) -> Option<String> {

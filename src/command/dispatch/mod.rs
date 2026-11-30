@@ -35,7 +35,7 @@ use crate::command::commands::Command;
 use crate::command::dispatch::catalogue::{CommandCatalogue, FrontendKind, GatewayNeed};
 use crate::command::error::CommandError;
 use crate::data::message::UserMessageSink;
-use crate::data::session::Session;
+use crate::data::session::{Session, SessionMountAuthority};
 
 pub mod build;
 pub mod catalogue;
@@ -262,6 +262,7 @@ impl<T> DispatchFrontend for T where
 pub enum BuiltCommand {
     Attach(AttachCommand),
     Init(InitCommand),
+    ProjectSetup(crate::command::project::setup::ProjectSetupCommand),
     Ready(ReadyCommand),
     Chat(ChatCommand),
     Agents(AgentsCommand),
@@ -323,6 +324,9 @@ pub struct Dispatch<F: CommandFrontend> {
         crate::command::worker::queue_source::SharedQueueSource,
         crate::data::worker::queue::PickRun,
     )>,
+    /// Launch-context roots of a web primary; `None` = local owner. Named
+    /// project bindings are authorized against them at every invocation.
+    project_roots: Option<Vec<std::path::PathBuf>>,
 }
 
 impl<F: CommandFrontend> Dispatch<F> {
@@ -348,6 +352,7 @@ impl<F: CommandFrontend> Dispatch<F> {
             cancel: tokio_util::sync::CancellationToken::new(),
             output_dir: None,
             picked_lease: None,
+            project_roots: None,
         }
     }
 
@@ -363,6 +368,69 @@ impl<F: CommandFrontend> Dispatch<F> {
         secrets: Option<Arc<crate::data::secret::CommandSecrets>>,
     ) -> Self {
         self.engines.ephemeral_secrets = Arc::new(self.engines.ephemeral_secrets.scoped(secrets));
+        self
+    }
+
+    /// Whether commands dispatched here act with the local owner's project
+    /// authority: no web launch-context roots, and a session that was not
+    /// admitted by API policy.
+    fn project_local_owner(&self, session: &Session) -> bool {
+        self.project_roots.is_none()
+            && !session
+                .project()
+                .is_some_and(|p| p.primary_binding().authority.is_policy_granted())
+    }
+
+    /// Pin the session's project for this invocation (no-op for Default).
+    fn pin_project(&self, session: &mut Session) -> Result<(), CommandError> {
+        use crate::command::project::session::{BindingAuthorizer, ProjectSessionBinder};
+        if session.project_membership().is_none() {
+            return Ok(());
+        }
+        let env = session.env().clone();
+        let store = crate::data::project::ProjectStore::from_env(&env)?;
+        // A policy-admitted session (API worker) keeps exactly the roots its
+        // admission authorized; no later edit widens it.
+        let previous = session
+            .project()
+            .filter(|p| p.primary_binding().authority.is_policy_granted())
+            .cloned();
+        let authorizer = match (&previous, &self.project_roots) {
+            (Some(previous), _) => BindingAuthorizer::Pinned { previous },
+            (None, None) => BindingAuthorizer::LocalOwner,
+            (None, Some(roots)) => BindingAuthorizer::LaunchContext { roots },
+        };
+        ProjectSessionBinder::new(&store, &self.engines.git_engine)
+            .with_env(&env)
+            .pin_for_invocation(session, &authorizer)
+    }
+
+    /// Bring `session`'s configuration up to date for the next command.
+    ///
+    /// A Default session reloads its files. A named-project session pins
+    /// instead (WI 0045): pinning reauthorizes every binding and loads every
+    /// layer. A reload alone refuses a tab that has not been pinned yet, or
+    /// whose project's bindings changed since its last invocation.
+    ///
+    /// A session whose admission lapsed (a restored session the current
+    /// policy no longer grants) is never authorized again here.
+    fn refresh_session_config(&self, session: &mut Session) -> Result<(), CommandError> {
+        let Some(project) = session.project_membership().map(|m| m.project_id) else {
+            return Ok(session.reload_config()?);
+        };
+        if let SessionMountAuthority::RevalidationRequired { reason } = session.mount_authority() {
+            return Err(CommandError::ProjectUnavailable {
+                name: project.to_string(),
+                code: "project_unavailable",
+                reason: reason.clone(),
+            });
+        }
+        self.pin_project(session)
+    }
+
+    /// Authorize named-project bindings against a web primary's roots.
+    pub fn with_project_roots(mut self, roots: Option<Vec<std::path::PathBuf>>) -> Self {
+        self.project_roots = roots;
         self
     }
 
@@ -513,6 +581,7 @@ impl<F: CommandFrontend> Dispatch<F> {
         self.apply_set_overrides(&canonical, &mut session)?;
         self.engines
             .validate_process_config(&session.effective_config())?;
+        let project_local_owner = self.project_local_owner(&session);
         let ctx = BuildContext {
             remote_target: self.frontend.flag_string(&canonical, "remote")?,
             set_args: crate::data::config::overrides::forwardable_set_args(
@@ -535,6 +604,7 @@ impl<F: CommandFrontend> Dispatch<F> {
             cancel: self.cancel.clone(),
             output_dir: self.output_dir.clone(),
             command_secrets: self.engines.command_secrets(),
+            project_local_owner,
         };
         (spec.build)(&ctx)
     }
@@ -571,6 +641,7 @@ impl<F: CommandFrontend> Dispatch<F> {
             context_flags.squad_prerequisites = !with_check;
             session.set_flags(context_flags);
         }
+        let project_local_owner = self.project_local_owner(&session);
         let ctx = BuildContext {
             remote_target: self.frontend.flag_string(&canonical, "remote")?,
             set_args: crate::data::config::overrides::forwardable_set_args(
@@ -587,6 +658,7 @@ impl<F: CommandFrontend> Dispatch<F> {
             cancel: self.cancel.clone(),
             output_dir: self.output_dir.clone(),
             command_secrets: self.engines.command_secrets(),
+            project_local_owner,
         };
         let mut parsed = if full {
             prerequisites::parse_prerequisite_flags(&ctx, with_check)?
@@ -642,7 +714,7 @@ impl<F: CommandFrontend> Dispatch<F> {
         // The TUI draws this before the command future starts. Use the same
         // fresh files and per-command overrides that run_command will use.
         let mut preview = session.clone();
-        if preview.reload_config().is_err()
+        if self.refresh_session_config(&mut preview).is_err()
             || self.apply_set_overrides(&canonical, &mut preview).is_err()
         {
             return LaunchDisplay::unknown();
@@ -706,9 +778,12 @@ impl<F: DispatchFrontend> Dispatch<F> {
         // edits made since the session was opened or its previous command.
         {
             let mut session = self.session.write().await;
-            if let Err(error) = session.reload_config() {
+            // WI 0045: a named-project session pins its project for this
+            // invocation (fresh authorization of every binding). A failure
+            // leaves the tab unavailable for launches; never Default.
+            if let Err(error) = self.refresh_session_config(&mut session) {
                 session.state_mut().fail_command(error.to_string());
-                return Err(error.into());
+                return Err(error);
             }
         }
         self.admit(path).await?;
@@ -783,9 +858,9 @@ impl<F: DispatchFrontend + CliRelayFrontend> Dispatch<F> {
         }
         {
             let mut session = self.session.write().await;
-            if let Err(error) = session.reload_config() {
+            if let Err(error) = self.refresh_session_config(&mut session) {
                 session.state_mut().fail_command(error.to_string());
-                return Ok(CliCompletion::local(Err(error.into())));
+                return Ok(CliCompletion::local(Err(error)));
             }
         }
         let (env, config) = {
@@ -1302,6 +1377,14 @@ macro_rules! run_built_command {
                 .run_with_frontend($frontend.into_exec_workflow_frontend())
                 .await
                 .map(CommandOutcome::ExecWorkflow),
+            // Project setup drives init's flow through the same frontend.
+            BuiltCommand::ProjectSetup(command) => {
+                let mut frontend = $frontend;
+                command
+                    .run_with_frontend(&mut frontend)
+                    .await
+                    .map(CommandOutcome::ProjectSetup)
+            }
             $(
                 BuiltCommand::$variant(command) => {
                     let boxed: Box<dyn $frontend_trait> = Box::new($frontend);

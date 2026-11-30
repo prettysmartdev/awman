@@ -452,6 +452,19 @@
     }
   },
   {
+    "delta": "projects",
+    "value": {
+      "revision": 1,
+      "sidebar_visible": true,
+      "selected": null,
+      "entries": [
+        { "id": null, "name": "Default", "abbreviation": "D", "status": { "state": "ready" }, "tabs": [], "last_tab": null, "attention": 0, "setup_source": null, "revision": null, "repos": [] },
+        { "id": "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee", "name": "Fixture project", "abbreviation": "FP", "status": { "state": "ready" }, "tabs": [], "last_tab": null, "attention": 1, "setup_source": "primaryRepo", "revision": "fixture-rev", "repos": [] }
+      ],
+      "malformed": []
+    }
+  },
+  {
     "delta": "tab_closed",
     "value": {
       "tab_id": "tab_7e6d5c4b3a291807f6e5d4c3b2a19080"

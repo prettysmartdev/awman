@@ -7117,6 +7117,102 @@
       "feature": "engine",
       "status": "required",
       "parity": "view_only"
+    },
+    {
+      "id": "projects.strip",
+      "screen": "workspace",
+      "title": "Browse and select projects",
+      "tui": {
+        "key": "n/a",
+        "interaction": "project sidebar controls"
+      },
+      "daemon": {
+        "kind": "frontend_frame",
+        "detail": "ProjectsProjection snapshot and projects delta; select via ProjectRequest"
+      },
+      "browser": {
+        "availability": "available",
+        "control": "Project square in the left strip; compact project selector on narrow layouts",
+        "shortcut": null,
+        "alt_shortcut": null,
+        "reason": null
+      },
+      "goal": "Switch between project groups and see background attention",
+      "web_entry": {
+        "surface": "visible_control",
+        "location": "Left project strip or compact app-bar selector",
+        "also": [],
+        "state": "present",
+        "gap": null
+      },
+      "capability": "projects",
+      "feature": "engine",
+      "status": "required",
+      "parity": "wire_frame"
+    },
+    {
+      "id": "projects.create",
+      "screen": "workspace",
+      "title": "Create a project",
+      "tui": {
+        "key": "n/a",
+        "interaction": "new project wizard"
+      },
+      "daemon": {
+        "kind": "frontend_frame",
+        "detail": "typed validate and create ProjectRequest operations"
+      },
+      "browser": {
+        "availability": "available",
+        "control": "New project (+) button",
+        "shortcut": null,
+        "alt_shortcut": null,
+        "reason": null
+      },
+      "goal": "Group authorized repositories with a shared setup choice",
+      "web_entry": {
+        "surface": "visible_control",
+        "location": "Project strip + button, including Default-only state",
+        "also": [],
+        "state": "present",
+        "gap": null
+      },
+      "capability": "projects",
+      "feature": "engine",
+      "status": "required",
+      "parity": "wire_frame"
+    },
+    {
+      "id": "projects.observer",
+      "screen": "workspace",
+      "title": "Observer project permissions",
+      "tui": {
+        "key": "n/a",
+        "interaction": "read-only frontend"
+      },
+      "daemon": {
+        "kind": "frontend_frame",
+        "detail": "observer ProjectRequest mutation refusal"
+      },
+      "browser": {
+        "availability": "available",
+        "control": "Project state remains visible; controls are disabled",
+        "shortcut": null,
+        "alt_shortcut": null,
+        "reason": "Observer frontends cannot mutate projects or launch tabs"
+      },
+      "goal": "Inspect project state without changing daemon-owned organization",
+      "web_entry": {
+        "surface": "visible_control",
+        "location": "Project strip and dialogs",
+        "also": [],
+        "state": "present",
+        "gap": null
+      },
+      "capability": "projects",
+      "feature": "engine",
+      "status": "required",
+      "parity": "view_only"
     }
   ]
 }

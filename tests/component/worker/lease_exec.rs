@@ -486,3 +486,17 @@ async fn toml_only_overlays_require_features_in_mock_offers_and_reference_worker
     faulty.shutdown().await;
     sandbox.finish();
 }
+
+#[test]
+fn project_context_in_supplied_workflow_is_refused_before_clone_provisioning() {
+    for overlays in [
+        "overlays = ['context(project)']\n[[steps]]\nname='one'\nprompt='task'\n",
+        "[[steps]]\nname='one'\nprompt='task'\noverlays=['context(project:ro)']\n",
+    ] {
+        let mut item = awman_wsp::conformance::work_item("project-context");
+        item.kind = WorkKind::Workflow;
+        item.exec.workflow_toml = Some(overlays.into());
+        let error = admit(&item, awman_wsp::features::ALL).unwrap_err();
+        assert!(error.contains("project_lease_unsupported"), "{error}");
+    }
+}

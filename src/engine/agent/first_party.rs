@@ -2,6 +2,7 @@
 //! branches on agent name. Adding a built-in agent is a single-file edit
 //! here; any other agent is a custom definition (`.awman/agents/<name>.toml`).
 
+use super::definition::AdditionalDirsMode;
 use super::definition::{
     AgentDefinition, AgentImageSource, AgentOrigin, AgentOutputFormat, CliMajorRequirement,
     CredentialSource, InteractiveModelFallback, InteractiveSeedDelivery, ModeRefusal, ModeSelector,
@@ -70,6 +71,11 @@ fn duplicate_switch(flags: &[&str]) -> ModeSelector {
 /// The fields every first-party entry shares; each arm overrides the rest.
 fn base(name: &str, display_name: &str) -> AgentDefinition {
     AgentDefinition {
+        additional_dirs: match name {
+            "claude" | "codex" | "copilot" => AdditionalDirsMode::Flag("--add-dir".into()),
+            _ => AdditionalDirsMode::Unsupported,
+        },
+        acp_additional_dirs: false,
         automation_adapter: automation_adapter(name),
         profile_state: profile_spec(name),
         native_resume: resume_spec(name),

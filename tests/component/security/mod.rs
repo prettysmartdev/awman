@@ -2,3 +2,5 @@
 mod command_secrets;
 mod mount_scope;
 mod trust;
+
+mod project;

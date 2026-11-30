@@ -647,6 +647,7 @@ mod merge_fix_prompt;
 pub(crate) mod phase_container;
 mod prepare;
 mod prerequisites;
+mod project;
 mod shared_frontend;
 pub(crate) use shared_frontend::SharedWorkflowFrontend;
 
@@ -663,6 +664,11 @@ mod session_contracts;
 pub(super) use factory::*;
 pub(super) use prepare::*;
 pub(super) use prerequisites::*;
+pub(super) use project::*;
+// Named-project step launch selection (WI 0045 §12.1): one plan for every
+// container, with a step's `repo` choosing only its cwd.
+pub use factory::step_project_launch;
+pub use project::project_guest_path;
 
 // Q13: the preflight helpers live in `commands::workflow_preflight` so the
 // squad evaluator can reach them without importing from this command. They are

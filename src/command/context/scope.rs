@@ -4,7 +4,7 @@ use crate::data::{
     fs::context_dirs::{parse_owner_repo, ContextDirResolver},
     session::{RepoContextBinding, Session},
 };
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 pub struct RepoContextScope<'a> {
     resolver: &'a ContextDirResolver,
     session: &'a Session,
@@ -25,6 +25,16 @@ pub struct ResolvedRepoContext {
 impl<'a> RepoContextScope<'a> {
     pub fn new(resolver: &'a ContextDirResolver, session: &'a Session) -> Self {
         Self { resolver, session }
+    }
+    /// The repository whose identity names an inferred context: the pinned
+    /// primary binding's own root in a named project (so a run checkout cannot
+    /// rename it), otherwise the session's Git root. Callers read the `origin`
+    /// URL they pass to [`Self::resolve`] from here.
+    pub fn inference_root(&self) -> &'a Path {
+        self.session.project().map_or_else(
+            || self.session.git_root(),
+            |pin| pin.primary_binding().host_root.as_path(),
+        )
     }
     pub fn resolve(
         &self,
@@ -47,7 +57,7 @@ impl<'a> RepoContextScope<'a> {
                     None,
                 ),
                 None => (
-                    self.resolver.repo_dir(remote_url, self.session.git_root()),
+                    self.resolver.repo_dir(remote_url, self.inference_root()),
                     RepoContextSource::Inferred {
                         local_fallback: remote_url.and_then(parse_owner_repo).is_none(),
                     },

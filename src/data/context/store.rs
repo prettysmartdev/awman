@@ -24,6 +24,8 @@ impl ContextLimits {
         max_total_bytes: 16 << 20,
         max_files: 1_000,
     };
+    /// Project knowledge is bounded exactly like repository knowledge.
+    pub const PROJECT: Self = Self::REPO;
     pub const WORKFLOW: Self = Self {
         max_file_bytes: 16 << 20,
         max_total_bytes: 256 << 20,

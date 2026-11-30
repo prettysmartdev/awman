@@ -54,7 +54,15 @@ impl SandboxSpec {
                 "builtin mount quota must be at least 1 MiB".into(),
             ));
         }
+        let mut guests = std::collections::HashSet::new();
         for mount in &self.mounts {
+            if !crate::data::workspace::is_normalized_guest_path(std::path::Path::new(&mount.guest))
+                || !guests.insert(mount.guest.clone())
+            {
+                return Err(EngineError::Config(
+                    "duplicate or invalid builtin mount destination".into(),
+                ));
+            }
             let metadata =
                 std::fs::metadata(&mount.host).map_err(|e| EngineError::io(&mount.host, e))?;
             if !metadata.is_file() && !metadata.is_dir() {

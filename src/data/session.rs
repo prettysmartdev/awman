@@ -11,7 +11,7 @@ use std::time::{Instant, SystemTime};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::data::config::effective::{env_overrides, ConfigLayers, EffectiveConfig};
+use crate::data::config::effective::{ConfigLayers, EffectiveConfig};
 use crate::data::config::env::EnvSnapshot;
 use crate::data::config::file::ConfigFile;
 use crate::data::config::flags::FlagConfig;
@@ -21,7 +21,7 @@ use crate::data::fs::SquadPaths;
 use crate::data::workflow_state::WorkflowSummary;
 
 /// Newtype around the underlying session UUID.
-#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct SessionId(Uuid);
 
 impl SessionId {
@@ -408,6 +408,9 @@ impl SessionType {
 /// The ruling Layer 0 type that every command and workflow invocation hangs off.
 #[derive(Debug, Clone)]
 pub struct Session {
+    project_membership: Option<crate::data::project::ProjectMembership>,
+    project_pin: Option<crate::data::project::ProjectPin>,
+    project_config_frozen: bool,
     lease_images: Option<crate::data::worker::lease_images::LeaseImageBinding>,
     repo_context: RepoContextBinding,
     id: SessionId,
@@ -431,7 +434,11 @@ pub struct Session {
     /// The merged config (global → repo → env → `--set`), resolved and
     /// validated at open and before each command. [`Session::effective_config`]
     /// pairs it with the current flags and env snapshot.
-    config: EffectiveConfig,
+    ///
+    /// Boxed: the resolved layers are several kilobytes, and every launch
+    /// future holds sessions by value. Stored inline they overflowed the
+    /// default 2 MiB thread stack in workflow and command launches.
+    config: Box<EffectiveConfig>,
     env: EnvSnapshot,
     flags: FlagConfig,
     default_agent: Option<AgentName>,
@@ -472,6 +479,7 @@ pub const FALLBACK_AGENT: &str = "claude";
 /// Builder-style options for constructing a `Session`.
 #[derive(Debug, Default, Clone)]
 pub struct SessionOpenOptions {
+    pub project: Option<crate::data::project::ProjectMembership>,
     pub flags: FlagConfig,
     pub env: Option<EnvSnapshot>,
     pub available_agents: Option<Vec<AgentName>>,
@@ -484,6 +492,149 @@ pub struct SessionOpenOptions {
 }
 
 impl Session {
+    pub fn project(&self) -> Option<&crate::data::project::ProjectPin> {
+        self.project_pin.as_ref()
+    }
+    pub fn project_membership(&self) -> Option<&crate::data::project::ProjectMembership> {
+        self.project_membership.as_ref()
+    }
+    pub fn project_key(&self) -> crate::data::project::ProjectKey {
+        self.project_membership
+            .as_ref()
+            .map(|m| m.project_id)
+            .into()
+    }
+    pub fn set_project_membership(
+        &mut self,
+        membership: crate::data::project::ProjectMembership,
+    ) -> Result<(), DataError> {
+        membership.validate()?;
+        if self
+            .project_membership
+            .as_ref()
+            .is_some_and(|old| old != &membership)
+        {
+            return Err(DataError::Other(
+                "moving a session between project contexts is unsupported".into(),
+            ));
+        }
+        self.project_membership = Some(membership);
+        Ok(())
+    }
+    pub fn setup_root(&self) -> crate::data::project::SetupRoot {
+        self.project_pin
+            .as_ref()
+            .map(|p| p.setup_root.clone())
+            .unwrap_or_else(|| crate::data::project::SetupRoot::Repo {
+                root: self.definition_root.clone(),
+            })
+    }
+    pub fn pin_project(
+        &mut self,
+        pin: crate::data::project::ProjectPin,
+        record: &crate::data::project::ProjectRecord,
+    ) -> Result<(), DataError> {
+        use crate::data::project::{ProjectStatus, SetupSource};
+        pin.validate()?;
+        if record.status != ProjectStatus::Ready
+            || pin.project_id != record.metadata.id
+            || pin.config_revision != record.revision
+            || pin.metadata_digest != record.metadata.digest()
+            || pin.setup_source != record.metadata.setup_source
+        {
+            return Err(DataError::Other(
+                "project pin does not match the approved current record".into(),
+            ));
+        }
+        if pin.bindings.len() != record.metadata.repos.len()
+            || pin
+                .bindings
+                .iter()
+                .zip(&record.metadata.repos)
+                .any(|(b, r)| b.id != r.id || b.slug != r.slug || b.mount_scope != r.mount_scope)
+        {
+            return Err(DataError::Other(
+                "project pin binding set differs from metadata".into(),
+            ));
+        }
+        if pin.setup_source == SetupSource::Project && pin.setup_root.path() != record.dir {
+            return Err(DataError::Other(
+                "project setup root differs from the catalogue folder".into(),
+            ));
+        }
+        let membership = pin.membership();
+        if self
+            .project_membership
+            .as_ref()
+            .is_some_and(|m| m != &membership)
+        {
+            return Err(DataError::Other(
+                "project pin differs from session membership".into(),
+            ));
+        }
+        let primary = pin.primary_binding();
+        let source = crate::data::config::ProjectConfigSource {
+            record,
+            repos: pin
+                .bindings
+                .iter()
+                .map(|b| (b.id, b.slug.clone(), b.host_root.clone()))
+                .collect(),
+        };
+        let mut layers = ConfigLayers::load_with_project(
+            &self.env,
+            Some(&primary.host_root),
+            Some(&source),
+            self.config.layers().set.clone(),
+        )?;
+        layers.task = self.config.layers().task.clone();
+        layers.refresh_env(&self.env)?;
+        let config = EffectiveConfig::resolve(layers, self.flags.clone(), self.env.clone())?;
+        config.validate_setup_paths(&primary.host_root, pin.setup_root.path())?;
+        let workdir = pin
+            .subdir
+            .as_ref()
+            .map_or_else(|| primary.host_root.clone(), |s| primary.host_root.join(s));
+        if pin.subdir.is_some() {
+            let canonical =
+                std::fs::canonicalize(&workdir).map_err(|e| DataError::io(&workdir, e))?;
+            if !canonical.starts_with(&primary.host_root) {
+                return Err(DataError::Other(
+                    "project subdirectory escapes binding".into(),
+                ));
+            }
+        }
+        self.replace_config(config)?;
+        self.git_root = primary.host_root.clone();
+        self.is_git_repo = primary.is_git;
+        self.mount_authority = SessionMountAuthority::Granted(primary.authority.clone());
+        self.session_type = match &self.session_type {
+            SessionType::Local { .. } => SessionType::Local { workdir },
+            SessionType::Remote {
+                repo_url, branch, ..
+            } => SessionType::Remote {
+                repo_url: repo_url.clone(),
+                branch: branch.clone(),
+                cloned_path: workdir,
+            },
+        };
+        self.definition_root = pin.setup_root.path().to_path_buf();
+        self.project_membership = Some(membership);
+        self.project_pin = Some(pin);
+        self.project_config_frozen = false;
+        Ok(())
+    }
+    /// Set only after command admission has sealed an invocation snapshot.
+    pub fn freeze_project_config(&mut self) -> Result<(), DataError> {
+        if self.project_pin.is_none() {
+            return Err(DataError::Other(
+                "cannot freeze an unresolved project invocation".into(),
+            ));
+        }
+        self.project_config_frozen = true;
+        Ok(())
+    }
+
     pub fn prerequisite_policy(&self) -> crate::data::config::workflows::PrerequisitePolicy {
         self.effective_config().prerequisite_policy(
             crate::data::config::workflows::PrerequisiteResolveContext {
@@ -609,6 +760,7 @@ impl Session {
                 available_agents: Some(invoker.available_agents.clone()),
                 overrides: invoker.config.layers().set.clone(),
                 mount_authority: None,
+                project: invoker.project_membership.clone(),
             },
         )?;
         // The invoker's repo `runtime.builtin` block and `agents.default`, and
@@ -644,9 +796,17 @@ impl Session {
         // published or which tracker a step's references resolve against.
         layers.repo.work_items = invoker_layers.repo.work_items.clone();
         layers.global = invoker_layers.global.clone();
+        layers.project = invoker_layers.project.clone();
+        layers.mounted_repos = invoker_layers.mounted_repos.clone();
+        if invoker.project_pin.is_some() {
+            layers = invoker_layers.clone();
+        }
         layers.env = invoker_layers.env.clone();
-        session.config =
+        *session.config =
             EffectiveConfig::resolve(layers, session.flags.clone(), session.env.clone())?;
+        session.project_membership = invoker.project_membership.clone();
+        session.project_pin = invoker.project_pin.clone();
+        session.project_config_frozen = invoker.project_config_frozen;
         session.definition_root = invoker.definition_root.clone();
         session.lease_images = invoker.lease_images.clone();
         session.repo_context = invoker.repo_context.clone();
@@ -668,6 +828,9 @@ impl Session {
     ) -> Result<Self, DataError> {
         let now = SystemTime::now();
         Ok(Self {
+            project_membership: invoker.project_membership.clone(),
+            project_pin: invoker.project_pin.clone(),
+            project_config_frozen: invoker.project_config_frozen,
             id: SessionId::new(),
             inline_work_item: invoker.inline_work_item.clone(),
             staged_work_item: invoker.staged_work_item.clone(),
@@ -722,7 +885,18 @@ impl Session {
                 crate::data::mount_authority::MountAuthority::local_invocation(&git_root),
             ),
         };
-        let layers = ConfigLayers::load(&env, Some(&git_root), opts.overrides.clone())?;
+        if let Some(membership) = &opts.project {
+            membership.validate()?;
+        }
+        let layers = ConfigLayers::load(
+            &env,
+            if opts.project.is_some() {
+                None
+            } else {
+                Some(&git_root)
+            },
+            opts.overrides.clone(),
+        )?;
         let config = EffectiveConfig::resolve(layers, opts.flags.clone(), env.clone())?;
 
         // One agent-precedence rule, and it is `EffectiveConfig`'s
@@ -738,6 +912,9 @@ impl Session {
         let now = SystemTime::now();
 
         Ok(Self {
+            project_membership: opts.project,
+            project_pin: None,
+            project_config_frozen: false,
             mount_authority,
             id: SessionId::new(),
             inline_work_item: None,
@@ -749,7 +926,7 @@ impl Session {
             definition_root: git_root.clone(),
             git_root,
             is_git_repo,
-            config,
+            config: Box::new(config),
             env,
             flags: opts.flags,
             default_agent,
@@ -776,14 +953,16 @@ impl Session {
         self.lease_images
             .as_ref()
             .map(|i| i.project.clone())
-            .unwrap_or_else(|| crate::data::image_tags::project_image_tag(self.git_root()))
+            .unwrap_or_else(|| crate::data::image_tags::setup_project_image_tag(&self.setup_root()))
     }
     pub fn agent_image_tag(&self, agent: &str) -> String {
         self.lease_images
             .as_ref()
             .and_then(|i| i.agents.get(agent))
             .cloned()
-            .unwrap_or_else(|| crate::data::image_tags::agent_image_tag(self.git_root(), agent))
+            .unwrap_or_else(|| {
+                crate::data::image_tags::setup_agent_image_tag(&self.setup_root(), agent)
+            })
     }
 
     pub fn set_inline_work_item(&mut self, path: PathBuf) {
@@ -927,22 +1106,57 @@ impl Session {
     /// layer; replace the snapshot only after every file and the merge pass
     /// validation, so a bad edit cannot partially update this session.
     pub fn reload_config(&mut self) -> Result<(), DataError> {
-        let previous = self.config.layers();
-        let mut layers = ConfigLayers::load(&self.env, Some(&self.git_root), previous.set.clone())?;
-        layers.task = previous.task.clone();
-        if let Some(task) = &layers.task {
-            layers.env = env_overrides(&self.env, &[&layers.global, &layers.repo, task])?;
+        if self.project_config_frozen {
+            return Ok(());
         }
+        let previous = self.config.layers();
+        let mut layers = if let Some(pin) = &self.project_pin {
+            let record =
+                crate::data::project::ProjectStore::from_env(&self.env)?.find(pin.project_id)?;
+            if record.status != crate::data::project::ProjectStatus::Ready {
+                return Err(DataError::Other(
+                    "project needs approval before reload".into(),
+                ));
+            }
+            // A binding/setup edit needs fresh command authorization and a new invocation pin.
+            if record.metadata.digest() != pin.metadata_digest {
+                return Err(DataError::Other(
+                    "project metadata changed; authorize and pin a new invocation".into(),
+                ));
+            }
+            let source = crate::data::config::ProjectConfigSource {
+                record: &record,
+                repos: pin
+                    .bindings
+                    .iter()
+                    .map(|b| (b.id, b.slug.clone(), b.host_root.clone()))
+                    .collect(),
+            };
+            ConfigLayers::load_with_project(
+                &self.env,
+                Some(&self.git_root),
+                Some(&source),
+                previous.set.clone(),
+            )?
+        } else if self.project_membership.is_some() {
+            return Err(DataError::Other(
+                "named project session has no authorized project pin".into(),
+            ));
+        } else {
+            ConfigLayers::load(&self.env, Some(&self.git_root), previous.set.clone())?
+        };
+        layers.task = previous.task.clone();
+        layers.refresh_env(&self.env)?;
         let config = EffectiveConfig::resolve(layers, self.flags.clone(), self.env.clone())?;
         self.replace_config(config)
     }
 
-    fn replace_config(&mut self, config: EffectiveConfig) -> Result<(), DataError> {
+    pub(crate) fn replace_config(&mut self, config: EffectiveConfig) -> Result<(), DataError> {
         let default_agent = config
             .agent()
             .map(|name| AgentName::new(&name))
             .transpose()?;
-        self.config = config;
+        *self.config = config;
         self.default_agent = default_agent;
         Ok(())
     }
@@ -972,6 +1186,7 @@ impl Session {
     ) -> Result<(), DataError> {
         let mut layers = self.config.layers().clone();
         layers.task = Some(task);
+        layers.refresh_env(&self.env)?;
         self.replace_config(EffectiveConfig::resolve(
             layers,
             self.flags.clone(),

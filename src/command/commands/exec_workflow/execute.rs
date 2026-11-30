@@ -148,6 +148,23 @@ impl Command for ExecWorkflowCommand {
             return Err(e);
         }
 
+        // Named projects (WI 0045): `repo` selectors and context scopes of
+        // every overlay list are checked before prerequisites or a worktree.
+        let named_project = self.session.project_membership().is_some();
+        if let Err(e) = preflight_project_workflow(&workflow, &self.session, &[]) {
+            frontend.write_message(UserMessage {
+                level: MessageLevel::Error,
+                text: format!("exec workflow: {e}"),
+            });
+            return Err(e);
+        }
+        if named_project && self.session.session_type().is_remote() {
+            return Err(CommandError::ProjectRemoteMissing {
+                reason: "named-project workflows run on the daemon that owns the project bindings"
+                    .into(),
+            });
+        }
+
         // Custom agent definitions are reviewed once per distinct agent
         // before anything resolves them (the preflight below included).
         if let Err(e) = frontend.with(|frontend| {
@@ -254,9 +271,13 @@ impl Command for ExecWorkflowCommand {
         // 2. Resolve mount scope — confirm with the user when cwd differs from git root.
         let cwd = self.session.working_dir().to_path_buf();
         let git_root_for_scope = self.session.git_root().to_path_buf();
-        let mount_path = match frontend
-            .with(|frontend| MountScope::resolve(&cwd, &git_root_for_scope, frontend))
-        {
+        // A named project's scope was decided per binding when it was
+        // created; its mounts come from the launch plan, never a mount scope.
+        let mount_path = match if named_project {
+            Ok(cwd.clone())
+        } else {
+            frontend.with(|frontend| MountScope::resolve(&cwd, &git_root_for_scope, frontend))
+        } {
             Ok(p) => p,
             Err(e) => {
                 frontend.write_message(UserMessage {
@@ -293,15 +314,55 @@ impl Command for ExecWorkflowCommand {
         // without a worktree creates nothing before `execute_prepared`, so it
         // is left to ask there.
         let mut state_resume_settled = false;
-        let worktree_lifecycle = if self.flags.worktree && !self.session.session_type().is_remote()
+        let plan_access = project_plan_access(command_access, self.flags.plan);
+        // Named projects isolate every writable Git binding (§12.2). The set
+        // is planned before anything is created: a writable plain-directory
+        // binding is refused here.
+        let mut project_worktrees =
+            if named_project && self.flags.worktree && !self.session.session_type().is_remote() {
+                let pin = self
+                    .session
+                    .project()
+                    .ok_or(CommandError::ProjectPlanMissing)?;
+                match crate::command::commands::worktree_lifecycle::ProjectWorktreeSet::plan(
+                    Arc::clone(&self.engines.git_engine),
+                    pin,
+                    uuid::Uuid::new_v4(),
+                    &WorktreeLifecycle::name_for(work_item.as_ref(), &workflow_path)
+                        .in_project(&pin.dir_name),
+                    plan_access,
+                ) {
+                    Ok(set) => Some(set),
+                    Err(e) => {
+                        frontend.write_message(UserMessage {
+                            level: MessageLevel::Error,
+                            text: format!("exec workflow: {e}"),
+                        });
+                        return Err(e);
+                    }
+                }
+            } else {
+                None
+            };
+        let project_primary_lifecycle = project_worktrees
+            .as_ref()
+            .and_then(|set| set.primary_lifecycle());
+        let mut primary_existed = false;
+        let worktree_lifecycle = if self.flags.worktree
+            && !self.session.session_type().is_remote()
+            && (!named_project || project_primary_lifecycle.is_some())
         {
             let git_root = self.session.git_root().to_path_buf();
             let worktree_name = WorktreeLifecycle::name_for(work_item.as_ref(), &workflow_path);
-            let lifecycle = match WorktreeLifecycle::open(
-                Arc::clone(&self.engines.git_engine),
-                git_root,
-                &worktree_name,
-            ) {
+            let opened = match project_primary_lifecycle {
+                Some(lifecycle) => Ok(lifecycle),
+                None => WorktreeLifecycle::open(
+                    Arc::clone(&self.engines.git_engine),
+                    git_root,
+                    &worktree_name,
+                ),
+            };
+            let lifecycle = match opened {
                 Ok(l) => l,
                 Err(e) => {
                     frontend.write_message(UserMessage {
@@ -354,6 +415,7 @@ impl Command for ExecWorkflowCommand {
             };
             state_resume_settled = true;
 
+            primary_existed = lifecycle.worktree_path().exists();
             let prepared_worktree = frontend
                 .prepare_worktree(
                     lifecycle,
@@ -381,6 +443,60 @@ impl Command for ExecWorkflowCommand {
             None
         };
 
+        // Prepare every secondary binding now that the primary exists; on a
+        // failure only the unused worktrees this attempt created are removed.
+        let mut checkouts = Vec::new();
+        if let (Some(set), Some(path)) = (project_worktrees.as_mut(), worktree_path.as_ref()) {
+            match frontend
+                .with(|frontend| set.after_primary(path.clone(), !primary_existed, frontend))
+            {
+                Ok(prepared) => checkouts = prepared,
+                Err(e) => {
+                    frontend.write_message(UserMessage {
+                        level: MessageLevel::Error,
+                        text: format!("exec workflow: project worktree prepare failed: {e}"),
+                    });
+                    return Err(e);
+                }
+            }
+        }
+        // One immutable plan for every container of this invocation.
+        // The run holds the project's use (and, with a writable setup mount,
+        // writable-setup) lease until it ends, so the project cannot be
+        // deleted or its settings edited under a live container (M3/F06).
+        let (project_plan, project_leases) = match resolve_workflow_plan(
+            &self.engines,
+            &self.session,
+            plan_access,
+            &checkouts,
+            &workflow_launch_agents(&workflow, &self.session, &self.flags, &launch_modes),
+        )
+        .and_then(|plan| {
+            let leases = crate::command::commands::chat::project_launch::leases(
+                &self.session,
+                plan.as_deref(),
+            )?;
+            let contexts = match &plan {
+                Some(_) => ProjectRun::context_identities(&self.session, &self.engines)?,
+                None => Default::default(),
+            };
+            Ok((plan, (leases, contexts)))
+        }) {
+            Ok(admitted) => admitted,
+            Err(e) => {
+                if let Some(set) = &project_worktrees {
+                    frontend.with(|frontend| {
+                        set.rollback(set.checkouts(), frontend);
+                    });
+                }
+                frontend.write_message(UserMessage {
+                    level: MessageLevel::Error,
+                    text: format!("exec workflow: {e}"),
+                });
+                return Err(e);
+            }
+        };
+
         // 4b. Override mount path when a worktree is active so setup/teardown
         // containers bind to the worktree checkout, not the main repo.
         let mount_path = if let Some(ref wt) = worktree_path {
@@ -394,7 +510,7 @@ impl Command for ExecWorkflowCommand {
         // Without this, the worktree's `.git` pointer file references a host
         // path that doesn't exist inside the container, breaking all git ops.
         let worktree_git_mount: Option<crate::engine::container::options::OverlaySpec> =
-            if worktree_path.is_some() {
+            if worktree_path.is_some() && project_plan.is_none() {
                 worktree_git_overlay(&self.engines.git_engine, &git_root_for_scope, &mount_path)?
             } else {
                 None
@@ -439,6 +555,12 @@ impl Command for ExecWorkflowCommand {
             launch_modes,
             skip_state_resume_prompt: state_resume_settled,
             prerequisites,
+            project: project_plan.map(|plan| ProjectRun {
+                plan,
+                worktrees: project_worktrees,
+                _leases: project_leases.0,
+                contexts: project_leases.1,
+            }),
         };
         execute_prepared_with_outputs(
             &self.flags,

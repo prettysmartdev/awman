@@ -11,6 +11,7 @@ pub enum CommandOutcome {
     Relayed(crate::data::frontend_protocol::CommandResultWire),
     Attach(crate::command::commands::attach::AttachOutcome),
     Init(crate::command::commands::init::InitOutcome),
+    ProjectSetup(crate::command::project::setup::ProjectSetupOutcome),
     Ready(crate::command::commands::ready::ReadyOutcome),
     Chat(crate::command::commands::chat::ChatOutcome),
     Agents(crate::command::commands::agents::AgentsOutcome),
@@ -76,6 +77,9 @@ impl CommandOutcome {
             // a failed required build/import stage must never exit 0, for
             // the CLI's process exit code and the API's command status alike.
             Self::Ready(outcome) if !outcome.ready => 1,
+            // A requested refresh agent that did not finish its work is not
+            // successful preparation (WI 0045 §3a).
+            Self::ProjectSetup(outcome) if outcome.audit.is_failure() => 1,
             _ if self.is_partial_failure() => 1,
             _ => 0,
         }

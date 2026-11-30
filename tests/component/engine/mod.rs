@@ -34,3 +34,5 @@ mod remote;
 mod sandbox;
 mod terminal;
 mod workflow;
+
+mod project;

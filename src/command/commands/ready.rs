@@ -351,6 +351,12 @@ impl Command for ReadyCommand {
         });
 
         let mut session = self.session;
+        #[cfg(windows)]
+        if session.project_membership().is_some() {
+            return Err(CommandError::ProjectRuntimeUnsupported {
+                runtime: "Windows".into(),
+            });
+        }
         // Resolve the agent from .awman/config.json (or global default), so
         // the per-agent Dockerfile lookup and image-tag computation match
         // whatever the user actually configured. Falls back to "claude" only

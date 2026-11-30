@@ -152,7 +152,9 @@ export interface OpenTabOptions {
   annotations: Annotations;
   startup: StartupSpawn;
   lease_id?: LeaseId | null;
+  project?: OpenTabProject;
 }
+export interface OpenTabProject { project_id: Uuid; primary?: Uuid; subdir?: string }
 
 // Rust: data::frontend_protocol::SubmitInput (tag = "source")
 export type SubmitInput =
@@ -272,6 +274,8 @@ export interface Hello {
 // Rust: data::frontend_protocol::FrontendFrame (tag = "type", rename_all = snake_case)
 export type FrontendFrame =
   | ({ type: 'hello' } & Hello)
+  | { type: 'capabilities'; capabilities: string[] }
+  | { type: 'project'; request_id: Uuid; request: ProjectRequestWire }
   | { type: 'worker_queue'; request_id: number; tab_id: TabId; request: QueueRequest }
   | { type: 'open_tab'; dir: string; options: OpenTabOptions }
   | { type: 'close_tab'; tab_id: TabId }
@@ -301,7 +305,9 @@ export type EngineFrame =
       protocol: string;
       build: string;
       role: FrontendRole;
+      capabilities?: string[];
     }
+  | { type: 'project_result'; request_id: Uuid; result: ProjectResultWire }
   | ({ type: 'snapshot' } & InstanceSnapshot)
   /** `bytes` = base64 of a slice of `serde_json::to_vec(&InstanceSnapshot)`; chunk is 0-based, `of` = total. */
   | { type: 'snapshot_chunk'; chunk: number; of: number; bytes: Base64 }
@@ -620,6 +626,7 @@ export interface SlotSnapshot {
 // Rust: data::instance_snapshot::TabSnapshot
 export interface TabSnapshot {
   tab_id: TabId;
+  project_id?: Uuid;
   session: SessionView;
   kind: TabKindWire;
   label: TabLabelWire;
@@ -676,6 +683,7 @@ export interface InstanceSnapshot {
   squad_health: SquadHealthWire;
   pending_dialogs: PendingDialog[];
   running_jobs: number;
+  projects?: ProjectsProjection;
 }
 
 // Rust: data::instance_snapshot::AnnotationTarget (tag = "target")
@@ -688,6 +696,7 @@ export type AnnotationTarget =
 // Rust: data::instance_snapshot::InstanceDelta (tag = "delta", content = "value", rename_all = snake_case)
 // Every variant carries content; newtype variants put the inner value directly in `value`.
 export type InstanceDelta =
+  | { delta: 'projects'; value: ProjectsProjection }
   | { delta: 'tab_opened'; value: TabSnapshot }
   | { delta: 'tab_closed'; value: { tab_id: TabId } }
   | { delta: 'tab_label'; value: { tab_id: TabId; label: TabLabelWire } }
@@ -737,6 +746,31 @@ export type InstanceDelta =
   | { delta: 'active_tab_hint'; value: { tab_id: TabId } }
   | { delta: 'dialog_pending'; value: PendingDialog }
   | { delta: 'dialog_resolved'; value: { dialog_id: DialogId } };
+
+export type ProjectEntryStatus = { state: 'ready' | 'needs_approval' } | { state: 'unavailable'; code: string; message: string };
+export type ProjectSetupSource = 'primaryRepo' | 'project';
+export interface ProjectRepoView { id: Uuid; slug: string; root_display: string; mount_scope: 'gitRoot' | 'directory'; guest_path: string; is_primary: boolean; available: boolean }
+export interface ProjectEntry { id: Uuid | null; name: string; abbreviation: string; status: ProjectEntryStatus; tabs: TabId[]; last_tab: TabId | null; attention: number; setup_source: ProjectSetupSource | null; revision: string | null; repos: ProjectRepoView[] }
+export interface MalformedProjectView { dir_name: string; code: string; message: string }
+export interface ProjectsProjection { revision: number; sidebar_visible: boolean; selected: Uuid | null; entries: ProjectEntry[]; malformed: MalformedProjectView[] }
+export type ProjectIssueField = { field: 'name' | 'primary' | 'setup_source' | 'general' } | { field: 'repo' | 'slug'; index: number };
+export interface ProjectIssue { code: string; field: ProjectIssueField; message: string }
+export type RepoDraftSource = { kind: 'local'; path: string } | { kind: 'remote'; repo_url: string; branch?: string };
+export interface RepoDraft { slug?: string; source: RepoDraftSource; mount_scope?: 'gitRoot' | 'directory' }
+export interface ProjectDraft { name: string; repos: RepoDraft[]; primary: number; setup_source: ProjectSetupSource }
+export type ProjectRequestWire = { op: 'list' } | { op: 'validate'; draft: ProjectDraft } | { op: 'create'; draft: ProjectDraft }
+  | { op: 'edit'; project_id: Uuid; revision: string; edit: ProjectEditWire } | { op: 'approve'; project_id: Uuid; revision: string }
+  | { op: 'delete'; project_id: Uuid; revision: string } | { op: 'select'; project_id: Uuid | null } | { op: 'close'; project_id: Uuid } | { op: 'reorder'; order: Uuid[] };
+export type ProjectEditWire = { edit: 'rename'; name: string } | { edit: 'add_repo'; repo: RepoDraft } | { edit: 'remove_repo'; repo: Uuid } | { edit: 'set_primary'; repo: Uuid } | { edit: 'set_setup_source'; source: ProjectSetupSource };
+export interface ProjectRepoPreview { slug: string; root: string; mount_scope: 'gitRoot' | 'directory'; guest_path: string; is_git: boolean; is_primary: boolean }
+export interface SetupRequirements { missing_config: boolean; missing_project_dockerfile: boolean; project_dockerfile: string; missing_agent_dockerfiles: string[]; unwritable: boolean; symlinked_entries: string[] }
+export interface ProjectPreview { dir_name: string; project_dir: string; repos: ProjectRepoPreview[]; setup_source: ProjectSetupSource; setup_origin: string; requirements: SetupRequirements; offer_project_setup: boolean; offer_refresh_audit: boolean }
+export interface ProjectValidation { ok: boolean; issues: ProjectIssue[]; preview: ProjectPreview | null }
+export interface ProjectViewWire { id: Uuid; name: string; dir_name: string; project_dir: string; status: ProjectEntryStatus; revision: string; setup_source: ProjectSetupSource; primary_repo_id: Uuid; repos: ProjectRepoView[] }
+export interface ProjectListWire { projects: ProjectViewWire[]; malformed: MalformedProjectView[] }
+export type ProjectResponseWire = { kind: 'list'; projects: ProjectListWire } | { kind: 'validation'; validation: ProjectValidation }
+  | { kind: 'project'; project: ProjectViewWire; next: ('first_tab' | 'refresh_audit')[] } | { kind: 'selected'; focus_tab?: TabId | null } | { kind: 'done' };
+export type ProjectResultWire = { status: 'ok'; response: ProjectResponseWire } | { status: 'error'; code: string; message: string; issues: ProjectIssue[] };
 
 export type InstanceDeltaType = InstanceDelta['delta'];
 export type InstanceDeltaOf<T extends InstanceDeltaType> = Extract<InstanceDelta, { delta: T }>;
@@ -1618,6 +1652,8 @@ export interface SquadRunCanceled {
 
 export const FRONTEND_FRAME_TYPES = [
   'hello',
+  'capabilities',
+  'project',
   'worker_queue',
   'open_tab',
   'close_tab',
@@ -1635,6 +1671,7 @@ export const FRONTEND_FRAME_TYPES = [
 
 export const ENGINE_FRAME_TYPES = [
   'worker_queue',
+  'project_result',
   'command_bytes',
   'welcome',
   'snapshot',
@@ -1651,6 +1688,7 @@ export const ENGINE_FRAME_TYPES = [
 ] as const;
 
 export const INSTANCE_DELTA_TYPES = [
+  'projects',
   'tab_opened',
   'tab_closed',
   'tab_label',

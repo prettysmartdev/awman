@@ -23,6 +23,9 @@ pub enum ContextApiError {
     Unavailable(String),
     #[error("{0}")]
     CommandNotFound(String),
+    /// The caller's project authorization does not cover this action.
+    #[error("{0}")]
+    Forbidden(String),
     #[error(transparent)]
     Data(#[from] crate::data::error::DataError),
 }
@@ -36,7 +39,10 @@ impl ContextApiError {
             Self::Conflict(_) => "conflict",
             Self::Unavailable(_) => "unavailable",
             Self::CommandNotFound(_) => "command_not_found",
+            Self::Forbidden(_) => "forbidden",
             Self::Data(_) => "internal",
         }
     }
 }
+
+pub mod project_api;

@@ -15,13 +15,23 @@ pub use crate::command::commands::agent_trust::{
     ensure_agent_trusted, ensure_workflow_agents_trusted, AgentTrustFrontend, AgentTrustReview,
     HostCommandReview, TrustDecision, TrustOutcome,
 };
+use crate::command::context::scope::{RepoContextScope, RepoContextSource};
 use crate::command::error::CommandError;
 use crate::data::config::agents::LaunchMode;
-use crate::data::config::overlays::{ContextOverlaySpec, ContextScope, TypedOverlay};
+use crate::data::config::overlays::{
+    ContextOverlaySpec, ContextScope, OverlayPermission, TypedOverlay,
+};
 use crate::data::config::EffectiveConfig;
+use crate::data::context::{
+    project_context_guidance, secondary_repo_context_guidance, RepoContextIdentities,
+};
 use crate::data::fs::ContextDirResolver;
 use crate::data::message::{MessageLevel, UserMessage, UserMessageSink};
-use crate::data::session::{AgentName, Session};
+use crate::data::project::{
+    secondary_repo_context_guest_path, RepoBindingId, PROJECT_CONTEXT_GUEST_PATH,
+};
+use crate::data::session::{AgentName, RepoContextBinding, Session};
+use crate::data::workspace::WorkspaceAccess;
 use crate::engine::agent::definition::SystemPromptMode;
 use crate::engine::agent::first_party::{first_party, FIRST_PARTY_AGENTS};
 use crate::engine::agent::registry::AgentRegistry;
@@ -30,6 +40,33 @@ use crate::engine::context_prompt::{ContextPromptBuilder, WorkflowStepInfo};
 use crate::engine::error::EngineError;
 use crate::engine::git::GitEngine;
 use crate::engine::overlay::ContextOverlay;
+
+/// Validate and create one context directory. `false` means it could not be
+/// created and was reported; the launch goes on without that mount and its
+/// prompt section. An unsafe path is always an error.
+fn prepare_context_dir(
+    resolver: &ContextDirResolver,
+    host_path: &std::path::Path,
+    sink: &mut dyn UserMessageSink,
+) -> Result<bool, CommandError> {
+    crate::data::fs::context_dirs::validate_context_path(resolver.awman_home(), host_path)
+        .map_err(context_refused)?;
+    if let Err(e) = ContextDirResolver::ensure_exists(host_path) {
+        tracing::warn!(%e, "context overlay directory creation failed");
+        sink.write_message(UserMessage {
+            level: MessageLevel::Warning,
+            text: "context overlay: failed to create directory".into(),
+        });
+        return Ok(false);
+    }
+    Ok(true)
+}
+
+/// A fixed, path-free refusal; the detail goes to the log.
+fn context_refused(error: crate::data::error::DataError) -> CommandError {
+    tracing::warn!(%error, "context overlay path refused");
+    CommandError::Other("context overlay directory is unavailable".into())
+}
 
 /// Result of resolving an ACP request for a concrete agent.
 ///
@@ -50,11 +87,18 @@ pub enum LaunchModeDecision {
 pub struct LaunchPolicy<'a> {
     session: &'a Session,
     git: Option<&'a GitEngine>,
+    workspace_access: Option<WorkspaceAccess>,
+    context_identities: Option<RepoContextIdentities>,
 }
 
 impl<'a> LaunchPolicy<'a> {
     pub fn for_session(session: &'a Session) -> Self {
-        Self { session, git: None }
+        Self {
+            session,
+            git: None,
+            workspace_access: None,
+            context_identities: None,
+        }
     }
 
     /// Supply the git engine `resolve_context_overlays` needs to name the
@@ -69,11 +113,110 @@ impl<'a> LaunchPolicy<'a> {
         self
     }
 
-    /// The repository's `origin` URL, or `None` when there is no git engine,
-    /// no remote, or the remote is configured empty.
-    fn remote_url(&self) -> Option<String> {
+    /// Declare the launch's effective workspace access: the launch plan's
+    /// access, which covers `--read-only-workspace`, `--plan` and their
+    /// per-step equivalents.
+    ///
+    /// A named-project launch must declare it before project or repository
+    /// contexts resolve, and a read-only one mounts both read-only. The
+    /// Default project ignores it: its contexts keep their own permission.
+    pub fn with_workspace_access(mut self, access: WorkspaceAccess) -> Self {
+        self.workspace_access = Some(access);
+        self
+    }
+
+    /// Reuse the repository context identities frozen at admission (retries,
+    /// generated steps, recovery) instead of reading Git origins again.
+    pub fn with_context_identities(mut self, identities: RepoContextIdentities) -> Self {
+        self.context_identities = Some(identities);
+        self
+    }
+
+    /// Refuse context scopes this session cannot provide. Touches nothing on
+    /// disk, so preflight calls it on every collected overlay set before images,
+    /// worktrees or credentials are prepared; `resolve_context_overlays`
+    /// applies it again.
+    ///
+    /// `context(project)` needs a named project and never falls back to another
+    /// scope. A named session without a pinned invocation can resolve neither
+    /// project nor repository contexts.
+    pub fn require_context_scopes(&self, specs: &[ContextOverlaySpec]) -> Result<(), CommandError> {
+        let wants = |scope| specs.iter().any(|spec| spec.scope == scope);
+        if self.session.project_membership().is_none() {
+            if wants(ContextScope::Project) {
+                return Err(CommandError::ProjectContextScope);
+            }
+        } else if self.session.project().is_none()
+            && (wants(ContextScope::Project) || wants(ContextScope::Repo))
+        {
+            return Err(CommandError::ProjectPlanMissing);
+        }
+        Ok(())
+    }
+
+    /// The repository context identity of every binding of the pinned project,
+    /// to be stored in the run snapshot at admission. Session-keyed and staged
+    /// contexts are durable already and are not recorded. Creates nothing.
+    pub fn resolve_context_identities(&self) -> Result<RepoContextIdentities, CommandError> {
+        let pin = self
+            .session
+            .project()
+            .ok_or(CommandError::ProjectPlanMissing)?;
+        let resolver = self.context_resolver()?;
+        let scope = RepoContextScope::new(&resolver, self.session);
+        let mut identities = RepoContextIdentities::default();
+        if matches!(self.session.repo_context(), RepoContextBinding::Staged(_)) {
+            return Ok(identities);
+        }
+        for binding in &pin.bindings {
+            let dir = if binding.id == pin.primary {
+                if !matches!(self.session.repo_context(), RepoContextBinding::Inferred) {
+                    continue;
+                }
+                let remote = self.remote_url(scope.inference_root());
+                scope.resolve(None, remote.as_deref()).host_dir
+            } else {
+                let remote = self.remote_url(&binding.host_root);
+                resolver.repo_dir(remote.as_deref(), &binding.host_root)
+            };
+            identities
+                .insert(&resolver, binding.id, &dir)
+                .map_err(context_refused)?;
+        }
+        Ok(identities)
+    }
+
+    fn context_resolver(&self) -> Result<ContextDirResolver, CommandError> {
+        ContextDirResolver::from_env(self.session.env()).map_err(|e| {
+            tracing::warn!(%e, "context resolver failed");
+            CommandError::Other("context directory is unavailable".into())
+        })
+    }
+
+    /// The frozen directory of `binding`. A frozen set that lacks it is
+    /// refused rather than inferred again.
+    fn frozen_repo_dir(
+        &self,
+        resolver: &ContextDirResolver,
+        identities: &RepoContextIdentities,
+        binding: RepoBindingId,
+    ) -> Result<std::path::PathBuf, CommandError> {
+        identities
+            .dir(resolver, binding)
+            .map_err(context_refused)?
+            .ok_or_else(|| {
+                CommandError::Other(
+                    "the admitted run has no repository context identity for a project binding"
+                        .into(),
+                )
+            })
+    }
+
+    /// The `origin` URL of the repository at `root`, or `None` when there is
+    /// no git engine, no remote, or the remote is configured empty.
+    fn remote_url(&self, root: &std::path::Path) -> Option<String> {
         self.git
-            .and_then(|git| git.remote_effective_url(self.session.git_root(), "origin"))
+            .and_then(|git| git.remote_effective_url(root, "origin"))
     }
 
     /// Resolve the agent name to use for a command, in precedence order:
@@ -238,6 +381,12 @@ impl<'a> LaunchPolicy<'a> {
     ///
     /// `agent` is used to emit `Warning`/`Info` `UserMessage`s when the agent's
     /// system-prompt delivery is degraded (`Replace`) or unsupported.
+    ///
+    /// Overlays and prompt sections are ordered global → project → repo →
+    /// workflow, and the first spec of a scope selects its permission. In a
+    /// named project `context(repo)` mounts the primary repository's context at
+    /// `/awman/context/repo` and each other binding's under
+    /// `/awman/context/repos/<slug>`; see [`Self::with_workspace_access`].
     pub fn resolve_context_overlays(
         &self,
         specs: &[ContextOverlaySpec],
@@ -247,45 +396,80 @@ impl<'a> LaunchPolicy<'a> {
         sink: &mut dyn UserMessageSink,
     ) -> Result<(Vec<ContextOverlay>, Option<String>), CommandError> {
         let mut specs = specs.to_vec();
-        if matches!(
-            self.session.repo_context(),
-            crate::data::session::RepoContextBinding::Staged(_)
-        ) && !specs.iter().any(|s| s.scope == ContextScope::Repo)
+        if matches!(self.session.repo_context(), RepoContextBinding::Staged(_))
+            && !specs.iter().any(|s| s.scope == ContextScope::Repo)
         {
             specs.push(ContextOverlaySpec {
                 key: None,
                 scope: ContextScope::Repo,
-                permission: crate::data::config::overlays::OverlayPermission::ReadWrite,
+                permission: OverlayPermission::ReadWrite,
             });
         }
         if specs.is_empty() {
             return Ok((vec![], None));
         }
+        self.require_context_scopes(&specs)?;
+        // A stable sort keeps the first source of each scope in front.
+        specs.sort_by_key(|spec| spec.scope.prompt_rank());
+        specs.dedup_by_key(|spec| spec.scope);
 
-        let resolver = ContextDirResolver::from_env(self.session.env()).map_err(|e| {
-            tracing::warn!(%e, "context resolver failed");
-            CommandError::Other("context directory is unavailable".into())
-        })?;
+        let project = self.session.project();
+        let read_only_project = match project {
+            Some(_)
+                if specs.iter().any(|spec| {
+                    matches!(spec.scope, ContextScope::Project | ContextScope::Repo)
+                }) =>
+            {
+                // A launch path that has not declared its access could mount
+                // project knowledge writable in a read-only run.
+                self.workspace_access
+                    .ok_or_else(|| {
+                        tracing::error!(
+                            "named-project context resolution without a declared workspace access"
+                        );
+                        CommandError::ProjectPlanMissing
+                    })?
+                    .is_read_only()
+            }
+            _ => false,
+        };
+
+        let resolver = self.context_resolver()?;
+        let repo_scope = RepoContextScope::new(&resolver, self.session);
 
         // Read once, not once per spec: `remote_url` shells out to git.
-        let remote_url = self.remote_url();
+        let remote_url = self.remote_url(repo_scope.inference_root());
 
         let mut overlays = Vec::new();
-        let mut builder = ContextPromptBuilder::new();
+        let mut global_mounted = false;
+        let mut project_permission = None;
+        let mut repo_mounted = false;
+        let mut secondary_repos = Vec::new();
+        let mut workflow_section = None;
         let mut saw_repo_fallback: Option<std::path::PathBuf> = None;
 
         for spec in &specs {
+            let permission = match spec.scope {
+                ContextScope::Project | ContextScope::Repo if read_only_project => {
+                    OverlayPermission::ReadOnly
+                }
+                _ => spec.permission,
+            };
             let (host_path, container_path) = match spec.scope {
                 ContextScope::Global => {
                     let p = resolver.global_dir();
                     (p, std::path::PathBuf::from("/awman/context/global"))
                 }
-                ContextScope::Repo => {
-                    let resolved = crate::command::context::scope::RepoContextScope::new(
-                        &resolver,
-                        self.session,
+                ContextScope::Project => {
+                    // Only the pinned invocation names the project.
+                    let pin = project.ok_or(CommandError::ProjectContextScope)?;
+                    (
+                        resolver.project_dir(pin.project_id),
+                        std::path::PathBuf::from(PROJECT_CONTEXT_GUEST_PATH),
                     )
-                    .resolve(spec.key.as_ref(), remote_url.as_deref());
+                }
+                ContextScope::Repo => {
+                    let resolved = repo_scope.resolve(spec.key.as_ref(), remote_url.as_deref());
                     if let Some(ignored) = resolved.ignored_overlay_key {
                         sink.write_message(UserMessage {
                             level: MessageLevel::Warning,
@@ -295,7 +479,12 @@ impl<'a> LaunchPolicy<'a> {
                             ),
                         });
                     }
-                    let p = resolved.host_dir;
+                    let mut p = resolved.host_dir;
+                    if let (Some(pin), Some(frozen), RepoContextSource::Inferred { .. }) =
+                        (project, &self.context_identities, &resolved.source)
+                    {
+                        p = self.frozen_repo_dir(&resolver, frozen, pin.primary)?;
+                    }
                     // Detect the `_local/...` fallback so we can surface an Info
                     // message naming the resolved dir.
                     if let Some(suffix) = p.iter().rev().nth(1).and_then(|c| c.to_str()) {
@@ -313,46 +502,58 @@ impl<'a> LaunchPolicy<'a> {
                 }
             };
 
-            crate::data::fs::context_dirs::validate_context_path(resolver.awman_home(), &host_path)
-                .map_err(|e| {
-                    tracing::warn!(%e, "context overlay path refused");
-                    CommandError::Other("context overlay directory is unavailable".into())
-                })?;
-            if let Err(e) = ContextDirResolver::ensure_exists(&host_path) {
-                tracing::warn!(%e, "context overlay directory creation failed");
-                sink.write_message(UserMessage {
-                    level: MessageLevel::Warning,
-                    text: "context overlay: failed to create directory".into(),
+            if prepare_context_dir(&resolver, &host_path, sink)? {
+                overlays.push(ContextOverlay {
+                    scope: spec.scope,
+                    host_path,
+                    container_path,
+                    permission,
                 });
-                continue;
+                match spec.scope {
+                    ContextScope::Global => global_mounted = true,
+                    ContextScope::Project => project_permission = Some(permission),
+                    ContextScope::Repo => repo_mounted = true,
+                    ContextScope::Workflow => {
+                        let builder = ContextPromptBuilder::new();
+                        workflow_section = if let Some(info) = workflow_step_info {
+                            builder.with_workflow(info).build()
+                        } else {
+                            sink.write_message(UserMessage {
+                                level: MessageLevel::Info,
+                                text: "context(workflow) is most useful inside a workflow; \
+                                       workflow state will be empty"
+                                    .to_string(),
+                            });
+                            builder.with_workflow_oneshot().build()
+                        };
+                    }
+                }
             }
 
-            overlays.push(ContextOverlay {
-                scope: spec.scope,
-                host_path,
-                container_path,
-                permission: spec.permission,
-            });
-
-            match spec.scope {
-                ContextScope::Global => {
-                    builder = builder.with_global();
-                }
-                ContextScope::Repo => {
-                    builder = builder.with_repo();
-                }
-                ContextScope::Workflow => {
-                    if let Some(info) = workflow_step_info {
-                        builder = builder.with_workflow(info);
-                    } else {
-                        sink.write_message(UserMessage {
-                            level: MessageLevel::Info,
-                            text: "context(workflow) is most useful inside a workflow; \
-                                   workflow state will be empty"
-                                .to_string(),
-                        });
-                        builder = builder.with_workflow_oneshot();
+            // Every other bound repository keeps its own store at its own
+            // path. An explicit overlay key names the primary's store only.
+            let Some(pin) = project.filter(|_| spec.scope == ContextScope::Repo) else {
+                continue;
+            };
+            if matches!(self.session.repo_context(), RepoContextBinding::Staged(_)) {
+                continue;
+            }
+            for binding in pin.bindings.iter().filter(|b| b.id != pin.primary) {
+                let host_path = match &self.context_identities {
+                    Some(frozen) => self.frozen_repo_dir(&resolver, frozen, binding.id)?,
+                    None => {
+                        let remote = self.remote_url(&binding.host_root);
+                        resolver.repo_dir(remote.as_deref(), &binding.host_root)
                     }
+                };
+                if prepare_context_dir(&resolver, &host_path, sink)? {
+                    overlays.push(ContextOverlay {
+                        scope: ContextScope::Repo,
+                        host_path,
+                        container_path: secondary_repo_context_guest_path(&binding.slug),
+                        permission,
+                    });
+                    secondary_repos.push((binding.slug.clone(), permission));
                 }
             }
         }
@@ -395,7 +596,28 @@ impl<'a> LaunchPolicy<'a> {
             }
         }
 
-        let prompt = builder.build();
+        // global → project → repo (with the secondary map) → workflow.
+        let mut sections = Vec::new();
+        if global_mounted {
+            sections.extend(ContextPromptBuilder::new().with_global().build());
+        }
+        if let Some(permission) = project_permission {
+            sections.push(project_context_guidance(permission, repo_mounted));
+        }
+        let repo_section: Vec<String> = repo_mounted
+            .then(|| ContextPromptBuilder::new().with_repo().build())
+            .flatten()
+            .into_iter()
+            .chain(
+                (!secondary_repos.is_empty())
+                    .then(|| secondary_repo_context_guidance(&secondary_repos)),
+            )
+            .collect();
+        if !repo_section.is_empty() {
+            sections.push(repo_section.join("\n\n"));
+        }
+        sections.extend(workflow_section);
+        let prompt = (!sections.is_empty()).then(|| sections.join("\n---\n"));
         Ok((overlays, prompt))
     }
 

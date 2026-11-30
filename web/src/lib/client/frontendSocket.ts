@@ -65,6 +65,8 @@ import {
   type Hello,
   type InstanceDelta,
   type InstanceSnapshot,
+  type ProjectRequestWire,
+  type ProjectResponseWire,
   type QueueReply,
   type QueueRequest,
   type Seq,
@@ -176,6 +178,8 @@ export class FrontendConnection {
   private readonly pendingAnswers = new Set<string>(); // dialog_id
   private readonly pendingUi = new Map<Seq, PendingUi>();
   private readonly pendingQueue = new Map<number, PendingQueue>();
+  private readonly pendingProjects = new Map<string, { resolve: (response: ProjectResponseWire) => void; reject: (error: Error) => void; timer: unknown }>();
+  private projectCapability: boolean | null = null;
   private nextQueueRequestId = 0;
   private readonly socketFactory: SocketFactory;
   private readonly now: () => number;
@@ -269,6 +273,21 @@ export class FrontendConnection {
     });
   }
 
+  /** Typed daemon-owned project operation. Project data is never persisted in this client. */
+  projectRequest(request: ProjectRequestWire): Promise<ProjectResponseWire> {
+    if (!this.projectCapability) return Promise.reject(new Error('This daemon does not support projects.'));
+    const request_id = crypto.randomUUID();
+    return new Promise((resolve, reject) => {
+      const timer = this.setTimer(() => {
+        this.pendingProjects.delete(request_id);
+        reject(new Error('The project operation did not finish. Reconnect and check the project state before retrying.'));
+      }, 30_000);
+      this.pendingProjects.set(request_id, { resolve, reject, timer });
+      try { this.send({ type: 'project', request_id, request }); }
+      catch (error) { this.clearTimer(timer); this.pendingProjects.delete(request_id); reject(error instanceof Error ? error : new Error('Could not send project operation.')); }
+    });
+  }
+
   close(reason: 'user' | 'navigation' = 'user'): void {
     this.finish({ kind: reason });
   }
@@ -319,6 +338,10 @@ export class FrontendConnection {
     if (this.closedReason) return;
     this.attempt += 1;
     this.stateSubject.set(this.attempt === 1 && this.disconnectedAt === null ? 'connecting' : 'reconnecting');
+    if (this.projectCapability === null) {
+      try { this.projectCapability = (await this.client.status()).capabilities.includes('projects'); }
+      catch { this.projectCapability = false; }
+    }
     if (!(await this.ensurePrimaryLock())) return this.finish({ kind: 'other_primary' });
     if (this.closedReason) return;
     let ticket: string;
@@ -438,6 +461,12 @@ export class FrontendConnection {
       case 'welcome':
         this.frontendId = frame.frontend_id;
         this.roleSubject.set(frame.role);
+        if (this.projectCapability && frame.capabilities?.includes('projects')) {
+          const socket = this.socket;
+          if (socket?.readyState === WS_OPEN) { socket.send(JSON.stringify({ seq: 2, type: 'capabilities', capabilities: ['projects'] })); this.outSeq = 2; }
+          else this.projectCapability = false;
+        }
+        else this.projectCapability = false;
         return true;
       case 'snapshot': {
         const { type: _type, seq: _seq, ...snapshot } = frame as EngineFrame & { seq: number };
@@ -482,6 +511,15 @@ export class FrontendConnection {
           this.pendingQueue.delete(frame.request_id);
           pending.resolve(frame.reply);
         }
+        return true;
+      }
+      case 'project_result': {
+        const pending = this.pendingProjects.get(frame.request_id);
+        if (!pending) return true;
+        this.clearTimer(pending.timer);
+        this.pendingProjects.delete(frame.request_id);
+        if (frame.result.status === 'error') pending.reject(Object.assign(new Error(frame.result.message), { code: frame.result.code, issues: frame.result.issues }));
+        else pending.resolve(frame.result.response);
         return true;
       }
       case 'detach':

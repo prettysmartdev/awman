@@ -14,12 +14,14 @@ pub(super) async fn run(
         .input
         .summary(f.non_interactive, || frontend.ask_workflow_summary())?;
     let name = crate::command::work_item::spec_service::slugify(&title);
-    let dirs = WorkflowDirs::from_env(
-        command.session.env(),
-        Some(command.session.git_root().to_path_buf()),
-    )?;
+    // Project-owned setup keeps its workflows in the project folder's
+    // `.awman/workflows`; nothing is written to a bound repository.
+    let setup = crate::engine::image_prep::image_setup_root(&command.session);
+    let dirs = WorkflowDirs::from_setup_root(command.session.env(), &setup)?;
     let dir = if f.global {
         dirs.global_dir()
+    } else if setup.is_project_owned() {
+        setup.workflows_dir()
     } else {
         command
             .session
@@ -40,6 +42,8 @@ pub(super) async fn run(
     };
     let root = if f.global {
         crate::data::fs::data_paths::data_home(command.session.env())?
+    } else if setup.is_project_owned() {
+        setup.path().to_path_buf()
     } else {
         command.session.git_root().to_path_buf()
     };

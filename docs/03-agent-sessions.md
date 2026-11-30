@@ -21,6 +21,8 @@ chat
 
 In the TUI, the container window opens immediately and all keyboard input is forwarded to the agent. In command mode, the container's stdin/stdout/stderr are directly connected to your terminal.
 
+To work on several repositories at once, open the session in a [named project](#agent-sessions-in-a-project).
+
 Press **Ctrl+C** to exit the agent session when you're done.
 
 `awman chat`'s own exit code is the agent's exit code — a session whose agent
@@ -326,7 +328,7 @@ awman exec prompt --read-only-workspace "Suggest a test plan for the current cha
 The workspace mount is read-only, while these locations remain writable:
 
 - `/awman/output`, when the run has a persistent output directory mounted.
-- Context directories mounted read-write for the run.
+- Context directories mounted read-write for the run. In a [named project](#planning-read-only-runs-and-worktrees), project and repository contexts are read-only too.
 - `/tmp`, which is a temporary filesystem discarded when the run ends.
 - The agent's home directory, used for its own settings and cache files.
 
@@ -637,6 +639,67 @@ A refusal reads like:
 ## Custom agents
 
 Any CLI coding agent that awman does not ship with can be added as a **custom agent**: a small TOML definition in `.awman/agents/` (this repo) or `~/.awman/agents/` (all repos). Once defined and approved, it works with `--agent`, `awman config set agent`, and workflow steps like a built-in agent. Capabilities such as plan, auto and yolo modes, `--model`, and non-interactive mode come from the flags in the definition, and are silently skipped (or rejected, for `--plan`) when the definition does not declare them. See [Custom Agents](15-custom-agents.md) for the full guide, including `awman new agent`.
+
+---
+
+## Agent sessions in a project
+
+A tab in a named [project](01-concepts.md#projects) runs `chat`, `exec prompt` and `exec workflow` with all the project's repositories. Open one from the [TUI](02-using-the-tui.md#tabs-in-a-project) or the [web app](20-webapp.md#projects). Commands you run from your shell, such as `awman chat`, always use the Default project, even inside a project's repository. Default sessions work as described in the rest of this guide, with the repository at `/workspace`.
+
+### What is mounted
+
+| Container path | Contents | Present |
+|---|---|---|
+| `/workspace/repos/<slug>` | One mount for each repository in the project | Always, even for a one-repository project |
+| `/awman/project` | The project folder, [editable setup](07-configuration.md#editing-setup-with-an-agent) | Project-owned setup |
+| `/awman/context/project`, `/awman/context/repo`, `/awman/context/repos/<slug>` | [Context directories](08-overlays.md#contextproject-and-repository-context-in-a-project) | When requested with `context()` |
+
+The agent starts in `/workspace/repos/<slug>` for the primary repository, or in the subdirectory you chose for the tab. Only the repositories themselves are mounted, never a directory that contains them. A linked worktree's shared Git directory is mounted as well, so Git works in it. If any repository is missing or unreadable, the launch fails; awman does not start with only some of them.
+
+awman tells the agent, in its system prompt, the project's name, each repository's path and whether it is writable, the current directory, the setup source and, with project-owned setup, which setup files it can edit. Your context and workflow instructions follow.
+
+### Which agents work in a project
+
+An agent must be able to receive that description. It must also be able to open extra directories whenever there is more than the one it starts in: a second repository, project-owned setup, or a tab started in a subdirectory.
+
+| Agent | In a named project |
+|---|---|
+| `claude`, `codex`, `copilot` | Supported |
+| `cline`, `antigravity` | Only with one repository, primary-repository setup, and the tab at the repository root |
+| `opencode`, `opencode-v2`, `cursor` | Not supported |
+| [Custom agents](15-custom-agents.md) | Depends on the definition, below |
+
+A custom agent declares how it opens extra directories:
+
+```toml
+[workspace]
+additional_dirs = "flag"
+additional_dirs_flag = "--add-dir"
+```
+
+`additional_dirs` is `flag` (awman repeats the long flag once for each directory), `unrestricted` (the agent can already open any mounted directory), or `unsupported` (the default). The definition also needs a [system prompt delivery](15-custom-agents.md#system_prompt) other than `none`; one that delivers through an `AGENTS.md` directory needs `additional_dirs = "flag"`. As with any definition change, you approve it again.
+
+An unsupported combination stops before the agent starts, with `agent <name> cannot access the required project directories` or `project prompt cannot be delivered to <name>: <reason>`. Use another agent. The built-in agents that offer [ACP mode](#acp-launch-mode) cannot use it in a named project; use stdio mode. See also [runtime support](11-runtimes.md#projects-and-runtimes).
+
+### Planning, read-only runs and worktrees
+
+- **`--plan` is also read-only in a project.** Every repository, the project folder and the project and repository contexts are mounted read-only. This differs from the Default project, and means `--plan` cannot be combined with `--allow-docker`.
+- **`--read-only-workspace`** applies the same read-only mounts.
+- **`--branch`, `--pr` and `--worktree`** select the branch or worktree for the **primary** repository. Every other repository gets a new session worktree on its own branch, mounted at its usual `/workspace/repos/<slug>` path. awman keeps them all after the session. Every repository must be a Git repository: a plain directory stops the command with `writable plain-directory binding <slug> cannot be isolated`.
+
+### Other commands in a project tab
+
+- `ready` checks and prepares images from the project's [setup source](07-configuration.md#choosing-the-setup-source). `ready --refresh` does not run the Dockerfile audit in a project.
+- With project-owned setup, `init` and [`project setup`](07-configuration.md#refreshing-the-dockerfile-with-an-agent) prepare the project folder. With primary-repository setup, run `init` and `ready --refresh` in a Default tab in that repository.
+- `edit …`, `new spec`, `new workflow`, `new skill` and `new agent` use an agent to write a file, and that agent cannot be launched in a project tab yet. Run them in a Default tab; a `new` command tried in a project tab may leave a starter file behind. `new skill --pull` is not affected.
+
+### Not yet supported
+
+Named projects run from the TUI and web app on the machine that holds the repositories. These are not available for named projects:
+
+- selecting a project from `awman chat`, `awman exec …` or `awman remote`;
+- `chat` and `exec prompt` jobs submitted through the worker API;
+- squad tasks and work-server leases.
 
 ---
 

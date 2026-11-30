@@ -19,4 +19,10 @@ pub struct WorkflowCleanup {
     pub image: String,
     pub cli_overlays: Vec<TypedOverlay>,
     pub worktree_git_mount: Option<(PathBuf, PathBuf, OverlayPermission)>,
+    /// Named projects (WI 0045): the invocation's persisted workspace plan
+    /// (`ResolvedProjectWorkspace::to_persisted`). Recovery decodes it, which
+    /// rechecks every saved source identity, and reuses the same binding map.
+    /// Absent for Default runs; legacy records keep their meaning.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_plan: Option<String>,
 }

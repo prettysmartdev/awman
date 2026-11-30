@@ -1,0 +1,157 @@
+//! Shared non-workflow project admission. Default retains its existing policy.
+use crate::{
+    command::error::CommandError,
+    data::{
+        project::{
+            ProjectLaunchView, ProjectLeaseStore, ProjectUseLease, ResolvedProjectWorkspace,
+        },
+        session::{AgentName, Session},
+        workspace::{WorkspaceAccess, WORKSPACE_GUEST_PATH},
+    },
+};
+use std::{path::PathBuf, sync::Arc};
+
+pub(crate) fn access_for(
+    session: &Session,
+    planning: bool,
+    access: WorkspaceAccess,
+) -> WorkspaceAccess {
+    if planning && session.project_membership().is_some() {
+        WorkspaceAccess::ReadOnly
+    } else {
+        access
+    }
+}
+
+pub(crate) fn leases(
+    session: &Session,
+    plan: Option<&ResolvedProjectWorkspace>,
+) -> Result<Vec<ProjectUseLease>, CommandError> {
+    let Some(plan) = plan else {
+        return Ok(Vec::new());
+    };
+    let store = ProjectLeaseStore::from_env(session.env())?;
+    let mut leases = vec![store.acquire_use(plan.project_id())?];
+    if plan.setup_mount().is_some() && !plan.access().is_read_only() {
+        leases.push(store.acquire_writable_setup(plan.project_id())?);
+    }
+    Ok(leases)
+}
+
+/// Use the same view as the engine, including the containing repo for a subdir cwd.
+pub(crate) fn acp_paths(
+    plan: Option<&Arc<ResolvedProjectWorkspace>>,
+    agent: &AgentName,
+) -> Result<(PathBuf, Vec<String>), CommandError> {
+    match plan {
+        None => Ok((WORKSPACE_GUEST_PATH.into(), Vec::new())),
+        Some(plan) => {
+            let view = ProjectLaunchView::new(
+                plan.clone(),
+                agent.as_str(),
+                plan.primary_cwd(),
+                plan.access(),
+            )
+            .map_err(|e| CommandError::Other(e.to_string()))?;
+            Ok((
+                view.cwd().into(),
+                view.additional_dirs()
+                    .into_iter()
+                    .map(|(path, _)| path.to_string_lossy().into_owned())
+                    .collect(),
+            ))
+        }
+    }
+}
+
+/// Project-owned preparation uses the selected setup family throughout. The
+/// legacy agent availability helper still assumes Dockerfiles live in a repo.
+pub(crate) async fn ensure_owned_images(
+    engine: &crate::engine::agent::AgentEngine,
+    session: &Session,
+    agent: &AgentName,
+    sink: &mut dyn crate::data::message::UserMessageSink,
+) -> Result<bool, CommandError> {
+    use crate::data::{project::SetupSource, step_status::StepStatus};
+    use crate::engine::{agent::image_freshness, agent_runtime::ImageAcquisition, image_prep::*};
+    if session
+        .project()
+        .is_none_or(|p| p.setup_source != SetupSource::Project)
+        || session.lease_images().is_some()
+    {
+        return Ok(false);
+    }
+    let root = image_setup_root(session);
+    let definition = engine.resolve_definition(session, agent)?;
+    let paths = crate::data::RepoDockerfilePaths::new(root.path());
+    let synced = crate::engine::agent::provision_agent_dockerfile(
+        &definition,
+        &paths,
+        &session.project_image_tag(),
+    )
+    .await?;
+    for text in synced.warnings {
+        sink.write_message(crate::data::message::UserMessage {
+            level: crate::data::message::MessageLevel::Warning,
+            text,
+        });
+    }
+    let runtime = engine.runtime().clone();
+    let mut output = MessageSink(sink);
+    match runtime.capabilities().image_acquisition {
+        ImageAcquisition::Build => {
+            let inputs = image_freshness::SessionImageInputs::for_session(session)?;
+            image_freshness::prepare_session_images(
+                runtime.clone(),
+                &inputs,
+                &[agent.as_str().into()],
+                image_freshness::MissingImages::Build,
+                &mut output,
+            )
+            .await?;
+        }
+        ImageAcquisition::Import => {
+            let config = session.effective_config();
+            let mut preparer = AgentImagePreparer::new(
+                config.builtin_settings()?,
+                runtime.clone(),
+                crate::data::fs::data_paths::data_home(session.env())?,
+                ImageBuildContext::for_session(session, session.configured_agent().as_str()),
+            )
+            .with_setup_root(root)
+            .with_definition_env(session.env().clone())
+            .with_definition(definition);
+            let tag = session.agent_image_tag(agent.as_str());
+            let policy =
+                preparer.missing_image_policy(&tag, agent.as_str(), BuildPolicy::CheckOnly)?;
+            let prepared = preparer
+                .prepare(
+                    &AgentImageRequest {
+                        tag: &tag,
+                        agent: agent.as_str(),
+                        policy,
+                    },
+                    &mut output,
+                )
+                .await?;
+            for status in [prepared.build, prepared.import] {
+                if let StepStatus::Failed(reason) | StepStatus::Warn(reason) = status {
+                    return Err(CommandError::Other(format!(
+                        "project image preparation: {reason}"
+                    )));
+                }
+            }
+        }
+        _ => {
+            return Err(CommandError::ProjectRuntimeUnsupported {
+                runtime: runtime.display_name().into(),
+            })
+        }
+    }
+    if !runtime.image_exists(&session.agent_image_tag(agent.as_str()))? {
+        return Err(CommandError::Other(
+            "selected project agent image is unavailable; run project setup --build".into(),
+        ));
+    }
+    Ok(true)
+}

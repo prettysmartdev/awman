@@ -259,6 +259,16 @@ pub(crate) fn attribute_leader_error(
 /// parsed [`Workflow`] on success or a human-readable error string that is
 /// passed to the repair loop (WI-0092 §9). Missing project Dockerfiles are
 /// setup failures, checked outside the repair loop: a leader cannot fix them.
+/// Where a workflow's Dockerfiles and image identity come from: the pinned
+/// setup root in a named project (the primary repository or the project
+/// folder, never a sibling repo), otherwise the session's Git root.
+pub(crate) fn workflow_setup_root(session: &Session) -> std::path::PathBuf {
+    match session.project() {
+        Some(pin) => pin.setup_root.path().to_path_buf(),
+        None => session.git_root().to_path_buf(),
+    }
+}
+
 pub(crate) fn validate_generated_workflow(
     generated_path: &std::path::Path,
     session: &Session,
@@ -273,6 +283,23 @@ pub(crate) fn validate_generated_workflow(
     match Workflow::load(generated_path) {
         Err(e) => Err(e.to_string()),
         Ok(wf) => {
+            // Named projects: a generated step may only select a bound
+            // repository (and never one in a Default session); the leader
+            // gets this error back to repair.
+            let slugs = session.project().map(|pin| {
+                (
+                    pin.bindings
+                        .iter()
+                        .map(|b| b.slug.to_string())
+                        .collect::<Vec<_>>(),
+                    pin.primary_binding().slug.to_string(),
+                )
+            });
+            wf.validate_repo_selectors(
+                slugs.as_ref().map(|(s, _)| s.as_slice()),
+                slugs.as_ref().map(|(_, p)| p.as_str()),
+            )
+            .map_err(|e| e.to_string())?;
             let agents = resolve_workflow_agents(&wf, session, paths)?;
             validate_workflow_agent_definitions(&agents, session)?;
             Ok(wf)
@@ -510,7 +537,7 @@ pub(crate) fn validate_dynamic_agent_dockerfiles(
             agents.extend(map.value.keys().map(|name| name.to_ascii_lowercase()));
         }
     }
-    let paths = crate::data::RepoDockerfilePaths::new(session.git_root());
+    let paths = crate::data::RepoDockerfilePaths::new(workflow_setup_root(session));
     validate_agent_dockerfiles(&agents, &paths, "dynamic workflow").map_err(|error| {
         let error = CommandError::Other(error);
         if !paths.agent_dockerfile(leader.as_str()).is_file() {
@@ -711,7 +738,8 @@ pub(crate) async fn refresh_stale_workflow_images(
     {
         return Ok(Default::default());
     }
-    let git_root = session.git_root();
+    let setup_root = workflow_setup_root(session);
+    let git_root = setup_root.as_path();
     let paths = crate::data::RepoDockerfilePaths::new(git_root);
     let project_tag = session.project_image_tag();
     let mut agents = agents.to_vec();
@@ -731,7 +759,12 @@ pub(crate) async fn refresh_stale_workflow_images(
             });
         }
     }
-    let inputs = SessionImageInputs::for_repo(git_root, &session.effective_config())?;
+    let inputs = if session.project().is_some() {
+        // The pinned setup root names, labels and builds the image family.
+        SessionImageInputs::for_session(session)?
+    } else {
+        SessionImageInputs::for_repo(git_root, &session.effective_config())?
+    };
     prepare_workflow_images_at(
         engines,
         &inputs,
@@ -888,7 +921,7 @@ async fn import_agent_image_in(
     use crate::engine::image_prep::AgentImagePreparer;
     let git_root = context.git_root.clone();
     let git_root = git_root.as_path();
-    let preparer = AgentImagePreparer::new(
+    let mut preparer = AgentImagePreparer::new(
         session.effective_config().builtin_settings()?,
         runtime,
         crate::data::fs::data_paths::data_home(session.effective_config().env())?,
@@ -896,7 +929,14 @@ async fn import_agent_image_in(
     )
     .with_definition_env(session.env().clone())
     .with_definition(definition);
-    let tag = crate::data::image_tags::agent_image_tag(git_root, agent);
+    let tag = if session.project().is_some() {
+        // The pinned setup root names the family the launch will ask for; a
+        // project-owned folder never takes a repository-style identity.
+        preparer = preparer.with_setup_root(session.setup_root());
+        session.agent_image_tag(agent)
+    } else {
+        crate::data::image_tags::agent_image_tag(git_root, agent)
+    };
     prepare_importing_step_with_recovery(preparer, &tag, agent, sink, build_output).await
 }
 
@@ -1013,12 +1053,14 @@ pub(crate) async fn ensure_agent_image_with_build_output(
         .require_container_runtime()
         .map_err(CommandError::from)?;
     let dockerfile = paths.agent_dockerfile(agent);
-    let sync = crate::engine::agent::provision_agent_dockerfile(
-        &definition,
-        paths,
-        &crate::data::image_tags::project_image_tag(git_root),
-    )
-    .await?;
+    let named = session.project().is_some();
+    let project_tag = if named {
+        session.project_image_tag()
+    } else {
+        crate::data::image_tags::project_image_tag(git_root)
+    };
+    let sync =
+        crate::engine::agent::provision_agent_dockerfile(&definition, paths, &project_tag).await?;
     for warning in &sync.warnings {
         sink.write_message(UserMessage {
             level: MessageLevel::Warning,
@@ -1031,7 +1073,11 @@ pub(crate) async fn ensure_agent_image_with_build_output(
             dockerfile.display()
         )));
     }
-    let tag = crate::data::image_tags::agent_image_tag(git_root, agent);
+    let tag = if named {
+        session.agent_image_tag(agent)
+    } else {
+        crate::data::image_tags::agent_image_tag(git_root, agent)
+    };
     if runtime.image_exists(&tag) {
         if sync.definition_changed() && definition.is_custom() {
             sink.write_message(UserMessage { level: MessageLevel::Warning, text: format!("agent definition '{agent}' changed since its image was built; run 'awman ready --agent {agent} --build'") });
@@ -1045,17 +1091,25 @@ pub(crate) async fn ensure_agent_image_with_build_output(
     if let Some(target) = build_output.as_mut() {
         target.begin(&tag);
     }
+    let request = if named {
+        // Project-owned setup builds with exactly the project folder as context.
+        crate::engine::container::BuildRequest::for_setup_root(
+            &tag,
+            &dockerfile,
+            &session.setup_root(),
+            false,
+        )?
+    } else {
+        crate::engine::container::BuildRequest::runtime(&tag, &dockerfile, git_root, false)
+    };
     let build_result = runtime
-        .build_image(
-            &crate::engine::container::BuildRequest::runtime(&tag, &dockerfile, git_root, false),
-            &mut |line: &str| match build_output.as_mut() {
-                Some(target) => target.line(line),
-                None => sink.write_message(UserMessage {
-                    level: MessageLevel::Info,
-                    text: line.to_string(),
-                }),
-            },
-        )
+        .build_image(&request, &mut |line: &str| match build_output.as_mut() {
+            Some(target) => target.line(line),
+            None => sink.write_message(UserMessage {
+                level: MessageLevel::Info,
+                text: line.to_string(),
+            }),
+        })
         .map_err(|e| {
             let reason = crate::engine::agent::custom_build_failure(&definition, e);
             CommandError::Other(format!(

@@ -273,6 +273,10 @@ impl ContainerRuntime {
         &self,
         mut options: ResolvedContainerOptions,
     ) -> Result<Box<dyn AgentInstance>, EngineError> {
+        if options.host_env.is_none() {
+            options.host_env = Some(self.env.clone());
+        }
+        options.validate_read_only_workspace()?;
         options.validate_caller_env()?;
         options.register_output_secrets();
         let redaction = options.output_redaction.clone();
@@ -441,6 +445,87 @@ impl ContainerRuntime {
         env: &crate::data::config::env::EnvSnapshot,
     ) -> Result<Box<dyn AgentInstance>, EngineError> {
         self.build(ResolvedContainerOptions::resolve_in(spec.options(), env)?)
+    }
+
+    /// A project phase container runs the image revision the invocation's
+    /// first container used (F02).
+    fn pin_project_image(
+        &self,
+        project: &super::phase_step::ProjectPhaseSpec<'_>,
+    ) -> Result<(), EngineError> {
+        if let Ok(Some(meta)) = self.inspect_image(project.image) {
+            project
+                .view
+                .plan()
+                .pin_image(project.image, &meta.id)
+                .map_err(|e| EngineError::Config(e.to_string()))?;
+        }
+        Ok(())
+    }
+
+    pub fn build_project_phase_step_in(
+        &self,
+        spec: &PhaseStepContainerSpec<'_>,
+        project: &super::phase_step::ProjectPhaseSpec<'_>,
+        env: &crate::data::config::env::EnvSnapshot,
+    ) -> Result<Box<dyn AgentInstance>, EngineError> {
+        let mut options = spec.project_options(project)?;
+        options.host_env = Some(env.clone());
+        options.validate_project_workspace(project.view)?;
+        self.pin_project_image(project)?;
+        self.build(options)
+    }
+
+    pub fn start_project_background(
+        &self,
+        request: &BackgroundLaunchRequest<'_>,
+        project: &super::phase_step::ProjectPhaseSpec<'_>,
+    ) -> Result<BackgroundContainer, EngineError> {
+        if request.workdir != project.view.cwd()
+            || request.image != project.image
+            || request.overlays != project.overlays
+            || request.env != project.env
+            || request.builtin_launch != project.builtin_launch
+        {
+            return Err(EngineError::Config(
+                "background image/cwd/settings differ from project view".into(),
+            ));
+        }
+        let spec = PhaseStepContainerSpec {
+            image: project.image,
+            workdir: project.view.cwd(),
+            overlays: project.overlays,
+            env: project.env,
+            builtin_launch: project.builtin_launch,
+            command: "sleep infinity",
+            step_env: None,
+        };
+        self.pin_project_image(project)?;
+        let mut options = spec.project_options(project)?;
+        options.host_env = Some(self.env.clone());
+        options.interactive = false;
+        options.remove_on_exit = false;
+        options.name = request.name.map(super::options::ContainerName::new);
+        for (key, value) in request.labels {
+            if key == "awman" || key.starts_with("awman.project") {
+                return Err(EngineError::Config(
+                    "reserved project background label".into(),
+                ));
+            }
+            options.labels.push((key.clone(), value.clone()));
+        }
+        options
+            .env_overrides
+            .extend(request.secret_env.iter().cloned());
+        options.validate_caller_env()?;
+        options.register_output_secrets();
+        options.validate_project_workspace(project.view)?;
+        let id = self.backend.start_project_background(options)?;
+        Ok(BackgroundContainer::new(
+            id,
+            Arc::clone(&self.backend),
+            project.view.cwd().display().to_string(),
+        ))
     }
 
     /// Start a background container for setup/teardown execution.

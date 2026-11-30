@@ -138,6 +138,22 @@ pub fn create_file(path: &Path) -> io::Result<File> {
     Ok(File::from(unsafe { OwnedHandle::from_raw_handle(handle) }))
 }
 
+/// Return the volume, file index and hard-link count of this open handle.
+/// This also works for agent-editable files whose ACL is not private.
+pub fn open_file_identity(file: &File) -> io::Result<(u64, u64, u32)> {
+    let handle = file.as_raw_handle() as HANDLE;
+    // SAFETY: zeroed is a valid BY_HANDLE_FILE_INFORMATION; handle is live.
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    if unsafe { GetFileInformationByHandle(handle, &mut info) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok((
+        u64::from(info.dwVolumeSerialNumber),
+        (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
+        info.nNumberOfLinks,
+    ))
+}
+
 /// Inspect the object behind `file` (opened with READ_CONTROL, e.g. any read
 /// access). `Ok(None)` when it is private by the trust model above;
 /// `Ok(Some(reason))` names the first problem; `Err` means the facts could not

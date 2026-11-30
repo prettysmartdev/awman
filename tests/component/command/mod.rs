@@ -36,3 +36,5 @@ mod native_resume;
 mod settings_profiles;
 
 mod credential_rotation;
+
+pub(crate) mod project;

@@ -79,6 +79,7 @@ pub const CONTRACT_PATHS: &[&str] = &[
     "view",
     "link",
     "queue pick",
+    "project setup",
 ];
 
 /// The worker may execute agents, workflow/squad operations and environment
@@ -88,6 +89,9 @@ pub const CONTRACT_PATHS: &[&str] = &[
 const WORKER_COMMANDS: &[&str] = &[
     "init",
     "ready",
+    // Prepares a project-owned setup, like `init`; it needs a session already
+    // admitted to a project (WI 0045).
+    "project setup",
     "agents status",
     "agents list",
     "agents detail",

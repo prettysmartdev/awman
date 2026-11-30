@@ -9,6 +9,7 @@ use crate::data::init_files::{
     create_project_dockerfile, inspect_project_dockerfile, ExistingDockerfile, FileSnapshot,
     InitFile, InitFileKind, InitFileStatus, ProjectDockerfileTarget,
 };
+use crate::data::project::{ResolvedProjectWorkspace, SetupRoot};
 use crate::data::prompt::Prompt;
 use crate::data::session::{AgentName, Session};
 use crate::data::setup_step::{InitStep, SetupStep};
@@ -44,6 +45,100 @@ pub struct InitEngineOptions {
     /// answer a dismissal means, which both frontends used to choose for
     /// themselves (WI 0114 F-19).
     pub dockerfile_setup_prompt: Prompt<DockerfileSetupChoice>,
+    /// Where every setup file is written and every image is built from and
+    /// named after: the checkout (`SetupRoot::Repo`, ordinary `init`) or a
+    /// project-owned folder (`SetupRoot::Project`, `project setup`).
+    /// `git_root` above stays the checkout used for aspec and the
+    /// uncommitted-files check; aspec and work-items setup are skipped for
+    /// project-owned roots, and nothing is written to any bound repository.
+    pub setup_root: SetupRoot,
+    /// Parameterizes the audit for a project: every bound repository mounted
+    /// and the project folder writable at `/awman/project`. `None` runs the
+    /// ordinary single-repository init audit.
+    pub audit: Option<AuditScope>,
+}
+
+impl InitEngineOptions {
+    /// Ordinary repository `init`: the checkout is also the setup root.
+    pub fn for_repo(
+        agent: AgentName,
+        run_aspec_setup: bool,
+        git_root: PathBuf,
+        dockerfile_setup_prompt: Prompt<DockerfileSetupChoice>,
+    ) -> Self {
+        Self {
+            agent,
+            run_aspec_setup,
+            setup_root: SetupRoot::Repo {
+                root: git_root.clone(),
+            },
+            git_root,
+            dockerfile_setup_prompt,
+            audit: None,
+        }
+    }
+}
+
+/// The project refresh audit's inputs: the resolved multi-repository launch
+/// plan (all bound repositories mounted, the project folder read-write at
+/// `/awman/project`) and the project Dockerfile's guest path, which the
+/// audit prompt names as its only output.
+#[derive(Debug, Clone)]
+pub struct AuditScope {
+    pub plan: Arc<ResolvedProjectWorkspace>,
+    pub dockerfile_guest_path: PathBuf,
+}
+
+impl AuditScope {
+    /// Build the scope from a plan with a project setup mount. The plan must
+    /// be writable: the audit edits `/awman/project/Dockerfile.dev`.
+    pub fn for_plan(plan: Arc<ResolvedProjectWorkspace>) -> Result<Self, EngineError> {
+        let mount = plan.setup_mount().ok_or_else(|| {
+            EngineError::Config(
+                "the project refresh audit needs project-owned setup mounted at /awman/project"
+                    .into(),
+            )
+        })?;
+        if mount.access.is_read_only() {
+            return Err(EngineError::Config(
+                "the project refresh audit needs /awman/project mounted read-write".into(),
+            ));
+        }
+        Ok(Self {
+            dockerfile_guest_path: mount.base_dockerfile_guest_path.clone(),
+            plan,
+        })
+    }
+
+    /// The audit request sent to the agent: every repository's guest path
+    /// and the project Dockerfile as the output target.
+    pub fn prompt(&self) -> Result<String, EngineError> {
+        let repos: Vec<_> = self
+            .plan
+            .repos()
+            .iter()
+            .map(|r| crate::data::templates::ProjectAuditRepo {
+                slug: r.slug.to_string(),
+                guest_path: r.guest_path.display().to_string(),
+            })
+            .collect();
+        crate::data::templates::project_audit_prompt(
+            &repos,
+            &self.dockerfile_guest_path.display().to_string(),
+        )
+        .map_err(EngineError::Data)
+    }
+}
+
+/// Why an audit did not complete, kept apart so callers report a launch
+/// failure (bootstrap image, options, container start) distinctly from the
+/// agent's own failure.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AuditRunFailure {
+    /// The audit agent never started.
+    Launch(String),
+    /// The agent ran and failed (non-zero exit or lost execution).
+    Audit(String),
 }
 
 pub struct InitEngine {
@@ -82,6 +177,11 @@ pub struct InitEngine {
     tree: Option<RepoTree>,
     /// Where `--aspec` gets the template archive.
     aspec_downloader: crate::engine::aspec::AspecDownloader,
+    /// Why the audit did not complete, when it was attempted and failed.
+    audit_failure: Option<AuditRunFailure>,
+    /// The project config revision this run last wrote or was pinned at
+    /// (project-owned roots only), for revision-checked settings writes.
+    project_revision: Option<crate::data::project::ProjectRevision>,
 }
 
 impl InitEngine {
@@ -109,7 +209,18 @@ impl InitEngine {
             snapshots: Vec::new(),
             tree: None,
             aspec_downloader: crate::engine::aspec::AspecDownloader::canonical(),
+            audit_failure: None,
+            project_revision: None,
         }
+    }
+
+    /// Why the audit did not complete, if it was attempted and failed.
+    pub fn audit_failure(&self) -> Option<&AuditRunFailure> {
+        self.audit_failure.as_ref()
+    }
+
+    fn project_owned(&self) -> bool {
+        self.options.setup_root.is_project_owned()
     }
 
     /// Serve `--aspec` from `downloader` instead of the canonical template.
@@ -153,6 +264,11 @@ impl InitEngine {
     /// Outside git (or if git fails) each file keeps the default: uncommitted
     /// exactly when init wrote it.
     fn mark_uncommitted(&mut self) {
+        // Project-owned setup lives outside every repository: nothing to
+        // commit, so each written file stays reported as uncommitted.
+        if self.project_owned() {
+            return;
+        }
         let candidates: Vec<String> = self
             .summary
             .files
@@ -186,7 +302,7 @@ impl InitEngine {
     /// Report the project Dockerfile at `path`.
     fn record_project_dockerfile(&mut self, path: &std::path::Path, status: InitFileStatus) {
         self.summary.record_file(InitFile::at(
-            &self.options.git_root,
+            self.options.setup_root.path(),
             path,
             InitFileKind::ProjectDockerfile,
             status,
@@ -221,16 +337,91 @@ impl InitEngine {
         Ok(())
     }
 
+    /// Apply `edit` to the project-owned root `config.json` through the
+    /// project store: revision-checked against the pin (or this run's last
+    /// write), refusing metadata changes, and validated as a project file.
+    /// The repository config writer is never used for a project. A refused
+    /// write (another process edited the file, a writable setup lease is
+    /// held) is reported as a warning and leaves the file untouched.
+    fn save_project_settings(
+        &mut self,
+        frontend: &mut dyn InitFrontend,
+        edit: &mut dyn FnMut(&mut serde_json::Value),
+    ) {
+        let SetupRoot::Project { project_id, .. } = &self.options.setup_root else {
+            return;
+        };
+        let warn = |frontend: &mut dyn InitFrontend, reason: String| {
+            frontend.write_message(crate::data::message::UserMessage {
+                level: crate::data::message::MessageLevel::Warning,
+                text: format!(
+                    "project config.json was not updated ({reason}); set the value with \
+                     `awman config set --project`"
+                ),
+            });
+        };
+        let Some(expected) = self.project_revision.clone() else {
+            return warn(frontend, "the session is not pinned to this project".into());
+        };
+        let store = match crate::data::project::ProjectStore::from_env(self.session.env()) {
+            Ok(store) => store,
+            Err(e) => return warn(frontend, e.to_string()),
+        };
+        let result = store.update_settings(*project_id, &expected, &mut |doc| {
+            if !doc.is_object() {
+                *doc = serde_json::json!({});
+            }
+            for key in ["agents", "runtime"] {
+                if !doc.get(key).is_some_and(serde_json::Value::is_object) {
+                    doc[key] = serde_json::json!({});
+                }
+            }
+            edit(doc);
+            Ok(())
+        });
+        match result {
+            Ok(record) => {
+                self.project_revision = Some(record.revision.clone());
+                if let Ok(file) =
+                    ConfigFile::load(&self.options.setup_root.config_path(), FileKind::Project)
+                {
+                    self.repo_config = file;
+                }
+            }
+            Err(e) => warn(frontend, e.to_string()),
+        }
+    }
+
+    /// The audit never started: record it apart from an agent failure.
+    fn fail_audit_launch(&mut self, frontend: &mut dyn InitFrontend, reason: String) {
+        if self.project_owned() {
+            self.summary.audit =
+                StepStatus::Failed(format!("the refresh agent could not be launched: {reason}"));
+        } else {
+            // Ordinary init keeps its existing recovery: skip and continue.
+            self.summary.audit = StepStatus::Skipped;
+        }
+        frontend.write_message(crate::data::message::UserMessage {
+            level: crate::data::message::MessageLevel::Warning,
+            text: format!("skipping audit: {reason}"),
+        });
+        self.audit_failure = Some(AuditRunFailure::Launch(reason));
+    }
+
     pub async fn step(
         &mut self,
         frontend: &mut dyn InitFrontend,
     ) -> Result<InitPhase, EngineError> {
-        use crate::data::image_tags::project_image_tag;
         use crate::data::repo_dockerfile_paths::RepoDockerfilePaths;
         use crate::data::templates;
 
         frontend.report_phase(&self.phase);
         let git_root = self.options.git_root.clone();
+        // Every setup file, tag and build context below uses the setup root;
+        // `git_root` is only the checkout aspec and `git status` look at.
+        let setup = self.options.setup_root.clone();
+        let root = setup.path().to_path_buf();
+        let project_owned = setup.is_project_owned();
 
         let next = match &self.phase {
             InitPhase::Preflight => {
@@ -241,28 +432,41 @@ impl InitEngine {
                 let _ = self.overlay_engine;
                 // Every project file below is written through this tree: no
                 // linked ancestor (a symlinked `.awman/`, say) is followed.
-                let tree =
-                    RepoTree::open(&git_root).map_err(|e| EngineError::Other(e.to_string()))?;
+                let tree = RepoTree::open(&root).map_err(|e| EngineError::Other(e.to_string()))?;
                 // Snapshot before creating .awman/ so we can tell whether
-                // config.json already existed when init began.
-                self.config_existed_at_start = repo_config_path(&git_root).exists();
+                // config.json already existed when init began. A project's
+                // root `config.json` always exists: it is the project record.
+                self.config_existed_at_start = setup.config_path().exists();
+                self.project_revision = self
+                    .session
+                    .project()
+                    .map(|pin| pin.config_revision.clone());
                 // One load for the whole run (F-31). A malformed file is
                 // reported here, where the user can still see which file and
                 // why, rather than being silently defaulted away five times.
-                self.repo_config = if self.config_existed_at_start {
-                    ConfigFile::load(&repo_config_path(&git_root), FileKind::Repo)?
+                self.repo_config = if project_owned {
+                    ConfigFile::load(&setup.config_path(), FileKind::Project)?
+                } else if self.config_existed_at_start {
+                    ConfigFile::load(&repo_config_path(&root), FileKind::Repo)?
                 } else {
                     ConfigFile::default()
                 };
-                let agent_dockerfile = RepoDockerfilePaths::new(&git_root)
-                    .agent_dockerfile(self.options.agent.as_str());
+                let agent_dockerfile =
+                    RepoDockerfilePaths::new(&root).agent_dockerfile(self.options.agent.as_str());
                 let mut snapshots = Vec::new();
-                for (path, kind) in [
-                    (repo_config_path(&git_root), InitFileKind::RepoConfig),
-                    (agent_dockerfile, InitFileKind::AgentDockerfile),
-                ] {
+                // Project settings are written through the project store
+                // (revision-checked), never by the repository config writer,
+                // so only the agent Dockerfile is snapshotted there.
+                let mut tracked = vec![(agent_dockerfile, InitFileKind::AgentDockerfile)];
+                if !project_owned {
+                    tracked.insert(0, (repo_config_path(&root), InitFileKind::RepoConfig));
+                }
+                for (path, kind) in tracked {
                     let rel = tree.relative(&path).ok_or_else(|| {
-                        EngineError::Other(format!("{} is not below the git root", path.display()))
+                        EngineError::Other(format!(
+                            "{} is not below the setup root",
+                            path.display()
+                        ))
                     })?;
                     snapshots.push(
                         FileSnapshot::take(&tree, rel, kind)
@@ -278,6 +482,11 @@ impl InitEngine {
                 .map_err(|e| EngineError::Other(e.to_string()))?;
                 self.tree = Some(tree);
                 InitPhase::AwaitingAspecDecision
+            }
+            InitPhase::AwaitingAspecDecision if project_owned => {
+                // aspec belongs to repositories; project setup never adds it.
+                self.summary.aspec_folder = StepStatus::Skipped;
+                InitPhase::SettingUpDockerfile
             }
             InitPhase::AwaitingAspecDecision => {
                 let aspec_exists = git_root.join("aspec").exists();
@@ -334,7 +543,7 @@ impl InitEngine {
                 InitPhase::SettingUpDockerfile
             }
             InitPhase::SettingUpDockerfile => {
-                let dockerfile_path = dockerfile_path_or_default(&self.repo_config, &git_root);
+                let dockerfile_path = dockerfile_path_or_default(&self.repo_config, &root);
                 match inspect_project_dockerfile(&dockerfile_path) {
                     ExistingDockerfile::Usable => {
                         self.summary.dockerfile = StepStatus::Done;
@@ -369,7 +578,7 @@ impl InitEngine {
                     .unwrap_or_else(|| "Dockerfile.dev".to_string());
                 match frontend.ask_dockerfile_setup(
                     &self.options.dockerfile_setup_prompt,
-                    &git_root,
+                    &root,
                     &dockerfile_display,
                 )? {
                     DockerfileSetupDecision::CreateNew => {
@@ -377,8 +586,7 @@ impl InitEngine {
                         // build reads — the configured `runtime.dockerfile`,
                         // else `Dockerfile.dev` — never a fixed name the
                         // build would then ignore.
-                        let dockerfile_path =
-                            dockerfile_path_or_default(&self.repo_config, &git_root);
+                        let dockerfile_path = dockerfile_path_or_default(&self.repo_config, &root);
                         let tree = self.tree();
                         match ProjectDockerfileTarget::classify(&tree, &dockerfile_path) {
                             ProjectDockerfileTarget::InRepo(rel) => {
@@ -420,7 +628,7 @@ impl InitEngine {
                             if p.is_absolute() {
                                 p.to_path_buf()
                             } else {
-                                git_root.join(p)
+                                root.join(p)
                             }
                         };
                         let status = match inspect_project_dockerfile(&resolved) {
@@ -446,8 +654,7 @@ impl InitEngine {
                         }
                     }
                     DockerfileSetupDecision::Skip => {
-                        let dockerfile_path =
-                            dockerfile_path_or_default(&self.repo_config, &git_root);
+                        let dockerfile_path = dockerfile_path_or_default(&self.repo_config, &root);
                         self.record_project_dockerfile(
                             &dockerfile_path,
                             InitFileStatus::Skipped {
@@ -466,14 +673,25 @@ impl InitEngine {
                         .get_or_insert_with(Default::default)
                         .dockerfile = Some(dockerfile);
                 }
-                self.save_existing_repo_config(&git_root, frontend)?;
+                if project_owned {
+                    let dockerfile = self
+                        .repo_config
+                        .runtime
+                        .as_ref()
+                        .and_then(|r| r.dockerfile.clone());
+                    self.save_project_settings(frontend, &mut |doc| {
+                        doc["runtime"]["dockerfile"] = serde_json::json!(dockerfile);
+                    });
+                } else {
+                    self.save_existing_repo_config(&root, frontend)?;
+                }
                 self.summary.dockerfile = StepStatus::Done;
                 InitPhase::SettingUpAgentDockerfile
             }
             // Issue 10: Ensure .awman/Dockerfile.<agent> exists.
             InitPhase::SettingUpAgentDockerfile => {
-                let paths = RepoDockerfilePaths::new(&git_root);
-                let project_tag = crate::data::image_tags::project_image_tag(&git_root);
+                let paths = RepoDockerfilePaths::new(&root);
+                let project_tag = crate::data::image_tags::setup_project_image_tag(&setup);
                 let def = self
                     .definition
                     .as_ref()
@@ -505,8 +723,31 @@ impl InitEngine {
                 }
                 InitPhase::WritingConfig
             }
+            InitPhase::WritingConfig if project_owned => {
+                // The project record is the settings file: never replaced,
+                // only given a default agent when it names none.
+                let has_default = self
+                    .repo_config
+                    .agents
+                    .as_ref()
+                    .is_some_and(|a| a.default.is_some());
+                if has_default {
+                    frontend.write_message(crate::data::message::UserMessage {
+                        level: crate::data::message::MessageLevel::Info,
+                        text: "project config.json already names a default agent — preserving it."
+                            .to_string(),
+                    });
+                } else {
+                    let agent = self.options.agent.as_str().to_string();
+                    self.save_project_settings(frontend, &mut |doc| {
+                        doc["agents"]["default"] = serde_json::json!(agent);
+                    });
+                }
+                self.summary.config = StepStatus::Done;
+                InitPhase::AwaitingAuditDecision
+            }
             InitPhase::WritingConfig => {
-                let config_path = repo_config_path(&git_root);
+                let config_path = repo_config_path(&root);
                 if !config_path.exists() {
                     let cfg = ConfigFile {
                         agents: Some(crate::data::config::AgentsConfig {
@@ -552,26 +793,21 @@ impl InitEngine {
                     self.summary.audit = StepStatus::Skipped;
                     self.summary.agent_image_build = StepStatus::Skipped;
                     self.summary.image_rebuild = StepStatus::Skipped;
+                    self.audit_failure = Some(AuditRunFailure::Launch(msg.clone()));
                     frontend
                         .report_step_status(&InitStep::BuildImage.into(), StepStatus::Failed(msg));
-                    return Ok(InitPhase::AwaitingWorkItemsDecision);
+                    self.phase = InitPhase::AwaitingWorkItemsDecision;
+                    return Ok(self.phase.clone());
                 }
 
-                let dockerfile_path = dockerfile_path_or_default(&self.repo_config, &git_root);
-                let tag = project_image_tag(&git_root);
+                let dockerfile_path = dockerfile_path_or_default(&self.repo_config, &root);
+                let tag = crate::data::image_tags::setup_project_image_tag(&setup);
                 frontend.report_step_status(&InitStep::BuildBaseImage.into(), StepStatus::Running);
                 let mut sink = |line: &str| {
                     frontend.report_step_status(&SetupStep::output(line), StepStatus::Running);
                 };
-                let result = self.runtime.build_image(
-                    &crate::engine::container::BuildRequest::runtime(
-                        &tag,
-                        &dockerfile_path,
-                        &git_root,
-                        false,
-                    ),
-                    &mut sink,
-                );
+                let result = setup_build_request(&tag, &dockerfile_path, &setup)
+                    .and_then(|request| self.runtime.build_image(&request, &mut sink));
                 match result {
                     Ok(()) => {
                         self.summary.image_build = StepStatus::Done;
@@ -587,6 +823,9 @@ impl InitEngine {
                             StepStatus::Failed(msg.clone()),
                         );
                         // Skip audit; nothing to audit without a base image.
+                        self.audit_failure = Some(AuditRunFailure::Launch(format!(
+                            "the bootstrap base image {tag} could not be built: {msg}"
+                        )));
                         self.summary.audit = StepStatus::Skipped;
                         self.summary.agent_image_build = StepStatus::Skipped;
                         self.summary.image_rebuild = StepStatus::Skipped;
@@ -596,11 +835,12 @@ impl InitEngine {
             }
             // Issue 11: Build the agent image after the base image.
             InitPhase::BuildingAgentImage => {
-                use crate::data::image_tags::agent_image_tag;
-
-                let paths = RepoDockerfilePaths::new(&git_root);
+                let paths = RepoDockerfilePaths::new(&root);
                 let agent_dockerfile = paths.agent_dockerfile(self.options.agent.as_str());
-                let agent_tag = agent_image_tag(&git_root, self.options.agent.as_str());
+                let agent_tag = crate::data::image_tags::setup_agent_image_tag(
+                    &setup,
+                    self.options.agent.as_str(),
+                );
 
                 if agent_dockerfile.exists() {
                     frontend
@@ -608,15 +848,8 @@ impl InitEngine {
                     let mut sink = |line: &str| {
                         frontend.report_step_status(&SetupStep::output(line), StepStatus::Running);
                     };
-                    let result = self.runtime.build_image(
-                        &crate::engine::container::BuildRequest::runtime(
-                            &agent_tag,
-                            &agent_dockerfile,
-                            &git_root,
-                            false,
-                        ),
-                        &mut sink,
-                    );
+                    let result = setup_build_request(&agent_tag, &agent_dockerfile, &setup)
+                        .and_then(|request| self.runtime.build_image(&request, &mut sink));
                     match result {
                         Ok(()) => {
                             self.summary.agent_image_build = StepStatus::Done;
@@ -654,13 +887,29 @@ impl InitEngine {
                 // Route through `AgentEngine::build_options` so overlays,
                 // agent settings, env passthrough, and the standard /workspace
                 // working dir all apply — matching `ReadyEngine::RunningAudit`.
+                // A project audit instead carries the resolved multi-repo
+                // plan: the engine derives every mount, the primary cwd, the
+                // additional directories and the project prompt section from
+                // it, and the request names every repository and the project
+                // Dockerfile as its output target.
+                let (initial_prompt, workspace_plan) = match &self.options.audit {
+                    Some(scope) => match scope.prompt() {
+                        Ok(prompt) => (prompt, Some(scope.plan.clone())),
+                        Err(e) => {
+                            self.fail_audit_launch(frontend, e.to_string());
+                            self.phase = InitPhase::RebuildingAfterAudit;
+                            return Ok(self.phase.clone());
+                        }
+                    },
+                    None => (init_audit_prompt().to_string(), None),
+                };
                 let run_opts = AgentRunOptions {
                     yolo: None,
                     auto: None,
                     plan: None,
                     allowed_tools: vec![],
                     disallowed_tools: vec![],
-                    initial_prompt: Some(init_audit_prompt().to_string()),
+                    initial_prompt: Some(initial_prompt),
                     allow_docker: false,
                     non_interactive: false,
                     model: None,
@@ -669,61 +918,34 @@ impl InitEngine {
                     include_all_skills: false,
                     named_skills: vec![],
                     image_tag_override: None,
+                    workspace_plan,
                     ..Default::default()
                 };
-                match self
+                let launched = self
                     .agent_engine
                     .build_options(&self.session, &self.options.agent, &run_opts)
-                {
-                    Err(e) => {
-                        // Unknown agent or option-build failure — skip audit
-                        // gracefully (init flow continues).
-                        self.summary.audit = StepStatus::Skipped;
-                        frontend.write_message(crate::data::message::UserMessage {
-                            level: crate::data::message::MessageLevel::Warning,
-                            text: format!("skipping audit: {e}"),
-                        });
-                    }
-                    Ok(options) => {
-                        match ResolvedAgentOptions::container(options)
-                            .and_then(|o| self.runtime.build(o))
-                        {
-                            Err(e) => {
-                                self.summary.audit = StepStatus::Skipped;
-                                frontend.write_message(crate::data::message::UserMessage {
-                                    level: crate::data::message::MessageLevel::Warning,
-                                    text: format!("skipping audit: {e}"),
-                                });
-                            }
-                            Ok(instance) => {
-                                let container_fe = frontend.container_frontend();
-                                match instance.run_with_frontend(container_fe) {
-                                    Err(e) => {
-                                        self.summary.audit = StepStatus::Skipped;
-                                        frontend.write_message(crate::data::message::UserMessage {
-                                            level: crate::data::message::MessageLevel::Warning,
-                                            text: format!("skipping audit: {e}"),
-                                        });
-                                    }
-                                    Ok(mut exec) => match exec.wait().await {
-                                        Err(e) => {
-                                            self.summary.audit = StepStatus::Failed(e.to_string());
-                                        }
-                                        Ok(exit) => {
-                                            if exit.exit_code == 0 {
-                                                self.summary.audit = StepStatus::Done;
-                                            } else {
-                                                self.summary.audit = StepStatus::Failed(format!(
-                                                    "audit exited with code {}",
-                                                    exit.exit_code
-                                                ));
-                                            }
-                                        }
-                                    },
-                                }
+                    .and_then(ResolvedAgentOptions::container)
+                    .and_then(|o| self.runtime.build(o))
+                    .and_then(|instance| instance.run_with_frontend(frontend.container_frontend()));
+                match launched {
+                    // Unknown agent, option-build or container-start failure:
+                    // the audit never ran (init flow continues).
+                    Err(e) => self.fail_audit_launch(frontend, e.to_string()),
+                    Ok(mut exec) => match exec.wait().await {
+                        Err(e) => {
+                            self.summary.audit = StepStatus::Failed(e.to_string());
+                            self.audit_failure = Some(AuditRunFailure::Audit(e.to_string()));
+                        }
+                        Ok(exit) => {
+                            if exit.exit_code == 0 {
+                                self.summary.audit = StepStatus::Done;
+                            } else {
+                                let msg = format!("audit exited with code {}", exit.exit_code);
+                                self.summary.audit = StepStatus::Failed(msg.clone());
+                                self.audit_failure = Some(AuditRunFailure::Audit(msg));
                             }
                         }
-                    }
+                    },
                 }
                 // Issue 12: After the audit, rebuild images if audit succeeded.
                 InitPhase::RebuildingAfterAudit
@@ -731,9 +953,9 @@ impl InitEngine {
             // Issue 12: Post-audit image rebuild in init.
             InitPhase::RebuildingAfterAudit => {
                 if matches!(self.summary.audit, StepStatus::Done) {
-                    let dockerfile_path = dockerfile_path_or_default(&self.repo_config, &git_root);
-                    let paths = RepoDockerfilePaths::new(&git_root);
-                    let tag = project_image_tag(&git_root);
+                    let dockerfile_path = dockerfile_path_or_default(&self.repo_config, &root);
+                    let paths = RepoDockerfilePaths::new(&root);
+                    let tag = crate::data::image_tags::setup_project_image_tag(&setup);
                     frontend.report_step_status(
                         &InitStep::RebuildingAfterAudit.into(),
                         StepStatus::Running,
@@ -741,15 +963,8 @@ impl InitEngine {
                     let mut sink = |line: &str| {
                         frontend.report_step_status(&SetupStep::output(line), StepStatus::Running);
                     };
-                    let result = self.runtime.build_image(
-                        &crate::engine::container::BuildRequest::runtime(
-                            &tag,
-                            &dockerfile_path,
-                            &git_root,
-                            false,
-                        ),
-                        &mut sink,
-                    );
+                    let result = setup_build_request(&tag, &dockerfile_path, &setup)
+                        .and_then(|request| self.runtime.build_image(&request, &mut sink));
                     match result {
                         Ok(()) => {
                             self.summary.image_rebuild = StepStatus::Done;
@@ -769,7 +984,6 @@ impl InitEngine {
                     }
                     // Also rebuild agent image.
                     if matches!(self.summary.image_rebuild, StepStatus::Done) {
-                        use crate::data::image_tags::agent_image_tag;
                         let agent_dockerfile = paths.agent_dockerfile(self.options.agent.as_str());
                         if agent_dockerfile.exists() {
                             let definition = self
@@ -786,22 +1000,20 @@ impl InitEngine {
                                     text: warning,
                                 });
                             }
-                            let agent_tag = agent_image_tag(&git_root, self.options.agent.as_str());
+                            let agent_tag = crate::data::image_tags::setup_agent_image_tag(
+                                &setup,
+                                self.options.agent.as_str(),
+                            );
                             let mut agent_sink = |line: &str| {
                                 frontend.report_step_status(
                                     &SetupStep::output(line),
                                     StepStatus::Running,
                                 );
                             };
-                            let result = self.runtime.build_image(
-                                &crate::engine::container::BuildRequest::runtime(
-                                    &agent_tag,
-                                    &agent_dockerfile,
-                                    &git_root,
-                                    false,
-                                ),
-                                &mut agent_sink,
-                            );
+                            let result = setup_build_request(&agent_tag, &agent_dockerfile, &setup)
+                                .and_then(|request| {
+                                    self.runtime.build_image(&request, &mut agent_sink)
+                                });
                             if let Err(error) = result {
                                 let status = StepStatus::Failed(
                                     crate::engine::agent::custom_build_failure(definition, error),
@@ -811,11 +1023,61 @@ impl InitEngine {
                                     .report_step_status(&InitStep::BuildAgentImage.into(), status);
                             }
                         }
+                        // Every other agent image of a project derives from the
+                        // rebuilt project base, so refresh each one that has
+                        // a Dockerfile in the project folder.
+                        if project_owned {
+                            // Only trusted, known agent definitions (M7).
+                            let (buildable, skipped) =
+                                crate::engine::agent::registry::AgentRegistry::buildable_agent_dockerfiles(
+                                    &self.session,
+                                    paths.discover_agent_dockerfiles(),
+                                );
+                            for name in skipped {
+                                frontend.write_message(crate::data::message::UserMessage {
+                                    level: crate::data::message::MessageLevel::Warning,
+                                    text: format!(
+                                        "skipped .awman/Dockerfile.{name}: no trusted agent definition named {name:?}"
+                                    ),
+                                });
+                            }
+                            for (agent, dockerfile) in buildable {
+                                if agent == self.options.agent.as_str() {
+                                    continue;
+                                }
+                                let agent_tag =
+                                    crate::data::image_tags::setup_agent_image_tag(&setup, &agent);
+                                let mut agent_sink = |line: &str| {
+                                    frontend.report_step_status(
+                                        &SetupStep::output(line),
+                                        StepStatus::Running,
+                                    );
+                                };
+                                let result = setup_build_request(&agent_tag, &dockerfile, &setup)
+                                    .and_then(|request| {
+                                        self.runtime.build_image(&request, &mut agent_sink)
+                                    });
+                                if let Err(error) = result {
+                                    let status = StepStatus::Failed(format!("{agent}: {error}"));
+                                    self.summary.agent_image_build = status.clone();
+                                    frontend.report_step_status(
+                                        &InitStep::BuildAgentImage.into(),
+                                        status,
+                                    );
+                                }
+                            }
+                        }
                     }
                 } else {
                     self.summary.image_rebuild = StepStatus::Skipped;
                 }
                 InitPhase::AwaitingWorkItemsDecision
+            }
+            InitPhase::AwaitingWorkItemsDecision if project_owned => {
+                // Work-item sources are repository setup; a project-owned
+                // folder takes them from its own config.json when set there.
+                self.summary.work_items_setup = StepStatus::Skipped;
+                InitPhase::Complete
             }
             InitPhase::AwaitingWorkItemsDecision => {
                 let aspec_exists = git_root.join("aspec").exists();
@@ -826,7 +1088,7 @@ impl InitEngine {
                     let cfg = frontend.ask_work_items_setup()?;
                     if let Some(work_items) = cfg {
                         self.repo_config.work_items = Some(work_items);
-                        self.save_existing_repo_config(&git_root, frontend)?;
+                        self.save_existing_repo_config(&root, frontend)?;
                         InitPhase::WritingWorkItemsConfig
                     } else {
                         self.summary.work_items_setup = StepStatus::Skipped;
@@ -877,4 +1139,15 @@ fn dockerfile_path_or_default(config: &ConfigFile, git_root: &std::path::Path) -
     } else {
         git_root.join(path)
     }
+}
+
+/// A runtime build of `dockerfile` for `setup`'s image family, with the
+/// setup root as the build context (asserted to be the exact project folder
+/// for project-owned setup).
+fn setup_build_request(
+    tag: &str,
+    dockerfile: &std::path::Path,
+    setup: &SetupRoot,
+) -> Result<crate::engine::container::BuildRequest, EngineError> {
+    crate::engine::container::BuildRequest::for_setup_root(tag, dockerfile, setup, false)
 }

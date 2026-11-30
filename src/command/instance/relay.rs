@@ -301,6 +301,8 @@ pub struct TabRelay {
     current_container: Option<crate::data::session::AgentHandle>,
     yolo_mode: bool,
     annotations: Annotations,
+    /// The tab's project (WI 0045); fixed for the tab's life.
+    project_id: Option<crate::data::project::ProjectId>,
 }
 
 /// The wire view of a session.
@@ -350,11 +352,17 @@ impl TabRelay {
             status_log: Vec::new(),
             yolo_mode: false,
             annotations: Annotations::new(),
+            project_id: session.project_membership().map(|m| m.project_id),
         }
     }
 
     pub fn tab_id(&self) -> &TabId {
         &self.tab_id
+    }
+
+    /// The tab's project, `None` = Default.
+    pub fn project_id(&self) -> Option<crate::data::project::ProjectId> {
+        self.project_id
     }
 
     pub fn session_id(&self) -> SessionId {
@@ -1177,6 +1185,7 @@ impl TabRelay {
                 .and_then(dashboard_wire),
             last_container_summary: None,
             annotations: self.annotations.clone(),
+            project_id: self.project_id,
         }
     }
 }

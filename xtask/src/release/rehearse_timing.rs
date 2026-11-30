@@ -800,7 +800,7 @@ mod tests {
 
     #[test]
     fn a_real_cohort_sample_fails_the_fault_world_guard() {
-        let t = summarize_ledger(&cold(SbxSelection::LinuxSelected).ledger());
+        let t = summarize_ledger(&cold(SbxSelection::MacOnly).ledger());
         let errors = universal(&t).join("\n");
         for needle in [
             "cohort production is not fault-world",
@@ -817,8 +817,11 @@ mod tests {
     }
 
     #[test]
-    fn a_complete_fault_world_trace_passes_for_both_selections() {
-        for (selection, checks) in [(SbxSelection::LinuxSelected, 6), (SbxSelection::MacOnly, 5)] {
+    fn a_complete_fault_world_trace_passes_for_mac_selection() {
+        // The release is Mac-only SBX (one `release.sbx_smoke` entry); add
+        // `(SbxSelection::LinuxSelected, 6)` back when `sbx.linux-x64` returns (WI 0165).
+        {
+            let (selection, checks) = (SbxSelection::MacOnly, 5);
             let t = summarize_ledger(&as_fault_world(cold(selection)).ledger());
             assert_eq!(universal(&t), Vec::<String>::new(), "{selection:?}");
             let s = t.release().expect("one lineage");

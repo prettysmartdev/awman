@@ -8,6 +8,13 @@ use super::app::App;
 use super::{key_handler, keymap, mouse, tabs};
 
 pub(super) fn handle_mouse_event(app: &mut App, mouse: crossterm::event::MouseEvent) {
+    if app.project_empty()
+        || app.project_modal()
+        || app.projects.highlight.is_some()
+        || mouse.column < app.project_strip_width(crossterm::terminal::size().map_or(80, |s| s.0))
+    {
+        return;
+    }
     match mouse.kind {
         MouseEventKind::ScrollUp
         | MouseEventKind::ScrollDown

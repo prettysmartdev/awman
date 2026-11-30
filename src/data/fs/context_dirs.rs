@@ -61,6 +61,17 @@ impl ContextDirResolver {
         self.awman_home.join("context").join("repo").join(slug)
     }
 
+    /// `~/.awman/context/project/{project_id}/`
+    ///
+    /// Keyed by the stable project ID only, so renames, primary changes,
+    /// binding edits and project deletion never move, merge or delete it.
+    pub fn project_dir(&self, project: crate::data::project::ProjectId) -> PathBuf {
+        self.awman_home
+            .join("context")
+            .join("project")
+            .join(project.to_string())
+    }
+
     /// `~/.awman/context/workflows/{invocation_uuid}/`
     pub fn workflow_dir(&self, invocation_uuid: uuid::Uuid) -> PathBuf {
         self.awman_home

@@ -128,7 +128,7 @@ failure tails, and protects secrets spanning byte chunks.
 - **Unsafe code boundary** — The awman library is `#![forbid(unsafe_code)]`. Unsafe code lives only in the `awman-host-shims` workspace crate: the builtin worker's descriptor probe, the embedded version marker, and the macOS libxpc transport (`crates/awman-host-shims/src/apple_xpc.rs`). The CLI owns the single awman binary and connects those safe shim interfaces to the engine through a safe adapter; shims may import only awman's Layer 0 constants. The transport uses only public libxpc/libSystem symbols and one capture-free global block. It extracts, loads and spawns nothing.
 - **Opt-in Docker socket bridge** — The builtin runtime does not expose a host Docker socket. If a future builtin bridge is implemented, it must require an explicit user opt-in, mount only the selected socket at the documented guest path, and receive its own threat review and integration gate. The existing `--allow-docker` bridge remains a Docker CLI-backend-only exception and stays off by default. As defense in depth, the builtin driver's spec check (`SandboxSpec::check`) refuses any mount whose host path is not a regular file or directory before a VM is created, so a Unix socket, FIFO, or device node — the Docker socket included — can never be shared into a guest through an overlay or other mount.
 - **Builtin guest network policy** — Policy enforcement belongs in the SDK host-side worker stack. Guest traffic must obey configured destinations, DNS, host-port and resource boundaries without TLS interception, ambient proxy inheritance or a host helper. Repo settings may only narrow the global ceiling. The explicit `strict_sni` mode keeps strict checking enabled and admits end-to-end TLS only when visible ClientHello SNI matches an allowed name and that exact name has a DNS binding to the destination IP. Missing/unlisted SNI, missing bindings and sibling-name bindings cannot authorize a name-based TLS flow. Host-side SDK tests exercise a real TLS handshake and denied requests before upstream connection. This boundary does not inspect encrypted HTTP `Host`/`:authority`, domain fronting behind an allowed service, or ECH inner names; an allowed outer SNI establishes only that outer name. Name rules admit TCP only, preventing cached DNS from authorizing UDP/QUIC. Native guest denied-egress, positive-control and isolation tests pass on Apple Silicon (WI 0123); host-side tests alone do not prove guest packet routing, and Linux guests are verified in WI 0124. See the [WI 0121 evidence register](../review-notes/0121-evidence-register.md).
-- Never mount any directory to any Docker container other than the current directory. If any parent directories are a Git repo root, the aspec CLI will prompt the user if the mounted directory should be limited to the current CWD or can be expanded to the Git repo root. Follow this instruction for every single container launched.
+- Never mount any directory to any Docker container other than the current directory. If any parent directories are a Git repo root, the aspec CLI will prompt the user if the mounted directory should be limited to the current CWD or can be expanded to the Git repo root. Follow this instruction for every single container launched. A session in a named project (WI 0045) mounts, instead of that one directory, each repository root that was individually authorized for the project, under the rules in [Projects](#projects-wi-0045) below. The prohibition on broad mounts is unchanged: a parent directory, a common ancestor of several repositories, the awman home and the projects directory are never mounted, for any number of repositories and on every runtime.
   - **Explicit case — session worktrees.** `chat` and `exec prompt` with `--branch`, `--pr` or `--worktree` mount a linked worktree of the *same* repository as the working tree, plus that repository's main `.git` directory (a linked worktree's history lives there). No parent directory is mounted. The worktree must be verified as a registered linked worktree of the invoking repository before it is mounted, and a runtime that cannot mount the extra Git directory refuses the launch rather than starting with a dangling pointer. The selectors exist only on the local CLI/TUI frontends; the API refuses them, so remote callers cannot choose a host directory to mount. All configuration (repo config, trust, agents, overlays, the Dockerfile used to infer the container `HOME`, and the base directory for relative overlay host paths) is read from the invoking checkout, never from the worktree's contents. Host `ls-remote`/`fetch` for these selectors runs against the user's repository config, which agents can write, so it refuses repository-scoped (local or worktree) transport programs and credential sources (`core.sshCommand`, `core.gitProxy`, `core.askPass`, `credential.*helper`, `remote.*.vcs|uploadpack|receivepack|proxy`, `http.*` proxy/TLS/cookie/resolve settings), pins the remote's upload/receive-pack programs, runs SSH with `BatchMode=yes` unless the user chose an SSH command in their environment or global config, and is bounded by a timeout. The `gh` lookup names the `github.com` host so an ambient `GH_HOST` cannot redirect it.
 - **API working-directory allowlist.** A `local` API session may mount only (1) an exact `--workdirs`/`api.workDirs` entry, or (2) a *direct child* of a `--workdir-root`/`api.workDirRoots` entry whose git root is the child itself (`git rev-parse --show-toplevel` equals the child) and whose `.git` is a real directory, not a pointer file or symlink. The requested path is canonicalized (symlinks resolved) before either rule is applied, and roots are canonicalized again at every request. Rule 2's conditions keep the mounted tree inside the allowlist: the API mounts the session's git root, a non-repository child would resolve to an enclosing repository above the root, and a linked-worktree child would pull its main repository's `.git` into the container. A root that is a git repository or lies inside one is refused at startup and rechecked at request time; other discovery failures fail closed. Grandchildren of a root are refused at request time. Exact workdir mounts must not contain a root (or an ancestor of it), so agents cannot rename or replace other sessions' checkout directories. Workflow commands retain the session's resolved root rather than rereading writable `core.worktree`. Linked-worktree overlays come from the invoking repository's common Git directory only after verifying both the checkout pointer and administrative backlink; stale registrations and replacement symlinks do not establish ownership. Host Git disables hooks, fsmonitor, signing, automatic maintenance, and configured external content drivers (filters, diff commands/textconv and merge drivers), and does not read system Git configuration. Refusals name the failed rule and return HTTP 403.
   - **Sanctioned exception — the Docker socket.** `--allow-docker` mounts the
@@ -140,11 +140,172 @@ failure tails, and protects secrets spanning byte chunks.
     reach beyond its filesystem mount: a socket, not a directory, and
     off by default. `docker.rs`'s `allow_docker` argv builder is the only
     place this mount is constructed.
-- **Mount authority (WI 0078, A01).** Admission produces a typed Layer 0 `MountAuthority { root, git_dirs, source }` and the launch may never exceed it. `root` is the canonical directory the caller is authorized to mount at `/workspace`; `git_dirs` lists the canonical auxiliary Git directories (a linked worktree's main `.git`) that were verified for it; `source` is one of `LocalInvocation` (CLI/TUI: the cwd, or the Git root the user confirmed), `ExactWorkdir`, `WorkdirRootChild`, `RemoteClone` (awman-owned clone under the API root) or `VerifiedWorktree`.
+- **Mount authority (WI 0078, A01).** Admission produces a typed Layer 0 `MountAuthority { root, git_dirs, source }` and the launch may never exceed it. A named-project launch holds one authority per binding (and one of source `ProjectSetup` for the setup folder); each rule below applies to each of them, with `/workspace/repos/<slug>` in place of `/workspace`. `root` is the canonical directory the caller is authorized to mount at `/workspace`; `git_dirs` lists the canonical auxiliary Git directories (a linked worktree's main `.git`) that were verified for it; `source` is one of `LocalInvocation` (CLI/TUI: the cwd, or the Git root the user confirmed), `ExactWorkdir`, `WorkdirRootChild`, `RemoteClone` (awman-owned clone under the API root) or `VerifiedWorktree`.
   - An exact `workDirs` entry authorizes exactly that directory. If the requested directory is not its own Git root (it lies inside an enclosing checkout, or its `.git` is a pointer file or symlink), admission refuses with HTTP 403 and rule `exact_workdir_not_git_root`, naming the enclosing root the operator would have to allowlist explicitly. A directory with no enclosing repository keeps working as a non-Git workdir. The parent is never mounted, and an interactive confirmation never widens an API caller's allowlist; noninteractive callers fail closed.
   - `SessionCreatePlan` carries the authority into `SessionSetup`; a session opened with an explicit authority must resolve its mount root to `authority.root` or setup fails. The authority is persisted with the session row (`sessions.mount_authority`, versioned JSON).
   - Restore re-evaluates the current allowlist: a saved authority is an upper bound, not a grant. A session whose authority is absent (rows written before this contract), no longer granted, or no longer canonicalizes to the same path is not launchable: commands are refused with `mount_authority_revalidation_required`; nothing is inferred from the saved workdir or from Git discovery. `RemoteClone` authorities are re-derived only from the awman-owned clone path under the API root.
   - Immediately before every runtime create (first launch, retry and recovery alike) the engine canonicalizes the final workspace mount and every auxiliary Git mount again: the workspace host path must equal `authority.root` and each Git mount must be listed in `git_dirs` (or lie inside `authority.root`). Any difference, including a symlink or directory replaced after admission and a root derived from writable `core.worktree`, refuses the launch with `EngineError::MountOutsideAuthority` before any container or VM exists. Code that re-roots a session (worktrees, lease workspaces) derives a new authority through a named, verifying constructor; it never edits the root in place.
+
+## Projects (WI 0045)
+
+**Revised after adversarial review.**
+
+The following rules refine the project contract below:
+
+- Every repository, auxiliary Git directory and setup source is checked against protected roots
+  in both containment directions. A verified Git backlink is not permission to mount a trust store.
+  Validate the complete mount union, including host aliases: a read-only source cannot be mounted
+  writable at another guest path. Dedicated context/output/credential constructors retain only
+  their exact existing scope grants; generic overlays never inherit the setup exception. Reject
+  global config/data/trust stores configured inside the selected project folder.
+- Host reads of live agent-editable setup must use held no-follow directory/file handles, regular
+  file checks, bounded reads and identity verification, including Windows reparse protection.
+  Check-then-open is insufficient. Refuse multiply linked protected setup inputs and special files.
+  Configuration validation, approval and hashing use the same bytes. Builds consume the verified
+  recipe/context snapshot; a secure hash followed by a fresh unsafe path read is insufficient.
+  Guest links do not grant host access; host readers never follow a link out of the setup root.
+- Approval binds UUID, canonical folder identity, metadata digest and authorizing principal/scope.
+  Every typed edit requires an approved base and reauthorizes the entire result; a rename cannot
+  approve an agent-added binding. Only explicit local-owner approval may accept an unapproved base.
+  Approval-map updates use a store-wide lock. Store lock order is lifecycle, catalogue, project,
+  approval. Writes to metadata/settings refuse while a writable setup mount is leased: advisory
+  revision locks do not serialize an agent's raw writes. Unstable reads/approvals refuse or retry.
+  Noncooperating external editors are not promised filesystem compare-and-swap serialization.
+- Visibility and context access require caller-specific project authorization, not UUID existence.
+  Project/context reads filter unauthorized state; writes require a typed action grant. All observer
+  roles, including native secondaries, are denied new project mutations and context writes.
+- Effective config merge rejects project metadata even from programmatically constructed overrides.
+  All mounted-repo restrictive policies apply in either setup mode, plus project/task narrowing.
+  The trusted-prerequisite ceiling API remains trusted-only; ordinary last-wins merging cannot
+  implement restrictive intersection. Malformed policies and explicit process state-dir mismatches
+  refuse launch. Revalidation may revoke/narrow a resumed run but cannot widen its admitted grant.
+- Named-project `--plan` and read-only runs clamp every repo, auxiliary Git directory, setup mount,
+  and project/repo context to read-only. Default retains the existing native-plan distinction and
+  writable context contract. Check cross-scope aliases after permission deduplication.
+- Persist authoritative named-project run plans, config/definition snapshots, checkpoints and
+  cleanup ownership only in a private invocation-ID store outside all mounts. Agent-visible state
+  is untrusted. Reuse validates original filesystem identities and current authorization; paths and
+  serialized authorities alone are not grants. Launch images by immutable runtime object ID/digest,
+  never by a mutable tag on retry. A missing image/snapshot refuses, with no silent rebuild or repin.
+- Queue admission freezes a target-owned snapshot. Remote admission tokens bind target revision,
+  metadata/binding digest and setup choice as well as IDs; identical binding IDs with changed roots
+  are not equivalent. Client paths/authorities never become mount grants.
+- Per-container mount/options, cwd, additional directories and prompt use one validated launch view
+  bound to membership, pin and run ID. Missing pins or a different named project's plan refuse.
+  CLI directory flags do not prove ACP peer support; unsupported delivery refuses before tasks.
+- Prompt labels/paths use a shared bounded JSON encoder, escaping Markdown/HTML delimiters and
+  rejecting control/bidi formatting characters. Data is explicitly marked untrusted and is never
+  executable prompt or shell syntax. Escaping does not prove immunity to semantic prompt injection;
+  filesystem and authorization enforcement never depend on model compliance.
+- Deletion needs an exclusive cross-process lifecycle lease covering sessions, queued jobs and runs;
+  caller-provided counts cannot establish safety. Unreconciled crashed leases block deletion.
+
+A named project binds several repositories or working directories and may own its setup files.
+Project membership is organization, not authorization: it never grants filesystem access by itself.
+
+### Individually authorized roots
+
+- Every binding is authorized on its own, by the same rule a single-directory session would use for
+  that directory: the local owner's confirmed directory or Git root (CLI/TUI), a directory inside
+  the browser's launch context, or the API working-directory allowlist / an awman-owned clone
+  (API and remote). The mount scope of a binding (its Git root, or exactly that directory) is an
+  explicit, stored choice; a directory inside a Git repository is never widened to the repository
+  root, or to any parent, without that choice.
+- Bindings whose canonical roots are identical (including through symlinks), nested in one another,
+  two checkouts of one repository (shared Git common directory), or a submodule checkout are
+  refused. Protected locations (the home deny-list, the awman config and data homes, the projects
+  directory, and anything containing or contained in them) cannot be bound.
+- Each binding carries its own `MountAuthority`. The launch plan mounts each binding's exact
+  authorized directory (or a verified linked worktree of it) at `/workspace/repos/<slug>`. No host
+  directory is mounted at `/workspace`, `/workspace/repos` or any ancestor of a repository
+  destination: those exist only as a namespace inside the container.
+- Authorization is repeated when it is used. Every invocation re-canonicalizes and re-authorizes
+  every binding when it pins the project, and the engine checks every mount source (each
+  repository, each auxiliary Git directory against the binding that owns it, and the setup folder)
+  against its authority and pinned on-disk identity immediately before every runtime create —
+  first launch, retry and recovery alike. One refused or missing mount refuses the whole launch;
+  awman never starts with a subset.
+- A user overlay, context mount, output mount or agent-settings mount whose container path equals,
+  contains or lies inside a project mount is refused, so nothing can hide or replace a repository
+  or the setup folder. A read-only run mounts **every** repository and the setup folder read-only;
+  a writable overlay overlapping any of them or their Git directories is refused.
+- A runtime that cannot mount the complete set refuses the launch before any agent starts with a
+  capability error (Docker Sandboxes, which accepts one workspace directory). Reuse keys and labels
+  of project launches include the project ID and a digest of its bindings, so a persistent sandbox
+  or container can never be reused with a different workspace.
+- Remote and queued execution carries identifiers plus a target-owned admission/snapshot token (never client paths). The
+  executing daemon resolves its own stored project with that ID under its own authorization and
+  fails preflight when it is absent, unapproved or has different bindings. A client-supplied path is
+  never a mount source, and incomplete provisioning aborts, removing only what that attempt created.
+
+### Project metadata approval
+
+A project's `project` section decides what may be mounted and where setup comes from, and in
+project-owned mode the file holding it is writable by agents. The section is therefore
+authoritative only while its digest matches a host-side approval record that awman writes when the
+user creates, edits or explicitly approves the project. The approval store is a private file in the
+awman data home (mode `0600`, atomic writes, never inside a project folder, never mounted); a
+malformed or unsafe store approves nothing. A project whose metadata no longer matches is shown but
+cannot launch, and approving it re-validates and re-authorizes every binding first. Approval is a
+local-owner action: a browser, an API key and a read-only observer cannot approve.
+
+### The `/awman/project` setup mount
+
+This is the one sanctioned case of mounting part of the awman home into a container.
+
+- Only in project-owned setup mode, the selected project's folder
+  `<config home>/projects/<dir name>/` is mounted at `/awman/project` in every container launched
+  for that project. It is read-write in normal runs and read-only in planning/read-only runs.
+- Exactly that folder is mounted: never the awman home, the projects directory, another project's
+  folder, global configuration, the trust or approval stores, credentials or the data home. The
+  folder must be a real directory (not a symlink) that canonicalizes to a direct child of the
+  canonical projects directory with the stored directory name; this is checked when the plan is
+  resolved and again before each runtime create. General-purpose overlay and settings-mount paths
+  keep refusing the awman home and now also the projects directory; the setup mount is created only
+  by the launch plan's dedicated constructor.
+- Files in the folder are agent-writable input. Host-side readers (configuration loading, image
+  build contexts, definition and workflow discovery) read them anchored to the folder without
+  following symbolic links, and refuse a linked `config.json`, Dockerfile or `.awman` entry, so a
+  link planted by an agent cannot make the host read or build from another location.
+- Edits made through the mount persist and are used only by later, validated configuration loads
+  and explicitly requested or policy-permitted image builds. They never change the settings, image
+  or mounts of an invocation that is already running.
+- A remote launch must have the same persistent folder on the daemon that runs the container, or
+  it fails preflight; a client path or a temporary copy does not satisfy this.
+
+### Trust of agent-editable setup
+
+- The project settings layer has repository-level trust, the same as `.awman/config.json` in a
+  mounted checkout. It cannot contain global-only keys, cannot define work-item providers or
+  credential `allow` policy, and can only narrow narrowing-only policies. Project metadata cannot
+  be supplied through a repository or global file, the environment or `--set`.
+- Choosing project-owned setup, or a particular primary, never bypasses a mounted repository's
+  restrictive policy: the narrowing-only policies of every mounted repository are applied to every
+  launch of the project, and an unsatisfiable combination is a preflight error.
+- Custom agent definitions and the Dockerfiles they reference keep requiring approval of their
+  exact content hash, keyed to the setup root (the project folder in project-owned mode). A
+  definition or Dockerfile edited through `/awman/project` is untrusted again until re-approved.
+  Divergent headerless agent Dockerfiles keep their warning on every use.
+- Project-owned image builds use the project folder as the only build context. Repository code is
+  never part of it, and the awman home or a common parent is never a build context.
+- The Dockerfile refresh agent offered at project creation runs only inside the configured
+  container runtime, through the shared `init` audit flow. It adds no host-agent execution path and
+  no `HostAgentPinger` trigger, and is never started implicitly for an unattended caller.
+
+### Project context and prompts
+
+- `context(project)` mounts only `<context home>/project/<project id>/`, selected by the
+  invocation's pinned project ID. It is never resolved from UI selection, never aliases repository
+  or global context, and is refused outside a named project. Secondary repositories' contexts are
+  mounted at distinct `/awman/context/repos/<slug>` paths; two context stores are never overlaid on
+  one path, and two projects sharing a repository share only that repository's context.
+- The project section of the system prompt is generated by awman from the launch plan. Project
+  names, slugs and paths are rendered as inert, delimited data; control characters are rejected and
+  lengths are bounded, to keep metadata structurally separate from instructions; authorization remains independent of model behavior. It contains container paths
+  only: no host path and no credential.
+- Read-only observers may inspect project state. Creating, editing, approving, deleting or
+  selecting a project and opening a tab in one are refused for them by the same check that already
+  protects other instance mutations.
 
 Builtin image-import validation applies to the selected image. Before invoking
 Microsandbox's load-all archive API, awman projects the archive to exactly that

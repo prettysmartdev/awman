@@ -190,6 +190,8 @@ export function applyDelta(snapshot: InstanceSnapshot, delta: InstanceDelta): In
       const pending_dialogs = snapshot.pending_dialogs.filter(d => d.dialog_id !== delta.value.dialog_id);
       return pending_dialogs.length === snapshot.pending_dialogs.length ? snapshot : { ...snapshot, pending_dialogs };
     }
+    case 'projects':
+      return { ...snapshot, projects: delta.value };
     default: {
       // Exhaustiveness: a new delta kind is a compile error here.
       // At runtime an unknown kind is rejected by validate.ts before it gets

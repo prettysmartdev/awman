@@ -80,6 +80,8 @@ export interface ShellSlots {
   notices?: ReactNode;
   activeAgent?: ReactNode;
   more?: ReactNode;
+  projectStrip?: ReactNode;
+  compactProjects?: ReactNode;
 }
 export type InspectorKind = 'workflow' | 'git' | 'queue' | null;
 export type NarrowPanel = 'output' | 'agent' | 'workflow' | 'git' | 'more';

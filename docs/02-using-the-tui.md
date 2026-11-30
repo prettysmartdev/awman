@@ -74,6 +74,8 @@ The TUI is composed of three areas:
 - **Execution window** (middle) — shows command output; overlaid by the container window when an agent is running
 - **Command box** (bottom) — where you type subcommands. On the [squad tab](#the-squad-tab) it is permanently inactive and the card grid holds focus instead.
 
+Once you have a named [project](#projects), a narrow project strip also appears down the left side.
+
 The single row under the command box shows the working directory (or the
 active worktree) and, pinned to its right edge on every tab, the `squad ●`
 indicator — a circle whose colour is the squad daemon's health (grey not
@@ -614,6 +616,79 @@ bindings, and attaching to a running task.
 
 ---
 
+## Projects
+
+A [project](01-concepts.md#projects) groups tabs that work on the same set of repositories. Until you create one, every tab belongs to the **Default** project and the TUI looks and behaves as described in the rest of this guide. Named projects are available on macOS and Linux.
+
+### Ctrl+P
+
+What **Ctrl+P** does depends on what you have:
+
+| You have… | Ctrl+P |
+|---|---|
+| Only the Default project | Opens the **New project** wizard |
+| At least one named project | Starts project selection in the project strip |
+
+awman takes Ctrl+P even while an agent's container window is maximized, so it never reaches the agent. It does nothing while another dialog is open.
+
+### Creating a project
+
+The wizard collects one thing per page. Press **Enter** to move on, **Shift+Tab** to go back, and **Esc** to cancel. Nothing is saved until you create the project on the last page.
+
+1. **Name** — up to 64 characters, unique regardless of case. `Default` is reserved.
+2. **Repository / working directory** — an absolute path (`~` is not expanded). It starts as the current tab's directory.
+3. **Slug** — the folder name the repository gets in containers (`/workspace/repos/<slug>`). Use lowercase letters, digits, `-`, `_` and `.`, starting with a letter or digit. Leave it blank to have one suggested.
+4. **Mount scope** — **Left**, **Right** or **Space** switches between:
+   - **Directory** (the wizard's starting value): mount exactly the directory you chose. If it is a folder inside a repository, containers get no Git history for it.
+   - **GitRoot**: mount the whole Git repository that contains the directory, including its parent folders up to the repository root. The preview shows the path that will be mounted.
+5. **Repositories** — the list so far. **Up** / **Down** select, **a** adds another, **e** edits, **r** removes (one must remain), and **p** makes the selected one the primary.
+6. **Setup** — choose **Use primary repo** or **Create/use project-owned setup**. This one choice covers config, Dockerfiles, images and definitions; see [Choosing the setup source](07-configuration.md#choosing-the-setup-source).
+7. **Preview** — awman checks everything and shows the project folder, the setup origin, each repository's host path and container path, and any missing setup files. Fix reported problems with **Shift+Tab**; **v** checks again, **PgUp** / **PgDn** scroll, and **Enter** creates the project once the check passes. If the primary repository lacks setup files, the preview suggests project-owned setup.
+
+awman refuses repositories that overlap: the same directory twice, one inside another, two checkouts or worktrees of the same Git repository, or a submodule checkout. It also refuses any directory that is, contains or sits inside awman's own folders or a credential folder such as `~/.ssh` or `~/.aws` (so you cannot bind your home directory). Bind local directories only; remote URLs are not supported.
+
+After creation the new project is selected:
+
+- **Enter** opens its first tab, in the primary repository.
+- **a** (project-owned setup only) opens that tab and runs the [Dockerfile refresh agent](07-configuration.md#refreshing-the-dockerfile-with-an-agent). It is optional.
+- **Esc** closes the wizard and leaves the project empty.
+
+Creating a project never moves your existing tabs.
+
+### The project strip
+
+Once a named project exists, a narrow strip appears on the left. **Default** is always first. Each project is a box with a one- or two-letter label:
+
+- `•` and cyan mark the active project.
+- `!` means a tab in that project is stuck or waiting for an answer, or the project itself cannot be used right now.
+
+Press **Ctrl+P** to select. The highlight (yellow) starts on the active project, and a boxed **+** appears at the bottom of the strip. The status line names the highlighted project, with any problem it has.
+
+| Key (while selecting) | Action |
+|---|---|
+| **Up** / **Down** | Move the highlight through the projects and the **+**. Nothing switches yet |
+| **Enter** or **Ctrl+P** | Switch to the highlighted project |
+| **Enter** on **+** | Open the New project wizard |
+| **Esc** | Leave selection without switching |
+
+Outside selection, the arrow keys do what they normally do.
+
+### Tabs in a project
+
+The tab bar shows only the selected project's tabs, and **Ctrl+A** / **Ctrl+D** cycle within it. Switching back to a project returns you to the tab you last used there. Tabs in other projects keep running, and their questions wait for you until you switch to them.
+
+**Ctrl+T** in a named project asks where the tab should start: choose the primary repository with **Up** / **Down**, optionally type a subdirectory relative to it, and press **Enter**. The tab gets every repository in the project whichever one you choose. A tab stays in its project; it cannot be moved. In Default, **Ctrl+T** asks for a working directory as usual.
+
+A project with no tabs shows an empty view; press **Enter** or **Ctrl+T** to create one. Closing a project's last tab keeps the project.
+
+awman remembers the selected project for the next time you start it in the same place, but it does not reopen tabs.
+
+A project that [needs approval](07-configuration.md#editing-and-approving-a-project), or whose `config.json` is missing or unreadable, is marked `!` and cannot run until you fix it. If one of its repositories has moved or disappeared, new tabs and commands fail with an error naming it. awman never falls back to Default for a broken project.
+
+The TUI creates and selects projects. To rename, change or delete one, see [Managing projects](07-configuration.md#managing-projects).
+
+---
+
 ## Stuck detection
 
 If a running container produces no output for longer than the stuck timeout (30 seconds by default; `agents.stuckTimeout` in [Configuration](07-configuration.md)), the tab turns yellow and the subcommand label gains a `⚠️` prefix (e.g. `⚠️ chat`). This silence rule applies when the agent is not reporting program status. An agent that reports `working` remains judged by its reports even if its output is quiet; the TUI may show the informational `working · silent …` note, but does not mark it stuck. A `done`, `blocked`, or `error` report likewise takes precedence over silence. The warning clears automatically when you:
@@ -634,9 +709,10 @@ For workflow tabs, awman goes further: the [workflow control board](05-workflows
 
 | Key | Action |
 |-----|--------|
-| **Ctrl+T** | Open a new tab (prompts for working directory) |
-| **Ctrl+A** | Switch to the previous tab |
-| **Ctrl+D** | Switch to the next tab |
+| **Ctrl+T** | Open a new tab (prompts for working directory; in a [named project](#tabs-in-a-project), for the primary repository and subdirectory) |
+| **Ctrl+A** | Switch to the previous tab (within the selected project) |
+| **Ctrl+D** | Switch to the next tab (within the selected project) |
+| **Ctrl+P** | [Projects](#projects): create the first named project, or select a project in the strip |
 | **Ctrl+G** | Toggle Git Sidebar (live view of repository changes) |
 | **Ctrl+Q** | Open the work queue panel when the TUI worker is enabled |
 | **Ctrl+Shift+C** | Copy the workflow context host directory (only while the current tab has an active workflow context overlay) |

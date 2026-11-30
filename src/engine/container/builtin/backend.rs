@@ -420,6 +420,7 @@ impl BuiltinBackend {
             ..Default::default()
         };
         Ok(LaunchPlan {
+            project_workspace: options.project_workspace,
             mount_guard: options.mount_guard,
             image_lease,
             spec,
@@ -1049,6 +1050,47 @@ impl ContainerBackend for BuiltinBackend {
             );
         Ok(id)
     }
+    fn start_project_background(
+        &self,
+        options: ResolvedContainerOptions,
+    ) -> Result<String, EngineError> {
+        let view = options
+            .project_workspace
+            .as_ref()
+            .ok_or(EngineError::ProjectPlanMissing)?;
+        options.validate_project_workspace(view)?;
+        let plan = self.plan(options)?;
+        let id = plan.spec.name.clone();
+        if let Some(view) = &plan.project_workspace {
+            view.verify_sources()
+                .map_err(|e| EngineError::Config(e.to_string()))?;
+        }
+        if let Some(guard) = &plan.mount_guard {
+            guard
+                .verify()
+                .map_err(|e| EngineError::Config(e.to_string()))?;
+        }
+        plan.spec.check()?;
+        self.driver.create(plan.spec)?;
+        self.background_env
+            .lock()
+            .map_err(|_| EngineError::Other("builtin background state poisoned".into()))?
+            .insert(
+                id.clone(),
+                BackgroundState {
+                    env: HashMap::new(),
+                    secret_env: plan
+                        .command
+                        .env
+                        .into_iter()
+                        .map(|(k, v)| (k, crate::data::secret::SecretString::new(v)))
+                        .collect(),
+                    user: plan.command.user,
+                },
+            );
+        Ok(id)
+    }
+
     fn exec_in_background(
         &self,
         id: &str,

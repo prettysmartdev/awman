@@ -388,10 +388,20 @@ belongs to rather than inventing a new code.
 - The TUI takes over the terminal via Ratatui; a container's own PTY
   output is forwarded through it, ANSI escapes and all.
 - Configuration resolves in one order, highest precedence first: an
-  explicit flag, then an environment override, then repo-scoped config,
-  then global config, then the catalogue's built-in default. A command
-  never reads configuration through a path that skips a level of this
-  order.
+  explicit flag, then an environment override, then task config where a
+  task exists, then repo-scoped config, then project config, then global
+  config, then the catalogue's built-in default. A command never reads
+  configuration through a path that skips a level of this order. The
+  project level exists only for a session in a named project; a Default
+  session resolves exactly as before. In a project that uses
+  project-owned setup the repo level is omitted, because the project
+  folder's `config.json` replaces the primary repository's ordinary
+  settings (see `aspec/architecture/design.md`, "Projects").
+- Configuration output names the layer every value came from, including
+  `project`, and states the project's single setup source (`primaryRepo`
+  or `project`). A scope selector for editing project settings names the
+  project; project metadata (`project.*`) is never settable as a
+  configuration key.
 
 Agent status reporting is controlled by `agents.programStatus.enabled`
 (default `true`). TUI host-terminal status emission is controlled separately
@@ -403,6 +413,89 @@ select `interactive` or `headless` mode through their respective
 `daemon.features.*.interaction` setting. `allowOverride` controls whether a
 run can request a different mode; the default is `true`. Configuration
 accepts the pull-worker interaction setting, but no pull worker runs currently.
+
+## Projects
+
+**Revised after adversarial review.** Named-project `--plan` makes all repository, auxiliary Git,
+project setup and project/repo context mounts read-only; Default keeps its existing native-plan
+behavior. Worktree selectors in named projects isolate all writable Git bindings, with the requested
+branch/PR applying to the primary. Writable plain directories cannot participate in an isolated run.
+Metadata/settings changes while a live writable setup mount exists report `project_in_use` without
+discarding input; agent edits remain live and apply to future validated invocations. Deletion is also
+refused while sessions, admitted jobs or runs hold project lifecycle leases.
+
+Creation commits before the optional refresh audit. Cancelling/failing the audit retains the created
+project and reports preparation status; cancelling the uncommitted wizard leaves no partial project.
+Independent instances launched from the same directory keep separate selections. Reconnect restores
+the same instance owner. Old clients either receive a coherent Default-only projection or an explicit
+unsupported-attachment error; named sessions are never relabeled Default.
+
+- **Default stays invisible.** With no named project, nothing about the
+  interface changes: no project strip in the TUI, the same new-tab flow,
+  and one-shot commands behave as before. A command runs in a named
+  project only when the user selected one (a project tab, or the shared
+  project selector flag); it is never inferred from another frontend's
+  selection.
+- **One wizard, two presentations.** Creating a project collects a name,
+  one or more authorized repositories or directories with unique slugs, a
+  default primary, and exactly one setup choice — use the primary
+  repository, or create/use project-owned setup. It shows what the chosen
+  source is missing, previews the roots, mount scope, setup origin and
+  creation path, validates everything before saving, and leaves nothing
+  behind on cancel or failure. Errors keep the user's input. Success
+  selects the project and offers its first tab; with project-owned setup
+  it also offers the Dockerfile refresh agent. The same operations are
+  available noninteractively, where the refresh agent runs only on an
+  explicit request.
+- **TUI controls.** Ctrl-P opens the new-project wizard while only
+  Default exists. Once a named project exists a narrow strip of project
+  squares (Default included) appears on the left and Ctrl-P enters strip
+  selection, highlighting the active project. Up/Down move the highlight
+  through Default, the projects and a boxed `+` that is shown only during
+  selection; they never switch projects. Enter or Ctrl-P confirms the
+  highlighted project; Enter on `+` opens the wizard; Esc leaves without
+  switching. Ctrl-P is handled before terminal forwarding, and an open
+  dialog keeps its own keys. Shift-Up/Down are not project navigation;
+  Shift-Left/Right keep scrolling the workflow overview. Previous/next
+  tab stay inside the selected project, and switching projects restores
+  that project's last tab. The `+` stays reachable when the strip
+  overflows, and a terminal too narrow for the strip gets a picker with
+  the same entries.
+- **Web controls.** The browser has its own left strip of project squares
+  and a `+` button, present from the Default-only state, with full-name
+  accessible labels, selection and attention states and a compact
+  alternative. It does not bind Ctrl-P and does not copy the TUI keymap.
+- **Background work is never interrupted.** Tabs of other projects keep
+  running and reporting; a project's square shows pending attention and
+  leads back to it without switching automatically. An empty project is
+  kept and offers to open a tab.
+- **Broken projects are shown, not hidden.** A malformed, unsupported,
+  unapproved or missing project is listed as unavailable with its reason,
+  its sessions cannot start new launches until it is repaired, and it is
+  never treated as Default.
+- **Read-only observers** see project state and cannot create, edit,
+  approve, delete or select projects or open tabs.
+
+### Overlays and context scopes
+
+- `context(<scope>[:ro|:rw])` scopes are `global`, `project`, `repo` and
+  `workflow`; the default permission is read-write and `:ro` makes the
+  mount read-only. When several sources name the same scope, the first
+  source's permission is used. Mount and prompt order is global, project,
+  repo, workflow.
+- `context(project)` is knowledge shared across a project's repositories
+  and sessions, at `/awman/context/project`. It requires a named project
+  and fails preflight in the Default project with a scope error. It
+  accepts no key. It is unrelated to the `/awman/project` setup mount.
+- `context(repo)` keeps its identity and its `/awman/context/repo` path
+  for the primary repository, including `context(repo@<key>)`. In a named
+  project it also mounts each other repository's context at
+  `/awman/context/repos/<slug>` with the same permission, and the context
+  guidance lists that mapping.
+- In a named project, repositories are at `/workspace/repos/<slug>` and,
+  with project-owned setup, the project folder is at `/awman/project`. A
+  directory overlay may not target, contain or sit inside any of those
+  paths.
 
 ## Runtime and image-source configuration
 

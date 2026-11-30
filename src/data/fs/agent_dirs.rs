@@ -34,6 +34,17 @@ pub struct AgentDirs {
 }
 
 impl AgentDirs {
+    /// Discovery for a typed setup root: the repository checkout, or a
+    /// project-owned folder whose `.awman/` holds the project's artifacts.
+    /// Exactly one setup root is searched; a sibling bound repository's
+    /// artifacts are never discovered.
+    pub fn from_setup_root(
+        env: &EnvSnapshot,
+        root: &crate::data::project::SetupRoot,
+    ) -> Result<Self, DataError> {
+        Self::from_env(env, Some(root.path().to_path_buf()))
+    }
+
     pub fn from_env(env: &EnvSnapshot, git_root: Option<PathBuf>) -> Result<Self, DataError> {
         Ok(Self {
             global_home: crate::data::fs::data_paths::data_home(env)?,

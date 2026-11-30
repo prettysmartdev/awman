@@ -31,7 +31,7 @@ pub fn forwardable_set_args(args: &[String]) -> Vec<String> {
 /// table and parsed by `fields::parse_input`. Applied in order, so for the
 /// same key the last pair wins. `Value::Null` resets a key to its built-in
 /// default.
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ConfigOverrides(pub Vec<(String, Value)>);
 
 impl ConfigOverrides {

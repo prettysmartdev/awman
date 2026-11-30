@@ -50,3 +50,5 @@ pub mod integrations;
 pub mod git_credential_helper;
 
 pub mod worker;
+
+pub mod project;
