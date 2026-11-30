@@ -843,6 +843,7 @@ async fn a_project_owned_step_imports_the_identity_its_launch_uses() {
             }],
             primary: 0,
             setup_source: SetupSource::Project,
+            default_agent: None,
         })
         .unwrap()
         .record;

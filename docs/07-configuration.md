@@ -168,6 +168,8 @@ Named projects work on macOS and Linux, not Windows, and need a [runtime that su
 
 Each project has a folder under `projects/` in awman's config home: `~/.awman/projects/<folder>/`, or the matching place under `AWMAN_HOME` or `XDG_CONFIG_HOME` (see [Where awman keeps its files](#where-awman-keeps-its-files)). The folder name is derived from the project name when the project is created and does not change if you rename the project.
 
+On Unix, awman makes its own data home private to your account before creating a project. If the existing directory is owned by you but permits group or other access, awman removes those permissions. It refuses a linked or foreign-owned directory. Project creation checks the private approval store before saving a project folder.
+
 Its `config.json` has two parts:
 
 ```json
@@ -213,6 +215,8 @@ The primary repository is the one chosen for the tab. Other repositories' files 
 
 Restrictions are the exception. In both modes, the `runtime.builtin.network.*` and `workflows.prerequisites.*` restrictions in the project file and in **every** bound repository's `.awman/config.json` apply together, within the limits your global settings allow. Adding or switching the primary repository cannot drop one. If they cannot be satisfied, the command stops and names the repository and key. A `runtime.builtin.stateDir` in any of these files must match the one the awman process is using.
 
+The project creation preview checks every bound repository config before saving. An invalid file, including one with an old `agent` key, must be fixed in that repository; use `agents.default` for the default agent. A project already created with such a file can open tabs after the file is corrected.
+
 Relative paths in settings:
 
 - **Project-owned setup:** `runtime.dockerfile`, `workItems.dir` and `workItems.template` resolve from the project folder, whichever file or override set them. The Dockerfile must be inside that folder.
@@ -234,7 +238,7 @@ A project makes **one** choice that covers its whole setup. There are no separat
 
 With **primary-repository setup**, setup follows each tab's primary repository. Prepare the images as usual with `awman ready` in that repository.
 
-With **project-owned setup**, creating the project adds `config.json`, a `Dockerfile.dev` from awman's template, and `.awman/agents/`, `.awman/workflows/` and `.awman/skills/` to the project folder. Nothing is added to your repositories, and existing files are never overwritten. Agent Dockerfiles are added when first needed.
+With **project-owned setup**, creating the project adds `config.json`, a `Dockerfile.dev` from awman's template, and `.awman/agents/`, `.awman/workflows/` and `.awman/skills/` to the project folder. The TUI wizard can save a chosen `agents.default` in that config; leaving it blank uses the global default. Nothing is added to your repositories, and existing files are never overwritten. Agent Dockerfiles are added when first needed.
 
 If the selected source is missing a file or cannot be read, awman says so and stops. It never borrows the file from another repository or from the other source. Adding a repository or changing the primary does not change the setup source.
 
@@ -271,7 +275,13 @@ With primary-repository setup there is no `/awman/project` mount. Edit the setup
 
 ### Refreshing the Dockerfile with an agent
 
-With project-owned setup, an agent can write the project's Dockerfile for you from what all the repositories need. The wizard offers this right after creating the project. It is optional, and you can run it at any time, on a new or existing Dockerfile, by typing this in a project tab:
+With project-owned setup, an agent can write the project's Dockerfile for you from what all the repositories need. The wizard explains how to run it after creating the project. In a project tab, type:
+
+```text
+ready --refresh
+```
+
+You can also run the refresh on a new or existing Dockerfile through the project setup command:
 
 ```text
 project setup
@@ -348,7 +358,9 @@ awman daemon api --raw DELETE '/v1/projects/<id>?revision=<revision>'
 
 A project **needs approval** when its `project` section was changed by hand or by an agent. It stays listed but cannot run until you have reviewed the file and approved it; approval checks every repository again. A project must be approved before it can be edited.
 
-**Deleting** removes the project folder, including its settings and project-owned setup. It never deletes your repositories or [context directories](08-overlays.md#contextproject-and-repository-context-in-a-project). Deletion is refused while a `chat`, `exec prompt`, `exec workflow` or `project setup` refresh run is using the project; with a writable project folder, settings changes are refused too until that run ends. A TUI or web workspace that already listed the project may go on showing it as unavailable.
+**Deleting** removes the project folder, including its settings and project-owned setup. It never deletes your repositories or [context directories](08-overlays.md#contextproject-and-repository-context-in-a-project). Deletion is refused while a `chat`, `exec prompt`, `exec workflow` or `project setup` refresh run is using the project; with a writable project folder, settings changes are refused too until that run ends. A TUI workspace that already listed the project may show it as unavailable; press **x** in its empty view to close it from that workspace without deleting any files.
+
+The `.locks` folder inside `projects/` is normal awman state. If an older failed deletion left `.deleted-*` folders there, inspect them for setup files you want to keep before removing them. They are not listed as projects.
 
 If awman is killed during a run in a project, a lock record can be left behind. Deletion, and for a writable project-owned run also settings changes, then fail with an "in use" or "unreconciled" error. After making sure nothing is still running for the project, remove its records from `<home>/project-leases/<project id>/`, where `<home>` is awman's data home.
 

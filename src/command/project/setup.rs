@@ -911,6 +911,7 @@ mod orchestration_tests {
                     .collect(),
                 primary: 0,
                 setup_source: SetupSource::Project,
+                default_agent: None,
             })
             .unwrap()
             .record;

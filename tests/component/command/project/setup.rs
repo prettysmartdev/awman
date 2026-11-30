@@ -3,7 +3,10 @@
 //! at the project folder. A recording runtime stands in for the container
 //! engine; two private repositories with different toolchains are bound.
 use crate::support;
+use awman::command::commands::api_server::event_bus::EventBus;
+use awman::command::dispatch::catalogue::FrontendKind;
 use awman::command::dispatch::Engines;
+use awman::command::dispatch::{BuiltCommand, Dispatch};
 use awman::command::project::ops::*;
 use awman::command::project::session::{BindingAuthorizer, ProjectSessionBinder};
 use awman::command::project::setup::*;
@@ -26,6 +29,7 @@ use awman::engine::git::GitEngine;
 use awman::engine::init::frontend::{DockerfileSetupChoice, DockerfileSetupDecision};
 use awman::engine::init::{InitFrontend, InitPhase, InitSummary};
 use awman::engine::overlay::OverlayEngine;
+use awman::frontend::api::command_frontend::ApiDispatchFrontend;
 use awman_test_support::fixtures::{ConfigTree, RepoBuilder};
 use awman_test_support::TestSandbox;
 use std::path::{Path, PathBuf};
@@ -359,7 +363,43 @@ pub(super) fn create(
             .collect(),
         primary: 0,
         setup_source,
+        default_agent: None,
     })
+}
+
+#[test]
+fn ready_refresh_in_project_owned_tab_selects_combined_repo_audit() {
+    let w = World::new(
+        "command::project::setup::ready_refresh_in_project_owned_tab_selects_combined_repo_audit",
+        SetupSource::Project,
+    );
+    let bus = EventBus::new(32);
+    let frontend = ApiDispatchFrontend::for_frontend(
+        "ready",
+        &["--refresh".into()],
+        bus.sender(),
+        FrontendKind::Cli,
+    );
+    let session = w.session();
+    let mut engines = w.engines();
+    engines.global_config = Arc::new(
+        awman::data::config::effective::process_binding::ProcessBinding::from_config(
+            &session.effective_config(),
+        )
+        .unwrap()
+        .snapshot(&session.effective_config()),
+    );
+    let built = Dispatch::new(
+        frontend,
+        Arc::new(tokio::sync::RwLock::new(session)),
+        engines,
+    )
+    .build_command(&["ready"])
+    .unwrap();
+    assert!(
+        matches!(built, BuiltCommand::ProjectSetup(command) if command.flags().audit == Some(true))
+    );
+    w.s.finish();
 }
 
 #[test]

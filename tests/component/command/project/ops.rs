@@ -25,10 +25,53 @@ fn draft(name: &str, repos: Vec<RepoDraft>) -> ProjectDraft {
         repos,
         primary: 0,
         setup_source: SetupSource::PrimaryRepo,
+        default_agent: None,
     }
 }
 fn codes(v: &ProjectValidation) -> Vec<String> {
     v.issues.iter().map(|i| i.code.clone()).collect()
+}
+
+#[test]
+fn project_owned_creation_saves_the_chosen_default_agent() {
+    let s = support::sandbox(
+        "command::project::ops::project_owned_creation_saves_the_chosen_default_agent",
+    );
+    let api = RepoBuilder::new(&s, "api").init();
+    let f = Fixture::new(&s);
+    let mut d = draft("Payments", vec![local(api.path())]);
+    d.setup_source = SetupSource::Project;
+    d.default_agent = Some("codex".into());
+    let repo_config = api.path().join(".awman/config.json");
+    std::fs::create_dir_all(repo_config.parent().unwrap()).unwrap();
+    std::fs::write(&repo_config, r#"{"agent":"claude"}"#).unwrap();
+    let validation = f.ops().validate(&d);
+    assert!(!validation.ok);
+    assert!(codes(&validation).contains(&"project_repo_config_invalid".into()));
+    assert!(validation.issues.iter().any(|issue| {
+        issue.message.contains(".awman/config.json")
+            && issue.message.contains("agents.default")
+    }));
+    std::fs::remove_file(&repo_config).unwrap();
+    assert!(f.ops().validate(&d).ok);
+    let created = f.ops().create(&d).unwrap();
+    assert_eq!(
+        created
+            .record
+            .settings
+            .agents
+            .as_ref()
+            .and_then(|a| a.default.as_deref()),
+        Some("codex")
+    );
+    let saved = std::fs::read_to_string(&created.record.config_path).unwrap();
+    assert!(saved.contains("\"default\": \"codex\""));
+    d.setup_source = SetupSource::PrimaryRepo;
+    assert!(codes(&f.ops().validate(&d)).contains(&"project_default_agent_scope".into()));
+    d.setup_source = SetupSource::Project;
+    d.default_agent = Some("bad agent".into());
+    assert!(codes(&f.ops().validate(&d)).contains(&"project_default_agent_invalid".into()));
+    s.finish();
 }
 /// Everything in the projects folder except awman's own lock directory.
 fn project_entries(store: &ProjectStore) -> Vec<PathBuf> {
@@ -376,6 +419,7 @@ fn wire_drafts_round_trip_and_keep_the_wizard_input() {
         }],
         primary: 3,
         setup_source: SetupSource::Project,
+        default_agent: None,
     };
     let text = serde_json::to_string(&wire).unwrap();
     let decoded: ProjectDraftWire = serde_json::from_str(&text).unwrap();

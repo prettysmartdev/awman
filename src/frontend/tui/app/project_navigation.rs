@@ -26,7 +26,6 @@ enum Reply {
     Operation(ProjectResult),
     Tab {
         result: Result<OpenedTab, crate::command::error::CommandError>,
-        audit: bool,
     },
 }
 impl ProjectNavigation {
@@ -67,7 +66,20 @@ impl App {
         self.visible_tab_indices().is_empty()
     }
     pub fn project_strip_width(&self, width: u16) -> u16 {
-        project_strip_width(width, self.projects.projection.sidebar_visible)
+        let longest = self
+            .projects
+            .projection
+            .entries
+            .iter()
+            .map(|entry| unicode_width::UnicodeWidthStr::width(entry.name.as_str()))
+            .max()
+            .unwrap_or(0);
+        project_strip_width(
+            width,
+            self.projects.projection.sidebar_visible,
+            self.projects.highlight.is_some(),
+            longest,
+        )
     }
     pub fn project_modal(&self) -> bool {
         self.projects.modal()
@@ -112,20 +124,7 @@ impl App {
         });
         self.needs_redraw = true;
     }
-    fn open_project_tab_view(
-        &mut self,
-        primary: Option<RepoBindingId>,
-        subdir: Option<String>,
-        audit: bool,
-    ) {
-        if audit {
-            if let Err(error) = super::super::command_box::parse_input("project setup --audit") {
-                if let Some(wizard) = self.projects.wizard.as_mut() {
-                    wizard.error = Some(format!("Refresh agent could not start: {error}"));
-                }
-                return;
-            }
-        }
+    fn open_project_tab_view(&mut self, primary: Option<RepoBindingId>, subdir: Option<String>) {
         let Some(project_id) = self.projects.projection.selected else {
             return;
         };
@@ -149,8 +148,25 @@ impl App {
                 subdir,
                 pty_size,
             });
-            let _ = tx.send(Reply::Tab { result, audit });
+            let _ = tx.send(Reply::Tab { result });
         });
+    }
+    pub(super) fn open_empty_selected_project_tab(&mut self) {
+        if self.projects.projection.selected.is_some()
+            && self.project_empty()
+            && self
+                .projects
+                .projection
+                .entry(self.projects.projection.selected)
+                .is_some_and(|entry| {
+                    matches!(
+                        &entry.status,
+                        crate::data::instance_snapshot::ProjectEntryStatus::Ready
+                    )
+                })
+        {
+            self.open_project_tab_view(None, None);
+        }
     }
     pub fn offer_project_tab(&mut self) {
         self.projects.tab_picker = Some(ProjectTabPicker {
@@ -188,7 +204,8 @@ impl App {
                     let draft = self.projects.wizard.as_ref().unwrap().draft.clone();
                     self.project_operation(ProjectRequest::Create { draft });
                 }
-                WizardAction::OpenTab { audit } => self.open_project_tab_view(None, None, audit),
+                WizardAction::OpenTab => self.open_project_tab_view(None, None),
+                WizardAction::Finish => self.projects.wizard = None,
             }
             self.needs_redraw = true;
             return true;
@@ -223,7 +240,7 @@ impl App {
                         .map(|r| r.id);
                     let subdir =
                         (!picker.subdir.text.is_empty()).then(|| picker.subdir.text.clone());
-                    self.open_project_tab_view(primary, subdir, false);
+                    self.open_project_tab_view(primary, subdir);
                 }
                 _ => {}
             }
@@ -268,13 +285,50 @@ impl App {
         // Empty projects have no command/PTY target. They keep the tab affordance
         // and navigation available without routing into a hidden project's tab.
         if self.project_empty() {
+            if key.code == KeyCode::Char('x') {
+                if let Some(id) = self.projects.projection.selected {
+                    if self
+                        .projects
+                        .projection
+                        .entry(Some(id))
+                        .is_some_and(|entry| {
+                            !matches!(
+                                &entry.status,
+                                crate::data::instance_snapshot::ProjectEntryStatus::Ready
+                            )
+                        })
+                    {
+                        self.project_operation(ProjectRequest::Close { project_id: id });
+                        return true;
+                    }
+                }
+            }
             if key.code == KeyCode::Char('p') && key.modifiers == KeyModifiers::CONTROL {
                 self.project_shortcut();
             } else if key.code == KeyCode::Enter
                 || (key.code == KeyCode::Char('t') && key.modifiers == KeyModifiers::CONTROL)
             {
                 if self.projects.projection.selected.is_some() {
-                    self.offer_project_tab();
+                    if let Some(status) = self
+                        .projects
+                        .projection
+                        .entry(self.projects.projection.selected)
+                        .map(|entry| entry.status.clone())
+                    {
+                        match status {
+                            crate::data::instance_snapshot::ProjectEntryStatus::Ready => {
+                                self.offer_project_tab()
+                            }
+                            crate::data::instance_snapshot::ProjectEntryStatus::NeedsApproval => {
+                                self.status_bar.text =
+                                    "Project metadata needs approval before opening a tab".into()
+                            }
+                            crate::data::instance_snapshot::ProjectEntryStatus::Unavailable {
+                                message,
+                                ..
+                            } => self.status_bar.text = message,
+                        }
+                    }
                 } else {
                     super::super::key_handler::tab::handle(
                         self,
@@ -405,6 +459,7 @@ impl App {
                     }
                 }
                 ProjectResponse::Project { project, next } => {
+                    let created = self.projects.wizard.is_some();
                     if let Some(wizard) = self.projects.wizard.as_mut() {
                         wizard.created = Some(project.id);
                         wizard.offer_audit = next.contains(&ProjectNextStep::RefreshAudit);
@@ -413,6 +468,9 @@ impl App {
                     }
                     self.projects.highlight = None;
                     self.refresh_project_projection();
+                    if created {
+                        self.open_empty_selected_project_tab();
+                    }
                 }
                 ProjectResponse::Selected { focus_tab } => {
                     self.projects.error = None;
@@ -425,12 +483,16 @@ impl App {
                         self.active_tab = idx;
                     }
                     self.projects.highlight = None;
+                    self.open_empty_selected_project_tab();
                 }
+                ProjectResponse::Done => self.refresh_project_projection(),
                 _ => {}
             },
-            Reply::Tab {
-                result: Err(error), ..
-            } => {
+            Reply::Tab { result: Err(error) } => {
+                if self.projects.wizard.is_none() && self.projects.tab_picker.is_none() {
+                    self.status_bar.text = error.to_string();
+                    self.projects.error = Some(error.to_string());
+                }
                 if let Some(wizard) = self.projects.wizard.as_mut() {
                     wizard.error = Some(error.to_string());
                 }
@@ -438,38 +500,46 @@ impl App {
                     picker.error = Some(error.to_string());
                 }
             }
-            Reply::Tab {
-                result: Ok(opened),
-                audit,
-            } => {
+            Reply::Tab { result: Ok(opened) } => {
+                let keep_created = self
+                    .projects
+                    .wizard
+                    .as_ref()
+                    .is_some_and(|w| w.page == Page::Created);
                 let (tab, startup) = Tab::from_opened(opened);
                 self.tabs.push(tab);
                 self.active_tab = self.tabs.len() - 1;
-                self.projects.wizard = None;
+                if keep_created {
+                    self.projects.wizard.as_mut().unwrap().first_tab_opened = true;
+                } else {
+                    self.projects.wizard = None;
+                }
                 self.projects.tab_picker = None;
                 self.refresh_project_projection();
                 self.bind_startup(self.active_tab, startup, Self::new_tab_pty_size());
-                if audit {
-                    match super::super::command_box::parse_input("project setup --audit") {
-                        Ok(parsed) => self.spawn_command(parsed),
-                        Err(error) => {
-                            self.status_bar.text =
-                                format!("Project created; refresh agent could not start: {error}")
-                        }
-                    }
-                }
             }
         }
     }
 }
 
 /// Leave at least one content column, even on tiny terminals.
-pub fn project_strip_width(width: u16, visible: bool) -> u16 {
-    if visible {
-        6.min(width.saturating_sub(1))
-    } else {
-        0
+pub fn project_strip_width(width: u16, visible: bool, selecting: bool, longest_name: usize) -> u16 {
+    if !visible {
+        return 0;
     }
+    let desired = if selecting {
+        let width = longest_name.saturating_add(5).max(17);
+        width.saturating_add(usize::from(width.is_multiple_of(2)))
+    } else {
+        7
+    };
+    let available = if selecting && width >= 40 {
+        width.saturating_sub(20)
+    } else {
+        width.saturating_sub(1)
+    };
+    let capped = desired.min(available as usize);
+    capped.saturating_sub(usize::from(capped > 1 && capped.is_multiple_of(2))) as u16
 }
 
 #[cfg(test)]

@@ -76,7 +76,7 @@ pub fn project_setup(ctx: &BuildContext) -> Result<BuiltCommand, CommandError> {
 }
 
 pub fn ready(ctx: &BuildContext) -> Result<BuiltCommand, CommandError> {
-    Ok(BuiltCommand::Ready(ReadyCommand::from_input(ctx)?))
+    ReadyCommand::build_from_input(ctx)
 }
 
 pub fn chat(ctx: &BuildContext) -> Result<BuiltCommand, CommandError> {

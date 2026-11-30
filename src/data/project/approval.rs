@@ -124,6 +124,17 @@ impl ProjectApprovalStore {
             path: data_paths::data_home(env)?.join("project-approvals.json"),
         })
     }
+    /// Check the authority store before a project folder is committed.
+    pub fn prepare_for_mutation(&self) -> Result<(), DataError> {
+        let home = self.path.parent().expect("approval parent");
+        #[cfg(unix)]
+        private_files::ensure_private_owned_home(home)?;
+        #[cfg(not(unix))]
+        private_files::create_private_dir(home)?;
+        let _lock =
+            private_files::lock_private_exclusive(&self.path.with_extension("lock"), || Ok(()))?;
+        self.load().map(|_| ())
+    }
     fn load(&self) -> Result<Approvals, DataError> {
         let records: Approvals = private_files::read_private_json(&self.path)?.unwrap_or_default();
         if records.version != 1 {

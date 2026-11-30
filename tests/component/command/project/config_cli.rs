@@ -52,6 +52,7 @@ fn project_cli_get_show_and_set_use_the_root_project_config() {
             repos: vec![b.clone()],
             primary_repo_id: b.id,
             setup_source: SetupSource::Project,
+            default_agent: None,
         })
         .unwrap();
     // Security review M5: unapproved metadata is never used to read bound

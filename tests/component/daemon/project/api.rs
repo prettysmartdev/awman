@@ -342,6 +342,7 @@ async fn socket_negotiates_projects_and_observers_cannot_mutate() {
             }],
             primary: 0,
             setup_source: awman::data::project::SetupSource::PrimaryRepo,
+            default_agent: None,
         },
     };
     // The observer may list but never create, select or open project tabs.
@@ -476,6 +477,7 @@ async fn api_key_frontends_never_get_local_owner_project_authority() {
         }],
         primary: 0,
         setup_source: awman::data::project::SetupSource::PrimaryRepo,
+        default_agent: None,
     };
 
     // The owner creates a project on its own instance.

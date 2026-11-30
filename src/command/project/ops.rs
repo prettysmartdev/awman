@@ -38,6 +38,7 @@ pub struct ProjectDraft {
     /// Index into `repos` of the default primary.
     pub primary: usize,
     pub setup_source: SetupSource,
+    pub default_agent: Option<String>,
 }
 #[derive(Debug)]
 pub struct RepoDraft {
@@ -74,6 +75,7 @@ pub enum ProjectField {
     Slug(usize),
     Primary,
     SetupSource,
+    DefaultAgent,
     General,
 }
 #[derive(Debug)]
@@ -207,6 +209,7 @@ impl From<ProjectDraftWire> for ProjectDraft {
             repos: w.repos.into_iter().map(Into::into).collect(),
             primary: w.primary,
             setup_source: w.setup_source,
+            default_agent: w.default_agent,
         }
     }
 }
@@ -229,6 +232,7 @@ impl ProjectField {
             Self::Slug(i) => ProjectFieldWire::Slug(*i),
             Self::Primary => ProjectFieldWire::Primary,
             Self::SetupSource => ProjectFieldWire::SetupSource,
+            Self::DefaultAgent => ProjectFieldWire::DefaultAgent,
             Self::General => ProjectFieldWire::General,
         }
     }
@@ -663,6 +667,21 @@ impl<'a> ProjectOperations<'a> {
     /// Full validation without saving (§11.1).
     pub fn validate(&self, draft: &ProjectDraft) -> ProjectValidation {
         let mut issues = vec![];
+        if let Some(agent) = draft.default_agent.as_deref() {
+            if draft.setup_source != SetupSource::Project {
+                issues.push(ProjectIssue::new(
+                    "project_default_agent_scope",
+                    ProjectField::DefaultAgent,
+                    "a project default agent requires project-owned setup",
+                ));
+            } else if let Err(error) = crate::data::session::AgentName::new(agent) {
+                issues.push(ProjectIssue::new(
+                    "project_default_agent_invalid",
+                    ProjectField::DefaultAgent,
+                    error.to_string(),
+                ));
+            }
+        }
         let discovery = self.store.discover();
         let name = match ProjectName::parse(&draft.name) {
             Ok(name) => {
@@ -702,6 +721,32 @@ impl<'a> ProjectOperations<'a> {
             ));
         }
         let resolved = self.resolve_repos(&draft.repos, &[], 0, &mut issues);
+        // Every bound repository contributes narrowing policies even when the
+        // project owns ordinary setup. Catch an unreadable or invalid config
+        // before creation, instead of saving a project whose first tab fails.
+        for (index, repo) in resolved.iter().enumerate() {
+            let Some(repo) = repo else {
+                continue;
+            };
+            let path = crate::data::config::file::repo_config_path(&repo.root);
+            let result = crate::data::fs::config_file::read_config_file_within(&repo.root, &path)
+                .and_then(|text| match text {
+                    Some(text) => crate::data::config::ConfigFile::parse(
+                        &text,
+                        crate::data::config::file::FileKind::Repo,
+                        &path,
+                    )
+                    .map(|_| ()),
+                    None => Ok(()),
+                });
+            if let Err(error) = result {
+                issues.push(ProjectIssue::new(
+                    "project_repo_config_invalid",
+                    ProjectField::Repo(index),
+                    error.to_string(),
+                ));
+            }
+        }
         let preview = name.and_then(|name| {
             let primary = resolved.get(draft.primary)?.as_ref()?;
             let existing: Vec<ProjectDirName> = std::fs::read_dir(self.store.projects_dir())
@@ -811,6 +856,7 @@ impl<'a> ProjectOperations<'a> {
                 issues: validation.issues,
             });
         }
+        self.store.prepare_create()?;
         let mut scratch = vec![];
         let resolved = self.resolve_repos(&draft.repos, &[], 0, &mut scratch);
         // A binding that changed between validation and this second pass is
@@ -842,6 +888,7 @@ impl<'a> ProjectOperations<'a> {
             primary_repo_id: repos[draft.primary].id,
             repos,
             setup_source: draft.setup_source,
+            default_agent: draft.default_agent.clone(),
         };
         let env = self.env;
         let setup_source = draft.setup_source;
@@ -872,7 +919,7 @@ impl<'a> ProjectOperations<'a> {
             Ok(record) => Ok(ProjectView { record }),
             Err(error) => {
                 // Roll back: an unapproved partial project must not remain.
-                if let Err(cleanup) = self.store.delete(record.metadata.id, &record.revision) {
+                if let Err(cleanup) = self.store.discard_unapproved_created(&record) {
                     tracing::warn!(error = %cleanup, "could not remove unapproved project after a failed create");
                 }
                 Err(error)
@@ -1039,6 +1086,7 @@ fn static_code(code: &str) -> &'static str {
         "project_binding_unavailable",
         "project_root_not_absolute",
         "project_mount_scope_required",
+        "project_repo_config_invalid",
     ];
     CODES
         .iter()

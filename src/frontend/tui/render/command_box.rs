@@ -143,8 +143,8 @@ pub(super) fn command_box_scroll_offset(cursor_col: usize, visible_width: usize)
 /// - When the command box is focused AND there are autocomplete suggestions:
 ///   render them separated by `"  ·  "` in DarkGray with each suggestion in
 ///   Cyan.
-/// - Otherwise: fall back to a `"  CWD: {path}"` line (or `"  Using
-///   Worktree: {path}"` when the active tab is bound to a worktree).
+/// - Otherwise: show the named project and its repository names, or the
+///   working directory/worktree for a Default tab.
 pub(super) fn render_suggestion_row(app: &App, area: Rect, frame: &mut Frame) {
     if area.width == 0 || area.height == 0 {
         return;
@@ -191,17 +191,50 @@ pub(super) fn render_suggestion_row(app: &App, area: Rect, frame: &mut Frame) {
     let tab = app.active_tab();
     let working_dir = tab.session.working_dir();
     let active_worktree = tab.shared.workflow.snapshot().worktree_path;
-    let (directory_label, directory_path, directory_color) =
-        if let Some(worktree) = active_worktree.as_deref() {
-            ("  Worktree: ", worktree, Color::Blue)
-        } else if working_dir != tab.session.git_root() {
-            ("  Worktree: ", working_dir, Color::Blue)
-        } else {
-            ("  CWD: ", working_dir, Color::DarkGray)
-        };
-    let directory_text = directory_path.to_string_lossy();
+    let project_context = app
+        .projects
+        .projection
+        .entry(app.projects.projection.selected)
+        .filter(|entry| entry.id.is_some())
+        .map(|entry| {
+            let repos = entry
+                .repos
+                .iter()
+                .map(|repo| {
+                    repo.root_display
+                        .trim_end_matches(['/', '\\'])
+                        .rsplit(['/', '\\'])
+                        .next()
+                        .unwrap_or(&repo.root_display)
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("  Project: {} | Repos: {}", entry.name, repos)
+        });
+    let (directory_label, directory_text, directory_color) = if let Some(context) = project_context
+    {
+        ("", context, Color::DarkGray)
+    } else if let Some(worktree) = active_worktree.as_deref() {
+        (
+            "  Worktree: ",
+            worktree.to_string_lossy().into_owned(),
+            Color::Blue,
+        )
+    } else if working_dir != tab.session.git_root() {
+        (
+            "  Worktree: ",
+            working_dir.to_string_lossy().into_owned(),
+            Color::Blue,
+        )
+    } else {
+        (
+            "  CWD: ",
+            working_dir.to_string_lossy().into_owned(),
+            Color::DarkGray,
+        )
+    };
     let directory_width =
-        directory_label.len() + unicode_width::UnicodeWidthStr::width(directory_text.as_ref()) + 2;
+        directory_label.len() + unicode_width::UnicodeWidthStr::width(directory_text.as_str()) + 2;
     let primary_width = if show_suggestions {
         (area.width / 3).min(24)
     } else {

@@ -1453,6 +1453,7 @@ fn project_owned_tabs_never_offer_the_repository_scope() {
             primary_repo_id: binding.id,
             repos: vec![binding.clone()],
             setup_source: SetupSource::Project,
+            default_agent: None,
         })
         .unwrap();
     let proof = crate::data::project::approval::AuthorizedProjectAccess::checked(

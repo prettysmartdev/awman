@@ -5,7 +5,7 @@ use serde::Serialize;
 
 use crate::command::commands::launch_policy::{ensure_agent_trusted, LaunchPolicy};
 use crate::command::commands::Command;
-use crate::command::dispatch::{BuildContext, Engines};
+use crate::command::dispatch::{BuildContext, BuiltCommand, Engines};
 use crate::command::error::CommandError;
 use crate::command::headless::HeadlessDefaults;
 use crate::data::message::{MessageLevel, UserMessage};
@@ -236,6 +236,42 @@ pub struct ReadyCommand {
 }
 
 impl ReadyCommand {
+    /// In a project-owned tab, the refresh needs the multi-repository audit
+    /// scope supplied by project setup. Keep the command-box spelling while
+    /// using that command's admission and image rebuild flow.
+    pub fn build_from_input(ctx: &BuildContext) -> Result<BuiltCommand, CommandError> {
+        let command = Self::from_input(ctx)?;
+        if command.flags.refresh
+            && ctx.session.project().is_some_and(|project| {
+                project.setup_source == crate::data::project::SetupSource::Project
+            })
+        {
+            if command.flags.no_cache || command.flags.allow_docker || command.flags.json {
+                return Err(CommandError::InvalidFlagValue {
+                    command: vec!["ready".into()],
+                    flag: "refresh".into(),
+                    reason: "in a project, --refresh does not support --no-cache, --allow-docker or --json".into(),
+                });
+            }
+            let setup = crate::command::project::setup::ProjectSetupCommand::new(
+                crate::command::project::setup::ProjectSetupFlags {
+                    audit: Some(true),
+                    build: command.flags.build,
+                    agent: command.flags.agent.clone(),
+                },
+                ctx.engines.clone(),
+                ctx.session.clone(),
+            );
+            return Ok(BuiltCommand::ProjectSetup(
+                if command.flags.non_interactive {
+                    setup.with_headless(HeadlessDefaults::cli())
+                } else {
+                    setup
+                },
+            ));
+        }
+        Ok(BuiltCommand::Ready(command))
+    }
     pub fn new(
         flags: ReadyCommandFlags,
         engines: Engines,

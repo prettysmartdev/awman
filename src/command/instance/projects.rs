@@ -97,6 +97,10 @@ impl InstanceProjects {
     pub fn open_for_hint(env: &EnvSnapshot, hint: Option<&str>) -> Result<Self, CommandError> {
         let paths = DataPaths::from_env(env)?;
         let store = ProjectStore::from_env(env)?;
+        #[cfg(unix)]
+        if store.projects_dir().exists() {
+            private_files::ensure_private_owned_home(paths.home())?;
+        }
         let state_store = InstanceProjectStateStore::new(&paths);
         let hints_path = paths
             .root()

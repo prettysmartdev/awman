@@ -24,6 +24,7 @@ fn project_catalogue_conflicts_do_not_damage_other_records() {
             primary_repo_id: binding.id,
             repos: vec![binding],
             setup_source: SetupSource::PrimaryRepo,
+            default_agent: None,
         })
         .unwrap();
     let updated = store

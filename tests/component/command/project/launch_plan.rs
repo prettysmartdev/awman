@@ -66,6 +66,7 @@ pub(super) fn fixture(s: &TestSandbox, owned: bool, subdir: bool) -> Fixture {
             primary_repo_id: bindings[0].id,
             repos: bindings.clone(),
             setup_source,
+            default_agent: None,
         })
         .unwrap();
     if owned {

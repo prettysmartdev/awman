@@ -46,9 +46,18 @@ pub fn render_frame(app: &mut App, frame: &mut Frame) {
         area.height,
     );
     if strip_width > 0 {
+        projects::render_header(
+            Rect::new(area.x, area.y, strip_width, TAB_BAR_HEIGHT.min(area.height)),
+            frame,
+        );
         projects::render_strip(
             app,
-            Rect::new(area.x, area.y, strip_width, area.height),
+            Rect::new(
+                area.x,
+                area.y.saturating_add(TAB_BAR_HEIGHT.min(area.height)),
+                strip_width,
+                area.height.saturating_sub(TAB_BAR_HEIGHT),
+            ),
             frame,
         );
     }

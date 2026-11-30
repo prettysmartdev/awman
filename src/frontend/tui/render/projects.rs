@@ -26,6 +26,20 @@ pub fn strip_viewport(
     (start, count, cell_height)
 }
 
+pub(super) fn render_header(area: Rect, frame: &mut Frame) {
+    if area.width < 5 || area.height == 0 {
+        return;
+    }
+    frame.render_widget(
+        Paragraph::new("awman").centered().style(
+            Style::default()
+                .fg(Color::DarkGray)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Rect::new(area.x, area.y + area.height / 2, area.width, 1),
+    );
+}
+
 pub(super) fn render_strip(app: &App, area: Rect, frame: &mut Frame) {
     let projection = &app.projects.projection;
     let selecting = app.projects.highlight.is_some();
@@ -35,7 +49,7 @@ pub(super) fn render_strip(app: &App, area: Rect, frame: &mut Frame) {
         .position(|e| e.id == projection.selected)
         .unwrap_or(0);
     let target = app.projects.highlight.unwrap_or(active);
-    let (start, count, height) = strip_viewport(
+    let (start, count, stride) = strip_viewport(
         projection.entries.len(),
         area.height,
         selecting,
@@ -53,29 +67,32 @@ pub(super) fn render_strip(app: &App, area: Rect, frame: &mut Frame) {
             Color::DarkGray
         };
         let attention = entry.attention > 0 || !matches!(entry.status, ProjectEntryStatus::Ready);
-        let label = format!(
-            "{}{}{}",
-            if active { "•" } else { "" },
-            entry.abbreviation,
-            if attention { "!" } else { "" }
-        );
+        let label = if selecting {
+            entry.name.as_str()
+        } else {
+            entry.abbreviation.as_str()
+        };
         let style = Style::default().fg(color).add_modifier(if active {
             Modifier::BOLD
         } else {
             Modifier::empty()
         });
-        let style = if highlighted {
-            style.bg(Color::DarkGray)
-        } else {
-            style
-        };
+        let compact_offset = u16::from(!selecting && area.width >= 7);
         let rect = Rect::new(
-            area.x,
-            area.y + position as u16 * height,
-            area.width,
-            height,
+            area.x + compact_offset,
+            area.y + position as u16 * stride,
+            area.width
+                .saturating_sub(compact_offset)
+                .saturating_sub(u16::from(area.width > 2)),
+            stride,
         );
-        if height == 3 && area.width >= 3 {
+        if attention && area.width > 2 {
+            frame.render_widget(
+                Paragraph::new("!").style(Style::default().fg(Color::Yellow)),
+                Rect::new(area.right() - 1, rect.y + u16::from(stride == 3), 1, 1),
+            );
+        }
+        if stride == 3 && rect.width >= 3 {
             frame.render_widget(
                 Paragraph::new(label).centered().style(style).block(
                     Block::default()
@@ -97,20 +114,25 @@ pub(super) fn render_strip(app: &App, area: Rect, frame: &mut Frame) {
         });
         let rect = Rect::new(
             area.x,
-            area.bottom().saturating_sub(height),
-            area.width,
-            height.min(area.height),
+            area.bottom().saturating_sub(stride),
+            area.width.saturating_sub(u16::from(area.width > 2)),
+            stride,
         );
-        let plus = Paragraph::new(if height == 1 && area.width >= 3 {
-            "[+]"
+        let plus = Paragraph::new(if stride == 1 && area.width >= 3 {
+            "[+] New Project"
         } else {
-            "+"
+            "+ New Project"
         })
         .centered()
         .style(style);
-        if height == 3 && area.width >= 3 {
+        if stride == 3 && rect.width >= 3 {
             frame.render_widget(
-                plus.block(Block::default().borders(Borders::ALL).border_style(style)),
+                plus.block(
+                    Block::default()
+                        .borders(Borders::ALL)
+                        .border_type(BorderType::Rounded)
+                        .border_style(style),
+                ),
                 rect,
             );
         } else {
@@ -124,7 +146,7 @@ pub(super) fn selection_help(projection: &ProjectsProjection, highlight: usize) 
         .entries
         .get(highlight)
         .map(|e| e.name.as_str())
-        .unwrap_or("Create project (+)");
+        .unwrap_or("New Project (+)");
     let issue = projection
         .entries
         .get(highlight)
@@ -143,11 +165,14 @@ pub(super) fn render_empty(app: &App, area: Rect, frame: &mut Frame) {
         .projection
         .entry(app.projects.projection.selected);
     let name = entry.map_or("Default", |e| e.name.as_str());
-    let mut lines = vec![
-        Line::from(format!("{name}: no tabs")),
-        Line::from("[ + Create tab ]  Enter / Ctrl-T"),
-        Line::from("Ctrl-P: projects"),
-    ];
+    let unavailable = entry.is_some_and(|e| !matches!(&e.status, ProjectEntryStatus::Ready));
+    let mut lines = vec![Line::from(format!("{name}: no tabs"))];
+    if unavailable {
+        lines.push(Line::from("[ x Close this project ]"));
+    } else {
+        lines.push(Line::from("[ + Create tab ]  Enter / Ctrl-T"));
+    }
+    lines.push(Line::from("Ctrl-P: projects"));
     if let Some(entry) = entry {
         match &entry.status {
             ProjectEntryStatus::Unavailable { message, .. } => {
@@ -195,118 +220,267 @@ pub(super) fn render_modal(app: &App, area: Rect, frame: &mut Frame) {
     if !app.projects.modal() || area.is_empty() {
         return;
     }
-    let margin_x = if area.width > 30 { 2 } else { 0 };
-    let margin_y = if area.height > 8 { 1 } else { 0 };
-    let dialog_area = area.inner(Margin::new(margin_x, margin_y));
-    frame.render_widget(Clear, dialog_area);
-    let mut follow_line = None;
-    let (title, lines, scroll, footer) = if let Some(wizard) = &app.projects.wizard {
-        let mut lines = wizard.lines();
-        if matches!(wizard.page, Page::Name | Page::Path | Page::Slug) {
-            // A visible insertion marker follows the shared editor's UTF-8 cursor.
-            let text = &wizard.editor.text;
-            let cursor = wizard.editor.cursor;
-            let label = match wizard.page {
-                Page::Name => "Name",
-                Page::Path => "Repository / working directory",
-                _ => "Slug (blank suggests one)",
-            };
-            lines = vec![format!("{label}: {}│{}", &text[..cursor], &text[cursor..])];
-            follow_line = Some(0);
-        } else if wizard.page == Page::Bindings {
-            follow_line = Some(wizard.binding + 1);
-        }
-        (
-            "New project",
-            lines,
-            wizard.scroll,
-            if wizard.page == Page::Created {
-                "Enter: first tab · a: refresh agent (when offered) · Esc: done"
+    let width = area.width.saturating_sub(4).clamp(1, 92);
+    let height = area
+        .height
+        .saturating_sub(2)
+        .min(
+            if app
+                .projects
+                .wizard
+                .as_ref()
+                .is_some_and(|w| w.page == Page::Preview)
+            {
+                25
             } else {
-                "Enter: next · Shift-Tab: back · Esc: cancel · PgUp/PgDn: scroll"
+                20
+            },
+        )
+        .max(1);
+    let dialog_area = dialogs::centered_fixed(width, height, area);
+    let title = if app.projects.wizard.is_some() {
+        "New project"
+    } else {
+        "New project tab"
+    };
+    let inner = dialogs::render_dialog_frame(title, Color::Cyan, dialog_area, frame);
+    if inner.is_empty() {
+        return;
+    }
+    let (step, heading, lines, editor, scroll, footer) = if let Some(w) = &app.projects.wizard {
+        let (number, heading) = match w.page {
+            Page::Name => (1, "Project name"),
+            Page::Path => (2, "Repository or working directory"),
+            Page::Slug => (3, "Repository slug"),
+            Page::Scope => (4, "Mount scope"),
+            Page::Bindings => (5, "Repositories"),
+            Page::Setup => (6, "Setup source"),
+            Page::Agent => (7, "Default agent"),
+            Page::Preview => (
+                if w.draft.setup_source == crate::data::project::SetupSource::Project {
+                    8
+                } else {
+                    7
+                },
+                "Review and create",
+            ),
+            Page::Created => (
+                if w.draft.setup_source == crate::data::project::SetupSource::Project {
+                    8
+                } else {
+                    7
+                },
+                "Project created",
+            ),
+        };
+        let editing = matches!(w.page, Page::Name | Page::Path | Page::Slug | Page::Agent);
+        let lines = if editing {
+            let mut lines = match w.page {
+                Page::Name => vec![
+                    "Give this group of repositories a name you will recognize.".to_string(),
+                    "Up to 64 characters; names must be unique.".to_string(),
+                ],
+                Page::Path => vec![
+                    "Choose a repository or working directory on this computer.".to_string(),
+                    "Enter its absolute path; ~ is not expanded.".to_string(),
+                ],
+                Page::Agent => vec![
+                    "Choose the agent used by default in this project's tabs.".to_string(),
+                    "For example: claude, codex, copilot or a custom agent name.".to_string(),
+                    "Leave blank to inherit your global default agent.".to_string(),
+                ],
+                _ => vec![
+                    "The folder name used inside agent containers.".to_string(),
+                    "Use lowercase letters, numbers, dots, dashes or underscores.".to_string(),
+                    "The starting slug comes from this directory's name.".to_string(),
+                    match &w.draft.repos[w.binding].source {
+                        crate::data::frontend_protocol::RepoDraftSourceWire::Local { path } => {
+                            format!("Repository: {}", path.display())
+                        }
+                        crate::data::frontend_protocol::RepoDraftSourceWire::Remote { repo_url, .. } => {
+                            format!("Repository: {repo_url}")
+                        }
+                    },
+                ],
+            };
+            if let Some(error) = &w.error {
+                lines.push(format!("Error: {error}"));
+            }
+            lines
+        } else {
+            w.lines()
+        };
+        (
+            format!(
+                "Step {number} of {}",
+                if w.draft.setup_source == crate::data::project::SetupSource::Project {
+                    8
+                } else {
+                    7
+                }
+            ),
+            heading,
+            lines,
+            editing.then_some(&w.editor),
+            w.scroll.max(if w.page == Page::Bindings {
+                w.binding.saturating_mul(2).saturating_sub(5) as u16
+            } else {
+                0
+            }),
+            if w.page == Page::Created && w.first_tab_opened {
+                "[Enter/Esc] done"
+            } else if w.page == Page::Created {
+                "[Enter] retry first tab  [Esc] done"
+            } else if w.page == Page::Scope || w.page == Page::Setup {
+                "[↑/↓/Space] choose  [Enter] next  [Shift+Tab] back  [Esc] cancel"
+            } else if w.page == Page::Bindings {
+                "[↑/↓] select  [a] add  [e] edit  [r] remove  [p] primary  [Enter] next"
+            } else if w.page == Page::Preview && w.validation.as_ref().is_some_and(|v| v.ok) {
+                "[Enter] create project  [Shift+Tab] back  [PgUp/PgDn] scroll"
+            } else if w.page == Page::Preview {
+                "[Shift+Tab] fix details  [v] check again  [PgUp/PgDn] scroll"
+            } else {
+                "[Enter] next  [Shift+Tab] back  [Esc] cancel"
             },
         )
     } else {
         let picker = app.projects.tab_picker.as_ref().unwrap();
-        let mut lines = vec![format!(
-            "Subdirectory (optional): {}│{}",
-            &picker.subdir.text[..picker.subdir.cursor],
-            &picker.subdir.text[picker.subdir.cursor..]
-        )];
-        if let Some(entry) = app
+        let mut lines = vec!["Choose a primary repository and optional subdirectory.".to_string()];
+        if let Some(repo) = app
             .projects
             .projection
             .entry(app.projects.projection.selected)
+            .and_then(|e| e.repos.get(picker.primary))
         {
-            if let Some(repo) = entry.repos.get(picker.primary) {
-                lines.push(format!(
-                    "Primary (Up/Down): {} — {}",
-                    repo.slug, repo.root_display
-                ));
-            }
+            lines.push(format!("Primary: {} — {}", repo.slug, repo.root_display));
         }
         if let Some(error) = &picker.error {
             lines.push(format!("Error: {error}"));
         }
         (
-            "New project tab",
+            "Project tab".to_string(),
+            "New tab",
             lines,
+            Some(&picker.subdir),
             0,
-            "Enter: create tab · Esc: cancel",
+            "[↑/↓] repository  [Enter] create  [Esc] cancel",
         )
     };
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .title(title)
-        .border_style(Style::default().fg(Color::Cyan));
-    let inner = if dialog_area.width >= 3 && dialog_area.height >= 3 {
-        let inner = block.inner(dialog_area);
-        frame.render_widget(block, dialog_area);
-        inner
-    } else {
-        dialog_area
-    };
-    let footer_height = u16::from(inner.height >= 2);
-    let body = Rect::new(
-        inner.x,
-        inner.y,
-        inner.width,
-        inner.height.saturating_sub(footer_height),
+    frame.render_widget(
+        Paragraph::new(step).style(Style::default().fg(Color::DarkGray)),
+        Rect::new(inner.x, inner.y, inner.width, 1),
     );
-    let text: Vec<Line> = lines.into_iter().map(Line::from).collect();
-    let rows = |line: &Line| {
-        line.width()
-            .max(1)
-            .div_ceil(body.width.max(1) as usize)
-            .min(u16::MAX as usize) as u16
+    if inner.height > 1 {
+        frame.render_widget(
+            Paragraph::new(heading).style(
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Rect::new(inner.x, inner.y + 1, inner.width, 1),
+        );
+    }
+    let footer_y = inner.bottom().saturating_sub(1);
+    let input_height = if editor.is_some() && footer_y >= inner.y + 6 {
+        3
+    } else {
+        0
     };
-    let estimated_rows = text.iter().map(rows).fold(0u16, u16::saturating_add);
-    let follow_scroll = follow_line.map_or(0, |index| {
-        text.iter()
-            .take(index + 1)
-            .map(rows)
-            .fold(0u16, u16::saturating_add)
-            .saturating_sub(body.height)
-    });
-    let scroll = scroll
-        .max(follow_scroll)
-        .min(estimated_rows.saturating_sub(body.height));
+    let body_y = inner.y.saturating_add(3);
+    let body_height = footer_y
+        .saturating_sub(body_y)
+        .saturating_sub(input_height + u16::from(input_height > 0));
+    let body = Rect::new(inner.x, body_y, inner.width, body_height);
+    let option_page = app
+        .projects
+        .wizard
+        .as_ref()
+        .is_some_and(|w| matches!(w.page, Page::Scope | Page::Bindings | Page::Setup));
+    let text: Vec<Line> = lines
+        .into_iter()
+        .map(|line| {
+            if line.starts_with("✓ ") && option_page {
+                Line::styled(
+                    line,
+                    Style::default()
+                        .fg(Color::Cyan)
+                        .add_modifier(Modifier::BOLD),
+                )
+            } else if line.starts_with("✓ ") {
+                Line::styled(line, Style::default().fg(Color::Green))
+            } else if line.starts_with("! ") {
+                Line::styled(line, Style::default().fg(Color::Yellow))
+            } else if line == "REPOSITORIES"
+                || line.starts_with("SETUP CHECK")
+                || line.starts_with("PROJECT  ")
+            {
+                Line::styled(
+                    line,
+                    Style::default()
+                        .fg(Color::Cyan)
+                        .add_modifier(Modifier::BOLD),
+                )
+            } else if line.starts_with("Error:")
+                || line.starts_with("Missing ")
+                || line.contains(" (project_")
+            {
+                Line::styled(line, Style::default().fg(Color::Yellow))
+            } else {
+                Line::from(line)
+            }
+        })
+        .collect();
+    let rows = text
+        .iter()
+        .map(|line| line.width().max(1).div_ceil(body.width.max(1) as usize))
+        .sum::<usize>();
+    let scroll = scroll.min(rows.saturating_sub(body.height as usize) as u16);
     frame.render_widget(
         Paragraph::new(text)
             .wrap(Wrap { trim: false })
             .scroll((scroll, 0)),
         body,
     );
-    if footer_height > 0 {
-        let footer = if app.projects.busy() {
-            "Working…"
-        } else {
-            footer
-        };
+    if let Some(editor) = editor.filter(|_| input_height > 0) {
+        let box_area = Rect::new(inner.x, footer_y - 3, inner.width, 3);
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .border_style(Style::default().fg(Color::Cyan));
+        let input = block.inner(box_area);
+        frame.render_widget(block, box_area);
+        let cursor_prefix = &editor.text[..editor.cursor];
+        let cursor_width = unicode_width::UnicodeWidthStr::width(cursor_prefix);
+        let overflow = cursor_width.saturating_sub(input.width.saturating_sub(1) as usize);
+        let mut skipped_width = 0;
+        let mut start = 0;
+        for (index, ch) in editor.text.char_indices() {
+            if index >= editor.cursor || skipped_width >= overflow {
+                break;
+            }
+            skipped_width += unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+            start = index + ch.len_utf8();
+        }
+        let visible = &editor.text[start..];
         frame.render_widget(
-            Paragraph::new(footer).style(Style::default().fg(Color::Yellow)),
-            Rect::new(inner.x, inner.bottom() - 1, inner.width, 1),
+            Paragraph::new(visible).style(Style::default().fg(Color::White)),
+            input,
+        );
+        frame.set_cursor_position(Position::new(
+            input.x
+                + unicode_width::UnicodeWidthStr::width(&editor.text[start..editor.cursor])
+                    .min(input.width.saturating_sub(1) as usize) as u16,
+            input.y,
+        ));
+    }
+    if inner.height > 0 {
+        frame.render_widget(
+            Paragraph::new(if app.projects.busy() {
+                "Working…"
+            } else {
+                footer
+            })
+            .style(Style::default().fg(Color::DarkGray)),
+            Rect::new(inner.x, footer_y, inner.width, 1),
         );
     }
 }
@@ -330,13 +504,20 @@ mod viewport_tests {
     fn narrow_layout_reserves_content_and_default_keeps_its_full_width() {
         for width in 0..100 {
             assert_eq!(
-                crate::frontend::tui::app::project_strip_width(width, false),
+                crate::frontend::tui::app::project_strip_width(width, false, false, 0),
                 0
             );
-            let strip = crate::frontend::tui::app::project_strip_width(width, true);
-            assert!(strip <= 6);
+            let strip = crate::frontend::tui::app::project_strip_width(width, true, false, 0);
+            assert!(strip <= 7);
             if width > 0 {
                 assert!(strip < width);
+            }
+            if strip >= 5 {
+                assert_eq!(strip % 2, 1);
+            }
+            let expanded = crate::frontend::tui::app::project_strip_width(width, true, true, 16);
+            if expanded >= 5 {
+                assert_eq!(expanded % 2, 1);
             }
         }
     }

@@ -169,7 +169,7 @@ impl App {
         backend.adopt_session(&initial_tab.session);
         let squad_indicator = backend.squad_health();
         let projects = ProjectNavigation::new(backend.projects());
-        Self {
+        let mut app = Self {
             projects,
             tabs: vec![initial_tab],
             active_tab: 0,
@@ -196,7 +196,9 @@ impl App {
             queue: None,
             queue_badge: Default::default(),
             queue_generation: u64::MAX,
-        }
+        };
+        app.open_empty_selected_project_tab();
+        app
     }
 
     /// Whether the active tab is the squad tab showing its card grid — the

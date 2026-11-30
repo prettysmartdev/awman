@@ -436,25 +436,47 @@ unsupported-attachment error; named sessions are never relabeled Default.
   project only when the user selected one (a project tab, or the shared
   project selector flag); it is never inferred from another frontend's
   selection.
-- **One wizard, two presentations.** Creating a project collects a name,
+- **One wizard, two presentations.** The TUI presents each step in a centered,
+  padded awman dialog with a progress label, a bordered text field or clearly
+  marked choices, and a review page that groups paths, bindings and setup checks.
+  Creating a project collects a name,
   one or more authorized repositories or directories with unique slugs, a
   default primary, and exactly one setup choice — use the primary
-  repository, or create/use project-owned setup. It shows what the chosen
+  repository, or create/use project-owned setup. The slug field starts with a
+  suggestion from the selected repository path and shows that path. Adding a
+  repository starts its path field at the primary repository's parent folder.
+  Vertical options use Up/Down, and selected options show a checkmark.
+  Project-owned setup also
+  offers an optional default agent for its `config.json`. It shows what the chosen
   source is missing, previews the roots, mount scope, setup origin and
   creation path, validates everything before saving, and leaves nothing
-  behind on cancel or failure. Errors keep the user's input. Success
-  selects the project and offers its first tab; with project-owned setup
-  it also offers the Dockerfile refresh agent. The same operations are
+  behind on cancel or failure. Validation includes every bound repository's
+  config, whose narrowing policies apply in both setup modes; an invalid file
+  is shown on the review page before the project can be saved.
+  Errors keep the user's input. Success
+  selects the project; the TUI opens its first tab if none exists, while the
+  browser offers one. With project-owned setup the success dialog explains
+  that `ready --refresh` in its tab runs the combined-repository Dockerfile
+  agent. The same operations are
   available noninteractively, where the refresh agent runs only on an
   explicit request.
 - **TUI controls.** Ctrl-P opens the new-project wizard while only
-  Default exists. Once a named project exists a narrow strip of project
-  squares (Default included) appears on the left and Ctrl-P enters strip
-  selection, highlighting the active project. Up/Down move the highlight
+  Default exists. Once a named project exists a strip of project
+  squares (Default included) appears on the left, beginning at the top of
+  the execution window below the tab bar. The space beside the tab bar
+  centers the `awman` wordmark.
+  Ctrl-P enters strip selection,
+  expanding it to show full project names and highlighting the active project.
+  Project rows sit directly together. The active square is cyan, the selection
+  is yellow, and neither uses a dot or a filled background. The `awman`
+  wordmark is muted grey. The expanded `+ New Project` row matches the
+  project rows in width.
+  Up/Down move the highlight
   through Default, the projects and a boxed `+` that is shown only during
   selection; they never switch projects. Enter or Ctrl-P confirms the
   highlighted project; Enter on `+` opens the wizard; Esc leaves without
-  switching. Ctrl-P is handled before terminal forwarding, and an open
+  switching. Confirming or cancelling collapses the strip back to centered
+  abbreviation squares. Ctrl-P is handled before terminal forwarding, and an open
   dialog keeps its own keys. Shift-Up/Down are not project navigation;
   Shift-Left/Right keep scrolling the workflow overview. Previous/next
   tab stay inside the selected project, and switching projects restores
@@ -468,7 +490,8 @@ unsupported-attachment error; named sessions are never relabeled Default.
 - **Background work is never interrupted.** Tabs of other projects keep
   running and reporting; a project's square shows pending attention and
   leads back to it without switching automatically. An empty project is
-  kept and offers to open a tab.
+  kept; in the TUI, selecting it again opens a tab if it is available. An
+  unavailable empty project can be closed from the TUI without deleting its files.
 - **Broken projects are shown, not hidden.** A malformed, unsupported,
   unapproved or missing project is listed as unavailable with its reason,
   its sessions cannot start new launches until it is repaired, and it is

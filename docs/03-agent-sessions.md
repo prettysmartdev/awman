@@ -689,8 +689,8 @@ An unsupported combination stops before the agent starts, with `agent <name> can
 
 ### Other commands in a project tab
 
-- `ready` checks and prepares images from the project's [setup source](07-configuration.md#choosing-the-setup-source). `ready --refresh` does not run the Dockerfile audit in a project.
-- With project-owned setup, `init` and [`project setup`](07-configuration.md#refreshing-the-dockerfile-with-an-agent) prepare the project folder. With primary-repository setup, run `init` and `ready --refresh` in a Default tab in that repository.
+- `ready` checks and prepares images from the project's [setup source](07-configuration.md#choosing-the-setup-source). With project-owned setup, `ready --refresh` runs the Dockerfile audit across every bound repository and rebuilds the project images.
+- With project-owned setup, `init` and [`project setup`](07-configuration.md#refreshing-the-dockerfile-with-an-agent) also prepare the project folder. With primary-repository setup, run `init` and `ready --refresh` in a Default tab in that repository.
 - `edit …`, `new spec`, `new workflow`, `new skill` and `new agent` use an agent to write a file, and that agent cannot be launched in a project tab yet. Run them in a Default tab; a `new` command tried in a project tab may leave a starter file behind. `new skill --pull` is not affected.
 
 ### Not yet supported

@@ -77,6 +77,7 @@ fn draft(s: &TestSandbox, name: &str, setup: SetupSource) -> ProjectDraftWire {
         }],
         primary: 0,
         setup_source: setup,
+        default_agent: None,
     }
 }
 fn create(app: &mut App, d: ProjectDraftWire) -> ProjectId {
@@ -130,6 +131,72 @@ fn settled(app: &mut App) {
     );
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn creation_tightens_existing_awman_home_before_approval() {
+    use std::os::unix::fs::PermissionsExt;
+    let s = crate::data::project::testing::sandbox(TestCase::component("frontend::tui::app::project_navigation::tests::creation_tightens_existing_awman_home_before_approval"));
+    let (mut app, backend) = fixture(&s);
+    std::fs::set_permissions(s.awman_home(), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let id = create(&mut app, draft(&s, "Payments", SetupSource::Project));
+    assert_eq!(
+        std::fs::metadata(s.awman_home())
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o700
+    );
+    assert!(app.projects.projection.entry(Some(id)).is_some());
+    assert!(backend.projects().entry(Some(id)).is_some());
+    drop(app);
+    drop(backend);
+    s.finish();
+}
+
+#[tokio::test]
+async fn returning_to_a_selected_empty_project_opens_its_first_tab() {
+    let s = crate::data::project::testing::sandbox(TestCase::component("frontend::tui::app::project_navigation::tests::returning_to_a_selected_empty_project_opens_its_first_tab"));
+    let (mut first, backend) = fixture(&s);
+    let id = create(&mut first, draft(&s, "Payments", SetupSource::Project));
+    assert!(first.project_empty());
+    drop(first);
+    drop(backend);
+    let (mut second, backend) = fixture(&s);
+    assert_eq!(second.projects.projection.selected, Some(id));
+    settled(&mut second);
+    assert!(!second.project_empty());
+    drop(second);
+    drop(backend);
+    s.finish();
+}
+
+#[tokio::test]
+async fn unavailable_project_can_be_closed_from_empty_view() {
+    let s = crate::data::project::testing::sandbox(TestCase::component("frontend::tui::app::project_navigation::tests::unavailable_project_can_be_closed_from_empty_view"));
+    let (mut app, backend) = fixture(&s);
+    let id = create(&mut app, draft(&s, "Payments", SetupSource::Project));
+    let project_dir = std::fs::read_dir(s.awman_home().join("projects"))
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .find(|path| path.join("config.json").exists())
+        .unwrap();
+    std::fs::remove_file(project_dir.join("config.json")).unwrap();
+    backend.instance().refresh_projects();
+    app.refresh_project_projection();
+    assert!(draw(&mut app, 100, 30).contains("Close this project"));
+    bare(&mut app, KeyCode::Enter);
+    assert!(app.projects.tab_picker.is_none());
+    bare(&mut app, KeyCode::Char('x'));
+    settled(&mut app);
+    assert_eq!(app.projects.projection.selected, None);
+    assert!(app.projects.projection.entry(Some(id)).is_none());
+    drop(app);
+    drop(backend);
+    s.finish();
+}
+
 #[tokio::test]
 async fn default_layout_picker_and_wizard_cancel_are_compatible() {
     let s = crate::data::project::testing::sandbox(TestCase::component("frontend::tui::app::project_navigation::tests::default_layout_picker_and_wizard_cancel_are_compatible"));
@@ -148,6 +215,34 @@ async fn default_layout_picker_and_wizard_cancel_are_compatible() {
     assert_eq!(draw(&mut app, 100, 30), original);
     assert!(!app.backend.projects().sidebar_visible);
     drop(app);
+    s.finish();
+}
+
+#[tokio::test]
+async fn wizard_is_centered_and_uses_the_shared_dialog_frame() {
+    let s = crate::data::project::testing::sandbox(TestCase::component("frontend::tui::app::project_navigation::tests::wizard_is_centered_and_uses_the_shared_dialog_frame"));
+    let (mut app, backend) = fixture(&s);
+    ctrl(&mut app, 'p');
+    let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+    terminal
+        .draw(|frame| render::render_frame(&mut app, frame))
+        .unwrap();
+    let buffer = terminal.backend().buffer();
+    assert_eq!(buffer[(4, 5)].symbol(), "╭");
+    assert!(buffer
+        .content
+        .iter()
+        .map(|cell| cell.symbol())
+        .collect::<String>()
+        .contains("Step 1 of 7"));
+    assert!(buffer
+        .content
+        .iter()
+        .map(|cell| cell.symbol())
+        .collect::<String>()
+        .contains("Give this group of repositories"));
+    drop(app);
+    drop(backend);
     s.finish();
 }
 
@@ -171,29 +266,52 @@ async fn sidebar_highlight_cancel_confirm_and_plus_do_not_move_existing_tabs() {
     assert_eq!(app.projects.highlight, Some(1));
     assert_eq!(app.projects.projection.selected, None);
     assert!(draw(&mut app, 100, 30).contains("Payments"));
+    assert!(app.project_strip_width(100) > 7);
     let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
     terminal
         .draw(|frame| render::render_frame(&mut app, frame))
         .unwrap();
     assert_eq!(
-        terminal.backend().buffer()[(0, 0)].fg,
+        terminal.backend().buffer()[(0, 4)].fg,
         ratatui::style::Color::Cyan
     );
     assert_eq!(
-        terminal.backend().buffer()[(0, 3)].fg,
+        terminal.backend().buffer()[(1, 7)].fg,
         ratatui::style::Color::Yellow
+    );
+    assert_eq!(
+        terminal.backend().buffer()[(1, 7)].bg,
+        ratatui::style::Color::Reset
     );
     bare(&mut app, KeyCode::Esc);
     assert_eq!(app.projects.highlight, None);
+    assert_eq!(app.project_strip_width(100), 7);
+    let mut compact = Terminal::new(TestBackend::new(100, 30)).unwrap();
+    compact
+        .draw(|frame| render::render_frame(&mut app, frame))
+        .unwrap();
+    assert_eq!(compact.backend().buffer()[(3, 4)].symbol(), "D");
+    let header: String = (1..6)
+        .map(|x| compact.backend().buffer()[(x, 1)].symbol())
+        .collect();
+    assert_eq!(header, "awman");
+    assert_eq!(compact.backend().buffer()[(0, 1)].symbol(), " ");
+    assert_eq!(compact.backend().buffer()[(6, 1)].symbol(), " ");
+    assert_eq!(
+        compact.backend().buffer()[(1, 1)].fg,
+        ratatui::style::Color::DarkGray
+    );
+    assert_eq!(compact.backend().buffer()[(3, 0)].symbol(), " ");
+    assert_eq!(compact.backend().buffer()[(3, 2)].symbol(), " ");
     assert_eq!(app.projects.projection.selected, None);
     ctrl(&mut app, 'p');
     bare(&mut app, KeyCode::Down);
     bare(&mut app, KeyCode::Enter);
     settled(&mut app);
+    settled(&mut app);
     assert_eq!(app.projects.projection.selected, Some(id));
     assert_eq!(app.projects.highlight, None);
-    assert!(app.project_empty());
-    assert!(draw(&mut app, 100, 30).contains("Create tab"));
+    assert!(!app.project_empty());
     ctrl(&mut app, 'p');
     assert_eq!(app.projects.highlight, Some(1));
     bare(&mut app, KeyCode::Up);
@@ -204,6 +322,34 @@ async fn sidebar_highlight_cancel_confirm_and_plus_do_not_move_existing_tabs() {
     bare(&mut app, KeyCode::Down);
     bare(&mut app, KeyCode::Down);
     assert!(draw(&mut app, 100, 30).contains('+'));
+    let mut expanded = Terminal::new(TestBackend::new(100, 30)).unwrap();
+    expanded
+        .draw(|frame| render::render_frame(&mut app, frame))
+        .unwrap();
+    let expanded_width = app.project_strip_width(100);
+    assert_eq!(expanded_width % 2, 1);
+    let wordmark_x = (expanded_width - 5) / 2;
+    let expanded_header: String = (wordmark_x..wordmark_x + 5)
+        .map(|x| expanded.backend().buffer()[(x, 1)].symbol())
+        .collect();
+    assert_eq!(expanded_header, "awman");
+    assert_eq!(
+        expanded.backend().buffer()[(wordmark_x - 1, 1)].symbol(),
+        " "
+    );
+    assert_eq!(
+        expanded.backend().buffer()[(wordmark_x + 5, 1)].symbol(),
+        " "
+    );
+    assert_eq!(expanded.backend().buffer()[(0, 27)].symbol(), "╭");
+    let plus_label: String = (1..15)
+        .map(|x| expanded.backend().buffer()[(x, 28)].symbol())
+        .collect();
+    assert!(plus_label.contains("+ New Project"));
+    assert_eq!(
+        expanded.backend().buffer()[(expanded_width - 2, 27)].symbol(),
+        "╮"
+    );
     bare(&mut app, KeyCode::Enter);
     assert!(app.projects.wizard.is_some());
     assert_eq!(app.tabs[0].session_id, default_session);
@@ -218,6 +364,7 @@ async fn project_switch_restores_last_tab_and_tab_cycles_stay_grouped() {
     let id = create(&mut app, draft(&s, "Payments", SetupSource::PrimaryRepo));
     let first = named_tab(&mut app, &backend, id);
     let second = named_tab(&mut app, &backend, id);
+    assert!(draw(&mut app, 100, 30).contains("Project: Payments | Repos: Payments"));
     app.active_tab = first;
     app.switch_to_next_tab();
     assert_eq!(app.active_tab, second);
@@ -360,10 +507,14 @@ async fn wizard_validation_create_cancel_and_errors_preserve_input() {
         wizard.page = Page::Setup;
     }
     bare(&mut app, KeyCode::Enter);
+    bare(&mut app, KeyCode::Enter);
     settled(&mut app);
     let wizard = app.projects.wizard.as_ref().unwrap();
     assert!(wizard.validation.as_ref().unwrap().ok);
     let preview = draw(&mut app, 120, 40);
+    assert!(preview.contains("Step 8 of 8"));
+    assert!(preview.contains("REPOSITORIES"));
+    assert!(!preview.contains("Some("));
     assert!(preview.contains("Setup origin"));
     assert!(preview.contains("Missing"));
     assert!(preview.contains("Dockerfile refresh agent"));
@@ -376,13 +527,15 @@ async fn wizard_validation_create_cancel_and_errors_preserve_input() {
         wizard.page = Page::Setup;
     }
     bare(&mut app, KeyCode::Enter);
+    bare(&mut app, KeyCode::Enter);
     settled(&mut app);
     bare(&mut app, KeyCode::Enter);
     settled(&mut app);
     assert_eq!(app.projects.wizard.as_ref().unwrap().page, Page::Created);
     assert!(app.projects.wizard.as_ref().unwrap().offer_audit);
     assert!(app.projects.projection.selected.is_some());
-    assert!(app.project_empty());
+    assert!(app.projects.wizard.as_ref().unwrap().first_tab_opened);
+    assert!(!app.project_empty());
     bare(&mut app, KeyCode::Esc);
     ctrl(&mut app, 'p');
     bare(&mut app, KeyCode::Down);
@@ -392,6 +545,7 @@ async fn wizard_validation_create_cancel_and_errors_preserve_input() {
         wizard.draft = valid.clone();
         wizard.page = Page::Setup;
     }
+    bare(&mut app, KeyCode::Enter);
     bare(&mut app, KeyCode::Enter);
     settled(&mut app);
     let wizard = app.projects.wizard.as_ref().unwrap();
@@ -433,7 +587,7 @@ async fn overflow_plus_and_small_terminal_frames_remain_usable() {
     for (width, height) in [(80, 24), (20, 8), (8, 4), (4, 2), (2, 1), (1, 1)] {
         let screen = draw(&mut app, width, height);
         assert_eq!(screen.chars().count(), width as usize * height as usize);
-        if width >= 4 {
+        if width >= 4 && height > 3 {
             assert!(
                 screen.contains('+'),
                 "missing plus on {width}x{height}: {screen}"

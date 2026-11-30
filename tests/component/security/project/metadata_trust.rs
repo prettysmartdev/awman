@@ -31,6 +31,7 @@ fn edited_metadata_needs_local_owner_approval_and_cannot_add_protected_roots() {
             }],
             primary: 0,
             setup_source: SetupSource::PrimaryRepo,
+            default_agent: None,
         })
         .unwrap()
         .record;

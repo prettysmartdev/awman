@@ -247,6 +247,7 @@ async fn primary_repo_projects_and_unsupported_runtimes_get_no_project_audit() {
                 .collect(),
             primary: 0,
             setup_source: source,
+            default_agent: None,
         };
         let preview = ops.validate(&draft).preview.expect("valid draft");
         assert_eq!(preview.offer_refresh_audit, offered, "{source:?}");

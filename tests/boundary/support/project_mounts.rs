@@ -101,6 +101,7 @@ fn world(proof: &Proof<'_>) -> World {
                     .collect(),
                 primary: 0,
                 setup_source: source,
+                default_agent: None,
             })
             .unwrap_or_else(|e| panic!("project creation failed: {} {}", e.code, e.message));
         (view.record.metadata.id, view.record.dir.clone())

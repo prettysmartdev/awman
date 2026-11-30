@@ -1,7 +1,7 @@
 //! Project creation presentation. Validation and persistence belong to the instance.
 use super::super::text_edit::TextEdit;
 use crate::data::frontend_protocol::*;
-use crate::data::project::{BindingMountScope, ProjectId, SetupSource};
+use crate::data::project::{BindingMountScope, ProjectId, RepoSlug, SetupSource};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -12,6 +12,7 @@ pub enum Page {
     Scope,
     Bindings,
     Setup,
+    Agent,
     Preview,
     Created,
 }
@@ -25,6 +26,7 @@ pub struct ProjectWizard {
     pub error: Option<String>,
     pub created: Option<ProjectId>,
     pub offer_audit: bool,
+    pub first_tab_opened: bool,
     pub scroll: u16,
 }
 
@@ -33,10 +35,27 @@ pub enum WizardAction {
     Cancel,
     Validate,
     Create,
-    OpenTab { audit: bool },
+    OpenTab,
+    Finish,
 }
 
 impl ProjectWizard {
+    fn suggested_slug(&self) -> String {
+        let source = match &self.draft.repos[self.binding].source {
+            RepoDraftSourceWire::Local { path } => path.display().to_string(),
+            RepoDraftSourceWire::Remote { repo_url, .. } => repo_url.clone(),
+        };
+        let taken: Vec<RepoSlug> = self
+            .draft
+            .repos
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| *index != self.binding)
+            .filter_map(|(_, repo)| repo.slug.as_deref().and_then(|s| RepoSlug::parse(s).ok()))
+            .collect();
+        RepoSlug::suggest(&source, &taken).to_string()
+    }
+
     pub fn new(initial_path: String) -> Self {
         Self {
             draft: ProjectDraftWire {
@@ -50,6 +69,7 @@ impl ProjectWizard {
                 }],
                 primary: 0,
                 setup_source: SetupSource::PrimaryRepo,
+                default_agent: None,
             },
             page: Page::Name,
             editor: TextEdit::new(false),
@@ -58,6 +78,7 @@ impl ProjectWizard {
             error: None,
             created: None,
             offer_audit: false,
+            first_tab_opened: false,
             scroll: 0,
         }
     }
@@ -73,6 +94,10 @@ impl ProjectWizard {
             Page::Slug => {
                 self.draft.repos[self.binding].slug =
                     (!self.editor.text.is_empty()).then(|| self.editor.text.clone())
+            }
+            Page::Agent => {
+                self.draft.default_agent = (!self.editor.text.trim().is_empty())
+                    .then(|| self.editor.text.trim().to_string())
             }
             _ => {}
         }
@@ -91,7 +116,8 @@ impl ProjectWizard {
             Page::Slug => self.draft.repos[self.binding]
                 .slug
                 .clone()
-                .unwrap_or_default(),
+                .unwrap_or_else(|| self.suggested_slug()),
+            Page::Agent => self.draft.default_agent.clone().unwrap_or_default(),
             _ => String::new(),
         };
         self.editor.set_text(&value);
@@ -110,19 +136,30 @@ impl ProjectWizard {
                 Page::Scope => Page::Slug,
                 Page::Bindings => Page::Scope,
                 Page::Setup => Page::Bindings,
+                Page::Agent => Page::Setup,
+                Page::Preview if self.draft.setup_source == SetupSource::Project => Page::Agent,
                 Page::Preview => Page::Setup,
                 Page::Created => return WizardAction::None,
             };
             self.go(previous);
             return WizardAction::None;
         }
-        if matches!(self.page, Page::Name | Page::Path | Page::Slug) {
+        if matches!(
+            self.page,
+            Page::Name | Page::Path | Page::Slug | Page::Agent
+        ) {
             match key.code {
-                KeyCode::Enter => self.go(match self.page {
-                    Page::Name => Page::Path,
-                    Page::Path => Page::Slug,
-                    _ => Page::Scope,
-                }),
+                KeyCode::Enter => {
+                    if self.page == Page::Agent {
+                        self.go(Page::Preview);
+                        return WizardAction::Validate;
+                    }
+                    self.go(match self.page {
+                        Page::Name => Page::Path,
+                        Page::Path => Page::Slug,
+                        _ => Page::Scope,
+                    });
+                }
                 KeyCode::Char(c) if !ctrl && !c.is_control() => self.editor.insert_char(c),
                 KeyCode::Backspace if ctrl => self.editor.backspace_word(),
                 KeyCode::Backspace => self.editor.backspace(),
@@ -136,7 +173,13 @@ impl ProjectWizard {
             return WizardAction::None;
         }
         match (self.page, key.code) {
-            (Page::Scope, KeyCode::Left | KeyCode::Right | KeyCode::Char(' ')) => {
+            (Page::Scope, KeyCode::Up) => {
+                self.draft.repos[self.binding].mount_scope = Some(BindingMountScope::Directory);
+            }
+            (Page::Scope, KeyCode::Down) => {
+                self.draft.repos[self.binding].mount_scope = Some(BindingMountScope::GitRoot);
+            }
+            (Page::Scope, KeyCode::Char(' ')) => {
                 let scope = &mut self.draft.repos[self.binding].mount_scope;
                 *scope = Some(if *scope == Some(BindingMountScope::Directory) {
                     BindingMountScope::GitRoot
@@ -146,10 +189,24 @@ impl ProjectWizard {
             }
             (Page::Scope, KeyCode::Enter) => self.go(Page::Bindings),
             (Page::Bindings, KeyCode::Char('a')) => {
+                let parent = match &self.draft.repos[self.draft.primary].source {
+                    RepoDraftSourceWire::Local { path } => path
+                        .parent()
+                        .filter(|parent| !parent.as_os_str().is_empty())
+                        .map(|parent| {
+                            let mut value = parent.display().to_string();
+                            if !value.ends_with(std::path::MAIN_SEPARATOR) {
+                                value.push(std::path::MAIN_SEPARATOR);
+                            }
+                            value
+                        })
+                        .unwrap_or_default(),
+                    RepoDraftSourceWire::Remote { .. } => String::new(),
+                };
                 self.draft.repos.push(RepoDraftWire {
                     slug: None,
                     source: RepoDraftSourceWire::Local {
-                        path: String::new().into(),
+                        path: parent.into(),
                     },
                     mount_scope: Some(BindingMountScope::Directory),
                 });
@@ -172,7 +229,9 @@ impl ProjectWizard {
                 self.binding = self.binding.min(self.draft.repos.len() - 1);
             }
             (Page::Bindings, KeyCode::Enter) => self.go(Page::Setup),
-            (Page::Setup, KeyCode::Left | KeyCode::Right | KeyCode::Char(' ')) => {
+            (Page::Setup, KeyCode::Up) => self.draft.setup_source = SetupSource::PrimaryRepo,
+            (Page::Setup, KeyCode::Down) => self.draft.setup_source = SetupSource::Project,
+            (Page::Setup, KeyCode::Char(' ')) => {
                 self.draft.setup_source = if self.draft.setup_source == SetupSource::Project {
                     SetupSource::PrimaryRepo
                 } else {
@@ -180,17 +239,25 @@ impl ProjectWizard {
                 }
             }
             (Page::Setup, KeyCode::Enter) => {
-                self.go(Page::Preview);
-                return WizardAction::Validate;
+                if self.draft.setup_source == SetupSource::Project {
+                    self.go(Page::Agent);
+                } else {
+                    self.draft.default_agent = None;
+                    self.go(Page::Preview);
+                    return WizardAction::Validate;
+                }
             }
             (Page::Preview, KeyCode::Enter) if self.validation.as_ref().is_some_and(|v| v.ok) => {
                 return WizardAction::Create
             }
             (Page::Preview, KeyCode::Char('v')) => return WizardAction::Validate,
-            (Page::Created, KeyCode::Char('a')) if self.offer_audit => {
-                return WizardAction::OpenTab { audit: true }
+            (Page::Created, KeyCode::Enter) => {
+                return if self.first_tab_opened {
+                    WizardAction::Finish
+                } else {
+                    WizardAction::OpenTab
+                }
             }
-            (Page::Created, KeyCode::Enter) => return WizardAction::OpenTab { audit: false },
             (_, KeyCode::Up) => self.scroll = self.scroll.saturating_sub(1),
             (_, KeyCode::Down) => self.scroll = self.scroll.saturating_add(1),
             (_, KeyCode::PageUp) => self.scroll = self.scroll.saturating_sub(5),
@@ -201,7 +268,7 @@ impl ProjectWizard {
     }
 
     pub fn lines(&self) -> Vec<String> {
-        let mut lines = vec![format!("Name: {}", self.draft.name)];
+        let mut lines = Vec::new();
         match self.page {
             Page::Name => lines.push(format!("Project name: {}", self.editor.text)),
             Page::Path => lines.push(format!(
@@ -209,77 +276,168 @@ impl ProjectWizard {
                 self.editor.text
             )),
             Page::Slug => lines.extend([
+                format!(
+                    "Repository: {}",
+                    match &self.draft.repos[self.binding].source {
+                        RepoDraftSourceWire::Local { path } => path.display().to_string(),
+                        RepoDraftSourceWire::Remote { repo_url, .. } => repo_url.clone(),
+                    }
+                ),
                 format!("Slug: {}", self.editor.text),
-                "Leave blank to suggest a slug from the root name.".into(),
             ]),
+            Page::Agent => lines.push(format!("Default agent: {}", self.editor.text)),
             Page::Scope => lines.extend([
                 format!(
-                    "Mount scope: {:?}",
-                    self.draft.repos[self.binding].mount_scope.unwrap()
+                    "{} Directory",
+                    if self.draft.repos[self.binding].mount_scope
+                        == Some(BindingMountScope::Directory)
+                    {
+                        "✓"
+                    } else {
+                        " "
+                    }
                 ),
-                "Directory mounts exactly the chosen directory.".into(),
-                "GitRoot authorizes the containing Git root (including parent directories).".into(),
-                "Left/Right: choose scope; review the canonical root before saving.".into(),
+                "    Mount only the directory you entered.".into(),
+                String::new(),
+                format!(
+                    "{} Git root",
+                    if self.draft.repos[self.binding].mount_scope
+                        == Some(BindingMountScope::GitRoot)
+                    {
+                        "✓"
+                    } else {
+                        " "
+                    }
+                ),
+                "    Mount the entire containing Git repository.".into(),
+                String::new(),
+                "The review page shows the exact path that will be mounted.".into(),
             ]),
             Page::Bindings => {
                 for (i, repo) in self.draft.repos.iter().enumerate() {
                     lines.push(format!(
-                        "{} {} {} {:?}{}",
-                        if self.binding == i { ">" } else { " " },
+                        "{} {} {} · {}",
+                        if self.binding == i {
+                            "✓"
+                        } else {
+                            " "
+                        },
                         repo.slug.as_deref().unwrap_or("(suggest slug)"),
+                        if self.draft.primary == i {
+                            "[primary]"
+                        } else {
+                            ""
+                        },
+                        if repo.mount_scope == Some(BindingMountScope::GitRoot) {
+                            "Git root"
+                        } else {
+                            "Directory"
+                        },
+                    ));
+                    lines.push(format!(
+                        "    {}",
                         match &repo.source {
                             RepoDraftSourceWire::Local { path } => path.display().to_string(),
                             RepoDraftSourceWire::Remote { repo_url, .. } => repo_url.clone(),
                         },
-                        repo.mount_scope,
-                        if self.draft.primary == i {
-                            " [primary]"
-                        } else {
-                            ""
-                        }
                     ));
+                    lines.push(String::new());
                 }
-                lines.push("Up/Down: binding; a: add; e: edit; r: remove; p: primary".into());
+                lines.push(
+                    "PRIMARY supplies the default tab and, if chosen, its setup files.".into(),
+                );
             }
             Page::Setup => lines.extend([
                 format!(
-                    "Setup: {}",
-                    if self.draft.setup_source == SetupSource::Project {
-                        "Create/use project-owned setup"
+                    "Primary repository: {}",
+                    self.draft.repos[self.draft.primary]
+                        .slug
+                        .as_deref()
+                        .unwrap_or("(suggested slug)")
+                ),
+                String::new(),
+                format!(
+                    "{} Use setup from the primary repository",
+                    if self.draft.setup_source == SetupSource::PrimaryRepo {
+                        "✓"
                     } else {
-                        "Use primary repo"
+                        " "
                     }
                 ),
-                "One choice for config, Dockerfiles, images, agents, workflows and skills.".into(),
-                "Left/Right: choose; Enter: validate and preview".into(),
+                "    Use its .awman/config.json, Dockerfile.dev and .awman/agents/".into(),
+                "    for the project. Other repositories supply code only.".into(),
+                String::new(),
+                format!(
+                    "{} Use project-owned setup",
+                    if self.draft.setup_source == SetupSource::Project {
+                        "✓"
+                    } else {
+                        " "
+                    }
+                ),
+                "    Create config.json, Dockerfile.dev and .awman/agents/".into(),
+                "    in the project folder, shared by all repositories.".into(),
+                String::new(),
+                "This choice also controls agent Dockerfiles and workflows.".into(),
             ]),
             Page::Preview => {
                 if let Some(v) = &self.validation {
+                    lines.push(if v.ok {
+                        "✓ Ready to create".into()
+                    } else {
+                        "! Fix these issues before creating".into()
+                    });
                     for issue in &v.issues {
-                        lines.push(format!(
-                            "{:?}: {} ({})",
-                            issue.field, issue.message, issue.code
-                        ));
+                        let field = match &issue.field {
+                            ProjectFieldWire::Name => "Name".to_string(),
+                            ProjectFieldWire::Repo(i) => format!("Repository {}", i + 1),
+                            ProjectFieldWire::Slug(i) => format!("Repository {} slug", i + 1),
+                            ProjectFieldWire::Primary => "Primary repository".into(),
+                            ProjectFieldWire::SetupSource => "Setup".into(),
+                            ProjectFieldWire::DefaultAgent => "Default agent".into(),
+                            ProjectFieldWire::General => "Project".into(),
+                        };
+                        lines.push(format!("! {field}: {}", issue.message));
                     }
                     if let Some(p) = &v.preview {
-                        lines.push(format!("Create: {}/config.json", p.project_dir));
-                        lines.push(format!(
-                            "Setup origin: {} ({:?})",
-                            p.setup_origin, p.setup_source
-                        ));
+                        lines.push(String::new());
+                        lines.push(format!("PROJECT  {}", self.draft.name));
+                        lines.push(format!("Create in  {}", p.project_dir));
+                        lines.push(format!("Setup origin  {}", p.setup_origin));
+                        if let Some(agent) = &self.draft.default_agent {
+                            lines.push(format!("Default agent  {agent}"));
+                        }
+                        if p.offer_refresh_audit {
+                            lines.push("Optional after creation: Dockerfile refresh agent".into());
+                        }
+                        lines.push(String::new());
+                        lines.push("REPOSITORIES".into());
                         for repo in &p.repos {
                             lines.push(format!(
-                                "{}: {} -> {} ({:?}){}",
+                                "{}{}  {}",
+                                if repo.is_primary { "★ " } else { "  " },
                                 repo.slug,
                                 repo.root,
+                            ));
+                            lines.push(format!(
+                                "    {} · {}",
                                 repo.guest_path,
-                                repo.mount_scope,
-                                if repo.is_primary { " [primary]" } else { "" }
+                                if repo.mount_scope == BindingMountScope::GitRoot {
+                                    "Git root"
+                                } else {
+                                    "Directory"
+                                }
                             ));
                         }
+                        lines.push(String::new());
+                        lines.push(if p.setup_source == SetupSource::Project {
+                            "SETUP CHECK · missing templates will be created".into()
+                        } else {
+                            "SETUP CHECK".into()
+                        });
                         let r = &p.requirements;
                         if r.is_complete() {
-                            lines.push("Setup requirements: complete".into());
+                            lines.push("✓ Required setup files are present".into());
                         }
                         if r.missing_config {
                             lines.push("Missing setup config.json".into());
@@ -297,34 +455,26 @@ impl ProjectWizard {
                             lines.push(format!("Inaccessible / linked setup entry: {path}"));
                         }
                         if p.offer_project_setup {
-                            lines.push("Primary setup is incomplete. Shift-Tab to choose project-owned setup.".into());
-                        }
-                        if p.setup_source == SetupSource::Project {
-                            lines.push("Missing templates will be created only in the project folder. Repository code is mounted at runtime.".into());
-                        }
-                        if p.offer_refresh_audit {
-                            lines.push("After creation: optional Run Dockerfile refresh agent, for new or existing Dockerfiles.".into());
+                            lines.push("Tip: primary setup is incomplete. Go back and choose project-owned setup to create the missing files.".into());
                         }
                     }
-                    lines.push(
-                        if v.ok {
-                            "Enter: create project"
-                        } else {
-                            "Fix the fields with Shift-Tab, then validate again."
-                        }
-                        .into(),
-                    );
                 } else {
-                    lines.push("Validating…".into());
+                    lines.push("Checking project details…".into());
                 }
             }
             Page::Created => {
-                lines.push(
-                    "Project created and selected. Enter: open its first tab; Esc: keep it empty."
-                        .into(),
-                );
+                lines.push(if self.first_tab_opened {
+                    "Project created and its first tab is ready.".into()
+                } else if self.error.is_some() {
+                    "Project saved, but its first tab could not open. Retry or close this dialog."
+                        .into()
+                } else {
+                    "Project created and selected. Opening its first tab…".into()
+                });
                 if self.offer_audit {
-                    lines.push("a: Run Dockerfile refresh agent (opens a project tab with the existing agent and build progress UI).".into());
+                    lines.push(String::new());
+                    lines.push("In the project tab, run ready --refresh to have an agent".into());
+                    lines.push("build Dockerfile.dev for the combined repositories.".into());
                 }
             }
         }
@@ -349,19 +499,35 @@ mod tests {
         assert_eq!(wizard.draft.name, "Payments");
         assert_eq!(wizard.editor.text, "/private/api");
         key(&mut wizard, KeyCode::Enter);
-        wizard.editor.set_text("api");
+        assert_eq!(wizard.editor.text, "api");
+        assert!(wizard.lines().iter().any(|line| line == "Repository: /private/api"));
         key(&mut wizard, KeyCode::Enter);
-        key(&mut wizard, KeyCode::Right);
+        assert!(wizard.lines().iter().any(|line| line == "✓ Directory"));
+        key(&mut wizard, KeyCode::Down);
+        key(&mut wizard, KeyCode::Down);
+        assert!(wizard.lines().iter().any(|line| line == "✓ Git root"));
         key(&mut wizard, KeyCode::Enter);
         key(&mut wizard, KeyCode::Char('a'));
+        assert_eq!(wizard.editor.text, "/private/");
         wizard.editor.set_text("/private/web");
         key(&mut wizard, KeyCode::Enter);
-        wizard.editor.set_text("web");
+        assert_eq!(wizard.editor.text, "web");
         key(&mut wizard, KeyCode::Enter);
         key(&mut wizard, KeyCode::Enter);
+        assert!(wizard.lines().iter().any(|line| line.starts_with("✓ web")));
         key(&mut wizard, KeyCode::Char('p'));
         key(&mut wizard, KeyCode::Enter);
-        key(&mut wizard, KeyCode::Right);
+        assert!(wizard
+            .lines()
+            .iter()
+            .any(|line| line == "✓ Use setup from the primary repository"));
+        key(&mut wizard, KeyCode::Down);
+        assert!(matches!(
+            key(&mut wizard, KeyCode::Enter),
+            WizardAction::None
+        ));
+        assert_eq!(wizard.page, Page::Agent);
+        wizard.editor.set_text("codex");
         assert!(matches!(
             key(&mut wizard, KeyCode::Enter),
             WizardAction::Validate
@@ -375,37 +541,41 @@ mod tests {
         );
         assert_eq!(wizard.draft.repos[1].slug.as_deref(), Some("web"));
         assert_eq!(wizard.draft.setup_source, SetupSource::Project);
+        assert_eq!(wizard.draft.default_agent.as_deref(), Some("codex"));
         assert!(
             matches!(key(&mut wizard, KeyCode::Enter), WizardAction::None),
             "cannot save before validation"
         );
     }
     #[test]
-    fn refresh_offer_only_appears_after_project_owned_creation_and_decline_launches_nothing() {
+    fn created_page_explains_refresh_command_without_launching_it() {
         let mut w = ProjectWizard::new("/private/api".into());
         w.go(Page::Created);
-        assert!(!w
-            .lines()
-            .iter()
-            .any(|l| l.contains("Run Dockerfile refresh agent")));
+        assert!(!w.lines().iter().any(|l| l.contains("ready --refresh")));
         assert!(matches!(
             key(&mut w, KeyCode::Char('a')),
             WizardAction::None
         ));
         w.offer_audit = true;
-        assert!(w
-            .lines()
-            .iter()
-            .any(|l| l.contains("Run Dockerfile refresh agent")));
-        assert!(matches!(
-            key(&mut w, KeyCode::Enter),
-            WizardAction::OpenTab { audit: false }
-        ));
+        assert!(w.lines().iter().any(|l| l.contains("ready --refresh")));
+        assert!(matches!(key(&mut w, KeyCode::Enter), WizardAction::OpenTab));
         assert!(matches!(
             key(&mut w, KeyCode::Char('a')),
-            WizardAction::OpenTab { audit: true }
+            WizardAction::None
         ));
         assert!(matches!(key(&mut w, KeyCode::Esc), WizardAction::Cancel));
+    }
+    #[test]
+    fn suggested_slug_avoids_an_existing_slug() {
+        let mut wizard = ProjectWizard::new("/private/api".into());
+        wizard.go(Page::Path);
+        key(&mut wizard, KeyCode::Enter);
+        key(&mut wizard, KeyCode::Enter);
+        key(&mut wizard, KeyCode::Enter);
+        key(&mut wizard, KeyCode::Char('a'));
+        wizard.editor.set_text("/other/api");
+        key(&mut wizard, KeyCode::Enter);
+        assert_eq!(wizard.editor.text, "api-2");
     }
     #[test]
     fn unicode_editor_and_back_navigation_retain_input() {

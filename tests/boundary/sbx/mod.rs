@@ -776,6 +776,7 @@ fn a_named_project_is_refused_before_any_sandbox_is_created() {
                 .collect(),
             primary: 0,
             setup_source: SetupSource::Project,
+            default_agent: None,
         })
         .unwrap()
         .record;

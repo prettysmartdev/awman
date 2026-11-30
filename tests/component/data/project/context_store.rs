@@ -26,6 +26,7 @@ fn project(store: &ProjectStore, sandbox: &TestSandbox, name: &str) -> ProjectRe
             primary_repo_id: binding.id,
             repos: vec![binding],
             setup_source: SetupSource::PrimaryRepo,
+            default_agent: None,
         })
         .unwrap()
 }

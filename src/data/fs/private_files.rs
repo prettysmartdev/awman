@@ -74,6 +74,37 @@ pub fn create_private_dir(dir: &Path) -> Result<(), DataError> {
     create_private_dir_portable(dir)
 }
 
+/// Tighten an existing owner-owned awman home before writing private project
+/// state. Never change a link, foreign directory, or arbitrary ancestor.
+#[cfg(unix)]
+pub fn ensure_private_owned_home(dir: &Path) -> Result<(), DataError> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+    if !dir.exists() {
+        create_private_dir(dir)?;
+    }
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(dir)
+        .map_err(|e| io_err(dir, e))?;
+    let meta = file.metadata().map_err(|e| io_err(dir, e))?;
+    if !meta.is_dir() || meta.uid() != nix::unistd::geteuid().as_raw() {
+        return Err(refused(dir, "is not a plain directory owned by this user"));
+    }
+    if meta.mode() & 0o077 != 0 {
+        file.set_permissions(std::fs::Permissions::from_mode(meta.mode() & 0o7700))
+            .map_err(|e| io_err(dir, e))?;
+    }
+    let current = std::fs::symlink_metadata(dir).map_err(|e| io_err(dir, e))?;
+    if current.file_type().is_symlink()
+        || current.dev() != meta.dev()
+        || current.ino() != meta.ino()
+    {
+        return Err(refused(dir, "changed while checking its permissions"));
+    }
+    create_private_dir(dir)
+}
+
 #[cfg(not(windows))]
 fn create_private_dir_portable(dir: &Path) -> Result<(), DataError> {
     let mut builder = std::fs::DirBuilder::new();

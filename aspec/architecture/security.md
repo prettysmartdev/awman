@@ -248,6 +248,11 @@ awman data home (mode `0600`, atomic writes, never inside a project folder, neve
 malformed or unsafe store approves nothing. A project whose metadata no longer matches is shown but
 cannot launch, and approving it re-validates and re-authorizes every binding first. Approval is a
 local-owner action: a browser, an API key and a read-only observer cannot approve.
+On Unix, before committing a new project awman tightens an existing owner-owned, real data home
+to owner-only permissions and checks that the approval store can be read and locked. Links and
+foreign-owned homes are refused. A failed approval removes only the exact project just created;
+an approval-cleanup failure during deletion keeps or restores the visible project folder instead
+of leaving a hidden tombstone.
 
 ### The `/awman/project` setup mount
 

@@ -66,6 +66,7 @@ pub struct NewProject {
     pub repos: Vec<RepoBinding>,
     pub primary_repo_id: RepoBindingId,
     pub setup_source: SetupSource,
+    pub default_agent: Option<String>,
 }
 #[derive(Debug, Clone, thiserror::Error)]
 pub enum ProjectStoreError {
@@ -137,6 +138,11 @@ impl ProjectStore {
     }
     pub fn projects_dir(&self) -> &Path {
         &self.projects_dir
+    }
+    pub fn prepare_create(&self) -> Result<(), ProjectStoreError> {
+        self.approvals
+            .prepare_for_mutation()
+            .map_err(|e| io(self.projects_dir(), e))
     }
     pub fn project_dir(&self, name: &ProjectDirName) -> PathBuf {
         self.projects_dir.join(name.as_str())
@@ -456,6 +462,12 @@ impl ProjectStore {
         let result = (|| {
             let file = ConfigFile {
                 project: Some(metadata.clone()),
+                agents: draft.default_agent.as_ref().map(|agent| {
+                    crate::data::config::agents::AgentsConfig {
+                        default: Some(agent.clone()),
+                        ..Default::default()
+                    }
+                }),
                 ..Default::default()
             };
             let text = serde_json::to_string_pretty(&file).map_err(|e| io(&stage, e))?;
@@ -478,13 +490,43 @@ impl ProjectStore {
                     "staged setup cannot replace metadata".into(),
                 ));
             }
-            std::fs::rename(&stage, self.project_dir(&dir_name)).map_err(|e| io(&stage, e))?;
-            self.read_record(&dir_name)
+            let final_dir = self.project_dir(&dir_name);
+            std::fs::rename(&stage, &final_dir).map_err(|e| io(&stage, e))?;
+            match self.read_record(&dir_name) {
+                Ok(record) => Ok(record),
+                Err(error) => {
+                    // The folder was created by this operation. Roll it back
+                    // if the post-commit read cannot confirm a valid record.
+                    if let Err(cleanup) = std::fs::remove_dir_all(&final_dir) {
+                        return Err(io(
+                            &final_dir,
+                            format!("{error}; cleanup failed: {cleanup}"),
+                        ));
+                    }
+                    Err(error)
+                }
+            }
         })();
         if stage.exists() {
             let _ = std::fs::remove_dir_all(&stage);
         }
         result
+    }
+    /// Roll back the exact record this create call just committed when
+    /// approval fails. No approval-store mutation is needed for a new UUID.
+    pub(crate) fn discard_unapproved_created(
+        &self,
+        created: &ProjectRecord,
+    ) -> Result<(), ProjectStoreError> {
+        let _catalogue = self.catalogue_lock()?;
+        let current = self.read_record(&created.dir_name)?;
+        Self::check_revision(&current, &created.revision)?;
+        if current.metadata.id != created.metadata.id || current.status == ProjectStatus::Ready {
+            return Err(ProjectStoreError::NeedsApproval(
+                "created project changed before rollback".into(),
+            ));
+        }
+        std::fs::remove_dir_all(&current.dir).map_err(|e| io(&current.dir, e))
     }
     fn check_revision(
         record: &ProjectRecord,
@@ -663,12 +705,26 @@ impl ProjectStore {
         let record = self.find(id)?;
         let _project = self.project_lock(&record.dir_name)?;
         Self::check_revision(&record, expected)?;
+        // Refuse an unsafe approval store before hiding the visible record.
+        self.approvals
+            .prepare_for_mutation()
+            .map_err(|e| io(&record.dir, e))?;
         // Only rename the exact catalogue entry. Never follow or remove a bound repository/context.
         let tombstone = self
             .projects_dir
             .join(format!(".deleted-{}", uuid::Uuid::new_v4()));
         std::fs::rename(&record.dir, &tombstone).map_err(|e| io(&record.dir, e))?;
-        self.approvals.remove(id).map_err(|e| io(&tombstone, e))?;
+        if let Err(error) = self.approvals.remove(id) {
+            return match std::fs::rename(&tombstone, &record.dir) {
+                Ok(()) => Err(io(&record.dir, error)),
+                Err(restore) => Err(io(
+                    &tombstone,
+                    format!(
+                        "approval cleanup failed: {error}; restoring project failed: {restore}"
+                    ),
+                )),
+            };
+        }
         std::fs::remove_dir_all(&tombstone).map_err(|e| io(&tombstone, e))
     }
 }

@@ -128,6 +128,7 @@ mod tests {
                 primary_repo_id: binding.id,
                 repos: vec![binding],
                 setup_source: SetupSource::PrimaryRepo,
+                default_agent: None,
             })
             .unwrap()
     }

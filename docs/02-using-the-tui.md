@@ -77,7 +77,8 @@ The TUI is composed of three areas:
 Once you have a named [project](#projects), a narrow project strip also appears down the left side.
 
 The single row under the command box shows the working directory (or the
-active worktree) and, pinned to its right edge on every tab, the `squad ●`
+active worktree) in Default tabs. In a named project it shows the project name
+and the last path component of each repository. Pinned to its right edge on every tab, the `squad ●`
 indicator — a circle whose colour is the squad daemon's health (grey not
 running, green healthy, yellow unreachable, blue a task is running, red a
 task's last run failed). See [The squad indicator](12-squad.md#the-squad-indicator).
@@ -633,36 +634,40 @@ awman takes Ctrl+P even while an agent's container window is maximized, so it ne
 
 ### Creating a project
 
-The wizard collects one thing per page. Press **Enter** to move on, **Shift+Tab** to go back, and **Esc** to cancel. Nothing is saved until you create the project on the last page.
+The centered wizard collects one thing per page. Press **Enter** to move on, **Shift+Tab** to go back, and **Esc** to cancel. Nothing is saved until you create the project on the last page.
 
 1. **Name** — up to 64 characters, unique regardless of case. `Default` is reserved.
-2. **Repository / working directory** — an absolute path (`~` is not expanded). It starts as the current tab's directory.
-3. **Slug** — the folder name the repository gets in containers (`/workspace/repos/<slug>`). Use lowercase letters, digits, `-`, `_` and `.`, starting with a letter or digit. Leave it blank to have one suggested.
-4. **Mount scope** — **Left**, **Right** or **Space** switches between:
+2. **Repository / working directory** — an absolute path (`~` is not expanded). It starts as the current tab's directory. When you add another repository, the field starts with the primary repository's parent directory.
+3. **Slug** — the folder name the repository gets in containers (`/workspace/repos/<slug>`). The page shows the selected repository path and starts with a slug suggested from its last path element. You can edit it. Use lowercase letters, digits, `-`, `_` and `.`, starting with a letter or digit.
+4. **Mount scope** — **Up**, **Down** or **Space** switches between:
    - **Directory** (the wizard's starting value): mount exactly the directory you chose. If it is a folder inside a repository, containers get no Git history for it.
    - **GitRoot**: mount the whole Git repository that contains the directory, including its parent folders up to the repository root. The preview shows the path that will be mounted.
 5. **Repositories** — the list so far. **Up** / **Down** select, **a** adds another, **e** edits, **r** removes (one must remain), and **p** makes the selected one the primary.
-6. **Setup** — choose **Use primary repo** or **Create/use project-owned setup**. This one choice covers config, Dockerfiles, images and definitions; see [Choosing the setup source](07-configuration.md#choosing-the-setup-source).
-7. **Preview** — awman checks everything and shows the project folder, the setup origin, each repository's host path and container path, and any missing setup files. Fix reported problems with **Shift+Tab**; **v** checks again, **PgUp** / **PgDn** scroll, and **Enter** creates the project once the check passes. If the primary repository lacks setup files, the preview suggests project-owned setup.
+6. **Setup** — use **Up**, **Down** or **Space** to choose whether config, Dockerfiles, agents and workflows come from the primary repository or the project folder. The choice and the files it covers are shown together; see [Choosing the setup source](07-configuration.md#choosing-the-setup-source). A checkmark marks the chosen option.
+7. **Default agent** (project-owned setup only) — enter the agent to save as `agents.default` in the project's `config.json`, or leave it blank to inherit your global default.
+8. **Preview** — awman checks everything and shows the project folder, the setup origin, the chosen default agent, each repository's host path and container path, and any missing setup files. It also checks every bound repository's config for policies that apply in either setup mode. Fix reported problems with **Shift+Tab**; **v** checks again, **PgUp** / **PgDn** scroll, and **Enter** creates the project once the check passes. If the primary repository lacks setup files, the preview suggests project-owned setup.
 
 awman refuses repositories that overlap: the same directory twice, one inside another, two checkouts or worktrees of the same Git repository, or a submodule checkout. It also refuses any directory that is, contains or sits inside awman's own folders or a credential folder such as `~/.ssh` or `~/.aws` (so you cannot bind your home directory). Bind local directories only; remote URLs are not supported.
 
-After creation the new project is selected:
+After creation the new project is selected and its first tab opens automatically. The success dialog then offers:
 
-- **Enter** opens its first tab, in the primary repository.
-- **a** (project-owned setup only) opens that tab and runs the [Dockerfile refresh agent](07-configuration.md#refreshing-the-dockerfile-with-an-agent). It is optional.
-- **Esc** closes the wizard and leaves the project empty.
+- **Enter** or **Esc** closes the wizard.
+
+With project-owned setup, the dialog explains that you can run `ready --refresh`
+in the project tab to have an agent build `Dockerfile.dev` for the combined repositories.
+
+If the tab cannot open, the dialog keeps the error and **Enter** retries.
 
 Creating a project never moves your existing tabs.
 
 ### The project strip
 
-Once a named project exists, a narrow strip appears on the left. **Default** is always first. Each project is a box with a one- or two-letter label:
+Once a named project exists, a narrow strip appears on the left. Its top centers `awman` beside the tab bar; project squares start beside the execution window. **Default** is always first. Each project is a rounded square with a centered one- or two-letter label:
 
-- `•` and cyan mark the active project.
+- Cyan marks the active project.
 - `!` means a tab in that project is stuck or waiting for an answer, or the project itself cannot be used right now.
 
-Press **Ctrl+P** to select. The highlight (yellow) starts on the active project, and a boxed **+** appears at the bottom of the strip. The status line names the highlighted project, with any problem it has.
+Press **Ctrl+P** to select. The strip expands to show full project names. The yellow highlight starts on the active project, and a full-width **+ New Project** row appears at the bottom. The status line names the highlighted project, with any problem it has. Choosing a project or pressing **Esc** returns the strip to squares.
 
 | Key (while selecting) | Action |
 |---|---|
@@ -679,7 +684,7 @@ The tab bar shows only the selected project's tabs, and **Ctrl+A** / **Ctrl+D** 
 
 **Ctrl+T** in a named project asks where the tab should start: choose the primary repository with **Up** / **Down**, optionally type a subdirectory relative to it, and press **Enter**. The tab gets every repository in the project whichever one you choose. A tab stays in its project; it cannot be moved. In Default, **Ctrl+T** asks for a working directory as usual.
 
-A project with no tabs shows an empty view; press **Enter** or **Ctrl+T** to create one. Closing a project's last tab keeps the project.
+Selecting a project with no tabs opens a tab in its primary repository. Closing a project's last tab keeps the project; selecting it again opens a new tab. An unavailable project stays visible with its reason; press **x** in its empty view to close it from this TUI instance.
 
 awman remembers the selected project for the next time you start it in the same place, but it does not reopen tabs.
 

@@ -34,6 +34,7 @@ fn create(
             repos: repos.iter().map(|p| local(p)).collect(),
             primary: 0,
             setup_source: SetupSource::PrimaryRepo,
+            default_agent: None,
         })
         .unwrap()
         .record

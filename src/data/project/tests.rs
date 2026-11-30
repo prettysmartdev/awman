@@ -39,6 +39,7 @@ fn draft(s: &TestSandbox, name: &str) -> NewProject {
         primary_repo_id: b.id,
         repos: vec![b],
         setup_source: SetupSource::Project,
+        default_agent: None,
     }
 }
 fn authorize(store: &ProjectStore, r: &ProjectRecord) -> ProjectRecord {
@@ -217,6 +218,46 @@ fn round_trip_revisions_approval_and_individual_corruption() {
     assert_eq!(
         std::fs::read_to_string(corrupt.join("config.json")).unwrap(),
         "{oops"
+    );
+    s.finish();
+}
+
+#[cfg(unix)]
+#[test]
+fn failed_delete_keeps_project_visible_without_tombstone() {
+    use std::os::unix::fs::PermissionsExt;
+    let s = sandbox("project::failed_delete_keeps_project_visible_without_tombstone");
+    let env = env(&s);
+    let store = ProjectStore::from_env(&env).unwrap();
+    let record = store.create(draft(&s, "Payments")).unwrap();
+    let approvals = s.awman_home().join("project-approvals.json");
+    std::fs::write(&approvals, "{broken").unwrap();
+    std::fs::set_permissions(&approvals, std::fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(store.delete(record.metadata.id, &record.revision).is_err());
+    assert!(record.dir.join("config.json").is_file());
+    assert!(!std::fs::read_dir(store.projects_dir())
+        .unwrap()
+        .filter_map(Result::ok)
+        .any(|entry| entry.file_name().to_string_lossy().starts_with(".deleted-")));
+    store.discard_unapproved_created(&record).unwrap();
+    assert!(!record.dir.exists());
+    s.finish();
+}
+
+#[cfg(unix)]
+#[test]
+fn private_home_repair_refuses_a_link_without_changing_its_target() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    let s = sandbox("project::private_home_repair_refuses_a_link_without_changing_its_target");
+    let target = s.work().join("target-home");
+    std::fs::create_dir(&target).unwrap();
+    std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let link = s.work().join("linked-home");
+    symlink(&target, &link).unwrap();
+    assert!(crate::data::fs::private_files::ensure_private_owned_home(&link).is_err());
+    assert_eq!(
+        std::fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+        0o755
     );
     s.finish();
 }

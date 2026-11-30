@@ -93,6 +93,7 @@ impl Fixture {
                 primary_repo_id: bindings[0].id,
                 repos: bindings,
                 setup_source: SetupSource::PrimaryRepo,
+                default_agent: None,
             })
             .unwrap();
         // Approval is command-layer authority and not what these tests cover;

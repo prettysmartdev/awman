@@ -141,6 +141,7 @@ impl World {
                     .collect(),
                 primary: 0,
                 setup_source,
+                default_agent: None,
             })
             .unwrap_or_else(|e| panic!("create {name}: {} {}", e.code, e.message))
             .record
