@@ -17,6 +17,7 @@ use crate::engine::agent::AgentRunOptions;
 use crate::engine::container::options::{AutoMode, PlanMode, YoloMode};
 
 mod flags;
+pub(crate) mod project_launch;
 pub use flags::ChatCommandFlags;
 
 #[derive(Debug, Clone, Serialize)]
@@ -51,6 +52,7 @@ pub trait ChatCommandFrontend:
 }
 
 pub struct ChatCommand {
+    admitted_project: Option<Box<crate::command::worker::project::AdmittedProjectJob>>,
     profile_request: super::launch_policy::settings_profile::ProfileRequest,
     flags: ChatCommandFlags,
     engines: Engines,
@@ -64,6 +66,7 @@ pub struct ChatCommand {
 impl ChatCommand {
     pub fn new(flags: ChatCommandFlags, engines: Engines, session: Session) -> Self {
         Self {
+            admitted_project: None,
             cancel: Default::default(),
             profile_request: Default::default(),
             flags,
@@ -96,6 +99,16 @@ impl ChatCommand {
 
     pub fn with_cancellation(mut self, cancel: tokio_util::sync::CancellationToken) -> Self {
         self.cancel = cancel;
+        self
+    }
+
+    /// Consume the target admission so its leases span queue wait and execution.
+    pub fn with_admitted_project(
+        mut self,
+        admitted: crate::command::worker::project::AdmittedProjectJob,
+    ) -> Self {
+        self.session = admitted.session.clone();
+        self.admitted_project = Some(Box::new(admitted));
         self
     }
 
@@ -156,8 +169,38 @@ impl Command for ChatCommand {
             return Err(e);
         }
 
+        if session.project_membership().is_some()
+            && !self.engines.runtime.capabilities().project_workspace()
+        {
+            return Err(CommandError::ProjectRuntimeUnsupported {
+                runtime: self.engines.runtime.display_name().into(),
+            });
+        }
         let invoker = session;
-        let worktree = if let Some(target) = &self.flags.session_worktree {
+        if self.admitted_project.is_some() && self.flags.session_worktree.is_some() {
+            return Err(CommandError::Other(
+                "project job worktrees must be prepared before target admission".into(),
+            ));
+        }
+        let project_checkouts = match (&self.flags.session_worktree, invoker.project_membership()) {
+            (Some(target), Some(_)) => {
+                super::session_worktree::prepare_project_session_worktrees(
+                    target,
+                    &invoker,
+                    self.engines.git_engine.clone(),
+                    uuid::Uuid::new_v4(),
+                    frontend.as_mut(),
+                )
+                .await?
+            }
+            _ => Vec::new(),
+        };
+        let worktree = if let Some(target) = self
+            .flags
+            .session_worktree
+            .as_ref()
+            .filter(|_| invoker.project_membership().is_none())
+        {
             let resolved = resolve_session_worktree(
                 target,
                 &invoker,
@@ -239,7 +282,7 @@ impl Command for ChatCommand {
                 },
                 &self.engines.agent_engine,
             );
-            let agent_policy = match agent_policy {
+            let mut agent_policy = match agent_policy {
                 Ok(outcome) => outcome,
                 Err(e) => {
                     frontend.write_message(UserMessage {
@@ -252,7 +295,11 @@ impl Command for ChatCommand {
             for notice in &agent_policy.notices {
                 frontend.write_message(notice.clone());
             }
-            let workspace_access = agent_policy.policy.workspace_access;
+            let workspace_access = project_launch::access_for(
+                &session, self.flags.plan, agent_policy.policy.workspace_access,
+            );
+            agent_policy.policy.workspace_access = workspace_access;
+            super::workspace_access::preflight_workspace_access(workspace_access, self.flags.allow_docker, self.engines.runtime.as_ref())?;
             let launch_engine = super::workspace_access::agent_engine_for(
                 workspace_access,
                 &self.engines.agent_engine,
@@ -267,7 +314,7 @@ impl Command for ChatCommand {
                 text: format!("chat: using agent '{}'", agent.as_str()),
             });
 
-            if worktree.is_none() {
+            if worktree.is_none() && session.project_membership().is_none() {
                 // 1b. Confirm mount scope when cwd differs from git root.
                 let cwd = session.working_dir().to_path_buf();
                 let _mount_path =
@@ -298,10 +345,36 @@ impl Command for ChatCommand {
                 .effective_config()
                 .collected_overlays(cli_typed, None, None)?;
 
+            LaunchPolicy::for_session(&session).require_context_scopes(&collected.context_overlays)?;
+            let workspace_plan = if let Some(admitted) = &self.admitted_project {
+                crate::command::project::launch_plan::reverify_launch_plan(admitted.snapshot.plan(), self.engines.runtime.as_ref(), &self.engines.git_engine)?;
+                if admitted.snapshot.plan().access() != workspace_access {
+                    return Err(CommandError::Other("project job access differs from the admitted invocation".into()));
+                }
+                Some(std::sync::Arc::new(admitted.snapshot.plan().clone()))
+            } else { crate::command::project::launch_plan::resolve_launch_plan(
+                &session, self.engines.runtime.as_ref(), &self.engines.git_engine,
+                crate::command::project::launch_plan::LaunchPlanRequest {
+                    access: workspace_access, agent: Some(&agent),
+                    other_guest_paths: collected.directories.iter().map(|d| std::path::PathBuf::from(&d.container)).collect(),
+                    checkouts: &project_checkouts,
+                },
+            )? };
+            let launch_mode = if launch_decision == LaunchModeDecision::Acp {
+                crate::data::config::LaunchMode::Acp
+            } else { crate::data::config::LaunchMode::Stdio };
+            if let Some(plan) = &workspace_plan {
+                crate::command::project::launch_plan::preflight_project_agent(
+                    plan, &launch_engine, &session, &agent, launch_mode,
+                )?;
+            }
+            let _project_leases = project_launch::leases(&session, workspace_plan.as_deref())?;
+            let (acp_cwd, acp_dirs) = project_launch::acp_paths(workspace_plan.as_ref(), &agent)?;
+
             // Emit deprecation warnings for legacy config fields.
             LaunchPolicy::for_session(&session).warn_config(frontend.as_mut());
 
-            let profile_run=AgentRunOptions {non_interactive:self.flags.non_interactive,model:self.flags.model.clone(),agent_flags:self.flags.agent_flags.clone(),launch_mode:if launch_decision==LaunchModeDecision::Acp {crate::data::config::agents::LaunchMode::Acp}else{crate::data::config::agents::LaunchMode::Stdio},..Default::default()};
+            let profile_run=AgentRunOptions {workspace_plan:workspace_plan.clone(),non_interactive:self.flags.non_interactive,model:self.flags.model.clone(),agent_flags:self.flags.agent_flags.clone(),launch_mode:if launch_decision==LaunchModeDecision::Acp {crate::data::config::agents::LaunchMode::Acp}else{crate::data::config::agents::LaunchMode::Stdio},..Default::default()};
             let definition=launch_engine.resolve_definition(&session,&agent)?;
             if self.flags.automation.is_some() {
                 crate::command::automation::launch::require_adapter(&["chat"], &definition)?;
@@ -384,9 +457,13 @@ impl Command for ChatCommand {
             };
 
             // 5. Resolve context overlays.
-            let (context_overlays, system_prompt) = LaunchPolicy::for_session(&session)
-                .with_git(&self.engines.git_engine)
-                .resolve_context_overlays(
+            let context_policy = LaunchPolicy::for_session(&session)
+                .with_git(&self.engines.git_engine).with_workspace_access(workspace_access);
+            let context_policy = match &self.admitted_project {
+                Some(job) => context_policy.with_context_identities(job.contexts.clone()),
+                None => context_policy,
+            };
+            let (context_overlays, system_prompt) = context_policy.resolve_context_overlays(
                     &collected.context_overlays,
                     &agent,
                     None,
@@ -395,16 +472,18 @@ impl Command for ChatCommand {
                 )?;
 
             // The read-only section goes last (WI 0070).
-            let system_prompt = super::workspace_access::system_prompt_for(
+            let system_prompt = super::workspace_access::system_prompt_for_plan(
                 workspace_access,
                 system_prompt,
                 false,
                 &context_overlays,
+                workspace_plan.as_deref(),
             );
 
             // 6. Build the run options from flags + credentials. yolo/auto
             //    are the resolved values: --plan suppresses inherited ones.
             let mut run_opts = AgentRunOptions {
+                workspace_plan: workspace_plan.clone(),
                 structured_output: profile.is_some(),
                 native_session: self.profile_request.agent_session.clone(),
                 profile_state: profile.as_ref().map(super::launch_policy::settings_profile::ProfileSession::run_state),
@@ -594,7 +673,7 @@ impl Command for ChatCommand {
                 )
                 .with_agent_name(agent.as_str());
                 if let Err(e) = acp
-                    .initialize("/workspace", agent_policy.acp_mode_id.as_deref())
+                    .initialize_with_dirs(&acp_cwd, &acp_dirs, agent_policy.acp_mode_id.as_deref())
                     .await
                 {
                     // Reap the launched container before returning so it is not left
@@ -734,6 +813,9 @@ pub(crate) async fn ensure_agent_setup(
     agent: &AgentName,
     frontend: &mut Box<dyn ChatCommandFrontend>,
 ) -> Result<(), CommandError> {
+    if project_launch::ensure_owned_images(agent_engine, session, agent, frontend.as_mut()).await? {
+        return Ok(());
+    }
     let mut adapter =
         crate::command::commands::agent_setup::AgentFrontendAdapter::new(frontend.as_mut());
     agent_engine

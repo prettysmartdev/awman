@@ -308,7 +308,9 @@ pub fn ensure_agent_trusted(
         TrustStatus::Pending => {}
     }
     let mut review = AgentTrustReview::from_definition(env, def);
-    let paths = crate::data::RepoDockerfilePaths::new(session.git_root());
+    let paths = crate::data::RepoDockerfilePaths::new(
+        crate::engine::image_prep::image_setup_root(session).path(),
+    );
     review
         .notices
         .extend(untrusted.existing_dockerfile_notice(&paths));

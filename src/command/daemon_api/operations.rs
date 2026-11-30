@@ -61,6 +61,14 @@ pub enum Operation {
     EngineLaunchContextsCreate,
     EngineLaunchContextsRefresh,
     EngineLaunchContextsDelete,
+    // WI 0045 projects.
+    EngineProjectsList,
+    EngineProjectsValidate,
+    EngineProjectsCreate,
+    EngineProjectsGet,
+    EngineProjectsEdit,
+    EngineProjectsApprove,
+    EngineProjectsDelete,
 
     CoreHealth,
     CoreFeaturesPatch,
@@ -161,7 +169,14 @@ impl Operation {
             | Self::EngineLaunchContextsList
             | Self::EngineLaunchContextsCreate
             | Self::EngineLaunchContextsRefresh
-            | Self::EngineLaunchContextsDelete => Feature::Engine,
+            | Self::EngineLaunchContextsDelete
+            | Self::EngineProjectsList
+            | Self::EngineProjectsValidate
+            | Self::EngineProjectsCreate
+            | Self::EngineProjectsGet
+            | Self::EngineProjectsEdit
+            | Self::EngineProjectsApprove
+            | Self::EngineProjectsDelete => Feature::Engine,
             Self::CoreHealth
             | Self::CoreFeaturesPatch
             | Self::CoreKeysList
@@ -259,6 +274,13 @@ impl Operation {
             Self::EngineLaunchContextsCreate => "engine.launch_contexts.create",
             Self::EngineLaunchContextsRefresh => "engine.launch_contexts.refresh",
             Self::EngineLaunchContextsDelete => "engine.launch_contexts.delete",
+            Self::EngineProjectsList => "engine.projects.list",
+            Self::EngineProjectsValidate => "engine.projects.validate",
+            Self::EngineProjectsCreate => "engine.projects.create",
+            Self::EngineProjectsGet => "engine.projects.get",
+            Self::EngineProjectsEdit => "engine.projects.edit",
+            Self::EngineProjectsApprove => "engine.projects.approve",
+            Self::EngineProjectsDelete => "engine.projects.delete",
 
             Self::CoreHealth => "core.health",
             Self::CoreFeaturesPatch => "core.features.patch",
@@ -340,6 +362,7 @@ impl Operation {
                 | Self::WorkerQueueClaim
                 | Self::SquadTasksCreate
                 | Self::SquadRunsCreate
+                | Self::EngineProjectsCreate
         )
     }
 }
@@ -364,6 +387,8 @@ impl Operation {
             Self::EngineLaunchContextsCreate
                 | Self::EngineLaunchContextsRefresh
                 | Self::EngineLaunchContextsDelete
+                | Self::EngineProjectsApprove
+                | Self::EngineProjectsDelete
                 | Self::CoreConfigGet
                 | Self::CoreConfigReload
                 | Self::CoreShutdown

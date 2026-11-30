@@ -157,7 +157,6 @@ impl AgentImagePreparer {
         let policy = request.policy;
         let git_root_buf = self.context.git_root.clone();
         let git_root = git_root_buf.as_path();
-        use crate::data::image_tags::project_image_tag;
         use crate::data::message::{MessageLevel, UserMessage};
         use crate::data::repo_dockerfile_paths::RepoDockerfilePaths;
         use crate::engine::oci::SourceImage;
@@ -192,7 +191,7 @@ impl AgentImagePreparer {
             .clone()
             .expect("local builder has a store");
         let agent_ref = AgentImagePreparer::normalize_build_reference(&resolved.reference);
-        let project_tag = project_image_tag(git_root);
+        let project_tag = self.project_tag();
         let project_ref = AgentImagePreparer::normalize_build_reference(&project_tag);
         let key = PendingBuildKey {
             store: store.clone(),
@@ -404,6 +403,8 @@ impl AgentImagePreparer {
                     build_args: Vec::new(),
                     no_cache: policy.no_cache(),
                     cancel: Default::default(),
+                    setup_root: self.setup_root.clone(),
+                    staged_recipe: None,
                 };
                 self.last_installed_inputs = match &parent {
                     ImageFreshness::Fresh(image)
@@ -518,6 +519,8 @@ impl AgentImagePreparer {
             build_args: Vec::new(),
             no_cache: policy.no_cache(),
             cancel: Default::default(),
+            setup_root: self.setup_root.clone(),
+            staged_recipe: None,
         };
         let receipt = self
             .build_source(request, resolved.docker_endpoint.as_ref(), frontend)

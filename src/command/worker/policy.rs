@@ -147,6 +147,11 @@ fn review_workflow_overlays(
                                 .into(),
                         )
                     }
+                    TypedOverlay::Context(spec)
+                        if spec.scope == crate::data::config::overlays::ContextScope::Project =>
+                    {
+                        return Err("project_lease_unsupported: context(project) requires an admitted named project".into());
+                    }
                     _ => {}
                 }
             }

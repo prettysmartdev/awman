@@ -181,6 +181,8 @@ pub(crate) struct DynamicExecution {
     /// generated workflow in `execute_generated_workflow`.
     prerequisites: Box<crate::command::commands::workflow_prerequisites::PreparedPrerequisites>,
     frontend: SharedWorkflowFrontend,
+    /// Named projects: the invocation plan the leader already ran with.
+    project: Option<ProjectRun>,
 }
 
 /// Copy the leader's generated `workflow.toml` to its stable per-work-item path
@@ -313,6 +315,40 @@ impl ExecWorkflowCommand {
 
         // ── Worktree prepare BEFORE launching the leader (WI-0092 §5). ──────
         let remote_clone = base_session.session_type().is_remote();
+        // Named projects (WI 0045 §12.2): every writable Git binding gets its
+        // own worktree; a plain-directory binding is refused before any is
+        // created. `--dynamic` implies a writable `--worktree` run.
+        let named_project = base_session.project_membership().is_some();
+        if named_project && remote_clone {
+            return Err(CommandError::ProjectRemoteMissing {
+                reason: "named-project workflows run on the daemon that owns the project bindings"
+                    .into(),
+            });
+        }
+        let plan_access = project_plan_access(
+            crate::command::commands::workspace_access::effective_access(
+                self.workspace_access,
+                &self.engines.agent_engine,
+            ),
+            effective_flags.plan,
+        );
+        let mut project_worktrees = if named_project && !self.flags.prerequisites.check_only {
+            let pin = base_session
+                .project()
+                .ok_or(CommandError::ProjectPlanMissing)?;
+            Some(
+                crate::command::commands::worktree_lifecycle::ProjectWorktreeSet::plan(
+                    Arc::clone(&self.engines.git_engine),
+                    pin,
+                    uuid::Uuid::new_v4(),
+                    &WorktreeLifecycle::name_for(Some(&item), Path::new("dynamic"))
+                        .in_project(&pin.dir_name),
+                    plan_access,
+                )?,
+            )
+        } else {
+            None
+        };
         let lifecycle = if self.flags.prerequisites.check_only {
             None
         } else if remote_clone {
@@ -322,6 +358,8 @@ impl ExecWorkflowCommand {
                     .into(),
             });
             None
+        } else if let Some(set) = &project_worktrees {
+            set.primary_lifecycle()
         } else {
             let git_root = base_session.git_root().to_path_buf();
             Some(WorktreeLifecycle::open(
@@ -374,8 +412,24 @@ impl ExecWorkflowCommand {
 
         // Scope is fixed before preparation: a resume has a concrete workflow;
         // a fresh dynamic run includes the leader and every agent offered to it.
-        let paths = crate::data::RepoDockerfilePaths::new(&git_root_for_scope);
+        // Agent Dockerfiles come from the selected setup source (the primary
+        // repository, or the project folder in project-owned mode).
+        let paths = match base_session.project() {
+            Some(pin) => crate::data::RepoDockerfilePaths::new(pin.setup_root.path()),
+            None => crate::data::RepoDockerfilePaths::new(&git_root_for_scope),
+        };
+        let offered_agents: Vec<String>;
         let (preflight, leader_plan) = if let Some(plan) = &resume_plan {
+            preflight_project_workflow(&plan.workflow, &base_session, &[])?;
+            offered_agents = workflow_launch_agents(
+                &plan.workflow,
+                &base_session,
+                &effective_flags,
+                &HashMap::new(),
+            )
+            .into_iter()
+            .map(|(agent, _)| agent)
+            .collect();
             validate_workflow_agent_dockerfiles(&plan.workflow, &base_session, &paths)
                 .map_err(CommandError::Other)?;
             frontend.with(|f| {
@@ -420,6 +474,7 @@ impl ExecWorkflowCommand {
                 });
             }
             agents.push(leader_agent.as_str().to_owned());
+            offered_agents = agents.clone();
             let preflight =
                 crate::command::commands::workflow_prerequisites::WorkflowPreflightPlan::dynamic(
                     agents,
@@ -466,13 +521,23 @@ impl ExecWorkflowCommand {
                     self.flags.on_existing_worktree,
                     resume_plan.is_some(),
                 );
+                let primary_existed = lifecycle.worktree_path().exists();
                 let (lifecycle, worktree_path) =
                     frontend.prepare_worktree(lifecycle, choice).await?;
-                let worktree_git_mount = worktree_git_overlay(
-                    &self.engines.git_engine,
-                    lifecycle.git_root(),
-                    &worktree_path,
-                )?;
+                if let Some(set) = project_worktrees.as_mut() {
+                    frontend.with(|frontend| {
+                        set.after_primary(worktree_path.clone(), !primary_existed, frontend)
+                    })?;
+                }
+                let worktree_git_mount = if named_project {
+                    None
+                } else {
+                    worktree_git_overlay(
+                        &self.engines.git_engine,
+                        lifecycle.git_root(),
+                        &worktree_path,
+                    )?
+                };
                 (
                     Some(lifecycle),
                     worktree_path.clone(),
@@ -486,6 +551,54 @@ impl ExecWorkflowCommand {
                 (None, git_root_for_scope.clone(), None, None)
             }
         };
+        // One immutable plan for the leader, its repairs, every generated step,
+        // retry and remediation agent (§12.1).
+        let project_launch_agents: Vec<_> = offered_agents
+            .iter()
+            .map(|agent| {
+                (
+                    agent.clone(),
+                    crate::data::config::agents::LaunchMode::Stdio,
+                )
+            })
+            .collect();
+        // Held for the whole run (M3/F06); see the static runner.
+        let (project_plan, project_leases) = match resolve_workflow_plan(
+            &self.engines,
+            &base_session,
+            plan_access,
+            project_worktrees
+                .as_ref()
+                .map_or(&[][..], |set| set.checkouts()),
+            &project_launch_agents,
+        )
+        .and_then(|plan| {
+            let leases = crate::command::commands::chat::project_launch::leases(
+                &base_session,
+                plan.as_deref(),
+            )?;
+            let contexts = match &plan {
+                Some(_) => ProjectRun::context_identities(&base_session, &self.engines)?,
+                None => Default::default(),
+            };
+            Ok((plan, (leases, contexts)))
+        }) {
+            Ok(admitted) => admitted,
+            Err(e) => {
+                if let Some(set) = &project_worktrees {
+                    frontend.with(|frontend| {
+                        set.rollback(set.checkouts(), frontend);
+                    });
+                }
+                return Err(e);
+            }
+        };
+        let project_run = project_plan.as_ref().map(|plan| ProjectRun {
+            plan: Arc::clone(plan),
+            worktrees: project_worktrees.take(),
+            _leases: project_leases.0,
+            contexts: project_leases.1,
+        });
         // Pin the linked-worktree metadata before the leader can edit `.git`.
         prerequisites.flow.set_worktree(worktree_path.clone());
         let mount_path = run_root.clone();
@@ -548,6 +661,7 @@ impl ExecWorkflowCommand {
                     skip_state_resume_prompt: true,
                     prerequisites,
                     frontend,
+                    project: project_run,
                 })
                 .await?;
             // A resumed run that finishes clean is as done as a fresh one.
@@ -564,7 +678,15 @@ impl ExecWorkflowCommand {
         let (dynamic, leader_agent, leader_model, agents_section) =
             leader_plan.expect("fresh dynamic run has a prepared leader");
 
-        let leader_work_item_path = &prepared_input.container_path;
+        // In a named project a local work item is read at its binding's
+        // stable slug path, not the Default `/workspace` mount.
+        let leader_work_item_path = &match (&project_plan, &item.origin) {
+            (Some(plan), crate::command::work_item::WorkItemOrigin::Local { path }) => {
+                project_guest_path(plan, path)
+                    .unwrap_or_else(|| prepared_input.container_path.clone())
+            }
+            _ => prepared_input.container_path.clone(),
+        };
 
         // ── Resolve the context(workflow) overlay for the leader. ───────────
         // Allocate the run identity before planning so the leader, repairs,
@@ -582,20 +704,40 @@ impl ExecWorkflowCommand {
             work_item_number: work_item_context.number,
             work_item_title: Some(work_item_context.title.clone()),
         };
-        let (leader_context_overlays, leader_system_prompt) =
-            LaunchPolicy::for_session(&leader_session)
-                .with_git(&self.engines.git_engine)
-                .resolve_context_overlays(
-                    &[crate::command::commands::ContextOverlaySpec {
-                        key: None,
-                        scope: crate::data::config::overlays::ContextScope::Workflow,
-                        permission: crate::data::config::overlays::OverlayPermission::ReadWrite,
-                    }],
-                    &leader_agent,
-                    Some(invocation_id),
-                    Some(&leader_step_info),
-                    frontend.lock().unwrap().as_mut(),
-                )?;
+        // The leader always gets context(workflow); in a named project it
+        // also gets the configured project/repo contexts the steps will see.
+        let mut leader_context_specs = vec![crate::command::commands::ContextOverlaySpec {
+            key: None,
+            scope: crate::data::config::overlays::ContextScope::Workflow,
+            permission: crate::data::config::overlays::OverlayPermission::ReadWrite,
+        }];
+        if project_plan.is_some() {
+            let configured = leader_session
+                .effective_config()
+                .collected_overlays(Vec::new(), None, None)?
+                .context_overlays;
+            leader_context_specs.extend(configured.into_iter().filter(|spec| {
+                spec.scope != crate::data::config::overlays::ContextScope::Workflow
+            }));
+        }
+        let leader_policy =
+            LaunchPolicy::for_session(&leader_session).with_git(&self.engines.git_engine);
+        let leader_policy = match &project_plan {
+            Some(plan) => leader_policy.with_workspace_access(plan.access()),
+            None => leader_policy,
+        };
+        let leader_policy = match &project_run {
+            Some(run) => leader_policy.with_context_identities(run.contexts.clone()),
+            None => leader_policy,
+        };
+        let (leader_context_overlays, leader_system_prompt) = leader_policy
+            .resolve_context_overlays(
+                &leader_context_specs,
+                &leader_agent,
+                Some(invocation_id),
+                Some(&leader_step_info),
+                frontend.lock().unwrap().as_mut(),
+            )?;
         let context_dir = leader_context_overlays
             .iter()
             .find(|o| matches!(o.scope, crate::engine::overlay::ContextScope::Workflow))
@@ -688,6 +830,7 @@ impl ExecWorkflowCommand {
                     &label,
                     &mut engine_rx,
                     leader_grant_env.clone(),
+                    project_plan.as_ref(),
                 )
                 .await?;
             match drive {
@@ -812,6 +955,7 @@ impl ExecWorkflowCommand {
                 skip_state_resume_prompt: true,
                 prerequisites,
                 frontend: shared,
+                project: project_run,
             })
             .await?;
 
@@ -941,6 +1085,18 @@ impl ExecWorkflowCommand {
         if let Some(root) = &self.workflow_state_root {
             return root.clone();
         }
+        // A named project keeps workflow state private to the project and
+        // out of the bound repositories (F04). The same derivation is used by
+        // `execute_prepared_with_outputs`, so both agree on the file.
+        if let Some(pin) = self.session.project() {
+            if let Ok(root) = crate::data::workflow_state_store::project_state_root(
+                self.session.env(),
+                pin,
+                session_root,
+            ) {
+                return root;
+            }
+        }
         session_root.to_path_buf()
     }
 
@@ -969,7 +1125,11 @@ impl ExecWorkflowCommand {
             skip_state_resume_prompt,
             prerequisites,
             frontend,
+            project,
         } = exec;
+        // Generated steps may only select bound repositories; context scopes
+        // of every generated overlay list are checked before step one.
+        preflight_project_workflow(&workflow, &base_session, &[])?;
 
         // Generation may only narrow the reviewed startup scope.
         let mut prerequisites = prerequisites;
@@ -1024,6 +1184,7 @@ impl ExecWorkflowCommand {
             launch_modes,
             skip_state_resume_prompt,
             prerequisites,
+            project,
         };
         execute_prepared_with_outputs(
             &effective_flags,
@@ -1086,6 +1247,7 @@ impl ExecWorkflowCommand {
         label: &str,
         engine_rx: &mut tokio::sync::mpsc::UnboundedReceiver<EngineRequest>,
         grant_env: Vec<(String, String)>,
+        project_plan: Option<&Arc<crate::data::project::ResolvedProjectWorkspace>>,
     ) -> Result<LeaderDriveOutcome, CommandError> {
         use crate::engine::agent_runtime::execution::{StuckEvent, KILLED_EXIT_CODE};
 
@@ -1141,10 +1303,14 @@ impl ExecWorkflowCommand {
             allow_docker: self.flags.allow_docker,
             non_interactive: self.flags.non_interactive,
             structured_output: self.output_dir.is_some(),
-            image_tag_override: Some(crate::data::image_tags::agent_image_tag(
-                image_git_root,
-                agent.as_str(),
-            )),
+            image_tag_override: Some(if session.project().is_some() {
+                session.agent_image_tag(agent.as_str())
+            } else {
+                crate::data::image_tags::agent_image_tag(image_git_root, agent.as_str())
+            }),
+            // The leader mounts the same plan, at the primary cwd, as every
+            // generated step; its project prompt section is built from it.
+            workspace_plan: project_plan.cloned(),
             command_mounts,
             system_prompt,
             context_overlays,

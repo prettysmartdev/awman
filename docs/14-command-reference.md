@@ -230,6 +230,7 @@ Runs without a working agent runtime — reachable even when the configured runt
 | Flag | Kind | Default | Implies | Conflicts | Frontends | Help |
 |---|---|---|---|---|---|---|
 | `--json` | bool | false | — | — | CLI, TUI, API | Print the result as JSON. |
+| `--project` | string (optional) | — | — | — | CLI, TUI, API | Use the named project's configuration. |
 
 ### `awman config show`
 
@@ -242,6 +243,7 @@ Runs without a working agent runtime — reachable even when the configured runt
 | Flag | Kind | Default | Implies | Conflicts | Frontends | Help |
 |---|---|---|---|---|---|---|
 | `--json` | bool | false | — | — | CLI, TUI, API | Print the result as JSON. |
+| `--project` | string (optional) | — | — | — | CLI, TUI, API | Use the named project's configuration. |
 
 ### `awman config get`
 
@@ -258,6 +260,7 @@ Runs without a working agent runtime — reachable even when the configured runt
 | Flag | Kind | Default | Implies | Conflicts | Frontends | Help |
 |---|---|---|---|---|---|---|
 | `--json` | bool | false | — | — | CLI, TUI, API | Print the result as JSON. |
+| `--project` | string (optional) | — | — | — | CLI, TUI, API | Use the named project's configuration. |
 
 ### `awman config set`
 
@@ -276,9 +279,10 @@ Runs without a working agent runtime — reachable even when the configured runt
 
 | Flag | Kind | Default | Implies | Conflicts | Frontends | Help |
 |---|---|---|---|---|---|---|
-| `--global` | bool | false | — | `--repo`, `--task` | CLI, TUI, API | Write the global config file. |
-| `--repo` | bool | false | — | `--global`, `--task` | CLI, TUI, API | Write this repository's config file (.awman/config.json). |
-| `--task` | string (optional) | — | — | `--global`, `--repo` | CLI, TUI, API | Write the config file of the named squad task (task-scope keys only). |
+| `--project` | string (optional) | — | — | — | CLI, TUI, API | Use the named project's configuration. |
+| `--global` | bool | false | — | `--repo`, `--task`, `--project` | CLI, TUI, API | Write the global config file. |
+| `--repo` | bool | false | — | `--global`, `--task`, `--project` | CLI, TUI, API | Write this repository's config file (.awman/config.json). |
+| `--task` | string (optional) | — | — | `--global`, `--repo`, `--project` | CLI, TUI, API | Write the config file of the named squad task (task-scope keys only). |
 
 ### `awman config unset`
 
@@ -294,9 +298,10 @@ Runs without a working agent runtime — reachable even when the configured runt
 
 | Flag | Kind | Default | Implies | Conflicts | Frontends | Help |
 |---|---|---|---|---|---|---|
-| `--global` | bool | false | — | `--repo`, `--task` | CLI, TUI, API | Write the global config file. |
-| `--repo` | bool | false | — | `--global`, `--task` | CLI, TUI, API | Write this repository's config file (.awman/config.json). |
-| `--task` | string (optional) | — | — | `--global`, `--repo` | CLI, TUI, API | Write the config file of the named squad task (task-scope keys only). |
+| `--project` | string (optional) | — | — | — | CLI, TUI, API | Use the named project's configuration. |
+| `--global` | bool | false | — | `--repo`, `--task`, `--project` | CLI, TUI, API | Write the global config file. |
+| `--repo` | bool | false | — | `--global`, `--task`, `--project` | CLI, TUI, API | Write this repository's config file (.awman/config.json). |
+| `--task` | string (optional) | — | — | `--global`, `--repo`, `--project` | CLI, TUI, API | Write the config file of the named squad task (task-scope keys only). |
 
 ---
 
@@ -1022,6 +1027,27 @@ Runs without a working agent runtime — reachable even when the configured runt
 |---|---|---|---|---|---|---|
 | `--server` | string | — | — | — | CLI | Limit the picker to this linked work server. |
 | `--json` | bool | false | — | — | CLI | Print the completed command result as JSON and disable prompts. |
+
+---
+
+## `awman project`
+
+Manage named projects.
+
+Available via: CLI, TUI
+
+### `awman project setup`
+
+Prepare the current project's own setup and images. Run it in a tab of a project that uses project-owned setup.
+
+Available via: CLI, TUI, API
+
+| Flag | Kind | Default | Implies | Conflicts | Frontends | Help |
+|---|---|---|---|---|---|---|
+| `--audit` | bool | false | — | `--no-audit` | CLI, TUI, API | Run the Dockerfile refresh agent over every bound repository, then rebuild the project images. |
+| `--no-audit` | bool | false | — | `--audit` | CLI, TUI, API | Do not run the Dockerfile refresh agent, and do not ask. |
+| `--build` | bool | false | — | — | CLI, TUI, API | Build the project base and agent images from the project folder. |
+| `--agent` | string | — | — | — | CLI, TUI, API | Agent to prepare and to run the refresh with; defaults to the configured agent. |
 
 ---
 

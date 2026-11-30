@@ -933,7 +933,7 @@ const ROOT: CommandSpec = CommandSpec {
     ],
     subcommands: &[
         &ATTACH, &INIT, &READY, &CHAT, &AGENTS, &CONFIG, &EXEC, &DAEMON, &SQUAD, &REMOTE, &NEW,
-        &EDIT, &CLEAN, &VIEW, &LINK, &QUEUE,
+        &EDIT, &CLEAN, &VIEW, &LINK, &QUEUE, &PROJECT,
     ],
 };
 
@@ -1051,6 +1051,7 @@ mod exec;
 mod new;
 mod pending;
 pub use pending::{PendingOption, PENDING_OPTIONS};
+mod project;
 mod remote;
 mod shared_flags;
 pub use shared_flags::SessionWorktreeTarget;
@@ -1068,6 +1069,7 @@ use edit::*;
 use exec::*;
 use link::*;
 use new::*;
+use project::*;
 use queue::*;
 use remote::*;
 use shared_flags::*;

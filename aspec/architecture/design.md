@@ -47,7 +47,8 @@ Users select agent binary versions through agent Dockerfiles and installation te
 ```
 
 ### Layer 0: Data (`src/data/`)
-- Configuration (repo and global config)
+- Configuration (global, project and repo config)
+- Project identity, bindings, store, pins and the resolved project workspace (`src/data/project/`)
 - Session and workflow state
 - File I/O and database access
 - Environment variable handling
@@ -155,7 +156,9 @@ Output to user
 
 All agent code execution occurs inside an isolated container or microVM managed by the `ContainerRuntime` (Layer 1). The host is never directly exposed to untrusted code. The builtin backend uses a Linux microVM; selecting it does not run agent code on the host. It is selected with `runtime.kind: "builtin"` and released experimentally for macOS on Apple Silicon and Linux x86_64 GNU with KVM (`RELEASED_TARGETS` in `engine::container::builtin`). Linux ARM64 remains gated on separate native acceptance. Linux x86_64 uses private-memory boot so the process-owned kernel callback allocation cannot become shared writable guest RAM.
 
-- **Mount scope validation**: Git root, current working directory, or abort
+- **Mount scope validation**: Git root, current working directory, or abort. A named project mounts
+  each of its individually authorized repository roots; a parent directory is never mounted to
+  cover several of them (see [Projects](#projects-wi-0045) and [`security.md`](./security.md)).
 - **Auth isolation**: API keys stored in secure hashing, env vars injected at container startup only
 - **TLS enforcement**: Self-signed certificates with stable fingerprints
 
@@ -299,7 +302,8 @@ decided on.
 `Session` is the core orchestration type that captures:
 - Working directory and Git repository context
 - Agent configuration and available agents
-- Merged configuration (repo, global, environment, flags)
+- Merged configuration (global, project, repo, task, environment, flags)
+- Project membership and the invocation's project pin (absent for the Default project)
 - Current `SessionState` (ongoing command execution, workflow state, errors)
 
 The CLI is a single-session frontend (one session per invocation). The TUI and API frontends manage multiple sessions concurrently via `SessionManager`.
@@ -400,6 +404,180 @@ daemon-owned PTY reachable only by the local owner (see `aspec/uxui/cli.md`). Th
 terminal's lifetime belongs to the execution, not to the HTTP request or any viewer.
 Credential-update controller operations and replacement drivers are not part of the
 advertised surface until native consumption is evidenced.
+
+## Projects (WI 0045)
+
+**Revised after adversarial review.**
+
+Named-project execution has two immutable levels: one admitted invocation snapshot and a validated
+per-container launch view. The snapshot contains the authorized binding identities, frozen ordinary
+configuration/provenance, setup and context identities, trusted workflow/agent definition bytes and
+immutable runtime image IDs for all allowed step/leader/remediation agents. It is sealed after all
+worktrees/images are prepared and persisted with versioned checkpoints/cleanup records at
+`<data home>/project-runs/<project-id>/<invocation-id>/`, outside every runtime mount. Secret values
+are reacquired through pinned grant/provider identities, not serialized into snapshots. Missing
+snapshot/image or changed filesystem identity fails recovery; mutable tags and live setup definitions
+are never re-resolved for retries. Current security restrictions may revoke/narrow execution.
+
+Generated workflow definitions remain in the selected setup tree; authoritative named-project run
+state does not. Separate invocation IDs prevent concurrent runs of the same workflow/work item from
+overwriting state or sharing writable isolated checkouts. Session worktree selectors also isolate
+every writable Git binding; only the primary branch/PR is chosen by that selector. Setup and teardown
+entries support the same explicit bound-repo selector as agent steps, with per-repo grants; automatic
+publishing stays primary-only. Writable plain directories refuse isolated runs before allocation.
+
+The per-container view derives effective access, actual cwd (including step overrides), all required
+full repo directories and the selected agent's setup paths from that snapshot. Mounts, system prompt,
+ACP and phase containers consume that same view. Membership without a pin, or a mismatched project/run
+plan, is an error. Runtime support includes foreground/background phases and immutable image launch;
+arbitrary-mount capability alone is not evidence. SBX project launches and WSP project leases fail
+explicitly before allocation. Default retains existing workspace, native-plan and context behavior.
+
+Queue admission stores a target-owned snapshot token, not a recipe to reread project config at start.
+Remote tokens include target revision, metadata/binding digest, primary/subdir and setup source; the
+executing daemon validates them and uses its own roots and authorization. No UI selection participates.
+
+Resource family selection and path provenance are separate: project-mode defaults and relative
+task/env/flag setup inputs use the project setup root; project-layer values keep source attribution.
+Custom Dockerfiles must stay in the selected setup root. Pinned SetupRoot identity drives image
+names; live editable metadata is never consulted to choose an image family. Root project config is
+updated through the project store, never a second `.awman/config.json`. Existing global/builtin
+artifact fallback remains available; sibling-repo setup fallback is forbidden.
+
+Mutable frontend state uses a durable random instance-owner ID and exclusive owner lease, not a hash
+of cwd or launch context. Reconnect retains the owner; independent same-cwd instances do not share it.
+Project lifecycle leases cover active sessions, runs and admitted jobs across processes. Authoritative
+deletion and config mutations follow the security contract, not an in-memory session count. Revision
+checks serialize cooperating awman writers, not arbitrary external filesystem editors.
+
+Shared types/registrations and fail-closed interfaces must exist before parallel implementation steps
+start. Each concrete file has one owner; required Rust struct field migrations happen in the sequential
+data bootstrap. Serde defaults are not source compatibility. Context sorting belongs to the context
+resolver; shared daemon/frontend contracts precede TUI/web and launch consumers. Both native socket
+and HTTP capability negotiation preserve old/new Default behavior without exposing named tabs as
+Default. See the work item's reviewed design ownership and handoff tables for exact APIs.
+
+A project groups sessions and binds one or more repositories or working directories. This section
+states the architecture every layer must follow; types and signatures are in the work item's
+design record.
+
+### Identity, storage and the Default project
+
+- A project is identified by a UUID `ProjectId`. Its display name, its filesystem-safe directory
+  name and its repository slugs are separate values; a label is never used as a path, and renaming
+  changes none of the identifiers.
+- A named project is stored at `<config home>/projects/<dir name>/config.json`, where the config
+  home is the existing resolution (`AWMAN_HOME`, then `XDG_CONFIG_HOME/awman`, then `~/.awman`). The
+  file uses the standard `ConfigFile` schema plus a project-only `project` section
+  (`schemaVersion`, `id`, `name`, ordered `repos`, `primaryRepoId`, `setupSource`). Each binding has
+  a stable ID, a unique slug, a canonical local root or a remote-source reference, and an explicit
+  mount scope. Bindings may not be identical, nested, or two checkouts of one repository.
+- Project files are discovered without being rewritten, and a malformed or unsupported project is
+  reported on its own; it never hides other projects and is never treated as Default. Writes are
+  atomic, symlink-aware and compare the file's content revision (SHA-256 of its bytes). Cooperating
+  stale writers get conflicts; writable setup leases prevent awman replacement during agent edits.
+- The Default project is implicit and reserved: no folder, no bindings, no config layer, no project
+  context. A session, persisted record or wire payload without a project ID belongs to it.
+  Everything about a Default session (single mount at `/workspace`, configuration order, image
+  identity, new-tab flow) is unchanged.
+- Mutable organization (open projects and their order, the selected project, session membership,
+  the last selected tab per project) belongs to the owning instance and is persisted separately
+  from configuration. Restoring it reconciles missing sessions and never restarts an agent.
+
+### One setup choice
+
+`project.setupSource` is `primaryRepo` (default) or `project`. It selects, together and only
+together: Dockerfiles, base and agent images, ordinary configuration, agent definitions, workflows,
+skills, generated workflow files and the work-item source. There are no per-resource selectors and
+no other bound repository can be a source. A missing selected resource is repaired or the source is
+changed explicitly; awman never falls back to another repository or to the other source.
+
+- `primaryRepo`: the setup root is the invocation's primary repository, with that repository's
+  normal build behavior.
+- `project`: the setup root is the project folder, which is also the image build context.
+  `Dockerfile.dev` and `.awman/Dockerfile.<agent>` are relative to it and its ignore rules apply.
+  Repository code reaches containers only through runtime mounts. The build context is never the
+  awman home, the projects directory or a common parent of repositories. Project-owned images have
+  their own identity (`awman-project-<dir name>-<id prefix>[-<agent>]`), distinct from repository
+  images and from other projects. awman writes no setup file, link or placeholder into a bound
+  repository.
+- Changing the primary or adding a repository never changes a saved `project` choice or its build
+  context. `primaryRepo` follows the primary selected for each new invocation.
+- Project-owned setup is created and refreshed with the shared `init` flow (bootstrap image from
+  the template, optional Dockerfile refresh agent, rebuild) parameterized by the setup root and the
+  project's launch plan. The refresh agent is offered at creation, is never started implicitly by
+  an unattended caller, and its launch, audit and rebuild failures are reported separately.
+
+### Configuration precedence
+
+Lowest to highest:
+
+| Session | Order |
+|---|---|
+| Default project | built-in defaults → global → repo → task → environment → `--set` |
+| Named project, `primaryRepo` | built-in defaults → global → project → primary repo → task → environment → `--set` |
+| Named project, `project` | built-in defaults → global → project → task → environment → `--set` |
+
+- Null/reset, whole-map replacement and additive overlay/guidance semantics are unchanged; the
+  project file participates like any file layer and appears in provenance as `project`.
+- Only the primary repository contributes ordinary repo settings and artifacts; sibling repositories
+  are never merged.
+- The project layer has repository-level trust. It cannot hold global-only keys and cannot widen any
+  narrowing-only policy. The narrowing-only policies of **every** mounted repository (and of the
+  project layer) are applied in both setup modes; a combination that cannot be satisfied fails
+  preflight instead of being bypassed by the choice of primary or setup source.
+- The `project` section is metadata, not an effective setting. It is accepted only in a project
+  file and cannot come from a global, repo or task file, the environment or `--set`.
+- Path-valued settings resolve against the directory of the layer that supplied them, and
+  diagnostics name that layer.
+
+### Pin, launch plan, mounts and prompt
+
+- A session belongs to exactly one project for its lifetime. At the start of every command
+  invocation the command layer pins the project: ID, config revision, authorized bindings, setup
+  source and root, primary and context identity. The pin is immutable for that invocation; edits to
+  project files affect only later invocations.
+- From the pin, command-layer preflight resolves one immutable launch plan (the resolved project
+  workspace): each binding's exact host checkout or worktree, its container destination
+  `/workspace/repos/<slug>` (also for single-repository projects), its permissions, the primary
+  working directory, and, in project-owned mode, the project folder mounted at `/awman/project`.
+  `/workspace` itself is only a namespace in a named project; no host directory is mounted there.
+- The same plan object is passed to every container of the invocation: chat, prompt execution,
+  shells, ACP sessions, workflow setup/teardown containers, static steps, dynamic leaders, generated
+  and retried steps, resumed containers, queued jobs and squad runs. Workflows persist it with their
+  state and re-verify it before reuse. Nothing reads the project selected in a UI at execution time.
+- The engine derives the mounts **and** a mandatory system-prompt project section from that one
+  plan, so they cannot disagree. The section names the project, primary, current directory, every
+  repository's container path and access mode, the setup source and, in project-owned mode, the
+  actual setup paths and whether they are writable. It is composed with, never instead of, the
+  existing global, repo, workflow and custom sections. A named-project launch whose agent cannot
+  receive it, or cannot reach every required directory, fails preflight.
+- A session in a named project that reaches the engine without a plan is refused. A runtime that
+  cannot mount the complete set (currently Docker Sandboxes) refuses the launch before any agent
+  starts; no repository is dropped and no common ancestor is mounted.
+- Worktree-isolated runs create one worktree per writable Git binding at the same slug path and
+  refuse writable non-Git bindings before any step. Automatic merge, push and pull-request behavior
+  stays scoped to the primary repository; retained secondary changes are reported with their
+  locations. No cross-repository transaction is implied.
+- Remote and queued execution carries a project reference plus a target-owned admission/snapshot token. The executing daemon resolves
+  its own stored project with that ID under its own authorization; a client path is never a mount
+  source. Pulled work-server leases do not carry projects yet and are refused explicitly.
+
+### Project context
+
+`context(project)` is a persistent context scope beside `context(repo)`, stored at
+`<context home>/project/<project id>/` and mounted at `/awman/context/project`. It is resolved from
+the invocation's pinned project ID, is separate from the `/awman/project` setup mount, and is an
+error outside a named project. Context order is global → project → repo → workflow. In a named
+project `context(repo)` also mounts each secondary repository's context at
+`/awman/context/repos/<slug>`; the primary's stays at `/awman/context/repo`.
+
+### Frontends
+
+Project grouping is a projection over the flat session/tab list supplied by Layer 2; frontends
+never store authoritative project data and never group by vector index. All sessions keep being
+ticked while another project is selected. The TUI and the web app present the same operations with
+their own controls (see [`../uxui/cli.md`](../uxui/cli.md)).
 
 ## Shared runtime, storage and streaming contracts (WI 0078)
 

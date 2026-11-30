@@ -246,6 +246,7 @@ impl Fixture {
         ResolvedSandboxOptions {
             host_env: Some(self.snapshot.clone()),
             mount_guard: Some(crate::data::mount_authority::MountSourceGuard {
+                additional: Vec::new(),
                 authority: crate::data::mount_authority::MountAuthority::local_invocation(
                     &self.workspace(),
                 ),

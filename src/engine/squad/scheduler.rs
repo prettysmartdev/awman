@@ -347,6 +347,8 @@ impl SquadScheduler {
         };
         let env_layer = crate::data::config::effective::env_overrides(&self.env, &[&global])?;
         let layers = ConfigLayers {
+            project: None,
+            mounted_repos: Vec::new(),
             global,
             repo: ConfigFile::default(),
             task: task_file,

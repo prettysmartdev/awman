@@ -49,8 +49,20 @@ type (Tenet 1, D1).
 ## What Goes Where
 
 ### Layer 0: Data (`src/data/`)
+
+**Revised after adversarial review (projects).** Layer 0 additionally owns private invocation
+snapshot/lease storage, frozen configuration data and the shared prompt-data encoder. Engine/runtime
+translation consumes a validated per-container view, including phase containers; it never imports
+command-layer phase types. Layer 2 authorizes all project/context actions and seals admitted snapshots.
+TUI/web share the completed daemon contract; neither chooses execution roots from UI selection.
 - Session, SessionState, SessionManager
-- Config (repo, global, env vars, flags, effective)
+- Config (global, project, repo, task, env vars, flags, effective)
+- Projects (`src/data/project/`): `ProjectId`, the `project` metadata section of
+  `ConfigFile`, repository bindings, `SetupSource`/`SetupRoot`, the revision-checked
+  `ProjectStore`, the metadata approval store, per-instance project state, the
+  per-invocation `ProjectPin`, and the immutable `ResolvedProjectWorkspace` launch
+  plan. These are plain data and file I/O: no Git, no authorization decisions, no
+  containers.
 - Workflow definitions, workflow state
 - Worktree paths, overlay path resolution
 - File I/O: reading/writing configs, SQLite, JSON
@@ -129,6 +141,13 @@ type (Tenet 1, D1).
   and `error.rs` defines Layer 1 errors. The general rule for every Layer 1
   module is to own reusable execution mechanics, with command policy in Layer
   2 and presentation in Layer 3.
+- Project launches: `AgentEngine` turns a `ResolvedProjectWorkspace` carried in
+  `AgentRunOptions` into a validated per-container launch view and then mounts (`/workspace/repos/<slug>`, `/awman/project`), the
+  working directory, additional-directory arguments and the mandatory project
+  section of the system prompt (`context_prompt.rs`), all from that same view, including actual step cwd and selected-agent setup paths. It
+  re-checks every mount source against its authority before each runtime create
+  and refuses a named-project session that arrives without a plan. Engines never
+  load a project file, choose a primary, or look at UI selection.
 - **Real systems (Docker, git, filesystem), no frontends.**
 
 ### Layer 2: Command (`src/command/`)
@@ -160,6 +179,10 @@ type (Tenet 1, D1).
   titles, labels and hotkeys; the single place prompt copy is written.
 - Per-command types: InitCommand, ChatCommand, ExecWorkflowCommand,
   SquadAttachCommand, etc.
+- `command::project`: project create/validate/edit/approve/delete, per-binding
+  authorization, pinning a session's project at the start of each invocation, and
+  resolving the launch plan once in preflight. The instance layer owns project
+  selection, session membership and the grouping projection that frontends render.
 - All business logic (agent selection, defaults, error handling)
 - Calls Layer 1 engines, reads/writes Layer 0
 - Receives frontend traits to delegate user input
@@ -177,6 +200,9 @@ type (Tenet 1, D1).
   bootstrap lives in
   `SquadDaemonEngine` (L1) via L2's `SquadDaemonHandles`
 - `render_helpers.rs`: shared frontend presentation helpers
+- Projects: the TUI project strip and wizard and the web project strip are
+  presentations of the Layer 2 projection and typed project operations. They hold
+  no authoritative project data and do not share a keymap.
 - **No business logic. Implement frontend traits. Call Dispatch.**
 
 ---
@@ -264,6 +290,20 @@ snapshot silently ignores a relocated `AWMAN_CONFIG_HOME`.
 ❌ **Matching on a runtime's name (`runtime_name() == "builtin"`)**  
 → Branch on `capabilities()`.
 
+❌ **Deriving a container path or prompt text for a named project from
+`session.git_root()` or a `/workspace` literal**  
+→ Take paths from the `ResolvedProjectWorkspace`; `/workspace` is the Default
+project's mount only.
+
+❌ **Resolving a project from whichever project is selected in a UI, or rebuilding
+the launch plan in a retry, generated step or recovery**  
+→ Use the invocation's pin and the plan resolved (and, for workflows, persisted)
+at preflight.
+
+❌ **Reading setup files (Dockerfiles, config, definitions, workflows, skills)
+from the primary checkout unconditionally**  
+→ Use `Session::setup_root()`; it is the project folder in project-owned mode.
+
 ❌ **Frontends have different commands**  
 → All commands come from `CommandCatalogue` (Layer 2)
 
@@ -342,4 +382,4 @@ All three frontends now support `foo` identically — because the logic is in La
 
 ---
 
-**Last Updated**: November 3, 2026
+**Last Updated**: November 29, 2026

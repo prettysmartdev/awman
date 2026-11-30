@@ -142,7 +142,8 @@ impl WorkflowPreflightPlan {
         sink: &mut dyn UserMessageSink,
     ) -> Result<(), CommandError> {
         use crate::command::commands::agent_setup::AgentSetupDecision;
-        let paths = crate::data::RepoDockerfilePaths::new(session.git_root());
+        let setup_root = crate::command::commands::workflow_preflight::workflow_setup_root(session);
+        let paths = crate::data::RepoDockerfilePaths::new(&setup_root);
         // WI 0163: installed images whose inputs label no longer matches the
         // working tree are rebuilt before the run (warn-and-continue on a
         // failed rebuild); the missing ones are prepared below.
@@ -208,7 +209,7 @@ impl WorkflowPreflightPlan {
                 if let Err(error) =
                     crate::command::commands::workflow_preflight::ensure_agent_image(
                         engines,
-                        session.git_root(),
+                        &setup_root,
                         &paths,
                         agent,
                         session,

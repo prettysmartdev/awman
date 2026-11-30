@@ -67,6 +67,16 @@ async fn ensure_exec_prompt_agent_setup(
     agent: &AgentName,
     frontend: &mut Box<dyn ExecPromptCommandFrontend>,
 ) -> Result<(), CommandError> {
+    if super::chat::project_launch::ensure_owned_images(
+        agent_engine,
+        session,
+        agent,
+        frontend.as_mut(),
+    )
+    .await?
+    {
+        return Ok(());
+    }
     let mut adapter =
         crate::command::commands::agent_setup::AgentFrontendAdapter::new(frontend.as_mut());
     agent_engine
@@ -96,6 +106,7 @@ pub(crate) fn build_prompt_string(
 }
 
 pub struct ExecPromptCommand {
+    admitted_project: Option<Box<crate::command::worker::project::AdmittedProjectJob>>,
     profile_request: super::launch_policy::settings_profile::ProfileRequest,
     flags: ExecPromptCommandFlags,
     engines: Engines,
@@ -117,6 +128,7 @@ pub struct ExecPromptCommand {
 impl ExecPromptCommand {
     pub fn new(flags: ExecPromptCommandFlags, engines: Engines, session: Session) -> Self {
         Self {
+            admitted_project: None,
             profile_request: Default::default(),
             flags,
             engines,
@@ -171,6 +183,16 @@ impl ExecPromptCommand {
         self
     }
 
+    /// Consume the target admission so its leases span queue wait and execution.
+    pub fn with_admitted_project(
+        mut self,
+        admitted: crate::command::worker::project::AdmittedProjectJob,
+    ) -> Self {
+        self.session = admitted.session.clone();
+        self.admitted_project = Some(Box::new(admitted));
+        self
+    }
+
     pub fn flags(&self) -> &ExecPromptCommandFlags {
         &self.flags
     }
@@ -202,12 +224,12 @@ impl Command for ExecPromptCommand {
         // Read-only workspace (WI 0152): decided and checked before anything
         // is written — outputs, work item staging, worktree, image. A pulled
         // lease's read-only engine makes the launch read-only too.
-        let workspace_access = super::workspace_access::effective_access(
+        let requested_access = super::workspace_access::effective_access(
             self.workspace_access,
             &self.engines.agent_engine,
         );
         if let Err(e) = super::workspace_access::preflight_workspace_access(
-            workspace_access,
+            requested_access,
             self.flags.allow_docker,
             self.engines.runtime.as_ref(),
         ) {
@@ -217,8 +239,6 @@ impl Command for ExecPromptCommand {
             });
             return Err(e);
         }
-        let launch_engine =
-            super::workspace_access::agent_engine_for(workspace_access, &self.engines.agent_engine);
         if self.output_dir.is_some() && !self.engines.runtime.capabilities().arbitrary_host_mounts {
             frontend.write_message(UserMessage { level: MessageLevel::Warning, text: "Persistent command outputs are unavailable on this runtime; /awman/output is not mounted.".into() });
         }
@@ -277,8 +297,38 @@ impl Command for ExecPromptCommand {
             });
             return Err(e);
         }
+        if session.project_membership().is_some()
+            && !self.engines.runtime.capabilities().project_workspace()
+        {
+            return Err(CommandError::ProjectRuntimeUnsupported {
+                runtime: self.engines.runtime.display_name().into(),
+            });
+        }
         let invoker = session;
-        let worktree = if let Some(target) = &self.flags.session_worktree {
+        if self.admitted_project.is_some() && self.flags.session_worktree.is_some() {
+            return Err(CommandError::Other(
+                "project job worktrees must be prepared before target admission".into(),
+            ));
+        }
+        let project_checkouts = match (&self.flags.session_worktree, invoker.project_membership()) {
+            (Some(target), Some(_)) => {
+                super::session_worktree::prepare_project_session_worktrees(
+                    target,
+                    &invoker,
+                    self.engines.git_engine.clone(),
+                    uuid::Uuid::new_v4(),
+                    frontend.as_mut(),
+                )
+                .await?
+            }
+            _ => Vec::new(),
+        };
+        let worktree = if let Some(target) = self
+            .flags
+            .session_worktree
+            .as_ref()
+            .filter(|_| invoker.project_membership().is_none())
+        {
             let resolved = resolve_session_worktree(
                 target,
                 &invoker,
@@ -335,7 +385,7 @@ impl Command for ExecPromptCommand {
             // Native start mode, mount access and transport: one resolution,
             // before setup, credentials or mounts (WI 0070). The mount half
             // repeats the fail-fast preflight above and yields the same access.
-            let agent_policy = match LaunchPolicy::for_session(&session).resolve_agent_policy(
+            let mut agent_policy = match LaunchPolicy::for_session(&session).resolve_agent_policy(
                 AgentPolicyRequest {
                     agent: &agent,
                     plan: self.flags.plan,
@@ -364,6 +414,14 @@ impl Command for ExecPromptCommand {
                     return Err(e);
                 }
             };
+            let workspace_access = super::chat::project_launch::access_for(
+                &session, self.flags.plan, agent_policy.policy.workspace_access,
+            );
+            agent_policy.policy.workspace_access = workspace_access;
+            super::workspace_access::preflight_workspace_access(workspace_access, self.flags.allow_docker, self.engines.runtime.as_ref())?;
+            let launch_engine = super::workspace_access::agent_engine_for(
+                workspace_access, &self.engines.agent_engine,
+            );
             for notice in &agent_policy.notices {
                 frontend.write_message(notice.clone());
             }
@@ -390,11 +448,37 @@ impl Command for ExecPromptCommand {
                 .effective_config()
                 .collected_overlays(cli_typed, None, None)?;
 
+            LaunchPolicy::for_session(&session).require_context_scopes(&collected.context_overlays)?;
+            let workspace_plan = if let Some(admitted) = &self.admitted_project {
+                crate::command::project::launch_plan::reverify_launch_plan(admitted.snapshot.plan(), self.engines.runtime.as_ref(), &self.engines.git_engine)?;
+                if admitted.snapshot.plan().access() != workspace_access {
+                    return Err(CommandError::Other("project job access differs from the admitted invocation".into()));
+                }
+                Some(std::sync::Arc::new(admitted.snapshot.plan().clone()))
+            } else { crate::command::project::launch_plan::resolve_launch_plan(
+                &session, self.engines.runtime.as_ref(), &self.engines.git_engine,
+                crate::command::project::launch_plan::LaunchPlanRequest {
+                    access: workspace_access, agent: Some(&agent),
+                    other_guest_paths: collected.directories.iter().map(|d| std::path::PathBuf::from(&d.container)).collect(),
+                    checkouts: &project_checkouts,
+                },
+            )? };
+            let launch_mode = if launch_decision == LaunchModeDecision::Acp {
+                crate::data::config::LaunchMode::Acp
+            } else { crate::data::config::LaunchMode::Stdio };
+            if let Some(plan) = &workspace_plan {
+                crate::command::project::launch_plan::preflight_project_agent(
+                    plan, &launch_engine, &session, &agent, launch_mode,
+                )?;
+            }
+            let _project_leases = super::chat::project_launch::leases(&session, workspace_plan.as_deref())?;
+            let (acp_cwd, acp_dirs) = super::chat::project_launch::acp_paths(workspace_plan.as_ref(), &agent)?;
+
             // Emit deprecation warnings for legacy config fields.
             LaunchPolicy::for_session(&session)
                 .warn_config(frontend.as_mut());
 
-            let profile_run=AgentRunOptions {non_interactive:self.flags.non_interactive, model:self.flags.model.clone(), agent_flags:self.flags.agent_flags.clone(), launch_mode:if launch_decision==LaunchModeDecision::Acp {crate::data::config::agents::LaunchMode::Acp}else{crate::data::config::agents::LaunchMode::Stdio}, initial_prompt:Some(final_prompt.clone()),..Default::default()};
+            let profile_run=AgentRunOptions {workspace_plan:workspace_plan.clone(),non_interactive:self.flags.non_interactive, model:self.flags.model.clone(), agent_flags:self.flags.agent_flags.clone(), launch_mode:if launch_decision==LaunchModeDecision::Acp {crate::data::config::agents::LaunchMode::Acp}else{crate::data::config::agents::LaunchMode::Stdio}, initial_prompt:Some(final_prompt.clone()),..Default::default()};
             let definition=launch_engine.resolve_definition(&session,&agent)?;
             if self.flags.automation.is_some() {
                 crate::command::automation::launch::require_adapter(&["exec", "prompt"], &definition)?;
@@ -470,9 +554,13 @@ impl Command for ExecPromptCommand {
                 resolved_credentials
             };
 
-            let (context_overlays, system_prompt) = LaunchPolicy::for_session(&session)
-                .with_git(&self.engines.git_engine)
-                .resolve_context_overlays(
+            let context_policy = LaunchPolicy::for_session(&session)
+                .with_git(&self.engines.git_engine).with_workspace_access(workspace_access);
+            let context_policy = match &self.admitted_project {
+                Some(job) => context_policy.with_context_identities(job.contexts.clone()),
+                None => context_policy,
+            };
+            let (context_overlays, system_prompt) = context_policy.resolve_context_overlays(
                     &collected.context_overlays,
                     &agent,
                     None,
@@ -496,14 +584,16 @@ impl Command for ExecPromptCommand {
                 None => system_prompt,
             };
             // The read-only section goes last, after the outputs section.
-            let system_prompt = super::workspace_access::system_prompt_for(
+            let system_prompt = super::workspace_access::system_prompt_for_plan(
                 workspace_access,
                 system_prompt,
                 outputs_dir.is_some(),
                 &context_overlays,
+                workspace_plan.as_deref(),
             );
 
             let mut run_opts = AgentRunOptions {
+                workspace_plan: workspace_plan.clone(),
                 native_session: self.profile_request.agent_session.clone(),
                 profile_state: profile.as_ref().map(super::launch_policy::settings_profile::ProfileSession::run_state),
                 command_secrets: self.engines.command_secrets(),
@@ -709,7 +799,7 @@ impl Command for ExecPromptCommand {
                     biased;
                     _ = self.cancel.cancelled() => None,
                     driven = async {
-                        acp.initialize("/workspace", agent_policy.acp_mode_id.as_deref())
+                        acp.initialize_with_dirs(&acp_cwd, &acp_dirs, agent_policy.acp_mode_id.as_deref())
                             .await?;
                         // The seeded prompt is the first ACP turn, driven inside
                         // the same loop as follow-ups so its `session/update`s are

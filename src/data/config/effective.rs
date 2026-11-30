@@ -56,8 +56,10 @@ use crate::data::error::DataError;
 
 /// The config sources, lowest precedence first (after the built-in
 /// defaults, which come from the key table).
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ConfigLayers {
+    pub project: Option<ProjectLayer>,
+    pub mounted_repos: Vec<MountedRepoPolicy>,
     pub global: ConfigFile,
     /// `Default` when not in a repo.
     pub repo: ConfigFile,
@@ -69,7 +71,44 @@ pub struct ConfigLayers {
     pub set: ConfigOverrides,
 }
 
+/// Project metadata is retained by the store, never merged as runtime settings.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ProjectLayer {
+    pub file: ConfigFile,
+    pub path: PathBuf,
+    pub root: PathBuf,
+    pub project_id: crate::data::project::ProjectId,
+    pub revision: crate::data::project::ProjectRevision,
+    pub setup_source: crate::data::project::SetupSource,
+}
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct MountedRepoPolicy {
+    pub binding: crate::data::project::RepoBindingId,
+    pub slug: crate::data::project::RepoSlug,
+    pub root: PathBuf,
+    pub file: ConfigFile,
+}
+pub struct ProjectConfigSource<'a> {
+    pub record: &'a crate::data::project::ProjectRecord,
+    pub repos: Vec<(
+        crate::data::project::RepoBindingId,
+        crate::data::project::RepoSlug,
+        PathBuf,
+    )>,
+}
+
 impl ConfigLayers {
+    fn ordinary_repo(&self) -> Option<&ConfigFile> {
+        if self
+            .project
+            .as_ref()
+            .is_some_and(|p| p.setup_source == crate::data::project::SetupSource::Project)
+        {
+            None
+        } else {
+            Some(&self.repo)
+        }
+    }
     /// Load the global file and, with a `git_root`, the repo file; derive the
     /// env layer from `env`; take `set` (`--set`) as given.
     pub fn load(
@@ -77,27 +116,117 @@ impl ConfigLayers {
         git_root: Option<&Path>,
         set: ConfigOverrides,
     ) -> Result<Self, DataError> {
+        Self::load_with_project(env, git_root, None, set)
+    }
+
+    pub fn load_with_project(
+        env: &EnvSnapshot,
+        git_root: Option<&Path>,
+        project: Option<&ProjectConfigSource<'_>>,
+        set: ConfigOverrides,
+    ) -> Result<Self, DataError> {
         use crate::data::config::file::{global_config_path, repo_config_path, FileKind};
         let global = ConfigFile::load(&global_config_path(env)?, FileKind::Global)?;
-        let repo = match git_root {
-            Some(root) => ConfigFile::load(&repo_config_path(root), FileKind::Repo)?,
-            None => ConfigFile::default(),
-        };
-        let env_layer = env_overrides(env, &[&global, &repo])?;
-        Ok(Self {
+        let mut result = Self {
             global,
-            repo,
-            task: None,
-            env: env_layer,
             set,
-        })
+            ..Default::default()
+        };
+        if let Some(source) = project {
+            let record = source.record;
+            if source.repos.len() != record.metadata.repos.len()
+                || source.repos.iter().zip(&record.metadata.repos).any(
+                    |((id, slug, root), binding)| {
+                        *id != binding.id || slug != &binding.slug || !root.is_absolute()
+                    },
+                )
+            {
+                return Err(DataError::Other(
+                    "project configuration requires every ordered pinned binding".into(),
+                ));
+            }
+            if record.settings.project.as_ref() != Some(&record.metadata) {
+                return Err(DataError::Other(
+                    "project settings/metadata mismatch".into(),
+                ));
+            }
+            let mut file = ConfigFile::from_value(record.settings.to_value(), FileKind::Project)?;
+            file.project = None;
+            result.project = Some(ProjectLayer {
+                file,
+                path: record.config_path.clone(),
+                root: record.dir.clone(),
+                project_id: record.metadata.id,
+                revision: record.revision.clone(),
+                setup_source: record.metadata.setup_source,
+            });
+            for (binding, slug, root) in &source.repos {
+                let path = repo_config_path(root);
+                let file = match crate::data::fs::config_file::read_config_file_within(root, &path)?
+                {
+                    Some(text) => ConfigFile::parse(&text, FileKind::Repo, &path)?,
+                    None => ConfigFile::default(),
+                };
+                if record.metadata.setup_source == crate::data::project::SetupSource::PrimaryRepo
+                    && git_root == Some(root.as_path())
+                {
+                    result.repo = file.clone();
+                }
+                result.mounted_repos.push(MountedRepoPolicy {
+                    binding: *binding,
+                    slug: slug.clone(),
+                    root: root.clone(),
+                    file,
+                });
+            }
+            if record.metadata.setup_source == crate::data::project::SetupSource::PrimaryRepo
+                && !source
+                    .repos
+                    .iter()
+                    .any(|(_, _, root)| Some(root.as_path()) == git_root)
+            {
+                return Err(DataError::Other(
+                    "primary config root is not among the project bindings".into(),
+                ));
+            }
+        } else if let Some(root) = git_root {
+            let path = repo_config_path(root);
+            #[cfg(unix)]
+            {
+                result.repo =
+                    match crate::data::fs::config_file::read_config_file_within(root, &path)? {
+                        Some(text) => ConfigFile::parse(&text, FileKind::Repo, &path)?,
+                        None => ConfigFile::default(),
+                    };
+            }
+            // Default keeps its existing loader on hosts without the new anchored
+            // project reader. Named-project loading never takes this branch.
+            #[cfg(not(unix))]
+            {
+                result.repo = ConfigFile::load(&path, FileKind::Repo)?;
+            }
+        }
+        result.refresh_env(env)?;
+        Ok(result)
+    }
+
+    /// Rebuild environment map-name discovery after installing a task or reloading files.
+    pub fn refresh_env(&mut self, env: &EnvSnapshot) -> Result<(), DataError> {
+        let mut files = vec![&self.global];
+        files.extend(self.project.as_ref().map(|p| &p.file));
+        files.extend(self.ordinary_repo());
+        files.extend(self.task.as_ref());
+        self.env = env_overrides(env, &files)?;
+        Ok(())
     }
 
     /// The map keys present in these layers' files under `section` (a map
     /// path such as `workServers` or `remote.targets`), for splitting `*`
     /// segments of env names.
     pub fn map_names(&self, section: &str) -> Vec<String> {
-        let mut files = vec![&self.global, &self.repo];
+        let mut files = vec![&self.global];
+        files.extend(self.project.as_ref().map(|p| &p.file));
+        files.extend(self.ordinary_repo());
         files.extend(self.task.as_ref());
         map_names(&files, section)
     }
@@ -136,11 +265,14 @@ pub fn env_overrides(
 }
 
 /// Where an effective value came from.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum Layer {
     Default,
     Global,
+    Project,
     Repo,
     Task,
     Env,
@@ -155,6 +287,7 @@ impl Layer {
         match self {
             Self::Default => "default",
             Self::Global => "global",
+            Self::Project => "project",
             Self::Repo => "repo",
             Self::Task => "task",
             Self::Env => "env",
@@ -168,6 +301,7 @@ impl Layer {
     pub fn file(self) -> Option<&'static str> {
         match self {
             Self::Global => Some("<AWMAN_HOME>/config.json"),
+            Self::Project => Some("<config home>/projects/<directory>/config.json"),
             Self::Repo => Some(".awman/config.json"),
             Self::Task => Some("the squad task config.json"),
             _ => None,
@@ -209,6 +343,7 @@ pub struct GuidanceEntry {
 /// Guidance entries per layer, after trimmed de-duplication.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct GuidanceCounts {
+    pub project: usize,
     pub global: usize,
     pub repo: usize,
     pub task: usize,
@@ -300,12 +435,44 @@ impl EffectiveConfig {
     ) -> Result<Self, DataError> {
         for overrides in [&layers.env, &layers.set] {
             if let Some((path, _)) = overrides.iter().find(|(path, _)| {
-                path == "workItems.providers" || path.starts_with("workItems.providers.")
+                path == "workItems.providers"
+                    || path.starts_with("workItems.providers.")
+                    || path == "project"
+                    || path.starts_with("project.")
             }) {
                 return Err(DataError::Other(format!(
-                    "{path} cannot be supplied by environment variables or --set; configure providers in the global config file"
+                    "{path} cannot be supplied by environment variables or --set; use the appropriate configuration file or typed project operation"
                 )));
             }
+        }
+        use fields::FileKind;
+        for (file, kind) in [
+            (Some(&layers.global), FileKind::Global),
+            (Some(&layers.repo), FileKind::Repo),
+            (layers.task.as_ref(), FileKind::Task),
+        ] {
+            if let Some(file) = file {
+                fields::validate_document(&file.to_value(), kind)
+                    .map_err(|e| DataError::Other(e.to_string()))?;
+            }
+        }
+        if let Some(project) = &layers.project {
+            if project.file.project.is_some() {
+                return Err(DataError::Other(
+                    "effective project layer must not contain metadata".into(),
+                ));
+            }
+            fields::validate_document(&project.file.to_value(), FileKind::Project)
+                .map_err(|e| DataError::Other(e.to_string()))?;
+        }
+        for policy in &layers.mounted_repos {
+            fields::validate_document(&policy.file.to_value(), FileKind::Repo).map_err(|e| {
+                DataError::IncompatibleRepoPolicy {
+                    slug: policy.slug.to_string(),
+                    key: "config".into(),
+                    reason: e.to_string(),
+                }
+            })?;
         }
         let (merged_value, provenance) = merge(&layers)?;
         // A name that differs from another only by `-` versus `_` would give
@@ -329,14 +496,127 @@ impl EffectiveConfig {
                 .unwrap_or_default(),
         )
         .map_err(DataError::Other)?;
-        Ok(Self {
+        let result = Self {
             layers,
             merged,
             merged_value,
             provenance,
             flags,
             env,
-        })
+        };
+        // Named projects validate policy intersections at config admission, in both setup modes.
+        if result.layers.project.is_some() {
+            result.project_policy_checks()?;
+        }
+        Ok(result)
+    }
+
+    pub(crate) fn provenance_snapshot(&self) -> BTreeMap<String, Layer> {
+        self.provenance.clone()
+    }
+    pub(crate) fn with_provenance_snapshot(mut self, provenance: BTreeMap<String, Layer>) -> Self {
+        self.provenance = provenance;
+        self
+    }
+    pub fn setup_source(&self) -> Option<crate::data::project::SetupSource> {
+        self.layers.project.as_ref().map(|p| p.setup_source)
+    }
+    pub fn project_revision(&self) -> Option<&crate::data::project::ProjectRevision> {
+        self.layers.project.as_ref().map(|p| &p.revision)
+    }
+    pub fn path_base<'a>(&'a self, key: &str, repo_root: &'a Path) -> &'a Path {
+        if let Some(project) = &self.layers.project {
+            if self.source_of(key) == Layer::Project
+                || project.setup_source == crate::data::project::SetupSource::Project
+            {
+                return &project.root;
+            }
+        }
+        repo_root
+    }
+    pub fn validate_setup_paths(
+        &self,
+        repo_root: &Path,
+        setup_root: &Path,
+    ) -> Result<(), DataError> {
+        let path = self.dockerfile_path(repo_root);
+        if !path.starts_with(setup_root)
+            || path
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            return Err(DataError::Other(format!(
+                "runtime.dockerfile {} is outside selected setup root {}",
+                path.display(),
+                setup_root.display()
+            )));
+        }
+        crate::data::fs::config_file::refuse_symlinks_below(setup_root, &path)
+    }
+    /// All untrusted policy sources, primary exactly once.
+    fn policy_files(&self) -> Vec<(&str, &ConfigFile)> {
+        let mut files = Vec::new();
+        if let Some(project) = &self.layers.project {
+            files.push(("project", &project.file));
+        }
+        if self.layers.mounted_repos.is_empty() {
+            files.push(("repo", &self.layers.repo));
+        } else {
+            for policy in &self.layers.mounted_repos {
+                files.push((policy.slug.as_str(), &policy.file));
+            }
+        }
+        files
+    }
+    fn project_policy_checks(&self) -> Result<(), DataError> {
+        self.resolve_network_policies()?;
+        for (slug, file) in self.policy_files() {
+            file.validate_semantics()
+                .map_err(|e| DataError::IncompatibleRepoPolicy {
+                    slug: slug.into(),
+                    key: "config".into(),
+                    reason: e.to_string(),
+                })?;
+        }
+        // stateDir is process-wide even when ordinary repo setup is excluded.
+        if !self.policy_files().iter().any(|(_, file)| {
+            file.runtime
+                .as_ref()
+                .and_then(|r| r.builtin.as_ref())
+                .is_some_and(|b| b.state_dir.is_some())
+        }) {
+            return Ok(());
+        }
+        let trusted = Self::resolve(
+            ConfigLayers {
+                global: self.layers.global.clone(),
+                env: self.layers.env.clone(),
+                set: self.layers.set.clone(),
+                ..Default::default()
+            },
+            self.flags.clone(),
+            self.env.clone(),
+        )?
+        .builtin_state_dir()?;
+        for (slug, file) in self.policy_files() {
+            if let Some(dir) = file
+                .runtime
+                .as_ref()
+                .and_then(|r| r.builtin.as_ref())
+                .and_then(|b| b.state_dir.as_ref())
+            {
+                let same = dir == &trusted
+                    || matches!((dir.canonicalize(), trusted.canonicalize()), (Ok(a), Ok(b)) if a == b);
+                if !same {
+                    return Err(DataError::IncompatibleRepoPolicy {
+                        slug: slug.into(),
+                        key: "runtime.builtin.stateDir".into(),
+                        reason: "must match the process-wide state directory".into(),
+                    });
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Shorthand for global + repo files and no overrides.
@@ -601,21 +881,69 @@ impl EffectiveConfig {
     /// The builtin network policy: the trusted layers (global file, env,
     /// `--set`) set the ceiling and the repo block may only narrow it.
     pub fn builtin_network(&self) -> Result<BuiltinNetworkSettings, String> {
-        let network = |file: &ConfigFile| -> Option<BuiltinNetworkConfig> {
-            file.runtime
+        self.resolve_network_policies().map_err(|e| e.to_string())
+    }
+    fn resolve_network_policies(&self) -> Result<BuiltinNetworkSettings, DataError> {
+        let ceiling: Option<BuiltinNetworkConfig> = self
+            .trusted_network_value()
+            .map(serde_json::from_value)
+            .transpose()
+            .map_err(|e| DataError::BuiltinConfig(format!("runtime.builtin.network: {e}")))?;
+        let mut result = BuiltinNetworkConfig::resolve(ceiling.as_ref(), None)
+            .map_err(DataError::BuiltinConfig)?;
+        for (slug, file) in self.policy_files() {
+            let block = file
+                .runtime
                 .as_ref()
                 .and_then(|r| r.builtin.as_ref())
-                .and_then(|b| b.network.clone())
-        };
-        let ceiling = self.trusted_network_value();
-        let ceiling: Option<BuiltinNetworkConfig> = match ceiling {
-            Some(value) => Some(
-                serde_json::from_value(value)
-                    .map_err(|e| format!("runtime.builtin.network: {e}"))?,
-            ),
-            None => None,
-        };
-        BuiltinNetworkConfig::resolve(ceiling.as_ref(), network(&self.layers.repo).as_ref())
+                .and_then(|b| b.network.as_ref());
+            let next =
+                BuiltinNetworkConfig::resolve(ceiling.as_ref(), block).map_err(|reason| {
+                    DataError::IncompatibleRepoPolicy {
+                        slug: slug.into(),
+                        key: "runtime.builtin.network".into(),
+                        reason,
+                    }
+                })?;
+            use super::builtin_network::NetworkMode;
+            if next.mode == NetworkMode::None || result.mode == NetworkMode::None {
+                result.mode = NetworkMode::None;
+                result.allow.clear();
+                result.host_ports.clear();
+            } else {
+                if next.mode == NetworkMode::Allowlist {
+                    if result.mode == NetworkMode::Public {
+                        result.allow = next.allow.clone();
+                    } else {
+                        let mut intersection = Vec::new();
+                        for a in &result.allow {
+                            for b in &next.allow {
+                                let within = |a: &super::builtin_network::NetworkAllowEntry, b: &super::builtin_network::NetworkAllowEntry| {
+                                use super::builtin_network::NetworkAllowEntry;
+                                match b { NetworkAllowEntry::Domain(_) => a == b, NetworkAllowEntry::Suffix(parent) => a.name() == parent || a.name().ends_with(&format!(".{parent}")) }
+                            };
+                                let candidate = if within(a, b) {
+                                    Some(a)
+                                } else if within(b, a) {
+                                    Some(b)
+                                } else {
+                                    None
+                                };
+                                if let Some(c) = candidate {
+                                    if !intersection.contains(c) {
+                                        intersection.push(c.clone());
+                                    }
+                                }
+                            }
+                        }
+                        result.allow = intersection;
+                    }
+                    result.mode = NetworkMode::Allowlist;
+                }
+                result.host_ports.retain(|p| next.host_ports.contains(p));
+            }
+        }
+        Ok(result)
     }
 
     /// The global file's `runtime.builtin.network` with env and `--set`
@@ -710,7 +1038,7 @@ impl EffectiveConfig {
             .as_ref()
             .and_then(|r| r.dockerfile.clone())
             .unwrap_or_else(|| "Dockerfile.dev".into());
-        resolve_under(git_root, &dockerfile)
+        resolve_under(self.path_base("runtime.dockerfile", git_root), &dockerfile)
     }
 
     /// `workItems.dir` resolved against `git_root`.
@@ -721,7 +1049,7 @@ impl EffectiveConfig {
             .as_ref()
             .and_then(|w| w.dir.clone())
             .unwrap_or_else(|| DEFAULT_WORK_ITEMS_DIR.into());
-        resolve_under(git_root, &dir)
+        resolve_under(self.path_base("workItems.dir", git_root), &dir)
     }
 
     /// `workItems.template` resolved against `git_root`, else
@@ -731,7 +1059,7 @@ impl EffectiveConfig {
             Some(WorkItemsConfig {
                 template: Some(template),
                 ..
-            }) => resolve_under(git_root, template),
+            }) => resolve_under(self.path_base("workItems.template", git_root), template),
             _ => self
                 .work_items_dir(git_root)
                 .join(DEFAULT_WORK_ITEM_TEMPLATE),
@@ -915,16 +1243,75 @@ impl EffectiveConfig {
                 .and_then(|w| w.prerequisites.clone())
         };
         let trusted = self.trusted_prerequisites();
+        let named = self.layers.project.is_some();
+        let mut narrowed = self.trusted_prerequisite_policy(context);
+        for (_, file) in self.policy_files() {
+            if let Some(config) = prerequisites(file) {
+                let restricted = PrerequisitePolicy::resolve(PrerequisitePolicyLayers {
+                    global: trusted.as_ref(),
+                    repo: Some(&config),
+                    task_file: None,
+                    task: None,
+                    flags: &Default::default(),
+                    context,
+                });
+                use super::workflows::CredentialUse;
+                let rank = |use_: CredentialUse| match use_ {
+                    CredentialUse::Deny => 0,
+                    CredentialUse::Ask => 1,
+                    CredentialUse::Allow => 2,
+                };
+                if rank(restricted.git_identity.use_) < rank(narrowed.git_identity.use_) {
+                    narrowed.git_identity = restricted.git_identity;
+                }
+                if rank(restricted.ssh.use_) < rank(narrowed.ssh.use_) {
+                    narrowed.ssh = restricted.ssh;
+                }
+                if rank(restricted.github_token.use_) < rank(narrowed.github_token.use_) {
+                    narrowed.github_token = restricted.github_token;
+                }
+                if config.preflight == Some(super::workflows::PreflightMode::Warn) {
+                    narrowed.preflight = super::workflows::PreflightMode::Warn;
+                }
+                if restricted.unresolved == Some(super::workflows::UnresolvedMode::Fail) {
+                    narrowed.unresolved = restricted.unresolved;
+                }
+            }
+        }
         let repo = prerequisites(&self.layers.repo);
         let task = self.layers.task.as_ref().and_then(prerequisites);
-        PrerequisitePolicy::resolve(PrerequisitePolicyLayers {
+        let mut result = PrerequisitePolicy::resolve(PrerequisitePolicyLayers {
             global: trusted.as_ref(),
             task_file: task.as_ref(),
             repo: repo.as_ref(),
             task: self.flags.squad_task_prerequisites.as_ref(),
             flags: &self.flags.prerequisites,
             context,
-        })
+        });
+        if named {
+            use super::workflows::CredentialUse;
+            let rank = |use_: CredentialUse| match use_ {
+                CredentialUse::Deny => 0,
+                CredentialUse::Ask => 1,
+                CredentialUse::Allow => 2,
+            };
+            if rank(narrowed.git_identity.use_) < rank(result.git_identity.use_) {
+                result.git_identity = narrowed.git_identity;
+            }
+            if rank(narrowed.ssh.use_) < rank(result.ssh.use_) {
+                result.ssh = narrowed.ssh;
+            }
+            if rank(narrowed.github_token.use_) < rank(result.github_token.use_) {
+                result.github_token = narrowed.github_token;
+            }
+            if narrowed.unresolved == Some(super::workflows::UnresolvedMode::Fail) {
+                result.unresolved = narrowed.unresolved;
+            }
+            if narrowed.preflight == super::workflows::PreflightMode::Warn {
+                result.preflight = narrowed.preflight;
+            }
+        }
+        result
     }
 
     /// The operator's ceiling: the trusted global layers alone, with no
@@ -1006,7 +1393,21 @@ impl EffectiveConfig {
         };
         for (layer, entries) in [
             (Layer::Global, layer_guidance(&self.layers.global)),
-            (Layer::Repo, layer_guidance(&self.layers.repo)),
+            (
+                Layer::Project,
+                self.layers
+                    .project
+                    .as_ref()
+                    .map(|p| layer_guidance(&p.file))
+                    .unwrap_or_default(),
+            ),
+            (
+                Layer::Repo,
+                self.layers
+                    .ordinary_repo()
+                    .map(layer_guidance)
+                    .unwrap_or_default(),
+            ),
             (
                 Layer::Task,
                 self.layers
@@ -1030,6 +1431,7 @@ impl EffectiveConfig {
                     .map_or(Layer::Set, |(_, l)| *l);
                 match source {
                     Layer::Global => counts.global += 1,
+                    Layer::Project => counts.project += 1,
                     Layer::Repo => counts.repo += 1,
                     Layer::Task => counts.task += 1,
                     _ => counts.overrides += 1,
@@ -1064,6 +1466,9 @@ fn resolve_under(git_root: &Path, raw: &str) -> PathBuf {
 pub fn default_document() -> Value {
     let mut doc = Value::Object(Default::default());
     for key in CONFIG_KEYS {
+        if key.scope == fields::KeyScope::ProjectMeta {
+            continue;
+        }
         let segments: Vec<&str> = key.path.split('.').collect();
         match segments.iter().position(|s| *s == "*") {
             Some(star) => {
@@ -1203,7 +1608,19 @@ fn merge(layers: &ConfigLayers) -> Result<(Value, BTreeMap<String, Layer>), Data
     let mut provenance = BTreeMap::new();
     let files = [
         (Layer::Global, Some(&layers.global)),
-        (Layer::Repo, Some(&layers.repo)),
+        (Layer::Project, layers.project.as_ref().map(|p| &p.file)),
+        (
+            Layer::Repo,
+            if layers
+                .project
+                .as_ref()
+                .is_some_and(|p| p.setup_source == crate::data::project::SetupSource::Project)
+            {
+                None
+            } else {
+                Some(&layers.repo)
+            },
+        ),
         (Layer::Task, layers.task.as_ref()),
     ];
     for (layer, file) in files {

@@ -470,7 +470,7 @@ pub(crate) fn validate_workspace_mounts(
                 "overlay guest path must be normalized".into(),
             ));
         }
-        let guest_workspace = Path::new("/workspace");
+        let guest_workspace = Path::new(crate::data::workspace::WORKSPACE_GUEST_PATH);
         if guest_workspace.starts_with(guest) && (guest != guest_workspace || host != workspace) {
             return Err(EngineError::Config(
                 "overlay overlaps the workspace mount".into(),

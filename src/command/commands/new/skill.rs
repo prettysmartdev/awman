@@ -142,10 +142,9 @@ pub(super) async fn run(
                     "skill name must be at most 64 characters".into(),
                 ));
             }
-            let dirs = SkillDirs::from_env(
-                command.session.env(),
-                Some(command.session.git_root().to_path_buf()),
-            )?;
+            // Project-owned setup keeps skills in the project folder.
+            let setup = crate::engine::image_prep::image_setup_root(&command.session);
+            let dirs = SkillDirs::from_setup_root(command.session.env(), &setup)?;
             let dir = if f.global {
                 dirs.global_dir()
             } else {
@@ -160,7 +159,7 @@ pub(super) async fn run(
             let root = if f.global {
                 crate::data::fs::data_paths::data_home(command.session.env())?
             } else {
-                command.session.git_root().to_path_buf()
+                setup.path().to_path_buf()
             };
             write_seed(&root, &path, &seed)?;
             author_artifact(

@@ -200,6 +200,8 @@ pub enum ContainerOption {
         model: Option<String>,
     },
     ProgramStatus(crate::engine::agent_runtime::program_status::ProgramStatusBridgeConfig),
+    /// Retain an execution-private source whose overlay was emitted separately.
+    RetainMountGuard(MountGuard),
     Image(ImageRef),
     Entrypoint(Entrypoint),
     Overlay(OverlaySpec),
@@ -207,6 +209,8 @@ pub enum ContainerOption {
     Tmpfs(PathBuf),
     /// Required workspace policy, carried to the backend's final launch check.
     ReadOnlyWorkspace(bool),
+    /// Sealed invocation layout and actual per-container cwd/access.
+    ProjectWorkspace(crate::data::project::ProjectLaunchView),
     /// A private host directory mounted read-write for this execution. The
     /// guard follows the same confirmed-guest-exit lifecycle as prompt mounts.
     TemporaryDirectoryMount {
@@ -535,6 +539,7 @@ pub(crate) const OUTPUT_SECRET_ENV_LABEL: &str = "awman.output-secret-env";
 /// backend consumes. Conflicting options are detected here.
 #[derive(Debug, Clone, Default)]
 pub struct ResolvedContainerOptions {
+    pub project_workspace: Option<crate::data::project::ProjectLaunchView>,
     pub mount_guard: Option<crate::data::mount_authority::MountSourceGuard>,
     pub output_redaction: crate::engine::auth::redaction::RedactionSet,
     pub host_env: Option<crate::data::config::env::EnvSnapshot>,
@@ -842,6 +847,9 @@ impl ResolvedContainerOptions {
                 ));
             }
         }
+        if let Some(view) = &self.project_workspace {
+            return self.validate_project_workspace(view);
+        }
         if !self.read_only_workspace {
             return Ok(());
         }
@@ -925,6 +933,120 @@ impl ResolvedContainerOptions {
                 ));
             }
         }
+        Ok(())
+    }
+
+    /// Validate the complete backend mount union, including prompt/settings mounts.
+    pub fn validate_project_workspace(
+        &self,
+        view: &crate::data::project::ProjectLaunchView,
+    ) -> Result<(), crate::engine::error::EngineError> {
+        use crate::engine::error::EngineError;
+        let bad = |s: &str| EngineError::Config(s.into());
+        view.verify_sources().map_err(|e| bad(&e.to_string()))?;
+        if let Some(env) = &self.host_env {
+            validate_project_sources(view.plan(), env)?;
+        }
+
+        if self.working_dir.as_deref() != Some(view.cwd())
+            || self.read_only_workspace != view.plan().access().is_read_only()
+        {
+            return Err(bad("project cwd/access differs from launch view"));
+        }
+        if self.read_only_workspace && self.allow_docker {
+            return Err(bad("read-only project cannot expose Docker socket"));
+        }
+        let mut mounts = self.overlays.clone();
+        if let Some(settings) = &self.agent_settings {
+            mounts.extend(settings.overlays.clone());
+        }
+        if let Some((host, guest, _)) = &self.system_prompt_file {
+            mounts.push(OverlaySpec {
+                host_path: host.clone(),
+                container_path: guest.clone(),
+                permission: OverlayPermission::ReadOnly,
+            });
+        }
+        if let Some((_, host, guest)) = &self.system_prompt_env_file {
+            mounts.push(OverlaySpec {
+                host_path: host.clone(),
+                container_path: guest.clone(),
+                permission: OverlayPermission::ReadOnly,
+            });
+        }
+        let expected = project_mounts(view.plan());
+        for required in &expected {
+            let actual: Vec<_> = mounts
+                .iter()
+                .filter(|m| m.container_path == required.container_path)
+                .collect();
+            if actual.len() != 1 || *actual[0] != *required {
+                return Err(bad(
+                    "project mount source, destination or access differs from plan",
+                ));
+            }
+        }
+        for (i, a) in mounts.iter().enumerate() {
+            if !crate::data::workspace::is_normalized_guest_path(&a.container_path) {
+                return Err(bad("project mount destination must be normalized"));
+            }
+            if Path::new("/workspace/repos").starts_with(&a.container_path) {
+                return Err(bad("project namespace cannot be a host mount"));
+            }
+            // Only the plan's own repository mounts live under
+            // `/workspace/repos`; any other mount there would look like an
+            // unlisted repository (security review L11).
+            if a.container_path.starts_with("/workspace/repos") && !expected.contains(a) {
+                return Err(bad(
+                    "only the project's repositories may be mounted under /workspace/repos",
+                ));
+            }
+            for b in mounts.iter().skip(i + 1) {
+                if a.container_path.starts_with(&b.container_path)
+                    || b.container_path.starts_with(&a.container_path)
+                {
+                    return Err(bad("project mount destinations overlap"));
+                }
+                let ah =
+                    std::fs::canonicalize(&a.host_path).unwrap_or_else(|_| a.host_path.clone());
+                let bh =
+                    std::fs::canonicalize(&b.host_path).unwrap_or_else(|_| b.host_path.clone());
+                if a.permission != b.permission && (ah.starts_with(&bh) || bh.starts_with(&ah)) {
+                    return Err(bad(
+                        "writable host alias exposes a read-only project source",
+                    ));
+                }
+            }
+            for tmp in &self.tmpfs {
+                if !crate::data::workspace::is_normalized_guest_path(tmp)
+                    || tmp.starts_with(&a.container_path)
+                    || (a.container_path.starts_with(tmp)
+                        && !expected
+                            .iter()
+                            .any(|m| m == a && m.host_path == m.container_path))
+                {
+                    return Err(bad("tmpfs overlaps a project launch mount"));
+                }
+            }
+        }
+        if self.read_only_workspace
+            && self
+                .tmpfs
+                .iter()
+                .filter(|p| p.as_path() == Path::new("/tmp"))
+                .count()
+                != 1
+        {
+            return Err(bad("read-only project requires writable /tmp tmpfs"));
+        }
+        reject_runtime_control_mounts(
+            &mounts,
+            self.host_env.as_ref(),
+            &expected
+                .iter()
+                .map(|o| o.host_path.clone())
+                .collect::<Vec<_>>(),
+        )?;
         Ok(())
     }
 
@@ -1025,11 +1147,20 @@ impl ResolvedContainerOptions {
                 self.agent_identity = Some((agent, model))
             }
             ContainerOption::ProgramStatus(config) => self.program_status = config,
+            ContainerOption::RetainMountGuard(guard) => self.prompt_files.push(guard),
             ContainerOption::Image(v) => self.image = Some(v),
             ContainerOption::Entrypoint(v) => self.entrypoint = Some(v),
             ContainerOption::Overlay(v) => self.overlays.push(v),
             ContainerOption::Tmpfs(v) => self.tmpfs.push(v),
             ContainerOption::ReadOnlyWorkspace(v) => self.read_only_workspace |= v,
+            ContainerOption::ProjectWorkspace(view) => {
+                if self.project_workspace.is_some() {
+                    return Err(ResolveError::Conflict(
+                        "duplicate project launch view".into(),
+                    ));
+                }
+                self.project_workspace = Some(view);
+            }
             ContainerOption::TemporaryFileMount {
                 host_path,
                 container_path,
@@ -1200,6 +1331,10 @@ impl ResolvedContainerOptions {
 
     fn validate(&self) -> Result<(), ResolveError> {
         self.validate_caller_env()?;
+        if let Some(view) = &self.project_workspace {
+            self.validate_project_workspace(view)
+                .map_err(|e| ResolveError::Conflict(e.to_string()))?;
+        }
         // Yolo + Plan are mutually exclusive — yolo grants permissions, plan
         // forbids them.
         if matches!(self.yolo, YoloMode::Enabled) && matches!(self.plan, PlanMode::Enabled) {
@@ -1230,6 +1365,282 @@ impl From<ResolveError> for crate::engine::error::EngineError {
             }
         }
     }
+}
+
+/// Exact individual sources: the namespace's common parent is never mounted.
+pub fn project_mounts(plan: &crate::data::project::ResolvedProjectWorkspace) -> Vec<OverlaySpec> {
+    let permission = |a: crate::data::workspace::WorkspaceAccess| {
+        if a.is_read_only() {
+            OverlayPermission::ReadOnly
+        } else {
+            OverlayPermission::ReadWrite
+        }
+    };
+    plan.repos()
+        .iter()
+        .flat_map(|r| {
+            std::iter::once(OverlaySpec {
+                host_path: r.host_path.clone(),
+                container_path: r.guest_path.clone(),
+                permission: permission(r.access),
+            })
+            .chain(r.git_dirs.iter().map(move |g| OverlaySpec {
+                host_path: g.clone(),
+                container_path: g.clone(),
+                permission: permission(r.access),
+            }))
+        })
+        .chain(plan.setup_mount().map(|s| OverlaySpec {
+            host_path: s.host_path.clone(),
+            container_path: s.guest_path.clone(),
+            permission: permission(s.access),
+        }))
+        .collect()
+}
+pub fn project_workspace_options(
+    view: &crate::data::project::ProjectLaunchView,
+) -> Vec<ContainerOption> {
+    let plan = view.plan();
+    let mut options: Vec<_> = project_mounts(plan)
+        .into_iter()
+        .map(ContainerOption::Overlay)
+        .collect();
+    options.push(ContainerOption::WorkingDir(view.cwd().into()));
+    options.push(ContainerOption::ProjectWorkspace(view.clone()));
+    if plan.access().is_read_only() {
+        options.push(ContainerOption::ReadOnlyWorkspace(true));
+        options.push(ContainerOption::Tmpfs("/tmp".into()));
+    }
+    for (key, value) in [
+        ("awman.project", plan.project_id().to_string()),
+        (
+            "awman.project.bindings",
+            plan.binding_set_digest().to_string(),
+        ),
+        (
+            "awman.project.setup",
+            if plan.setup_source() == crate::data::project::SetupSource::Project {
+                "project".into()
+            } else {
+                "primaryRepo".into()
+            },
+        ),
+    ] {
+        options.push(ContainerOption::Label {
+            key: key.into(),
+            value,
+        });
+    }
+    options
+}
+
+/// The project setup exception is exact; it never admits a config/data home as a repo.
+pub fn validate_project_sources(
+    plan: &crate::data::project::ResolvedProjectWorkspace,
+    env: &crate::data::config::env::EnvSnapshot,
+) -> Result<(), crate::engine::error::EngineError> {
+    use crate::engine::error::EngineError;
+    fn resolved(path: &Path) -> PathBuf {
+        if let Ok(p) = std::fs::canonicalize(path) {
+            return p;
+        }
+        match (path.parent(), path.file_name()) {
+            (Some(parent), Some(name)) => resolved(parent).join(name),
+            _ => path.into(),
+        }
+    }
+    fn overlap(a: &Path, b: &Path) -> bool {
+        a.starts_with(b) || b.starts_with(a)
+    }
+    let config = resolved(&crate::data::fs::data_paths::config_home(env)?);
+    let data = resolved(&crate::data::fs::data_paths::data_home(env)?);
+    let mut protected = vec![config.clone(), data.clone()];
+    if let Some(home) = env.home_dir() {
+        for p in PROTECTED_HOME_ENTRIES {
+            protected.push(resolved(&home.join(p)));
+        }
+    }
+    // awman's own run checkouts live below the data home. A repository source
+    // may be such a checkout only when it replaces the binding's original root
+    // and sits at exactly that repository's managed worktree path; it must
+    // still never contain protected state.
+    let worktrees = crate::data::checkout_paths::WorktreePaths::from_env(env)?;
+    let managed_checkout = |path: &Path, original_root: &Path| {
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|name| {
+                path != resolved(original_root)
+                    && path == resolved(&worktrees.named(&resolved(original_root), name))
+            })
+    };
+    for repo in plan.repos() {
+        for (source, run_checkout) in std::iter::once((&repo.host_path, true))
+            .chain(std::iter::once((&repo.original_root, false)))
+            .chain(repo.git_dirs.iter().map(|dir| (dir, false)))
+        {
+            let path = resolved(source);
+            let managed = run_checkout && managed_checkout(&path, &repo.original_root);
+            let refused = protected.iter().enumerate().any(|(index, p)| {
+                // The first two entries are the config and data homes.
+                if managed && index < 2 {
+                    p.starts_with(&path)
+                } else {
+                    overlap(&path, p)
+                }
+            });
+            if refused {
+                return Err(EngineError::Config(
+                    "project binding or Git mount overlaps protected host state".into(),
+                ));
+            }
+        }
+    }
+    if let Some(setup) = plan.setup_mount() {
+        let path = resolved(&setup.host_path);
+        if path != config.join("projects").join(plan.pin().dir_name.as_str()) {
+            return Err(EngineError::Config(
+                "project setup must be the selected child of the configured projects directory"
+                    .into(),
+            ));
+        }
+        // Config home normally contains setup; it must never be contained by setup.
+        if path == data
+            || data.starts_with(&path)
+            || protected.iter().skip(2).any(|p| overlap(&path, p))
+        {
+            return Err(EngineError::Config(
+                "project setup contains protected host state".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Credential and secret stores below the user's home that no general
+/// directory overlay of a named project may mount (WI 0045). Default
+/// sessions keep their typed `ssh()`/`env()` grants and are checked only
+/// against awman's own state ([`awman_state_roots`]).
+pub const PROTECTED_HOME_ENTRIES: &[&str] = &[
+    ".ssh",
+    ".aws",
+    ".azure",
+    ".kube",
+    ".docker",
+    ".codex",
+    ".claude",
+    ".config/gcloud",
+    ".config/gh",
+    ".git-credentials",
+    ".netrc",
+    ".gnupg",
+    ".password-store",
+    ".local/share/keyrings",
+    "Library/Keychains",
+];
+
+/// awman's own state: the config home (global configuration and the
+/// projects directory) and the data home (approval, trust, lease and daemon
+/// state). No general `dir()` overlay may mount any of them, or a directory
+/// that contains one, in any session; see [`shared_context_stores`] for the
+/// only exception.
+pub fn awman_state_roots(
+    env: &crate::data::config::env::EnvSnapshot,
+) -> Result<Vec<PathBuf>, crate::engine::error::EngineError> {
+    let config = crate::data::fs::data_paths::config_home(env)?;
+    let data = crate::data::fs::data_paths::data_home(env)?;
+    Ok(vec![config.join("projects"), config, data])
+}
+
+/// The shared knowledge stores (`<awman home>/context/global` and
+/// `<awman home>/context/repo`) that a directory overlay may alias, merged
+/// with a same-source `context()` mount. Project context stores are refused
+/// separately with a pointer to `context(project)`.
+pub fn shared_context_stores(
+    env: &crate::data::config::env::EnvSnapshot,
+) -> Result<Vec<PathBuf>, crate::engine::error::EngineError> {
+    let context = crate::data::fs::context_dirs::ContextDirResolver::from_env(env)
+        .map(|r| r.awman_home().join("context"))
+        .map_err(crate::engine::error::EngineError::Data)?;
+    Ok(vec![context.join("global"), context.join("repo")])
+}
+
+/// Whether `source` and `root` overlap in either direction. Paths are
+/// canonicalized where they exist (falling back to the nearest existing
+/// ancestor), and compared case-insensitively on case-insensitive hosts.
+pub fn overlaps_protected_root(source: &Path, root: &Path) -> bool {
+    fn resolved(path: &Path) -> PathBuf {
+        if let Ok(p) = std::fs::canonicalize(path) {
+            return p;
+        }
+        match (path.parent(), path.file_name()) {
+            (Some(parent), Some(name)) => resolved(parent).join(name),
+            _ => path.into(),
+        }
+    }
+    let (source, root) = (resolved(source), resolved(root));
+    if cfg!(any(target_os = "macos", windows)) {
+        let lower = |p: &Path| PathBuf::from(p.to_string_lossy().to_lowercase());
+        let (source, root) = (lower(&source), lower(&root));
+        source.starts_with(&root) || root.starts_with(&source)
+    } else {
+        source.starts_with(&root) || root.starts_with(&source)
+    }
+}
+
+/// Refuse a general directory overlay source that overlaps awman's state,
+/// and, in a named project, any protected credential store.
+pub fn refuse_protected_overlay_source(
+    source: &Path,
+    env: &crate::data::config::env::EnvSnapshot,
+    named_project: bool,
+) -> Result<(), crate::engine::error::EngineError> {
+    let inside_shared_store = shared_context_stores(env)?.iter().any(|store| {
+        let store = std::fs::canonicalize(store).unwrap_or_else(|_| store.clone());
+        let source = std::fs::canonicalize(source).unwrap_or_else(|_| source.to_path_buf());
+        source.starts_with(&store)
+    });
+    let mut roots = if inside_shared_store {
+        Vec::new()
+    } else {
+        awman_state_roots(env)?
+    };
+    if named_project {
+        if let Some(home) = env.home_dir() {
+            roots.extend(PROTECTED_HOME_ENTRIES.iter().map(|p| home.join(p)));
+        }
+    }
+    if roots
+        .iter()
+        .any(|root| overlaps_protected_root(source, root))
+    {
+        return Err(crate::engine::error::EngineError::Config(
+            "directory overlay overlaps protected host state; use its dedicated typed mount".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// General directory overlays cannot borrow the narrowly typed setup/context/credential grants.
+pub fn validate_project_user_overlays(
+    overlays: &[crate::engine::overlay::DirectorySpec],
+    env: &crate::data::config::env::EnvSnapshot,
+    cwd: &Path,
+) -> Result<(), crate::engine::error::EngineError> {
+    for overlay in overlays {
+        let host = Path::new(&overlay.host);
+        let source = std::fs::canonicalize(if host.is_absolute() {
+            host.to_path_buf()
+        } else {
+            cwd.join(host)
+        })
+        .map_err(|e| {
+            crate::engine::error::EngineError::Config(format!(
+                "project directory overlay is unavailable: {e}"
+            ))
+        })?;
+        refuse_protected_overlay_source(&source, env, true)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

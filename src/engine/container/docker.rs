@@ -428,6 +428,16 @@ impl ContainerBackend for DockerBackend {
         background::default_start_background(self.cli(), request)
     }
 
+    fn start_project_background(
+        &self,
+        mut options: ResolvedContainerOptions,
+    ) -> Result<String, EngineError> {
+        if options.host_env.is_none() {
+            options.host_env = self.env.clone();
+        }
+        background::default_start_project_background(self.cli(), options)
+    }
+
     fn exec_in_background(
         &self,
         id: &str,

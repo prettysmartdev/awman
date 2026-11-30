@@ -407,10 +407,20 @@ impl ApiAdmission {
         // result/error to an HTTP status + JSON envelope — no business logic here.
         let policy = SessionCreatePolicy::new(self.workdirs.clone(), session_dir.clone())
             .with_workdir_roots(self.workdir_roots.clone());
-        let plan = submission
-            .request
-            .validate(&policy, self.engines.git_engine.as_ref())
-            .map_err(AdmissionError::SessionCreation)?;
+        // WI 0045: a `project` reference admits a named-project session;
+        // without it (every legacy payload) the session is Default.
+        let plan = if submission.request.project.is_some() {
+            submission.request.validate_project(
+                &policy,
+                self.engines.git_engine.as_ref(),
+                self.engines.git_engine.env(),
+            )
+        } else {
+            submission
+                .request
+                .validate(&policy, self.engines.git_engine.as_ref())
+        }
+        .map_err(AdmissionError::SessionCreation)?;
         // Refuse known repository conflicts before allocating durable state.
         // Remote repository config is unavailable until setup clones it.
         if let Some(authority) = &plan.mount_authority {

@@ -737,3 +737,64 @@ pub(crate) fn anchor_relative_overlays(
     }
     Ok(())
 }
+
+/// Isolate every writable binding of a named-project session (WI 0045 §22.7).
+///
+/// The primary binding resolves `target` exactly like a Default session
+/// (`--branch`/`--pr`/`--worktree`); that worktree is retained after the
+/// session as today. Every secondary Git binding gets a fresh worktree with an
+/// invocation-owned name derived from `run_id`, so two sessions never share a
+/// writable secondary checkout. A plain-directory binding cannot be isolated
+/// and is refused before anything is created. When a secondary fails, only the
+/// secondary worktrees this call created and left unused are removed again.
+pub async fn prepare_project_session_worktrees(
+    target: &SessionWorktreeTarget,
+    session: &Session,
+    git: Arc<GitEngine>,
+    run_id: uuid::Uuid,
+    sink: &mut dyn UserMessageSink,
+) -> Result<Vec<crate::data::project::RepoCheckout>, CommandError> {
+    let pin = session
+        .project()
+        .cloned()
+        .ok_or(CommandError::ProjectPlanMissing)?;
+    if let Some(plain) = pin.bindings.iter().find(|b| !b.is_git) {
+        return Err(CommandError::ProjectWorktreePlainDirectory {
+            slug: plain.slug.to_string(),
+        });
+    }
+    let primary = resolve_session_worktree(target, session, Arc::clone(&git), sink).await?;
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let worker = tokio::task::spawn_blocking(move || {
+        let mut sink = BlockingMessageSink(tx);
+        let name = super::worktree_lifecycle::WorktreeName::Workflow(format!(
+            "session-{}",
+            &run_id.simple().to_string()[..12]
+        ));
+        let mut set = super::worktree_lifecycle::ProjectWorktreeSet::plan(
+            Arc::clone(&git),
+            &pin,
+            run_id,
+            &name,
+            crate::data::workspace::WorkspaceAccess::ReadWrite,
+        )?;
+        // The primary worktree belongs to the session selector: never removed.
+        let mut checkouts = set.after_primary(primary.path.clone(), false, &mut sink)?;
+        if let Some(checkout) = checkouts.iter_mut().find(|c| c.binding == pin.primary) {
+            checkout.branch = primary
+                .branch
+                .clone()
+                .or_else(|| git.current_branch(&primary.path))
+                .unwrap_or_default();
+        }
+        Ok::<_, CommandError>(checkouts)
+    });
+    while let Some(message) = rx.recv().await {
+        sink.write_message(message);
+    }
+    worker
+        .await
+        .map_err(|e| CommandError::Other(format!("project worktree preparation failed: {e}")))?
+}
+
+impl crate::engine::git::GitFrontend for BlockingMessageSink {}

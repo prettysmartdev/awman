@@ -320,6 +320,14 @@ Legend: parity `engine_trace` = identical engine-side outcome for the scripted a
 | `nav.connection_state` | Connection and role indicator | Know whether my actions will reach the engine | n/a | frontend_frame: socket state; Welcome.role | connection pill: Connected / Connecting / Reconnecting / Disconnected, plus 'View only' for a secondary [web only] | display: Context bar: connection pill | present | `web_frontend` | engine | required | web_only |
 | `nav.notice_dismiss` | Dismiss a notice | Clear a message I have read | Enter / Esc | local: none | 'Dismiss' button on each notice | visible_control: Notices | present | `frontend_protocol` | engine | required | view_only |
 
+## workspace
+
+| id | action | user goal | TUI key | daemon operation | browser control / shortcut | web entry point | entry | capability | feature | status | parity |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| `projects.strip` | Browse and select projects | Switch between project groups and see background attention | n/a | frontend_frame: ProjectsProjection snapshot and projects delta; select via ProjectRequest | Project square in the left strip; compact project selector on narrow layouts | visible_control: Left project strip or compact app-bar selector | present | `projects` | engine | required | wire_frame |
+| `projects.create` | Create a project | Group authorized repositories with a shared setup choice | n/a | frontend_frame: typed validate and create ProjectRequest operations | New project (+) button | visible_control: Project strip + button, including Default-only state | present | `projects` | engine | required | wire_frame |
+| `projects.observer` | Observer project permissions | Inspect project state without changing daemon-owned organization | n/a | frontend_frame: observer ProjectRequest mutation refusal | Project state remains visible; controls are disabled | visible_control: Project strip and dialogs | present | `projects` | engine | required | view_only |
+
 ## Web entry points to add or move
 
 ### No web route today (`missing`: 0)
@@ -338,13 +346,13 @@ None.
 
 | status | rows |
 |---|---|
-| required | 218 |
-| total | 218 |
+| required | 221 |
+| total | 221 |
 
 ## Entry-point counts
 
 | entry | rows |
 |---|---|
-| present | 214 |
+| present | 217 |
 | unavailable | 4 |
-| total | 218 |
+| total | 221 |

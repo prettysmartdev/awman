@@ -144,8 +144,9 @@ All steps support the same fields:
 | `abort_on_failure` | bool | no | When `true`, a failure here stops the whole workflow (and kills any running parallel peers) instead of prompting. Defaults to `false` |
 | `read_only_workspace` | bool | no | Mount the workspace read-only for this agent step. Independent of `--plan`; see [`--read-only-workspace`](03-agent-sessions.md#--read-only-workspace) |
 | `settings_profile` | string | no | Use this [settings profile](03-agent-sessions.md#settings-profiles) for the step instead of the command's `--settings-profile`. The same validated name rules apply |
+| `repo` | string | no | In a [named project](#workflows-in-a-project) only: the slug of the repository the step starts in. Defaults to the primary repository |
 
-Field names are **lowercase only** (`name`, `depends_on`, `agent`, `model`, `prompt`, `overlays`, `abort_on_failure`, `read_only_workspace`, `settings_profile`). Uppercase variants are not accepted. Unknown fields (e.g. `dependson`, `Prompt`) are rejected as errors so that typos do not silently take effect.
+Field names are **lowercase only** (`name`, `depends_on`, `agent`, `model`, `prompt`, `overlays`, `abort_on_failure`, `read_only_workspace`, `settings_profile`, `repo`). Uppercase variants are not accepted. Unknown fields (e.g. `dependson`, `Prompt`) are rejected as errors so that typos do not silently take effect.
 
 ### TOML (`.toml`)
 
@@ -1149,6 +1150,64 @@ Repair uses the last successfully launched step's agent and model, with
 `--agent` and `--model` taking precedence. For a parallel group, the last member
 launched in source order supplies these defaults; changing UI focus does not
 change them.
+
+---
+
+## Workflows in a project
+
+Run `exec workflow` in a tab of a named [project](01-concepts.md#projects) to give every step all of the project's repositories. Every agent step, setup step and teardown step mounts them at `/workspace/repos/<slug>` (setup and teardown containers use these paths too), plus [`/awman/project`](07-configuration.md#editing-setup-with-an-agent) with project-owned setup.
+
+### Choosing a repository for a step
+
+Steps run in the primary repository unless they name another with `repo`. Setup and teardown entries accept it too:
+
+```toml
+[[setup]]
+type = "run_shell"
+command = "npm ci"
+repo = "web"
+
+[[step]]
+name = "api"
+prompt = "Add the new endpoint in this repository."
+
+[[step]]
+name = "client"
+repo = "web"
+depends_on = ["api"]
+prompt = "Update the client to call the new endpoint in /workspace/repos/api."
+```
+
+`repo` sets where a step starts; the other repositories stay mounted. An unknown slug is an error, and so is any `repo` in a Default project run.
+
+Credentials and publishing cover the **primary repository only**. These steps cannot name another repository: `pull_branch` and `poll_ci` in setup; `push_branch`, `create_pull_request` and `poll_ci` in teardown. Other steps, such as `run_shell` and `commit_changes`, can.
+
+### Checks before the first step
+
+awman checks every `repo` value, every [`context()` overlay](08-overlays.md#contextproject-and-repository-context-in-a-project) and every agent against the project before it starts. All the agents must [work in a project](03-agent-sessions.md#which-agents-work-in-a-project). `--plan` mounts the whole project read-only, and a step with `read_only_workspace = true` mounts all its repositories read-only.
+
+[Dynamic workflows](06-dynamic-workflows.md) work too. The leader starts in the primary repository and can give its generated steps a `repo`. Because dynamic mode uses a worktree, every project repository must be a Git repository.
+
+### Project worktrees
+
+With `--worktree` (or the worktree implied by `--yolo`, `--auto` or `--dynamic`), **every** repository gets its own worktree, mounted at the usual slug path:
+
+- A writable run is refused, before anything is created, if the project includes a plain directory.
+- The primary repository's worktree behaves as described under [Worktrees](#worktrees), including the questions and [merge-back](#worktree-merge-back).
+- Worktree branches and directories of a project workflow include the project's folder name, so two projects that share a repository never use the same worktree. A branch that already existed before the run is never deleted, even when its unused worktree is removed.
+- Other repositories get a worktree named for the same run. It starts from the last commit, so uncommitted files are not in it. At the end, awman removes one that was not used, and keeps and lists any with changes: their path and branch. It **never merges or pushes them**; review and publish them yourself.
+- Resuming reuses the worktrees. A fresh run stops if another repository still has a worktree of that name; resume the earlier run, or remove it with `git worktree remove`.
+- If a merge fails, no merge-fix agent runs in a project, even if you or `--on-merge-failure agent` ask for one; awman says so and keeps the worktree for you to resolve.
+
+### State and resuming
+
+Workflow state of a project run is saved privately in awman's data home, under the project, never in a bound repository. A paused run is offered for resume only while the project's settings and repositories are unchanged; after a change awman says the paused run was not resumed and starts from the beginning.
+
+While it runs, a project workflow keeps:
+
+- **Its images.** If an image is rebuilt mid-run (for example from another tab), the next step stops with "changed while this invocation was running"; rerun the workflow to use the new image.
+- **Its repository contexts.** Every step mounts the same `/awman/context/repos/<slug>` stores chosen at the start, even if a repository's `origin` changes during the run.
+- **The project.** The project cannot be deleted while the workflow runs, and with a writable project folder its settings cannot be changed through awman either.
 
 ---
 

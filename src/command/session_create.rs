@@ -56,6 +56,10 @@ pub struct SessionCreateRequest {
     /// Remote `https://` only (WI 0145). The caller's Git credential for
     /// this session, kept in daemon memory and never persisted.
     pub git_auth: Option<std::sync::Arc<crate::data::git_transport::GitAuthSpec>>,
+    /// WI 0045: create the session inside a named project on this daemon.
+    /// Absent (every legacy payload) means Default. With it, `workdir` and
+    /// `repo_url` must be absent: the binding decides the directory.
+    pub project: Option<crate::data::project::ProjectLaunchRef>,
 }
 
 /// The security policy a [`SessionCreateRequest`] is validated against. Carries
@@ -357,6 +361,16 @@ pub struct SessionCreatePlan {
     /// `None` for a remote session until setup has created awman's own clone,
     /// whose authority is then derived from the clone path alone.
     pub mount_authority: Option<MountAuthority>,
+    /// WI 0045: the admitted project pin and the record it matched.
+    pub project: Option<Box<ProjectAdmission>>,
+}
+
+/// A project session admitted by policy: pinned once at admission; every
+/// later invocation re-pins within exactly these authorities.
+#[derive(Debug, Clone)]
+pub struct ProjectAdmission {
+    pub pin: crate::data::project::ProjectPin,
+    pub record: crate::data::project::ProjectRecord,
 }
 
 impl SessionCreatePlan {
@@ -428,6 +442,15 @@ impl SessionCreateRequest {
         policy: &SessionCreatePolicy,
         git: &dyn GitRootResolver,
     ) -> Result<SessionCreatePlan, CommandError> {
+        if self.project.is_some() {
+            // Never silently fall back to a Default session.
+            return Err(CommandError::Project(
+                crate::command::error::ProjectOpErrorData {
+                    code: "invalid_request",
+                    message: "a project session must be admitted with validate_project".into(),
+                },
+            ));
+        }
         // One parse, in Layer 2, producing the typed kind every later reader
         // uses (F-48). The `as_str()` matches this replaced ran in three
         // places against three separately-written literal sets.
@@ -489,6 +512,7 @@ impl SessionCreateRequest {
                     merge_refs: Vec::new(),
                     push: false,
                     mount_authority: Some(mount_authority),
+                    project: None,
                 })
             }
             SessionKind::Remote => {
@@ -592,6 +616,7 @@ impl SessionCreateRequest {
                     merge_refs,
                     push: self.push,
                     mount_authority: None,
+                    project: None,
                 })
             }
         }
@@ -721,4 +746,80 @@ pub fn revalidate_restored_authority(
         ));
     }
     Ok(current)
+}
+
+impl SessionCreateRequest {
+    /// WI 0045: admit a session inside a named project. The stored project
+    /// must exist on this daemon, be approved, use the same setup source and
+    /// have exactly the requested binding IDs; every binding is authorized
+    /// by `policy` (the worker workdir allowlist). Project membership grants
+    /// nothing by itself.
+    pub fn validate_project(
+        &self,
+        policy: &SessionCreatePolicy,
+        git: &dyn GitRootResolver,
+        env: &crate::data::config::env::EnvSnapshot,
+    ) -> Result<SessionCreatePlan, CommandError> {
+        use crate::command::project::session::{BindingAuthorizer, ProjectSessionBinder};
+        let Some(launch_ref) = &self.project else {
+            return self.validate(policy, git);
+        };
+        let invalid = |message: &str| {
+            CommandError::Project(crate::command::error::ProjectOpErrorData {
+                code: "invalid_request",
+                message: message.into(),
+            })
+        };
+        if self.workdir.is_some() || self.repo_url.is_some() {
+            return Err(invalid(
+                "`project` replaces `workdir` and `repo_url`; send only the project reference",
+            ));
+        }
+        // Target-issued admission tokens are not implemented on this daemon
+        // (security review L2, behaviour review F07): a supplied token cannot
+        // be verified, so it is refused rather than silently ignored.
+        if launch_ref.admission_token.is_some() {
+            return Err(CommandError::Project(crate::command::error::ProjectOpErrorData {
+                code: "project_job_admission_required",
+                message: "this daemon does not issue or accept project admission tokens; send only the project reference".into(),
+            }));
+        }
+        if self
+            .session_type
+            .as_deref()
+            .is_some_and(|t| !t.eq_ignore_ascii_case("local"))
+            || self.branch.is_some()
+            || self.base_ref.is_some()
+            || !self.merge_refs.is_empty()
+            || self.push
+        {
+            return Err(invalid(
+                "project sessions use their bound local checkouts; remote session fields are not accepted",
+            ));
+        }
+        let store = crate::data::project::ProjectStore::from_env(env)?;
+        let binder = ProjectSessionBinder::with_resolver(&store, git).with_env(env);
+        let (pin, record) =
+            binder.resolve_launch_ref(launch_ref, &BindingAuthorizer::ApiPolicy { policy, git })?;
+        let primary = pin.primary_binding();
+        let workdir = pin
+            .subdir
+            .as_ref()
+            .map_or_else(|| primary.host_root.clone(), |s| primary.host_root.join(s));
+        Ok(SessionCreatePlan {
+            context_key: crate::command::context::session_binding::plan_key(
+                self.context_key.as_deref(),
+            )?,
+            kind: SessionKind::Local,
+            resolved_workdir: workdir,
+            cloned_path: None,
+            repo_url: None,
+            branch: None,
+            base_ref: None,
+            merge_refs: Vec::new(),
+            push: false,
+            mount_authority: Some(primary.authority.clone()),
+            project: Some(Box::new(ProjectAdmission { pin, record })),
+        })
+    }
 }

@@ -3,7 +3,6 @@
 //! recipes, take build leases, acquire images or alter pending-build receipts.
 use super::*;
 use crate::data::image_inputs::{project_inputs_at, DirBuildContext, InputsHash};
-use crate::data::image_tags::project_image_tag;
 use crate::data::session::{AgentName, Session};
 use crate::engine::agent::{preview_agent_dockerfile, AgentRegistry};
 use crate::engine::agent_runtime::ImageAcquisition;
@@ -56,11 +55,9 @@ pub(crate) fn workflow_image_preparation(
         return Ok(None);
     }
     let config = session.effective_config();
-    let context = ImageBuildContext::for_repo(
-        session.git_root(),
-        &config,
-        session.configured_agent().as_str(),
-    );
+    let setup = super::image_setup_root(session);
+    let context =
+        ImageBuildContext::for_setup_root(&setup, &config, session.configured_agent().as_str());
     let home = crate::data::fs::data_paths::data_home(session.env())?;
     let definition = AgentRegistry::resolve_for_session(session, &AgentName::new(agent)?)?;
     let mut preparer = if runtime.capabilities().image_acquisition == ImageAcquisition::Import {
@@ -68,6 +65,7 @@ pub(crate) fn workflow_image_preparation(
     } else {
         AgentImagePreparer::for_runtime(runtime, home, context)
     }
+    .with_setup_root(setup)
     .with_definition_env(session.env().clone())
     .with_definition(definition);
     preparer.preparation_reason(tag, agent)
@@ -95,7 +93,7 @@ impl AgentImagePreparer {
         agent: &str,
     ) -> Result<Option<String>, EngineError> {
         let root = self.context.git_root.clone();
-        let project_tag = project_image_tag(&root);
+        let project_tag = self.project_tag();
         if self.runtime.capabilities().image_acquisition == ImageAcquisition::Build {
             let project = self.runtime.inspect_image(&project_tag)?;
             let Some(project) = project else {

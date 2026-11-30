@@ -203,6 +203,8 @@ pub enum AutoMode {
 /// Options governing how an agent container is invoked.
 #[derive(Debug, Default, Clone)]
 pub struct AgentRunOptions {
+    pub workspace_plan: Option<Arc<crate::data::project::ResolvedProjectWorkspace>>,
+    pub working_dir_override: Option<std::path::PathBuf>,
     pub native_session: Option<crate::data::settings_profile::NativeSessionId>,
     pub profile_state: Option<profile_state::ProfileRunState>,
     /// WI 0070: the execution-private native lifecycle channel mounted at
@@ -732,7 +734,11 @@ fn verify_plan_config_mounts(
     }
     // (guest file, host file the guard read or would have read).
     let mut protected: Vec<(std::path::PathBuf, std::path::PathBuf)> = Vec::new();
-    let workspace = Path::new(crate::data::workspace::WORKSPACE_GUEST_PATH);
+    let workspace = run
+        .workspace_plan
+        .as_ref()
+        .map(|p| p.primary().guest_path.as_path())
+        .unwrap_or(Path::new(crate::data::workspace::WORKSPACE_GUEST_PATH));
     let git_root = comparable_host_path(session.git_root());
     for file in opencode_plan_guard::project_config_files() {
         protected.push((workspace.join(&file), git_root.join(&file)));
@@ -1424,7 +1430,19 @@ impl AgentEngine {
     ) -> Result<Vec<ContainerOption>, EngineError> {
         let mut pins = LaunchMountPins::default();
         let options = self.build_container_options(session, agent, run, credentials, &mut pins)?;
-        pins.verify(session, container_overlays(&options))?;
+        if let Some(plan) = &run.workspace_plan {
+            plan.verify_sources()
+                .map_err(|e| EngineError::Config(e.to_string()))?;
+        } else {
+            pins.verify(session, container_overlays(&options))?;
+        }
+        // Validate the complete union even for inspection-only option callers.
+        if run.workspace_plan.is_some() {
+            crate::engine::container::options::ResolvedContainerOptions::resolve_in(
+                options.clone(),
+                session.env(),
+            )?;
+        }
         Ok(options)
     }
 
@@ -1438,6 +1456,7 @@ impl AgentEngine {
         credentials: &AgentCredentials,
         pins: &mut LaunchMountPins,
     ) -> Result<Vec<ContainerOption>, EngineError> {
+        let mut view = self.project_launch_view(session, agent, run)?;
         if session
             .lease_images()
             .is_some_and(|images| !images.agents.contains_key(agent.as_str()))
@@ -1455,6 +1474,33 @@ impl AgentEngine {
             }
         }
         let def = self.resolve_definition(session, agent)?;
+        if let Some(v) = view.take() {
+            let v = match &def.image {
+                definition::AgentImageSource::UserDockerfile { path } => v
+                    .with_agent_dockerfile(path)
+                    .map_err(|e| EngineError::Config(e.to_string()))?,
+                _ => v,
+            };
+            Self::preflight_project_definition(&v, &def, run.launch_mode)?;
+            view = Some(v);
+        }
+        let mut project_run = run.clone();
+        if let Some(view) = &view {
+            let section = crate::engine::context_prompt::ProjectPromptSection::for_plan(view)?;
+            project_run.system_prompt = Some(crate::engine::context_prompt::with_project_section(
+                &section,
+                run.system_prompt.clone(),
+            ));
+        } else if run.system_prompt.is_some() {
+            let section = crate::engine::context_prompt::ProjectPromptSection::for_default(
+                crate::data::workspace::WorkspaceAccess::from_read_only(self.read_only_workspace),
+            );
+            project_run.system_prompt = Some(crate::engine::context_prompt::with_project_section(
+                &section,
+                run.system_prompt.clone(),
+            ));
+        }
+        let run = &project_run;
         // A `--yolo` launch carries the configured `yoloDisallowedTools`.
         let yolo_run = with_yolo_disallowed_tools(session, &def, run, RunParadigm::Container)?;
         let run: &AgentRunOptions = &yolo_run;
@@ -1479,6 +1525,14 @@ impl AgentEngine {
             .unwrap_or_else(|| session.agent_image_tag(agent.as_str()));
         self.check_agent_cli(&def, &image_tag)?;
         let image = ImageRef::new(image_tag.clone());
+        // Every container of a named-project invocation runs the image revision
+        // its first container used (F02); a rebuild mid-run is refused here.
+        if let Some(plan) = &run.workspace_plan {
+            if let Ok(Some(meta)) = self.runtime.inspect_image(&image_tag) {
+                plan.pin_image(&image_tag, &meta.id)
+                    .map_err(|e| EngineError::Config(e.to_string()))?;
+            }
+        }
         // ACP launches use the agent's ACP entrypoint (e.g. `cline --acp`) and
         // select the persistent piped-stdio container path instead of a PTY, so
         // the JSON-RPC 2.0 framing never passes through a terminal's cooked-mode
@@ -1577,8 +1631,24 @@ impl AgentEngine {
         }
 
         // Mount the project source into the container's working directory.
-        pins.pin(session, session.git_root())?;
-        options.extend(self.workspace_mounts(session)?);
+        if let Some(view) = &view {
+            view.verify_sources()
+                .map_err(|e| EngineError::Config(e.to_string()))?;
+            options.extend(crate::engine::container::options::project_workspace_options(view));
+            if run.launch_mode == LaunchMode::Stdio {
+                if let definition::AdditionalDirsMode::Flag(flag) = &def.additional_dirs {
+                    for (path, _) in view.additional_dirs() {
+                        options.push(ContainerOption::AgentAddDir {
+                            flag: flag.clone(),
+                            container_path: path,
+                        });
+                    }
+                }
+            }
+        } else {
+            pins.pin(session, session.git_root())?;
+            options.extend(self.workspace_mounts(session)?);
+        }
 
         // Overlays — agent settings + user-supplied dirs + skills.
         // Prefer the running image's baked-in `$HOME` (the actual runtime
@@ -1722,6 +1792,17 @@ impl AgentEngine {
         // plan selection relies on, then stage any private settings patch.
         // Both run before any container exists and never touch host files.
         prepare_native_plan(session, &def, run, env_pass, &private_dirs)?;
+        if let Some(view) = &view {
+            crate::engine::container::options::validate_project_sources(
+                view.plan(),
+                session.env(),
+            )?;
+            crate::engine::container::options::validate_project_user_overlays(
+                &run.directory_overlays,
+                session.env(),
+                session.working_dir(),
+            )?;
+        }
         let request = OverlayRequest {
             directories: run.directory_overlays.clone(),
             include_all_skills: run.include_all_skills,
@@ -1792,7 +1873,7 @@ impl AgentEngine {
         }
 
         // System prompt delivery (context overlays).
-        if self.read_only_workspace {
+        if self.read_only_workspace && view.is_none() {
             // The read-only notice is mandatory. Refuse any launch whose
             // delivery channel cannot reach the agent rather than running it
             // with an uninformed agent.
@@ -1816,14 +1897,66 @@ impl AgentEngine {
             }
         }
         if let Some(ref prompt_text) = run.system_prompt {
-            self.emit_system_prompt_options(
-                &def,
-                prompt_text,
-                &run.context_overlays,
-                &mut options,
-            )?;
+            if view.is_some()
+                && matches!(
+                    def.system_prompt_delivery,
+                    SystemPromptMode::AgentsMd | SystemPromptMode::AddDir { .. }
+                )
+            {
+                // An execution-private carrier avoids mutating persistent context, and works without context overlays.
+                let (guard, _) = write_prompt_temp_dir(prompt_text)?;
+                let guest = std::path::PathBuf::from("/awman/prompt");
+                options.push(ContainerOption::TemporaryFileMount {
+                    host_path: guard.host_path().to_path_buf(),
+                    container_path: guest.clone(),
+                    guard,
+                });
+                let flag = match &def.system_prompt_delivery {
+                    SystemPromptMode::AddDir { flag } => flag,
+                    _ => match &def.additional_dirs {
+                        definition::AdditionalDirsMode::Flag(flag) => flag,
+                        _ => unreachable!("preflight carrier capability"),
+                    },
+                };
+                options.push(ContainerOption::AgentAddDir {
+                    flag: flag.clone(),
+                    container_path: guest,
+                });
+            } else {
+                let start = options.len();
+                self.emit_system_prompt_options(
+                    &def,
+                    prompt_text,
+                    &run.context_overlays,
+                    &mut options,
+                )?;
+                if view.is_some() {
+                    for option in &mut options[start..] {
+                        match option {
+                            ContainerOption::SystemPromptFile { container_path, .. }
+                            | ContainerOption::SystemPromptEnvFile { container_path, .. } => {
+                                *container_path = Path::new("/awman/prompt").join(
+                                    container_path.file_name().ok_or_else(|| {
+                                        EngineError::Config("prompt carrier path missing".into())
+                                    })?,
+                                );
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
         }
 
+        if let Some(view) = &view {
+            if matches!(def.settings_mount, definition::SettingsMount::Claude) {
+                trust_project_claude_paths(
+                    view,
+                    container_home.as_deref().unwrap_or("/root"),
+                    &mut options,
+                )?;
+            }
+        }
         if let Some(body) = session.inline_work_item() {
             options.push(ContainerOption::Overlay(
                 crate::engine::container::options::OverlaySpec {
@@ -1834,13 +1967,14 @@ impl AgentEngine {
             ));
         }
         // Default working dir for the agent container.
-        options.push(ContainerOption::WorkingDir(std::path::PathBuf::from(
-            "/workspace",
-        )));
-
-        pins.pin_git_mounts(session, container_overlays(&options))?;
-        check_git_mounts(session, container_overlays(&options))?;
-        if self.read_only_workspace || self.lease_workspace_scope.is_some() {
+        if view.is_none() {
+            options.push(ContainerOption::WorkingDir(std::path::PathBuf::from(
+                "/workspace",
+            )));
+            pins.pin_git_mounts(session, container_overlays(&options))?;
+            check_git_mounts(session, container_overlays(&options))?;
+        }
+        if view.is_none() && (self.read_only_workspace || self.lease_workspace_scope.is_some()) {
             validate_workspace_mounts(
                 &mut options,
                 session.git_root(),
@@ -1912,6 +2046,7 @@ impl AgentEngine {
                 )],
             )?;
             resolved.mount_guard = Some(crate::data::mount_authority::MountSourceGuard {
+                additional: Vec::new(),
                 authority: launch_authority(session)?.clone(),
                 sources: pins.sources,
             });
@@ -1935,19 +2070,23 @@ impl AgentEngine {
                     options,
                     session.env(),
                 )?;
-            // Last engine step before the runtime: the mounts it will create
-            // are checked against the authority and their pinned identities.
-            pins.verify(
-                session,
-                resolved
-                    .overlays
-                    .iter()
-                    .map(|o| (o.host_path.as_path(), o.container_path.as_path())),
-            )?;
-            resolved.mount_guard = Some(crate::data::mount_authority::MountSourceGuard {
-                authority: launch_authority(session)?.clone(),
-                sources: pins.sources,
-            });
+            if let Some(view) = &resolved.project_workspace {
+                resolved.validate_project_workspace(view)?;
+                resolved.mount_guard = Some(view.plan().mount_guard());
+            } else {
+                pins.verify(
+                    session,
+                    resolved
+                        .overlays
+                        .iter()
+                        .map(|o| (o.host_path.as_path(), o.container_path.as_path())),
+                )?;
+                resolved.mount_guard = Some(crate::data::mount_authority::MountSourceGuard {
+                    additional: Vec::new(),
+                    authority: launch_authority(session)?.clone(),
+                    sources: pins.sources,
+                });
+            }
             Ok(ResolvedAgentOptions::Container(Box::new(resolved)))
         }
     }
@@ -1964,6 +2103,12 @@ impl AgentEngine {
         agent: &AgentName,
         run: &AgentRunOptions,
     ) -> Result<Vec<SandboxOption>, EngineError> {
+        if session.project_membership().is_some() || run.workspace_plan.is_some() {
+            return Err(EngineError::UnsupportedOnRuntime {
+                runtime: self.runtime.display_name(),
+                operation: "project workspace (multiple host mounts)",
+            });
+        }
         if self.read_only_workspace {
             return Err(read_only_unsupported(self.runtime.display_name()));
         }
@@ -2141,6 +2286,126 @@ impl AgentEngine {
 
     /// Emit the `ContainerOption` variants for system-prompt delivery, consulting
     /// the agent definition for the correct delivery mechanism.
+    pub fn project_prompt_deliverable(
+        def: &AgentDefinition,
+        launch_mode: LaunchMode,
+    ) -> Result<(), EngineError> {
+        let fail = |reason: &str| EngineError::ProjectPromptUndeliverable {
+            agent: def.name.clone(),
+            reason: reason.into(),
+        };
+        if launch_mode == LaunchMode::Acp && !def.supports_acp {
+            return Err(fail("agent adapter has no supported ACP launch channel"));
+        }
+        match &def.system_prompt_delivery {
+            SystemPromptMode::Unsupported => Err(fail("definition has no system-prompt delivery")),
+            SystemPromptMode::Append
+            | SystemPromptMode::AppendInline { .. }
+            | SystemPromptMode::Replace
+            | SystemPromptMode::AddDir { .. }
+                if launch_mode == LaunchMode::Acp =>
+            {
+                Err(fail("ACP cannot deliver argv system-prompt flags"))
+            }
+            SystemPromptMode::AgentsMd
+                if launch_mode == LaunchMode::Acp
+                    || !matches!(def.additional_dirs, definition::AdditionalDirsMode::Flag(_)) =>
+            {
+                Err(fail(
+                    "AGENTS.md carrier directory has no supported instruction discovery mechanism",
+                ))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    pub fn preflight_project_definition(
+        view: &crate::data::project::ProjectLaunchView,
+        def: &AgentDefinition,
+        mode: LaunchMode,
+    ) -> Result<(), EngineError> {
+        Self::project_prompt_deliverable(def, mode)?;
+        if !view.additional_dirs().is_empty()
+            && (matches!(
+                def.additional_dirs,
+                definition::AdditionalDirsMode::Unsupported
+            ) || (mode == LaunchMode::Acp && !def.acp_additional_dirs))
+        {
+            return Err(EngineError::ProjectAgentDirsUnsupported {
+                agent: def.name.clone(),
+            });
+        }
+        Ok(())
+    }
+
+    fn project_launch_view(
+        &self,
+        session: &Session,
+        agent: &AgentName,
+        run: &AgentRunOptions,
+    ) -> Result<Option<crate::data::project::ProjectLaunchView>, EngineError> {
+        match (
+            session.project_membership(),
+            session.project(),
+            run.workspace_plan.as_ref(),
+        ) {
+            (None, None, None) => {
+                if run.working_dir_override.is_some() {
+                    return Err(EngineError::Config(
+                        "cwd override requires a project plan".into(),
+                    ));
+                }
+                Ok(None)
+            }
+            (Some(membership), Some(pin), Some(plan)) => {
+                if &pin.membership() != membership
+                    || plan.pin() != pin
+                    || session.effective_config().project_revision() != Some(plan.config_revision())
+                    || session.effective_config().setup_source() != Some(plan.setup_source())
+                    || session.setup_root() != pin.setup_root
+                {
+                    return Err(EngineError::Config(
+                        "project launch plan differs from session pin".into(),
+                    ));
+                }
+                if !self.runtime.capabilities().project_workspace() {
+                    return Err(EngineError::UnsupportedOnRuntime {
+                        runtime: self.runtime.display_name(),
+                        operation: "project workspace (multiple host mounts)",
+                    });
+                }
+                if matches!(run.plan, Some(PlanMode::Enabled)) && !plan.access().is_read_only() {
+                    return Err(EngineError::Config(
+                        "planning a named project requires a read-only project launch plan".into(),
+                    ));
+                }
+                if self.read_only_workspace != plan.access().is_read_only() {
+                    return Err(EngineError::Config(
+                        "project plan access differs from engine workspace policy".into(),
+                    ));
+                }
+                let cwd = run
+                    .working_dir_override
+                    .as_deref()
+                    .unwrap_or(plan.primary_cwd());
+                let view = crate::data::project::ProjectLaunchView::new(
+                    Arc::clone(plan),
+                    agent.as_str(),
+                    cwd,
+                    plan.access(),
+                )
+                .map_err(|e| EngineError::Config(e.to_string()))?;
+                view.verify_sources()
+                    .map_err(|e| EngineError::Config(e.to_string()))?;
+                Ok(Some(view))
+            }
+            (None, _, Some(_)) => Err(EngineError::Config(
+                "project plan supplied for Default session".into(),
+            )),
+            _ => Err(EngineError::ProjectPlanMissing),
+        }
+    }
+
     fn emit_system_prompt_options(
         &self,
         def: &AgentDefinition,
@@ -3306,3 +3571,67 @@ mod native_plan_option_tests {
 }
 
 pub mod credential_routes;
+
+/// Stage trust for exactly the paths in this container; never edit the host's Claude config.
+fn trust_project_claude_paths(
+    view: &crate::data::project::ProjectLaunchView,
+    home: &str,
+    options: &mut Vec<ContainerOption>,
+) -> Result<(), EngineError> {
+    let guest = Path::new(home).join(".claude.json");
+    let index = options
+        .iter()
+        .position(|o| matches!(o, ContainerOption::Overlay(s) if s.container_path == guest));
+    let mut config = if let Some(i) = index {
+        let ContainerOption::Overlay(spec) = &options[i] else {
+            unreachable!()
+        };
+        let bytes =
+            std::fs::read(&spec.host_path).map_err(|e| EngineError::io(&spec.host_path, e))?;
+        serde_json::from_slice::<serde_json::Value>(&bytes)
+            .map_err(|e| EngineError::Config(format!("private Claude config: {e}")))?
+    } else {
+        serde_json::json!({})
+    };
+    let mut projects = serde_json::Map::new();
+    for path in std::iter::once(view.cwd().to_path_buf())
+        .chain(view.additional_dirs().into_iter().map(|(p, _)| p))
+    {
+        projects.insert(
+            path.display().to_string(),
+            serde_json::json!({"hasTrustDialogAccepted":true}),
+        );
+    }
+    if !config.is_object() {
+        return Err(EngineError::Config(
+            "private Claude config must be a JSON object".into(),
+        ));
+    }
+    config["projects"] = serde_json::Value::Object(projects);
+    let mut file = tempfile::Builder::new()
+        .prefix("awman-project-claude-")
+        .tempfile()
+        .map_err(|e| EngineError::Other(e.to_string()))?;
+    use std::io::Write as _;
+    file.write_all(
+        serde_json::to_string(&config)
+            .map_err(|e| EngineError::Config(e.to_string()))?
+            .as_bytes(),
+    )
+    .map_err(|e| EngineError::Other(e.to_string()))?;
+    if let Some(i) = index {
+        options.remove(i);
+    }
+    let host_path = file.path().to_path_buf();
+    options.push(ContainerOption::Overlay(
+        crate::engine::container::options::OverlaySpec {
+            host_path,
+            container_path: guest,
+            permission: crate::engine::container::options::OverlayPermission::ReadWrite,
+        },
+    ));
+    options.push(ContainerOption::RetainMountGuard(
+        crate::engine::container::options::MountGuard::new(file),
+    ));
+    Ok(())
+}

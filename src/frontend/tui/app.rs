@@ -64,10 +64,14 @@ pub enum TerminalOp {
     Restore,
 }
 
+mod project_navigation;
+pub use project_navigation::{project_strip_width, ProjectNavigation};
+
 /// Central TUI state. Contains NO business logic — only UI state. Instance
 /// state (sessions, command threads, the squad gateway) lives behind the
 /// Layer 2 [`InstanceBackend`] facade (WI 0142 §5).
 pub struct App {
+    pub projects: ProjectNavigation,
     pub tabs: Vec<Tab>,
     pub active_tab: usize,
     pub active_dialog: Option<Dialog>,
@@ -164,7 +168,9 @@ impl App {
         // the Session object. This also covers the synthetic squad tab.
         backend.adopt_session(&initial_tab.session);
         let squad_indicator = backend.squad_health();
+        let projects = ProjectNavigation::new(backend.projects());
         Self {
+            projects,
             tabs: vec![initial_tab],
             active_tab: 0,
             active_dialog: None,
@@ -222,8 +228,10 @@ impl App {
         {
             self.focus = Focus::CommandBox;
         }
-        if let Some(tab) = self.tabs.get(self.active_tab) {
-            self.backend.focus_hint(&tab.session_id);
+        if !self.project_empty() {
+            if let Some(tab) = self.tabs.get(self.active_tab) {
+                self.backend.focus_hint(&tab.session_id);
+            }
         }
         self.last_active_tab = self.active_tab;
     }
@@ -237,19 +245,29 @@ impl App {
     }
 
     pub fn switch_to_prev_tab(&mut self) {
-        if self.active_tab > 0 {
-            self.active_tab -= 1;
-        } else if !self.tabs.is_empty() {
-            self.active_tab = self.tabs.len() - 1;
-        }
+        self.cycle_project_tab(false);
     }
 
     pub fn switch_to_next_tab(&mut self) {
-        if self.active_tab + 1 < self.tabs.len() {
-            self.active_tab += 1;
-        } else {
-            self.active_tab = 0;
+        self.cycle_project_tab(true);
+    }
+
+    fn cycle_project_tab(&mut self, next: bool) {
+        let visible = self.visible_tab_indices();
+        if visible.is_empty() {
+            return;
         }
+        let current = visible
+            .iter()
+            .position(|i| *i == self.active_tab)
+            .unwrap_or(0);
+        let target = if next {
+            (current + 1) % visible.len()
+        } else {
+            (current + visible.len() - 1) % visible.len()
+        };
+        self.active_tab = visible[target];
+        self.backend.focus_hint(&self.active_tab().session_id);
     }
 
     pub fn close_active_tab(&mut self) {
@@ -265,6 +283,7 @@ impl App {
             return;
         }
         self.tabs.remove(self.active_tab);
+        self.refresh_project_projection();
         if self.active_tab >= self.tabs.len() {
             self.active_tab = self.tabs.len().saturating_sub(1);
         }
@@ -470,6 +489,9 @@ impl App {
         parsed: ParsedCommandBoxInput,
         lease_id: Option<String>,
     ) {
+        if self.project_empty() {
+            return;
+        }
         if let Err(error) = self.backend.admit(&parsed.path) {
             self.status_bar.text = error.to_string();
             return;
@@ -498,7 +520,11 @@ impl App {
             }
         }
         let tab = self.active_tab();
-        let initial_size = initial_pty_size(terminal_size(), tab.git_sidebar_state);
+        let initial_size = initial_pty_size(
+            terminal_size()
+                .map(|(cols, rows)| (cols.saturating_sub(self.project_strip_width(cols)), rows)),
+            tab.git_sidebar_state,
+        );
         let squad_attach =
             tab.squad
                 .as_ref()
@@ -610,7 +636,11 @@ impl App {
         dir: std::path::PathBuf,
         opts: crate::data::session::SessionOpenOptions,
     ) -> Result<usize, crate::command::error::CommandError> {
-        let pty_size = Self::new_tab_pty_size();
+        let pty_size = initial_pty_size(
+            terminal_size()
+                .map(|(cols, rows)| (cols.saturating_sub(self.project_strip_width(cols)), rows)),
+            crate::frontend::tui::git_sidebar::GitSidebarState::Closed,
+        );
         let opened = self.backend.open_tab(OpenTabRequest {
             dir,
             options: opts,
@@ -636,8 +666,11 @@ impl App {
     /// chooses the size, and the instance starts every later launch in the
     /// tab — a workflow step, a parallel peer, an attach — at it.
     fn report_pty_sizes(&mut self) {
-        let terminal = terminal_size();
+        let strip_width = self.project_strip_width(terminal_size().map_or(80, |s| s.0));
+        let terminal = terminal_size()
+            .map(|(cols, rows)| (cols.saturating_sub(self.project_strip_width(cols)), rows));
         for tab in &mut self.tabs {
+            tab.project_strip_width = strip_width;
             let size = initial_pty_size(terminal, tab.git_sidebar_state);
             if tab.reported_pty_size != Some(size) {
                 self.backend.resize_tab(&tab.session_id, size);
@@ -649,6 +682,8 @@ impl App {
     /// Tick all tabs: drain container output, poll for command completion,
     /// poll for stats results, and recompute the per-tab stuck flag.
     pub fn tick_all_tabs(&mut self) {
+        self.poll_project_operations();
+        self.refresh_project_projection();
         if self.command_dialog_active
             && self
                 .command_dialog_deadline
@@ -667,6 +702,7 @@ impl App {
         // reported and engine events land before the next frame.
         self.tick_queue();
         crate::frontend::tui::remote_tab::RemoteTabView::sync(self);
+        self.refresh_project_projection();
     }
 
     /// Mirror the worker controller's queue into the badge (and the open
@@ -868,6 +904,9 @@ impl App {
     /// slot actually rendered maximized gets the modal — the others show
     /// their countdown in the minimized bar instead.
     fn refresh_yolo_countdown_dialog(&mut self) {
+        if self.project_empty() || self.project_modal() || self.projects.highlight.is_some() {
+            return;
+        }
         let active = self.active_tab;
         // Engine-driven yolo countdown: the engine sets yolo_state via the
         // frontend trait; the TUI renders it as a non-modal overlay dialog.
@@ -1020,6 +1059,9 @@ impl App {
                     entry.insert(request);
                 }
             }
+        }
+        if self.project_empty() || self.project_modal() || self.projects.highlight.is_some() {
+            return;
         }
         self.dismiss_stale_report_boards();
         let request = self

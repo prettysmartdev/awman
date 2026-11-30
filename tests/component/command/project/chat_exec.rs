@@ -1,0 +1,473 @@
+//! Launch production commands with two private repos and a recording runtime.
+//! No host agent or real container engine is invoked.
+use super::launch_plan::fixture;
+use awman::{
+    command::{
+        commands::{
+            api_server::event_bus::EventBus,
+            chat::{ChatCommand, ChatCommandFlags},
+            exec_prompt::{ExecPromptCommand, ExecPromptCommandFlags},
+            Command,
+        },
+        dispatch::Engines,
+    },
+    data::{
+        config::{ConfigOverrides, LaunchMode},
+        fs::{ApiPaths, AuthPathResolver},
+        session::{AgentHandle, AgentName, Session},
+        worker::lease_images::LeaseImageBinding,
+        WorkflowStateStore,
+    },
+    engine::{
+        agent::AgentEngine,
+        agent_runtime::{
+            AgentInstance, AgentRuntimeEngine, AgentStats, Capabilities, ImageAcquisition,
+            ReadyAgentOptions, ResolvedAgentOptions,
+        },
+        auth::AuthEngine,
+        container::{options::ResolvedContainerOptions, runtime::ImageMetadata, BuildRequest},
+        error::EngineError,
+        git::GitEngine,
+        overlay::OverlayEngine,
+    },
+    frontend::api::command_frontend::ApiDispatchFrontend,
+};
+use std::sync::{Arc, Mutex};
+
+pub(super) struct Runtime {
+    caps: Capabilities,
+    pub launches: Mutex<Vec<ResolvedContainerOptions>>,
+}
+impl Runtime {
+    pub fn new() -> Self {
+        Self {
+            caps: Capabilities {
+                arbitrary_host_mounts: true,
+                kit_declarative: false,
+                has_image_store: true,
+                image_acquisition: ImageAcquisition::Build,
+                per_launch_vm_settings: false,
+                reports_resource_stats: false,
+            },
+            launches: Default::default(),
+        }
+    }
+}
+impl AgentRuntimeEngine for Runtime {
+    fn runtime_name(&self) -> &'static str {
+        "recording"
+    }
+    fn display_name(&self) -> &'static str {
+        "recording"
+    }
+    fn capabilities(&self) -> &Capabilities {
+        &self.caps
+    }
+    fn is_available(&self) -> bool {
+        true
+    }
+    fn ready_agent(
+        &self,
+        _: &str,
+        _: ReadyAgentOptions,
+        _: &mut dyn awman::data::message::UserMessageSink,
+    ) -> Result<(), EngineError> {
+        panic!("unexpected ready")
+    }
+    fn image_exists(&self, _: &str) -> Result<bool, EngineError> {
+        Ok(true)
+    }
+    fn image_home_dir(&self, _: &str) -> Result<Option<String>, EngineError> {
+        Ok(Some("/home/awman".into()))
+    }
+    fn inspect_image(&self, _: &str) -> Result<Option<ImageMetadata>, EngineError> {
+        Ok(Some(ImageMetadata {
+            id: format!("sha256:{}", "a".repeat(64)),
+            manifest_digest: None,
+            tags: vec![],
+            labels: Default::default(),
+            size_bytes: 0,
+        }))
+    }
+    fn build_image(&self, _: &BuildRequest, _: &mut dyn FnMut(&str)) -> Result<(), EngineError> {
+        panic!("unexpected build")
+    }
+    fn build(&self, options: ResolvedAgentOptions) -> Result<Box<dyn AgentInstance>, EngineError> {
+        let ResolvedAgentOptions::Container(options) = options else {
+            panic!("unexpected sandbox")
+        };
+        self.launches.lock().unwrap().push(*options);
+        Err(EngineError::Other("captured project launch".into()))
+    }
+    fn list_running(&self, _: &Session) -> Result<Vec<AgentHandle>, EngineError> {
+        Ok(vec![])
+    }
+    fn list_running_all(&self) -> Result<Vec<AgentHandle>, EngineError> {
+        Ok(vec![])
+    }
+    fn list_running_with_name_prefix(&self, _: &str) -> Result<Vec<AgentHandle>, EngineError> {
+        Ok(vec![])
+    }
+    fn stats(&self, _: &AgentHandle) -> Result<AgentStats, EngineError> {
+        unreachable!()
+    }
+    fn stop(&self, _: &AgentHandle) -> Result<(), EngineError> {
+        unreachable!()
+    }
+    fn attach(&self, _: &AgentHandle) -> Result<Box<dyn AgentInstance>, EngineError> {
+        unreachable!()
+    }
+}
+pub(super) fn engines(
+    s: &awman_test_support::TestSandbox,
+    session: &Session,
+    runtime: Arc<Runtime>,
+) -> Engines {
+    let env = session.env().clone();
+    let auth = AuthPathResolver::at_home(s.home());
+    let overlay = Arc::new(OverlayEngine::with_auth_resolver(auth.clone()));
+    Engines {
+        runtime: runtime.clone(),
+        container_runtime: None,
+        sandbox_runtime: None,
+        git_engine: Arc::new(GitEngine::with_env(env.clone())),
+        overlay_engine: overlay.clone(),
+        auth_engine: Arc::new(AuthEngine::with_paths(
+            auth,
+            ApiPaths::from_env(&env).unwrap(),
+        )),
+        agent_engine: Arc::new(AgentEngine::new(overlay, runtime)),
+        workflow_state_store: Arc::new(WorkflowStateStore::new(session)),
+        credential_monitor: None,
+        global_config: Arc::new(
+            awman::data::config::effective::process_binding::ProcessBinding::from_config(
+                &session.effective_config(),
+            )
+            .unwrap()
+            .snapshot(&session.effective_config()),
+        ),
+        ephemeral_secrets: Arc::new(Default::default()),
+        lease_workflow_review: None,
+    }
+}
+pub(super) fn flags() -> ChatCommandFlags {
+    ChatCommandFlags {
+        non_interactive: true,
+        plan: false,
+        allow_docker: false,
+        yolo: false,
+        yolo_authorized: false,
+        auto: false,
+        auto_explicit: false,
+        agent: Some("codex".into()),
+        model: None,
+        launch_mode: None,
+        overlay: vec!["context(project),context(repo)".into()],
+        agent_flags: None,
+        session_worktree: None,
+        automation: None,
+    }
+}
+pub(super) fn frontend(command: &str) -> ApiDispatchFrontend {
+    let bus = EventBus::new(1024);
+    ApiDispatchFrontend::new(command, &[], bus.sender())
+}
+fn prepared(session: &mut Session) {
+    session
+        .add_overrides(ConfigOverrides::new(vec![(
+            "agents.auth.refresh.enabled".into(),
+            serde_json::json!(false),
+        )]))
+        .unwrap();
+    session.set_lease_images(LeaseImageBinding {
+        project: format!("sha256:{}", "b".repeat(64)),
+        agents: [("codex".into(), format!("sha256:{}", "a".repeat(64)))].into(),
+    });
+}
+fn check(launch: &ResolvedContainerOptions, read_only: bool) {
+    assert_eq!(
+        launch.working_dir.as_deref(),
+        Some(std::path::Path::new("/workspace/repos/api/src"))
+    );
+    let prompt = &launch
+        .system_prompt_inline
+        .as_ref()
+        .expect("delivered project system prompt")
+        .1;
+    for path in [
+        "/workspace/repos/api",
+        "/workspace/repos/web",
+        "/awman/project",
+        "/awman/project/config.json",
+        "/awman/project/Dockerfile.dev",
+        "/awman/project/.awman/Dockerfile.codex",
+    ] {
+        assert!(prompt.contains(path), "missing {path}: {prompt}");
+    }
+    for path in [
+        "/workspace/repos/api",
+        "/workspace/repos/web",
+        "/awman/project",
+    ] {
+        let mount = launch
+            .overlays
+            .iter()
+            .find(|m| m.container_path == std::path::Path::new(path))
+            .unwrap();
+        assert_eq!(
+            mount.permission == awman::data::config::overlays::OverlayPermission::ReadOnly,
+            read_only
+        );
+        assert!(launch
+            .agent_add_dirs
+            .iter()
+            .any(|(flag, dir)| flag == "--add-dir" && dir == std::path::Path::new(path)));
+    }
+    assert!(!launch
+        .overlays
+        .iter()
+        .any(|m| m.container_path == std::path::Path::new("/workspace")));
+    for path in [
+        "/awman/context/project",
+        "/awman/context/repo",
+        "/awman/context/repos/web",
+    ] {
+        let mount = launch
+            .overlays
+            .iter()
+            .find(|m| m.container_path == std::path::Path::new(path))
+            .unwrap();
+        assert_eq!(
+            mount.permission == awman::data::config::overlays::OverlayPermission::ReadOnly,
+            read_only
+        );
+    }
+}
+#[tokio::test]
+async fn chat_delivers_the_pinned_project_prompt_permissions_and_mounts() {
+    let s=crate::support::sandbox("command::project::chat_exec::chat_delivers_the_pinned_project_prompt_permissions_and_mounts");
+    let mut f = fixture(&s, true, true);
+    prepared(&mut f.session);
+    let rt = Arc::new(Runtime::new());
+    let e = engines(&s, &f.session, rt.clone());
+    let error = ChatCommand::new(flags(), e, f.session)
+        .run_with_frontend(Box::new(frontend("chat")))
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("captured project launch"),
+        "{error}"
+    );
+    check(rt.launches.lock().unwrap().last().unwrap(), false);
+}
+#[tokio::test]
+async fn exec_planning_clamps_every_project_mount_and_context() {
+    let s = crate::support::sandbox(
+        "command::project::chat_exec::exec_planning_clamps_every_project_mount_and_context",
+    );
+    let mut f = fixture(&s, true, true);
+    prepared(&mut f.session);
+    let rt = Arc::new(Runtime::new());
+    let e = engines(&s, &f.session, rt.clone());
+    let flags = ExecPromptCommandFlags {
+        prompt: Some("inspect all repos".into()),
+        non_interactive: true,
+        plan: true,
+        allow_docker: false,
+        yolo: false,
+        yolo_authorized: false,
+        auto: false,
+        auto_explicit: false,
+        agent: Some("codex".into()),
+        model: None,
+        launch_mode: None,
+        overlay: vec!["context(project),context(repo)".into()],
+        agent_flags: None,
+        work_item: None,
+        session_worktree: None,
+        automation: None,
+    };
+    let error = ExecPromptCommand::new(flags, e, f.session)
+        .run_with_frontend(Box::new(frontend("exec prompt")))
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("captured project launch"),
+        "{error}"
+    );
+    check(rt.launches.lock().unwrap().last().unwrap(), true);
+}
+#[tokio::test]
+async fn acp_refuses_unproven_directory_support_before_runtime_or_task_delivery() {
+    let s=crate::support::sandbox("command::project::chat_exec::acp_refuses_unproven_directory_support_before_runtime_or_task_delivery");
+    let f = fixture(&s, true, false);
+    let rt = Arc::new(Runtime::new());
+    let e = engines(&s, &f.session, rt.clone());
+    let mut flags = flags();
+    flags.agent = Some("opencode".into());
+    flags.launch_mode = Some(LaunchMode::Acp);
+    let error = ChatCommand::new(flags, e, f.session)
+        .run_with_frontend(Box::new(frontend("chat")))
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("project") || error.to_string().contains("additional director"),
+        "{error}"
+    );
+    assert!(rt.launches.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn queued_job_reuses_target_snapshot_contexts_image_and_mount_map() {
+    use awman::{
+        command::{project::session::BindingAuthorizer, worker::project},
+        data::workspace::WorkspaceAccess,
+    };
+    let s=crate::support::sandbox("command::project::chat_exec::queued_job_reuses_target_snapshot_contexts_image_and_mount_map");
+    let mut f = fixture(&s, true, true);
+    prepared(&mut f.session);
+    let rt = Arc::new(Runtime::new());
+    let e = engines(&s, &f.session, rt.clone());
+    let mut intent = f.pin.launch_ref(String::new());
+    intent.admission_token = None;
+    let agent = AgentName::new("codex").unwrap();
+    let admitted = project::admit(
+        &f.session,
+        &intent,
+        &BindingAuthorizer::LocalOwner,
+        &e,
+        std::slice::from_ref(&agent),
+        WorkspaceAccess::ReadWrite,
+        LaunchMode::Stdio,
+    )
+    .unwrap();
+    let spec = awman::data::worker::JobSpec {
+        command: vec!["chat".into()],
+        args: vec![],
+        interaction: awman::data::config::daemon::Interaction::Headless,
+        workspace: awman::data::worker::JobWorkspace::Local {
+            workdir: f.session.working_dir().into(),
+        },
+    };
+    let job = admitted.job_spec(spec);
+    let original = admitted.snapshot.plan().to_persisted();
+    drop(admitted);
+    // A changed Git origin cannot move the admitted repository context store.
+    std::fs::write(f.pin.bindings[1].host_root.join(".git/config"), "[core]\nrepositoryformatversion = 0\n[remote \"origin\"]\nurl = https://example.test/new/repo.git\n").unwrap();
+    let resumed = project::resume(
+        &f.session,
+        &job,
+        &BindingAuthorizer::LocalOwner,
+        &e,
+        &[agent],
+    )
+    .unwrap();
+    assert_eq!(original, resumed.snapshot.plan().to_persisted());
+    let error = ChatCommand::new(flags(), e, f.session)
+        .with_admitted_project(resumed)
+        .run_with_frontend(Box::new(frontend("chat")))
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("captured project launch"),
+        "{error}"
+    );
+    check(rt.launches.lock().unwrap().last().unwrap(), false);
+}
+
+#[test]
+fn remote_target_preflight_requires_the_persistent_project_setup_mount() {
+    use awman::{
+        command::{project::session::BindingAuthorizer, worker::project},
+        data::workspace::WorkspaceAccess,
+    };
+    let s=crate::support::sandbox("command::project::chat_exec::remote_target_preflight_requires_the_persistent_project_setup_mount");
+    let f = fixture(&s, true, false);
+    let rt = Arc::new(Runtime::new());
+    let e = engines(&s, &f.session, rt.clone());
+    let mut intent = f.pin.launch_ref(String::new());
+    intent.admission_token = None;
+    std::fs::remove_dir_all(f.pin.setup_root.path()).unwrap();
+    let error = project::admit(
+        &f.session,
+        &intent,
+        &BindingAuthorizer::LocalOwner,
+        &e,
+        &[AgentName::new("codex").unwrap()],
+        WorkspaceAccess::ReadWrite,
+        LaunchMode::Stdio,
+    )
+    .err()
+    .expect("missing setup must refuse");
+    assert!(
+        error.to_string().contains("project") || error.to_string().contains("No such file"),
+        "{error}"
+    );
+    assert!(rt.launches.lock().unwrap().is_empty());
+    assert!(f.pin.bindings.iter().all(|b| b.host_root.is_dir()));
+}
+
+#[tokio::test]
+async fn chat_fake_docker_receives_all_mounts_cwd_and_agent_permissions() {
+    let mut s=crate::support::sandbox("command::project::chat_exec::chat_fake_docker_receives_all_mounts_cwd_and_agent_permissions");
+    s.env_mut().set("AWMAN_TEST_DOCKER", "1");
+    let mut f = fixture(&s, true, true);
+    prepared(&mut f.session);
+    f.session
+        .add_overrides(ConfigOverrides::new(vec![(
+            "runtime.kind".into(),
+            serde_json::json!("docker"),
+        )]))
+        .unwrap();
+    let docker = s.install_fake(crate::support::fake_cli_exe(), "docker");
+    awman_test_support::fakes::docker_cli_baseline(&docker);
+    docker
+        .on(&["image", "inspect"])
+        .stdout("HOME=/home/awman\n");
+    docker
+        .on(&["run"])
+        .stderr("fake project launch stop\n")
+        .exit(42);
+    docker.on(&["stop"]);
+    docker.on(&["rm"]);
+    let engines = Engines::build(&f.session).unwrap();
+    let _ = ChatCommand::new(flags(), engines, f.session)
+        .run_with_frontend(Box::new(frontend("chat")))
+        .await;
+    let calls = docker.calls();
+    let run = calls
+        .iter()
+        .find(|c| c.argv.first().is_some_and(|a| a == "run"))
+        .expect("production docker launch");
+    for path in [
+        "/workspace/repos/api",
+        "/workspace/repos/web",
+        "/awman/project",
+    ] {
+        assert!(
+            run.argv
+                .iter()
+                .any(|arg| arg.ends_with(&format!(":{path}"))),
+            "mount {path}: {:?}",
+            run.argv
+        );
+        assert!(
+            run.argv
+                .windows(2)
+                .any(|a| a[0] == "--add-dir" && a[1] == path),
+            "directory permission {path}: {:?}",
+            run.argv
+        );
+    }
+    assert!(run
+        .argv
+        .windows(2)
+        .any(|a| (a[0] == "-w" || a[0] == "--workdir") && a[1] == "/workspace/repos/api/src"));
+    assert!(
+        run.argv
+            .iter()
+            .any(|arg| arg.contains("/awman/project/config.json")),
+        "project prompt not delivered: {:?}",
+        run.argv
+    );
+}

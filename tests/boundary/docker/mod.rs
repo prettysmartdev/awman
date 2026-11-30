@@ -7,6 +7,7 @@
 //! run names none) and removes what it created, even when it fails.
 
 pub mod engine;
+mod project;
 mod source;
 #[cfg(unix)]
 pub(crate) mod tls;

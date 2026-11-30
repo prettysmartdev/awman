@@ -245,6 +245,17 @@ pub(super) trait ContainerBackend: Send + Sync {
         request: &BackgroundLaunchRequest<'_>,
     ) -> Result<String, EngineError>;
 
+    /// All project sources and cwd are explicit; never add an identity-path workspace mount.
+    fn start_project_background(
+        &self,
+        _options: ResolvedContainerOptions,
+    ) -> Result<String, EngineError> {
+        Err(EngineError::UnsupportedOnRuntime {
+            runtime: self.name(),
+            operation: "project background workspace",
+        })
+    }
+
     fn exec_in_background(
         &self,
         id: &str,

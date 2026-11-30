@@ -112,3 +112,5 @@ pub mod settings_profile;
 
 pub mod automation_records;
 pub mod automation_store;
+
+pub mod project;

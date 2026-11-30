@@ -33,6 +33,8 @@ You can switch among the supported runtimes at any time — each keeps its own s
 
 [Custom agents](15-custom-agents.md) (including `crush` and `maki`) run on `docker`, `apple` and `builtin`.
 
+Named [projects](#projects-and-runtimes) need `docker`, `apple` or `builtin`.
+
 **Invalid values are a fatal error.** If `runtime.kind` holds anything other than the four recognized values above (including the spellings earlier betas used), awman does not fall back to Docker, because launching agents under a different isolation model than the one you configured would be unsafe. Commands that would run an agent print the invalid value and the valid options, then exit; the interactive TUI opens a modal dialog on startup with the same message (press Enter to quit). `awman config …` keeps working so you can fix it (`awman config set runtime.kind docker`), or edit the global config file directly.
 
 ---
@@ -85,6 +87,8 @@ The hash covers:
 - **Agent image:** the `.awman/Dockerfile.<agent>` file and the ID of the project image it was built on, so rebuilding the project image rebuilds the agent images on top of it. When the agent recipe has local `COPY` or `ADD` sources, their files and the context-root and recipe-specific ignore policies are hashed too; editing one of those inputs rebuilds that agent image.
 
 Some sources cannot be resolved to files, so only the Dockerfile text itself covers them: wildcards (`*`, `?`, `[`), variables (`$`), URLs, paths that escape the context, a whole-context copy (`COPY . .`, which would otherwise rebuild on every change), more than 10,000 files in one directory, more than 512 MiB in total, and unreadable paths. `COPY --from=` is ignored, symlinks are hashed by their link target text and never followed, and ignore patterns are not applied to the files being hashed (so excluded files can cause an extra rebuild). `ONBUILD` instructions and `RUN --mount` inputs are not resolved. For unresolved agent recipe inputs, use `ready --build` after changing those files.
+
+A project with [project-owned setup](07-configuration.md#the-project-folder-build-context) builds from its project folder instead of a repository: that folder is the build context, the images are named `awman-project-<folder>-<id>`, and `dev.awman.repo` identifies the project.
 
 ### When images are rebuilt
 
@@ -668,7 +672,33 @@ authentication.
   directory overlays and command mounts are refused. `--allow-docker` is
   refused on `opencode`, `cline` and `antigravity`.
 - `cursor` and `opencode-v2` are refused (no per-execution isolation).
+- Named [projects](#projects-and-runtimes) are refused.
 - awman never deletes a sandbox; removal is always your `sbx rm`.
+
+---
+
+## Projects and runtimes
+
+A session in a named [project](01-concepts.md#projects) needs a runtime that can mount several host directories at once.
+
+| Runtime | Default project | Named projects |
+|---|---|---|
+| `docker` | Yes | Yes, on macOS and Linux |
+| `apple` | Yes | Yes |
+| `builtin` (experimental) | Yes | Yes |
+| `sbx` (experimental) | Yes | No: a sandbox takes a single workspace |
+
+Named projects are not supported on Windows.
+
+awman refuses an unsupported combination rather than dropping a repository or mounting a common parent directory:
+
+| Message | Cause and fix |
+|---|---|
+| `runtime <name> cannot mount a project workspace` | The selected runtime cannot run named projects. [Switch runtime](#switching-runtimes), or work in the Default project |
+| `agent <name> cannot access the required project directories` | The agent cannot open the project's extra directories. See [which agents work in a project](03-agent-sessions.md#which-agents-work-in-a-project) |
+| `project prompt cannot be delivered to <name>: <reason>` | The agent, in this launch mode, cannot receive the project description. Use stdio mode or another agent |
+
+You can still create and browse projects while an unsupported runtime is selected; launching an agent in one is what fails. Under the builtin runtime, per-mount settings such as `runtime.builtin.mountQuota` apply to each project mount.
 
 ---
 

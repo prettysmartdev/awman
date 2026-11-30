@@ -30,7 +30,8 @@ pub(crate) use readiness::workflow_image_preparation;
 pub(crate) mod freshness;
 pub(crate) use freshness::label_runtime_build;
 pub use freshness::{
-    repo_key, ImageBuildOutcome, ImageBuildSpec, ImageFreshness, PreparedSourceImage,
+    repo_key, setup_repo_key, ImageBuildOutcome, ImageBuildSpec, ImageFreshness,
+    PreparedSourceImage,
 };
 pub mod builder;
 #[cfg(test)]
@@ -92,12 +93,27 @@ pub struct ImageBuildContext {
     pub default_agent: String,
 }
 impl ImageBuildContext {
+    /// The session's image root: its project-owned setup folder when the
+    /// session is pinned to one, else its git root (unchanged behaviour).
+    /// Callers building images should also pass [`image_setup_root`] to
+    /// [`AgentImagePreparer::with_setup_root`] so tags use the pinned
+    /// project identity.
     pub fn for_session(session: &crate::data::session::Session, default_agent: &str) -> Self {
-        Self::for_repo(
-            session.git_root(),
+        Self::for_setup_root(
+            &image_setup_root(session),
             &session.effective_config(),
             default_agent,
         )
+    }
+    /// The build context for `root`: Dockerfiles and the configured
+    /// `runtime.dockerfile` resolve against the setup root, and the root is
+    /// the build context. Never another bound repository.
+    pub fn for_setup_root(
+        root: &crate::data::project::SetupRoot,
+        config: &crate::data::config::EffectiveConfig,
+        default_agent: &str,
+    ) -> Self {
+        Self::for_repo(root.path(), config, default_agent)
     }
     pub fn for_repo(
         git_root: &std::path::Path,
@@ -185,6 +201,10 @@ pub struct AgentImagePreparer {
     last_build_inputs: Option<crate::data::image_inputs::InputsHash>,
     last_installed_inputs: Option<String>,
     cancel: crate::engine::oci::CancelToken,
+    /// The typed setup root whose image family this preparer builds. `None`
+    /// derives tags from `context.git_root` as before (Default and
+    /// primary-repo sessions); a project-owned root uses its pinned identity.
+    setup_root: Option<crate::data::project::SetupRoot>,
 }
 impl AgentImagePreparer {
     /// On-demand preparation shared by launches and workflow prerequisites.
@@ -252,6 +272,7 @@ impl AgentImagePreparer {
             last_build_inputs: None,
             last_installed_inputs: None,
             cancel: crate::engine::oci::CancelToken::new(),
+            setup_root: None,
         }
     }
     /// Keep pinned-source ownership separate from the invocation's required image.
@@ -389,15 +410,12 @@ impl AgentImagePreparer {
     /// Whether a source is configured for the default agent image (the
     /// `runtime.builtin.images` entry, else `runtime.builtin.imageSource`).
     pub(crate) fn default_image_has_source(&self) -> bool {
-        let tag = crate::data::image_tags::agent_image_tag(
-            &self.context.git_root,
-            &self.context.default_agent,
-        );
+        let tag = self.agent_tag(&self.context.default_agent);
         self.image_sources.default.is_some() || self.image_sources.images.contains_key(&tag)
     }
     pub(crate) fn can_rebuild_default(&mut self) -> bool {
         let agent = self.context.default_agent.clone();
-        let tag = crate::data::image_tags::agent_image_tag(&self.context.git_root, &agent);
+        let tag = self.agent_tag(&agent);
         let plan = self.plan(&tag, &agent);
         self.default_image_has_source() && !matches!(plan.selection, BuilderSelection::Disabled)
     }
@@ -420,11 +438,11 @@ impl AgentImagePreparer {
                 }
             }
         }
-        let project_tag = crate::data::image_tags::project_image_tag(&self.context.git_root);
+        let project_tag = self.project_tag();
         let project_ref = AgentImagePreparer::normalize_build_reference(&project_tag);
         let mut outputs = HashMap::<(BuildStoreKey, String), Vec<String>>::new();
         for agent in agents {
-            let tag = crate::data::image_tags::agent_image_tag(&self.context.git_root, &agent);
+            let tag = self.agent_tag(&agent);
             let plan = self.plan(&tag, &agent);
             if plan.pinned_default.is_some() {
                 continue;
@@ -482,3 +500,54 @@ impl AgentImagePreparer {
 }
 
 mod prepare;
+
+/// The setup root a session's images are built from and named after.
+///
+/// A session pinned to project-owned setup uses that project folder and its
+/// pinned identity. Every other session keeps its git root, exactly as
+/// image preparation always has (a worktree session builds from its own
+/// checkout); a primary-repo project's git root is its pinned primary.
+pub fn image_setup_root(
+    session: &crate::data::session::Session,
+) -> crate::data::project::SetupRoot {
+    match session.setup_root() {
+        root @ crate::data::project::SetupRoot::Project { .. } => root,
+        crate::data::project::SetupRoot::Repo { .. } => crate::data::project::SetupRoot::Repo {
+            root: session.git_root().to_path_buf(),
+        },
+    }
+}
+
+impl AgentImagePreparer {
+    /// Name and label images after `root` (see [`image_setup_root`]). A
+    /// project-owned root gives `awman-project-<dir>-<id8>` tags, never the
+    /// folder-derived family a repository with the same name would use.
+    pub fn with_setup_root(mut self, root: crate::data::project::SetupRoot) -> Self {
+        self.setup_root = root.is_project_owned().then_some(root);
+        self.plans.clear();
+        self
+    }
+    /// The base image tag of this preparer's image family.
+    pub(crate) fn project_tag(&self) -> String {
+        match &self.setup_root {
+            Some(root) => crate::data::image_tags::setup_project_image_tag(root),
+            None => crate::data::image_tags::project_image_tag(&self.context.git_root),
+        }
+    }
+    /// The agent image tag of this preparer's image family.
+    pub(crate) fn agent_tag(&self, agent: &str) -> String {
+        match &self.setup_root {
+            Some(root) => crate::data::image_tags::setup_agent_image_tag(root, agent),
+            None => crate::data::image_tags::agent_image_tag(&self.context.git_root, agent),
+        }
+    }
+}
+impl AgentImagePreparer {
+    /// The `dev.awman.repo` label value of this preparer's image family.
+    pub(crate) fn repo_key(&self) -> crate::data::image_inputs::RepoKey {
+        match &self.setup_root {
+            Some(root) => freshness::setup_repo_key(root, &self.definition_env),
+            None => freshness::repo_key(&self.context.git_root, &self.definition_env),
+        }
+    }
+}

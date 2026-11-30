@@ -326,6 +326,9 @@ pub struct TabSnapshot {
     pub agents_dashboard: Option<AgentsDashboardWire>,
     pub last_container_summary: Option<LastContainerSummary>,
     pub annotations: Annotations,
+    /// The tab's project. Absent (legacy payloads included) means Default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<crate::data::project::ProjectId>,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FrontendSummary {
@@ -371,6 +374,125 @@ pub struct InstanceSnapshot {
     pub squad_health: SquadHealthWire,
     pub pending_dialogs: Vec<PendingDialog>,
     pub running_jobs: usize,
+    /// Project grouping projection. Absent in legacy payloads: Default only.
+    #[serde(default)]
+    pub projects: ProjectsProjection,
+}
+
+// ─── Project grouping projection (WI 0045) ──────────────────────────────────
+
+/// The project strip/sidebar state of one instance. Frontends replace it
+/// wholesale whenever `revision` changes. It groups the flat tab list by
+/// project without re-indexing it: `ProjectEntry::tabs` lists tab IDs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectsProjection {
+    #[serde(default)]
+    pub revision: u64,
+    /// False while only Default exists (the TUI hides its sidebar).
+    #[serde(default)]
+    pub sidebar_visible: bool,
+    /// The selected project; `None` = Default.
+    #[serde(default)]
+    pub selected: Option<crate::data::project::ProjectId>,
+    /// Default first, then the instance's open projects in order.
+    #[serde(default = "ProjectsProjection::default_entries")]
+    pub entries: Vec<ProjectEntry>,
+    #[serde(default)]
+    pub malformed: Vec<MalformedProjectView>,
+}
+impl Default for ProjectsProjection {
+    fn default() -> Self {
+        Self::default_only(vec![], None)
+    }
+}
+impl ProjectsProjection {
+    fn default_entries() -> Vec<ProjectEntry> {
+        vec![ProjectEntry::default_project(vec![], None, 0)]
+    }
+    /// The projection of an instance with no named project.
+    pub fn default_only(tabs: Vec<TabId>, last_tab: Option<TabId>) -> Self {
+        Self {
+            revision: 0,
+            sidebar_visible: false,
+            selected: None,
+            entries: vec![ProjectEntry::default_project(tabs, last_tab, 0)],
+            malformed: vec![],
+        }
+    }
+    pub fn entry(&self, id: Option<crate::data::project::ProjectId>) -> Option<&ProjectEntry> {
+        self.entries.iter().find(|e| e.id == id)
+    }
+    /// The project a tab belongs to (`Some(None)` = Default), when listed.
+    pub fn project_of(&self, tab: &TabId) -> Option<Option<crate::data::project::ProjectId>> {
+        self.entries
+            .iter()
+            .find(|e| e.tabs.contains(tab))
+            .map(|e| e.id)
+    }
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectEntry {
+    /// `None` = Default.
+    pub id: Option<crate::data::project::ProjectId>,
+    pub name: String,
+    /// 1–2 characters, unique within the strip.
+    pub abbreviation: String,
+    pub status: ProjectEntryStatus,
+    /// This project's tabs in tab-bar order.
+    #[serde(default)]
+    pub tabs: Vec<TabId>,
+    #[serde(default)]
+    pub last_tab: Option<TabId>,
+    /// Pending dialogs plus stuck tabs in this project.
+    #[serde(default)]
+    pub attention: u32,
+    #[serde(default)]
+    pub setup_source: Option<crate::data::project::SetupSource>,
+    /// Config revision required by mutations.
+    #[serde(default)]
+    pub revision: Option<String>,
+    #[serde(default)]
+    pub repos: Vec<ProjectRepoView>,
+}
+impl ProjectEntry {
+    pub fn default_project(tabs: Vec<TabId>, last_tab: Option<TabId>, attention: u32) -> Self {
+        Self {
+            id: None,
+            name: crate::data::project::DEFAULT_PROJECT_NAME.into(),
+            abbreviation: "D".into(),
+            status: ProjectEntryStatus::Ready,
+            tabs,
+            last_tab,
+            attention,
+            setup_source: None,
+            revision: None,
+            repos: vec![],
+        }
+    }
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum ProjectEntryStatus {
+    Ready,
+    NeedsApproval,
+    Unavailable { code: String, message: String },
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectRepoView {
+    pub id: crate::data::project::RepoBindingId,
+    pub slug: String,
+    /// Display form of the host root (or remote URL); never a mount grant.
+    pub root_display: String,
+    pub mount_scope: crate::data::project::BindingMountScope,
+    pub guest_path: String,
+    pub is_primary: bool,
+    pub available: bool,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MalformedProjectView {
+    pub dir_name: String,
+    pub code: String,
+    pub message: String,
 }
 /// `GET /v1/engine/instances` row.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -547,6 +669,54 @@ pub enum InstanceDelta {
     DialogResolved {
         dialog_id: DialogId,
     },
+    /// Sent only to frontends that acknowledged the `projects` capability.
+    Projects(ProjectsProjection),
+}
+
+impl InstanceDelta {
+    /// The tab a delta is about, if any. The host uses it to keep
+    /// named-project tabs away from frontends without project support.
+    pub fn tab_id(&self) -> Option<&TabId> {
+        match self {
+            Self::TabOpened(tab) => Some(&tab.tab_id),
+            Self::TabClosed { tab_id }
+            | Self::TabLabel { tab_id, .. }
+            | Self::Phase { tab_id, .. }
+            | Self::Workflow { tab_id, .. }
+            | Self::SlotLaunched { tab_id, .. }
+            | Self::SlotContainerName { tab_id, .. }
+            | Self::SlotExited { tab_id, .. }
+            | Self::SlotStuck { tab_id, .. }
+            | Self::SlotStats { tab_id, .. }
+            | Self::SlotCountdownKind { tab_id, .. }
+            | Self::SlotYolo { tab_id, .. }
+            | Self::SlotAcpUpdate { tab_id, .. }
+            | Self::SlotAcpPermission { tab_id, .. }
+            | Self::GroupStarted { tab_id }
+            | Self::GroupFinished { tab_id }
+            | Self::FocusedSlot { tab_id, .. }
+            | Self::Yolo { tab_id, .. }
+            | Self::YoloMode { tab_id, .. }
+            | Self::Stuck { tab_id, .. }
+            | Self::GitSummary { tab_id, .. }
+            | Self::StatusLine { tab_id, .. }
+            | Self::StatusLogReset { tab_id }
+            | Self::AgentsDashboard { tab_id, .. }
+            | Self::LastContainerSummary { tab_id, .. }
+            | Self::ActiveTabHint { tab_id } => Some(tab_id),
+            Self::Annotations {
+                target: AnnotationTarget::Tab { tab_id },
+                ..
+            } => Some(tab_id),
+            Self::DialogPending(pending) => Some(&pending.tab_id),
+            Self::Annotations { .. }
+            | Self::FrontendAttached(_)
+            | Self::FrontendDetached { .. }
+            | Self::SquadHealth(_)
+            | Self::DialogResolved { .. }
+            | Self::Projects(_) => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

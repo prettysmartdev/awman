@@ -22,6 +22,7 @@ pub enum SandboxOption {
     AgentId(String),
     EntrypointOverride(Entrypoint),
     WorkspaceDir(PathBuf),
+    WorkspaceIdentity(String),
     ExtraOverlay(OverlaySpec),
     EnvPassthrough(EnvVar),
     EnvLiteral(EnvLiteral),
@@ -90,6 +91,7 @@ pub enum SandboxOption {
 /// sandbox backend consumes.
 #[derive(Debug, Clone, Default)]
 pub struct ResolvedSandboxOptions {
+    pub workspace_identity: Option<String>,
     /// Authority and source identities admitted by the engine, retained to create.
     pub mount_guard: Option<crate::data::mount_authority::MountSourceGuard>,
     pub host_env: Option<crate::data::config::env::EnvSnapshot>,
@@ -171,6 +173,7 @@ impl ResolvedSandboxOptions {
             SandboxOption::ProgramStatus(config) => self.program_status = config,
             SandboxOption::AgentId(v) => self.agent_id = v,
             SandboxOption::EntrypointOverride(v) => self.entrypoint_override = Some(v),
+            SandboxOption::WorkspaceIdentity(v) => self.workspace_identity = Some(v),
             SandboxOption::WorkspaceDir(v) => self.workspace_dir = v,
             SandboxOption::ExtraOverlay(v) => self.extra_overlays.push(v),
             SandboxOption::EnvPassthrough(v) => self.env_passthrough.push(v),

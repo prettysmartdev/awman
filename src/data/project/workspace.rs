@@ -1,0 +1,745 @@
+//! Immutable invocation workspace and narrowed per-container launch view.
+use super::*;
+use crate::data::{mount_authority::MountAuthority, workspace::WorkspaceAccess};
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MountedRepo {
+    pub binding: RepoBindingId,
+    pub slug: RepoSlug,
+    pub host_path: PathBuf,
+    pub original_root: PathBuf,
+    pub guest_path: PathBuf,
+    pub access: WorkspaceAccess,
+    pub authority: MountAuthority,
+    pub git_dirs: Vec<PathBuf>,
+    pub is_git: bool,
+    pub is_primary: bool,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectSetupMount {
+    pub host_path: PathBuf,
+    pub guest_path: PathBuf,
+    pub access: WorkspaceAccess,
+    pub authority: MountAuthority,
+    pub config_guest_path: PathBuf,
+    pub base_dockerfile_guest_path: PathBuf,
+    pub agent_dockerfile_guest_path: Option<PathBuf>,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedProjectWorkspace {
+    pin: ProjectPin,
+    repos: Vec<MountedRepo>,
+    setup: Option<ProjectSetupMount>,
+    access: WorkspaceAccess,
+    cwd: PathBuf,
+    digest: String,
+    sources: Vec<(
+        PathBuf,
+        Option<crate::data::mount_authority::SourceIdentity>,
+    )>,
+    /// Image identities recorded by the first container of this invocation
+    /// that used each image reference; shared by every clone of the plan.
+    image_pins: ImagePins,
+}
+
+/// The image revision each image reference resolved to when an invocation
+/// first used it (behaviour review F02). Every later container of the same
+/// invocation (steps, retries, setup/teardown, leaders) must find the same
+/// identity, so a rebuild from another tab cannot change the image of a
+/// running workflow; such a launch is refused instead. Never persisted; not
+/// part of plan equality.
+#[derive(Debug, Clone, Default)]
+pub struct ImagePins(std::sync::Arc<std::sync::Mutex<std::collections::BTreeMap<String, String>>>);
+impl PartialEq for ImagePins {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+impl Eq for ImagePins {}
+impl ImagePins {
+    /// Record `id` for `image` on first use; refuse a different identity later.
+    pub fn check(&self, image: &str, id: &str) -> Result<(), ProjectWorkspaceError> {
+        let mut pins = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        match pins.get(image) {
+            Some(pinned) if pinned != id => Err(ProjectWorkspaceError::ImageChanged {
+                image: image.to_string(),
+            }),
+            Some(_) => Ok(()),
+            None => {
+                pins.insert(image.to_string(), id.to_string());
+                Ok(())
+            }
+        }
+    }
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RepoCheckout {
+    pub binding: RepoBindingId,
+    pub original_root: PathBuf,
+    pub run_checkout: PathBuf,
+    pub branch: String,
+    pub base: Option<String>,
+    pub git_common_dir: PathBuf,
+    pub created_by_run: bool,
+}
+pub struct ProjectWorkspaceInput<'a> {
+    pub pin: &'a ProjectPin,
+    pub access: WorkspaceAccess,
+    pub project_dockerfile_override: Option<&'a Path>,
+    pub agent: Option<&'a str>,
+    pub other_guest_paths: &'a [PathBuf],
+}
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ProjectWorkspaceError {
+    #[error("project destinations overlap: {a}, {b}")]
+    DestinationConflict { a: String, b: String },
+    #[error("overlay {overlay} hides project mount {mount}")]
+    OverlayHidesMount { overlay: PathBuf, mount: PathBuf },
+    #[error("project host roots overlap: {a}, {b}")]
+    HostOverlap { a: PathBuf, b: PathBuf },
+    #[error("subdirectory outside binding: {subdir}")]
+    SubdirOutsideBinding { subdir: String },
+    #[error("Dockerfile outside selected setup: {path}")]
+    SetupDockerfileOutsideProject { path: PathBuf },
+    #[error("unknown project binding: {0}")]
+    UnknownBinding(RepoBindingId),
+    #[error("invalid/unavailable project workspace: {0}")]
+    Persisted(String),
+    #[error(
+        "image {image} changed while this invocation was running; rerun it to use the new image"
+    )]
+    ImageChanged { image: String },
+}
+impl ResolvedProjectWorkspace {
+    pub fn build(input: ProjectWorkspaceInput<'_>) -> Result<Self, ProjectWorkspaceError> {
+        input.pin.validate().map_err(invalid)?;
+        let pin = input.pin.clone();
+        let repos = pin
+            .bindings
+            .iter()
+            .map(|b| MountedRepo {
+                binding: b.id,
+                slug: b.slug.clone(),
+                host_path: b.host_root.clone(),
+                original_root: b.host_root.clone(),
+                guest_path: Path::new("/workspace/repos").join(b.slug.as_str()),
+                access: input.access,
+                authority: b.authority.clone(),
+                git_dirs: b.authority.git_dirs().to_vec(),
+                is_git: b.is_git,
+                is_primary: b.id == pin.primary,
+            })
+            .collect::<Vec<_>>();
+        let primary = repos
+            .iter()
+            .find(|r| r.is_primary)
+            .ok_or_else(|| invalid("missing primary"))?;
+        let cwd = pin.subdir.as_ref().map_or_else(
+            || primary.guest_path.clone(),
+            |subdir| primary.guest_path.join(subdir),
+        );
+        let setup = if pin.setup_source == SetupSource::Project {
+            let root = pin.setup_root.path();
+            let authority = MountAuthority::project_setup(
+                root.parent().ok_or_else(|| invalid("setup parent"))?,
+                pin.dir_name.as_str(),
+            )
+            .map_err(invalid)?;
+            if authority.root() != root {
+                return Err(invalid("setup canonical root mismatch"));
+            }
+            let base = input
+                .project_dockerfile_override
+                .unwrap_or(Path::new("Dockerfile.dev"));
+            let base = if base.is_absolute() {
+                base.to_path_buf()
+            } else {
+                root.join(base)
+            };
+            let relative = base.strip_prefix(root).map_err(|_| {
+                ProjectWorkspaceError::SetupDockerfileOutsideProject { path: base.clone() }
+            })?;
+            normal_relative(relative)?;
+            let guest = PathBuf::from("/awman/project");
+            let agent = input.agent.map(agent_dockerfile).transpose()?;
+            Some(ProjectSetupMount {
+                host_path: root.to_path_buf(),
+                guest_path: guest.clone(),
+                access: input.access,
+                authority,
+                config_guest_path: guest.join("config.json"),
+                base_dockerfile_guest_path: guest.join(relative),
+                agent_dockerfile_guest_path: agent.map(|p| guest.join(p)),
+            })
+        } else {
+            None
+        };
+        let mut plan = Self {
+            digest: pin.binding_set_digest(),
+            pin,
+            repos,
+            setup,
+            access: input.access,
+            cwd,
+            sources: Vec::new(),
+            image_pins: ImagePins::default(),
+        };
+        plan.validate_layout(input.other_guest_paths)?;
+        plan.capture_sources()?;
+        Ok(plan)
+    }
+
+    fn capture_sources(&mut self) -> Result<(), ProjectWorkspaceError> {
+        self.sources = self
+            .repos
+            .iter()
+            .flat_map(|r| {
+                std::iter::once(r.host_path.clone())
+                    .chain(r.git_dirs.clone())
+                    .chain(std::iter::once(r.original_root.clone()))
+            })
+            .chain(self.setup.iter().map(|s| s.host_path.clone()))
+            .map(|p| {
+                let identity =
+                    crate::data::mount_authority::SourceIdentity::of(&p).map_err(invalid)?;
+                if identity.is_none() {
+                    return Err(invalid(
+                        "project mount identity unavailable on this platform",
+                    ));
+                }
+                Ok((p, identity))
+            })
+            .collect::<Result<_, _>>()?;
+        Ok(())
+    }
+
+    pub fn pin(&self) -> &ProjectPin {
+        &self.pin
+    }
+
+    /// Recheck every original and runtime source, including inode identity, before runtime create.
+    pub fn verify_sources(&self) -> Result<(), ProjectWorkspaceError> {
+        for b in &self.pin.bindings {
+            b.authority.check_workspace(&b.host_root).map_err(invalid)?;
+        }
+        for r in &self.repos {
+            directory_access(&r.host_path, r.access)?;
+            if !r.access.is_read_only()
+                && std::fs::metadata(&r.host_path)
+                    .map_err(invalid)?
+                    .permissions()
+                    .readonly()
+            {
+                return Err(invalid("required writable repository is not writable"));
+            }
+            r.authority.check_workspace(&r.host_path).map_err(invalid)?;
+            for g in &r.git_dirs {
+                r.authority.check_git_mount(g, g).map_err(invalid)?;
+            }
+        }
+        if let Some(s) = &self.setup {
+            directory_access(&s.host_path, s.access)?;
+            if !s.access.is_read_only()
+                && std::fs::metadata(&s.host_path)
+                    .map_err(invalid)?
+                    .permissions()
+                    .readonly()
+            {
+                return Err(invalid("required writable project setup is not writable"));
+            }
+            let a = MountAuthority::project_setup(
+                s.host_path
+                    .parent()
+                    .ok_or_else(|| invalid("setup parent"))?,
+                self.pin.dir_name.as_str(),
+            )
+            .map_err(invalid)?;
+            if a != s.authority {
+                return Err(invalid("setup authority changed"));
+            }
+        }
+        for (path, identity) in &self.sources {
+            if crate::data::mount_authority::SourceIdentity::of(path).map_err(invalid)? != *identity
+            {
+                return Err(invalid("project source identity changed"));
+            }
+        }
+        if let Some(subdir) = &self.pin.subdir {
+            let root = &self.primary().host_path;
+            let actual = std::fs::canonicalize(root.join(subdir)).map_err(invalid)?;
+            if !actual.starts_with(root) || !actual.is_dir() {
+                return Err(ProjectWorkspaceError::SubdirOutsideBinding {
+                    subdir: subdir.clone(),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    pub fn mount_guard(&self) -> crate::data::mount_authority::MountSourceGuard {
+        crate::data::mount_authority::MountSourceGuard {
+            authority: self.primary().authority.clone(),
+            additional: self
+                .repos
+                .iter()
+                .filter(|r| !r.is_primary)
+                .map(|r| r.authority.clone())
+                .chain(self.setup.iter().map(|s| s.authority.clone()))
+                .collect(),
+            sources: self.sources.clone(),
+        }
+    }
+
+    pub fn validate_layout(&self, other: &[PathBuf]) -> Result<(), ProjectWorkspaceError> {
+        let mounts: Vec<_> = self
+            .repos
+            .iter()
+            .flat_map(|r| {
+                std::iter::once((&r.host_path, &r.guest_path))
+                    .chain(r.git_dirs.iter().map(|g| (g, g)))
+            })
+            .chain(self.setup.iter().map(|s| (&s.host_path, &s.guest_path)))
+            .collect();
+        for (i, (host, guest)) in mounts.iter().enumerate() {
+            normal_absolute(host)?;
+            normal_absolute(guest)?;
+            for (h, g) in mounts.iter().skip(i + 1) {
+                if overlaps(host, h) {
+                    return Err(ProjectWorkspaceError::HostOverlap {
+                        a: (*host).clone(),
+                        b: (*h).clone(),
+                    });
+                }
+                if overlaps(guest, g) {
+                    return Err(ProjectWorkspaceError::DestinationConflict {
+                        a: guest.display().to_string(),
+                        b: g.display().to_string(),
+                    });
+                }
+            }
+            for overlay in other {
+                normal_absolute(overlay)?;
+                if overlaps(guest, overlay) {
+                    return Err(ProjectWorkspaceError::OverlayHidesMount {
+                        overlay: overlay.clone(),
+                        mount: (*guest).clone(),
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+    pub fn project_id(&self) -> ProjectId {
+        self.pin.project_id
+    }
+    pub fn project_name(&self) -> &ProjectName {
+        &self.pin.name
+    }
+    pub fn config_revision(&self) -> &ProjectRevision {
+        &self.pin.config_revision
+    }
+    pub fn setup_source(&self) -> SetupSource {
+        self.pin.setup_source
+    }
+    pub fn repos(&self) -> &[MountedRepo] {
+        &self.repos
+    }
+    pub fn primary(&self) -> &MountedRepo {
+        self.repos
+            .iter()
+            .find(|r| r.is_primary)
+            .expect("validated plan primary")
+    }
+    pub fn repo_by_slug(&self, slug: &str) -> Option<&MountedRepo> {
+        self.repos.iter().find(|r| r.slug.as_str() == slug)
+    }
+    pub fn setup_mount(&self) -> Option<&ProjectSetupMount> {
+        self.setup.as_ref()
+    }
+    pub fn access(&self) -> WorkspaceAccess {
+        self.access
+    }
+    pub fn primary_cwd(&self) -> &Path {
+        &self.cwd
+    }
+    pub fn cwd_for_slug(&self, slug: &str) -> Option<PathBuf> {
+        self.repo_by_slug(slug).map(|r| r.guest_path.clone())
+    }
+    pub fn additional_dirs(&self) -> Vec<(PathBuf, WorkspaceAccess)> {
+        self.repos
+            .iter()
+            .filter(|r| r.guest_path != self.cwd)
+            .map(|r| (r.guest_path.clone(), r.access))
+            .chain(self.setup.iter().map(|s| (s.guest_path.clone(), s.access)))
+            .collect()
+    }
+    pub fn guest_path_for(&self, host: &Path) -> Option<PathBuf> {
+        self.repos
+            .iter()
+            .map(|r| (&r.host_path, &r.guest_path))
+            .chain(self.setup.iter().map(|s| (&s.host_path, &s.guest_path)))
+            .filter_map(|(root, guest)| {
+                host.strip_prefix(root)
+                    .ok()
+                    .map(|rel| (root.components().count(), guest.join(rel)))
+            })
+            .max_by_key(|(len, _)| *len)
+            .map(|(_, p)| p)
+    }
+    pub fn context_project_id(&self) -> ProjectId {
+        self.pin.project_id
+    }
+    pub fn binding_set_digest(&self) -> &str {
+        &self.digest
+    }
+    /// Caller verifies Git ownership before supplying substituted checkouts.
+    pub fn rerooted(&self, checkouts: &[RepoCheckout]) -> Result<Self, ProjectWorkspaceError> {
+        self.verify_sources()?;
+        let mut next = self.clone();
+        let mut seen = std::collections::HashSet::new();
+        for c in checkouts {
+            if !seen.insert(c.binding) {
+                return Err(invalid("duplicate worktree binding"));
+            }
+            let r = next
+                .repos
+                .iter_mut()
+                .find(|r| r.binding == c.binding)
+                .ok_or(ProjectWorkspaceError::UnknownBinding(c.binding))?;
+            if c.original_root != r.original_root || !r.is_git {
+                return Err(invalid("worktree source mismatch"));
+            }
+            normal_absolute(&c.run_checkout)?;
+            r.authority = self
+                .pin
+                .binding(c.binding)
+                .ok_or(ProjectWorkspaceError::UnknownBinding(c.binding))?
+                .authority
+                .verified_worktree(&c.run_checkout);
+            r.host_path = c.run_checkout.clone();
+            r.git_dirs = r.authority.git_dirs().to_vec();
+            if !r.git_dirs.contains(&c.git_common_dir) {
+                return Err(invalid("unapproved Git common directory"));
+            }
+        }
+        next.validate_layout(&[])?;
+        next.capture_sources()?;
+        for (path, identity) in &self.sources {
+            if next
+                .sources
+                .iter()
+                .find(|(p, _)| p == path)
+                .is_some_and(|(_, id)| id != identity)
+            {
+                return Err(invalid("source changed while substituting worktrees"));
+            }
+        }
+        // Exact checkout identity participates in container/sandbox reuse.
+        next.digest = crate::data::fs::hash::sha256_hex(
+            serde_json::to_vec(&(
+                next.pin.binding_set_digest(),
+                next.repos
+                    .iter()
+                    .map(|r| (&r.binding, &r.host_path))
+                    .collect::<Vec<_>>(),
+            ))
+            .map_err(invalid)?,
+        );
+        Ok(next)
+    }
+    /// The same plan with every repository (and its Git directories) mounted
+    /// read-only while the project setup mount keeps its access. Used by the
+    /// Dockerfile-refresh audit, which reads every repository but may write
+    /// only `/awman/project` (security review M12).
+    /// Every host directory this plan mounts or substitutes: each binding's
+    /// original root and run checkout, its Git directories and the setup
+    /// folder. The host-agent ping must never resolve an executable inside
+    /// any of them (security review M2).
+    pub fn host_roots(&self) -> Vec<PathBuf> {
+        let mut roots = Vec::new();
+        for repo in &self.repos {
+            roots.push(repo.host_path.clone());
+            roots.push(repo.original_root.clone());
+            roots.extend(repo.git_dirs.iter().cloned());
+        }
+        if let Some(setup) = &self.setup {
+            roots.push(setup.host_path.clone());
+        }
+        roots.sort();
+        roots.dedup();
+        roots
+    }
+    /// Record or check the identity of an image this invocation launches (F02).
+    pub fn pin_image(&self, image: &str, id: &str) -> Result<(), ProjectWorkspaceError> {
+        self.image_pins.check(image, id)
+    }
+    pub fn with_read_only_repos(&self) -> Self {
+        let mut next = self.clone();
+        for r in &mut next.repos {
+            r.access = WorkspaceAccess::ReadOnly;
+        }
+        next
+    }
+    pub fn restricted_to(&self, access: WorkspaceAccess) -> Self {
+        let mut next = self.clone();
+        if access == WorkspaceAccess::ReadOnly {
+            next.access = access;
+            for r in &mut next.repos {
+                r.access = access;
+            }
+            if let Some(s) = &mut next.setup {
+                s.access = access;
+            }
+        }
+        next
+    }
+    pub fn to_persisted(&self) -> String {
+        serde_json::to_string(&PersistedWorkspace {
+            version: 1,
+            pin: self.pin.to_persisted(),
+            access: self.access,
+            base: self.setup.as_ref().map(|s| {
+                s.base_dockerfile_guest_path
+                    .strip_prefix("/awman/project")
+                    .expect("validated setup path")
+                    .to_path_buf()
+            }),
+            checkouts: self
+                .repos
+                .iter()
+                .filter(|r| {
+                    r.host_path != r.original_root
+                        || self
+                            .pin
+                            .binding(r.binding)
+                            .is_some_and(|b| b.authority != r.authority)
+                })
+                .map(|r| RepoCheckout {
+                    binding: r.binding,
+                    original_root: r.original_root.clone(),
+                    run_checkout: r.host_path.clone(),
+                    branch: String::new(),
+                    base: None,
+                    git_common_dir: r.git_dirs[0].clone(),
+                    created_by_run: false,
+                })
+                .collect(),
+            sources: self.sources.clone(),
+            agent: self
+                .setup
+                .as_ref()
+                .and_then(|s| s.agent_dockerfile_guest_path.as_ref())
+                .and_then(|p| p.file_name())
+                .and_then(|p| p.to_str())
+                .and_then(|p| p.strip_prefix("Dockerfile."))
+                .map(str::to_string),
+        })
+        .expect("workspace serializes")
+    }
+    pub fn from_persisted(text: &str) -> Result<Self, ProjectWorkspaceError> {
+        let p: PersistedWorkspace = serde_json::from_str(text).map_err(invalid)?;
+        if p.version != 1 {
+            return Err(invalid("unsupported workspace version"));
+        }
+        let pin = ProjectPin::from_persisted(&p.pin).map_err(invalid)?;
+        let mut plan = Self::build(ProjectWorkspaceInput {
+            pin: &pin,
+            access: p.access,
+            project_dockerfile_override: p.base.as_deref(),
+            agent: p.agent.as_deref(),
+            other_guest_paths: &[],
+        })?;
+        if !p.checkouts.is_empty() {
+            plan = plan.rerooted(&p.checkouts)?;
+        }
+        // Never refresh identities while decoding a private snapshot.
+        if plan.sources != p.sources {
+            return Err(invalid("persisted mount identity changed"));
+        }
+        plan.sources = p.sources;
+        plan.verify_sources()?;
+        Ok(plan)
+    }
+}
+
+fn invalid(e: impl std::fmt::Display) -> ProjectWorkspaceError {
+    ProjectWorkspaceError::Persisted(e.to_string())
+}
+fn overlaps(a: &Path, b: &Path) -> bool {
+    a.starts_with(b) || b.starts_with(a)
+}
+fn normal_relative(p: &Path) -> Result<(), ProjectWorkspaceError> {
+    if p.as_os_str().is_empty()
+        || p.components()
+            .any(|c| !matches!(c, std::path::Component::Normal(_)))
+    {
+        return Err(invalid("path must have normal relative components"));
+    }
+    crate::data::project::prompt_data::prompt_literal(
+        p.to_str().ok_or_else(|| invalid("non UTF-8 path"))?,
+    )
+    .map_err(invalid)?;
+    Ok(())
+}
+fn normal_absolute(p: &Path) -> Result<(), ProjectWorkspaceError> {
+    if p.to_str().is_none_or(|p| p.contains([':', '\\', ','])) {
+        return Err(invalid("mount path has unsupported runtime delimiter"));
+    }
+    if !p.is_absolute()
+        || p.components().any(|c| {
+            matches!(
+                c,
+                std::path::Component::ParentDir | std::path::Component::CurDir
+            )
+        })
+    {
+        return Err(invalid("path must be absolute and normalized"));
+    }
+    crate::data::project::prompt_data::prompt_literal(
+        p.to_str().ok_or_else(|| invalid("non UTF-8 path"))?,
+    )
+    .map_err(invalid)?;
+    Ok(())
+}
+fn agent_dockerfile(agent: &str) -> Result<PathBuf, ProjectWorkspaceError> {
+    crate::data::session::AgentName::new(agent).map_err(invalid)?;
+    normal_relative(Path::new(agent))?;
+    Ok(Path::new(".awman").join(format!("Dockerfile.{agent}")))
+}
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PersistedWorkspace {
+    version: u32,
+    pin: String,
+    access: WorkspaceAccess,
+    base: Option<PathBuf>,
+    agent: Option<String>,
+    checkouts: Vec<RepoCheckout>,
+    sources: Vec<(
+        PathBuf,
+        Option<crate::data::mount_authority::SourceIdentity>,
+    )>,
+}
+
+/// One container's actual cwd/access/agent, derived from an immutable invocation plan.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectLaunchView {
+    plan: std::sync::Arc<ResolvedProjectWorkspace>,
+    agent: String,
+    cwd: PathBuf,
+    agent_dockerfile: Option<PathBuf>,
+}
+impl ProjectLaunchView {
+    pub fn new(
+        plan: std::sync::Arc<ResolvedProjectWorkspace>,
+        agent: &str,
+        cwd: &Path,
+        access: WorkspaceAccess,
+    ) -> Result<Self, ProjectWorkspaceError> {
+        normal_absolute(cwd)?;
+        agent_dockerfile(agent)?;
+        if !plan.repos.iter().any(|r| cwd.starts_with(&r.guest_path)) {
+            return Err(ProjectWorkspaceError::SubdirOutsideBinding {
+                subdir: cwd.display().to_string(),
+            });
+        }
+        let agent_dockerfile = plan.setup.as_ref().map(|s| {
+            s.guest_path
+                .join(agent_dockerfile(agent).expect("validated agent"))
+        });
+        let view = Self {
+            plan: std::sync::Arc::new(plan.restricted_to(access)),
+            agent: agent.into(),
+            cwd: cwd.components().collect(),
+            agent_dockerfile,
+        };
+        Ok(view)
+    }
+    pub fn plan(&self) -> &ResolvedProjectWorkspace {
+        &self.plan
+    }
+    pub fn cwd(&self) -> &Path {
+        &self.cwd
+    }
+    pub fn agent(&self) -> &str {
+        &self.agent
+    }
+    pub fn additional_dirs(&self) -> Vec<(PathBuf, WorkspaceAccess)> {
+        self.plan
+            .repos
+            .iter()
+            .filter(|r| r.guest_path != self.cwd)
+            .map(|r| (r.guest_path.clone(), r.access))
+            .chain(
+                self.plan
+                    .setup
+                    .iter()
+                    .map(|s| (s.guest_path.clone(), s.access)),
+            )
+            .collect()
+    }
+    pub fn agent_dockerfile_guest_path(&self) -> Option<PathBuf> {
+        self.agent_dockerfile.clone()
+    }
+    /// Pin a selected custom agent Dockerfile, constrained to the live selected setup mount.
+    pub fn with_agent_dockerfile(mut self, host: &Path) -> Result<Self, ProjectWorkspaceError> {
+        if let Some(setup) = self.plan.setup_mount() {
+            let relative = host.strip_prefix(&setup.host_path).map_err(|_| {
+                ProjectWorkspaceError::SetupDockerfileOutsideProject { path: host.into() }
+            })?;
+            normal_relative(relative)?;
+            self.agent_dockerfile = Some(setup.guest_path.join(relative));
+        }
+        Ok(self)
+    }
+    pub fn verify_sources(&self) -> Result<(), ProjectWorkspaceError> {
+        self.plan.verify_sources()?;
+        let repo = self
+            .plan
+            .repos
+            .iter()
+            .find(|r| self.cwd.starts_with(&r.guest_path))
+            .expect("validated cwd");
+        let host = repo.host_path.join(
+            self.cwd
+                .strip_prefix(&repo.guest_path)
+                .expect("validated cwd"),
+        );
+        let actual = std::fs::canonicalize(host).map_err(invalid)?;
+        if !actual.starts_with(&repo.host_path) || !actual.is_dir() {
+            return Err(invalid("cwd escapes repository"));
+        }
+        Ok(())
+    }
+}
+
+/// Stable, guest-only namespaces shared with context-overlay resolution.
+pub const PROJECT_SETUP_GUEST_PATH: &str = "/awman/project";
+pub const PROJECT_CONTEXT_GUEST_PATH: &str = "/awman/context/project";
+pub fn secondary_repo_context_guest_path(slug: &RepoSlug) -> PathBuf {
+    Path::new("/awman/context/repos").join(slug.as_str())
+}
+
+pub const SECONDARY_REPO_CONTEXT_GUEST_ROOT: &str = "/awman/context/repos";
+
+fn directory_access(path: &Path, access: WorkspaceAccess) -> Result<(), ProjectWorkspaceError> {
+    let metadata = std::fs::metadata(path).map_err(invalid)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = metadata.permissions().mode();
+        if mode & 0o444 == 0 || mode & 0o111 == 0 {
+            return Err(invalid(
+                "required project directory has no read/traversal permission",
+            ));
+        }
+    }
+    if !access.is_read_only() && metadata.permissions().readonly() {
+        return Err(invalid(
+            "required writable project directory is not writable",
+        ));
+    }
+    std::fs::read_dir(path).map_err(invalid)?;
+    Ok(())
+}

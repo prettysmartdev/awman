@@ -29,6 +29,18 @@ pub struct ChatCommandFlags {
 impl super::ChatCommand {
     /// Construct from the catalogue-resolved input (WI 0113 F-10).
     pub fn from_input(ctx: &BuildContext) -> Result<Self, CommandError> {
+        if ctx.session.project_membership().is_some()
+            && matches!(
+                ctx.caller.frontend(),
+                crate::command::dispatch::catalogue::FrontendKind::Daemon {
+                    feature: crate::data::daemon_state::FeatureName::Worker,
+                    ..
+                }
+            )
+            && ctx.session.lease_images().is_none()
+        {
+            return Err(CommandError::ProjectRemoteMissing { reason:"project_job_admission_required: named API jobs need a target-owned invocation snapshot".into() });
+        }
         Ok(Self::new(
             ChatCommandFlags {
                 non_interactive: ctx.flags.bool("headless"),

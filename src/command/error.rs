@@ -12,7 +12,60 @@ use crate::data::error::DataError;
 use crate::engine::error::EngineError;
 
 #[derive(Debug, Error)]
+#[error("{message}")]
+pub struct ProjectOpErrorData {
+    pub code: &'static str,
+    pub message: String,
+}
+
+#[derive(Debug, Error)]
 pub enum CommandError {
+    #[error("project not found: {name}")]
+    ProjectNotFound { name: String },
+    #[error("project {name} unavailable ({code}): {reason}")]
+    ProjectUnavailable {
+        name: String,
+        code: &'static str,
+        reason: String,
+    },
+    #[error("project {name} needs metadata approval")]
+    ProjectNeedsApproval { name: String },
+    #[error("project {name} changed; reload and retry")]
+    ProjectRevisionConflict { name: String },
+    #[error("project binding {slug} is unauthorized: {reason}")]
+    ProjectBindingUnauthorized { slug: String, reason: String },
+    #[error("project binding {slug} unavailable: {reason}")]
+    ProjectBindingUnavailable { slug: String, reason: String },
+    #[error("selected {setup_source} setup is missing: {missing:?}")]
+    ProjectSetupMissing {
+        setup_source: &'static str,
+        missing: Vec<String>,
+    },
+    #[error("project setup requires project-owned setup")]
+    ProjectSetupNotProjectOwned,
+    #[error("runtime {runtime} cannot mount a project workspace")]
+    ProjectRuntimeUnsupported { runtime: String },
+    #[error("project prompt cannot be delivered to {agent}: {reason}")]
+    ProjectPromptUndeliverable { agent: String, reason: String },
+    #[error("agent {agent} cannot access the required project directories")]
+    ProjectAgentDirsUnsupported { agent: String },
+    #[error("this session belongs to a project but has no project workspace plan")]
+    ProjectPlanMissing,
+    #[error("context(project) requires a named project")]
+    ProjectContextScope,
+    #[error("observers cannot mutate projects")]
+    ProjectObserverForbidden,
+    #[error("project missing or changed on target: {reason}")]
+    ProjectRemoteMissing { reason: String },
+    #[error("project work-server leases are unsupported")]
+    ProjectLeaseUnsupported,
+    #[error("project {name} is in use ({sessions} sessions)")]
+    ProjectInUse { name: String, sessions: usize },
+    #[error("writable plain-directory binding {slug} cannot be isolated")]
+    ProjectWorktreePlainDirectory { slug: String },
+    #[error("{0}")]
+    Project(ProjectOpErrorData),
+
     #[error("`{key}` is fixed for this awman process (running with {bound}; requested {requested}). Restart the daemon or TUI with `--set {key}={requested}`, or change the global config and restart.")]
     ProcessScopedSetting {
         key: String,
@@ -501,12 +554,22 @@ impl CommandError {
 impl From<EngineError> for CommandError {
     fn from(err: EngineError) -> Self {
         match err {
+            EngineError::Data(e @ DataError::Project(_))
+            | EngineError::Data(e @ DataError::RevisionConflict { .. })
+            | EngineError::Data(e @ DataError::IncompatibleRepoPolicy { .. }) => e.into(),
             EngineError::RemoteTimeout => CommandError::RemoteTimeout,
             EngineError::RemoteConnectionRefused(reason) => {
                 CommandError::RemoteConnectionRefused(reason)
             }
             EngineError::RemoteHttpStatus { status, body } => {
                 CommandError::RemoteHttpStatus { status, body }
+            }
+            EngineError::ProjectPlanMissing => CommandError::ProjectPlanMissing,
+            EngineError::ProjectPromptUndeliverable { agent, reason } => {
+                CommandError::ProjectPromptUndeliverable { agent, reason }
+            }
+            EngineError::ProjectAgentDirsUnsupported { agent } => {
+                CommandError::ProjectAgentDirsUnsupported { agent }
             }
             EngineError::MalformedSseEvent(msg) => CommandError::MalformedSseEvent(msg),
             EngineError::RemoteTransport(msg) => CommandError::RemoteTransport(msg),
@@ -523,6 +586,24 @@ impl From<EngineError> for CommandError {
 impl From<DataError> for CommandError {
     fn from(err: DataError) -> Self {
         match err {
+            e @ DataError::IncompatibleRepoPolicy { .. } => {
+                CommandError::Project(ProjectOpErrorData {
+                    code: "incompatible_repo_policy",
+                    message: e.to_string(),
+                })
+            }
+            DataError::Project(crate::data::project::ProjectStoreError::RevisionConflict {
+                ..
+            }) => CommandError::ProjectRevisionConflict {
+                name: "selected project".into(),
+            },
+            DataError::Project(e) => CommandError::Project(ProjectOpErrorData {
+                code: e.code(),
+                message: e.to_string(),
+            }),
+            DataError::RevisionConflict { .. } => CommandError::ProjectRevisionConflict {
+                name: "selected project".into(),
+            },
             DataError::InvalidOverlaySpec { spec, reason } => {
                 CommandError::InvalidOverlaySpec { spec, reason }
             }
@@ -535,6 +616,7 @@ impl CommandError {
     /// Shared process and API completion classification.
     pub fn exit_code(&self) -> u8 {
         match self {
+            Self::ProjectNotFound { .. } | Self::ProjectUnavailable { .. } | Self::ProjectNeedsApproval { .. } | Self::ProjectRevisionConflict { .. } | Self::ProjectBindingUnauthorized { .. } | Self::ProjectBindingUnavailable { .. } | Self::ProjectSetupMissing { .. } | Self::ProjectSetupNotProjectOwned | Self::ProjectRuntimeUnsupported { .. } | Self::ProjectPromptUndeliverable { .. } | Self::ProjectAgentDirsUnsupported { .. } | Self::ProjectPlanMissing | Self::ProjectContextScope | Self::ProjectObserverForbidden | Self::ProjectRemoteMissing { .. } | Self::ProjectLeaseUnsupported | Self::ProjectInUse { .. } | Self::ProjectWorktreePlainDirectory { .. } | Self::Project(_) => 2,
         CommandError::Aborted => 130,
         CommandError::Edit(_) => 1,
         CommandError::WorkItem(e) => e.exit_code(),
@@ -633,6 +715,21 @@ impl CommandError {
     /// resource 404, anything else 500.
     pub fn http_status(&self) -> u16 {
         match self {
+            Self::Project(e) => match e.code {
+                "project_not_found" => 404,
+                "project_name_conflict"
+                | "project_dir_conflict"
+                | "project_revision_conflict"
+                | "project_needs_approval"
+                | "project_in_use" => 409,
+                "project_binding_unauthorized" | "project_observer_forbidden" => 403,
+                _ => 400,
+            },
+            Self::ProjectNotFound { .. } => 404,
+            Self::ProjectBindingUnauthorized { .. } | Self::ProjectObserverForbidden => 403,
+            Self::ProjectNeedsApproval { .. }
+            | Self::ProjectRevisionConflict { .. }
+            | Self::ProjectInUse { .. } => 409,
             CommandError::SettingsProfileBusy(_)
             | CommandError::Data(DataError::ProfileLockBusy) => 409,
             CommandError::ProcessScopedSetting { .. } => 409,
@@ -712,6 +809,25 @@ impl CommandError {
     pub fn stage(&self) -> &'static str {
         use failure_stages::*;
         match self {
+            Self::ProjectNotFound { .. }
+            | Self::ProjectUnavailable { .. }
+            | Self::ProjectNeedsApproval { .. }
+            | Self::ProjectRevisionConflict { .. }
+            | Self::ProjectBindingUnauthorized { .. }
+            | Self::ProjectBindingUnavailable { .. }
+            | Self::ProjectSetupMissing { .. }
+            | Self::ProjectSetupNotProjectOwned
+            | Self::ProjectRuntimeUnsupported { .. }
+            | Self::ProjectPromptUndeliverable { .. }
+            | Self::ProjectAgentDirsUnsupported { .. }
+            | Self::ProjectPlanMissing
+            | Self::ProjectContextScope
+            | Self::ProjectObserverForbidden
+            | Self::ProjectRemoteMissing { .. }
+            | Self::ProjectLeaseUnsupported
+            | Self::ProjectInUse { .. }
+            | Self::ProjectWorktreePlainDirectory { .. }
+            | Self::Project(_) => PREFLIGHT,
             CommandError::WorkflowPrerequisitesUnresolved { .. } => WORKFLOW_PREREQUISITES,
 
             CommandError::GitAuthFailed { .. } | CommandError::CredentialsLost => {
@@ -826,6 +942,25 @@ impl CommandError {
     pub fn code(&self) -> &'static str {
         use crate::data::fs::api_db::failure_codes as outcome_codes;
         match self {
+            Self::ProjectNotFound { .. } => "project_not_found",
+            Self::ProjectNeedsApproval { .. } => "project_needs_approval",
+            Self::ProjectRevisionConflict { .. } => "project_revision_conflict",
+            Self::ProjectBindingUnauthorized { .. } => "project_binding_unauthorized",
+            Self::ProjectBindingUnavailable { .. } => "project_binding_unavailable",
+            Self::ProjectSetupMissing { .. } => "project_setup_missing",
+            Self::ProjectSetupNotProjectOwned => "project_setup_not_project_owned",
+            Self::ProjectRuntimeUnsupported { .. } => "project_runtime_unsupported",
+            Self::ProjectPromptUndeliverable { .. } => "project_prompt_undeliverable",
+            Self::ProjectAgentDirsUnsupported { .. } => "project_agent_dirs_unsupported",
+            Self::ProjectPlanMissing => "project_plan_missing",
+            Self::ProjectContextScope => "project_context_scope",
+            Self::ProjectObserverForbidden => "project_observer_forbidden",
+            Self::ProjectRemoteMissing { .. } => "project_remote_missing",
+            Self::ProjectLeaseUnsupported => "project_lease_unsupported",
+            Self::ProjectInUse { .. } => "project_in_use",
+            Self::ProjectWorktreePlainDirectory { .. } => "project_worktree_plain_directory",
+            Self::ProjectUnavailable { code, .. } => code,
+            Self::Project(e) => e.code,
             CommandError::SettingsProfileBusy(_)
             | CommandError::Data(DataError::ProfileLockBusy) => {
                 crate::data::agent_failure::SETTINGS_PROFILE_BUSY

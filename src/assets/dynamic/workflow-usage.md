@@ -415,3 +415,33 @@ When designing a workflow for a specific work item, consider:
 7. **Teardown for automation** — include `commit_changes`, `push_branch`, and
    `create_pull_request` only when the run should publish its result and the
    prerequisites are available; awman supplies their credentials automatically
+
+---
+
+## Projects With Several Repositories (`repo`)
+
+When the run belongs to a named awman project, every bound repository is mounted
+in every container at `/workspace/repos/<slug>`, and each container starts in
+the primary repository. Your system prompt lists the slugs and paths. Outside a
+named project there are no slugs and `repo` is an error.
+
+Any `[[step]]`, `[[setup]]` or `[[teardown]]` entry may set `repo = "<slug>"` to
+start in that repository instead. All repositories stay mounted; only the
+working directory changes.
+
+```toml
+[[step]]
+name = "update-client"
+repo = "<slug>"           # Optional. A bound repository slug; default: the primary.
+prompt = "Update the client for the new API."
+
+[[teardown]]
+type = "commit_changes"
+repo = "<slug>"           # Commit that repository's changes.
+message = "Update the client"
+```
+
+Each repository has its own Git history; there is no cross-repository commit.
+`push_branch`, `create_pull_request`, `pull_branch` and `poll_ci` operate on the
+primary repository only, so do not give them a secondary `repo`. Changes left in
+a secondary repository are reported with their location at the end of the run.

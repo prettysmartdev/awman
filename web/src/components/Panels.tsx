@@ -16,7 +16,7 @@ export function statusGlyph(s: EffectiveStatus | null | undefined): string {
 export function SlotBar({ slot }: { slot: SlotSnapshot }) {
   return <span className="slot-summary"><strong>{slot.phase_step_title ?? slot.step_name} · {slot.agent_display_name}</strong> {slot.model} · {slot.container_name} {statusGlyph(slot.program_status)} {slot.stuck ? '⚠ Stuck' : ''} {slot.yolo ? countdownPresentation(slot.yolo.kind, slot.yolo.remaining_secs).title : ''} {slot.stats ? `CPU ${slot.stats.cpu_percent}% · ${slot.stats.memory_mb} MB` : ''}{slot.dormant ? ' · dormant' : ''}</span>;
 }
-export function TabBar({ tabs, active, select, close, newTab, readOnly }: { tabs: TabSnapshot[]; active: string | null; select: (id: string) => void; close: (id: string) => void; newTab: () => void; readOnly: boolean }) {
+export function TabBar({ tabs, active, select, close, newTab, readOnly, newTabDisabled = false }: { tabs: TabSnapshot[]; active: string | null; select: (id: string) => void; close: (id: string) => void; newTab: () => void; readOnly: boolean; newTabDisabled?: boolean }) {
   const touch = useRef<number | null>(null);
   return <div className="tab-strip" onTouchStart={e => { touch.current = e.changedTouches[0]?.clientX ?? null; }} onTouchEnd={e => {
     const x = e.changedTouches[0]?.clientX; if (x === undefined || touch.current === null || Math.abs(x - touch.current) < 60) return;
@@ -24,7 +24,7 @@ export function TabBar({ tabs, active, select, close, newTab, readOnly }: { tabs
   }}><div role="tablist" aria-label="Workspace tabs">{tabs.map(t => <div className={`tab-item label-${t.label.color} ${t.kind === 'squad' ? 'squad-tab' : ''}`} key={t.tab_id}>
     <button role="tab" aria-selected={active === t.tab_id} title={`${t.label.text} · ${t.execution_phase.phase}${'command' in t.execution_phase ? `: ${t.execution_phase.command}` : ''}`} onClick={() => select(t.tab_id)}>{active === t.tab_id ? '➡ ' : ''}{t.label.text} {t.stuck ? '⚠' : ''} {statusGlyph(t.slots.find(s => s.slot_id === t.focused_slot)?.program_status ?? t.slots[0]?.program_status)}{t.yolo ? ` ${countdownPresentation(t.yolo.kind, t.yolo.remaining_secs).title}` : ''}</button>
     <button className="secondary" aria-label={`Close ${t.label.text}`} disabled={readOnly} onClick={() => close(t.tab_id)}>×</button>
-  </div>)}</div><button className="secondary" aria-label="New tab" disabled={readOnly} onClick={newTab}>+</button></div>;
+  </div>)}</div><button className="secondary" aria-label="New tab" disabled={readOnly || newTabDisabled} onClick={newTab}>+</button></div>;
 }
 function outputText(entry: OutputEntry): string {
   if (entry.kind === 'text') return entry.text;

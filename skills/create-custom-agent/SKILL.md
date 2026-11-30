@@ -11,6 +11,8 @@ description: >
 
 You are running inside an awman container. The repository is at `/workspace`. You cannot run `awman` here, and you cannot write to the user's `~/.awman`. Write the definition to `/workspace/.awman/agents/<name>.toml`.
 
+If your system prompt describes an awman project, use the paths it names instead: with project-owned setup, write the definition to `/awman/project/.awman/agents/<name>.toml` (and any agent Dockerfile beside the other project Dockerfiles it lists); with primary-repo setup, write it under the primary repository's path (for example `/workspace/repos/<slug>/.awman/agents/<name>.toml`). Never write setup files into a secondary repository.
+
 ## 2. Research the agent CLI
 
 If the agent can be installed in this container, inspect `<bin> --help` and its subcommands. Otherwise, use the agent's documentation or README. Verify the actual CLI behavior and fill in this checklist:

@@ -36,6 +36,7 @@
 
 use crate::command::commands::CollectedOverlays;
 use crate::data::dynamic_workflow_assets::OverlayInventory;
+use crate::data::project::PROJECT_CONTEXT_GUEST_PATH;
 use crate::engine::container::options::OverlayPermission;
 use crate::engine::overlay::ContextScope;
 
@@ -107,6 +108,7 @@ fn context(collected: &CollectedOverlays) -> String {
         .map(|spec| {
             let (name, path) = match spec.scope {
                 ContextScope::Global => ("context(global)", "/awman/context/global"),
+                ContextScope::Project => ("context(project)", PROJECT_CONTEXT_GUEST_PATH),
                 ContextScope::Repo => ("context(repo)", "/awman/context/repo"),
                 ContextScope::Workflow => unreachable!("filtered out above"),
             };

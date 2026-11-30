@@ -195,6 +195,7 @@ fn tab_snapshot(root: &Path, tab_id: TabId, slots: Vec<SlotSnapshot>) -> TabSnap
         agents_dashboard: None,
         last_container_summary: None,
         annotations: Annotations::new(),
+        project_id: None,
     }
 }
 fn instance_snapshot(tabs: Vec<TabSnapshot>) -> InstanceSnapshot {
@@ -209,6 +210,7 @@ fn instance_snapshot(tabs: Vec<TabSnapshot>) -> InstanceSnapshot {
         squad_health: SquadHealthWire::Running,
         pending_dialogs: Vec::new(),
         running_jobs: 1,
+        projects: Default::default(),
     }
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

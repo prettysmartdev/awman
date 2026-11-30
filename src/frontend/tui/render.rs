@@ -21,6 +21,7 @@ use crate::frontend::tui::workflow_view;
 mod command_box;
 mod dialog;
 mod execution_window;
+mod projects;
 mod sidebar;
 mod squad;
 mod status_bar;
@@ -37,6 +38,29 @@ const MIN_EXEC_HEIGHT: u16 = 5;
 /// Render the full TUI frame.
 pub fn render_frame(app: &mut App, frame: &mut Frame) {
     let area = frame.area();
+    let strip_width = app.project_strip_width(area.width);
+    let content_area = Rect::new(
+        area.x + strip_width,
+        area.y,
+        area.width.saturating_sub(strip_width),
+        area.height,
+    );
+    if strip_width > 0 {
+        projects::render_strip(
+            app,
+            Rect::new(area.x, area.y, strip_width, area.height),
+            frame,
+        );
+    }
+    if app.project_empty() {
+        projects::render_empty(app, content_area, frame);
+        projects::render_modal(app, content_area, frame);
+        if let Some(dialog) = &app.active_dialog {
+            dialog::render_dialog(dialog, content_area, frame);
+        }
+        return;
+    }
+    let area = content_area;
     let workflow_snapshot = app.active_tab().shared.workflow.snapshot();
 
     // Read shape decisions from the active tab (immutable borrow).
@@ -221,6 +245,17 @@ pub fn render_frame(app: &mut App, frame: &mut Frame) {
     }
 
     status_bar::render_status_bar(app, chunks[4], frame, sidebar_area.is_some());
+    if let Some(highlight) = app.projects.highlight {
+        frame.render_widget(
+            Paragraph::new(
+                app.projects.error.clone().unwrap_or_else(|| {
+                    projects::selection_help(&app.projects.projection, highlight)
+                }),
+            )
+            .style(Style::default().fg(Color::Yellow)),
+            chunks[4],
+        );
+    }
     command_box::render_command_box(app, chunks[5], frame);
     command_box::render_suggestion_row(app, chunks[6], frame);
 
@@ -264,6 +299,7 @@ pub fn render_frame(app: &mut App, frame: &mut Frame) {
         sidebar::render_git_sidebar(frame, sidebar_area, &summary);
     }
 
+    projects::render_modal(app, area, frame);
     // Active dialog (rendered on top of everything).
     if let Some(dialog) = &app.active_dialog {
         dialog::render_dialog(dialog, area, frame);

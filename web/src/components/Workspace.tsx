@@ -12,6 +12,7 @@ import { CommandMenu } from '@/lib/shell/CommandMenu';
 import { Menu } from '@/lib/shell/Menu';
 import { catalogueActions, fillComposer, invokeAction, type ShellAction } from '@/lib/shell/actions';
 import type { Catalogue } from '@/lib/client/types';
+import type { ProjectEntry, ProjectRequestWire, ProjectViewWire, Uuid } from '@/lib/client/types';
 import type { InspectorKind, NarrowPanel } from '@/lib/shell/panels';
 import { isTextInput } from '@/lib/keys/useShortcuts';
 import { useScreenShortcuts as useShortcuts } from './ui';
@@ -27,6 +28,39 @@ import { Modal, SheetPresentation, actionArgs, copyText, selectedText, errorText
 import { answeredByText, connectionLabel, phaseLabel } from './presentation';
 import { closedConnectionView } from '@/screens/recovery/closedConnection';
 import { throttleText, useRecoveryThrottle } from '@/screens/recovery/useRecoveryThrottle';
+import { ProjectCreateDialog } from './ProjectDialogs';
+
+function ProjectNav({ entries, selected, running, readOnly, select, create }: { entries: ProjectEntry[]; selected: Uuid | null; running: Set<string>; readOnly: boolean; select: (id: Uuid | null) => void; create: () => void }) {
+  const projectButtons = entries.map(entry => { const isRunning = running.has(entry.id ?? 'default'); return <button key={entry.id ?? 'default'} type="button" className="secondary project-square" title={`${entry.name}${isRunning ? ' · running' : ''}`} aria-label={`${entry.name}${entry.attention > 0 ? `, ${entry.attention} items need attention` : ''}${isRunning ? ', running in background' : ''}${entry.status.state !== 'ready' ? `, ${entry.status.state.replace('_', ' ')}` : ''}`} aria-current={entry.id === selected ? 'true' : undefined} aria-pressed={entry.id === selected} tabIndex={entry.id === selected ? 0 : -1} data-attention={entry.attention > 0} data-running={isRunning} data-unavailable={entry.status.state !== 'ready'} disabled={readOnly} onClick={() => select(entry.id)} onKeyDown={e => { if (!['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(e.key)) return; const buttons = [...(e.currentTarget.closest('nav')?.querySelectorAll<HTMLButtonElement>('.project-square') ?? [])]; const index = buttons.indexOf(e.currentTarget); const next = buttons[(index + (e.key === 'ArrowUp' || e.key === 'ArrowLeft' ? -1 : 1) + buttons.length) % buttons.length]; next?.focus(); e.preventDefault(); }}>{entry.abbreviation}{entry.attention > 0 && <span className="sr-only"> · {entry.attention} items need attention</span>}{isRunning && <span className="sr-only"> · running in background</span>}</button>; });
+  return <>
+    <nav className="project-strip" aria-label="Projects">{projectButtons}<button type="button" className="secondary project-square project-add" aria-label="New project" title="New project" disabled={readOnly} onClick={create}>+</button></nav>
+    <div className="project-compact"><label className="sr-only" htmlFor="compact-project-select">Current project</label><select id="compact-project-select" aria-label="Current project" disabled={readOnly} value={selected ?? ''} onChange={e => select(e.target.value || null)}>{entries.map(entry => <option key={entry.id ?? 'default'} value={entry.id ?? ''}>{entry.name}{entry.attention ? ` · ${entry.attention} need attention` : ''}</option>)}</select><button className="secondary" aria-label="New project" disabled={readOnly} onClick={create}>+</button></div>
+  </>;
+}
+
+function ProjectFirstTab({ project, audit, connection, close }: { project: ProjectEntry; audit: boolean; connection: FrontendConnection; close: () => void }) {
+  const [binding, setBinding] = useState(project.repos.find(repo => repo.is_primary)?.id ?? project.repos[0]?.id ?? '');
+  const [subdir, setSubdir] = useState(''); const [error, setError] = useState(''); const [busy, setBusy] = useState(false);
+  function open() {
+    if (!project.id || !binding || busy) return;
+    setBusy(true); setError('');
+    const off = connection.onFrame(frame => {
+      if (frame.type === 'notice' && frame.level === 'error') { off(); setBusy(false); setError(frame.text); return; }
+      if (frame.type !== 'delta' || frame.delta !== 'tab_opened') return;
+      off();
+      if (audit) connection.send({ type: 'submit', tab_id: frame.value.tab_id, input: { source: 'argv', args: ['project', 'setup', '--audit'] }, pty_size: estimatePtySize() });
+      close();
+    });
+    try { connection.send({ type: 'open_tab', dir: '', options: { kind: 'normal', annotations: {}, startup: audit ? 'none' : 'ready', project: { project_id: project.id, primary: binding, ...(subdir.trim() ? { subdir: subdir.trim() } : {}) } } }); }
+    catch (e) { off(); setBusy(false); setError(errorText(e)); }
+  }
+  return <Modal title={`Open a tab in ${project.name}`} onDismiss={close}>
+    <label>Repository<select value={binding} onChange={e => setBinding(e.target.value)}>{project.repos.map(repo => <option key={repo.id} value={repo.id}>{repo.slug}{repo.is_primary ? ' · primary' : ''} — {repo.root_display}</option>)}</select></label>
+    <label>Subdirectory (optional)<input value={subdir} onChange={e => setSubdir(e.target.value)} placeholder="relative/path" /></label>
+    {audit && <p>The Dockerfile refresh agent will inspect all bound repositories and update the project-owned setup.</p>}{error && <p role="alert">{error}</p>}{busy && <p role="status">Opening project tab…</p>}
+    <div className="actions"><button disabled={!binding || busy} onClick={open}>Open tab{audit ? ' and run refresh agent' : ''}</button><button className="secondary" onClick={close}>Cancel</button></div>
+  </Modal>;
+}
 
 function NewTab({ client, connection, cwd, squadId, focus, dismiss, readOnly }: { client: DaemonClient; connection: FrontendConnection; cwd: string; readOnly: boolean; squadId?: string; focus: (id: string) => void; dismiss: () => void }) {
   const [contexts, setContexts] = useState<LaunchContextSummary[]>([]); const [root, setRoot] = useState(''); const [path, setPath] = useState(cwd);
@@ -80,7 +114,12 @@ export function Workspace({ client, connection, launchContext, listenerName, squ
   }), [connection]);
   // ProgramStatus is an authoritative event feed outside structural deltas.
   // Project it onto the rendered snapshot, discarding it on every full resync.
-  const tabs = (view.snapshot?.tabs ?? []).map(t => ({ ...t, label: t.annotations['awman.lease_title'] ? { ...t.label, text: `${t.annotations['awman.lease_title']} · ${t.annotations['awman.lease_server'] ?? 'work server'}` } : t.label, slots: t.slots.map(slot => programStatuses.generation === view.generation && programStatuses.slots.has(slot.slot_id) ? { ...slot, program_status: programStatuses.slots.get(slot.slot_id) ?? null } : slot) })); const tab = tabs.find(t => t.tab_id === active) ?? tabs.find(t => t.tab_id === view.snapshot?.active_tab_hint) ?? tabs[0];
+  const allTabs = (view.snapshot?.tabs ?? []).map(t => ({ ...t, label: t.annotations['awman.lease_title'] ? { ...t.label, text: `${t.annotations['awman.lease_title']} · ${t.annotations['awman.lease_server'] ?? 'work server'}` } : t.label, slots: t.slots.map(slot => programStatuses.generation === view.generation && programStatuses.slots.has(slot.slot_id) ? { ...slot, program_status: programStatuses.slots.get(slot.slot_id) ?? null } : slot) }));
+  const projects = view.snapshot?.projects ?? { revision: 0, sidebar_visible: false, selected: null, entries: [{ id: null, name: 'Default', abbreviation: 'D', status: { state: 'ready' as const }, tabs: allTabs.map(t => t.tab_id), last_tab: view.snapshot?.active_tab_hint ?? null, attention: 0, setup_source: null, revision: null, repos: [] }], malformed: [] };
+  const selectedProject = projects.entries.find(entry => entry.id === projects.selected) ?? projects.entries[0];
+  const runningProjects = new Set(projects.entries.filter(entry => allTabs.some(t => entry.tabs.includes(t.tab_id) && (t.execution_phase.phase === 'running' || t.slots.length > 0))).map(entry => entry.id ?? 'default'));
+  const tabs = selectedProject ? allTabs.filter(t => selectedProject.tabs.includes(t.tab_id)) : allTabs;
+  const tab = tabs.find(t => t.tab_id === active) ?? tabs.find(t => t.tab_id === selectedProject?.last_tab) ?? tabs.find(t => t.tab_id === view.snapshot?.active_tab_hint) ?? tabs[0];
   const [narrowPanel, setNarrowPanel] = useState<NarrowPanel>('output');
   const [inspector, setInspector] = useState<InspectorKind>(null);
   const [stageMode, setStageMode] = useState<'agent' | 'output'>('agent');
@@ -93,6 +132,8 @@ export function Workspace({ client, connection, launchContext, listenerName, squ
   useEffect(() => { let live = true; void client.catalogue().then(c => { if (live) setCatalogue(c); }).catch(e => { if (live) setCatalogueError(errorText(e)); }); return () => { live = false; }; }, [client]);
   const workflow = inspector === 'workflow';
   const [showStatus, setShowStatus] = useState(false); const [shortcuts, setShortcuts] = useState(false); const [newTab, setNewTab] = useState(false);
+  const [projectCreate, setProjectCreate] = useState(false);
+  const [projectTab, setProjectTab] = useState<{ id: Uuid; audit: boolean; entry: ProjectEntry } | null>(null);
   const [confirm, setConfirm] = useState<{ kind: PromptKind; tabId: string } | null>(null); const [queue, setQueue] = useState(false);
   const [queueOwner, setQueueOwner] = useState<string | null>(null);
   const [queueBadge, setQueueBadge] = useState({ newItems: 0, forYou: 0 });
@@ -162,9 +203,21 @@ export function Workspace({ client, connection, launchContext, listenerName, squ
     window.addEventListener('beforeunload', warn); return () => window.removeEventListener('beforeunload', warn);
   }, [busy]);
   function send(frame: OutboundFrame) { if (connection.role.get() !== 'primary' || connection.state.get() !== 'open') return; try { connection.send(frame); } catch (e) { connection.store.notice('error', errorText(e), 'client'); } }
+  function projectRequest(request: ProjectRequestWire) {
+    if (readOnly) return;
+    void connection.projectRequest(request).then(response => {
+      if (response.kind === 'selected' && response.focus_tab) setActive(response.focus_tab);
+    }).catch(e => connection.store.notice('error', errorText(e), 'client'));
+  }
+  function selectProject(id: Uuid | null) { projectRequest({ op: 'select', project_id: id }); }
+  function openCreatedProject(project: ProjectViewWire, audit: boolean) {
+    setProjectCreate(false);
+    const entry: ProjectEntry = { id: project.id, name: project.name, abbreviation: project.name.slice(0, 2).toUpperCase(), status: project.status, tabs: [], last_tab: null, attention: 0, setup_source: project.setup_source, revision: project.revision, repos: project.repos };
+    setProjectTab({ id: project.id, audit, entry });
+  }
   function ui(request: UiRequest) { if (connection.role.get() !== 'primary' || connection.state.get() !== 'open') return; void connection.uiRequest(request).then(outcome => { if (outcome.detail) connection.store.notice('info', outcome.detail, 'client'); }).catch(e => connection.store.notice('error', errorText(e), 'client')); }
   function select(id: string) { setActive(id); if (!readOnly) send({ type: 'focus_tab', tab_id: id }); }
-  function switchTab(direction: number) { if (!tab) return; const next = tabs[(tabs.indexOf(tab) + direction + tabs.length) % tabs.length]; if (next) { select(next.tab_id); ui({ request: direction > 0 ? 'next_tab' : 'prev_tab' }); } }
+  function switchTab(direction: number) { if (!tab || tabs.length < 2) return; const next = tabs[(tabs.indexOf(tab) + direction + tabs.length) % tabs.length]; if (next) select(next.tab_id); }
   function activity() { if (tab && !readOnly && Date.now() - activityAt.current >= 1000) { activityAt.current = Date.now(); send({ type: 'activity', tab_id: tab.tab_id }); } }
   function cancel() { if (!tab) return; send({ type: 'cancel', tab_id: tab.tab_id, repeat: forceCancel }); setForceCancel(true); }
   useEffect(() => { setForceCancel(false); }, [tab?.tab_id, tab?.execution_phase.phase]);
@@ -284,10 +337,11 @@ export function Workspace({ client, connection, launchContext, listenerName, squ
     }
   }
   const mutationReason = engineModal ? 'Answer the engine prompt first.' : readOnly ? state !== 'open' ? 'Reconnecting — actions are read only.' : 'Attach as primary to use this action.' : undefined;
+  const projectLaunchReason = selectedProject?.id && selectedProject.status.state !== 'ready' ? 'This project is unavailable for new tabs until it is repaired.' : undefined;
   const runReason = mutationReason ?? (tab?.execution_phase.phase === 'running' ? 'Stop the running command first.' : tab?.kind === 'squad' ? 'Choose a command tab to run a command.' : undefined);
   const queueReason = queue ? 'Close the queue before opening another inspector.' : undefined;
   const actions: ShellAction[] = [
-    { id: 'tab.new', shortcut: 'tab.new', label: 'New tab', group: 'Workspace', matrix: ['repo.new_tab_dialog'], disabled: mutationReason, run: () => setNewTab(true) },
+    { id: 'tab.new', shortcut: 'tab.new', label: 'New tab', group: 'Workspace', matrix: ['repo.new_tab_dialog'], disabled: mutationReason ?? projectLaunchReason, run: () => selectedProject?.id ? setProjectTab({ id: selectedProject.id, audit: false, entry: selectedProject }) : setNewTab(true) },
     { id: 'tab.prev', shortcut: 'tab.prev', label: 'Previous tab', group: 'Go to', matrix: ['tabs.prev'], run: () => switchTab(-1) },
     { id: 'tab.next', shortcut: 'tab.next', label: 'Next tab', group: 'Go to', matrix: ['tabs.next'], run: () => switchTab(1) },
     { id: 'tabs', label: 'All tabs', group: 'Go to', matrix: ['nav.tab_list'], run: () => setTabList(true) },
@@ -330,7 +384,7 @@ export function Workspace({ client, connection, launchContext, listenerName, squ
     if (dialog && dialog.request.kind !== 'workflow_yolo_countdown' && dialog.request.kind !== 'workflow_step_confirm') return false;
     if (!dialog && document.querySelector('[role="dialog"]')) return false;
     if (a === 'tab.new' && !dialog) { act('tab.new'); return; }
-    if (a === 'tab.prev' || a === 'tab.next') { act(a); return; }
+    if (a === 'tab.prev' || a === 'tab.next') { switchTab(a === 'tab.next' ? 1 : -1); return; }
     if (a === 'container.focusNextSlot') { act(a); return; }
     if (a === 'workflow.control') { act(a); return; }
     if (a === 'interrupt') { if (tab.kind === 'squad') return false; interrupt(); return; }
@@ -348,7 +402,14 @@ export function Workspace({ client, connection, launchContext, listenerName, squ
     const keepResume = ended.recovery === 'connect' || ended.recovery === 'resume';
     return <main className="connect"><section className="connect-card" role="alert" aria-labelledby="workspace-ended"><h1 id="workspace-ended">{ended.title}</h1><p>{ended.explanation}</p><div className="actions"><button onClick={() => { if (!keepResume) clearResume(); reconnect(); }}>{label}</button></div></section></main>;
   }
-  if (!view.snapshot || !tab) return <main className="connect"><section className="connect-card"><h1>Opening workspace…</h1><p role="status">{connectionLabel(state)}</p><button className="secondary" onClick={reconnect}>Reconnect</button></section></main>;
+  if (!view.snapshot) return <main className="connect"><section className="connect-card"><h1>Opening workspace…</h1><p role="status">{connectionLabel(state)}</p><button className="secondary" onClick={reconnect}>Reconnect</button></section></main>;
+  if (!tab) {
+    const targetProject = projects.entries.find(entry => entry.id === projectTab?.id) ?? projectTab?.entry;
+    // Empty projects open through the same selected-project New tab action:
+    // Default gets its root/path picker, a named project its binding picker.
+    const newTabAction = actions.find(a => a.id === 'tab.new');
+    return <div className="workspace-root"><ProjectNav entries={projects.entries} selected={projects.selected} running={runningProjects} readOnly={readOnly} select={selectProject} create={() => setProjectCreate(true)} /><main className="connect"><section className="connect-card"><h1>No tabs in {selectedProject?.name ?? 'Default'}</h1><p>This project is ready for a tab. Background projects continue running while you switch views.</p><button disabled={!!newTabAction?.disabled} onClick={() => act('tab.new')}>Open first tab</button><button className="secondary" disabled={readOnly} onClick={() => setProjectCreate(true)}>New project</button>{projects.malformed.map(item => <p role="status" key={item.dir_name}>{item.dir_name}: {item.message}</p>)}</section></main>{projectCreate && <ProjectCreateDialog connection={connection} readOnly={readOnly} close={() => setProjectCreate(false)} created={openCreatedProject} />}{projectTab && targetProject && <ProjectFirstTab project={targetProject} audit={projectTab.audit} connection={connection} close={() => setProjectTab(null)} />}{newTab && !projectTab && !projectCreate && <NewTab readOnly={readOnly} client={client} connection={connection} cwd="" focus={select} dismiss={dismissNewTab} />}</div>;
+  }
   const entries = view.outputs.get(tab.tab_id) ?? [];
   const dialogUi = leaseConfirm
     ? <Modal title="Close running work item"><p>{leaseConfirm.title}</p><p>Choose what to do with the claimed work item.</p><div className="actions"><button disabled={readOnly} onClick={() => void finishLease('release')}>Release</button><button className="secondary danger" disabled={readOnly} onClick={() => void finishLease('cancel')}>Cancel run</button><button className="secondary" onClick={() => void finishLease('keep_running')}>Keep running</button></div></Modal>
@@ -357,7 +418,9 @@ export function Workspace({ client, connection, launchContext, listenerName, squ
     : newTab ? <NewTab readOnly={readOnly} client={client} connection={connection} cwd={tab.session.cwd} squadId={tabs.find(t => t.kind === 'squad')?.tab_id} focus={select} dismiss={dismissNewTab} />
     : shortcuts ? <Shortcuts close={() => setShortcuts(false)} />
     : commands ? <CommandMenu actions={actions} close={() => setCommands(false)} />
-    : tabList ? <Modal title="Workspace tabs" onDismiss={() => setTabList(false)}><div className="tab-list">{tabs.map(t => <button className="secondary" key={t.tab_id} aria-pressed={t.tab_id === tab.tab_id} onClick={() => { select(t.tab_id); setTabList(false); }}>{t.label.text} · {phaseLabel(t.execution_phase.phase)}{t.stuck ? ' · Stuck' : ''}</button>)}<button disabled={readOnly || engineModal} onClick={() => { setTabList(false); setNewTab(true); }}>New tab</button><button className="secondary danger" disabled={readOnly} onClick={() => { setTabList(false); askCloseTab(tab.tab_id); }}>Close current tab</button></div></Modal>
+    : projectCreate ? <ProjectCreateDialog connection={connection} readOnly={readOnly} close={() => setProjectCreate(false)} created={openCreatedProject} />
+    : projectTab ? <ProjectFirstTab project={projects.entries.find(entry => entry.id === projectTab.id) ?? projectTab.entry} audit={projectTab.audit} connection={connection} close={() => setProjectTab(null)} />
+    : tabList ? <Modal title="Workspace tabs" onDismiss={() => setTabList(false)}><div className="tab-list">{tabs.map(t => <button className="secondary" key={t.tab_id} aria-pressed={t.tab_id === tab.tab_id} onClick={() => { select(t.tab_id); setTabList(false); }}>{t.label.text} · {phaseLabel(t.execution_phase.phase)}{t.stuck ? ' · Stuck' : ''}</button>)}<button disabled={readOnly || engineModal || !!projectLaunchReason} onClick={() => { setTabList(false); act('tab.new'); }}>New tab</button><button className="secondary danger" disabled={readOnly} onClick={() => { setTabList(false); askCloseTab(tab.tab_id); }}>Close current tab</button></div></Modal>
     : null;
   const more = <div className="more-actions">{actions.filter(a => ['squad', 'queue.open', 'config.open', 'shortcuts.open', 'quit'].includes(a.id)).map(action => <div className="command-option" key={action.id}><button className={action.group === 'Danger' ? 'secondary danger' : 'secondary'} disabled={!!action.disabled} onClick={() => invokeAction(action)}>{action.label}</button>{action.disabled && <p className="hint">{action.disabled}</p>}</div>)}</div>;
   const controlAction = actions.find(a => a.id === 'workflow.control'); const cancelAction = actions.find(a => a.id === 'workflow.cancel');
@@ -367,7 +430,9 @@ export function Workspace({ client, connection, launchContext, listenerName, squ
   const agentVisible = stageMode === 'agent' && !!focusedSlot && (windows[focusedSlot.slot_id] ?? 'maximized') === 'maximized';
   return <div className="workspace-root" onKeyDownCapture={captureKey} onPointerDownCapture={activity} onScrollCapture={activity}>
     <ShellLayout inspector={inspector} narrowPanel={narrowPanel} onNarrowPanelChange={choosePanel} onInspectorClose={closeInspector} disabledPanels={queue ? { git: 'Close the queue first.', workflow: 'Close the queue first.' } : undefined} attention={{ agent: !!focusedSlot?.stuck, more: queueBadge.newItems > 0 }} escapeNeedsFocus={countdown} slots={{
-      appBar: <><div className="desktop-tabs"><TabBar tabs={tabs} active={tab.tab_id} select={select} close={askCloseTab} newTab={() => act('tab.new')} readOnly={readOnly || engineModal} /></div>{tabs.length > 1 && <button className="secondary all-tabs" onClick={() => setTabList(true)}>All tabs ({tabs.length})</button>}<button className="secondary current-tab" onClick={() => setTabList(true)} title={tab.label.text}><span>{tab.label.text}</span><span aria-hidden="true">▾</span></button><button className="secondary mobile-new" aria-label="New tab" disabled={readOnly || engineModal} onClick={() => act('tab.new')}>+</button><div className="app-actions"><button className="secondary desktop-action" disabled={engineModal || (!tabs.some(t => t.kind === 'squad') && readOnly)} onClick={openSquad}><span className={`squad-dot squad-${view.snapshot.squad_health}`} aria-hidden="true" />Squad<span className="sr-only">: {view.snapshot.squad_health}</span></button><button className="secondary desktop-action" aria-pressed={inspector === 'queue'} disabled={engineModal} onClick={openQueue}>Queue{queueBadge.newItems + queueBadge.forYou > 0 ? ` · ${queueBadge.newItems + queueBadge.forYou}` : ''}</button><button className="secondary" disabled={engineModal} onClick={() => setCommands(true)}>Actions</button><div className="desktop-action"><Menu label="App menu" actions={actions.filter(a => ['config.open', 'shortcuts.open', 'quit'].includes(a.id))} /></div><div className="desktop-action"><Menu label="Tab menu" actions={actions.filter(a => ['tabs', 'tab.close'].includes(a.id))} /></div></div></>,
+      projectStrip: <ProjectNav entries={projects.entries} selected={projects.selected} running={runningProjects} readOnly={readOnly} select={selectProject} create={() => setProjectCreate(true)} />,
+      compactProjects: <ProjectNav entries={projects.entries} selected={projects.selected} running={runningProjects} readOnly={readOnly} select={selectProject} create={() => setProjectCreate(true)} />,
+      appBar: <><div className="desktop-tabs"><TabBar tabs={tabs} active={tab.tab_id} select={select} close={askCloseTab} newTab={() => act('tab.new')} readOnly={readOnly || engineModal} newTabDisabled={!!projectLaunchReason} /></div>{tabs.length > 1 && <button className="secondary all-tabs" onClick={() => setTabList(true)}>All tabs ({tabs.length})</button>}<button className="secondary current-tab" onClick={() => setTabList(true)} title={tab.label.text}><span>{tab.label.text}</span><span aria-hidden="true">▾</span></button><button className="secondary mobile-new" aria-label="New tab" disabled={readOnly || engineModal || !!projectLaunchReason} onClick={() => act('tab.new')}>+</button><div className="app-actions"><button className="secondary desktop-action" disabled={engineModal || (!tabs.some(t => t.kind === 'squad') && readOnly)} onClick={openSquad}><span className={`squad-dot squad-${view.snapshot.squad_health}`} aria-hidden="true" />Squad<span className="sr-only">: {view.snapshot.squad_health}</span></button><button className="secondary desktop-action" aria-pressed={inspector === 'queue'} disabled={engineModal} onClick={openQueue}>Queue{queueBadge.newItems + queueBadge.forYou > 0 ? ` · ${queueBadge.newItems + queueBadge.forYou}` : ''}</button><button className="secondary" disabled={engineModal} onClick={() => setCommands(true)}>Actions</button><div className="desktop-action"><Menu label="App menu" actions={actions.filter(a => ['config.open', 'shortcuts.open', 'quit'].includes(a.id))} /></div><div className="desktop-action"><Menu label="Tab menu" actions={actions.filter(a => ['tabs', 'tab.close'].includes(a.id))} /></div></div></>,
       contextBar: <><div className="context-path" title={tab.session.cwd + (tab.worktree_path ? ' · ' + tab.worktree_path : '')}>{tab.session.cwd}{tab.worktree_path && <span> · {tab.worktree_path}</span>}</div><button className="secondary context-chip" disabled={!!queueReason} aria-pressed={inspector === 'git'} onClick={openGit}>Git · {tab.git_summary?.branch ?? 'No branch'} · {tab.git_summary?.files.length ?? 0}</button><button className="secondary context-chip" disabled={!!queueReason} aria-pressed={workflow} onClick={openOverview}>Workflow{tab.workflow ? ` · ${tab.workflow.current_step}` : ''}</button><span className="connection-pill" role="status">{connectionLabel(state)}{role === 'primary' ? '' : ' · View only'}</span></>,
       activeAgent: <button className="secondary" onClick={() => choosePanel('agent')}>{tab.kind === 'squad' && squadAttached ? 'Active agent · squad task' : focusedSlot ? <SlotBar slot={focusedSlot} /> : 'Active agent · none'}</button>,
       stage: <div className="stage-content" data-stage={agentVisible ? 'agent' : 'output'}><MediaQuery query="(max-width: 767px)">{narrow => {

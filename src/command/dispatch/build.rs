@@ -69,6 +69,12 @@ pub fn init(ctx: &BuildContext) -> Result<BuiltCommand, CommandError> {
     Ok(BuiltCommand::Init(InitCommand::from_input(ctx)?))
 }
 
+pub fn project_setup(ctx: &BuildContext) -> Result<BuiltCommand, CommandError> {
+    Ok(BuiltCommand::ProjectSetup(
+        crate::command::project::setup::ProjectSetupCommand::from_context(ctx)?,
+    ))
+}
+
 pub fn ready(ctx: &BuildContext) -> Result<BuiltCommand, CommandError> {
     Ok(BuiltCommand::Ready(ReadyCommand::from_input(ctx)?))
 }

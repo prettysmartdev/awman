@@ -29,6 +29,9 @@ pub struct LocalInstanceBackend {
     instance: Arc<EngineInstance>,
     acks: Mutex<VecDeque<BackendEvent>>,
     next_ticket: AtomicU64,
+    /// When projects were last rediscovered (other processes may create or
+    /// edit them).
+    projects_refreshed: Mutex<Option<std::time::Instant>>,
 }
 
 impl LocalInstanceBackend {
@@ -38,6 +41,7 @@ impl LocalInstanceBackend {
             instance: EngineInstance::new(parts),
             acks: Mutex::new(VecDeque::new()),
             next_ticket: AtomicU64::new(1),
+            projects_refreshed: Mutex::new(None),
         })
     }
 
@@ -70,7 +74,41 @@ impl InstanceBackend for LocalInstanceBackend {
     }
 
     fn open_tab(&self, request: OpenTabRequest) -> Result<OpenedTab, CommandError> {
-        self.instance.open_tab(request)
+        let opened = self.instance.open_tab(request)?;
+        if opened.session.project_membership().is_none() {
+            self.instance.record_default_tab(opened.session.id());
+        }
+        Ok(opened)
+    }
+
+    fn projects(&self) -> crate::data::instance_snapshot::ProjectsProjection {
+        {
+            let mut at = self
+                .projects_refreshed
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if at.is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(2)) {
+                *at = Some(std::time::Instant::now());
+                self.instance.refresh_projects();
+            }
+        }
+        // The builtin TUI counts attention from its own tab views.
+        self.instance.projects_projection(&|_| 0)
+    }
+
+    fn project_request(
+        &self,
+        request: crate::data::frontend_protocol::ProjectRequest,
+    ) -> crate::data::frontend_protocol::ProjectResult {
+        // The builtin TUI is the local owner and never an observer.
+        self.instance.project_request(request, false)
+    }
+
+    fn open_project_tab(
+        &self,
+        request: super::OpenProjectTabRequest,
+    ) -> Result<OpenedTab, CommandError> {
+        self.instance.open_project_tab(request, true)
     }
 
     fn adopt_session(&self, session: &Session) {

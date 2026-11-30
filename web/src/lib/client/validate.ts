@@ -65,7 +65,7 @@ function isSlot(v: unknown): boolean {
 
 export function isTabSnapshot(v: unknown): boolean {
   return isObj(v)
-    && isStr(v.tab_id) && isObj(v.session) && oneOf(['normal', 'squad'])(v.kind) && isLabel(v.label)
+    && isStr(v.tab_id) && (v.project_id === undefined || isStr(v.project_id)) && isObj(v.session) && oneOf(['normal', 'squad'])(v.kind) && isLabel(v.label)
     && isPhase(v.execution_phase) && nullable(isObj)(v.current_workflow) && nullable(isObj)(v.current_container)
     && nullable(isObj)(v.workflow) && nullable(isStr)(v.workflow_invocation_id)
     && nullable(isStr)(v.context_path) && nullable(isStr)(v.worktree_path)
@@ -77,13 +77,20 @@ export function isTabSnapshot(v: unknown): boolean {
 
 const isFrontendSummary = (v: unknown) => isObj(v) && isStr(v.frontend_id) && oneOf(FRONTEND_KINDS)(v.kind) && oneOf(ROLES)(v.role) && isBool(v.reconnecting);
 const isPendingDialog = (v: unknown) => isObj(v) && isStr(v.dialog_id) && isStr(v.tab_id) && isDialogRequest(v.request);
+const isProjectEntry = (v: unknown) => isObj(v) && nullable(isStr)(v.id) && isStr(v.name) && isStr(v.abbreviation)
+  && isObj(v.status) && oneOf(['ready', 'needs_approval', 'unavailable'])(v.status.state)
+  && Array.isArray(v.tabs) && v.tabs.every(isStr) && nullable(isStr)(v.last_tab) && isInt(v.attention)
+  && nullable(oneOf(['primaryRepo', 'project']))(v.setup_source) && nullable(isStr)(v.revision) && Array.isArray(v.repos);
+const isProjectsProjection = (v: unknown) => isObj(v) && isInt(v.revision) && isBool(v.sidebar_visible)
+  && nullable(isStr)(v.selected) && isArrayOf(isProjectEntry)(v.entries) && Array.isArray(v.malformed);
 
 export function isInstanceSnapshot(v: unknown): v is InstanceSnapshot {
   return isObj(v)
     && isStr(v.instance_id) && isStringMap(v.annotations) && nullable(oneOf(FRONTEND_KINDS))(v.primary_frontend_kind)
     && isArrayOf(isFrontendSummary)(v.frontends) && isArrayOf(isTabSnapshot)(v.tabs)
     && nullable(isStr)(v.active_tab_hint) && oneOf(SQUAD_HEALTH)(v.squad_health)
-    && isArrayOf(isPendingDialog)(v.pending_dialogs) && isInt(v.running_jobs) && v.running_jobs >= 0;
+    && isArrayOf(isPendingDialog)(v.pending_dialogs) && isInt(v.running_jobs) && v.running_jobs >= 0
+    && (v.projects === undefined || isProjectsProjection(v.projects));
 }
 
 function isAnnotationTarget(v: unknown): boolean {
@@ -103,6 +110,7 @@ const slot = (rest: ValueCheck = () => true): ValueCheck => v => isStr(v.tab_id)
 
 // Object-valued deltas; `squad_health` (a bare string) is handled separately.
 const DELTA_VALUES: Record<Exclude<InstanceDelta['delta'], 'squad_health'>, ValueCheck> = {
+  projects: v => isProjectsProjection(v),
   tab_opened: isTabSnapshot,
   tab_closed: tab(),
   tab_label: tab(v => isLabel(v.label)),
@@ -174,8 +182,9 @@ export function isEngineFrame(v: Obj): v is Obj & EngineFrame {
   if (!oneOf(ENGINE_FRAME_TYPES)(v.type)) return false;
   switch (v.type as EngineFrame['type']) {
     case 'worker_queue': return isInt(v.request_id) && isQueueReply(v.reply);
+    case 'project_result': return isStr(v.request_id) && isObj(v.result) && (v.result.status === 'ok' ? isObj(v.result.response) : v.result.status === 'error' && isStr(v.result.code) && isStr(v.result.message) && Array.isArray(v.result.issues));
     case 'welcome':
-      return isStr(v.frontend_id) && v.frontend_id.length > 0 && isStr(v.instance_id) && isStr(v.protocol) && isStr(v.build) && oneOf(ROLES)(v.role);
+      return isStr(v.frontend_id) && v.frontend_id.length > 0 && isStr(v.instance_id) && isStr(v.protocol) && isStr(v.build) && oneOf(ROLES)(v.role) && (v.capabilities === undefined || isArrayOf(isStr)(v.capabilities));
     case 'snapshot': {
       const { type: _type, seq: _seq, ...snapshot } = v;
       return isInstanceSnapshot(snapshot);

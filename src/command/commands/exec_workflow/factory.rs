@@ -229,6 +229,55 @@ pub(crate) struct CommandLayerFactory {
     /// `GIT_AUTHOR_*`/`GIT_COMMITTER_*` for the run's fixed identity, set on
     /// every agent container this factory launches. Empty without one.
     pub(crate) grant_env: Vec<(String, String)>,
+    /// The invocation's immutable project workspace (WI 0045 §12.1). Every
+    /// agent this factory launches — static and generated steps, retries and
+    /// `on_failure` remediation — receives this same plan; a step's `repo`
+    /// only selects its working directory. `None` for a Default session.
+    pub(crate) project_plan: Option<Arc<crate::data::project::ResolvedProjectWorkspace>>,
+    /// The invocation's frozen repository-context identities (M4/F16).
+    pub(crate) project_contexts: Option<crate::data::context::RepoContextIdentities>,
+}
+
+/// The plan and working directory one workflow agent launches with.
+///
+/// A read-only step (or a named `--plan` run) narrows every repository and the
+/// setup mount to read-only; the mounts themselves never change. `repo` must
+/// name a bound slug; in a Default session any `repo` is refused. Static and
+/// generated steps, retries, `on_failure` agents and the dynamic leader (no
+/// `repo`, so the primary cwd) all go through this one selection.
+pub fn step_project_launch(
+    plan: Option<&Arc<crate::data::project::ResolvedProjectWorkspace>>,
+    repo: Option<&str>,
+    access: crate::data::workspace::WorkspaceAccess,
+) -> Result<
+    (
+        Option<Arc<crate::data::project::ResolvedProjectWorkspace>>,
+        Option<PathBuf>,
+    ),
+    EngineError,
+> {
+    let Some(plan) = plan else {
+        if let Some(repo) = repo {
+            return Err(EngineError::Config(format!(
+                "workflow step selects repository '{repo}' but this session is not in a named project"
+            )));
+        }
+        return Ok((None, None));
+    };
+    let plan = if access.is_read_only() && !plan.access().is_read_only() {
+        Arc::new(plan.restricted_to(crate::data::workspace::WorkspaceAccess::ReadOnly))
+    } else {
+        Arc::clone(plan)
+    };
+    let cwd = match repo {
+        None => None,
+        Some(slug) => Some(plan.cwd_for_slug(slug).ok_or_else(|| {
+            EngineError::Config(format!(
+                "workflow step selects unknown project repository '{slug}'"
+            ))
+        })?),
+    };
+    Ok((Some(plan), cwd))
 }
 
 /// The `agentFlags` resolver for every agent a workflow run launches.
@@ -296,6 +345,24 @@ pub(crate) fn refresh_warning(outcome: &RefreshOutcome) -> Option<String> {
 }
 
 impl CommandLayerFactory {
+    /// Roots the host-agent credential ping must never resolve an executable
+    /// in: `base` plus, in a named project, every pinned binding root, the
+    /// setup folder and every checkout and Git directory the invocation's
+    /// plan mounts (security review M2).
+    fn ping_excluded_roots(
+        &self,
+        session: Option<&Session>,
+        mut base: Vec<PathBuf>,
+    ) -> Vec<PathBuf> {
+        if let Some(pin) = session.and_then(Session::project) {
+            base.extend(pin.host_roots());
+        }
+        if let Some(plan) = &self.project_plan {
+            base.extend(plan.host_roots());
+        }
+        base
+    }
+
     fn execution_with_prompt(
         &self,
         step: &WorkflowStep,
@@ -305,10 +372,19 @@ impl CommandLayerFactory {
     ) -> Result<crate::engine::agent_runtime::execution::AgentExecution, EngineError> {
         // Read-only workspace (WI 0152): the step's own field, the command
         // flag and a read-only lease engine combine; read-only always wins.
-        let workspace_access = crate::command::commands::workspace_access::effective_access(
+        let mut workspace_access = crate::command::commands::workspace_access::effective_access(
             step.workspace_access(self.workspace_access),
             &self.engines.agent_engine,
         );
+        // Named `--plan` narrows every project mount to read-only (§22.6).
+        if self.project_plan.is_some() && self.flags.plan {
+            workspace_access = crate::data::workspace::WorkspaceAccess::ReadOnly;
+        }
+        let (step_plan, step_cwd) = step_project_launch(
+            self.project_plan.as_ref(),
+            step.repo.as_deref(),
+            workspace_access,
+        )?;
         let launch_engine = crate::command::commands::workspace_access::agent_engine_for(
             workspace_access,
             &self.engines.agent_engine,
@@ -326,8 +402,16 @@ impl CommandLayerFactory {
         // Resolve context overlays.
         let (mut context_overlays, system_prompt) = {
             let mut guard = self.shared.lock().unwrap();
-            LaunchPolicy::for_session(session)
-                .with_git(&self.engines.git_engine)
+            let policy = LaunchPolicy::for_session(session).with_git(&self.engines.git_engine);
+            let policy = match &step_plan {
+                Some(plan) => policy.with_workspace_access(plan.access()),
+                None => policy,
+            };
+            let policy = match &self.project_contexts {
+                Some(identities) => policy.with_context_identities(identities.clone()),
+                None => policy,
+            };
+            policy
                 .resolve_context_overlays(
                     &collected.context_overlays,
                     &runtime.step_agent,
@@ -335,8 +419,10 @@ impl CommandLayerFactory {
                     runtime.workflow_step_info.as_ref(),
                     guard.as_mut(),
                 )
-                .map_err(|e| {
-                    EngineError::Other(format!("context overlay resolution failed: {e}"))
+                .map_err(|e| match e {
+                    // Keep the stable project codes (e.g. `project_context_scope`).
+                    CommandError::ProjectContextScope => EngineError::Config(e.to_string()),
+                    e => EngineError::Other(format!("context overlay resolution failed: {e}")),
                 })?
         };
 
@@ -384,10 +470,15 @@ impl CommandLayerFactory {
             .and_then(|images| images.agents.get(runtime.step_agent.as_str()))
             .cloned()
             .unwrap_or_else(|| {
-                crate::data::image_tags::agent_image_tag(
-                    &self.image_git_root,
-                    runtime.step_agent.as_str(),
-                )
+                if session.project().is_some() {
+                    // The pinned setup root names the image family (D13).
+                    session.agent_image_tag(runtime.step_agent.as_str())
+                } else {
+                    crate::data::image_tags::agent_image_tag(
+                        &self.image_git_root,
+                        runtime.step_agent.as_str(),
+                    )
+                }
             });
         // Every step shares the command's one outputs directory (WI 0137 §3).
         let directory_overlays = collected.directories;
@@ -417,6 +508,8 @@ impl CommandLayerFactory {
             &context_overlays,
         );
         let mut run_opts = AgentRunOptions {
+            workspace_plan: step_plan,
+            working_dir_override: step_cwd,
             native_session: None,
             profile_state: None,
             automation_channel: None,
@@ -519,11 +612,14 @@ impl CommandLayerFactory {
                     let outcome = refresh_credential_blocking(
                         monitor,
                         runtime.step_agent.clone(),
-                        vec![
-                            session.working_dir().to_path_buf(),
-                            session.git_root().to_path_buf(),
-                            session.definition_root().to_path_buf(),
-                        ],
+                        self.ping_excluded_roots(
+                            Some(session),
+                            vec![
+                                session.working_dir().to_path_buf(),
+                                session.git_root().to_path_buf(),
+                                session.definition_root().to_path_buf(),
+                            ],
+                        ),
                     );
                     if let Some(warning) = refresh_warning(&outcome) {
                         self.shared.lock().unwrap().write_message(UserMessage {
@@ -748,8 +844,11 @@ impl AgentExecutionFactory for CommandLayerFactory {
         let Some(monitor) = self.engines.credential_monitor.clone() else {
             return Ok(false);
         };
-        let outcome =
-            refresh_credential_blocking(monitor, agent.clone(), vec![self.image_git_root.clone()]);
+        let outcome = refresh_credential_blocking(
+            monitor,
+            agent.clone(),
+            self.ping_excluded_roots(None, vec![self.image_git_root.clone()]),
+        );
         if let Some(warning) = refresh_warning(&outcome) {
             self.shared.lock().unwrap().write_message(UserMessage {
                 level: MessageLevel::Warning,

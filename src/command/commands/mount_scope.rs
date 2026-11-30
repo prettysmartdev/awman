@@ -47,3 +47,63 @@ impl MountScope {
         }
     }
 }
+
+impl MountScope {
+    /// Decide the mount root of one project binding (WI 0045).
+    ///
+    /// `path` is the directory the user picked and `git_root` the Git root
+    /// containing it (`None` outside Git). A directory that is its own Git
+    /// root binds as `GitRoot`; a plain directory binds as `Directory`. A
+    /// directory *inside* a repository needs an explicit `decision`: the
+    /// whole Git root or exactly that directory. A parent is never chosen
+    /// silently, and `GitRoot` is refused outside Git.
+    pub fn resolve_binding(
+        path: &Path,
+        git_root: Option<&Path>,
+        decision: Option<crate::data::project::BindingMountScope>,
+    ) -> Result<(PathBuf, crate::data::project::BindingMountScope), CommandError> {
+        use crate::data::project::BindingMountScope;
+        let unavailable = |reason: String| CommandError::ProjectBindingUnavailable {
+            slug: path.display().to_string(),
+            reason,
+        };
+        let path = path
+            .canonicalize()
+            .map_err(|e| unavailable(format!("cannot resolve {}: {e}", path.display())))?;
+        if !path.is_dir() {
+            return Err(unavailable(format!(
+                "{} is not a directory",
+                path.display()
+            )));
+        }
+        let git_root = git_root
+            .map(|root| root.canonicalize().unwrap_or_else(|_| root.to_path_buf()))
+            .filter(|root| path.starts_with(root));
+        match (git_root, decision) {
+            (None, Some(BindingMountScope::GitRoot)) => Err(unavailable(format!(
+                "{} is not inside a Git repository",
+                path.display()
+            ))),
+            (None, _) => Ok((path, BindingMountScope::Directory)),
+            (Some(root), None | Some(BindingMountScope::GitRoot)) if root == path => {
+                Ok((path, BindingMountScope::GitRoot))
+            }
+            (Some(_), Some(BindingMountScope::Directory)) => {
+                Ok((path, BindingMountScope::Directory))
+            }
+            (Some(root), Some(BindingMountScope::GitRoot)) => {
+                Ok((root, BindingMountScope::GitRoot))
+            }
+            (Some(root), None) => Err(CommandError::Project(
+                crate::command::error::ProjectOpErrorData {
+                    code: "project_mount_scope_required",
+                    message: format!(
+                        "{} is inside the Git repository {}; choose the Git root or exactly this directory",
+                        path.display(),
+                        root.display()
+                    ),
+                },
+            )),
+        }
+    }
+}

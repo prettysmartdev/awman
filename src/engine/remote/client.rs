@@ -50,6 +50,8 @@ impl JobStatus {
 #[derive(Debug, Clone, Default, serde::Serialize)]
 pub struct StartSessionRequest {
     pub session_type: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<crate::data::project::ProjectLaunchRef>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub workdir: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -239,6 +241,7 @@ impl RemoteClient {
         req: &StartSessionRequest,
         idempotency_key: Option<&str>,
     ) -> Result<StartSessionResponse, EngineError> {
+        self.preflight_project_session(req).await?;
         let url = self.core.url(&["worker", "sessions"]);
         let mut request = self.core.http().post(&url).json(req);
         if let Some(key) = idempotency_key {
@@ -258,6 +261,115 @@ impl RemoteClient {
         }
         serde_json::from_value::<StartSessionResponse>(body)
             .map_err(|e| EngineError::Other(format!("invalid start-session response: {e}")))
+    }
+
+    /// Never let an old target interpret a named request as Default.
+    pub async fn require_projects(&self) -> Result<(), EngineError> {
+        let status = self.get(&["status"]).await?;
+        if !status.body["capabilities"]
+            .as_array()
+            .is_some_and(|caps| caps.iter().any(|c| c.as_str() == Some("projects")))
+        {
+            return Err(EngineError::Config(
+                "project_remote_missing: target does not advertise projects".into(),
+            ));
+        }
+        Ok(())
+    }
+    async fn preflight_project_session(
+        &self,
+        req: &StartSessionRequest,
+    ) -> Result<(), EngineError> {
+        if let Some(project) = &req.project {
+            if req.workdir.is_some()
+                || req.repo_url.is_some()
+                || req.branch.is_some()
+                || req.base_ref.is_some()
+                || !req.merge_refs.is_empty()
+                || req.push
+            {
+                return Err(EngineError::Config("project_remote_mismatch: project requests accept target binding IDs, never client-local workspace or clone paths".into()));
+            }
+            if project.admission_token.as_deref().is_none_or(str::is_empty) {
+                return Err(EngineError::Config(
+                    "project_remote_missing: request needs a target-issued admission token".into(),
+                ));
+            }
+            self.require_projects().await?;
+        }
+        Ok(())
+    }
+
+    /// Ask the target to authorize its own roots and seal its invocation.
+    /// A missing route is a hard refusal; there is no single-repo fallback.
+    pub async fn admit_project(
+        &self,
+        intent: &crate::data::project::ProjectLaunchRef,
+        command: &StartCommandRequest,
+    ) -> Result<crate::data::project::ProjectLaunchRef, EngineError> {
+        self.require_projects().await?;
+        if intent.admission_token.is_some() {
+            return Err(EngineError::Config(
+                "project_remote_mismatch: admission intent already has a token".into(),
+            ));
+        }
+        let id = intent.project_id.to_string();
+        let response = self
+            .send_command_with_headers(
+                &["projects", &id, "admissions"],
+                &[
+                    ("project", serde_json::json!(intent)),
+                    ("command", serde_json::json!(command)),
+                ],
+                &[],
+            )
+            .await?;
+        let admitted: crate::data::project::ProjectLaunchRef =
+            serde_json::from_value(response.body).map_err(|e| {
+                EngineError::Config(format!("invalid target project admission: {e}"))
+            })?;
+        let mut expected = intent.clone();
+        expected.admission_token = admitted.admission_token.clone();
+        if admitted != expected
+            || admitted
+                .admission_token
+                .as_deref()
+                .is_none_or(str::is_empty)
+        {
+            return Err(EngineError::Config(
+                "project_remote_mismatch: target admission differs from intent".into(),
+            ));
+        }
+        Ok(admitted)
+    }
+
+    pub async fn submit_project_command(
+        &self,
+        session_id: &str,
+        request: &StartCommandRequest,
+        project: &crate::data::project::ProjectLaunchRef,
+    ) -> Result<ExecJobResponse, EngineError> {
+        self.require_projects().await?;
+        if project.admission_token.as_deref().is_none_or(str::is_empty) {
+            return Err(EngineError::Config(
+                "project_remote_missing: named command needs target admission".into(),
+            ));
+        }
+        let response = self
+            .send_command_with_headers(
+                &["worker", "commands"],
+                &[
+                    ("subcommand", serde_json::json!(request.subcommand)),
+                    ("interaction", serde_json::json!(request.interaction)),
+                    ("args", serde_json::json!(request.args)),
+                    ("labels", serde_json::json!(request.labels)),
+                    ("project", serde_json::json!(project)),
+                ],
+                &[("x-awman-session", session_id)],
+            )
+            .await?;
+        serde_json::from_value(response.body)
+            .map_err(|e| EngineError::Config(format!("invalid project command response: {e}")))
     }
 
     /// `DELETE /v1/worker/sessions/{id}` — kill a session.
@@ -349,6 +461,7 @@ impl RemoteClient {
         request: &StartRunRequest,
         idempotency_key: Option<&str>,
     ) -> Result<StartRunResponse, EngineError> {
+        self.preflight_project_session(&request.session).await?;
         let headers = idempotency_key
             .map(|key| vec![("Idempotency-Key", key)])
             .unwrap_or_default();

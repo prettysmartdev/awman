@@ -66,6 +66,7 @@ pub enum ConfigTarget {
     Auto,
     Global,
     Repo,
+    Project(String),
     Task(String),
 }
 
@@ -75,6 +76,8 @@ impl ConfigTarget {
             Self::Global
         } else if ctx.flags.bool("repo") {
             Self::Repo
+        } else if let Some(project) = ctx.flags.string("project") {
+            Self::Project(project)
         } else if let Some(task) = ctx.flags.string("task") {
             Self::Task(task)
         } else {
@@ -131,6 +134,9 @@ pub const RUNTIME_MATURITY_NOTE: &str =
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ConfigShowOutcome {
+    #[serde(rename = "setupSource")]
+    pub setup_source: Option<crate::data::project::SetupSource>,
+    pub project_file: Option<String>,
     pub rows: Vec<ConfigFieldRow>,
     /// `None` outside a Git repository (state is per repository).
     pub state: Option<ConfigStateSection>,
@@ -142,6 +148,9 @@ pub struct ConfigShowOutcome {
 /// One row of `config show` / the TUI config dialog.
 #[derive(Debug, Clone, Serialize)]
 pub struct ConfigFieldRow {
+    #[serde(rename = "project")]
+    pub project_value: Option<String>,
+    pub project_writable: bool,
     pub field: String,
     pub global_value: Option<String>,
     pub repo_value: Option<String>,
@@ -162,6 +171,11 @@ pub struct ConfigFieldRow {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ConfigGetOutcome {
+    #[serde(rename = "project")]
+    pub project_value: Option<String>,
+    #[serde(rename = "setupSource")]
+    pub setup_source: Option<crate::data::project::SetupSource>,
+    pub source_file: Option<String>,
     pub field: String,
     pub global_value: Option<String>,
     pub repo_value: Option<String>,
@@ -201,6 +215,9 @@ pub trait ConfigCommandFrontend: UserMessageSink + Send + Sync {
 }
 
 pub struct ConfigCommand {
+    project_name: Option<String>,
+    /// `--project` requires the local owner's project authority.
+    project_local_owner: bool,
     sub: ConfigSubcommand,
     session: Session,
     reloader: Arc<dyn DaemonReloader>,
@@ -209,6 +226,8 @@ pub struct ConfigCommand {
 impl ConfigCommand {
     pub fn new(sub: ConfigSubcommand, session: Session) -> Self {
         Self {
+            project_name: None,
+            project_local_owner: false,
             sub,
             session,
             reloader: Arc::new(LocalDaemons),
@@ -242,7 +261,10 @@ impl ConfigCommand {
             }),
             _ => return Err(CommandError::unknown_command(&ctx.path())),
         };
-        Ok(Self::new(sub, ctx.session.clone()))
+        let mut command = Self::new(sub, ctx.session.clone());
+        command.project_name = ctx.flags.string("project");
+        command.project_local_owner = ctx.project_local_owner;
+        Ok(command)
     }
 
     pub fn subcommand(&self) -> &ConfigSubcommand {
@@ -271,8 +293,8 @@ fn display(doc: &serde_json::Value, path: &str, key: &ConfigKey) -> Option<Strin
 
 fn writability(key: &ConfigKey) -> (bool, bool) {
     (
-        key.kind != ValueKind::Object,
-        key.kind != ValueKind::Object && key.scope >= KeyScope::Repo,
+        key.kind != ValueKind::Object && FileKind::Global.admits(key.scope),
+        key.kind != ValueKind::Object && FileKind::Repo.admits(key.scope),
     )
 }
 
@@ -291,6 +313,7 @@ fn value_hint(key: &ConfigKey) -> Option<String> {
 
 /// The documents a row reads values from.
 pub struct ConfigDocs<'a> {
+    pub project: Option<&'a serde_json::Value>,
     pub global: &'a serde_json::Value,
     pub repo: &'a serde_json::Value,
     /// Already masked.
@@ -307,6 +330,10 @@ fn row(
 ) -> ConfigFieldRow {
     let (global_writable, repo_writable) = writability(key);
     ConfigFieldRow {
+        project_value: docs.project.and_then(|doc| display(doc, &path, key)),
+        project_writable: key.kind != ValueKind::Object
+            && FileKind::Project.admits(key.scope)
+            && key.scope != KeyScope::ProjectMeta,
         global_value: display(docs.global, &path, key),
         repo_value: display(docs.repo, &path, key),
         task_value: None,
@@ -354,7 +381,7 @@ pub fn collect_config_rows(docs: &ConfigDocs<'_>) -> Vec<ConfigFieldRow> {
     for key in CONFIG_KEYS {
         // The enclosing StringMap row displays these values. The leaf row
         // gives `config set workServers.x.labels.pool value` a scalar type.
-        if key.path == "workServers.*.labels.*" {
+        if key.scope == KeyScope::ProjectMeta || key.path == "workServers.*.labels.*" {
             continue;
         }
         let Some(star) = key.path.find('*') else {
@@ -362,7 +389,10 @@ pub fn collect_config_rows(docs: &ConfigDocs<'_>) -> Vec<ConfigFieldRow> {
             continue;
         };
         let map_path = key.path[..star].trim_end_matches('.');
-        let names = names_at(&[docs.global, docs.repo, docs.effective], map_path);
+        let mut documents = vec![docs.global];
+        documents.extend(docs.project);
+        documents.extend([docs.repo, docs.effective]);
+        let names = names_at(&documents, map_path);
         if key.path.ends_with(".*") {
             let prefix: &'static str = &key.path[..key.path.len() - 1];
             let mut header = row(
@@ -374,6 +404,7 @@ pub fn collect_config_rows(docs: &ConfigDocs<'_>) -> Vec<ConfigFieldRow> {
                 },
             );
             header.global_value = None;
+            header.project_value = None;
             header.repo_value = None;
             header.effective_value = None;
             header.kind = ConfigFieldKind::String;
@@ -402,9 +433,11 @@ fn session_rows(session: &Session) -> Vec<ConfigFieldRow> {
     let config = session.effective_config();
     let layers = config.layers();
     let (global, repo) = (layers.global.to_value(), layers.repo.to_value());
+    let project = layers.project.as_ref().map(|p| p.file.to_value());
     let effective = config.masked_value();
     let source = |path: &str| config.source_of(path);
     let mut rows = collect_config_rows(&ConfigDocs {
+        project: project.as_ref(),
         global: &global,
         repo: &repo,
         effective: &effective,
@@ -443,6 +476,13 @@ fn state_section(session: &Session) -> Option<ConfigStateSection> {
 /// scope decides the file.
 fn resolve_for_edit(path: &str, allow_map_entry: bool) -> Result<&'static ConfigKey, CommandError> {
     match fields::resolve(path) {
+        Ok(resolved) if resolved.key.scope == KeyScope::ProjectMeta => {
+            Err(key_error(KeyError::Scope {
+                path: path.into(),
+                allowed: "typed project operations",
+                found: "config set/unset",
+            }))
+        }
         Ok(resolved) => Ok(resolved.key),
         Err(error @ KeyError::Unknown { .. }) if allow_map_entry => {
             // `unset workServers.foo` names a whole map entry.
@@ -469,6 +509,7 @@ fn target_file(
 ) -> Result<(FileKind, PathBuf), CommandError> {
     let kind = match target {
         ConfigTarget::Global => FileKind::Global,
+        ConfigTarget::Project(_) => FileKind::Project,
         ConfigTarget::Repo if !session.is_git_repo() => {
             return Err(CommandError::Other(
                 "--repo needs a Git repository; run it inside one or use --global".into(),
@@ -478,6 +519,23 @@ fn target_file(
         ConfigTarget::Task(_) => FileKind::Task,
         ConfigTarget::Auto if key.scope == KeyScope::Global || !session.is_git_repo() => {
             FileKind::Global
+        }
+        // A project-owned tab ignores the repository layer: writing there
+        // would report success for a setting that never applies (behaviour
+        // review F12).
+        ConfigTarget::Auto
+            if session
+                .project()
+                .is_some_and(|p| p.setup_source == crate::data::project::SetupSource::Project) =>
+        {
+            let name = session
+                .project()
+                .map(|p| p.name.to_string())
+                .unwrap_or_default();
+            return Err(CommandError::Other(format!(
+                "this tab uses project-owned setup, so repository settings are ignored; \
+                 save with --project {name:?} (or --global)"
+            )));
         }
         ConfigTarget::Auto => FileKind::Repo,
     };
@@ -490,6 +548,12 @@ fn target_file(
     }
     let file = match (kind, target) {
         (FileKind::Global, _) => global_config_path(session.env())?,
+        (FileKind::Project, ConfigTarget::Project(name)) => {
+            crate::data::project::ProjectStore::from_env(session.env())?
+                .find_by_name(name)
+                .map_err(crate::data::error::DataError::from)?
+                .config_path
+        }
         (FileKind::Task, ConfigTarget::Task(name)) => {
             let squad = crate::data::fs::squad_paths::SquadPaths::from_env(session.env())?;
             let file = crate::data::config::file::task_config_path(&squad, name)?;
@@ -517,6 +581,22 @@ fn write_key(
         None => None,
     };
     let (kind, file) = target_file(session, key, path, target)?;
+    if let ConfigTarget::Project(name) = target {
+        let store = crate::data::project::ProjectStore::from_env(session.env())?;
+        let record = store
+            .find_by_name(name)
+            .map_err(crate::data::error::DataError::from)?;
+        store
+            .update_settings(record.metadata.id, &record.revision, &mut |doc| {
+                match &value {
+                    Some(value) if !value.is_null() => set_config_field(doc, path, value.clone()),
+                    _ => remove_config_field(doc, path),
+                };
+                Ok(())
+            })
+            .map_err(crate::data::error::DataError::from)?;
+        return Ok((kind, file, key));
+    }
     let mut doc = ConfigFile::load(&file, kind)?.to_value();
     match value {
         Some(value) if !value.is_null() => set_config_field(&mut doc, path, value),
@@ -538,6 +618,9 @@ fn unlinked_work_server(path: &str) -> Option<&str> {
 }
 
 fn reopen(session: &Session) -> Result<Session, CommandError> {
+    if let Some(project) = &session.effective_config().layers().project {
+        return project_view(session, &project.project_id.to_string());
+    }
     let opts = crate::data::session::SessionOpenOptions {
         env: Some(session.env().clone()),
         ..Default::default()
@@ -557,8 +640,64 @@ fn reopen(session: &Session) -> Result<Session, CommandError> {
     Ok(reopened)
 }
 
+fn project_view(session: &Session, name: &str) -> Result<Session, CommandError> {
+    use crate::data::project::{BindingSource, ProjectStore};
+    let store = ProjectStore::from_env(session.env())?;
+    let record = match name.parse() {
+        Ok(id) => store.find(id),
+        Err(_) => store.find_by_name(name),
+    }
+    .map_err(crate::data::error::DataError::from)?;
+    // Unapproved metadata may name roots an agent wrote: never read the
+    // repository configuration of bindings that were not approved.
+    if record.status != crate::data::project::ProjectStatus::Ready {
+        return Err(CommandError::ProjectNeedsApproval {
+            name: record.metadata.name.to_string(),
+        });
+    }
+    let mut repos = Vec::new();
+    let mut primary = None;
+    for binding in &record.metadata.repos {
+        match &binding.source {
+            BindingSource::Local { root } => {
+                repos.push((binding.id, binding.slug.clone(), root.clone()));
+                if binding.id == record.metadata.primary_repo_id {
+                    primary = Some(root.clone());
+                }
+            }
+            BindingSource::Remote { .. } => {
+                return Err(CommandError::Other(
+                    "project config inspection requires target-resolved remote bindings".into(),
+                ))
+            }
+        }
+    }
+    let source = crate::data::config::ProjectConfigSource {
+        record: &record,
+        repos,
+    };
+    let previous = session.effective_config();
+    let mut layers = crate::data::config::ConfigLayers::load_with_project(
+        session.env(),
+        primary.as_deref(),
+        Some(&source),
+        previous.layers().set.clone(),
+    )?;
+    layers.task = previous.layers().task.clone();
+    layers.refresh_env(session.env())?;
+    let config = crate::data::config::EffectiveConfig::resolve(
+        layers,
+        session.flags().clone(),
+        session.env().clone(),
+    )?;
+    let mut view = session.clone();
+    view.replace_config(config)?;
+    Ok(view)
+}
+
 fn scope_name(kind: FileKind) -> &'static str {
     match kind {
+        FileKind::Project => "project",
         FileKind::Global => "global",
         FileKind::Repo => "repo",
         FileKind::Task => "task",
@@ -574,7 +713,31 @@ impl Command for ConfigCommand {
         self,
         mut frontend: Self::Frontend,
     ) -> Result<Self::Outcome, CommandError> {
-        let session = self.session;
+        // Security review M5: reading or writing a project by name is a
+        // local-owner action; a web primary or an API-admitted session may
+        // only use the project it was admitted to (through its own tab).
+        let targets_project = self.project_name.is_some()
+            || matches!(
+                &self.sub,
+                ConfigSubcommand::Set(ConfigSetFlags {
+                    target: ConfigTarget::Project(_),
+                    ..
+                }) | ConfigSubcommand::Unset(ConfigUnsetFlags {
+                    target: ConfigTarget::Project(_),
+                    ..
+                })
+            );
+        if targets_project && !self.project_local_owner {
+            return Err(CommandError::ProjectBindingUnauthorized {
+                slug: self.project_name.clone().unwrap_or_default(),
+                reason: "only the local owner can read or change a project's configuration by name"
+                    .into(),
+            });
+        }
+        let session = match &self.project_name {
+            Some(name) => project_view(&self.session, name)?,
+            None => self.session,
+        };
         let reloader = self.reloader;
         let outcome = match self.sub {
             ConfigSubcommand::Show(_) => {
@@ -585,10 +748,24 @@ impl Command for ConfigCommand {
                     match frontend.present_config_table(&rows, rejected.take().as_ref())? {
                         None => {
                             break ConfigOutcome::Show(ConfigShowOutcome {
+                                setup_source: session.effective_config().setup_source(),
+                                project_file: session
+                                    .effective_config()
+                                    .layers()
+                                    .project
+                                    .as_ref()
+                                    .map(|p| p.path.display().to_string()),
                                 rows,
                                 state: state_section(&session),
                                 resolved_backend: resolved_backend(&session).await,
-                                notes: vec![RUNTIME_MATURITY_NOTE.to_string()],
+                                notes: {
+                                    let mut notes = vec![RUNTIME_MATURITY_NOTE.to_string()];
+                                    if let Some(source) = session.effective_config().setup_source()
+                                    {
+                                        notes.push(format!("setup source: {}", source.as_str()));
+                                    }
+                                    notes
+                                },
                             })
                         }
                         Some(edit) => {
@@ -624,6 +801,19 @@ impl Command for ConfigCommand {
                 let (global, repo) = (layers.global.to_value(), layers.repo.to_value());
                 let effective = config.masked_value();
                 ConfigOutcome::Get(ConfigGetOutcome {
+                    project_value: layers
+                        .project
+                        .as_ref()
+                        .and_then(|p| display(&p.file.to_value(), &f.field, key)),
+                    setup_source: config.setup_source(),
+                    source_file: if config.source_of(&f.field) == Layer::Project {
+                        layers
+                            .project
+                            .as_ref()
+                            .map(|p| p.path.display().to_string())
+                    } else {
+                        None
+                    },
                     global_value: display(&global, &f.field, key),
                     repo_value: display(&repo, &f.field, key),
                     effective_value: config_field_value(&effective, &f.field),
@@ -634,7 +824,11 @@ impl Command for ConfigCommand {
             }
             ConfigSubcommand::Set(f) => {
                 let (kind, file, key) = write_key(&session, &f.field, Some(&f.value), &f.target)?;
-                let live = live::apply(reloader.as_ref(), &session, key, &f.field);
+                let live = if kind == FileKind::Project {
+                    LiveApply::NextStart
+                } else {
+                    live::apply(reloader.as_ref(), &session, key, &f.field)
+                };
                 ConfigOutcome::Set(ConfigSetOutcome {
                     value: Some(if key.sensitive {
                         mask(&f.value)
@@ -733,4 +927,70 @@ async fn resolved_backend(session: &Session) -> String {
         integrations: Vec::new(),
     };
     engine_handoff::describe(&selection)
+}
+
+#[cfg(test)]
+mod project_authority_tests {
+    use super::*;
+
+    struct NoFrontend;
+    impl UserMessageSink for NoFrontend {
+        fn write_message(&mut self, _: crate::data::message::UserMessage) {}
+        fn replay_queued(&mut self) {}
+    }
+    impl ConfigCommandFrontend for NoFrontend {
+        fn present_config_table(
+            &mut self,
+            _: &[ConfigFieldRow],
+            _: Option<&ConfigEditRejection>,
+        ) -> Result<Option<ConfigEditRequest>, CommandError> {
+            Ok(None)
+        }
+    }
+
+    /// Security review M5: without the local owner's project authority (a web
+    /// primary or an API-admitted session), `config set/unset --project`
+    /// is refused before any project is looked up or written.
+    #[tokio::test]
+    async fn project_targets_require_the_local_owner() {
+        let sandbox = awman_test_support::TestSandbox::named(
+            "command::config::project_targets_require_the_local_owner",
+        );
+        let env = crate::data::config::EnvSnapshot::with_overrides([
+            ("HOME", sandbox.home().to_string_lossy().as_ref()),
+            (
+                "AWMAN_HOME",
+                sandbox.awman_home().to_string_lossy().as_ref(),
+            ),
+        ]);
+        let session = Session::open_at_directory_root(
+            sandbox.work(),
+            crate::data::session::SessionOpenOptions {
+                env: Some(env),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        for sub in [
+            ConfigSubcommand::Set(ConfigSetFlags {
+                field: "agents.default".into(),
+                value: "codex".into(),
+                target: ConfigTarget::Project("Payments".into()),
+            }),
+            ConfigSubcommand::Unset(ConfigUnsetFlags {
+                field: "agents.default".into(),
+                target: ConfigTarget::Project("Payments".into()),
+            }),
+        ] {
+            let error = ConfigCommand::new(sub, session.clone())
+                .run_with_frontend(Box::new(NoFrontend))
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(error, CommandError::ProjectBindingUnauthorized { .. }),
+                "{error:?}"
+            );
+        }
+        sandbox.finish();
+    }
 }

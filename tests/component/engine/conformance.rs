@@ -140,6 +140,7 @@ async fn runtime_create_rechecks_the_mount_identity_after_build() {
     let root = s.work();
     let authority = awman::data::mount_authority::MountAuthority::exact_workdir(&root).unwrap();
     let guard = awman::data::mount_authority::MountSourceGuard {
+        additional: Vec::new(),
         authority,
         sources: vec![(
             root.clone(),

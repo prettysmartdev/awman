@@ -127,6 +127,7 @@ impl ReadyEngine {
                 context,
             ),
         }
+        .with_setup_root(crate::engine::image_prep::image_setup_root(&session))
         .with_definition_env(session.env().clone())
         .with_default_source_agent(session.configured_agent().as_str());
         let image_policy = crate::engine::image_prep::BuildPolicy::Ready {
@@ -143,12 +144,19 @@ impl ReadyEngine {
                 false => ReadyImageAction::Build,
             };
         let cancel = preparer.cancel_token();
+        // The ping must never run inside any bound checkout or the project
+        // setup folder, so every pinned binding root is excluded as well.
+        let mut checkout_roots = vec![
+            session.git_root().to_path_buf(),
+            session.working_dir().to_path_buf(),
+            session.definition_root().to_path_buf(),
+        ];
+        if let Some(pin) = session.project() {
+            checkout_roots.extend(pin.bindings.iter().map(|b| b.host_root.clone()));
+            checkout_roots.push(pin.setup_root.path().to_path_buf());
+        }
         let host_agent =
-            HostAgentPinger::with_env(session.env().clone()).with_checkout_roots(vec![
-                session.git_root().to_path_buf(),
-                session.working_dir().to_path_buf(),
-                session.definition_root().to_path_buf(),
-            ]);
+            HostAgentPinger::with_env(session.env().clone()).with_checkout_roots(checkout_roots);
         Self {
             session,
             git_engine,

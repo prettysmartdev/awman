@@ -62,8 +62,9 @@ pub(super) fn prepared_images(
     agent: &AgentName,
     build: bool,
 ) -> Vec<PreparedImage> {
-    let git_root = session.git_root();
-    let tag = |name: &str| crate::data::image_tags::agent_image_tag(git_root, name);
+    let setup = crate::engine::image_prep::image_setup_root(session);
+    let git_root = setup.path();
+    let tag = |name: &str| crate::data::image_tags::setup_agent_image_tag(&setup, name);
     let configured = session.configured_agent();
     let mut images = vec![PreparedImage {
         agent: agent.as_str().to_string(),
@@ -448,10 +449,7 @@ pub(super) fn offer_image_source(
     };
     let subject = as_subject(&subject_image);
     let also_missing = missing.iter().map(|(image, _)| as_subject(image)).collect();
-    let git_root = ctx
-        .session
-        .is_git_repo()
-        .then(|| ctx.session.git_root().to_path_buf());
+    let git_root = image_source_repo_root(ctx.session);
     let scopes = match image_source_scopes(
         &config,
         git_root.as_deref(),
@@ -567,4 +565,15 @@ pub(super) fn offer_image_source(
         ),
     );
     Ok(SourceSetup::Saved { scope, path, field })
+}
+
+/// The repository whose `.awman/config.json` the image-source prompt may
+/// offer as a save scope. A project-owned tab ignores repository settings,
+/// so none is offered there: saving into a bound repository would write
+/// excluded setup into it and report success (behaviour review F09).
+pub(super) fn image_source_repo_root(session: &Session) -> Option<std::path::PathBuf> {
+    let project_owned = session
+        .project()
+        .is_some_and(|p| p.setup_source == crate::data::project::SetupSource::Project);
+    (session.is_git_repo() && !project_owned).then(|| session.git_root().to_path_buf())
 }

@@ -132,6 +132,50 @@ fn native_store_export_validates_content_and_reuses_the_cache() {
     s.finish();
 }
 
+/// WI 0045 backend acceptance on the Apple container service: two sibling
+/// repositories and the project-owned setup mount, proved from inside real
+/// containers. The pinned fixture image is not required to carry Git, so the
+/// worktree proof checks the mounted Git metadata and writes.
+#[test]
+#[cfg_attr(
+    not(target_os = "macos"),
+    ignore = "not-applicable: Apple Containers exist only on macOS"
+)]
+fn a_two_repository_project_and_its_setup_mount_are_isolated_and_persistent() {
+    use awman_test_support::capability::GuestFixtures;
+    use awman_test_support::fixtures::RepoBuilder;
+    let mut s = support::sandbox(
+        "apple::a_two_repository_project_and_its_setup_mount_are_isolated_and_persistent",
+    );
+    let apple = s.require::<AppleContainers>();
+    s.grant(&apple);
+    let fixture = s.require::<GuestFixtures>();
+    let runtime = ContainerRuntime::apple_in(support::env_snapshot(&s));
+    let image = OwnedFixture::load(&s, &fixture.paths["guest-oci-base"]);
+    let repo = |name: &str| {
+        RepoBuilder::new(&s, name)
+            .file("marker.txt", format!("{name}-marker\n"))
+            .file("src/lib.rs", "// source\n")
+            .init()
+    };
+    let (api, web) = (repo("api"), repo("web"));
+    let api_worktree = api.worktree("api-run", "run-api");
+    let web_worktree = web.worktree("web-run", "run-web");
+    support::project_mounts::prove(&support::project_mounts::Proof {
+        runtime: std::sync::Arc::new(runtime),
+        env: support::env_snapshot(&s),
+        image: &image.tag,
+        api: api.path(),
+        web: web.path(),
+        worktrees: [&api_worktree, &web_worktree],
+        git_in_image: false,
+        builtin: false,
+    });
+    drop((api, web));
+    drop(image);
+    s.finish();
+}
+
 /// WI 0152: the same read-only proof against the Apple container service:
 /// workspace writes fail inside the container; `/tmp`, `/awman/output`, a
 /// mounted context directory and the agent home stay writable.

@@ -87,6 +87,9 @@ struct CreateSessionRequest {
     /// Remote only: push the session branch after a successful command.
     #[serde(default)]
     push: bool,
+    /// WI 0045: create the session in a named project (absent = Default).
+    #[serde(default)]
+    project: Option<crate::data::project::ProjectLaunchRef>,
     #[serde(default)]
     labels: Labels,
     /// WI 0145: decoded before the generic body by `git_auth::SessionBody`.
@@ -937,6 +940,56 @@ pub const ROUTES: &[RouteSpec] = &[
         op: Operation::EngineUiRequests,
         local_only: false,
         capability: None,
+    },
+    // WI 0045: typed project operations.
+    RouteSpec {
+        method: "GET",
+        path: "/v1/projects",
+        op: Operation::EngineProjectsList,
+        local_only: false,
+        capability: Some("projects"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/v1/projects",
+        op: Operation::EngineProjectsCreate,
+        local_only: false,
+        capability: Some("projects"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/v1/projects/validate",
+        op: Operation::EngineProjectsValidate,
+        local_only: false,
+        capability: Some("projects"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/v1/projects/{id}",
+        op: Operation::EngineProjectsGet,
+        local_only: false,
+        capability: Some("projects"),
+    },
+    RouteSpec {
+        method: "PATCH",
+        path: "/v1/projects/{id}",
+        op: Operation::EngineProjectsEdit,
+        local_only: false,
+        capability: Some("projects"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/v1/projects/{id}/approve",
+        op: Operation::EngineProjectsApprove,
+        local_only: true,
+        capability: Some("projects"),
+    },
+    RouteSpec {
+        method: "DELETE",
+        path: "/v1/projects/{id}",
+        op: Operation::EngineProjectsDelete,
+        local_only: true,
+        capability: Some("projects"),
     },
     RouteSpec {
         method: "GET",
@@ -2052,6 +2105,7 @@ async fn create_submission(
             merge_refs: body.merge_refs,
             push: body.push,
             git_auth: body.git_auth.0,
+            project: body.project,
         },
         labels: body.labels,
     };

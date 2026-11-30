@@ -8,6 +8,8 @@ pub mod core;
 pub mod engine;
 pub mod keys;
 pub mod operations;
+// WI 0045: `/v1/projects` typed operations.
+pub mod projects;
 pub mod squad;
 pub mod terminals;
 pub mod worker;

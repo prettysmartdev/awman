@@ -220,6 +220,21 @@ pub(super) fn render_status_bar(app: &App, area: Rect, frame: &mut Frame, sideba
         )],
     };
 
+    let project_hint = if app.projects.projection.sidebar_visible {
+        let name = app
+            .projects
+            .projection
+            .entry(app.projects.projection.selected)
+            .map_or("Default", |e| e.name.as_str());
+        format!(" · {name} · ctrl-p projects ")
+    } else {
+        " · ctrl-p new project ".into()
+    };
+    spans.push(Span::styled(
+        project_hint,
+        Style::default().fg(Color::DarkGray),
+    ));
+
     // A live workflow always has the Workflow Overview on screen, so advertise
     // the Ctrl-O min/max in whichever direction it can currently go.
     if workflow_active {

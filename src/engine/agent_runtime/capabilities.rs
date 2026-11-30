@@ -52,6 +52,11 @@ pub struct Capabilities {
 }
 
 impl Capabilities {
+    /// Complete project mounts, cwd and access are supported by container backends.
+    pub fn project_workspace(&self) -> bool {
+        self.arbitrary_host_mounts
+    }
+
     /// Whether squad can run tasks on this runtime.
     ///
     /// squad binds a task's persistent workspace and per-run context

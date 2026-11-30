@@ -660,6 +660,7 @@ fn emit_input(app: &App) -> EmitInput {
 // ─── Resize ──────────────────────────────────────────────────────────────────
 
 fn handle_resize(app: &mut App, cols: u16, rows: u16) {
+    let cols = cols.saturating_sub(app.project_strip_width(cols));
     for tab in &mut app.tabs {
         tab.mouse_selection = None;
         if tab.container_window_state != ContainerWindowState::Hidden {
@@ -680,6 +681,7 @@ fn handle_resize(app: &mut App, cols: u16, rows: u16) {
 /// container.
 pub(super) fn resize_slots_to_terminal(tab: &mut tabs::Tab) {
     if let Ok((cols, rows)) = crossterm::terminal::size() {
+        let cols = cols.saturating_sub(tab.project_strip_width);
         let sidebar = git_sidebar::sidebar_width(cols, tab.git_sidebar_state);
         let left_cols = cols.saturating_sub(sidebar);
         let (inner_cols, inner_rows) = compute_container_inner_size(left_cols, rows);

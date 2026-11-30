@@ -795,6 +795,107 @@ mod stale_images {
     }
 }
 
+/// WI 0045: on an importing runtime a project-owned workflow step prepares
+/// the image identity its launch asks for, not one derived from the project
+/// folder's name as if it were a repository.
+#[tokio::test]
+async fn a_project_owned_step_imports_the_identity_its_launch_uses() {
+    use crate::command::project::{
+        ops::{ProjectDraft, ProjectOperations, RepoDraft, RepoDraftSource},
+        session::{BindingAuthorizer, ProjectSessionBinder},
+    };
+    use crate::data::project::{ProjectStore, SetupSource};
+    use crate::data::session::{AgentName, Session, SessionOpenOptions};
+    let s = TestSandbox::for_test(TestCase::component("command::commands::workflow_preflight::image_contracts::a_project_owned_step_imports_the_identity_its_launch_uses"));
+    let repo = awman_test_support::fixtures::RepoBuilder::new(&s, "api")
+        .file("README.md", "api\n")
+        .init()
+        .path()
+        .canonicalize()
+        .unwrap();
+    awman_test_support::fixtures::ConfigTree::new()
+        .global(
+            serde_json::json!({"runtime": {"kind": "builtin", "builtin": {
+                "imageSource": {"type": "apple-local"},
+            }}}),
+        )
+        .write(&s, None);
+    let env = crate::data::config::env::EnvSnapshot::from_full_env(
+        s.env()
+            .iter()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.to_string_lossy().into_owned(),
+                )
+            })
+            .collect(),
+    );
+    let git = crate::engine::git::GitEngine::with_env(env.clone());
+    let projects = ProjectStore::from_env(&env).unwrap();
+    let record = ProjectOperations::new(&projects, &git, &env, BindingAuthorizer::LocalOwner)
+        .create(&ProjectDraft {
+            name: "Owned".into(),
+            repos: vec![RepoDraft {
+                slug: None,
+                source: RepoDraftSource::Local { path: repo.clone() },
+                mount_scope: None,
+            }],
+            primary: 0,
+            setup_source: SetupSource::Project,
+        })
+        .unwrap()
+        .record;
+    std::fs::write(
+        record.dir.join(".awman/Dockerfile.claude"),
+        "FROM scratch\n",
+    )
+    .unwrap();
+    let binder = ProjectSessionBinder::new(&projects, &git).with_env(&env);
+    let (membership, _) = binder
+        .membership_for_tab(
+            record.metadata.id,
+            None,
+            None,
+            &BindingAuthorizer::LocalOwner,
+        )
+        .unwrap();
+    let mut session = Session::open_at_git_root(
+        repo.clone(),
+        repo,
+        SessionOpenOptions {
+            env: Some(env.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    session.set_project_membership(membership).unwrap();
+    binder
+        .pin_for_invocation(&mut session, &BindingAuthorizer::LocalOwner)
+        .unwrap();
+    let definition = crate::engine::agent::AgentRegistry::resolve_for_session(
+        &session,
+        &AgentName::new("claude").unwrap(),
+    )
+    .unwrap();
+    let store = Arc::new(Store::default());
+    import_agent_image_for_step(
+        store.clone(),
+        &record.dir,
+        "claude",
+        &session,
+        definition,
+        &mut Sink::default(),
+        None,
+    )
+    .await
+    .unwrap();
+    let wanted = session.agent_image_tag("claude");
+    assert_ne!(wanted, agent_image_tag(&record.dir, "claude"));
+    assert_eq!(*store.imports.lock().unwrap(), [wanted]);
+    s.finish();
+}
+
 #[tokio::test]
 async fn an_importing_task_preparation_returns_the_kept_images_stale_warning() {
     let s = TestSandbox::for_test(TestCase::component("command::commands::workflow_preflight::image_contracts::an_importing_task_preparation_returns_the_kept_images_stale_warning"));

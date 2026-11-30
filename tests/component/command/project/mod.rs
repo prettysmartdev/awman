@@ -1,0 +1,13 @@
+mod audit;
+mod chat_exec;
+mod config_cli;
+mod context;
+pub(crate) mod journeys;
+mod launch_plan;
+mod membership;
+mod ops;
+mod prompt;
+mod remote;
+mod setup;
+mod workflow;
+mod worktrees;

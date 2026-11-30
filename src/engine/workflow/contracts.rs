@@ -209,6 +209,7 @@ fn definition(parallel: bool) -> Workflow {
             overlays: None,
             abort_on_failure: false,
             read_only_workspace: false,
+            repo: None,
         })
         .collect(),
     }

@@ -232,3 +232,121 @@ fn explicit_stop_preserves_get_and_remove_checks_current_owner() {
         Err(EngineError::AgentNotFound { .. })
     ));
 }
+
+#[test]
+fn project_translation_preserves_all_mounts_cwd_and_read_only_access() {
+    use crate::data::{mount_authority::MountAuthority, project::*, workspace::WorkspaceAccess};
+    use crate::engine::container::{
+        options::{
+            project_workspace_options, ContainerOption, Entrypoint, ImageRef,
+            ResolvedContainerOptions,
+        },
+        phase_step::{PhaseStepContainerSpec, ProjectPhaseSpec},
+    };
+    use awman_test_support::{TestCase, TestSandbox};
+    let s=TestSandbox::for_test(TestCase::component("engine::container::builtin::runtime_contracts::project_translation_preserves_all_mounts_cwd_and_read_only_access"));
+    let mut bindings = vec![];
+    for slug in ["api", "web"] {
+        let root = s.work().join(slug);
+        std::fs::create_dir(&root).unwrap();
+        bindings.push(PinnedBinding {
+            id: RepoBindingId::new(),
+            slug: RepoSlug::parse(slug).unwrap(),
+            mount_scope: BindingMountScope::Directory,
+            host_root: root.clone(),
+            authority: MountAuthority::exact_workdir(&root).unwrap(),
+            is_git: false,
+        });
+    }
+    let id = ProjectId::new();
+    let name = ProjectName::parse("Payments").unwrap();
+    let dir = ProjectDirName::derive(&name, id, &[]);
+    let root = s.awman_home().join("projects").join(dir.as_str());
+    std::fs::create_dir_all(&root).unwrap();
+    let pin = ProjectPin {
+        project_id: id,
+        name,
+        dir_name: dir.clone(),
+        config_revision: ProjectRevision::of_bytes(b"{}"),
+        metadata_digest: "test".into(),
+        setup_source: SetupSource::Project,
+        setup_root: SetupRoot::Project {
+            root,
+            project_id: id,
+            dir_name: dir,
+        },
+        primary: bindings[0].id,
+        bindings,
+        subdir: None,
+    };
+    let p = Arc::new(
+        ResolvedProjectWorkspace::build(ProjectWorkspaceInput {
+            pin: &pin,
+            access: WorkspaceAccess::ReadOnly,
+            project_dockerfile_override: None,
+            agent: None,
+            other_guest_paths: &[],
+        })
+        .unwrap(),
+    );
+    let view = ProjectLaunchView::new(
+        p,
+        "codex",
+        std::path::Path::new("/workspace/repos/api"),
+        WorkspaceAccess::ReadOnly,
+    )
+    .unwrap();
+    let launch = crate::data::config::builtin_launch::BuiltinLaunchSettings::default();
+    let env = crate::data::config::env::EnvSnapshot::with_overrides([
+        ("AWMAN_HOME", s.awman_home().to_str().unwrap()),
+        ("HOME", s.home().to_str().unwrap()),
+    ]);
+    let mut options = project_workspace_options(&view);
+    options.extend([
+        ContainerOption::Image(ImageRef::new("fixture")),
+        ContainerOption::Entrypoint(Entrypoint::new(["true"])),
+        ContainerOption::BuiltinLaunch(launch.clone()),
+    ]);
+    let b = backend(&s, Arc::new(Driver::default()));
+    let plan = b
+        .plan(ResolvedContainerOptions::resolve_in(options, &env).unwrap())
+        .unwrap();
+    assert_eq!(plan.command.cwd.as_deref(), Some("/workspace/repos/api"));
+    assert_eq!(plan.spec.mounts.len(), 3);
+    assert!(plan.spec.mounts.iter().all(|m| m.read_only));
+    assert!(plan
+        .spec
+        .mounts
+        .iter()
+        .any(|m| m.guest == "/workspace/repos/web"));
+    assert!(plan.spec.mounts.iter().all(|m| m.host != s.work()));
+    assert_eq!(plan.spec.tmpfs, vec!["/tmp"]);
+    plan.spec.check().unwrap();
+    let mut duplicate = plan.spec.clone();
+    duplicate.mounts.push(duplicate.mounts[0].clone());
+    assert!(duplicate.check().is_err());
+    let vars = std::collections::HashMap::new();
+    let spec = PhaseStepContainerSpec {
+        image: "fixture",
+        workdir: view.cwd(),
+        overlays: &[],
+        env: &vars,
+        command: "sleep infinity",
+        step_env: None,
+        builtin_launch: Some(&launch),
+    };
+    let mut options = spec
+        .project_options(&ProjectPhaseSpec {
+            view: &view,
+            image: "fixture",
+            overlays: &[],
+            env: &vars,
+            builtin_launch: Some(&launch),
+        })
+        .unwrap();
+    options.host_env = Some(env);
+    options.interactive = false;
+    let phase = b.plan(options).unwrap();
+    assert_eq!(phase.spec.mounts.len(), 3);
+    assert_eq!(phase.command.cwd, plan.command.cwd);
+}

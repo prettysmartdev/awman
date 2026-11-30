@@ -275,6 +275,33 @@ pub fn read_only_message(step: Option<&str>) -> UserMessage {
     }
 }
 
+pub fn system_prompt_for_plan(
+    access: WorkspaceAccess,
+    prompt: Option<String>,
+    outputs_mounted: bool,
+    contexts: &[ContextOverlay],
+    plan: Option<&crate::data::project::ResolvedProjectWorkspace>,
+) -> Option<String> {
+    let Some(plan) = plan else {
+        return system_prompt_for(access, prompt, outputs_mounted, contexts);
+    };
+    if !access.is_read_only() {
+        return prompt;
+    }
+    let section = format!(
+        "## Read-only workspace\n\n{}",
+        crate::data::workspace::read_only_project_prompt_line(
+            plan,
+            outputs_mounted,
+            &writable_contexts(contexts)
+        )
+    );
+    Some(match prompt {
+        Some(p) if !p.is_empty() => format!("{p}\n---\n{section}"),
+        _ => section,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

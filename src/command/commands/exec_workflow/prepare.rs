@@ -271,6 +271,35 @@ pub(crate) struct PreparedRun {
     /// the redaction set. Grants live here for the run and nowhere else.
     pub(crate) prerequisites:
         Box<crate::command::commands::workflow_prerequisites::PreparedPrerequisites>,
+    /// The invocation's sealed project workspace and its worktree set (WI
+    /// 0045 §12). `None` for a Default session.
+    pub(crate) project: Option<ProjectRun>,
+}
+
+/// A named-project workflow invocation: one immutable plan for every phase,
+/// step, retry and remediation agent, plus the isolated worktrees (if any).
+pub(crate) struct ProjectRun {
+    pub(crate) plan: Arc<crate::data::project::ResolvedProjectWorkspace>,
+    pub(crate) worktrees: Option<crate::command::commands::worktree_lifecycle::ProjectWorktreeSet>,
+    /// Project use and writable-setup leases, released when the run ends.
+    pub(crate) _leases: Vec<crate::data::project::ProjectUseLease>,
+    /// Repository-context identities resolved once at admission and frozen
+    /// for the leader, every step, retry and remediation (M4/F16): an agent
+    /// that rewrites a bound repository's `origin` cannot redirect a later
+    /// step's `/awman/context/repo*` mounts.
+    pub(crate) contexts: crate::data::context::RepoContextIdentities,
+}
+
+impl ProjectRun {
+    /// Resolve the invocation's frozen repository-context identities.
+    pub(crate) fn context_identities(
+        session: &Session,
+        engines: &Engines,
+    ) -> Result<crate::data::context::RepoContextIdentities, CommandError> {
+        crate::command::commands::launch_policy::LaunchPolicy::for_session(session)
+            .with_git(&engines.git_engine)
+            .resolve_context_identities()
+    }
 }
 
 /// Execute the prepared workflow, mounting `output_dir` read-write at `/awman/output`
@@ -360,7 +389,56 @@ pub(crate) async fn execute_prepared_with_outputs(
         launch_modes,
         skip_state_resume_prompt,
         prerequisites,
+        project,
     } = prepared;
+    let project_plan = project.as_ref().map(|p| Arc::clone(&p.plan));
+    // A named project's workflow state lives in private storage keyed by
+    // the project and the run root, never in a bound repository (F04).
+    let project_state_root = match (workflow_state_root, &project_plan) {
+        (None, Some(plan)) => Some(
+            crate::data::workflow_state_store::project_state_root(
+                original_session.env(),
+                plan.pin(),
+                worktree_path.as_deref().unwrap_or(&cwd),
+            )
+            .map_err(CommandError::from)?,
+        ),
+        _ => None,
+    };
+    // A run paused under an earlier project revision is never resumed
+    // (F03); say so once and discard its saved progress.
+    if let (Some(_), Some(plan)) = (&project_state_root, &project_plan) {
+        let superseded = crate::data::workflow_state_store::discard_superseded_project_states(
+            original_session.env(),
+            plan.pin(),
+            worktree_path.as_deref().unwrap_or(&cwd),
+        )
+        .map_err(CommandError::from)?;
+        if superseded {
+            frontend.with(|frontend| {
+                frontend.write_message(UserMessage {
+                    level: MessageLevel::Warning,
+                    text: "a paused run of this workflow was not resumed because the project's settings or repositories changed since it started; starting from the beginning".into(),
+                });
+            });
+        }
+    }
+    let workflow_state_root = workflow_state_root.or(project_state_root.as_deref());
+    // Keep the project leases until this run returns (M3/F06).
+    let (project_worktrees, _project_leases, project_contexts) = match project {
+        Some(p) => (p.worktrees, p._leases, Some(p.contexts)),
+        None => (None, Vec::new(), None),
+    };
+    // The project plan mounts every repository's Git metadata itself; the
+    // single-repo identity Git mount would duplicate the primary's.
+    let worktree_git_mount = if project_plan.is_some() {
+        None
+    } else {
+        worktree_git_mount
+    };
+    let setup_repos: Vec<Option<String>> = workflow.setup.iter().map(|e| e.repo.clone()).collect();
+    let teardown_repos: Vec<Option<String>> =
+        workflow.teardown.iter().map(|e| e.repo.clone()).collect();
     let mut phase_cli_typed = cli_typed.clone();
     phase_cli_typed.extend(work_item_overlay.clone());
     let mut prerequisites = prerequisites;
@@ -548,6 +626,8 @@ pub(crate) async fn execute_prepared_with_outputs(
             grant_env: crate::engine::overlay::prerequisite_grants::agent_container_env(
                 &prerequisites.grants,
             ),
+            project_plan: project_plan.clone(),
+            project_contexts,
         };
         let cleanup_workflow = workflow.clone();
         let cleanup_work_item_context = engine_work_item_context.clone();
@@ -643,6 +723,7 @@ pub(crate) async fn execute_prepared_with_outputs(
                 worktree_git_mount: worktree_git_mount
                     .as_ref()
                     .map(|m| (m.host_path.clone(), m.container_path.clone(), m.permission)),
+                project_plan: project_plan.as_ref().map(|plan| plan.to_persisted()),
             },
         )?;
 
@@ -740,6 +821,16 @@ pub(crate) async fn execute_prepared_with_outputs(
                                 .iter()
                                 .find(|(i, _)| *i == idx)
                                 .and_then(|(_, g)| g.git_cache_seed.as_ref()),
+                            project: project_plan.as_ref().map(|plan| {
+                                super::phase_container::PhaseProject {
+                                    plan,
+                                    repos: match step.kind {
+                                        PhaseKind::Setup => &setup_repos,
+                                        PhaseKind::Teardown => &teardown_repos,
+                                    },
+                                    read_only: workspace_access.is_read_only() || flags.plan,
+                                }
+                            }),
                         }
                         .build(step, env, overlays)
                     };
@@ -948,6 +1039,16 @@ pub(crate) async fn execute_prepared_with_outputs(
                                 .iter()
                                 .find(|(i, _)| *i == idx)
                                 .and_then(|(_, g)| g.git_cache_seed.as_ref()),
+                            project: project_plan.as_ref().map(|plan| {
+                                super::phase_container::PhaseProject {
+                                    plan,
+                                    repos: match step.kind {
+                                        PhaseKind::Setup => &setup_repos,
+                                        PhaseKind::Teardown => &teardown_repos,
+                                    },
+                                    read_only: workspace_access.is_read_only() || flags.plan,
+                                }
+                            }),
                         }
                         .build(step, env, overlays)
                     };
@@ -1061,7 +1162,13 @@ pub(crate) async fn execute_prepared_with_outputs(
         })
     });
 
-    // 12. Worktree finalize.
+    // 12. Worktree finalize. Automatic merge/push/PR is the primary
+    // repository's only; secondary checkouts are reported, never published.
+    if let Some(set) = &project_worktrees {
+        frontend.with(|frontend| {
+            set.finalize_secondaries(frontend);
+        });
+    }
     if let Some(lifecycle) = worktree_lifecycle {
         let result = match frontend
             .finalize_worktree(&lifecycle, had_error, finalize_policy)
@@ -1071,15 +1178,32 @@ pub(crate) async fn execute_prepared_with_outputs(
             Ok(FinalizeOutcome::MergeFixRequested(failure)) => {
                 // The frontend lock is released here: the agent reports
                 // through the same frontend (see `finalize_worktree`).
-                let agent_ran = run_merge_fix_agent(
-                    &mut engine,
-                    flags,
-                    merge_fix_invoker.as_ref(),
-                    &failure,
-                    merge_fix_work_item.as_ref(),
-                    &frontend,
-                )
-                .await;
+                // A named project's plan mounts the run worktrees, not the
+                // parent checkout holding the merge, so no merge-fix agent is
+                // launched there: the worktree is kept for the user.
+                // Say so instead of silently ignoring the accepted repair
+                // (behaviour review F18).
+                if project_plan.is_some() {
+                    frontend.with(|frontend| {
+                        frontend.write_message(UserMessage {
+                            level: MessageLevel::Warning,
+                            text: format!(
+                                "the merge-fix agent is not available in a project; resolve the conflict in the kept worktree {} and merge it yourself",
+                                lifecycle.worktree_path().display()
+                            ),
+                        });
+                    });
+                }
+                let agent_ran = project_plan.is_none()
+                    && run_merge_fix_agent(
+                        &mut engine,
+                        flags,
+                        merge_fix_invoker.as_ref(),
+                        &failure,
+                        merge_fix_work_item.as_ref(),
+                        &frontend,
+                    )
+                    .await;
                 frontend
                     .complete_merge_after_fix(&lifecycle, &failure, agent_ran)
                     .await
@@ -1482,6 +1606,10 @@ pub(crate) fn resolve_base_image(session: &Session, git_root: &std::path::Path) 
     if let Some(configured) = session.effective_config().base_image() {
         return configured;
     }
+    if session.project().is_some() {
+        // Named projects: the pinned setup root names the image family.
+        return session.project_image_tag();
+    }
     crate::data::image_tags::project_image_tag(git_root)
 }
 
@@ -1499,6 +1627,9 @@ pub(crate) fn resolve_phase_image(
             .effective_config()
             .agent()
             .unwrap_or_else(|| "claude".into());
+        if session.project().is_some() {
+            return session.agent_image_tag(&agent);
+        }
         return crate::data::image_tags::agent_image_tag(git_root, &agent);
     }
     resolve_base_image(session, git_root)
@@ -1709,11 +1840,41 @@ pub(crate) async fn finish_cancelled_cleanup(
         });
         cleanup.cli_overlays.extend(input.overlay.clone());
     }
+    // A named-project run resumes its cleanup with the binding map it ran
+    // with. A Default record can never be finished from a named session (or
+    // the reverse): the mounts would not be the ones the run used.
+    let project_plan = match (&cleanup.project_plan, original_session.project_membership()) {
+        (None, None) => None,
+        (Some(persisted), Some(_)) => {
+            let plan = crate::data::project::ResolvedProjectWorkspace::from_persisted(persisted)
+                .map_err(|e| CommandError::ProjectUnavailable {
+                    name: "workflow cleanup".into(),
+                    code: "project_workspace_invalid",
+                    reason: e.to_string(),
+                })?;
+            if original_session.project() != Some(plan.pin()) {
+                return Err(CommandError::ProjectPlanMissing);
+            }
+            crate::command::project::launch_plan::reverify_launch_plan(
+                &plan,
+                engines.runtime.as_ref(),
+                &engines.git_engine,
+            )?;
+            Some(Arc::new(plan))
+        }
+        _ => return Err(CommandError::ProjectPlanMissing),
+    };
     let session = Session::open_worktree_for(
         cleanup.workdir.clone(),
         cleanup.workdir.clone(),
         original_session,
     )?;
+    let teardown_repos: Vec<Option<String>> = cleanup
+        .workflow
+        .teardown
+        .iter()
+        .map(|e| e.repo.clone())
+        .collect();
     let steps: Vec<_> = cleanup
         .workflow
         .teardown
@@ -1751,6 +1912,7 @@ pub(crate) async fn finish_cancelled_cleanup(
     if !engine.state().teardown_completed && !steps.is_empty() {
         let mount = cleanup
             .worktree_git_mount
+            .filter(|_| project_plan.is_none())
             .map(|(host_path, container_path, permission)| {
                 crate::engine::container::options::OverlaySpec {
                     host_path,
@@ -1784,6 +1946,13 @@ pub(crate) async fn finish_cancelled_cleanup(
                     secret_env: &[],
                     transport: None,
                     git_cache_seed: None,
+                    project: project_plan.as_ref().map(|plan| {
+                        super::phase_container::PhaseProject {
+                            plan,
+                            repos: &teardown_repos,
+                            read_only: false,
+                        }
+                    }),
                 }
                 .build(step, env, overlays)
             })

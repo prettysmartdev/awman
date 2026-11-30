@@ -1003,6 +1003,26 @@ mod tests {
         );
     }
 
+    // The release is Mac-only SBX: `ci/gates.toml` declares one `release.sbx_smoke`
+    // entry, so a Linux SBX trace has no pinned binding and is never complete.
+    // WI 0165: when `sbx.linux-x64` returns to the manifest, delete this test and remove
+    // `#[cfg(any())]` from the Linux scheduling test below.
+    #[test]
+    fn linux_sbx_is_not_in_the_mac_only_release_inventory() {
+        let tr = verified_with(SbxSelection::LinuxSelected, 300);
+        let (s, p) = path(&tr);
+        assert_eq!(p.verdict, Verdict::Incomplete);
+        assert!(
+            s.reasons
+                .iter()
+                .any(|d| d.code == reason::REQUIRED_BINDING_MISSING
+                    && d.message.contains("sbx.linux-x64")),
+            "{:#?}",
+            s.reasons
+        );
+    }
+
+    #[cfg(any())]
     #[test]
     fn docker_gates_linux_sbx_even_when_another_slot_is_free() {
         let tr = verified_with(SbxSelection::LinuxSelected, 300);

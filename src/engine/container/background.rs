@@ -515,3 +515,57 @@ pub(super) fn default_stop_and_remove(cli: ContainerCli, container_id: &str) {
         .stderr(Stdio::null())
         .status();
 }
+
+/// Shared Docker/Apple translation with the exact same validator and mount argv as agents.
+pub(super) fn default_start_project_background(
+    cli: ContainerCli,
+    options: super::options::ResolvedContainerOptions,
+) -> Result<String, EngineError> {
+    use super::options::ContainerName;
+    let view = options
+        .project_workspace
+        .as_ref()
+        .ok_or(EngineError::ProjectPlanMissing)?;
+    options.validate_project_workspace(view)?;
+    let name = options
+        .name
+        .clone()
+        .unwrap_or_else(|| ContainerName::new(super::naming::generate_container_name()));
+    let image = options
+        .image
+        .as_ref()
+        .ok_or_else(|| EngineError::MissingRequiredOption("Image".into()))?;
+    let mut argv = super::docker::build_run_argv(&name, image, &options)?;
+    argv.insert(1, "-d".into());
+    let cli = options
+        .host_env
+        .as_ref()
+        .map(|e| cli.clone().in_env(e.clone()))
+        .unwrap_or(cli);
+    let mut command = cli.command();
+    command
+        .args(argv)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for (key, value) in &options.env_overrides {
+        command.env(key, value.expose());
+    }
+    super::process::verify_mount_sources(&options)?;
+    let output = command
+        .output()
+        .map_err(|e| EngineError::Container(format!("spawn project background: {e}")))?;
+    if !output.status.success() {
+        return Err(EngineError::Container(format!(
+            "project background launch: {}",
+            String::from_utf8_lossy(&output.stderr)
+        )));
+    }
+    let id = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if id.is_empty() {
+        return Err(EngineError::Container(
+            "project background launch returned no container id".into(),
+        ));
+    }
+    Ok(id)
+}

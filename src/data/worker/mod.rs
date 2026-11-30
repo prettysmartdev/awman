@@ -305,3 +305,27 @@ impl LeaseRecord {
 }
 
 pub mod queue;
+
+/// Backward-compatible wire envelope around the public scheduling spec.
+/// Keeping the optional launch fields here preserves existing JobSpec literals.
+/// A project job must be consumed through JobStore::project_job, never `get`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectJobSpec {
+    #[serde(flatten)]
+    pub spec: JobSpec,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<crate::data::project::ProjectLaunchRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_run: Option<uuid::Uuid>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub context_identities: std::collections::BTreeMap<String, String>,
+}
+impl ProjectJobSpec {
+    pub fn validate(&self) -> Result<(), crate::data::error::DataError> {
+        match (&self.project, self.project_run) {
+            (None, None) if self.context_identities.is_empty() => Ok(()),
+            (Some(project), Some(run)) if project.admission_token.as_deref() == Some(run.to_string().as_str()) => Ok(()),
+            _ => Err(crate::data::error::DataError::Other("project_job_admission_required: project job needs its target-owned invocation token".into())),
+        }
+    }
+}

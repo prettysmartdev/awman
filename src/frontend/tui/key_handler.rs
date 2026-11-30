@@ -28,7 +28,7 @@ mod edit;
 pub(super) mod queue;
 mod scroll;
 mod squad;
-mod tab;
+pub(super) mod tab;
 
 /// Which pane a key is aimed at, given what is on screen.
 ///
@@ -264,6 +264,9 @@ fn intercept_agents_watch_stop(
     true
 }
 pub(super) fn handle_key_event(app: &mut App, key: crossterm::event::KeyEvent) {
+    if app.intercept_project_key(key) {
+        return;
+    }
     if key.code == KeyCode::Char('c')
         && key.modifiers.contains(KeyModifiers::CONTROL)
         && crate::frontend::tui::squad_attach::detach_squad_attach(app)
@@ -298,6 +301,7 @@ pub(super) fn handle_key_event(app: &mut App, key: crossterm::event::KeyEvent) {
     let action = keymap::map_key(key, ctx, overview_hscroll_active);
 
     match action {
+        Action::ProjectNavigation => app.project_shortcut(),
         Action::OpenNewTabDialog
         | Action::PreviousTab
         | Action::NextTab

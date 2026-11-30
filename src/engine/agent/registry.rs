@@ -143,6 +143,30 @@ impl AgentRegistry {
         Ok(ResolvedAgent(Arc::new(def.clone()), ping_program))
     }
 
+    /// The `(agent, Dockerfile)` pairs a setup rebuild may build: each name
+    /// must be a valid agent name whose definition resolves through the
+    /// trust-checked registry (security review M7). A Dockerfile an agent
+    /// planted under `.awman/` for an unknown or unapproved definition is
+    /// skipped and returned in the second list, never built.
+    #[allow(clippy::type_complexity)]
+    pub fn buildable_agent_dockerfiles(
+        session: &Session,
+        found: Vec<(String, std::path::PathBuf)>,
+    ) -> (Vec<(String, std::path::PathBuf)>, Vec<String>) {
+        let mut buildable = Vec::new();
+        let mut skipped = Vec::new();
+        for (name, file) in found {
+            match AgentName::new(&name)
+                .ok()
+                .map(|agent| Self::resolve_for_session(session, &agent))
+            {
+                Some(Ok(_)) => buildable.push((name, file)),
+                _ => skipped.push(name),
+            }
+        }
+        (buildable, skipped)
+    }
+
     /// Resolve using the invoker's definition root, including in worktree sessions.
     pub fn resolve_for_session(
         session: &Session,

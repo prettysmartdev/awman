@@ -113,17 +113,17 @@ async fn run_init_with(
         overlay,
         runtime,
         agent_engine,
-        InitEngineOptions {
-            agent: AgentName::new(agent).unwrap(),
-            run_aspec_setup: aspec_archive.is_some(),
-            git_root: sandbox.work().to_path_buf(),
-            dockerfile_setup_prompt: crate::data::prompt::Prompt {
+        InitEngineOptions::for_repo(
+            AgentName::new(agent).unwrap(),
+            aspec_archive.is_some(),
+            sandbox.work().to_path_buf(),
+            crate::data::prompt::Prompt {
                 title: String::new(),
                 body: String::new(),
                 choices: Vec::new(),
                 default_on_dismiss: None,
             },
-        },
+        ),
     );
     if let Some(archive) = aspec_archive {
         engine = engine
@@ -387,12 +387,42 @@ async fn init_never_writes_through_a_linked_directory() {
         .any(|m| m.text.contains("symbolic link")));
     assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0);
 
-    // A linked `.awman/`: init refuses before writing anything.
+    // A linked `.awman/`: refused before anything is written. The anchored
+    // config reader refuses it when the session loads its repo config; if a
+    // session could still be opened, init itself must refuse it.
     let sandbox = self::sandbox("init_never_writes_through_a_linked_directory_awman");
     symlink(&outside, sandbox.work().join(".awman")).unwrap();
-    let (result, _) = run_init(&sandbox, "claude").await;
-    let error = result.unwrap_err().to_string();
-    assert!(error.contains("symbolic link"), "{error}");
+    let env = EnvSnapshot::from_full_env(
+        sandbox
+            .env()
+            .iter()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.to_string_lossy().into_owned(),
+                )
+            })
+            .collect(),
+    );
+    let opened = Session::open_at_directory_root(
+        sandbox.work(),
+        SessionOpenOptions {
+            env: Some(env),
+            ..Default::default()
+        },
+    );
+    let error = match opened {
+        Err(e) => e.to_string(),
+        Ok(_) => run_init(&sandbox, "claude")
+            .await
+            .0
+            .unwrap_err()
+            .to_string(),
+    };
+    assert!(
+        error.contains("symbolic link") || error.contains("symlink"),
+        "{error}"
+    );
     assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0);
 }
 

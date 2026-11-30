@@ -155,3 +155,11 @@ describe('terminal keyboard exit (B7)', () => {
     expect(shortcutSheet().some(entry => entry.keys.includes('Ctrl+]') && entry.group === 'Terminal')).toBe(true);
   });
 });
+
+describe('project navigation keys', () => {
+  it('leaves Ctrl+P unbound in every browser context', () => {
+    for (const context of ['global', 'composer', 'execution', 'terminal', 'squadList', 'dialog'] as const) {
+      expect(map(eventFor('Ctrl+P'), context, { dialog: 'other' })).toBeNull();
+    }
+  });
+});

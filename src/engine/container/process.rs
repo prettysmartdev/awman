@@ -860,6 +860,9 @@ impl ExecutionBackend for ContainerExecution {
 }
 
 pub(super) fn verify_mount_sources(options: &ResolvedContainerOptions) -> Result<(), EngineError> {
+    if let Some(view) = &options.project_workspace {
+        options.validate_project_workspace(view)?;
+    }
     if let Some(guard) = &options.mount_guard {
         guard
             .verify()

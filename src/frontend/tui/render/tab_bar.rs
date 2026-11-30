@@ -22,7 +22,10 @@ pub(super) fn render_tab_bar(app: &App, area: Rect, frame: &mut Frame) {
             .take(1)
             .collect()
     } else {
-        app.tabs.iter().enumerate().collect()
+        app.visible_tab_indices()
+            .into_iter()
+            .map(|i| (i, &app.tabs[i]))
+            .collect()
     };
     let n = shown.len();
     if n == 0 || area.width == 0 {

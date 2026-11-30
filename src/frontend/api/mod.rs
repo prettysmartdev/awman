@@ -12,6 +12,7 @@ pub mod error;
 pub mod frontend_socket;
 pub mod local;
 pub mod outputs;
+pub mod projects;
 pub mod routes;
 pub mod terminals;
 pub mod workflow_view;

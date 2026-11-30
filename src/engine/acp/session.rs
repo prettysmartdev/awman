@@ -117,8 +117,28 @@ impl AcpSession {
         cwd: impl AsRef<Path>,
         start_mode: Option<&str>,
     ) -> Result<String, EngineError> {
+        self.initialize_with_dirs(cwd, &[], start_mode).await
+    }
+
+    /// The adapter must independently admit ACP directory support before calling this.
+    pub async fn initialize_with_dirs(
+        &mut self,
+        cwd: impl AsRef<Path>,
+        additional_directories: &[String],
+        start_mode: Option<&str>,
+    ) -> Result<String, EngineError> {
+        for path in additional_directories {
+            crate::engine::context_prompt::prompt_literal(path, 512)?;
+            if !crate::data::workspace::is_normalized_guest_path(Path::new(path)) {
+                return Err(EngineError::Config(
+                    "ACP additional directory must be normalized".into(),
+                ));
+            }
+        }
         self.requested_mode = start_mode.map(str::to_string);
-        let session_id = self.initialize_session(cwd.as_ref()).await?;
+        let session_id = self
+            .initialize_session(cwd.as_ref(), additional_directories)
+            .await?;
         if let Some(mode) = start_mode {
             self.establish_mode(&session_id, mode).await?;
         }
@@ -183,7 +203,11 @@ impl AcpSession {
         }
     }
 
-    async fn initialize_session(&mut self, cwd: &Path) -> Result<String, EngineError> {
+    async fn initialize_session(
+        &mut self,
+        cwd: &Path,
+        additional_directories: &[String],
+    ) -> Result<String, EngineError> {
         // A container path is POSIX whatever the host is: `Path::is_absolute`
         // rejects "/workspace" on a Windows host.
         if !cwd.to_str().is_some_and(|path| path.starts_with('/')) {
@@ -213,7 +237,7 @@ impl AcpSession {
                 NewSessionRequest {
                     cwd: cwd.to_string_lossy().into_owned(),
                     mcp_servers: vec![],
-                    additional_directories: vec![],
+                    additional_directories: additional_directories.to_vec(),
                 },
             )
             .await?,

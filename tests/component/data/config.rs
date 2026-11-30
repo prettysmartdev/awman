@@ -35,6 +35,7 @@ fn every_key_default_is_valid_and_round_trips_through_file_validation() {
             // the broadest permitted file, while the key-level validator above
             // checks every row independently.
             let kind = match key.scope {
+                fields::KeyScope::ProjectMeta => continue,
                 fields::KeyScope::Global => FileKind::Global,
                 fields::KeyScope::Repo => FileKind::Repo,
                 fields::KeyScope::Task => FileKind::Task,
@@ -121,7 +122,7 @@ fn integer_key_boundaries_and_wrong_shapes_are_rejected_by_the_schema() {
 fn every_key_obeys_the_declared_global_repo_and_task_scope_order() {
     for key in CONFIG_KEYS {
         assert!(
-            FileKind::Global.admits(key.scope),
+            FileKind::Global.admits(key.scope) || key.scope == fields::KeyScope::ProjectMeta,
             "{} missing global scope",
             key.path
         );

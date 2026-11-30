@@ -529,7 +529,7 @@ fn a_second_clone_is_locked_out_until_an_explicit_takeover() {
     .passed();
     assert_eq!(w.calls("dispatch "), 5, "the new owner reused every run");
     assert_eq!(w.calls("native-run"), 4, "and every selected native result");
-    assert_eq!(w.calls("sbx-smoke-run"), 2, "and both selected SBX results");
+    assert_eq!(w.calls("sbx-smoke-run"), 1, "and the Mac SBX result");
     assert!(w.published().is_some());
 }
 
@@ -760,7 +760,6 @@ scenario_tests! {
     rehearse_merge_absorbs_policy => "merge-absorbs-policy",
     rehearse_apple_service_blocked => "apple-service-blocked",
     rehearse_seal_readback_conflict => "seal-readback-conflict",
-    rehearse_runtime_sbx_supersede_interrupted => "runtime-sbx-supersede-interrupted",
     rehearse_runtime_native_supersede_interrupted => "runtime-native-supersede-interrupted",
     rehearse_runtime_native_duplicate_test => "runtime-native-duplicate-test",
     rehearse_runtime_native_stale_kit => "runtime-native-stale-kit",
@@ -769,23 +768,29 @@ scenario_tests! {
     rehearse_runtime_sbx_stale_asset => "runtime-sbx-stale-asset",
     rehearse_runtime_sbx_packet_tampered_before_seal => "runtime-sbx-packet-tampered-before-seal",
     rehearse_runtime_smokes_pass_and_resume => "runtime-smokes-pass-and-resume",
-    rehearse_runtime_sbx_mac_only_with_saved_linux_host => "runtime-sbx-mac-only-with-saved-linux-host",
-    rehearse_runtime_sbx_linux_blocked => "runtime-sbx-linux-blocked",
-    rehearse_runtime_sbx_linux_preflight_blocked => "runtime-sbx-linux-preflight-blocked",
-    rehearse_runtime_sbx_failed_task => "runtime-sbx-failed-task",
-    rehearse_runtime_sbx_timeout => "runtime-sbx-timeout",
-    rehearse_runtime_sbx_cleanup_failure => "runtime-sbx-cleanup-failure",
-    rehearse_runtime_sbx_missing_step => "runtime-sbx-missing-step",
-    rehearse_runtime_sbx_interrupted => "runtime-sbx-interrupted",
-    rehearse_runtime_sbx_selection_substitution => "runtime-sbx-selection-substitution",
-    rehearse_runtime_sbx_selection_drop_unfinished => "runtime-sbx-selection-drop-unfinished",
-    rehearse_runtime_sbx_selection_omit_complete => "runtime-sbx-selection-omit-complete",
-    rehearse_runtime_sbx_selection_add => "runtime-sbx-selection-add",
-    rehearse_runtime_sbx_tampered => "runtime-sbx-tampered",
+    rehearse_runtime_sbx_mac_only_with_explicit_linux_host => "runtime-sbx-mac-only-with-explicit-linux-host",
     rehearse_runtime_sbx_cli_changed => "runtime-sbx-cli-changed",
     rehearse_runtime_apple_missing_test => "runtime-apple-missing-test",
     rehearse_runtime_docker_blocked => "runtime-docker-blocked",
     rehearse_runtime_docker_tampered => "runtime-docker-tampered",
+    // Linux SBX release scenarios: parked while the release is Mac-only SBX
+    // (aspec/devops/release.md; `ci/gates.toml` has one `release.sbx_smoke`
+    // entry and `release rehearse --list` does not offer these). Restore them (WI 0165)
+    // when a `sbx.linux-x64` declaration returns.
+    // rehearse_runtime_sbx_supersede_interrupted => "runtime-sbx-supersede-interrupted",
+    // rehearse_runtime_sbx_mac_only_with_saved_linux_host => "runtime-sbx-mac-only-with-saved-linux-host",
+    // rehearse_runtime_sbx_linux_blocked => "runtime-sbx-linux-blocked",
+    // rehearse_runtime_sbx_linux_preflight_blocked => "runtime-sbx-linux-preflight-blocked",
+    // rehearse_runtime_sbx_failed_task => "runtime-sbx-failed-task",
+    // rehearse_runtime_sbx_timeout => "runtime-sbx-timeout",
+    // rehearse_runtime_sbx_cleanup_failure => "runtime-sbx-cleanup-failure",
+    // rehearse_runtime_sbx_missing_step => "runtime-sbx-missing-step",
+    // rehearse_runtime_sbx_interrupted => "runtime-sbx-interrupted",
+    // rehearse_runtime_sbx_selection_substitution => "runtime-sbx-selection-substitution",
+    // rehearse_runtime_sbx_selection_drop_unfinished => "runtime-sbx-selection-drop-unfinished",
+    // rehearse_runtime_sbx_selection_omit_complete => "runtime-sbx-selection-omit-complete",
+    // rehearse_runtime_sbx_selection_add => "runtime-sbx-selection-add",
+    // rehearse_runtime_sbx_tampered => "runtime-sbx-tampered",
 }
 
 #[test]

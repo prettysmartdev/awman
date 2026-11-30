@@ -1048,55 +1048,70 @@ impl<F: ApiCommandFrontendFactory> QueueWorker<F> {
     pub async fn recover_cancelled_cleanup(
         &self,
     ) -> Result<(), crate::command::error::CommandError> {
+        // One record that cannot be recovered (for example, a named project
+        // that was edited or deleted since) must not block recovery of the
+        // later ones (security review L21). The first failure is returned.
+        let mut first_error = None;
         for id in self.lifecycle_store.cancelled_command_ids()? {
-            let Some(cmd) = self.store.get_command(id.as_str())? else {
-                continue;
-            };
-            let Some(cleanup) = self
-                .paths
-                .read_command_cleanup(&cmd.session_id, id.as_str())?
-            else {
-                continue;
-            };
-            let session = self.sessions.get_by_key(&cmd.session_id).ok_or_else(|| {
-                crate::command::error::CommandError::Other(format!(
-                    "Cannot recover cleanup for session {}",
-                    cmd.session_id
-                ))
-            })?;
-            let session = session.read().await.clone();
-            let bus = EventBus::for_attempt(4096, cmd.attempt);
-            let writer = CommandStateWriter::new(self.paths.clone(), &cmd.session_id, id.as_str());
-            let interaction = self.interaction_for(&cmd);
-            let frontend = self.frontend_factory.frontend_for(
-                &cmd,
-                bus.sender(),
-                writer,
-                interaction,
-                &self.store,
-            );
-            let mut engines = self.engines.clone();
-            engines.runtime = Arc::new(super::owned_runtime::CommandOwnedRuntime::new(
-                Arc::clone(&engines.runtime),
-                id.as_str(),
-            ));
-            crate::command::commands::exec_workflow::finish_cancelled_cleanup(
-                &engines,
-                &session,
-                cleanup,
-                crate::command::commands::exec_workflow::SharedWorkflowFrontend::new(Box::new(
-                    frontend,
-                )),
-            )
-            .await?;
-            // Recovery only finishes teardown for an already-cancelled row.
-            // Its private bus is intentionally neither published nor logged;
-            // restarting sequence zero must not append duplicate event ids.
-            self.paths
-                .remove_command_cleanup(&cmd.session_id, id.as_str())?;
-            self.post_execution_check(&cmd.session_id, id.as_str())
-                .await;
+            if let Err(error) = self.recover_cancelled_one(&id).await {
+                tracing::warn!(command = %id.as_str(), %error, "cancelled cleanup recovery failed");
+                first_error.get_or_insert(error);
+            }
         }
+        first_error.map_or(Ok(()), Err)
+    }
+
+    async fn recover_cancelled_one(
+        &self,
+        id: &crate::data::ids::CommandId,
+    ) -> Result<(), crate::command::error::CommandError> {
+        let Some(cmd) = self.store.get_command(id.as_str())? else {
+            return Ok(());
+        };
+        let Some(cleanup) = self
+            .paths
+            .read_command_cleanup(&cmd.session_id, id.as_str())?
+        else {
+            return Ok(());
+        };
+        let session = self.sessions.get_by_key(&cmd.session_id).ok_or_else(|| {
+            crate::command::error::CommandError::Other(format!(
+                "Cannot recover cleanup for session {}",
+                cmd.session_id
+            ))
+        })?;
+        let session = session.read().await.clone();
+        let bus = EventBus::for_attempt(4096, cmd.attempt);
+        let writer = CommandStateWriter::new(self.paths.clone(), &cmd.session_id, id.as_str());
+        let interaction = self.interaction_for(&cmd);
+        let frontend = self.frontend_factory.frontend_for(
+            &cmd,
+            bus.sender(),
+            writer,
+            interaction,
+            &self.store,
+        );
+        let mut engines = self.engines.clone();
+        engines.runtime = Arc::new(super::owned_runtime::CommandOwnedRuntime::new(
+            Arc::clone(&engines.runtime),
+            id.as_str(),
+        ));
+        crate::command::commands::exec_workflow::finish_cancelled_cleanup(
+            &engines,
+            &session,
+            cleanup,
+            crate::command::commands::exec_workflow::SharedWorkflowFrontend::new(Box::new(
+                frontend,
+            )),
+        )
+        .await?;
+        // Recovery only finishes teardown for an already-cancelled row.
+        // Its private bus is intentionally neither published nor logged;
+        // restarting sequence zero must not append duplicate event ids.
+        self.paths
+            .remove_command_cleanup(&cmd.session_id, id.as_str())?;
+        self.post_execution_check(&cmd.session_id, id.as_str())
+            .await;
         Ok(())
     }
 
@@ -2114,6 +2129,7 @@ fn command_succeeded_for_push(
 fn catalogue_json(outcome: &CommandOutcome) -> Option<serde_json::Value> {
     match outcome {
         CommandOutcome::Init(outcome) => serde_json::to_value(outcome).ok(),
+        CommandOutcome::ProjectSetup(outcome) => serde_json::to_value(outcome).ok(),
         CommandOutcome::Ready(outcome) if outcome.json_requested => Some(outcome.to_legacy_json()),
         CommandOutcome::Squad(outcome) => serde_json::to_value(outcome).ok(),
         // Same typed projection the frontend records; this is the fallback

@@ -34,6 +34,8 @@ pub enum MountAuthoritySource {
     RemoteClone,
     /// A linked worktree derived from another authority.
     VerifiedWorktree,
+    /// Exactly one selected project setup directory.
+    ProjectSetup,
 }
 
 impl MountAuthoritySource {
@@ -44,6 +46,7 @@ impl MountAuthoritySource {
             Self::WorkdirRootChild => "workdir_root_child",
             Self::RemoteClone => "remote_clone",
             Self::VerifiedWorktree => "verified_worktree",
+            Self::ProjectSetup => "project_setup",
         }
     }
 
@@ -124,6 +127,34 @@ impl MountAuthority {
             Vec::new(),
             MountAuthoritySource::LocalInvocation,
         )
+    }
+
+    /// Grant only a real direct child of the configured projects directory.
+    pub fn project_setup(projects_dir: &Path, dir_name: &str) -> Result<Self, MountAuthorityError> {
+        crate::data::project::ProjectDirName::parse(dir_name)
+            .map_err(|e| MountAuthorityError::Persisted(e.to_string()))?;
+        let parent = canonical(projects_dir)?;
+        let root = projects_dir.join(dir_name);
+        let metadata =
+            std::fs::symlink_metadata(&root).map_err(|e| MountAuthorityError::Unresolvable {
+                path: root.clone(),
+                reason: e.to_string(),
+            })?;
+        let resolved = canonical(&root)?;
+        if !metadata.is_dir()
+            || metadata.file_type().is_symlink()
+            || resolved != parent.join(dir_name)
+        {
+            return Err(MountAuthorityError::Outside {
+                path: root,
+                root: parent,
+            });
+        }
+        Ok(Self::new(
+            resolved,
+            Vec::new(),
+            MountAuthoritySource::ProjectSetup,
+        ))
     }
 
     /// An exact allowlisted directory, already checked by the policy.
@@ -434,7 +465,7 @@ fn names_git_metadata(path: &Path) -> bool {
 /// to the runtime, so a directory renamed or replaced in between is refused
 /// even when its path still resolves to the same place. `None` where the
 /// platform offers Layer 0 no stable identity.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SourceIdentity {
     dev: u64,
     ino: u64,
@@ -531,12 +562,16 @@ fn enclosing_git_dir(path: &Path) -> Option<PathBuf> {
 /// Carries the engine's authorized mount identities to the backend's create boundary.
 #[derive(Debug, Clone)]
 pub struct MountSourceGuard {
+    pub additional: Vec<MountAuthority>,
     pub authority: MountAuthority,
     pub sources: Vec<(PathBuf, Option<SourceIdentity>)>,
 }
 impl MountSourceGuard {
     pub fn verify(&self) -> Result<(), MountAuthorityError> {
         self.authority.check_workspace(self.authority.root())?;
+        for authority in &self.additional {
+            authority.check_workspace(authority.root())?;
+        }
         for (path, identity) in &self.sources {
             if SourceIdentity::of(path)? != *identity {
                 return Err(MountAuthorityError::Unresolvable {

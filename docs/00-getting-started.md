@@ -66,6 +66,16 @@ awman exec workflow --dynamic --work-item 0042
 
 `new spec` asks for a title and summary, then an agent writes the work item. Use the number it creates in the workflow command. You can also use a GitHub issue with `--work-item github:84` or a Markdown file path. Before starting, awman checks the workflow's image, Git and credential prerequisites. See [Dynamic workflows](06-dynamic-workflows.md) for options and [Workflows](05-workflows.md) for writing your own steps.
 
+## Work across several repositories
+
+Everything above runs in the **Default** project, which needs no setup: the repository you start awman in is mounted at `/workspace`. When one task spans several repositories, create a named [project](01-concepts.md#projects):
+
+1. Run `awman` and press **Ctrl-P**.
+2. Follow the wizard: name the project, add each repository, pick the primary one, and choose where the project's setup comes from.
+3. Open the project's first tab and type `chat`.
+
+Every repository in the project is mounted in the agent's container, under `/workspace/repos/<slug>`. Named projects work from the TUI and the web app, on the Docker, Apple Containers and builtin runtimes, and not all agents support them. Check [which agents work in a project](03-agent-sessions.md#which-agents-work-in-a-project) before you start. See [Projects in the TUI](02-using-the-tui.md#projects) for the full walkthrough.
+
 ## Use a work server
 
 To take tasks offered by a work server, use `awman link <server-url>`, then `awman queue` or the TUI's **Ctrl+Q** queue panel. The worker uses the same command engine and agent isolation as your own sessions. See [Workers and work servers](17-workers-and-work-servers.md) for setup and automatic claiming.

@@ -25,6 +25,7 @@ use crate::data::session_status::SessionStatus;
 /// Persistable session metadata.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionRecord {
+    pub project_id: Option<String>,
     pub context_key: Option<String>,
     pub id: String,
     pub workdir: String,
@@ -672,6 +673,8 @@ impl SqliteSessionStore {
         // WI 0078: the session's versioned mount authority JSON; NULL on rows
         // written before it existed, which restore refuses to infer.
         Self::add_column_if_missing(conn, "sessions", "mount_authority", "TEXT")?;
+        Self::add_column_if_missing(conn, "sessions", "project_id", "TEXT")?;
+        Self::add_column_if_missing(conn, "sessions", "project_pin", "TEXT")?;
         Self::add_column_if_missing(conn, "commands", "worker_id", "TEXT")?;
         Self::add_column_if_missing(conn, "commands", "queued_at", "TEXT")?;
         Self::add_column_if_missing(conn, "commands", "result", "TEXT")?;
@@ -871,7 +874,7 @@ impl SqliteSessionStore {
         let mut stmt = conn.prepare(
             "SELECT id, workdir, created_at, status, closed_at, \
                     setup_status, session_type, cloned_path, \
-                    repo_url, branch, base_ref, merge_refs, push, git_auth_kind, context_key \
+                    repo_url, branch, base_ref, merge_refs, push, git_auth_kind, context_key, project_id \
              FROM sessions WHERE id = ?1",
         )?;
         let mut rows = stmt.query_map(params![id], session_record_from_row)?;
@@ -903,7 +906,7 @@ impl SqliteSessionStore {
         let mut stmt = conn.prepare(
             "SELECT id, workdir, created_at, status, closed_at, \
                     setup_status, session_type, cloned_path, \
-                    repo_url, branch, base_ref, merge_refs, push, git_auth_kind, context_key \
+                    repo_url, branch, base_ref, merge_refs, push, git_auth_kind, context_key, project_id \
              FROM sessions ORDER BY created_at",
         )?;
         let rows = stmt.query_map([], session_record_from_row)?;
@@ -925,7 +928,7 @@ impl SqliteSessionStore {
         let mut stmt = conn.prepare(
             "SELECT id, workdir, created_at, status, closed_at, \
                     setup_status, session_type, cloned_path, \
-                    repo_url, branch, base_ref, merge_refs, push, git_auth_kind, context_key \
+                    repo_url, branch, base_ref, merge_refs, push, git_auth_kind, context_key, project_id \
              FROM sessions WHERE status = ?1 ORDER BY created_at",
         )?;
         let rows = stmt.query_map(params![status.as_str()], session_record_from_row)?;
@@ -1016,7 +1019,7 @@ impl SqliteSessionStore {
         labels: &[LabelSelector],
     ) -> Result<Vec<SessionRecord>, DataError> {
         let mut sql = String::from(
-            "SELECT id,workdir,created_at,status,closed_at,setup_status,session_type,cloned_path,repo_url,branch,base_ref,merge_refs,push,git_auth_kind,context_key FROM sessions s WHERE 1=1",
+            "SELECT id,workdir,created_at,status,closed_at,setup_status,session_type,cloned_path,repo_url,branch,base_ref,merge_refs,push,git_auth_kind,context_key,project_id FROM sessions s WHERE 1=1",
         );
         let mut args: Vec<Value> = Vec::new();
         if let Some(status) = status {
@@ -1075,7 +1078,7 @@ impl SqliteSessionStore {
         let mut stmt = conn.prepare(
             "SELECT id, workdir, created_at, status, closed_at, \
                     setup_status, session_type, cloned_path, \
-                    repo_url, branch, base_ref, merge_refs, push, git_auth_kind, context_key \
+                    repo_url, branch, base_ref, merge_refs, push, git_auth_kind, context_key, project_id \
              FROM sessions \
              WHERE setup_status IN ('initializing', 'cloning_repository', \
                                     'setting_up_branch', 'merging_refs', 'running_ready') \
@@ -1872,6 +1875,7 @@ fn status_column<T>(
 
 fn session_record_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionRecord> {
     Ok(SessionRecord {
+        project_id: row.get(15)?,
         id: row.get(0)?,
         workdir: row.get(1)?,
         created_at: row.get(2)?,
@@ -2068,5 +2072,41 @@ impl SqliteSessionStore {
             )
             .optional()?;
         Ok(value.flatten())
+    }
+}
+
+impl SqliteSessionStore {
+    /// Persist identity and recovery data together. NULL remains the implicit Default project.
+    pub fn set_project_membership(
+        &self,
+        id: &str,
+        project: Option<crate::data::project::ProjectId>,
+        pin: Option<&crate::data::project::ProjectPin>,
+    ) -> Result<(), DataError> {
+        if pin.is_some_and(|p| Some(p.project_id) != project) {
+            return Err(DataError::Other(
+                "project persistence identity mismatch".into(),
+            ));
+        }
+        self.lock().execute(
+            "UPDATE sessions SET project_id=?1, project_pin=?2 WHERE id=?3",
+            params![
+                project.map(|p| p.to_string()),
+                pin.map(|p| p.to_persisted()),
+                id
+            ],
+        )?;
+        Ok(())
+    }
+    pub fn project_pin(&self, id: &str) -> Result<Option<String>, DataError> {
+        self.lock()
+            .query_row(
+                "SELECT project_pin FROM sessions WHERE id=?1",
+                params![id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map(Option::flatten)
+            .map_err(DataError::from)
     }
 }

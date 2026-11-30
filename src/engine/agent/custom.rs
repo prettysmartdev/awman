@@ -55,6 +55,23 @@ pub fn convert(
         },
     };
     AgentDefinition {
+        additional_dirs: match file.workspace.additional_dirs {
+            crate::data::config::agent_definition::AdditionalDirectories::Flag => {
+                AdditionalDirsMode::Flag(
+                    file.workspace
+                        .additional_dirs_flag
+                        .clone()
+                        .expect("validated workspace flag"),
+                )
+            }
+            crate::data::config::agent_definition::AdditionalDirectories::Unrestricted => {
+                AdditionalDirsMode::Unrestricted
+            }
+            crate::data::config::agent_definition::AdditionalDirectories::Unsupported => {
+                AdditionalDirsMode::Unsupported
+            }
+        },
+        acp_additional_dirs: false,
         automation_adapter: file.automation.as_ref().map(|a| a.adapter),
         profile_state: file
             .automation

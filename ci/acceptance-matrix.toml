@@ -232,3 +232,48 @@ feature = "default"
 status = "covered"
 gate = "pr"
 tests = ["awman-cli::component command::credential_rotation::idle_staging_requires_new_generation_consumption_and_isolates_profiles", "awman-cli::component data::credential_updates::generations_burn_on_failure_and_terminal_results_are_immutable"]
+
+# WI 0045 named projects.
+[[cell]]
+subsystem = "projects"
+mode = "contract"
+backend = "both"
+runtime = "private fake runtime"
+platform = "all-hosted"
+feature = "default"
+status = "covered"
+gate = "pr"
+tests = ["awman-cli::component command::project::journeys::two_repo_project_has_one_mount_and_prompt_map_in_chat_exec_and_workflow", "awman-cli::component command::project::journeys::setup_source_selects_settings_images_and_definitions_together", "awman-cli::component command::project::journeys::project_knowledge_survives_restart_worktrees_and_reruns_and_stays_per_project", "awman-cli::component command::project::journeys::default_sessions_keep_their_workspace_after_named_projects_exist", "awman-cli::component security::project::setup_mount::a_project_launch_exposes_only_its_own_folder_and_refuses_borrowed_grants"]
+
+[[cell]]
+subsystem = "projects"
+mode = "boundary"
+backend = "both"
+runtime = "docker"
+platform = "linux-x64"
+feature = "default"
+status = "covered"
+gate = "pr"
+tests = ["awman-cli::boundary docker::project::a_two_repository_project_and_its_setup_mount_are_isolated_persistent_and_git_usable"]
+
+[[cell]]
+subsystem = "projects"
+mode = "boundary"
+backend = "both"
+runtime = "apple-containers"
+platform = "macos-arm64-ci-guest"
+feature = "builtin"
+status = "covered"
+gate = "native-diagnostic"
+tests = ["awman-cli::boundary apple::a_two_repository_project_and_its_setup_mount_are_isolated_and_persistent"]
+
+[[cell]]
+subsystem = "projects"
+mode = "guest"
+backend = "builtin"
+runtime = "hypervisor"
+platform = "macos-arm64-ci-guest"
+feature = "builtin"
+status = "covered"
+gate = "native-diagnostic"
+tests = ["awman-cli::guest exec::two_repository_project_and_setup_mounts_are_isolated_in_the_guest"]

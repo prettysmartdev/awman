@@ -29,6 +29,11 @@ pub fn refuse_symlinks_below(root: &Path, path: &Path) -> Result<(), DataError> 
     })?;
     let mut current = root.to_path_buf();
     for component in relative.components() {
+        if !matches!(component, std::path::Component::Normal(_)) {
+            return Err(DataError::Other(
+                "config path must contain only normal components".into(),
+            ));
+        }
         current.push(component);
         match std::fs::symlink_metadata(&current) {
             Ok(metadata) if metadata.file_type().is_symlink() => {
@@ -51,12 +56,7 @@ pub fn refuse_symlinks_below(root: &Path, path: &Path) -> Result<(), DataError> 
 /// Read a config file under `root` without following repo-controlled
 /// symlinks. `Ok(None)` when the file does not exist.
 pub fn read_config_file_within(root: &Path, path: &Path) -> Result<Option<String>, DataError> {
-    refuse_symlinks_below(root, path)?;
-    match std::fs::read_to_string(path) {
-        Ok(content) => Ok(Some(content)),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(DataError::io(path, error)),
-    }
+    read_config_file_with_revision(root, path).map(|record| record.map(|(text, _)| text))
 }
 
 /// Atomically replace a config under `root`, refusing a symlink at any
@@ -105,7 +105,7 @@ mod anchored {
     use std::path::{Component, Path};
 
     use nix::errno::Errno;
-    use nix::fcntl::{open, openat, renameat, AtFlags, OFlag};
+    use nix::fcntl::{openat, renameat, AtFlags, OFlag};
     use nix::sys::stat::{fchmod, fstatat, mkdirat, Mode, SFlag};
     use nix::unistd::{unlinkat, UnlinkatFlags};
 
@@ -153,6 +153,105 @@ mod anchored {
         Ok(())
     }
 
+    pub(super) fn read_within(
+        root: &Path,
+        path: &Path,
+    ) -> Result<Option<(String, String)>, DataError> {
+        use std::io::Read;
+        const MAX_BYTES: u64 = 4 * 1024 * 1024;
+        let relative = path.strip_prefix(root).map_err(|_| swapped(path))?;
+        let mut names = Vec::new();
+        for c in relative.components() {
+            match c {
+                Component::Normal(name) => names.push(name),
+                _ => return Err(swapped(path)),
+            }
+        }
+        let (leaf, directories) = names.split_last().ok_or_else(|| swapped(path))?;
+        let mut held = vec![
+            match crate::data::fs::safe_tree::platform::context_root(root, false) {
+                Ok(fd) => File::from(fd),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(e) => return Err(DataError::io(root, e)),
+            },
+        ];
+        for name in directories {
+            let fd = match openat(
+                held.last().expect("root held"),
+                *name,
+                dir_flags(),
+                Mode::empty(),
+            ) {
+                Ok(fd) => fd,
+                Err(Errno::ENOENT) => return Ok(None),
+                Err(e) => return Err(errno(path, e)),
+            };
+            held.push(File::from(fd));
+        }
+        let directory = held.last().expect("root held");
+        // Inspect before opening to reject devices and FIFOs without invoking their handlers.
+        let stat = match fstatat(directory, *leaf, AtFlags::AT_SYMLINK_NOFOLLOW) {
+            Ok(stat) => stat,
+            Err(Errno::ENOENT) => return Ok(None),
+            Err(e) => return Err(errno(path, e)),
+        };
+        if file_kind(stat.st_mode) != SFlag::S_IFREG || stat.st_nlink != 1 {
+            return Err(swapped(path));
+        }
+        let mut file = File::from(
+            openat(
+                directory,
+                *leaf,
+                OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC | OFlag::O_NONBLOCK,
+                Mode::empty(),
+            )
+            .map_err(|e| errno(path, e))?,
+        );
+        let before = file.metadata().map_err(|e| DataError::io(path, e))?;
+        if !before.is_file()
+            || before.nlink() != 1
+            || before.ino() != stat.st_ino as u64
+            || before.dev() != stat.st_dev as u64
+            || before.len() > MAX_BYTES
+        {
+            return Err(swapped(path));
+        }
+        let mut bytes = Vec::new();
+        std::io::Read::by_ref(&mut file)
+            .take(MAX_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|e| DataError::io(path, e))?;
+        let after = file.metadata().map_err(|e| DataError::io(path, e))?;
+        let named =
+            fstatat(directory, *leaf, AtFlags::AT_SYMLINK_NOFOLLOW).map_err(|_| swapped(path))?;
+        let reopened = crate::data::fs::safe_tree::platform::context_root(root, false)
+            .map(File::from)
+            .map_err(|_| swapped(root))?
+            .metadata()
+            .map_err(|e| DataError::io(root, e))?;
+        let original = held[0].metadata().map_err(|e| DataError::io(root, e))?;
+        if bytes.len() as u64 > MAX_BYTES
+            || bytes.len() as u64 != after.len()
+            || after.nlink() != 1
+            || before.len() != after.len()
+            || before.mtime() != after.mtime()
+            || before.mtime_nsec() != after.mtime_nsec()
+            || before.ctime() != after.ctime()
+            || before.ctime_nsec() != after.ctime_nsec()
+            || named.st_ino as u64 != after.ino()
+            || named.st_dev as u64 != after.dev()
+            || reopened.ino() != original.ino()
+            || reopened.dev() != original.dev()
+        {
+            return Err(swapped(path));
+        }
+        verify_chain(&held, directories, root)?;
+        let revision = crate::data::fs::hash::sha256_hex(&bytes);
+        let content = String::from_utf8(bytes)
+            .map_err(|_| DataError::Other(format!("{}: config must be UTF-8", path.display())))?;
+        Ok(Some((content, revision)))
+    }
+
     pub(super) fn write_within(
         root: &Path,
         path: &Path,
@@ -176,9 +275,12 @@ mod anchored {
         }
         let (leaf, directories) = names.split_last().ok_or_else(outside)?;
         // The root (the git root) itself is trusted.
-        let mut held: Vec<File> = vec![open(root, dir_flags(), Mode::empty())
-            .map(File::from)
-            .map_err(|e| errno(root, e))?];
+        let mut held: Vec<File> =
+            vec![
+                crate::data::fs::safe_tree::platform::context_root(root, false)
+                    .map(File::from)
+                    .map_err(|e| DataError::io(root, e))?,
+            ];
         let mut current = root.to_path_buf();
         for name in directories {
             current.push(name);
@@ -496,4 +598,42 @@ mod tests {
         );
         s.finish();
     }
+}
+
+/// Stable, bounded, no-follow read. The revision hashes precisely the parsed UTF-8 bytes.
+pub fn read_config_file_with_revision(
+    root: &Path,
+    path: &Path,
+) -> Result<Option<(String, String)>, DataError> {
+    refuse_symlinks_below(root, path)?;
+    #[cfg(unix)]
+    {
+        anchored::read_within(root, path)
+    }
+    #[cfg(not(unix))]
+    {
+        Err(DataError::Other(
+            "anchored configuration reads are unavailable on this platform".into(),
+        ))
+    }
+}
+
+/// Cooperating writers must hold their project lock across this check and replacement.
+/// Advisory locks do not serialize raw external writes to an agent-writable setup folder.
+pub fn write_config_file_if_revision(
+    root: &Path,
+    path: &Path,
+    content: &str,
+    expected: Option<&str>,
+) -> Result<String, DataError> {
+    let actual = read_config_file_with_revision(root, path)?.map(|(_, revision)| revision);
+    if actual.as_deref() != expected {
+        return Err(DataError::RevisionConflict {
+            path: path.into(),
+            expected: expected.unwrap_or("<absent>").into(),
+            actual: actual.unwrap_or_else(|| "<absent>".into()),
+        });
+    }
+    write_config_file_within(root, path, content)?;
+    Ok(crate::data::fs::hash::sha256_hex(content.as_bytes()))
 }

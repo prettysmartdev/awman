@@ -1,0 +1,492 @@
+//! Journeys through the real key handler, renderer and command-owned instance.
+use super::*;
+use crate::command::instance::{local::LocalInstanceBackend, InstanceParts};
+use crate::data::config::env::EnvSnapshot;
+use crate::data::project::{BindingMountScope, ProjectId, SetupSource};
+use crate::data::session::{Session, SessionOpenOptions};
+use crate::frontend::tui::{key_handler, render, tabs::ContainerWindowState};
+use awman_test_support::{TestCase, TestSandbox};
+use ratatui::{backend::TestBackend, Terminal};
+
+fn fixture(s: &TestSandbox) -> (App, Arc<LocalInstanceBackend>) {
+    let env = EnvSnapshot::from_full_env(
+        s.env()
+            .iter()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.to_string_lossy().into_owned(),
+                )
+            })
+            .collect(),
+    );
+    let session = Session::open_at_directory_root(
+        s.work(),
+        SessionOpenOptions {
+            env: Some(env.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let backend = LocalInstanceBackend::open(InstanceParts {
+        catalogue: CommandCatalogue::get(),
+        engines: Engines::for_env(env.clone()).unwrap(),
+        session_manager: Arc::new(SessionManager::in_memory(env.clone())),
+        runtime: tokio::runtime::Handle::current(),
+        env: Arc::new(move || env.clone()),
+        presentation: Arc::new(TuiPresentation),
+    });
+    let app = App::with_backend(
+        backend.clone(),
+        Tab::new(session),
+        tokio::runtime::Handle::current(),
+    );
+    (app, backend)
+}
+fn press(app: &mut App, code: KeyCode, modifiers: KeyModifiers) {
+    key_handler::handle_key_event(app, KeyEvent::new(code, modifiers));
+}
+fn bare(app: &mut App, code: KeyCode) {
+    press(app, code, KeyModifiers::NONE);
+}
+fn ctrl(app: &mut App, c: char) {
+    press(app, KeyCode::Char(c), KeyModifiers::CONTROL);
+}
+fn draw(app: &mut App, width: u16, height: u16) -> String {
+    let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+    terminal
+        .draw(|frame| render::render_frame(app, frame))
+        .unwrap();
+    terminal
+        .backend()
+        .buffer()
+        .content
+        .iter()
+        .map(|c| c.symbol())
+        .collect()
+}
+fn draft(s: &TestSandbox, name: &str, setup: SetupSource) -> ProjectDraftWire {
+    let root = s.work().join(name);
+    std::fs::create_dir_all(&root).unwrap();
+    ProjectDraftWire {
+        name: name.into(),
+        repos: vec![RepoDraftWire {
+            slug: Some(name.to_ascii_lowercase()),
+            source: RepoDraftSourceWire::Local { path: root },
+            mount_scope: Some(BindingMountScope::Directory),
+        }],
+        primary: 0,
+        setup_source: setup,
+    }
+}
+fn create(app: &mut App, d: ProjectDraftWire) -> ProjectId {
+    match app
+        .backend
+        .project_request(ProjectRequest::Create { draft: d })
+    {
+        ProjectResult::Ok {
+            response: ProjectResponse::Project { project, .. },
+        } => {
+            app.refresh_project_projection();
+            project.id
+        }
+        other => panic!("create failed: {other:?}"),
+    }
+}
+fn select(app: &mut App, id: Option<ProjectId>) {
+    assert!(matches!(
+        app.backend
+            .project_request(ProjectRequest::Select { project_id: id }),
+        ProjectResult::Ok { .. }
+    ));
+    app.refresh_project_projection();
+}
+fn named_tab(app: &mut App, backend: &LocalInstanceBackend, id: ProjectId) -> usize {
+    let opened = backend
+        .instance()
+        .open_project_tab(
+            OpenProjectTabRequest {
+                project_id: id,
+                primary: None,
+                subdir: None,
+                pty_size: (60, 20),
+            },
+            false,
+        )
+        .unwrap();
+    let (tab, _) = Tab::from_opened(opened);
+    app.tabs.push(tab);
+    app.refresh_project_projection();
+    app.tabs.len() - 1
+}
+fn settled(app: &mut App) {
+    awman_test_support::wait_for(
+        "project operation",
+        std::time::Duration::from_secs(4),
+        || {
+            app.poll_project_operations();
+            (!app.projects.busy()).then_some(())
+        },
+    );
+}
+
+#[tokio::test]
+async fn default_layout_picker_and_wizard_cancel_are_compatible() {
+    let s = TestSandbox::for_test(TestCase::component("frontend::tui::app::project_navigation::tests::default_layout_picker_and_wizard_cancel_are_compatible"));
+    let (mut app, _) = fixture(&s);
+    assert!(!app.projects.projection.sidebar_visible);
+    assert_eq!(app.project_strip_width(80), 0);
+    let original = draw(&mut app, 100, 30);
+    ctrl(&mut app, 't');
+    assert!(matches!(app.active_dialog, Some(Dialog::TextInput { .. })));
+    bare(&mut app, KeyCode::Esc);
+    ctrl(&mut app, 'p');
+    assert_eq!(app.projects.wizard.as_ref().unwrap().page, Page::Name);
+    assert!(draw(&mut app, 100, 30).contains("New project"));
+    bare(&mut app, KeyCode::Esc);
+    assert!(app.projects.wizard.is_none());
+    assert_eq!(draw(&mut app, 100, 30), original);
+    assert!(!app.backend.projects().sidebar_visible);
+    drop(app);
+    s.finish();
+}
+
+#[tokio::test]
+async fn sidebar_highlight_cancel_confirm_and_plus_do_not_move_existing_tabs() {
+    let s = TestSandbox::for_test(TestCase::component("frontend::tui::app::project_navigation::tests::sidebar_highlight_cancel_confirm_and_plus_do_not_move_existing_tabs"));
+    let (mut app, _) = fixture(&s);
+    let default_session = app.tabs[0].session_id;
+    let id = create(&mut app, draft(&s, "Payments", SetupSource::PrimaryRepo));
+    assert!(app.projects.projection.sidebar_visible);
+    assert_eq!(
+        app.projects
+            .projection
+            .project_of(&app.backend.tab_id(&default_session).unwrap()),
+        Some(None)
+    );
+    select(&mut app, None);
+    ctrl(&mut app, 'p');
+    assert_eq!(app.projects.highlight, Some(0));
+    bare(&mut app, KeyCode::Down);
+    assert_eq!(app.projects.highlight, Some(1));
+    assert_eq!(app.projects.projection.selected, None);
+    assert!(draw(&mut app, 100, 30).contains("Payments"));
+    let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+    terminal
+        .draw(|frame| render::render_frame(&mut app, frame))
+        .unwrap();
+    assert_eq!(
+        terminal.backend().buffer()[(0, 0)].fg,
+        ratatui::style::Color::Cyan
+    );
+    assert_eq!(
+        terminal.backend().buffer()[(0, 3)].fg,
+        ratatui::style::Color::Yellow
+    );
+    bare(&mut app, KeyCode::Esc);
+    assert_eq!(app.projects.highlight, None);
+    assert_eq!(app.projects.projection.selected, None);
+    ctrl(&mut app, 'p');
+    bare(&mut app, KeyCode::Down);
+    bare(&mut app, KeyCode::Enter);
+    settled(&mut app);
+    assert_eq!(app.projects.projection.selected, Some(id));
+    assert_eq!(app.projects.highlight, None);
+    assert!(app.project_empty());
+    assert!(draw(&mut app, 100, 30).contains("Create tab"));
+    ctrl(&mut app, 'p');
+    assert_eq!(app.projects.highlight, Some(1));
+    bare(&mut app, KeyCode::Up);
+    ctrl(&mut app, 'p');
+    settled(&mut app);
+    assert_eq!(app.projects.projection.selected, None);
+    ctrl(&mut app, 'p');
+    bare(&mut app, KeyCode::Down);
+    bare(&mut app, KeyCode::Down);
+    assert!(draw(&mut app, 100, 30).contains('+'));
+    bare(&mut app, KeyCode::Enter);
+    assert!(app.projects.wizard.is_some());
+    assert_eq!(app.tabs[0].session_id, default_session);
+    drop(app);
+    s.finish();
+}
+
+#[tokio::test]
+async fn project_switch_restores_last_tab_and_tab_cycles_stay_grouped() {
+    let s = TestSandbox::for_test(TestCase::component("frontend::tui::app::project_navigation::tests::project_switch_restores_last_tab_and_tab_cycles_stay_grouped"));
+    let (mut app, backend) = fixture(&s);
+    let id = create(&mut app, draft(&s, "Payments", SetupSource::PrimaryRepo));
+    let first = named_tab(&mut app, &backend, id);
+    let second = named_tab(&mut app, &backend, id);
+    app.active_tab = first;
+    app.switch_to_next_tab();
+    assert_eq!(app.active_tab, second);
+    app.switch_to_next_tab();
+    assert_eq!(app.active_tab, first);
+    app.switch_to_prev_tab();
+    assert_eq!(app.active_tab, second);
+    select(&mut app, None);
+    assert_eq!(app.active_tab, 0);
+    app.switch_to_next_tab();
+    assert_eq!(app.active_tab, 0);
+    select(&mut app, Some(id));
+    assert_eq!(app.active_tab, second);
+    app.close_active_tab();
+    assert!(!app.should_quit);
+    app.close_active_tab();
+    assert!(!app.should_quit);
+    assert!(app.project_empty());
+    assert!(app.projects.projection.entry(Some(id)).is_some());
+    ctrl(&mut app, 't');
+    assert!(app.projects.tab_picker.is_some());
+    bare(&mut app, KeyCode::Esc);
+    drop(app);
+    drop(backend);
+    s.finish();
+}
+
+#[tokio::test]
+async fn background_output_and_attention_tick_without_switching_projects() {
+    let s = TestSandbox::for_test(TestCase::component("frontend::tui::app::project_navigation::tests::background_output_and_attention_tick_without_switching_projects"));
+    let (mut app, backend) = fixture(&s);
+    let id = create(&mut app, draft(&s, "Payments", SetupSource::PrimaryRepo));
+    let index = named_tab(&mut app, &backend, id);
+    app.tabs[index].start_container("agent".into(), "owned-test-slot".into(), 40, 10);
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    app.tabs[index].container_slots[0].container_stdout_rx = Some(rx.into());
+    let session = app.tabs[index].session_id;
+    app.pending_dialog_requests.insert(
+        session,
+        crate::data::dialog::DialogRequest::YesNo {
+            title: "Approval".into(),
+            body: "Continue?".into(),
+        },
+    );
+    select(&mut app, None);
+    tx.send(b"background progress\r\n".to_vec()).unwrap();
+    app.tick_all_tabs();
+    app.poll_dialog_requests();
+    assert!(app.tabs[index].container_slots[0]
+        .vt100_parser
+        .screen()
+        .contents()
+        .contains("background progress"));
+    assert!(app.active_dialog.is_none());
+    assert_eq!(app.projects.projection.selected, None);
+    assert_eq!(
+        app.projects.projection.entry(Some(id)).unwrap().attention,
+        1
+    );
+    assert!(draw(&mut app, 80, 24).contains('!'));
+    select(&mut app, Some(id));
+    app.poll_dialog_requests();
+    assert!(matches!(app.active_dialog, Some(Dialog::YesNo { .. })));
+    drop(app);
+    drop(backend);
+    s.finish();
+}
+
+#[tokio::test]
+async fn shortcuts_precede_pty_and_modals_keep_project_keys() {
+    let s = TestSandbox::for_test(TestCase::component("frontend::tui::app::project_navigation::tests::shortcuts_precede_pty_and_modals_keep_project_keys"));
+    let (mut app, backend) = fixture(&s);
+    create(&mut app, draft(&s, "Payments", SetupSource::PrimaryRepo));
+    select(&mut app, None);
+    app.tabs[0].start_container("agent".into(), "owned-test-slot".into(), 40, 10);
+    app.tabs[0].container_window_state = ContainerWindowState::Maximized;
+    app.tabs[0].execution_phase = ExecutionPhase::Running {
+        command: "chat".into(),
+    };
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    app.tabs[0].container_slots[0].container_stdin_tx = Some(tx);
+    bare(&mut app, KeyCode::Up);
+    assert_eq!(rx.try_recv().unwrap(), b"\x1b[A");
+    ctrl(&mut app, 'p');
+    assert_eq!(app.projects.highlight, Some(0));
+    assert!(rx.try_recv().is_err());
+    app.tabs[0].last_overview_hlayout =
+        Some(crate::frontend::tui::workflow_view::HorizontalLayout {
+            first: 0,
+            visible: 1,
+            col_w: 20,
+            hidden_left: 0,
+            hidden_right: 2,
+        });
+    press(&mut app, KeyCode::Right, KeyModifiers::SHIFT);
+    assert_eq!(app.tabs[0].workflow_overview_hscroll_offset, 1);
+    assert_eq!(app.projects.highlight, Some(0));
+    assert!(rx.try_recv().is_err());
+    press(&mut app, KeyCode::Down, KeyModifiers::SHIFT);
+    assert_eq!(app.projects.highlight, Some(0));
+    bare(&mut app, KeyCode::Down);
+    assert_eq!(app.projects.highlight, Some(1));
+    assert!(rx.try_recv().is_err());
+    bare(&mut app, KeyCode::Esc);
+    assert_eq!(app.projects.projection.selected, None);
+    app.active_dialog = Some(Dialog::YesNo {
+        title: "Question".into(),
+        body: "Keep focus".into(),
+    });
+    ctrl(&mut app, 'p');
+    assert!(app.active_dialog.is_some());
+    assert!(app.projects.highlight.is_none());
+    assert!(rx.try_recv().is_err());
+    app.active_dialog = None;
+    press(&mut app, KeyCode::Up, KeyModifiers::SHIFT);
+    assert!(rx.try_recv().is_ok());
+    // Existing overview key mapping is exercised before the PTY path too.
+    assert_eq!(
+        crate::frontend::tui::keymap::map_key(
+            KeyEvent::new(KeyCode::Left, KeyModifiers::SHIFT),
+            crate::frontend::tui::keymap::FocusContext::ContainerMaximized,
+            true
+        ),
+        crate::frontend::tui::keymap::Action::ScrollWorkflowOverviewLeft
+    );
+    drop(app);
+    drop(backend);
+    s.finish();
+}
+
+#[tokio::test]
+async fn wizard_validation_create_cancel_and_errors_preserve_input() {
+    let s = TestSandbox::for_test(TestCase::component("frontend::tui::app::project_navigation::tests::wizard_validation_create_cancel_and_errors_preserve_input"));
+    let (mut app, _) = fixture(&s);
+    ctrl(&mut app, 'p');
+    let valid = draft(&s, "Payments", SetupSource::Project);
+    {
+        let wizard = app.projects.wizard.as_mut().unwrap();
+        wizard.draft = valid.clone();
+        wizard.page = Page::Setup;
+    }
+    bare(&mut app, KeyCode::Enter);
+    settled(&mut app);
+    let wizard = app.projects.wizard.as_ref().unwrap();
+    assert!(wizard.validation.as_ref().unwrap().ok);
+    let preview = draw(&mut app, 120, 40);
+    assert!(preview.contains("Setup origin"));
+    assert!(preview.contains("Missing"));
+    assert!(preview.contains("Dockerfile refresh agent"));
+    bare(&mut app, KeyCode::Esc);
+    assert!(!app.backend.projects().sidebar_visible);
+    ctrl(&mut app, 'p');
+    {
+        let wizard = app.projects.wizard.as_mut().unwrap();
+        wizard.draft = valid.clone();
+        wizard.page = Page::Setup;
+    }
+    bare(&mut app, KeyCode::Enter);
+    settled(&mut app);
+    bare(&mut app, KeyCode::Enter);
+    settled(&mut app);
+    assert_eq!(app.projects.wizard.as_ref().unwrap().page, Page::Created);
+    assert!(app.projects.wizard.as_ref().unwrap().offer_audit);
+    assert!(app.projects.projection.selected.is_some());
+    assert!(app.project_empty());
+    bare(&mut app, KeyCode::Esc);
+    ctrl(&mut app, 'p');
+    bare(&mut app, KeyCode::Down);
+    bare(&mut app, KeyCode::Enter);
+    {
+        let wizard = app.projects.wizard.as_mut().unwrap();
+        wizard.draft = valid.clone();
+        wizard.page = Page::Setup;
+    }
+    bare(&mut app, KeyCode::Enter);
+    settled(&mut app);
+    let wizard = app.projects.wizard.as_ref().unwrap();
+    assert!(!wizard.validation.as_ref().unwrap().ok);
+    assert_eq!(wizard.draft, valid);
+    // A backend mutation failure uses the same modal rather than dropping input.
+    app.project_operation(ProjectRequest::Create {
+        draft: valid.clone(),
+    });
+    settled(&mut app);
+    assert!(app
+        .projects
+        .wizard
+        .as_ref()
+        .unwrap()
+        .error
+        .as_ref()
+        .unwrap()
+        .contains("conflict"));
+    assert_eq!(app.projects.wizard.as_ref().unwrap().draft, valid);
+    drop(app);
+    s.finish();
+}
+
+#[tokio::test]
+async fn overflow_plus_and_small_terminal_frames_remain_usable() {
+    let s = TestSandbox::for_test(TestCase::component("frontend::tui::app::project_navigation::tests::overflow_plus_and_small_terminal_frames_remain_usable"));
+    let (mut app, _) = fixture(&s);
+    // Real creation reveals the strip; extra presentation entries exercise overflow.
+    create(&mut app, draft(&s, "Payments", SetupSource::PrimaryRepo));
+    for i in 0..30 {
+        let mut entry = app.projects.projection.entries[1].clone();
+        entry.name = format!("Project {i}");
+        entry.abbreviation = format!("{i}");
+        app.projects.projection.entries.push(entry);
+    }
+    let count = app.projects.projection.entries.len();
+    app.projects.highlight = Some(count);
+    for (width, height) in [(80, 24), (20, 8), (8, 4), (4, 2), (2, 1), (1, 1)] {
+        let screen = draw(&mut app, width, height);
+        assert_eq!(screen.chars().count(), width as usize * height as usize);
+        if width >= 4 {
+            assert!(
+                screen.contains('+'),
+                "missing plus on {width}x{height}: {screen}"
+            );
+        }
+        assert!(app.project_strip_width(width) < width);
+    }
+    bare(&mut app, KeyCode::Enter);
+    assert!(app.projects.wizard.is_some());
+    for (width, height) in [(20, 8), (8, 4), (4, 2), (2, 1), (1, 1)] {
+        draw(&mut app, width, height);
+    }
+    bare(&mut app, KeyCode::Esc);
+    select(&mut app, None);
+    for (width, height) in [(20, 8), (8, 4), (4, 2), (2, 1), (1, 1)] {
+        draw(&mut app, width, height);
+    }
+    drop(app);
+    s.finish();
+}
+
+#[tokio::test]
+async fn empty_project_and_picker_never_forward_to_a_hidden_pty() {
+    let s = TestSandbox::for_test(TestCase::component("frontend::tui::app::project_navigation::tests::empty_project_and_picker_never_forward_to_a_hidden_pty"));
+    let (mut app, _) = fixture(&s);
+    let id = create(&mut app, draft(&s, "Payments", SetupSource::PrimaryRepo));
+    app.tabs[0].start_container("agent".into(), "owned-test-slot".into(), 40, 10);
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    app.tabs[0].container_slots[0].container_stdin_tx = Some(tx);
+    app.tabs[0].container_window_state = ContainerWindowState::Maximized;
+    app.tabs[0].execution_phase = ExecutionPhase::Running {
+        command: "chat".into(),
+    };
+    bare(&mut app, KeyCode::Up);
+    bare(&mut app, KeyCode::Char('x'));
+    assert!(rx.try_recv().is_err());
+    bare(&mut app, KeyCode::Enter);
+    assert!(app.projects.tab_picker.is_some());
+    app.projects
+        .tab_picker
+        .as_mut()
+        .unwrap()
+        .subdir
+        .set_text("../outside");
+    bare(&mut app, KeyCode::Enter);
+    settled(&mut app);
+    assert_eq!(app.projects.projection.selected, Some(id));
+    assert_eq!(
+        app.projects.tab_picker.as_ref().unwrap().subdir.text,
+        "../outside"
+    );
+    assert!(app.projects.tab_picker.as_ref().unwrap().error.is_some());
+    assert!(rx.try_recv().is_err());
+    drop(app);
+    s.finish();
+}

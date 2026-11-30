@@ -34,3 +34,32 @@ pub fn worktree_hash(workspace: &std::path::Path) -> String {
     }
     format!("{:08x}", hash & 0xffff_ffff)
 }
+
+/// Project and exact binding layout are part of persistent sandbox identity.
+/// Current SBX cannot execute project plans; this key prevents future unsafe reuse.
+pub fn sandbox_name_for_project(
+    project: crate::data::project::ProjectId,
+    binding_set_digest: &str,
+    agent: &str,
+) -> String {
+    let identity = format!("{project}:{binding_set_digest}");
+    format!(
+        "awman-p{}-{agent}",
+        worktree_hash(std::path::Path::new(&identity))
+    )
+}
+
+#[cfg(test)]
+mod project_identity_tests {
+    use super::*;
+    #[test]
+    fn reuse_key_changes_with_project_binding_and_agent_identity() {
+        let a = crate::data::project::ProjectId::new();
+        let b = crate::data::project::ProjectId::new();
+        let key = sandbox_name_for_project(a, "bindings-a", "codex");
+        assert_eq!(key, sandbox_name_for_project(a, "bindings-a", "codex"));
+        assert_ne!(key, sandbox_name_for_project(b, "bindings-a", "codex"));
+        assert_ne!(key, sandbox_name_for_project(a, "bindings-b", "codex"));
+        assert_ne!(key, sandbox_name_for_project(a, "bindings-a", "claude"));
+    }
+}

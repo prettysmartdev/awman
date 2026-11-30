@@ -7,6 +7,7 @@ pub mod lease_context;
 pub mod lease_workflow_context;
 pub mod pick;
 pub mod policy;
+pub mod project;
 mod provision;
 pub mod queue_source;
 mod runner;

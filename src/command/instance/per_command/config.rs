@@ -17,6 +17,8 @@ impl ConfigCommandFrontend for InstanceCommandFrontend {
         let dialog_rows: Vec<ConfigShowRow> = rows
             .iter()
             .map(|r| ConfigShowRow {
+                project: r.project_value.clone().unwrap_or_default(),
+                project_writable: r.project_writable,
                 field: r.field.clone(),
                 global: r.global_value.clone().unwrap_or_default(),
                 repo: r.repo_value.clone().unwrap_or_default(),

@@ -6,9 +6,13 @@
 
 use super::*;
 
-pub(super) fn handle(app: &mut App, action: Action) {
+pub(in crate::frontend::tui) fn handle(app: &mut App, action: Action) {
     match action {
         Action::OpenNewTabDialog => {
+            if app.active_dialog.is_none() && app.projects.projection.selected.is_some() {
+                app.offer_project_tab();
+                return;
+            }
             // Ctrl-T while CloseTabConfirm is open closes just this tab.
             if matches!(app.active_dialog, Some(Dialog::CloseTabConfirm)) {
                 app.active_dialog = None;

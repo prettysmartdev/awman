@@ -84,6 +84,10 @@ pub struct ConfigShowRejectedEdit {
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ConfigShowRow {
+    #[serde(default)]
+    pub project: String,
+    #[serde(default)]
+    pub project_writable: bool,
     pub field: String,
     pub global: String,
     pub repo: String,

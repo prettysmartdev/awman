@@ -312,6 +312,9 @@ impl ContainerSlot {
 
 /// Tab state — one per open tab.
 pub struct Tab {
+    /// Presentation width reserved for the project strip. Used by resize
+    /// shortcuts that only receive a tab, never to choose execution roots.
+    pub project_strip_width: u16,
     /// Identity of the manager-owned session backing this tab. The session
     /// snapshot below remains the pre-F-22 view data; WI 0114 moves that view
     /// state out of Tab without changing ownership again.
@@ -580,6 +583,7 @@ impl Tab {
     /// poll runs (normal tab) or not (squad tab).
     fn new_inner(session: Session, git_summary: GitSummaryPoller) -> Self {
         Self {
+            project_strip_width: 0,
             session_id: session.id(),
             session,
             git_summary,

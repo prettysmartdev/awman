@@ -1097,6 +1097,28 @@ impl RepoKey {
         }
     }
 
+    /// The key for a project-owned setup root: `project-<uuid>`. Derived
+    /// from the pinned typed project identity, never from agent-editable
+    /// `config.json` or the folder name, so a project never shares the image
+    /// family of a repository (or another project) with the same folder name.
+    pub fn for_project(id: crate::data::project::ProjectId) -> Self {
+        Self(format!("project-{id}"))
+    }
+
+    /// The key for a setup root: [`Self::for_project`] for project-owned
+    /// setup, otherwise `repo_key` (the caller's origin/local derivation).
+    pub fn for_setup_root(
+        root: &crate::data::project::SetupRoot,
+        repo_key: impl FnOnce(&Path) -> Self,
+    ) -> Self {
+        match root {
+            crate::data::project::SetupRoot::Project { project_id, .. } => {
+                Self::for_project(*project_id)
+            }
+            crate::data::project::SetupRoot::Repo { root } => repo_key(root),
+        }
+    }
+
     /// The key for a remote URL, or `None` when it names no network host.
     pub fn from_remote_url(url: &str) -> Option<Self> {
         sanitize_remote(url).map(Self)

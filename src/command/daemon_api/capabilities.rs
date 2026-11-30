@@ -81,6 +81,9 @@ pub const CAPABILITIES: &[&str] = &[
     "launch_contexts",
     "engine_catalogue",
     "web_frontend",
+    // WI 0045: `/v1/projects*` and the frontend-socket project contract
+    // (`Welcome.capabilities`, `Capabilities`, `Project` frames).
+    crate::data::frontend_protocol::PROJECTS_CAPABILITY,
     // WI 0145 slice 1: uniform push-session Git authentication failures.
     "git_auth_failure",
     // WI 0145 slice 2: typed `push_retry` events (attempt, operation,
