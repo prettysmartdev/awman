@@ -138,9 +138,12 @@ fn overlapping_nested_symlinked_and_protected_roots_are_all_reported() {
     let api = RepoBuilder::new(&s, "api").file("src/lib.rs", "").init();
     let f = Fixture::new(&s);
     let ops = f.ops();
+    #[cfg(unix)]
     let alias = s.work().join("api-alias");
     #[cfg(unix)]
     std::os::unix::fs::symlink(api.path(), &alias).unwrap();
+    #[cfg(windows)]
+    let alias = api.path().to_path_buf();
     let mut nested = local(&api.path().join("src"));
     nested.mount_scope = Some(BindingMountScope::Directory);
     let mut first = local(api.path());
@@ -174,7 +177,7 @@ fn overlapping_nested_symlinked_and_protected_roots_are_all_reported() {
             "missing {expected} in {c:?}"
         );
     }
-    // The symlink alias is reported against its own row.
+    // The alias is reported against its own row.
     assert!(v
         .issues
         .iter()

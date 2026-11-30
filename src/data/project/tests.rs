@@ -12,7 +12,7 @@ use serde_json::json;
 fn sandbox(id: &'static str) -> TestSandbox {
     // A unit sandbox that does not pin the selected tier: the builtin lib
     // suite runs every library test, this module included, as component.
-    TestSandbox::named(id)
+    super::testing::named(id)
 }
 fn env(s: &TestSandbox) -> EnvSnapshot {
     EnvSnapshot::with_overrides([

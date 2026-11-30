@@ -123,7 +123,7 @@ impl ResolvedProjectWorkspace {
                 slug: b.slug.clone(),
                 host_path: b.host_root.clone(),
                 original_root: b.host_root.clone(),
-                guest_path: Path::new("/workspace/repos").join(b.slug.as_str()),
+                guest_path: super::paths::repo_guest_path(&b.slug),
                 access: input.access,
                 authority: b.authority.clone(),
                 git_dirs: b.authority.git_dirs().to_vec(),
@@ -137,7 +137,7 @@ impl ResolvedProjectWorkspace {
             .ok_or_else(|| invalid("missing primary"))?;
         let cwd = pin.subdir.as_ref().map_or_else(
             || primary.guest_path.clone(),
-            |subdir| primary.guest_path.join(subdir),
+            |subdir| super::paths::guest_path_join(&primary.guest_path, Path::new(subdir)),
         );
         let setup = if pin.setup_source == SetupSource::Project {
             let root = pin.setup_root.path();
@@ -170,9 +170,10 @@ impl ResolvedProjectWorkspace {
                 guest_path: guest.clone(),
                 access: input.access,
                 authority,
-                config_guest_path: guest.join("config.json"),
-                base_dockerfile_guest_path: guest.join(relative),
-                agent_dockerfile_guest_path: agent.map(|p| guest.join(p)),
+                config_guest_path: super::paths::guest_path_join(&guest, Path::new("config.json")),
+                base_dockerfile_guest_path: super::paths::guest_path_join(&guest, relative),
+                agent_dockerfile_guest_path: agent
+                    .map(|p| super::paths::guest_path_join(&guest, &p)),
             })
         } else {
             None
@@ -382,9 +383,12 @@ impl ResolvedProjectWorkspace {
             .map(|r| (&r.host_path, &r.guest_path))
             .chain(self.setup.iter().map(|s| (&s.host_path, &s.guest_path)))
             .filter_map(|(root, guest)| {
-                host.strip_prefix(root)
-                    .ok()
-                    .map(|rel| (root.components().count(), guest.join(rel)))
+                host.strip_prefix(root).ok().map(|rel| {
+                    (
+                        root.components().count(),
+                        super::paths::guest_path_join(guest, rel),
+                    )
+                })
             })
             .max_by_key(|(len, _)| *len)
             .map(|(_, p)| p)
@@ -619,7 +623,7 @@ fn normal_guest_absolute(p: &Path) -> Result<(), ProjectWorkspaceError> {
     }
     if !p
         .to_str()
-        .is_some_and(|path| path.starts_with('/') && !path.starts_with("//"))
+        .is_some_and(|path| path.starts_with('/') && !path.contains("//"))
         || p.components().any(|c| {
             matches!(
                 c,
@@ -678,13 +682,15 @@ impl ProjectLaunchView {
             });
         }
         let agent_dockerfile = plan.setup.as_ref().map(|s| {
-            s.guest_path
-                .join(agent_dockerfile(agent).expect("validated agent"))
+            super::paths::guest_path_join(
+                &s.guest_path,
+                &agent_dockerfile(agent).expect("validated agent"),
+            )
         });
         let view = Self {
             plan: std::sync::Arc::new(plan.restricted_to(access)),
             agent: agent.into(),
-            cwd: cwd.components().collect(),
+            cwd: cwd.to_path_buf(),
             agent_dockerfile,
         };
         Ok(view)
@@ -722,7 +728,8 @@ impl ProjectLaunchView {
                 ProjectWorkspaceError::SetupDockerfileOutsideProject { path: host.into() }
             })?;
             normal_relative(relative)?;
-            self.agent_dockerfile = Some(setup.guest_path.join(relative));
+            self.agent_dockerfile =
+                Some(super::paths::guest_path_join(&setup.guest_path, relative));
         }
         Ok(self)
     }
@@ -751,7 +758,7 @@ impl ProjectLaunchView {
 pub const PROJECT_SETUP_GUEST_PATH: &str = "/awman/project";
 pub const PROJECT_CONTEXT_GUEST_PATH: &str = "/awman/context/project";
 pub fn secondary_repo_context_guest_path(slug: &RepoSlug) -> PathBuf {
-    Path::new("/awman/context/repos").join(slug.as_str())
+    super::paths::secondary_repo_context_guest_path(slug)
 }
 
 pub const SECONDARY_REPO_CONTEXT_GUEST_ROOT: &str = "/awman/context/repos";

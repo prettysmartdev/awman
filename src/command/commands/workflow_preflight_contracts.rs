@@ -806,7 +806,7 @@ async fn a_project_owned_step_imports_the_identity_its_launch_uses() {
     };
     use crate::data::project::{ProjectStore, SetupSource};
     use crate::data::session::{AgentName, Session, SessionOpenOptions};
-    let s = TestSandbox::for_test(TestCase::component("command::commands::workflow_preflight::image_contracts::a_project_owned_step_imports_the_identity_its_launch_uses"));
+    let s = crate::data::project::testing::sandbox(TestCase::component("command::commands::workflow_preflight::image_contracts::a_project_owned_step_imports_the_identity_its_launch_uses"));
     let repo = awman_test_support::fixtures::RepoBuilder::new(&s, "api")
         .file("README.md", "api\n")
         .init()

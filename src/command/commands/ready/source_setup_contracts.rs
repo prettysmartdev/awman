@@ -36,7 +36,7 @@ use crate::engine::ready::{ReadyEngine, ReadyFrontend};
 
 macro_rules! sandbox {
     ($name:literal) => {
-        TestSandbox::for_test(TestCase::component(concat!(
+        crate::data::project::testing::sandbox(TestCase::component(concat!(
             "command::commands::ready::source_setup_contracts::",
             $name
         )))

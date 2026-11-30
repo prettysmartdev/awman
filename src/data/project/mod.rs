@@ -18,6 +18,8 @@ pub use instance_state::*;
 pub use pin::*;
 pub use setup_root::*;
 #[cfg(test)]
+pub(crate) mod testing;
+#[cfg(test)]
 mod tests;
 pub mod workspace;
 pub use workspace::*;

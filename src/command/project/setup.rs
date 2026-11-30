@@ -873,7 +873,7 @@ mod orchestration_tests {
     }
 
     fn world(name: &'static str, exit: i32, succeed_builds: usize) -> World {
-        let s = TestSandbox::for_test(TestCase::component(name));
+        let s = crate::data::project::testing::sandbox(TestCase::component(name));
         ConfigTree::new()
             .global(serde_json::json!({"agents": {"auth": {"refresh": {"enabled": false}}}}))
             .write(&s, None);

@@ -132,7 +132,7 @@ fn settled(app: &mut App) {
 
 #[tokio::test]
 async fn default_layout_picker_and_wizard_cancel_are_compatible() {
-    let s = TestSandbox::for_test(TestCase::component("frontend::tui::app::project_navigation::tests::default_layout_picker_and_wizard_cancel_are_compatible"));
+    let s = crate::data::project::testing::sandbox(TestCase::component("frontend::tui::app::project_navigation::tests::default_layout_picker_and_wizard_cancel_are_compatible"));
     let (mut app, _) = fixture(&s);
     assert!(!app.projects.projection.sidebar_visible);
     assert_eq!(app.project_strip_width(80), 0);
@@ -153,7 +153,7 @@ async fn default_layout_picker_and_wizard_cancel_are_compatible() {
 
 #[tokio::test]
 async fn sidebar_highlight_cancel_confirm_and_plus_do_not_move_existing_tabs() {
-    let s = TestSandbox::for_test(TestCase::component("frontend::tui::app::project_navigation::tests::sidebar_highlight_cancel_confirm_and_plus_do_not_move_existing_tabs"));
+    let s = crate::data::project::testing::sandbox(TestCase::component("frontend::tui::app::project_navigation::tests::sidebar_highlight_cancel_confirm_and_plus_do_not_move_existing_tabs"));
     let (mut app, _) = fixture(&s);
     let default_session = app.tabs[0].session_id;
     let id = create(&mut app, draft(&s, "Payments", SetupSource::PrimaryRepo));
@@ -213,7 +213,7 @@ async fn sidebar_highlight_cancel_confirm_and_plus_do_not_move_existing_tabs() {
 
 #[tokio::test]
 async fn project_switch_restores_last_tab_and_tab_cycles_stay_grouped() {
-    let s = TestSandbox::for_test(TestCase::component("frontend::tui::app::project_navigation::tests::project_switch_restores_last_tab_and_tab_cycles_stay_grouped"));
+    let s = crate::data::project::testing::sandbox(TestCase::component("frontend::tui::app::project_navigation::tests::project_switch_restores_last_tab_and_tab_cycles_stay_grouped"));
     let (mut app, backend) = fixture(&s);
     let id = create(&mut app, draft(&s, "Payments", SetupSource::PrimaryRepo));
     let first = named_tab(&mut app, &backend, id);
@@ -247,7 +247,7 @@ async fn project_switch_restores_last_tab_and_tab_cycles_stay_grouped() {
 
 #[tokio::test]
 async fn background_output_and_attention_tick_without_switching_projects() {
-    let s = TestSandbox::for_test(TestCase::component("frontend::tui::app::project_navigation::tests::background_output_and_attention_tick_without_switching_projects"));
+    let s = crate::data::project::testing::sandbox(TestCase::component("frontend::tui::app::project_navigation::tests::background_output_and_attention_tick_without_switching_projects"));
     let (mut app, backend) = fixture(&s);
     let id = create(&mut app, draft(&s, "Payments", SetupSource::PrimaryRepo));
     let index = named_tab(&mut app, &backend, id);
@@ -288,7 +288,7 @@ async fn background_output_and_attention_tick_without_switching_projects() {
 
 #[tokio::test]
 async fn shortcuts_precede_pty_and_modals_keep_project_keys() {
-    let s = TestSandbox::for_test(TestCase::component("frontend::tui::app::project_navigation::tests::shortcuts_precede_pty_and_modals_keep_project_keys"));
+    let s = crate::data::project::testing::sandbox(TestCase::component("frontend::tui::app::project_navigation::tests::shortcuts_precede_pty_and_modals_keep_project_keys"));
     let (mut app, backend) = fixture(&s);
     create(&mut app, draft(&s, "Payments", SetupSource::PrimaryRepo));
     select(&mut app, None);
@@ -350,7 +350,7 @@ async fn shortcuts_precede_pty_and_modals_keep_project_keys() {
 
 #[tokio::test]
 async fn wizard_validation_create_cancel_and_errors_preserve_input() {
-    let s = TestSandbox::for_test(TestCase::component("frontend::tui::app::project_navigation::tests::wizard_validation_create_cancel_and_errors_preserve_input"));
+    let s = crate::data::project::testing::sandbox(TestCase::component("frontend::tui::app::project_navigation::tests::wizard_validation_create_cancel_and_errors_preserve_input"));
     let (mut app, _) = fixture(&s);
     ctrl(&mut app, 'p');
     let valid = draft(&s, "Payments", SetupSource::Project);
@@ -418,7 +418,7 @@ async fn wizard_validation_create_cancel_and_errors_preserve_input() {
 
 #[tokio::test]
 async fn overflow_plus_and_small_terminal_frames_remain_usable() {
-    let s = TestSandbox::for_test(TestCase::component("frontend::tui::app::project_navigation::tests::overflow_plus_and_small_terminal_frames_remain_usable"));
+    let s = crate::data::project::testing::sandbox(TestCase::component("frontend::tui::app::project_navigation::tests::overflow_plus_and_small_terminal_frames_remain_usable"));
     let (mut app, _) = fixture(&s);
     // Real creation reveals the strip; extra presentation entries exercise overflow.
     create(&mut app, draft(&s, "Payments", SetupSource::PrimaryRepo));
@@ -457,7 +457,7 @@ async fn overflow_plus_and_small_terminal_frames_remain_usable() {
 
 #[tokio::test]
 async fn empty_project_and_picker_never_forward_to_a_hidden_pty() {
-    let s = TestSandbox::for_test(TestCase::component("frontend::tui::app::project_navigation::tests::empty_project_and_picker_never_forward_to_a_hidden_pty"));
+    let s = crate::data::project::testing::sandbox(TestCase::component("frontend::tui::app::project_navigation::tests::empty_project_and_picker_never_forward_to_a_hidden_pty"));
     let (mut app, _) = fixture(&s);
     let id = create(&mut app, draft(&s, "Payments", SetupSource::PrimaryRepo));
     app.tabs[0].start_container("agent".into(), "owned-test-slot".into(), 40, 10);

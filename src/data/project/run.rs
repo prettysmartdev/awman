@@ -7,7 +7,11 @@ use crate::data::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -265,10 +269,9 @@ impl ProjectRunSnapshot {
             return Err(DataError::Other("run snapshot pin/plan mismatch".into()));
         }
         let expected_cwd = super::paths::repo_guest_path(&pin.primary_binding().slug);
-        let expected_cwd = pin
-            .subdir
-            .as_ref()
-            .map_or(expected_cwd.clone(), |subdir| expected_cwd.join(subdir));
+        let expected_cwd = pin.subdir.as_ref().map_or(expected_cwd.clone(), |subdir| {
+            super::paths::guest_path_join(&expected_cwd, Path::new(subdir))
+        });
         if plan.primary_cwd() != expected_cwd
             || (pin.setup_source == SetupSource::Project
                 && plan
