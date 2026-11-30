@@ -37,7 +37,7 @@ test('project selection groups tabs and shows attention without switching backgr
     await expect(page.getByRole('tab', { name: /Build the application shell/ })).toBeVisible();
     await expect(page.getByRole('tab', { name: /Fixture tab 1/ })).toHaveCount(0);
     await page.evaluate(() => {
-      const testWindow = window as Window & { __fixture: { store: { get(): { snapshot: { projects?: { selected: string | null }; [key: string]: unknown } | null }; applySnapshot(snapshot: never): void } } };
+      const testWindow = window as unknown as Window & { __fixture: { store: { get(): { snapshot: { projects?: { selected: string | null }; [key: string]: unknown } | null }; applySnapshot(snapshot: never): void } } };
       const snapshot = testWindow.__fixture.store.get().snapshot!;
       testWindow.__fixture.store.applySnapshot({ ...snapshot, projects: { ...snapshot.projects, selected: 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee' } } as never);
     });

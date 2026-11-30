@@ -17,7 +17,14 @@ fn a_two_repository_project_and_its_setup_mount_are_isolated_persistent_and_git_
     );
     let engine = Engine::grant(&mut sandbox);
     // The image carries Git so the worktree proof commits from the container.
-    let image = super::git_image(&engine);
+    let git_image = super::git_image(&engine);
+    let image = engine.unique_tag("awman-boundary-project-git-shell");
+    let images = super::engine::Cleanup::new(&engine);
+    let (dockerfile, context) = engine.write_context(
+        "project-git-shell",
+        &format!("FROM {git_image}\nENTRYPOINT []\n"),
+    );
+    images.build_image(&image, &dockerfile, &context);
     let repo = |name: &str| {
         RepoBuilder::new(engine.sandbox, name)
             .file("marker.txt", format!("{name}-marker\n"))
@@ -38,6 +45,7 @@ fn a_two_repository_project_and_its_setup_mount_are_isolated_persistent_and_git_
         builtin: false,
     });
     drop((api, web));
+    drop(images);
     sandbox.finish();
 }
 

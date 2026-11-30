@@ -49,6 +49,8 @@ pub struct WindowsNative {
     pub verify: fn(&File) -> io::Result<Option<String>>,
     /// The normalized path the system resolves for an open handle.
     pub final_path: fn(&File) -> io::Result<PathBuf>,
+    /// Volume, file index and hard-link count from the opened handle.
+    pub file_identity: fn(&File) -> io::Result<(u64, u64, u32)>,
     /// Rename an open file to a leaf name in its own directory, replacing
     /// the existing entry rather than writing through it.
     pub rename: fn(&File, &OsStr) -> io::Result<()>,
@@ -72,6 +74,7 @@ fn native() -> Result<WindowsNative, DataError> {
         create_file: awman_host_shims::private_create_file,
         verify: awman_host_shims::private_verify,
         final_path: awman_host_shims::private_final_path,
+        file_identity: awman_host_shims::private_open_file_identity,
         rename: awman_host_shims::publish_private_file,
     }));
     #[cfg(not(test))]
@@ -247,10 +250,10 @@ pub(super) fn read_regular_file_beneath(
     };
     pins.check_parent(path, &file)?;
     let before = file.metadata().map_err(|e| io_err(path, e))?;
+    let before_identity = (native.file_identity)(&file).map_err(|e| io_err(path, e))?;
     if !before.is_file()
         || before.file_attributes() & ATTRIBUTE_REPARSE_POINT != 0
-        || before.number_of_links() != Some(1)
-        || before.file_index().is_none()
+        || before_identity.2 != 1
         || before.len() > MAX_CONFIG_BYTES
     {
         return Err(refused(path, "is not a single-link regular config file"));
@@ -261,11 +264,11 @@ pub(super) fn read_regular_file_beneath(
         .read_to_end(&mut bytes)
         .map_err(|e| io_err(path, e))?;
     let after = file.metadata().map_err(|e| io_err(path, e))?;
+    let after_identity = (native.file_identity)(&file).map_err(|e| io_err(path, e))?;
     if bytes.len() as u64 != before.len()
         || before.len() != after.len()
         || before.last_write_time() != after.last_write_time()
-        || before.file_index() != after.file_index()
-        || after.number_of_links() != Some(1)
+        || before_identity != after_identity
     {
         return Err(refused(
             path,
