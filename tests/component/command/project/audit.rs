@@ -72,7 +72,10 @@ async fn accepted_audit_gets_every_repo_the_setup_mount_and_the_project_dockerfi
     let (setup_host, _, setup_ro) = mount("/awman/project");
     assert_eq!(api_host, w.api.canonicalize().unwrap());
     assert_eq!(web_host, w.web.canonicalize().unwrap());
-    assert_eq!(setup_host, w.project_dir().canonicalize().unwrap());
+    assert_eq!(
+        setup_host.canonicalize().unwrap(),
+        w.project_dir().canonicalize().unwrap()
+    );
     // Security review M12: the audit reads every repository but may write
     // only the project folder; enforcement never depends on the prompt.
     assert!(api_ro && web_ro, "repositories are read-only for the audit");

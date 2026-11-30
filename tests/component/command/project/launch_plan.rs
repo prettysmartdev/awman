@@ -439,7 +439,7 @@ fn verified_worktrees_keep_slug_paths_and_pin_git_metadata_read_only() {
         });
     }
     let runtime = Runtime::new(true);
-    let p = resolve_launch_plan(
+    let result = resolve_launch_plan(
         &f.session,
         &runtime,
         &f.git,
@@ -449,9 +449,14 @@ fn verified_worktrees_keep_slug_paths_and_pin_git_metadata_read_only() {
             other_guest_paths: vec![],
             checkouts: &checkouts,
         },
-    )
-    .unwrap()
-    .unwrap();
+    );
+    if cfg!(windows) {
+        let error = result.unwrap_err();
+        assert_eq!(error.code(), "project_workspace_invalid");
+        assert!(error.to_string().contains("unsupported on Windows"));
+        return;
+    }
+    let p = result.unwrap().unwrap();
     assert!(p
         .repos()
         .iter()

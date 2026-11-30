@@ -295,6 +295,12 @@ impl ResolvedProjectWorkspace {
     }
 
     pub fn validate_layout(&self, other: &[PathBuf]) -> Result<(), ProjectWorkspaceError> {
+        #[cfg(windows)]
+        if self.repos.iter().any(|repo| !repo.git_dirs.is_empty()) {
+            return Err(invalid(
+                "named-project Git metadata mounts are unsupported on Windows",
+            ));
+        }
         let mounts: Vec<_> = self
             .repos
             .iter()

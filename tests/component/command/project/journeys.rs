@@ -676,11 +676,27 @@ prompt = "recall the decision"
             &["--worktree", workflow.to_str().unwrap()],
         )
         .await;
-    isolated.succeeded();
+    if cfg!(windows) {
+        assert_eq!(
+            isolated.result.as_ref().unwrap_err().code(),
+            "project_workspace_invalid"
+        );
+        assert!(isolated.launches.is_empty());
+    } else {
+        isolated.succeeded();
+    }
     let mut launches = first_run.launches.clone();
     launches.extend(again.launches.clone());
-    launches.extend(isolated.launches.clone());
-    assert_eq!(launches.len(), 3, "{}\n{}", again.output, isolated.output);
+    if !cfg!(windows) {
+        launches.extend(isolated.launches.clone());
+    }
+    assert_eq!(
+        launches.len(),
+        if cfg!(windows) { 2 } else { 3 },
+        "{}\n{}",
+        again.output,
+        isolated.output
+    );
     for launch in &launches {
         assert_eq!(launch.host(PROJECT_CONTEXT), project_notes);
         assert_eq!(launch.host(REPO_CONTEXT), repo_notes);
@@ -689,18 +705,20 @@ prompt = "recall the decision"
         std::fs::read_to_string(project_notes.join("decision.md")).unwrap(),
         "shared\n"
     );
-    let worktree = &isolated.launches[0];
-    for (slug, original) in [("api", &w.api), ("web", &w.web)] {
-        let guest = format!("/workspace/repos/{slug}");
-        assert_ne!(worktree.host(&guest), original, "{slug} was not isolated");
-        // awman's managed run checkout (it may be merged and removed by now).
-        assert!(
-            worktree
-                .host(&guest)
-                .starts_with(w.s.home().join(".awman/worktrees")),
-            "{slug}: {}",
-            worktree.host(&guest).display()
-        );
+    if !cfg!(windows) {
+        let worktree = &isolated.launches[0];
+        for (slug, original) in [("api", &w.api), ("web", &w.web)] {
+            let guest = format!("/workspace/repos/{slug}");
+            assert_ne!(worktree.host(&guest), original, "{slug} was not isolated");
+            // awman's managed run checkout (it may be merged and removed by now).
+            assert!(
+                worktree
+                    .host(&guest)
+                    .starts_with(w.s.home().join(".awman/worktrees")),
+                "{slug}: {}",
+                worktree.host(&guest).display()
+            );
+        }
     }
 
     // Changing the primary changes repository knowledge, not project knowledge.
@@ -1061,6 +1079,14 @@ async fn readiness_in_a_new_project_tab_prepares_the_selected_setup_images() {
         let ran = w
             .run(&session, "ready", &["--prepare-only", "--build"])
             .await;
+        if cfg!(windows) {
+            assert_eq!(
+                ran.result.unwrap_err().code(),
+                "project_runtime_unsupported"
+            );
+            assert!(ran.launches.is_empty() && ran.builds.is_empty());
+            continue;
+        }
         ran.succeeded();
         assert!(ran.launches.is_empty(), "{:?}", ran.launches);
         let root = session.read().await.setup_root().path().to_path_buf();

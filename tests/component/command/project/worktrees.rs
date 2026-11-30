@@ -54,6 +54,13 @@ fn plan_for(
     f: &super::launch_plan::Fixture,
     checkouts: &[RepoCheckout],
 ) -> Arc<ResolvedProjectWorkspace> {
+    try_plan_for(f, checkouts).unwrap()
+}
+
+fn try_plan_for(
+    f: &super::launch_plan::Fixture,
+    checkouts: &[RepoCheckout],
+) -> Result<Arc<ResolvedProjectWorkspace>, CommandError> {
     resolve_launch_plan(
         &f.session,
         &Runtime::new(true),
@@ -65,8 +72,7 @@ fn plan_for(
             checkouts,
         },
     )
-    .unwrap()
-    .unwrap()
+    .map(|plan| plan.expect("project session"))
 }
 
 #[test]
@@ -99,6 +105,13 @@ fn two_writable_bindings_get_isolated_worktrees_at_stable_slug_paths() {
         assert!(checkout.created_by_run);
         assert!(checkout.base.is_some());
         assert!(!checkout.branch.is_empty());
+    }
+
+    if cfg!(windows) {
+        let error = try_plan_for(&f, &checkouts).unwrap_err();
+        assert_eq!(error.code(), "project_workspace_invalid");
+        assert!(error.to_string().contains("unsupported on Windows"));
+        return;
     }
 
     // The plan substitutes each worktree at its binding's stable slug path.
@@ -496,6 +509,15 @@ fn host_ping_exclusions_cover_every_binding_checkout_and_setup() {
     let mut sink = Sink::default();
     let root = f.pin.primary_binding().host_root.clone();
     let checkouts = prepare_all(&mut set, &git, &root, &mut sink).unwrap();
+    if cfg!(windows) {
+        let error = try_plan_for(&f, &checkouts).unwrap_err();
+        assert_eq!(error.code(), "project_workspace_invalid");
+        assert!(error.to_string().contains("unsupported on Windows"));
+        let pinned = f.pin.host_roots();
+        assert!(pinned.contains(&f.pin.bindings[1].host_root));
+        assert!(pinned.contains(&f.pin.setup_root.path().to_path_buf()));
+        return;
+    }
     let plan = plan_for(&f, &checkouts);
     let roots = plan.host_roots();
     for binding in &f.pin.bindings {
