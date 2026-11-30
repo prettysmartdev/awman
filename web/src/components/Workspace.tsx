@@ -217,7 +217,7 @@ export function Workspace({ client, connection, launchContext, listenerName, squ
   }
   function ui(request: UiRequest) { if (connection.role.get() !== 'primary' || connection.state.get() !== 'open') return; void connection.uiRequest(request).then(outcome => { if (outcome.detail) connection.store.notice('info', outcome.detail, 'client'); }).catch(e => connection.store.notice('error', errorText(e), 'client')); }
   function select(id: string) { setActive(id); if (!readOnly) send({ type: 'focus_tab', tab_id: id }); }
-  function switchTab(direction: number) { if (!tab || tabs.length < 2) return; const next = tabs[(tabs.indexOf(tab) + direction + tabs.length) % tabs.length]; if (next) select(next.tab_id); }
+  function switchTab(direction: number) { if (!tab || tabs.length < 2) return; const next = tabs[(tabs.indexOf(tab) + direction + tabs.length) % tabs.length]; if (next) { select(next.tab_id); ui({ request: direction > 0 ? 'next_tab' : 'prev_tab' }); } }
   function activity() { if (tab && !readOnly && Date.now() - activityAt.current >= 1000) { activityAt.current = Date.now(); send({ type: 'activity', tab_id: tab.tab_id }); } }
   function cancel() { if (!tab) return; send({ type: 'cancel', tab_id: tab.tab_id, repeat: forceCancel }); setForceCancel(true); }
   useEffect(() => { setForceCancel(false); }, [tab?.tab_id, tab?.execution_phase.phase]);

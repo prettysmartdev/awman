@@ -610,7 +610,18 @@ pub fn read_config_file_with_revision(
     {
         anchored::read_within(root, path)
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        let bytes = match crate::data::fs::private_files::read_regular_file_beneath(root, path)? {
+            Some(bytes) => bytes,
+            None => return Ok(None),
+        };
+        let revision = crate::data::fs::hash::sha256_hex(&bytes);
+        let content = String::from_utf8(bytes)
+            .map_err(|_| DataError::Other(format!("{}: config must be UTF-8", path.display())))?;
+        Ok(Some((content, revision)))
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         Err(DataError::Other(
             "anchored configuration reads are unavailable on this platform".into(),

@@ -176,7 +176,7 @@ platform = "all-hosted"
 feature = "default"
 status = "covered"
 gate = "pr"
-tests = ["xtask::pipeline incomplete_or_failed_evidence_never_validates_a_release", "xtask::pipeline a_failed_assertion_is_never_retried_into_green"]
+tests = ["xtask::pipeline missing_build_record_never_validates_a_release", "xtask::pipeline a_failed_assertion_is_never_retried_into_green"]
 
 [[cell]]
 subsystem = "release awman-linux-amd64"

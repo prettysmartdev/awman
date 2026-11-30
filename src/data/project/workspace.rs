@@ -146,7 +146,9 @@ impl ResolvedProjectWorkspace {
                 pin.dir_name.as_str(),
             )
             .map_err(invalid)?;
-            if authority.root() != root {
+            // Windows canonical paths carry a verbatim prefix even when the
+            // pin's ordinary absolute path names the same directory.
+            if authority.root() != crate::data::mount_authority::canonical(root).map_err(invalid)? {
                 return Err(invalid("setup canonical root mismatch"));
             }
             let base = input

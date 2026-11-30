@@ -189,11 +189,19 @@ async fn run(proof: &Proof<'_>, options: ResolvedContainerOptions) -> i32 {
         bus.sender(),
     );
     let mut execution = instance.run_with_frontend(Box::new(frontend)).unwrap();
-    tokio::time::timeout(Duration::from_secs(90), execution.wait())
+    let output = execution.output_tail();
+    let code = tokio::time::timeout(Duration::from_secs(90), execution.wait())
         .await
         .expect("the launch deadline")
         .unwrap()
-        .exit_code
+        .exit_code;
+    if code != 0 {
+        eprintln!(
+            "project mount probe exited {code}: {}",
+            output.map(|tail| tail.snapshot_text()).unwrap_or_default()
+        );
+    }
+    code
 }
 
 /// Nothing outside the two bindings and the one setup folder is reachable.

@@ -471,12 +471,16 @@ fn mounted_policy_ceiling_intersection_and_state_dir_are_enforced() {
         Err(crate::data::error::DataError::IncompatibleRepoPolicy { .. })
     ));
     let mut bad = layers;
-    bad.mounted_repos[1].file =
-        settings(json!({"runtime":{"builtin":{"stateDir":"/other/state"}}}));
+    let (awman_home, other_state) = if cfg!(windows) {
+        (r"C:\awman-project-test", r"C:\other-state")
+    } else {
+        ("/private/awman", "/other/state")
+    };
+    bad.mounted_repos[1].file = settings(json!({"runtime":{"builtin":{"stateDir":other_state}}}));
     assert!(EffectiveConfig::resolve(
         bad,
         FlagConfig::default(),
-        EnvSnapshot::with_overrides([("AWMAN_HOME", "/private/awman")])
+        EnvSnapshot::with_overrides([("AWMAN_HOME", awman_home)])
     )
     .is_err());
 }
@@ -621,6 +625,7 @@ fn sqlite_legacy_rows_and_project_identity_round_trip() {
         .unwrap()
         .project_id
         .is_none());
+    drop(db);
     s.finish();
 }
 

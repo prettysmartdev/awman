@@ -78,8 +78,8 @@ fn project_base_and_agent_images_build_from_the_project_folder_only() {
         project_id: id,
         dir_name: dir,
     };
-    let tag = engine.unique_tag("awman-boundary-project-base");
-    let agent_tag = engine.unique_tag("awman-boundary-project-agent");
+    let tag = awman::data::image_tags::setup_project_image_tag(&setup);
+    let agent_tag = awman::data::image_tags::setup_agent_image_tag(&setup, "codex");
     std::fs::write(
         root.join(".awman/Dockerfile.codex"),
         format!("FROM {tag}\nCOPY relative-input.txt /agent-input.txt\n"),

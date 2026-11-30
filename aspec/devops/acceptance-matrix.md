@@ -21,7 +21,7 @@ them; it is not a claim that those tests have passed on that platform.
 | templates | contract | both | declared by suite | all-hosted | default | covered | `awman-cli::boundary templates::shipped_templates_equal_the_files_under_templates` (gate `pr`) |
 | boundary | contract | both | declared by suite | all-hosted | default | covered | `awman-cli::boundary conformance::real_docker_cli_conforms` (gate `pr`) |
 | native | contract | both | hvf | macos-arm64-ci-guest | builtin | covered | `awman-cli::guest boot::actual_awman_boots_a_guest` (gate `native-diagnostic`) |
-| ci-release | contract | both | declared by suite | all-hosted | default | covered | `xtask::pipeline incomplete_or_failed_evidence_never_validates_a_release`, `xtask::pipeline a_failed_assertion_is_never_retried_into_green` (gate `pr`) |
+| ci-release | contract | both | declared by suite | all-hosted | default | covered | `xtask::pipeline missing_build_record_never_validates_a_release`, `xtask::pipeline a_failed_assertion_is_never_retried_into_green` (gate `pr`) |
 | release awman-linux-amd64 | contract | both | declared by suite | linux-x64-release | builtin | covered | `awman-cli::artifact smoke::exact_executable_runs_a_command_in_a_private_repository` (gate `release`) |
 | release awman-linux-arm64 | contract | both | declared by suite | linux-arm64 | default | covered | `awman-cli::artifact smoke::exact_executable_runs_a_command_in_a_private_repository` (gate `release`) |
 | release awman-macos-arm64 | contract | both | declared by suite | macos-arm64 | builtin | covered | `awman-cli::artifact smoke::exact_executable_runs_a_command_in_a_private_repository` (gate `release`) |

@@ -817,10 +817,11 @@ mod tests {
     }
 
     #[test]
-    fn a_complete_fault_world_trace_passes_for_both_selections() {
+    fn a_complete_fault_world_trace_passes_for_mac_selection() {
         // The release is Mac-only SBX (one `release.sbx_smoke` entry); add
         // `(SbxSelection::LinuxSelected, 6)` back when `sbx.linux-x64` returns (WI 0165).
-        for (selection, checks) in [(SbxSelection::MacOnly, 5)] {
+        {
+            let (selection, checks) = (SbxSelection::MacOnly, 5);
             let t = summarize_ledger(&as_fault_world(cold(selection)).ledger());
             assert_eq!(universal(&t), Vec::<String>::new(), "{selection:?}");
             let s = t.release().expect("one lineage");

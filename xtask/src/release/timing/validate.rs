@@ -2498,7 +2498,8 @@ mod tests {
     fn a_fully_instrumented_verified_release_is_complete_and_eligible() {
         // Mac-only SBX release (WI 0165): add `SbxSelection::LinuxSelected` back when the
         // manifest declares `sbx.linux-x64` again.
-        for sel in [SbxSelection::MacOnly] {
+        {
+            let sel = SbxSelection::MacOnly;
             let s = one(&verified(sel).ledger());
             assert_eq!(s.outcome, SampleOutcome::Verified);
             assert_eq!(s.breakdown, Verdict::Complete, "{:#?}", s.reasons);
