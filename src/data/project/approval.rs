@@ -200,7 +200,11 @@ pub(crate) fn folder_identity(path: &Path) -> Result<String, DataError> {
         use std::os::unix::fs::MetadataExt;
         Ok(format!("{}:{}", meta.dev(), meta.ino()))
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        crate::data::fs::private_files::directory_identity(path)
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         Err(DataError::Other(
             "project folder identity is unavailable on this platform".into(),

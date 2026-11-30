@@ -214,6 +214,16 @@ fn check_leaf(pins: &Pins, path: &Path, object: &File) -> Result<(), DataError> 
     check(&pins.native, path, object)
 }
 
+/// Stable identity of a real directory, checked through pinned ancestors and
+/// the opened directory handle rather than a later path lookup.
+pub(super) fn directory_identity(path: &Path) -> Result<String, DataError> {
+    let native = native()?;
+    let (abs, mut pins) = pin_ancestors(native, path)?;
+    let directory = pins.pin(&abs)?.ok_or_else(|| absent(&abs))?;
+    let (volume, index, _) = (native.file_identity)(directory).map_err(|e| io_err(path, e))?;
+    Ok(format!("{volume}:{index}"))
+}
+
 /// Project and repository config may be agent-writable, so only the traversal
 /// and file type are verified here; private-file ACL rules do not apply.
 pub(super) fn read_regular_file_beneath(

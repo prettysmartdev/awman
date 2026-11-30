@@ -42,6 +42,12 @@ pub(crate) fn read_regular_file_beneath(
     windows::read_regular_file_beneath(root, path)
 }
 
+/// Stable Windows identity for a real directory below pinned ancestors.
+#[cfg(windows)]
+pub(crate) fn directory_identity(path: &Path) -> Result<String, DataError> {
+    windows::directory_identity(path)
+}
+
 /// How long a lock waiter sleeps between attempts.
 const LOCK_POLL: Duration = Duration::from_millis(50);
 

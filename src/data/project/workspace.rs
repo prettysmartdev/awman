@@ -304,8 +304,8 @@ impl ResolvedProjectWorkspace {
             .chain(self.setup.iter().map(|s| (&s.host_path, &s.guest_path)))
             .collect();
         for (i, (host, guest)) in mounts.iter().enumerate() {
-            normal_absolute(host)?;
-            normal_absolute(guest)?;
+            normal_host_absolute(host)?;
+            normal_guest_absolute(guest)?;
             for (h, g) in mounts.iter().skip(i + 1) {
                 if overlaps(host, h) {
                     return Err(ProjectWorkspaceError::HostOverlap {
@@ -321,7 +321,7 @@ impl ResolvedProjectWorkspace {
                 }
             }
             for overlay in other {
-                normal_absolute(overlay)?;
+                normal_guest_absolute(overlay)?;
                 if overlaps(guest, overlay) {
                     return Err(ProjectWorkspaceError::OverlayHidesMount {
                         overlay: overlay.clone(),
@@ -412,7 +412,7 @@ impl ResolvedProjectWorkspace {
             if c.original_root != r.original_root || !r.is_git {
                 return Err(invalid("worktree source mismatch"));
             }
-            normal_absolute(&c.run_checkout)?;
+            normal_host_absolute(&c.run_checkout)?;
             r.authority = self
                 .pin
                 .binding(c.binding)
@@ -584,11 +584,42 @@ fn normal_relative(p: &Path) -> Result<(), ProjectWorkspaceError> {
     .map_err(invalid)?;
     Ok(())
 }
-fn normal_absolute(p: &Path) -> Result<(), ProjectWorkspaceError> {
+fn normal_host_absolute(p: &Path) -> Result<(), ProjectWorkspaceError> {
+    #[cfg(windows)]
+    {
+        use std::path::{Component, Prefix};
+        let mut components = p.components();
+        if !matches!(
+            components.next(),
+            Some(Component::Prefix(prefix))
+                if matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_))
+        ) || !matches!(components.next(), Some(Component::RootDir))
+            || components.any(|part| {
+                !matches!(part, Component::Normal(name) if !name.to_string_lossy().contains(':'))
+            })
+        {
+            return Err(invalid("host mount path must be a plain absolute local path"));
+        }
+        if p.to_str().is_none_or(|path| path.contains(',')) {
+            return Err(invalid("mount path has unsupported runtime delimiter"));
+        }
+        crate::data::project::prompt_data::prompt_literal(
+            p.to_str().ok_or_else(|| invalid("non UTF-8 path"))?,
+        )
+        .map_err(invalid)?;
+        return Ok(());
+    }
+    #[cfg(not(windows))]
+    normal_guest_absolute(p)
+}
+
+fn normal_guest_absolute(p: &Path) -> Result<(), ProjectWorkspaceError> {
     if p.to_str().is_none_or(|p| p.contains([':', '\\', ','])) {
         return Err(invalid("mount path has unsupported runtime delimiter"));
     }
-    if !p.is_absolute()
+    if !p
+        .to_str()
+        .is_some_and(|path| path.starts_with('/') && !path.starts_with("//"))
         || p.components().any(|c| {
             matches!(
                 c,
@@ -639,7 +670,7 @@ impl ProjectLaunchView {
         cwd: &Path,
         access: WorkspaceAccess,
     ) -> Result<Self, ProjectWorkspaceError> {
-        normal_absolute(cwd)?;
+        normal_guest_absolute(cwd)?;
         agent_dockerfile(agent)?;
         if !plan.repos.iter().any(|r| cwd.starts_with(&r.guest_path)) {
             return Err(ProjectWorkspaceError::SubdirOutsideBinding {
