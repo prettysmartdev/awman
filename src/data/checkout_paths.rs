@@ -303,6 +303,24 @@ mod tests {
         );
     }
 
+    /// Linear uses the generic remote policy with a constant slug, so the name
+    /// is built only from `linear` and the hash key, and needs no escaping.
+    #[test]
+    fn linear_checkout_names_are_safe_components_used_verbatim() {
+        let name = remote_worktree_name(Some("linear"), "remote-0123456789abcdef01234567");
+        assert_eq!(name, "linear-remote-0123456789abcdef01234567");
+        assert_eq!(generated_component(&name), name);
+        assert_eq!(workflow_worktree_dir_name(&name), format!("wf-{name}"));
+        assert_eq!(
+            worktree_branch_name_for_workflow(&name),
+            format!("awman/workflow-{name}")
+        );
+        assert_ne!(
+            name,
+            remote_worktree_name(Some("linear"), "remote-0123456789abcdef01234568")
+        );
+    }
+
     #[test]
     fn clone_destinations_share_one_policy_and_preserve_explicit_paths() {
         for url in [

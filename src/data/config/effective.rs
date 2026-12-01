@@ -46,8 +46,8 @@ use crate::data::config::resolved_builtin::ResolvedBuiltinConfig;
 use crate::data::config::runtime::{RuntimeSelection, UnknownRuntimeValue};
 use crate::data::config::state::RepoState;
 use crate::data::config::work_items::{
-    WorkItemConfigError, WorkItemProviderConfig, WorkItemSource, WorkItemsConfig,
-    DEFAULT_WORK_ITEMS_DIR, DEFAULT_WORK_ITEM_TEMPLATE,
+    parse_linear_team_id, WorkItemConfigError, WorkItemProviderConfig, WorkItemSource,
+    WorkItemsConfig, DEFAULT_WORK_ITEMS_DIR, DEFAULT_WORK_ITEM_TEMPLATE,
 };
 use crate::data::config::work_servers::ResolvedWorkServer;
 use crate::data::config::workflows::GUIDANCE_MAX_ENTRIES;
@@ -1091,6 +1091,18 @@ impl EffectiveConfig {
         }
     }
 
+    /// `workItems.linear.teamId`, lowercased; `None` when unset. Only creating
+    /// a Linear issue needs it.
+    pub fn linear_team_id(&self) -> Result<Option<String>, WorkItemConfigError> {
+        self.merged
+            .work_items
+            .as_ref()
+            .and_then(|work_items| work_items.linear.as_ref())
+            .and_then(|linear| linear.team_id.as_deref())
+            .map(parse_linear_team_id)
+            .transpose()
+    }
+
     /// Trusted provider definitions from the loaded global file only.
     pub fn work_item_providers(
         &self,
@@ -1773,6 +1785,11 @@ fn apply_override(
         let raw = value.as_str().unwrap_or_default();
         crate::data::config::work_items::WorkItemSource::parse(raw)
             .map_err(|e| DataError::Other(e.to_string()))?;
+    }
+    if path == "workItems.linear.teamId" {
+        if let Some(raw) = value.as_str() {
+            parse_linear_team_id(raw).map_err(|e| DataError::Other(format!("{path}: {e}")))?;
+        }
     }
     set_leaf(target, path, resolved.key, value, layer, provenance);
     Ok(())

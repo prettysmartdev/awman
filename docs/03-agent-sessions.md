@@ -732,29 +732,31 @@ awman new spec --json --title "Retry failed uploads" --kind feature --prompt "Pl
 
 In the TUI, **Ctrl+Enter** submits the summary and **Esc** cancels.
 
-### Creating a local spec from a GitHub issue
+### Creating a spec from an existing work item
 
 These examples use the default `workItems.source = "local"`, so the issue
-seeds a new local spec. If your configured creation target is that same
-GitHub repository, awman prevents duplicating the issue and recommends
+seeds a new local spec. If your configured creation target is the same
+provider scope as the referenced issue (the same GitHub repository or Linear
+workspace/team), awman prevents duplicating it and recommends
 `awman edit spec <ref> --amend` instead.
 
 ```sh
 awman new spec --work-item github:84                                               # issue 84 on origin
 awman new spec --work-item prettysmartdev/awman#84                                 # owner/repo shorthand
 awman new spec --work-item https://github.com/prettysmartdev/awman/issues/84      # full URL
+awman new spec --work-item linear:ENG-123                                        # Linear issue
 ```
 
-Fetches the GitHub issue and gives its title and body to the agent as source material for the new spec. `--prompt` adds a creation brief alongside that source material.
+Fetches the referenced item's title and body and gives them to the agent as source material for the new spec. `--prompt` adds a creation brief alongside it. Supported references include GitHub and Linear; see [work item sources](07-configuration.md#work-item-sources) and [GitHub and Linear integration](10-github-integration.md).
 
-For full details on GitHub integration, authentication, and input formats, see [GitHub Integration](10-github-integration.md).
+For full details on GitHub and Linear work items, authentication, and reference formats, see [GitHub and Linear Work Items](10-github-integration.md).
 
 ## Editing existing artifacts
 
 `awman edit` launches an agent to change something that already exists. It never creates anything; use `awman new` for that. There is one leaf per kind of artifact:
 
 ```sh
-awman edit spec 42 --amend               # reconcile a spec with the code, asking you questions
+awman edit spec linear:ENG-123 --amend   # reconcile a Linear issue with the code; interactive mode asks questions
 awman edit workflow release              # the agent interviews you, then changes the workflow
 awman edit skill review --global --amend             # reconcile a personal skill with what it actually does
 awman edit agent custom --headless --prompt "Correct the model setting"
@@ -764,7 +766,7 @@ Every leaf takes one required `ref` that identifies the target:
 
 | Command | `ref` | Where it is found |
 |---|---|---|
-| `edit spec <ref>` | A work item reference: a number, `github:84`, `owner/repo#84`, or an issue URL | The configured work item source (see [GitHub Integration](10-github-integration.md)) |
+| `edit spec <ref>` | A work item reference: a number, `github:84`, `linear:ENG-123`, `owner/repo#84`, or an issue URL | The configured work item source (see [work item sources](07-configuration.md#work-item-sources)) |
 | `edit workflow <ref>` | A workflow name, or a path to a workflow file | `.awman/workflows/` or `aspec/workflows/` in the repo; `~/.awman/workflows/` with `--global` |
 | `edit skill <ref>` | A skill name (`<library>/<skill>` for pulled library skills) | `.claude/skills/` in the repo; `~/.awman/skills/` with `--global` |
 | `edit agent <ref>` | A custom agent name | `.awman/agents/` in the repo; `~/.awman/agents/` with `--global` |
@@ -792,7 +794,7 @@ How an edit reaches its destination depends on where the artifact lives:
 
 - **In the repo.** The agent edits the file directly through the `/workspace` mount and keeps its format (a YAML workflow stays YAML). When the agent exits, awman re-reads and validates the result.
 - **Global, library, or outside the mounted checkout.** The agent works on a staged copy under the repo context (`scratch/edit/<id>/`), and awman publishes the validated files back to the real location when it finishes. Only the artifact's own files are published; any other file the agent created is reported as "not saved". For a skill, the whole skill directory may be edited. This needs a writable `context(repo)` overlay, which awman adds when you have not configured one. An explicit read-only `--overlay context(repo:ro)` is refused before anything is staged, even when a read-write context is also configured.
-- **A remote work item.** The agent edits a draft of the issue body, and awman uploads changes to the tracker *while the agent runs*. See [GitHub Integration](10-github-integration.md#edit-an-existing-issue).
+- **A remote work item.** The agent edits a private draft of the issue body, and awman uploads changes to the tracker *while the agent runs*. GitHub and Linear edits use the same live-save behavior; see [GitHub and Linear integration](10-github-integration.md#edit-an-existing-work-item).
 
 Every edit mounts the whole repository. Run from a subdirectory, awman asks the usual mount-scope question first; choosing to mount only the current directory stops the edit before anything is staged or launched.
 
@@ -803,6 +805,7 @@ An edit that changes nothing is a success.
 A run succeeds only if the agent exited cleanly **and** the result saved and validated. If either fails, the error names both problems when both happened.
 
 - **Cancellation is not rollback.** Cancelling stops the agent, and awman still saves what is there. Remote changes already uploaded stay uploaded, and files already written stay written.
+- **Remote conflicts pause publishing.** If the issue body changes elsewhere while you edit, awman keeps the draft and reports where it was saved rather than overwriting the other change. If a create may have succeeded but awman cannot confirm it, it does not retry the create; check the tracker and recover from the retained draft.
 - **An invalid result is left in place.** If an in-repo edit leaves a workflow or agent that no longer parses, the file stays as written and awman lists the problems and paths. Run `awman edit` again to have the agent repair it. An artifact that was already invalid and is left unchanged is not an error.
 - **Concurrent changes are never overwritten.** Before publishing a staged copy, awman checks that every original file of the artifact (including ones the agent left alone, such as an agent's Dockerfile or a skill's supporting files) is unchanged on disk. If any changed, nothing is saved and the draft is kept.
 - **Retained drafts can be recovered.** If publishing a staged copy or syncing a work item draft fails, the stage directory or draft is kept and its path is printed. Copy your changes out of it, or re-run the edit after fixing the cause. A partial publication lists the files that were already written.

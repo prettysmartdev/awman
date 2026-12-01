@@ -1090,6 +1090,12 @@ effect = "under isolation only: allow the named real runtime; private stores and
 reduces_only = true
 proof = "awman-cli::artifact switches::runtime_opt_ins_have_no_effect_without_isolation"
 
+[[shipped_switch]]
+name = "AWMAN_TEST_LINEAR_API_URL"
+effect = "under isolation only: replace the fixed Linear endpoint with credential-free plain-HTTP loopback; public destinations remain refused"
+reduces_only = true
+proof = "awman-cli::artifact switches::linear_endpoint_override_is_isolated_and_loopback_only"
+
 [test_env]
 sbx_home = "AWMAN_TEST_SBX_HOME"
 sbx_identity = "AWMAN_TEST_SBX_IDENTITY"
@@ -1357,7 +1363,7 @@ not_overridable = true
 [[release_critical]]
 id = "artifact.access-reduction"
 suite = "artifact-switches"
-tests = ["awman-cli::artifact switches::runtime_opt_ins_have_no_effect_without_isolation", "awman-cli::artifact switches::test_isolation_only_reduces_access"]
+tests = ["awman-cli::artifact switches::runtime_opt_ins_have_no_effect_without_isolation", "awman-cli::artifact switches::test_isolation_only_reduces_access", "awman-cli::artifact switches::linear_endpoint_override_is_isolated_and_loopback_only"]
 gates = []
 not_overridable = true
 

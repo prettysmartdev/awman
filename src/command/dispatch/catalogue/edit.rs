@@ -176,7 +176,7 @@ const EDIT_SPEC: CommandSpec = CommandSpec {
     long_help: None,
     arguments: &[ArgumentSpec {
         name: "ref",
-        help: "Work item reference: configured-source value, local:<N> or Markdown path, github:<N>, #<N>, owner/repo#N, GitHub URL, or configured HTTP provider reference.",
+        help: "Work item reference: configured-source value (including ENG-123 with workItems.source=linear), local:<N> or Markdown path, github:<N>, #<N>, owner/repo#N, GitHub URL, linear:<TEAM>-<N>, linear:<issue-uuid>, https://linear.app/<workspace>/issue/<TEAM>-<N>, or configured HTTP provider reference.",
         kind: ArgumentKind::String,
         optional: false,
     }],

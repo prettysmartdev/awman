@@ -9,7 +9,7 @@
 //!
 //! Every resolved item carries a stable `key` for state and resume: `NNNN`
 //! for numbered local files, `local-<hash>` for unnumbered local files and
-//! `remote-<hash>` for remote and inline items, so GitHub #7 and file `0007`
+//! `remote-<hash>` for remote (including Linear) and inline items, so GitHub #7 and file `0007`
 //! never share state.
 
 use std::path::{Component, Path, PathBuf};
@@ -26,7 +26,9 @@ use crate::data::issue::{slugify, Issue, IssueSourceError};
 use crate::data::message::{MessageLevel, UserMessage, UserMessageSink};
 use crate::data::session::Session;
 use crate::data::work_item::StagedInlineWorkItem;
-use crate::data::work_item_ref::{GithubRepository, WorkItemRef, WorkItemRefError};
+use crate::data::work_item_ref::{
+    parse_linear_bare, parse_linear_source_id, GithubRepository, WorkItemRef, WorkItemRefError,
+};
 use crate::engine::git::GitEngine;
 use crate::engine::issue::{IssueSource, IssueSourceRouter};
 
@@ -46,7 +48,7 @@ pub enum WorkItemOrigin {
     /// A file in the checkout. `path` is canonical (symlinks resolved).
     Local { path: PathBuf },
     /// A tracker issue or an inline item. `provider` is `github`,
-    /// `http:<name>` or `inline`; `source_id` is the canonical identity.
+    /// `linear`, `http:<name>` or `inline`; `source_id` is the canonical identity.
     Remote { source_id: String, provider: String },
 }
 
@@ -109,6 +111,9 @@ impl ResolvedWorkItem {
     /// Where the item came from, for display: a redacted URL (no query,
     /// fragment or credentials), `inline`, or the local path.
     pub fn source_label(&self) -> String {
+        if let Some(meta) = self.issue.as_ref().and_then(|issue| issue.linear.as_ref()) {
+            return meta.url.clone();
+        }
         match &self.origin {
             WorkItemOrigin::Local { path } => path.display().to_string(),
             WorkItemOrigin::Remote { provider, .. } if provider == INLINE_PROVIDER => {
@@ -130,10 +135,13 @@ pub enum WorkItemCreationTarget {
     /// Write `NNNN-<slug>.md` into `directory` (not created yet).
     Local { directory: PathBuf },
     /// Create an issue with `source`. `scope` is the duplicate-check scope:
-    /// `github:<owner>/<repo>` (lowercase) or the provider's base URL.
+    /// `github:<owner>/<repo>` (lowercase), `linear:<workspace UUID>:<team UUID>`,
+    /// or the provider's base URL.
     Remote {
         provider: String,
         scope: String,
+        /// Sanitized destination for publication announcements and duplicate errors.
+        destination: String,
         source: Arc<dyn IssueSource>,
     },
 }
@@ -167,6 +175,9 @@ pub enum WorkItemError {
     Data(DataError),
     /// A bare value under the local source with no digits in it.
     InvalidLocalNumber {
+        input: String,
+    },
+    LinearTeamRequired {
         input: String,
     },
     LocalNotFound {
@@ -205,6 +216,11 @@ impl std::fmt::Display for WorkItemError {
                 "cannot read a work item number from {input:?}; \
                  use a number such as 42, or an explicit reference such as local:42, \
                  github:42 or a path"
+            ),
+            Self::LinearTeamRequired { input } => write!(
+                f,
+                "workItems.source is \"linear\": {input:?} is not a Linear issue identifier; \
+                 use a team-qualified identifier such as ENG-42"
             ),
             Self::LocalNotFound { number } => write!(
                 f,
@@ -300,6 +316,7 @@ impl WorkItemError {
             | Self::Reference(_)
             | Self::Config(_)
             | Self::InvalidLocalNumber { .. }
+            | Self::LinearTeamRequired { .. }
             | Self::AmbiguousWorkItem { .. }
             | Self::AlreadyExists { .. }
             | Self::InlineReferenceConflict
@@ -329,7 +346,9 @@ impl WorkItemError {
             Self::MissingInput => "work_item_required",
             Self::Reference(_) => "invalid_work_item_reference",
             Self::Config(_) => "invalid_work_item_source",
-            Self::InvalidLocalNumber { .. } => "invalid_work_item_reference",
+            Self::InvalidLocalNumber { .. } | Self::LinearTeamRequired { .. } => {
+                "invalid_work_item_reference"
+            }
             Self::LocalNotFound { .. } | Self::Files(LocalWorkItemFileError::NotFound { .. }) => {
                 "work_item_not_found"
             }
@@ -482,10 +501,23 @@ impl WorkItemResolver {
                     value: value.clone(),
                 }
                 .into()),
+                WorkItemSource::Linear => {
+                    let issue = parse_linear_bare(&value)
+                        .map_err(|_| WorkItemError::LinearTeamRequired { input: value })?;
+                    self.resolve_remote(
+                        RemoteRequest::Explicit(WorkItemRef::Linear {
+                            issue,
+                            workspace: None,
+                        }),
+                        sink,
+                    )
+                    .await
+                }
             },
             WorkItemRef::LocalNumber(number) => self.resolve_local_number(number),
             WorkItemRef::LocalPath(path) => self.resolve_local_path(&path),
             reference @ (WorkItemRef::Github { .. }
+            | WorkItemRef::Linear { .. }
             | WorkItemRef::HttpUrl(_)
             | WorkItemRef::Http { .. }) => {
                 self.resolve_remote(RemoteRequest::Explicit(reference), sink)
@@ -548,7 +580,7 @@ impl WorkItemResolver {
 
     /// Where `new spec` creates a work item. Does not allocate a local
     /// number or create a directory.
-    pub fn creation_target(&self) -> Result<WorkItemCreationTarget, WorkItemError> {
+    pub async fn creation_target(&self) -> Result<WorkItemCreationTarget, WorkItemError> {
         let config = self.session.effective_config();
         let git_root = self.session.git_root();
         match config.work_item_source()? {
@@ -561,6 +593,7 @@ impl WorkItemResolver {
                 Ok(WorkItemCreationTarget::Remote {
                     provider: "github".into(),
                     scope: github_scope(&repository),
+                    destination: github_scope(&repository),
                     source: router.github(),
                 })
             }
@@ -573,11 +606,36 @@ impl WorkItemResolver {
                 Ok(WorkItemCreationTarget::Remote {
                     provider: format!("http:{name}"),
                     scope: normalized_base(&provider.base_url),
+                    destination: redact_url(&normalized_base(&provider.base_url)),
                     source: router.http(&name)?,
                 })
             }
             WorkItemSource::Invalid(value) => {
                 Err(WorkItemConfigError::UnknownSource { value }.into())
+            }
+            WorkItemSource::Linear => {
+                config
+                    .linear_team_id()?
+                    .ok_or(WorkItemConfigError::MissingLinearTeamId)?;
+                let router = self.router()?;
+                let preflight = Arc::clone(&router);
+                let scope = tokio::task::spawn_blocking(move || preflight.linear_creation_scope())
+                    .await
+                    .map_err(|e| {
+                        DataError::Other(format!("Linear creation preflight task failed: {e}"))
+                    })??;
+                Ok(WorkItemCreationTarget::Remote {
+                    provider: "linear".into(),
+                    scope: format!("linear:{}:{}", scope.workspace_id, scope.team_id),
+                    destination: format!(
+                        "Linear workspace \"{}\" ({}), team {} \"{}\"",
+                        sanitize_title(&scope.workspace_name),
+                        scope.workspace_slug,
+                        scope.team_key,
+                        sanitize_title(&scope.team_name),
+                    ),
+                    source: router.linear(),
+                })
             }
         }
     }
@@ -600,6 +658,9 @@ impl WorkItemResolver {
             }
             WorkItemOrigin::Remote { provider, .. } if provider == "github" => {
                 Ok(self.router()?.github())
+            }
+            WorkItemOrigin::Remote { provider, .. } if provider == "linear" => {
+                Ok(self.router()?.linear())
             }
             WorkItemOrigin::Remote {
                 provider,
@@ -638,6 +699,13 @@ impl WorkItemResolver {
             ) => {
                 if provider == "github" {
                     github_issue_scope(source_id).as_deref() == Some(scope.as_str())
+                } else if provider == "linear" {
+                    seed.issue
+                        .as_ref()
+                        .and_then(|issue| issue.linear.as_ref())
+                        .is_some_and(|meta| {
+                            format!("linear:{}:{}", meta.workspace_id, meta.team_id) == *scope
+                        })
                 } else if let Some(name) = provider.strip_prefix("http:") {
                     // Same creation scope means the same configured base: a
                     // seed from a distinct provider nested under the target's
@@ -658,7 +726,7 @@ impl WorkItemResolver {
         if duplicate {
             let scope = match target {
                 WorkItemCreationTarget::Local { directory } => directory.display().to_string(),
-                WorkItemCreationTarget::Remote { scope, .. } => redact_url(scope),
+                WorkItemCreationTarget::Remote { destination, .. } => destination.clone(),
             };
             return Err(WorkItemError::AlreadyExists {
                 reference: seed_reference(seed),
@@ -673,8 +741,10 @@ impl WorkItemResolver {
             return Ok(Arc::clone(router));
         }
         let providers = self.session.effective_config().work_item_providers()?;
+        let team = self.session.effective_config().linear_team_id()?;
         let router =
-            IssueSourceRouter::new(Arc::clone(&self.git_engine), self.session.env(), &providers)?;
+            IssueSourceRouter::new(Arc::clone(&self.git_engine), self.session.env(), &providers)?
+                .with_linear_team(team);
         Ok(Arc::new(router))
     }
 
@@ -853,6 +923,21 @@ pub fn canonical_source_id(provider: &str, source_id: &str) -> String {
 }
 
 fn remote_item(issue: Issue, source: &dyn IssueSource) -> Result<ResolvedWorkItem, WorkItemError> {
+    if issue.provider == "linear" {
+        let valid = issue.linear.as_ref().is_some_and(|meta| {
+            parse_linear_source_id(&issue.source_id)
+                == Some((meta.workspace_id.clone(), meta.issue_id.clone()))
+                && issue.id == meta.issue_id
+                && issue.number.is_none()
+        });
+        if !valid {
+            return Err(IssueSourceError::ProviderError {
+                provider: "linear".into(),
+                detail: "malformed Linear issue identity".into(),
+            }
+            .into());
+        }
+    }
     let source_id = canonical_source_id(&issue.provider, &issue.source_id);
     let slug = Some(slugify(&source.title_slug(&issue), MAX_SLUG_LEN)).filter(|s| !s.is_empty());
     let content = source.format_as_markdown(&issue);
@@ -1090,6 +1175,9 @@ fn url_within_scope(source_id: &str, scope: &str) -> bool {
 
 /// The reference a user would pass to `edit spec` for `seed`.
 fn seed_reference(seed: &ResolvedWorkItem) -> String {
+    if let Some(identifier) = seed.issue.as_ref().and_then(Issue::display_identifier) {
+        return format!("linear:{identifier}");
+    }
     match &seed.origin {
         WorkItemOrigin::Local { .. } => match seed.number {
             Some(n) => format!("local:{n}"),
@@ -1137,6 +1225,12 @@ mod key_tests {
         );
         assert_eq!(local_work_item_key(12345), "12345");
         assert_eq!(local_work_item_key(0), "0000");
+        // Existing persisted provider keys must remain byte-identical.
+        assert_eq!(
+            remote_work_item_key("https://github.com/acme/widgets/issues/7"),
+            "remote-e9ae992dca8bad49488b7167"
+        );
+        assert_eq!(remote_work_item_key(id), "remote-1654aea3d50e0be8776ac04d");
     }
 
     #[test]
@@ -1193,6 +1287,11 @@ mod key_tests {
         let bare = WorkItemRef::Bare("42".into());
         assert!(is_local_reference(&bare, &WorkItemSource::Local));
         assert!(!is_local_reference(&bare, &WorkItemSource::Github));
+        assert!(!is_local_reference(&bare, &WorkItemSource::Linear));
+        assert!(!is_local_reference(
+            &WorkItemRef::parse("linear:ENG-42").unwrap(),
+            &WorkItemSource::Local
+        ));
         assert!(is_local_reference(
             &WorkItemRef::LocalNumber(42),
             &WorkItemSource::Github

@@ -69,8 +69,8 @@ pub use squad::SquadConfig;
 pub use state::RepoState;
 pub use tui::TuiConfig;
 pub use work_items::{
-    validate_provider_name, WorkItemConfigError, WorkItemProviderConfig, WorkItemSource,
-    WorkItemsConfig,
+    validate_provider_name, LinearWorkItemsConfig, WorkItemConfigError, WorkItemProviderConfig,
+    WorkItemSource, WorkItemsConfig,
 };
 pub use work_servers::{
     normalize_work_server_name, ClaimMode, ImageBudgetConfig, ResolvedWorkServer, WorkServerConfig,

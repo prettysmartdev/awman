@@ -317,11 +317,7 @@ impl ProjectWizard {
                 for (i, repo) in self.draft.repos.iter().enumerate() {
                     lines.push(format!(
                         "{} {} {} · {}",
-                        if self.binding == i {
-                            "✓"
-                        } else {
-                            " "
-                        },
+                        if self.binding == i { "✓" } else { " " },
                         repo.slug.as_deref().unwrap_or("(suggest slug)"),
                         if self.draft.primary == i {
                             "[primary]"
@@ -500,7 +496,10 @@ mod tests {
         assert_eq!(wizard.editor.text, "/private/api");
         key(&mut wizard, KeyCode::Enter);
         assert_eq!(wizard.editor.text, "api");
-        assert!(wizard.lines().iter().any(|line| line == "Repository: /private/api"));
+        assert!(wizard
+            .lines()
+            .iter()
+            .any(|line| line == "Repository: /private/api"));
         key(&mut wizard, KeyCode::Enter);
         assert!(wizard.lines().iter().any(|line| line == "✓ Directory"));
         key(&mut wizard, KeyCode::Down);

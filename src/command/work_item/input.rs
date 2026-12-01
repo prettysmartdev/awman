@@ -58,6 +58,11 @@ pub fn prepare_work_item_input(
     let git_root = session.git_root();
     let context = WorkItemContext {
         number: item.number,
+        identifier: item
+            .issue
+            .as_ref()
+            .and_then(|issue| issue.display_identifier())
+            .map(str::to_owned),
         key: item.key.clone(),
         title: item.title.clone(),
         // Persisted in workflow state inside the checkout and shown to the

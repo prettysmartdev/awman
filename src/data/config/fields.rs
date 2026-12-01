@@ -173,6 +173,7 @@ pub const RESERVED_ENV: &[&str] = &[
     "AWMAN_TEST_APPLE_CONTAINER",
     "AWMAN_TEST_SBX",
     "AWMAN_TEST_BUILTIN",
+    "AWMAN_TEST_LINEAR_API_URL",
 ];
 
 /// Whether `name` matches [`MAP_NAME`].
@@ -517,7 +518,15 @@ pub const CONFIG_KEYS: &[ConfigKey] = &[
         "null",
         Repo,
         false,
-        "Default work item source: local, github, or a trusted http provider.",
+        "Default work item source: local, github, linear, or a trusted http provider.",
+    ),
+    row(
+        "workItems.linear.teamId",
+        ValueKind::String,
+        "null",
+        Repo,
+        false,
+        "Linear team UUID used when new spec creates an issue.",
     ),
     row(
         "workItems.providers.*.baseUrl",
@@ -1731,6 +1740,13 @@ pub fn parse_input(key: &ConfigKey, raw: &str) -> Result<Value, KeyError> {
     if key.path == "workItems.source" {
         let source = value.as_str().unwrap_or_default();
         super::work_items::WorkItemSource::parse(source).map_err(|error| KeyError::Value {
+            path: key.path.to_string(),
+            reason: error.to_string(),
+        })?;
+    }
+    if key.path == "workItems.linear.teamId" {
+        let team_id = value.as_str().unwrap_or_default();
+        super::work_items::parse_linear_team_id(team_id).map_err(|error| KeyError::Value {
             path: key.path.to_string(),
             reason: error.to_string(),
         })?;

@@ -7,17 +7,21 @@
 //! | Input | Result |
 //! |---|---|
 //! | `https://github.com/<o>/<r>/issues/<N>` | [`WorkItemRef::Github`] with a repository |
+//! | an `http(s)://` URL whose host is exactly `linear.app` | [`WorkItemRef::Linear`] with a workspace for `https://linear.app/<workspace>/issue/<TEAM>-<N>[/<slug>]`, else an error |
 //! | any other `http(s)://` URL | [`WorkItemRef::HttpUrl`] |
 //! | `github:<N>` | [`WorkItemRef::Github`] without a repository |
+//! | `linear:<TEAM>-<N>`, `linear:<issue-uuid>` | [`WorkItemRef::Linear`] without a workspace |
 //! | `local:<N>` | [`WorkItemRef::LocalNumber`] |
 //! | `http:<name>:<id>` | [`WorkItemRef::Http`] (the id may hold `:`, `/`, `#`) |
 //! | `#<N>` | [`WorkItemRef::Github`] without a repository |
 //! | `owner/repo#N` | [`WorkItemRef::Github`] with a repository |
 //! | a path separator, or a `.md` suffix | [`WorkItemRef::LocalPath`] |
-//! | anything else (`42`, `0042`, `WI-42`, `PROJ-123`) | [`WorkItemRef::Bare`] |
+//! | anything else (`42`, `0042`, `WI-42`, `ENG-123`) | [`WorkItemRef::Bare`] |
 //!
 //! Only `Bare` follows the configured `workItems.source`; every other form is
-//! explicit and wins over it.
+//! explicit and wins over it. A `linear:` prefix or a `linear.app` host that
+//! fails validation is an error, never a local path, bare value or generic URL.
+//! Under the Linear source a bare value is read with [`parse_linear_bare`].
 
 use std::fmt;
 use std::path::PathBuf;
@@ -38,6 +42,105 @@ impl GithubRepository {
     }
 }
 
+/// Longest team key accepted in a [`LinearIdentifier`].
+const LINEAR_TEAM_KEY_MAX: usize = 10;
+
+/// `ENG-123`: uppercase team key and positive issue number.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinearIdentifier {
+    pub team_key: String,
+    pub number: u32,
+}
+
+impl LinearIdentifier {
+    /// Case-insensitive; normalizes to uppercase; ignores leading zeros in the
+    /// number. `None` for a malformed team key, a zero, signed or overflowing
+    /// number, or any surrounding text.
+    pub fn parse(text: &str) -> Option<Self> {
+        let (team_key, number) = text.split_once('-')?;
+        let bytes = team_key.as_bytes();
+        if bytes.len() > LINEAR_TEAM_KEY_MAX
+            || !bytes.first()?.is_ascii_alphabetic()
+            || !bytes.iter().all(u8::is_ascii_alphanumeric)
+        {
+            return None;
+        }
+        Some(Self {
+            team_key: team_key.to_ascii_uppercase(),
+            number: parse_positive(number)?,
+        })
+    }
+}
+
+impl fmt::Display for LinearIdentifier {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}-{}", self.team_key, self.number)
+    }
+}
+
+/// How a Linear reference names its issue.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LinearIssueRef {
+    Identifier(LinearIdentifier),
+    /// Immutable issue UUID, canonical lowercase 8-4-4-4-12.
+    Uuid(String),
+}
+
+/// Canonical lowercase UUID when `text` is 8-4-4-4-12 hex (any case); else
+/// `None`. Braced and un-hyphenated forms are not accepted.
+pub fn canonical_uuid(text: &str) -> Option<String> {
+    let well_formed = text.len() == 36
+        && text.bytes().enumerate().all(|(i, b)| match i {
+            8 | 13 | 18 | 23 => b == b'-',
+            _ => b.is_ascii_hexdigit(),
+        });
+    well_formed.then(|| text.to_ascii_lowercase())
+}
+
+/// The lowercased Linear workspace slug (`urlKey`) when `text` has the shape
+/// `[a-z0-9][a-z0-9-]{0,62}` in any case; else `None`.
+pub fn linear_workspace_slug(text: &str) -> Option<String> {
+    let bytes = text.as_bytes();
+    let well_formed = bytes.len() <= 63
+        && bytes.first()?.is_ascii_alphanumeric()
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || *b == b'-');
+    well_formed.then(|| text.to_ascii_lowercase())
+}
+
+/// A bare value under `workItems.source = "linear"`: an identifier or an issue
+/// UUID. All digits (`42`) and anything else is
+/// [`WorkItemRefError::InvalidLinearReference`]; a team is never guessed.
+pub fn parse_linear_bare(value: &str) -> Result<LinearIssueRef, WorkItemRefError> {
+    if let Some(uuid) = canonical_uuid(value) {
+        return Ok(LinearIssueRef::Uuid(uuid));
+    }
+    LinearIdentifier::parse(value)
+        .map(LinearIssueRef::Identifier)
+        .ok_or_else(|| WorkItemRefError::InvalidLinearReference {
+            input: value.to_string(),
+        })
+}
+
+/// Persisted identity of a Linear issue:
+/// `linear:<workspace-uuid>:<issue-uuid>` (lowercase).
+pub fn linear_source_id(workspace_id: &str, issue_id: &str) -> String {
+    format!(
+        "linear:{}:{}",
+        workspace_id.to_ascii_lowercase(),
+        issue_id.to_ascii_lowercase()
+    )
+}
+
+/// `(workspace_uuid, issue_uuid)` when `source_id` has exactly the shape
+/// [`linear_source_id`] produces from two UUIDs.
+pub fn parse_linear_source_id(source_id: &str) -> Option<(String, String)> {
+    let (workspace, issue) = source_id.strip_prefix("linear:")?.split_once(':')?;
+    let exact = |text: &str| canonical_uuid(text).filter(|uuid| uuid == text);
+    Some((exact(workspace)?, exact(issue)?))
+}
+
 /// A parsed work item reference.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WorkItemRef {
@@ -52,6 +155,13 @@ pub enum WorkItemRef {
     HttpUrl(Url),
     /// `http:<name>:<id>`; `id` stays raw (it becomes one encoded path segment).
     Http { provider: String, id: String },
+    /// A Linear issue. `workspace` is the lowercase workspace slug (`urlKey`)
+    /// when the reference was a linear.app URL; the fetched issue must belong
+    /// to it. `None` for `linear:` and bare forms (the API key's workspace).
+    Linear {
+        issue: LinearIssueRef,
+        workspace: Option<String>,
+    },
     /// `local:<N>`: a numbered file in `workItems.dir`.
     LocalNumber(u32),
     /// A path (separator or `.md` suffix) naming a local file.
@@ -60,7 +170,7 @@ pub enum WorkItemRef {
     Bare(String),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum WorkItemRefError {
     Empty,
     InvalidGithubReference { input: String },
@@ -70,6 +180,7 @@ pub enum WorkItemRefError {
     InvalidUrl { input: String, reason: String },
     UnsupportedScheme { scheme: String },
     InvalidCharacter,
+    InvalidLinearReference { input: String },
 }
 
 impl fmt::Display for WorkItemRefError {
@@ -83,7 +194,11 @@ impl fmt::Display for WorkItemRefError {
                 redact_input(input)
             ),
             Self::InvalidNumber { input } => {
-                write!(f, "invalid work item number in {input:?}; expected digits")
+                write!(
+                    f,
+                    "invalid work item number in {:?}; expected digits",
+                    redact_input(input)
+                )
             }
             Self::InvalidProviderName { name } => write!(
                 f,
@@ -106,17 +221,41 @@ impl fmt::Display for WorkItemRefError {
             Self::InvalidCharacter => {
                 write!(f, "work item reference contains a control character")
             }
+            Self::InvalidLinearReference { input } => write!(
+                f,
+                "invalid Linear issue reference {:?}; use linear:<TEAM>-<number>, \
+                 linear:<issue-uuid> or https://linear.app/<workspace>/issue/<TEAM>-<number>",
+                redact_input(input)
+            ),
         }
     }
 }
 
 impl std::error::Error for WorkItemRefError {}
 
+impl fmt::Debug for WorkItemRefError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(self, f)
+    }
+}
+
 /// What an error may echo of a URL-shaped input: never its userinfo, query or
 /// fragment, even when it does not parse. Other inputs are echoed whole.
 fn redact_input(input: &str) -> String {
-    let Some(scheme_end) = input.find("://") else {
+    if !input.contains("://")
+        && !["linear:", "http:", "https:"]
+            .iter()
+            .any(|p| strip_prefix_ci(input, p).is_some())
+    {
         return input.to_string();
+    }
+    let input = input.split(['?', '#']).next().unwrap_or_default();
+    let Some(scheme_end) = input.find("://") else {
+        // Also redact malformed URL spellings and explicit Linear forms.
+        return match input.rfind('@') {
+            Some(at) => format!("[redacted]@{}", &input[at + 1..]),
+            None => input.to_string(),
+        };
     };
     let (scheme, rest) = input.split_at(scheme_end + 3);
     let rest = rest.split(['?', '#']).next().unwrap_or_default();
@@ -151,6 +290,17 @@ impl WorkItemRef {
                 number,
             });
         }
+        if let Some(rest) = strip_prefix_ci(text, "linear:") {
+            return match parse_linear_bare(rest) {
+                Ok(issue) => Ok(Self::Linear {
+                    issue,
+                    workspace: None,
+                }),
+                Err(_) => Err(WorkItemRefError::InvalidLinearReference {
+                    input: text.to_string(),
+                }),
+            };
+        }
         if let Some(rest) = strip_prefix_ci(text, "local:") {
             return match parse_digits(rest) {
                 Some(n) => Ok(Self::LocalNumber(n)),
@@ -160,7 +310,21 @@ impl WorkItemRef {
             };
         }
         if let Some(rest) = strip_prefix_ci(text, "http:") {
+            // The trusted-provider spelling is http:<name>:<id>. Anything
+            // else resembling a URL must fail before local path detection.
+            if rest.starts_with(['/', '\\']) {
+                return Err(WorkItemRefError::InvalidUrl {
+                    input: text.into(),
+                    reason: "expected http://<host> or http:<provider>:<id>".into(),
+                });
+            }
             return parse_http_form(rest);
+        }
+        if strip_prefix_ci(text, "https:").is_some() {
+            return Err(WorkItemRefError::InvalidUrl {
+                input: text.into(),
+                reason: "expected https://<host>".into(),
+            });
         }
         if text.contains('#') {
             if let Some(parsed) = parse_hash_form(text)? {
@@ -238,7 +402,59 @@ fn parse_url(text: &str, scheme: &str) -> Result<WorkItemRef, WorkItemRefError> 
             });
         }
     }
+    // `Url` lowercases the host; look-alikes such as `www.linear.app` or
+    // `linear.app.` stay ordinary URLs needing a trusted provider.
+    if url.host_str() == Some("linear.app") {
+        return parse_linear_url(&url, text);
+    }
     Ok(WorkItemRef::HttpUrl(url))
+}
+
+/// `https://linear.app/<workspace>/issue/<TEAM>-<N>[/<title-slug>][/]`. The
+/// title slug, query and fragment never change which issue is named.
+fn parse_linear_url(url: &Url, text: &str) -> Result<WorkItemRef, WorkItemRefError> {
+    let malformed = || WorkItemRefError::InvalidLinearReference {
+        input: text.to_string(),
+    };
+    if url.scheme() != "https"
+        || url.port().is_some()
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return Err(malformed());
+    }
+    // Validate the spelling before Url removes dot segments or normalizes
+    // backslashes / encoded hosts. Case and the default HTTPS port are fine.
+    let original = text.split(['?', '#']).next().unwrap_or_default();
+    let authority_and_path = original.split_once("://").ok_or_else(malformed)?.1;
+    let (authority, path) = authority_and_path
+        .split_once('/')
+        .unwrap_or((authority_and_path, ""));
+    if original.contains('\\')
+        || authority.contains('%')
+        || path.split('/').any(|part| {
+            let dots = part.to_ascii_lowercase().replace("%2e", ".");
+            dots == "." || dots == ".." || dots.contains("%2f") || dots.contains("%5c")
+        })
+    {
+        return Err(malformed());
+    }
+    let segments: Vec<&str> = url.path_segments().map(|s| s.collect()).unwrap_or_default();
+    let [workspace, "issue", identifier, tail @ ..] = segments.as_slice() else {
+        return Err(malformed());
+    };
+    // Nothing, a trailing slash, a title slug, or a title slug and a slash.
+    match tail {
+        [] | [_] => {}
+        [slug, ""] if !slug.is_empty() => {}
+        _ => return Err(malformed()),
+    }
+    let workspace = linear_workspace_slug(workspace).ok_or_else(malformed)?;
+    let identifier = LinearIdentifier::parse(identifier).ok_or_else(malformed)?;
+    Ok(WorkItemRef::Linear {
+        issue: LinearIssueRef::Identifier(identifier),
+        workspace: Some(workspace),
+    })
 }
 
 /// `#N` and `owner/repo#N`. Returns `Ok(None)` when the text is not one of the
@@ -382,6 +598,30 @@ mod tests {
         WorkItemRef::Bare(s.into())
     }
 
+    const ISSUE_UUID: &str = "9cfb482a-81e3-4154-b5b9-2c805e70a02d";
+    const OTHER_UUID: &str = "1a2b3c4d-0000-4000-8000-abcdefabcdef";
+
+    fn identifier(team_key: &str, number: u32) -> LinearIssueRef {
+        LinearIssueRef::Identifier(LinearIdentifier {
+            team_key: team_key.into(),
+            number,
+        })
+    }
+
+    fn linear(team_key: &str, number: u32, workspace: Option<&str>) -> WorkItemRef {
+        WorkItemRef::Linear {
+            issue: identifier(team_key, number),
+            workspace: workspace.map(str::to_string),
+        }
+    }
+
+    fn linear_uuid(uuid: &str) -> WorkItemRef {
+        WorkItemRef::Linear {
+            issue: LinearIssueRef::Uuid(uuid.into()),
+            workspace: None,
+        }
+    }
+
     #[test]
     fn grammar_table_resolves_every_row() {
         let cases: Vec<(&str, WorkItemRef)> = vec![
@@ -412,6 +652,74 @@ mod tests {
             ("GitHub:42", gh(None, 42)),
             ("#42", gh(None, 42)),
             ("#0042", gh(None, 42)),
+            // linear.app issue URLs: slug, trailing slash, query and fragment
+            // never change identity; host and identifier case is normalized.
+            (
+                "https://linear.app/acme/issue/ENG-123",
+                linear("ENG", 123, Some("acme")),
+            ),
+            (
+                "https://linear.app/acme/issue/ENG-123/",
+                linear("ENG", 123, Some("acme")),
+            ),
+            (
+                "https://linear.app/acme/issue/ENG-123/fix-the-login",
+                linear("ENG", 123, Some("acme")),
+            ),
+            (
+                "https://linear.app/acme/issue/ENG-123/fix-the-login/",
+                linear("ENG", 123, Some("acme")),
+            ),
+            (
+                "https://linear.app/acme/issue/ENG-123/caf%C3%A9.md",
+                linear("ENG", 123, Some("acme")),
+            ),
+            (
+                "https://linear.app/acme/issue/ENG-123?x=1&token=SECRET#comment",
+                linear("ENG", 123, Some("acme")),
+            ),
+            (
+                "  HTTPS://Linear.App/Acme-Co2/issue/eng-0123/Slug  ",
+                linear("ENG", 123, Some("acme-co2")),
+            ),
+            (
+                "https://linear.app:443/acme/issue/A1-7",
+                linear("A1", 7, Some("acme")),
+            ),
+            // linear: prefix, in any case.
+            ("linear:ENG-123", linear("ENG", 123, None)),
+            ("LINEAR:eng-123", linear("ENG", 123, None)),
+            ("  Linear:Eng-0123\t", linear("ENG", 123, None)),
+            ("linear:E-1", linear("E", 1, None)),
+            (
+                "linear:ABCDEFGHIJ-4294967295",
+                linear("ABCDEFGHIJ", u32::MAX, None),
+            ),
+            (
+                "linear:9cfb482a-81e3-4154-b5b9-2c805e70a02d",
+                linear_uuid(ISSUE_UUID),
+            ),
+            (
+                " LINEAR:9CFB482A-81E3-4154-B5B9-2C805E70A02D ",
+                linear_uuid(ISSUE_UUID),
+            ),
+            // Unprefixed Linear-shaped values follow the configured source.
+            ("ENG-123", bare("ENG-123")),
+            ("eng-123", bare("eng-123")),
+            (ISSUE_UUID, bare(ISSUE_UUID)),
+            // Other forms keep their meaning whatever the text says.
+            (
+                "http:linear:ENG-123",
+                WorkItemRef::Http {
+                    provider: "linear".into(),
+                    id: "ENG-123".into(),
+                },
+            ),
+            ("linear.md", WorkItemRef::LocalPath("linear.md".into())),
+            (
+                "linear.app/acme/issue/ENG-1",
+                WorkItemRef::LocalPath("linear.app/acme/issue/ENG-1".into()),
+            ),
             // Row 5: local:N (zero stays valid for compatibility).
             ("local:7", WorkItemRef::LocalNumber(7)),
             ("local:0007", WorkItemRef::LocalNumber(7)),
@@ -486,7 +794,246 @@ mod tests {
     }
 
     #[test]
+    fn linear_look_alike_hosts_are_ordinary_urls() {
+        for input in [
+            "https://linear.app.evil.example/acme/issue/ENG-1",
+            "https://www.linear.app/acme/issue/ENG-1",
+            "https://api.linear.app/acme/issue/ENG-1",
+            "https://xlinear.app/acme/issue/ENG-1",
+            "https://linear.apps/acme/issue/ENG-1",
+            "https://linear.app./acme/issue/ENG-1",
+            // Cyrillic small letter i.
+            "https://l\u{456}near.app/acme/issue/ENG-1",
+            "https://linear.app@evil.example/acme/issue/ENG-1",
+            "https://evil.example/https://linear.app/acme/issue/ENG-1",
+        ] {
+            assert!(
+                matches!(WorkItemRef::parse(input), Ok(WorkItemRef::HttpUrl(_))),
+                "{input:?} -> {:?}",
+                WorkItemRef::parse(input)
+            );
+        }
+    }
+
+    #[test]
+    fn malformed_linear_references_are_errors_not_fallbacks() {
+        for input in [
+            "linear:",
+            "linear:42",
+            "linear:ENG",
+            "linear:ENG-",
+            "linear:-1",
+            "linear:ENG-0",
+            "linear:ENG-000",
+            "linear:ENG-+1",
+            "linear:ENG--1",
+            "linear:ENG-1-2",
+            "linear:ENG-1a",
+            "linear:ENG-4294967296",
+            "linear:ENG-99999999999999999999",
+            "linear:ENG_1",
+            "linear:1ENG-1",
+            "linear:EN G-1",
+            "linear: ENG-1",
+            "linear:ENG -1",
+            "linear:\u{c9}NG-1",
+            "linear:ENG-\u{661}",
+            "linear:ABCDEFGHIJK-1",
+            "linear:ENG-1.md",
+            "linear:ENG-1#5",
+            "linear:a/ENG-1",
+            "linear:#42",
+            "linear:github:42",
+            "linear:9cfb482a81e34154b5b92c805e70a02d",
+            "linear:{9cfb482a-81e3-4154-b5b9-2c805e70a02d}",
+            "linear:9cfb482a-81e3-4154-b5b9-2c805e70a02",
+            "linear:9cfb482a-81e3-4154-b5b9-2c805e70a02g",
+            "linear:9cfb482a-81e3-4154-b5b92c805-e70a02d",
+            // The persisted identity is not something a user types.
+            "linear:9cfb482a-81e3-4154-b5b9-2c805e70a02d:1a2b3c4d-0000-4000-8000-abcdefabcdef",
+            "linear:https://linear.app/acme/issue/ENG-1",
+            "http://linear.app/acme/issue/ENG-1",
+            "https://user@linear.app/acme/issue/ENG-1",
+            "https://user:pw@linear.app/acme/issue/ENG-1",
+            "https://:pw@linear.app/acme/issue/ENG-1",
+            "https://linear.app:8443/acme/issue/ENG-1",
+            "https://linear.app:80/acme/issue/ENG-1",
+            "https://linear.app",
+            "https://linear.app/",
+            "https://linear.app/acme",
+            "https://linear.app/acme/issue",
+            "https://linear.app/acme/issue/",
+            "https://linear.app/issue/ENG-1",
+            "https://linear.app//issue/ENG-1",
+            "https://linear.app/-acme/issue/ENG-1",
+            "https://linear.app/ac_me/issue/ENG-1",
+            "https://linear.app/%61cme/issue/ENG-1",
+            "https://linear.app/acme/Issue/ENG-1",
+            "https://linear.app/acme/issues/ENG-1",
+            "https://linear.app/acme/issue/42",
+            "https://linear.app/acme/issue/ENG-0",
+            "https://linear.app/acme/issue/ENG-4294967296",
+            "https://linear.app/acme/issue/%45NG-1",
+            "https://linear.app/acme/issue/9cfb482a-81e3-4154-b5b9-2c805e70a02d",
+            "https://linear.app/acme/issue/ENG-1//",
+            "https://linear.app/acme/issue/ENG-1/a/b",
+            "https://linear.app/acme/issue/ENG-1/a//",
+            "https://linear.app/acme/project/x",
+            "https://linear.app/team/ENG/active",
+        ] {
+            assert!(
+                matches!(
+                    WorkItemRef::parse(input),
+                    Err(WorkItemRefError::InvalidLinearReference { .. })
+                ),
+                "{input:?} -> {:?}",
+                WorkItemRef::parse(input)
+            );
+        }
+        assert_eq!(
+            WorkItemRef::parse("linear:ENG-\n1"),
+            Err(WorkItemRefError::InvalidCharacter)
+        );
+        assert!(matches!(
+            WorkItemRef::parse("ftp://linear.app/acme/issue/ENG-1"),
+            Err(WorkItemRefError::UnsupportedScheme { .. })
+        ));
+    }
+
+    #[test]
+    fn linear_workspace_slugs_are_bounded() {
+        let slug = "a".repeat(63);
+        assert_eq!(
+            WorkItemRef::parse(&format!("https://linear.app/{slug}/issue/ENG-1")),
+            Ok(linear("ENG", 1, Some(&slug)))
+        );
+        assert!(WorkItemRef::parse(&format!("https://linear.app/{slug}a/issue/ENG-1")).is_err());
+        assert_eq!(linear_workspace_slug("Acme-1"), Some("acme-1".into()));
+        for slug in ["", "-a", "a_b", "a b", "a/b", "\u{e9}"] {
+            assert_eq!(linear_workspace_slug(slug), None, "{slug:?}");
+        }
+    }
+
+    #[test]
+    fn linear_errors_are_actionable_and_redacted() {
+        for input in [
+            "https://user:hunter2@linear.app/acme/issue/ENG-1",
+            "https://linear.app/acme/project/x?access_key=SECRET#hunter2",
+            "http://linear.app/acme/issue/ENG-1?access_key=SECRET",
+            "linear:https://u:hunter2@linear.app/acme/issue/ENG-1?k=SECRET",
+        ] {
+            let text = WorkItemRef::parse(input).unwrap_err().to_string();
+            assert!(
+                !text.contains("SECRET") && !text.contains("hunter2"),
+                "{text}"
+            );
+            assert!(text.contains("linear:<TEAM>-<number>"), "{text}");
+            assert!(text.contains("linear:<issue-uuid>"), "{text}");
+        }
+    }
+
+    #[test]
+    fn bare_values_under_the_linear_source_need_a_team_or_uuid() {
+        assert_eq!(parse_linear_bare("eng-42"), Ok(identifier("ENG", 42)));
+        assert_eq!(
+            parse_linear_bare(&ISSUE_UUID.to_ascii_uppercase()),
+            Ok(LinearIssueRef::Uuid(ISSUE_UUID.into()))
+        );
+        for value in [
+            "42",
+            "0042",
+            "",
+            "WI",
+            "ENG-0",
+            "ENG-4294967296",
+            "ENG 1",
+            "foo:bar",
+            "linear:ENG-1",
+        ] {
+            assert_eq!(
+                parse_linear_bare(value),
+                Err(WorkItemRefError::InvalidLinearReference {
+                    input: value.into()
+                }),
+                "{value:?}"
+            );
+        }
+        let identifier = LinearIdentifier::parse("eng-007").unwrap();
+        assert_eq!(identifier.to_string(), "ENG-7");
+    }
+
+    #[test]
+    fn linear_source_ids_round_trip_and_reject_other_shapes() {
+        let id = linear_source_id(
+            &OTHER_UUID.to_ascii_uppercase(),
+            &ISSUE_UUID.to_ascii_uppercase(),
+        );
+        assert_eq!(id, format!("linear:{OTHER_UUID}:{ISSUE_UUID}"));
+        assert_eq!(
+            parse_linear_source_id(&id),
+            Some((OTHER_UUID.to_string(), ISSUE_UUID.to_string()))
+        );
+        for other in [
+            String::new(),
+            "linear:".into(),
+            "linear:ENG-1".into(),
+            "https://linear.app/acme/issue/ENG-1".into(),
+            format!("linear:{ISSUE_UUID}"),
+            format!("github:{OTHER_UUID}:{ISSUE_UUID}"),
+            format!("LINEAR:{OTHER_UUID}:{ISSUE_UUID}"),
+            format!("linear:{OTHER_UUID}:{ISSUE_UUID}:x"),
+            format!("linear:{OTHER_UUID}:ENG-1"),
+            format!(" linear:{OTHER_UUID}:{ISSUE_UUID}"),
+            format!("linear:{}:{ISSUE_UUID}", OTHER_UUID.to_ascii_uppercase()),
+        ] {
+            assert_eq!(parse_linear_source_id(&other), None, "{other:?}");
+        }
+    }
+
+    /// Work item keys hash this identity, so it must depend on the two UUIDs
+    /// only: not on how the issue was named, its team or its title.
+    #[test]
+    fn linear_identity_is_per_workspace_and_distinct_from_other_providers() {
+        let id = linear_source_id(OTHER_UUID, ISSUE_UUID);
+        assert_eq!(
+            id,
+            linear_source_id(&OTHER_UUID.to_ascii_uppercase(), ISSUE_UUID)
+        );
+        // The same issue UUID in another workspace, and the reverse pairing.
+        assert_ne!(id, linear_source_id(ISSUE_UUID, ISSUE_UUID));
+        assert_ne!(id, linear_source_id(ISSUE_UUID, OTHER_UUID));
+        // Other providers' identities are `http(s)` URLs, never this shape.
+        for other in [
+            "https://github.com/acme/widgets/issues/7",
+            "https://tracker.example/api/items/ENG-1",
+        ] {
+            assert_eq!(parse_linear_source_id(other), None);
+        }
+        // Nor does the identity parse as something a user could have typed.
+        assert!(matches!(
+            WorkItemRef::parse(&id),
+            Err(WorkItemRefError::InvalidLinearReference { .. })
+        ));
+    }
+
+    #[test]
     fn precedence_between_overlapping_rules() {
+        // A linear.app issue URL beats the generic HTTP URL rule, and a `.md`
+        // title slug never makes it a path.
+        assert!(matches!(
+            WorkItemRef::parse("https://linear.app/acme/issue/ENG-1/notes.md"),
+            Ok(WorkItemRef::Linear { .. })
+        ));
+        // `linear:` beats the `.md`, path-separator and hash rules.
+        for input in ["linear:x.md", "linear:a/b", "linear:o/r#1"] {
+            assert!(
+                matches!(
+                    WorkItemRef::parse(input),
+                    Err(WorkItemRefError::InvalidLinearReference { .. })
+                ),
+                "{input}"
+            );
+        }
         // URL beats the `.md` and path-separator rules.
         assert!(matches!(
             WorkItemRef::parse("https://example.com/a/b.md"),
@@ -650,5 +1197,50 @@ mod tests {
         }
         assert_eq!(redact_input("o/r#abc"), "o/r#abc");
         assert_eq!(redact_input("https://u:p@h/a/b?q=1#f"), "https://h/a/b");
+    }
+    #[test]
+    fn malformed_remote_attempts_never_become_local_paths() {
+        for text in [
+            "https:/linear.app/acme/issue/ENG-123",
+            "https:linear.app/acme/issue/ENG-123",
+            r"https:\linear.app\acme\issue\ENG-123",
+            "http:/linear.app/acme/issue/ENG-123",
+            "https://linear.app/acme/issue/ENG-123/%2e%2E/ENG-456",
+            "https://linear.app/acme/issue/ENG-123/../../../../other/issue/ENG-456",
+            "https://linear.app/acme/issue/ENG-123/.%2E/ENG-456",
+            "https://linear.app/acme/issue/ENG-123/./title",
+            "https://%6cinear.app/acme/issue/ENG-123",
+            r"https://linear.app/acme/issue/ENG-123\..\ENG-456",
+            "https://linear.app/acme/issue/ENG-123/title%2f..",
+        ] {
+            assert!(WorkItemRef::parse(text).is_err(), "{text}");
+        }
+        assert!(matches!(
+            WorkItemRef::parse(r"C:\work\spec.md"),
+            Ok(WorkItemRef::LocalPath(_))
+        ));
+        assert!(matches!(
+            WorkItemRef::parse("./https:/linear.app/acme/issue/ENG-123"),
+            Ok(WorkItemRef::LocalPath(_))
+        ));
+    }
+
+    #[test]
+    fn error_display_and_debug_redact_every_remote_spelling() {
+        for text in [
+            "linear:ENG-123?token=QUERY_SECRET#FRAGMENT_SECRET",
+            "local:https://USER_SECRET:PASS_SECRET@linear.app/acme/issue/ENG-123?token=QUERY_SECRET#FRAGMENT_SECRET",
+            "https://USER_SECRET:PASS_SECRET@linear.app/acme/issue/ENG-123?token=QUERY_SECRET#FRAGMENT_SECRET",
+            "https:/USER_SECRET:PASS_SECRET@linear.app/acme/issue/ENG-123?token=QUERY_SECRET#FRAGMENT_SECRET",
+            "https:USER_SECRET:PASS_SECRET@linear.app/acme/issue/ENG-123?token=QUERY_SECRET#FRAGMENT_SECRET",
+            "https://USER_SECRET:PASS_SECRET@linear.app/acme/issue/nope?token=QUERY_SECRET#FRAGMENT_SECRET",
+        ] {
+            let error = WorkItemRef::parse(text).unwrap_err();
+            for message in [format!("{error}"), format!("{error:?}")] {
+                for secret in ["USER_SECRET", "PASS_SECRET", "QUERY_SECRET", "FRAGMENT_SECRET"] {
+                    assert!(!message.contains(secret), "{message}");
+                }
+            }
+        }
     }
 }

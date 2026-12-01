@@ -1,5 +1,5 @@
 //! Work item resolution (WI 0147): every reference form against the local,
-//! GitHub and `http:<name>` sources, through the production resolver and
+//! GitHub, Linear and `http:<name>` sources, through the production resolver and
 //! router with spy transports. No network: the spies record what the
 //! router hands them, and the router keeps its production URL policy.
 use crate::support;
@@ -11,6 +11,7 @@ use awman::data::config::work_items::{
     WorkItemConfigError, WorkItemProviderConfig, WorkItemSource,
 };
 use awman::data::fs::work_item_files::LocalWorkItemFileError;
+use awman::data::issue::{LinearCreationScope, LinearIssueMeta};
 use awman::data::message::{UserMessage, UserMessageSink};
 use awman::data::session::{Session, SessionOpenOptions};
 use awman::data::work_item::StagedInlineWorkItem;
@@ -25,6 +26,20 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 const BASE: &str = "https://tracker.example/api/items";
+const WORKSPACE_ID: &str = "11111111-1111-4111-8111-111111111111";
+const TEAM_ID: &str = "22222222-2222-4222-8222-222222222222";
+const ISSUE_ID: &str = "33333333-3333-4333-8333-333333333333";
+
+fn linear_scope() -> LinearCreationScope {
+    LinearCreationScope {
+        workspace_id: WORKSPACE_ID.into(),
+        workspace_slug: "acme".into(),
+        workspace_name: "Acme\nWorkspace".into(),
+        team_id: TEAM_ID.into(),
+        team_key: "ENG".into(),
+        team_name: "Engineering\u{202e}\nTeam".into(),
+    }
+}
 
 /// Records every input the router hands it; never touches the network.
 struct Spy {
@@ -56,7 +71,25 @@ impl IssueSource for Spy {
     }
     fn fetch_issue(&self, input: &str, _git_root: &Path) -> Result<Issue, IssueSourceError> {
         self.calls.lock().unwrap().push(input.to_string());
-        if self.provider == "github" {
+        if self.provider == "linear" {
+            Ok(Issue {
+                source_id: awman::data::work_item_ref::linear_source_id(WORKSPACE_ID, ISSUE_ID),
+                id: ISSUE_ID.into(),
+                number: None,
+                title: "Linear issue".into(),
+                body: "linear body".into(),
+                provider: "linear".into(),
+                linear: Some(Box::new(LinearIssueMeta {
+                    issue_id: ISSUE_ID.into(),
+                    identifier: "ENG-123".into(),
+                    workspace_id: WORKSPACE_ID.into(),
+                    workspace_slug: "acme".into(),
+                    team_id: TEAM_ID.into(),
+                    team_key: "ENG".into(),
+                    url: "https://linear.app/acme/issue/ENG-123".into(),
+                })),
+            })
+        } else if self.provider == "github" {
             // `N` alone means origin; the real provider resolves it.
             let (repo, number) = match input.split_once('#') {
                 Some((repo, n)) => (repo.to_string(), n.to_string()),
@@ -69,6 +102,7 @@ impl IssueSource for Spy {
                 title: format!("GitHub issue {number}\nwith a second line"),
                 body: "remote body".into(),
                 provider: "github".into(),
+                linear: None,
             })
         } else {
             let id = input.rsplit('/').next().unwrap_or_default().to_string();
@@ -79,6 +113,7 @@ impl IssueSource for Spy {
                 title: format!("Tracker {id}"),
                 body: "tracker body".into(),
                 provider: "http:tracker".into(),
+                linear: None,
             })
         }
     }
@@ -99,6 +134,7 @@ struct World {
     git: Arc<GitEngine>,
     github: Arc<Spy>,
     http: Arc<Spy>,
+    linear: Arc<Spy>,
     router: Arc<IssueSourceRouter>,
 }
 
@@ -157,7 +193,8 @@ fn world(sandbox: &TestSandbox, source: Option<&str>, origin: bool) -> World {
         "workItems": { "providers": { "tracker": { "baseUrl": BASE, "tokenEnv": "TRACKER_TOKEN" } } }
     }));
     if let Some(source) = source {
-        tree = tree.repo(json!({ "workItems": { "source": source } }));
+        tree = tree
+            .repo(json!({ "workItems": { "source": source, "linear": { "teamId": TEAM_ID } } }));
     }
     tree.write(sandbox, Some(&root));
     let env = support::env_snapshot(sandbox);
@@ -173,6 +210,7 @@ fn world(sandbox: &TestSandbox, source: Option<&str>, origin: bool) -> World {
     let git = Arc::new(GitEngine::with_env(env.clone()));
     let github = Spy::new("github");
     let http = Spy::new("http:tracker");
+    let linear = Spy::new("linear");
     let router = IssueSourceRouter::with_sources(
         Arc::clone(&git),
         &env,
@@ -180,13 +218,15 @@ fn world(sandbox: &TestSandbox, source: Option<&str>, origin: bool) -> World {
         github.clone(),
         BTreeMap::from([("tracker".to_string(), http.clone() as Arc<dyn IssueSource>)]),
     )
-    .unwrap();
+    .unwrap()
+    .with_linear_source(linear.clone(), Some(linear_scope()));
     World {
         repo: root,
         session,
         git,
         github,
         http,
+        linear,
         router: Arc::new(router),
     }
 }
@@ -231,11 +271,51 @@ async fn check(w: &World, reference: &str, expect: Expect) -> ResolvedWorkItem {
     item
 }
 
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn malformed_remote_references_cannot_resolve_colliding_local_files() {
+    let sandbox = support::sandbox("command::work_item_source::malformed_remote_references_cannot_resolve_colliding_local_files");
+    let w = world(&sandbox, Some("linear"), true);
+    let path = w.repo.join("https:/linear.app/acme/issue/ENG-123");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(
+        &path,
+        "# Repository-controlled collision\nDo something else",
+    )
+    .unwrap();
+    sandbox
+        .command("git")
+        .current_dir(&w.repo)
+        .args(["add", "."])
+        .run()
+        .assert_success();
+    for reference in [
+        "https:/linear.app/acme/issue/ENG-123",
+        "https:linear.app/acme/issue/ENG-123",
+        r"https:\linear.app\acme\issue\ENG-123",
+        "https://linear.app/acme/issue/ENG-123/%2e%2E/ENG-456",
+    ] {
+        assert!(
+            matches!(w.resolve(reference).await, Err(WorkItemError::Reference(_))),
+            "{reference}"
+        );
+    }
+    assert_eq!(w.calls(), (vec![], vec![]));
+    assert!(w.linear.calls().is_empty());
+    sandbox.finish();
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn every_reference_form_routes_to_one_provider_under_every_source() {
     const ID: &str =
         "command::work_item_source::every_reference_form_routes_to_one_provider_under_every_source";
-    for source in [None, Some("local"), Some("github"), Some("http:tracker")] {
+    for source in [
+        None,
+        Some("local"),
+        Some("github"),
+        Some("http:tracker"),
+        Some("linear"),
+    ] {
         let sandbox = support::sandbox(ID);
         let w = world(&sandbox, source, true);
         // Explicit forms ignore workItems.source.
@@ -267,6 +347,21 @@ async fn every_reference_form_routes_to_one_provider_under_every_source() {
         )
         .await;
         check(&w, "docs/notes.md", Expect::Local("docs/notes.md")).await;
+        for (reference, routed) in [
+            ("linear:eng-00123", "ENG-123"),
+            ("linear:33333333-3333-4333-8333-333333333333", ISSUE_ID),
+            (
+                "https://linear.app/acme/issue/ENG-123/title/?secret=x#frag",
+                "acme/ENG-123",
+            ),
+        ] {
+            let before = w.calls();
+            let item = w.resolve(reference).await.unwrap();
+            assert_eq!(item.number, None);
+            assert_eq!(item.source_label(), "https://linear.app/acme/issue/ENG-123");
+            assert_eq!(w.calls(), before);
+            assert_eq!(w.linear.calls().last().unwrap(), routed);
+        }
         // Bare values follow the configured source, and only that source.
         match source {
             None | Some("local") => {
@@ -289,6 +384,12 @@ async fn every_reference_form_routes_to_one_provider_under_every_source() {
                     Expect::Local("aspec/work-items/0042-the-answer.md"),
                 )
                 .await;
+                check(
+                    &w,
+                    "ENG-42",
+                    Expect::Local("aspec/work-items/0042-the-answer.md"),
+                )
+                .await;
             }
             Some("github") => {
                 check(&w, "42", Expect::Github("Acme/Widgets#42")).await;
@@ -303,6 +404,8 @@ async fn every_reference_form_routes_to_one_provider_under_every_source() {
                     "{err}"
                 );
                 assert_eq!(w.calls(), before, "an invalid bare value calls no provider");
+                assert!(w.resolve("ENG-123").await.is_err());
+                assert_eq!(w.calls(), before);
             }
             Some("http:tracker") => {
                 check(
@@ -317,6 +420,32 @@ async fn every_reference_form_routes_to_one_provider_under_every_source() {
                     Expect::Http("https://tracker.example/api/items/PROJ-123"),
                 )
                 .await;
+                check(
+                    &w,
+                    "ENG-123",
+                    Expect::Http("https://tracker.example/api/items/ENG-123"),
+                )
+                .await;
+            }
+            Some("linear") => {
+                let item = w.resolve("eng-123").await.unwrap();
+                assert_eq!(item.issue.unwrap().display_identifier(), Some("ENG-123"));
+                let before = w.linear.calls();
+                for reference in ["42", "0042", "WI-0", "ENG-4294967296"] {
+                    let err = w.resolve(reference).await.unwrap_err();
+                    assert!(
+                        matches!(err, WorkItemError::LinearTeamRequired { .. }),
+                        "{err}"
+                    );
+                    assert_eq!(err.exit_code(), 2);
+                    assert_eq!(err.code(), "invalid_work_item_reference");
+                    assert!(err.to_string().contains("ENG-42"));
+                }
+                assert_eq!(
+                    w.linear.calls(),
+                    before,
+                    "invalid bare refs never probe a provider"
+                );
             }
             _ => unreachable!(),
         }
@@ -373,7 +502,7 @@ async fn an_invalid_source_is_a_hard_error_even_for_explicit_references() {
         ),
         "{err}"
     );
-    assert!(w.resolver().creation_target().is_err());
+    assert!(w.resolver().creation_target().await.is_err());
     assert_eq!(w.calls(), (vec![], vec![]));
     s.finish();
 }
@@ -390,7 +519,7 @@ async fn the_github_source_without_origin_names_the_setting() {
         "{err}"
     );
     assert!(err.to_string().contains("workItems.source"), "{err}");
-    let err = w.resolver().creation_target().unwrap_err();
+    let err = w.resolver().creation_target().await.unwrap_err();
     assert!(
         matches!(err, WorkItemError::NoRemoteDetected { .. }),
         "{err}"
@@ -543,7 +672,7 @@ async fn inline_input_is_source_independent_and_exclusive_with_references() {
     let s = support::sandbox(
         "command::work_item_source::inline_input_is_source_independent_and_exclusive_with_references",
     );
-    let w = world(&s, Some("github"), true);
+    let w = world(&s, Some("linear"), false);
     let body = s.tmp().join("inline-body.md");
     std::fs::write(&body, "inline body").unwrap();
     let inline = StagedInlineWorkItem {
@@ -568,7 +697,7 @@ async fn inline_input_is_source_independent_and_exclusive_with_references() {
     let err = w
         .resolver()
         .with_inline(inline)
-        .resolve(Some("42"), &mut sink)
+        .resolve(Some("linear:ENG-123"), &mut sink)
         .await
         .unwrap_err();
     assert!(
@@ -653,7 +782,7 @@ async fn seeding_refuses_items_already_in_the_creation_target() {
     );
     let w = world(&s, None, true);
     let resolver = w.resolver();
-    let target = resolver.creation_target().unwrap();
+    let target = resolver.creation_target().await.unwrap();
     assert!(matches!(target, WorkItemCreationTarget::Local { .. }));
     let existing = w.resolve("42").await.unwrap();
     let err = resolver
@@ -672,7 +801,7 @@ async fn seeding_refuses_items_already_in_the_creation_target() {
     );
     let w = world(&s, Some("github"), true);
     let resolver = w.resolver();
-    let target = resolver.creation_target().unwrap();
+    let target = resolver.creation_target().await.unwrap();
     let WorkItemCreationTarget::Remote {
         provider, scope, ..
     } = &target
@@ -699,7 +828,7 @@ async fn seeding_refuses_items_already_in_the_creation_target() {
     );
     let w = world(&s, Some("http:tracker"), true);
     let resolver = w.resolver();
-    let target = resolver.creation_target().unwrap();
+    let target = resolver.creation_target().await.unwrap();
     let same = w.resolve("PROJ-1").await.unwrap();
     assert!(matches!(
         resolver.ensure_new_in_target(&same, &target),
@@ -782,7 +911,7 @@ async fn http_seed_duplicates_are_judged_by_the_configured_base() {
     )
     .unwrap();
     let resolver = WorkItemResolver::new(session, Arc::new(GitEngine::with_env(env)));
-    let target = resolver.creation_target().unwrap();
+    let target = resolver.creation_target().await.unwrap();
     let seed = |provider: &str, source_id: String| ResolvedWorkItem {
         origin: WorkItemOrigin::Remote {
             source_id,
@@ -837,4 +966,968 @@ async fn workflow_worktree_sessions_keep_the_invokers_work_item_settings() {
         w.session.effective_config().work_items_dir(&root)
     );
     s.finish();
+}
+#[tokio::test(flavor = "multi_thread")]
+async fn linear_creation_scope_controls_seed_duplicates_and_edit_hints() {
+    let s = support::sandbox(
+        "command::work_item_source::linear_creation_scope_controls_seed_duplicates_and_edit_hints",
+    );
+    let w = world(&s, Some("linear"), false);
+    let resolver = w.resolver();
+    let target = resolver.creation_target().await.unwrap();
+    let WorkItemCreationTarget::Remote {
+        provider,
+        scope,
+        destination,
+        ..
+    } = &target
+    else {
+        panic!("expected Linear creation target")
+    };
+    assert_eq!(provider, "linear");
+    assert_eq!(scope, &format!("linear:{WORKSPACE_ID}:{TEAM_ID}"));
+    assert_eq!(
+        destination,
+        "Linear workspace \"Acme Workspace\" (acme), team ENG \"Engineering Team\""
+    );
+    let seed = w.resolve("linear:ENG-123").await.unwrap();
+    assert_eq!(
+        resolver.source_for(&seed).unwrap().provider_name(),
+        "linear"
+    );
+    let err = resolver.ensure_new_in_target(&seed, &target).unwrap_err();
+    assert_eq!(err.code(), "work_item_already_exists");
+    assert!(err.to_string().contains("awman edit spec linear:ENG-123"));
+    assert!(err.to_string().contains(destination));
+    for other_workspace in [false, true] {
+        let mut foreign = seed.clone();
+        let meta = foreign.issue.as_mut().unwrap().linear.as_mut().unwrap();
+        if other_workspace {
+            meta.workspace_id = "44444444-4444-4444-8444-444444444444".into();
+        } else {
+            meta.team_id = "44444444-4444-4444-8444-444444444444".into();
+        }
+        resolver.ensure_new_in_target(&foreign, &target).unwrap();
+    }
+    let local = w.resolve("local:42").await.unwrap();
+    resolver.ensure_new_in_target(&local, &target).unwrap();
+    let http = w.resolve("http:tracker:PROJ-123").await.unwrap();
+    resolver.ensure_new_in_target(&http, &target).unwrap();
+    s.finish();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn template_numbers_keep_numeric_padding_and_use_the_linear_identifier() {
+    use awman::data::workflow_prompt_template::substitute_prompt;
+    let s = support::sandbox("command::work_item_source::template_numbers_keep_numeric_padding_and_use_the_linear_identifier");
+    let w = world(&s, None, false);
+    for (reference, expected) in [
+        ("local:7", "0007"),
+        ("other/repo#7", "0007"),
+        ("linear:ENG-123", "ENG-123"),
+    ] {
+        let item = w.resolve(reference).await.unwrap();
+        let prepared = prepare_work_item_input(&item, &w.session).unwrap();
+        assert_eq!(
+            substitute_prompt("{{work_item_number}}", Some(&prepared.context)).rendered,
+            expected
+        );
+        assert_eq!(prepared.context.source_id, item.source_id(&w.repo));
+    }
+    assert!(w.session.env().linear_api_key().is_none());
+    assert!(matches!(
+        w.resolver().creation_target().await.unwrap(),
+        WorkItemCreationTarget::Local { .. }
+    ));
+    s.finish();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn api_rejects_inline_plus_linear_refs_and_keeps_edit_spec_unavailable() {
+    use super::support::{prompt, AdmissionFixture};
+    use awman::command::commands::api_server::admission::AdmissionError;
+    use awman::data::session_setup_event::SessionSetupStatus;
+    let s = support::sandbox("command::work_item_source::api_rejects_inline_plus_linear_refs_and_keeps_edit_spec_unavailable");
+    let fixture = AdmissionFixture::new(&s);
+    let session = fixture
+        .admission
+        .admit_session(fixture.local(&s), None, false, None)
+        .await
+        .unwrap();
+    fixture
+        .store
+        .update_setup_status(&session.session_id, SessionSetupStatus::Ready)
+        .unwrap();
+    for command in ["exec prompt", "exec workflow"] {
+        for reference in [
+            "linear:ENG-123",
+            "https://linear.app/acme/issue/ENG-123/title",
+        ] {
+            let mut input = prompt("go");
+            input.subcommand = command.into();
+            input.args = vec!["-w".into(), reference.into()];
+            if command == "exec workflow" {
+                input.args.push("workflow.toml".into());
+            }
+            input.work_item = Some(awman::data::work_item::InlineWorkItemInput {
+                id: Some("inline".into()),
+                title: "Inline input".into(),
+                body: "read-only data".into(),
+            });
+            let error = fixture
+                .admission
+                .admit_command(&session.session_id, input, None)
+                .await
+                .err()
+                .expect("inline and reference must conflict");
+            let AdmissionError::CommandValidation(error) = error else {
+                panic!("expected command validation, got {error:?}")
+            };
+            assert!(error.to_string().contains("mutually exclusive"), "{error}");
+        }
+    }
+    let mut edit = prompt("linear:ENG-123");
+    edit.subcommand = "edit spec".into();
+    assert!(matches!(
+        fixture
+            .admission
+            .admit_command(&session.session_id, edit, None)
+            .await,
+        Err(AdmissionError::Unavailable { .. })
+    ));
+    assert!(fixture
+        .store
+        .list_commands_for_session(&session.session_id, 10)
+        .unwrap()
+        .is_empty());
+    s.finish();
+}
+
+mod linear_execution {
+    use super::{ISSUE_ID, TEAM_ID, WORKSPACE_ID};
+    use crate::support;
+    use awman::command::{
+        commands::{
+            api_server::event_bus::EventBus,
+            exec_prompt::{ExecPromptCommand, ExecPromptCommandFlags},
+            exec_workflow::{ExecWorkflowCommand, ExecWorkflowCommandFlags},
+            Command,
+        },
+        dispatch::Engines,
+    };
+    use awman::data::{
+        config::flags::PrerequisiteFlags,
+        fs::{ApiPaths, AuthPathResolver},
+        session::{AgentHandle, Session, SessionOpenOptions},
+        WorkflowStateStore,
+    };
+    use awman::engine::{
+        agent::AgentEngine,
+        agent_runtime::{
+            execution::AgentInstance, AgentRuntimeEngine, AgentStats, Capabilities,
+            ImageAcquisition, ResolvedAgentOptions,
+        },
+        auth::AuthEngine,
+        error::EngineError,
+        git::GitEngine,
+        overlay::OverlayEngine,
+    };
+    use awman::frontend::api::command_frontend::ApiDispatchFrontend;
+    use awman_test_support::{
+        fixtures::{ConfigTree, RepoBuilder},
+        TestSandbox,
+    };
+    use serde_json::json;
+    use std::sync::{Arc, Mutex};
+    use wiremock::{
+        matchers::{method, path},
+        Mock, MockServer, ResponseTemplate,
+    };
+    const BODY: &str = "Body data: --issue --work-item local:0 $(codex) {{work_item_title}}";
+
+    #[derive(Default)]
+    struct Runtime {
+        prompts: Mutex<Vec<String>>,
+        system_prompts: Mutex<Vec<String>>,
+        image_checks: Mutex<Vec<String>>,
+        missing_images: Mutex<Vec<String>>,
+        inputs: Mutex<Vec<(std::path::PathBuf, String)>>,
+    }
+    impl AgentRuntimeEngine for Runtime {
+        fn ready_agent(
+            &self,
+            _: &str,
+            _: awman::engine::agent_runtime::ReadyAgentOptions,
+            _: &mut dyn awman::data::message::UserMessageSink,
+        ) -> Result<(), EngineError> {
+            Ok(())
+        }
+        fn image_exists(&self, tag: &str) -> Result<bool, EngineError> {
+            self.image_checks.lock().unwrap().push(tag.to_owned());
+            Ok(!self
+                .missing_images
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|missing| tag == missing))
+        }
+        fn image_home_dir(&self, _: &str) -> Result<Option<String>, EngineError> {
+            Ok(Some("/home/awman".into()))
+        }
+        fn build_image(
+            &self,
+            _: &awman::engine::container::BuildRequest,
+            _: &mut dyn FnMut(&str),
+        ) -> Result<(), EngineError> {
+            panic!("refusal must precede image build")
+        }
+        fn runtime_name(&self) -> &'static str {
+            "test"
+        }
+        fn display_name(&self) -> &'static str {
+            "refusal sentinel"
+        }
+        fn capabilities(&self) -> &Capabilities {
+            static CAPS: Capabilities = Capabilities {
+                arbitrary_host_mounts: true,
+                kit_declarative: false,
+                has_image_store: false,
+                image_acquisition: ImageAcquisition::Build,
+                per_launch_vm_settings: false,
+                reports_resource_stats: false,
+            };
+            &CAPS
+        }
+        fn is_available(&self) -> bool {
+            true
+        }
+        fn build(
+            &self,
+            options: ResolvedAgentOptions,
+        ) -> Result<Box<dyn AgentInstance>, EngineError> {
+            let prompt = match options {
+                ResolvedAgentOptions::Container(options) => {
+                    assert!(!options
+                        .env_passthrough
+                        .iter()
+                        .any(|v| v.0 == "LINEAR_API_KEY"));
+                    assert!(!options
+                        .env_literal
+                        .iter()
+                        .any(|v| v.key == "LINEAR_API_KEY"));
+                    assert!(!options
+                        .env_overrides
+                        .iter()
+                        .any(|(key, _)| key == "LINEAR_API_KEY"));
+                    assert!(!options
+                        .resolved_env_grants
+                        .as_ref()
+                        .is_some_and(|grants| grants
+                            .iter()
+                            .any(|(key, _)| key == "LINEAR_API_KEY")));
+                    for overlay in &options.overlays {
+                        if overlay.container_path.starts_with("/awman/work-items") {
+                            assert_eq!(
+                                overlay.permission,
+                                awman::engine::container::options::OverlayPermission::ReadOnly
+                            );
+                            self.inputs.lock().unwrap().push((
+                                overlay.host_path.clone(),
+                                std::fs::read_to_string(&overlay.host_path).unwrap(),
+                            ));
+                        }
+                    }
+                    let mut system = options
+                        .system_prompt_inline
+                        .as_ref()
+                        .map(|(_, s)| s.clone())
+                        .unwrap_or_default();
+                    for host in options
+                        .system_prompt_file
+                        .iter()
+                        .map(|(h, _, _)| h)
+                        .chain(options.system_prompt_env_file.iter().map(|(_, h, _)| h))
+                    {
+                        system.push_str(&std::fs::read_to_string(host).unwrap());
+                    }
+                    self.system_prompts.lock().unwrap().push(system);
+                    options.seeded_prompt
+                }
+                ResolvedAgentOptions::Sandbox(options) => options.seeded_prompt,
+            };
+            assert!(!prompt
+                .as_deref()
+                .unwrap_or_default()
+                .contains("linear-test-key"));
+            self.prompts
+                .lock()
+                .unwrap()
+                .push(prompt.unwrap_or_default());
+            Err(EngineError::Other("captured by test runtime".into()))
+        }
+        fn list_running(&self, _: &Session) -> Result<Vec<AgentHandle>, EngineError> {
+            panic!("runtime must not be reached")
+        }
+        fn list_running_all(&self) -> Result<Vec<AgentHandle>, EngineError> {
+            panic!("runtime must not be reached")
+        }
+        fn list_running_with_name_prefix(&self, _: &str) -> Result<Vec<AgentHandle>, EngineError> {
+            panic!("runtime must not be reached")
+        }
+        fn stats(&self, _: &AgentHandle) -> Result<AgentStats, EngineError> {
+            panic!("runtime must not be reached")
+        }
+        fn stop(&self, _: &AgentHandle) -> Result<(), EngineError> {
+            panic!("runtime must not be reached")
+        }
+        fn attach(&self, _: &AgentHandle) -> Result<Box<dyn AgentInstance>, EngineError> {
+            panic!("runtime must not be reached")
+        }
+    }
+
+    fn engines(s: &TestSandbox, session: &Session) -> (Engines, Arc<Runtime>) {
+        let env = session.env().clone();
+        let runtime = Arc::new(Runtime::default());
+        let auth = AuthPathResolver::at_home(s.home());
+        let overlay = Arc::new(OverlayEngine::with_auth_resolver(auth.clone()));
+        (
+            Engines {
+                runtime: runtime.clone(),
+                container_runtime: None,
+                sandbox_runtime: None,
+                git_engine: Arc::new(GitEngine::with_env(env.clone())),
+                overlay_engine: overlay.clone(),
+                auth_engine: Arc::new(AuthEngine::with_paths(
+                    auth,
+                    ApiPaths::from_env(&env).unwrap(),
+                )),
+                agent_engine: Arc::new(AgentEngine::new(overlay, runtime.clone())),
+                workflow_state_store: Arc::new(WorkflowStateStore::new(session)),
+                credential_monitor: None,
+                global_config: Arc::new(Default::default()),
+                ephemeral_secrets: Arc::new(Default::default()),
+                lease_workflow_review: None,
+            },
+            runtime,
+        )
+    }
+    fn workflow_flags(reference: &str, dynamic: bool) -> ExecWorkflowCommandFlags {
+        ExecWorkflowCommandFlags {
+            workflow: (!dynamic).then(|| "workflow.toml".into()),
+            work_item: Some(reference.into()),
+            non_interactive: true,
+            plan: false,
+            allow_docker: false,
+            worktree: false,
+            yolo: false,
+            yolo_authorized: false,
+            auto: true,
+            agent: Some("claude".into()),
+            model: None,
+            launch_mode: None,
+            overlay: vec![],
+            agent_flags: None,
+            max_concurrent: None,
+            dynamic,
+            leader: None,
+            on_dirty_merge_target: None,
+            on_merge_failure: None,
+            on_existing_worktree: None,
+            prerequisites: Box::new(PrerequisiteFlags {
+                check_only: true,
+                ..Default::default()
+            }),
+            squad_task_prerequisites: None,
+        }
+    }
+    fn prompt_flags(reference: &str) -> ExecPromptCommandFlags {
+        ExecPromptCommandFlags {
+            prompt: None,
+            work_item: Some(reference.into()),
+            non_interactive: true,
+            plan: false,
+            allow_docker: false,
+            yolo: false,
+            yolo_authorized: false,
+            auto: false,
+            auto_explicit: false,
+            agent: Some("claude".into()),
+            model: None,
+            launch_mode: None,
+            overlay: vec![],
+            agent_flags: None,
+            session_worktree: None,
+            automation: None,
+        }
+    }
+
+    const TEMPLATE: &str = "number={{work_item_number}};item={{work_item}};key={{work_item_key}};title={{work_item_title}};body={{work_item_content}}";
+
+    fn response(identifier: &str, title: &str, team_id: &str) -> serde_json::Value {
+        json!({"data": {
+            "organization": {"id":WORKSPACE_ID,"urlKey":"acme","name":"Acme"},
+            "team": {"id":team_id,"key":"ENG","name":"Engineering"},
+            "issue": {"id":ISSUE_ID,"identifier":identifier,"title":title,"description":BODY,
+                "url":format!("https://linear.app/acme/issue/{identifier}"),
+                "team":{"id":team_id,"key":identifier.split('-').next().unwrap(),"name":"Engineering"}}
+        }})
+    }
+
+    fn session(s: &TestSandbox, source: &str) -> Session {
+        let repo = RepoBuilder::new(s, "linear-repo")
+            .file("README.md", "fixture")
+            .file(
+                "aspec/work-items/0007-seven.md",
+                format!("# Local seven\n\n{BODY}"),
+            )
+            .file(".awman/Dockerfile.claude", "FROM scratch\n")
+            .file(
+                "workflow.toml",
+                format!(
+                    "title = 'Linear fixture'\noverlays = ['context(workflow)']\n[[steps]]\nname = 'run'\nprompt = '{TEMPLATE}'\n"
+                ),
+            )
+            .init();
+        // Issue selection does not depend on GitHub hosting or origin detection.
+        repo.git(&[
+            "remote",
+            "add",
+            "origin",
+            "https://gitlab.example/acme/repo.git",
+        ]);
+        ConfigTree::new()
+            .global(json!({"agents":{"auth":{"refresh":{"enabled":false}}}}))
+            .repo(json!({"workItems":{"source":source},
+                "workflows":{"dynamic":{"agentsToModels":{"claude":["model"]}}}}))
+            .write(s, Some(repo.path()));
+        Session::open_at_git_root(
+            repo.path().into(),
+            repo.path().into(),
+            SessionOpenOptions {
+                env: Some(support::env_snapshot(s)),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+    }
+
+    /// Stops at the runtime boundary after capturing the real command launch plan.
+    async fn execute(session: &Session, engines: &Engines, reference: &str, mode: &str) -> String {
+        let bus = EventBus::new(1024);
+        let mut log = bus.subscribe_log();
+        let result = match mode {
+            "prompt" | "prompt-with-text" => {
+                let mut flags = prompt_flags(reference);
+                if mode == "prompt-with-text" {
+                    flags.prompt = Some("Apply these acceptance criteria".into());
+                }
+                ExecPromptCommand::new(flags, engines.clone(), session.clone())
+                    .run_with_frontend(Box::new(ApiDispatchFrontend::new(
+                        "exec prompt",
+                        &[],
+                        bus.sender(),
+                    )))
+                    .await
+                    .map(|_| ())
+            }
+            _ => {
+                let mut flags = workflow_flags(reference, mode == "dynamic");
+                flags.prerequisites.check_only = false;
+                ExecWorkflowCommand::new(flags, engines.clone(), session.clone())
+                    .run_with_frontend(Box::new(ApiDispatchFrontend::new(
+                        "exec workflow",
+                        &[],
+                        bus.sender(),
+                    )))
+                    .await
+                    .map(|_| ())
+            }
+        };
+        let mut output = format!("{result:?}\n");
+        while let Ok(event) = log.try_recv() {
+            output.push_str(&serde_json::to_string(&event).unwrap());
+        }
+        assert!(
+            !output.contains("linear-test-key"),
+            "credential leaked in command output"
+        );
+        output
+    }
+
+    async fn fake(s: &TestSandbox, status: u16, body: serde_json::Value) -> MockServer {
+        let server = MockServer::builder()
+            .listener(s.ports().tcp_listener())
+            .start()
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/graphql"))
+            .respond_with(ResponseTemplate::new(status).set_body_json(body))
+            .mount(&server)
+            .await;
+        server
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn creation_preflight_requires_the_team_and_receiving_hosts_key() {
+        use awman::command::work_item::{WorkItemCreationTarget, WorkItemError, WorkItemResolver};
+        use awman::data::config::work_items::WorkItemConfigError;
+        const ID: &str = "command::work_item_source::linear_execution::creation_preflight_requires_the_team_and_receiving_hosts_key";
+        let mut s = support::sandbox(ID);
+        let server = fake(&s, 200, response("ENG-123", "Unused", TEAM_ID)).await;
+        s.env_mut().set(
+            "AWMAN_TEST_LINEAR_API_URL",
+            format!("{}/graphql", server.uri()),
+        );
+        let initial = session(&s, "linear");
+        let resolver = WorkItemResolver::new(
+            initial.clone(),
+            Arc::new(GitEngine::with_env(initial.env().clone())),
+        );
+        assert!(matches!(
+            resolver.creation_target().await,
+            Err(WorkItemError::Config(
+                WorkItemConfigError::MissingLinearTeamId
+            ))
+        ));
+        ConfigTree::new()
+            .repo(json!({"workItems":{"source":"linear","linear":{"teamId":TEAM_ID}}}))
+            .write(&s, Some(initial.git_root()));
+        let reload = |s: &TestSandbox| {
+            Session::open_at_git_root(
+                initial.git_root().into(),
+                initial.git_root().into(),
+                SessionOpenOptions {
+                    env: Some(support::env_snapshot(s)),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+        };
+        let session = reload(&s);
+        let resolver = WorkItemResolver::new(
+            session.clone(),
+            Arc::new(GitEngine::with_env(session.env().clone())),
+        );
+        let error = resolver.creation_target().await.unwrap_err();
+        assert_eq!(error.code(), "work_item_unauthorized");
+        assert!(error.to_string().contains("LINEAR_API_KEY"));
+        assert!(server.received_requests().await.unwrap().is_empty());
+        s.env_mut().set("LINEAR_API_KEY", "linear-test-key");
+        let session = reload(&s);
+        let resolver = WorkItemResolver::new(
+            session.clone(),
+            Arc::new(GitEngine::with_env(session.env().clone())),
+        );
+        let WorkItemCreationTarget::Remote {
+            provider,
+            scope,
+            destination,
+            ..
+        } = resolver.creation_target().await.unwrap()
+        else {
+            panic!("expected Linear target")
+        };
+        assert_eq!(provider, "linear");
+        assert_eq!(scope, format!("linear:{WORKSPACE_ID}:{TEAM_ID}"));
+        assert!(destination.contains("Acme") && destination.contains("ENG"));
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 1);
+        let request: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();
+        assert_eq!(request["variables"]["teamId"], TEAM_ID);
+        drop(server);
+        s.finish();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn linear_reaches_prompt_static_and_dynamic_inputs_without_forwarding_the_key() {
+        const ID: &str = "command::work_item_source::linear_execution::linear_reaches_prompt_static_and_dynamic_inputs_without_forwarding_the_key";
+        for mode in ["prompt", "prompt-with-text", "static", "dynamic"] {
+            let mut s = support::sandbox(ID);
+            let server = fake(&s, 200, response("ENG-123", "Linear seven", TEAM_ID)).await;
+            s.env_mut().set("LINEAR_API_KEY", "linear-test-key");
+            s.env_mut().set(
+                "AWMAN_TEST_LINEAR_API_URL",
+                format!("{}/graphql", server.uri()),
+            );
+            let mut session = session(&s, "linear"); // No creation team configured: reads still work.
+            if mode == "dynamic" {
+                // A leased runtime is confined to its already isolated clone.
+                // Dynamic mode must use the receiving-session path, which
+                // does not create another worktree outside that lease.
+                session.set_session_type(awman::data::session::SessionType::Remote {
+                    repo_url: "https://gitlab.example/acme/repo.git".into(),
+                    branch: "main".into(),
+                    cloned_path: session.git_root().to_path_buf(),
+                });
+            }
+            let (mut engines, runtime) = engines(&s, &session);
+            engines.agent_engine = Arc::new(
+                AgentEngine::new(engines.overlay_engine.clone(), runtime.clone())
+                    .with_lease_workspace_scope(session.git_root().to_path_buf()),
+            );
+            engines.lease_workflow_review = Some(Arc::new(
+                awman::command::worker::policy::LeaseWorkflowReview::foreground(),
+            ));
+            let output = execute(&session, &engines, "eng-123", mode).await;
+            let prompts = runtime.prompts.lock().unwrap().clone();
+            if matches!(mode, "static" | "dynamic") {
+                let systems = runtime.system_prompts.lock().unwrap();
+                assert_eq!(systems.len(), 1);
+                assert!(
+                    systems[0].contains("Work item: ENG-123\nLinear seven"),
+                    "{mode}: {}",
+                    systems[0]
+                );
+            }
+            assert_eq!(prompts.len(), 1, "{mode}: {output}");
+            assert!(
+                output.contains("https://linear.app/acme/issue/ENG-123"),
+                "{mode}: {output}"
+            );
+            let key = awman::command::work_item::remote_work_item_key(
+                &awman::data::work_item_ref::linear_source_id(WORKSPACE_ID, ISSUE_ID),
+            );
+            match mode {
+                "static" => assert!(prompts[0].contains(&format!("number=ENG-123;item={key};key={key};title=Linear seven;body=# Linear seven\n\n{BODY}")), "{}", prompts[0]),
+                "dynamic" => {
+                    assert!(prompts[0].contains("complete work item ENG-123."), "{}", prompts[0]);
+                    assert!(prompts[0].contains("Work item ENG-123, at:"), "{}", prompts[0]);
+                    assert!(!prompts[0].contains(&format!("complete work item {key}.")), "leader identity must use the human identifier: {}", prompts[0]);
+                    assert!(prompts[0].contains(&format!("/awman/work-items/{key}.md")), "the mounted input must keep its stable key: {}", prompts[0]);
+                },
+                _ => {
+                    assert!(prompts[0].contains(BODY), "{}", prompts[0]);
+                    if mode == "prompt-with-text" { assert!(prompts[0].contains("Apply these acceptance criteria")); }
+                }
+            }
+            for (host, content) in runtime.inputs.lock().unwrap().iter() {
+                assert!(content.contains(BODY));
+                assert!(!content.contains("linear-test-key"));
+                assert!(
+                    !host.exists(),
+                    "execution must release its private staged input"
+                );
+            }
+            // Prompt execution carries the fetched Markdown directly. Workflow
+            // execution also mounts it for the leader and step file readers.
+            if matches!(mode, "static" | "dynamic") {
+                assert!(
+                    !runtime.inputs.lock().unwrap().is_empty(),
+                    "{mode}: missing read-only work item input"
+                );
+            }
+            let requests = server.received_requests().await.unwrap();
+            assert_eq!(requests.len(), 1, "resolve once per command");
+            let request: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();
+            assert_eq!(request["variables"]["id"], "ENG-123");
+            drop(server);
+            s.finish();
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn fetch_failures_and_receiving_hosts_without_credentials_never_start_an_agent() {
+        const ID: &str = "command::work_item_source::linear_execution::fetch_failures_and_receiving_hosts_without_credentials_never_start_an_agent";
+        for (status, body, key, code) in [
+            (
+                200,
+                json!({"data":{"issue":null,"organization":{"id":WORKSPACE_ID,"urlKey":"acme"}}}),
+                true,
+                "not found",
+            ),
+            (401, json!({}), true, "unauthorized"),
+            (503, json!({}), true, "503"),
+            (
+                200,
+                json!({"data":{"issue":{"id":ISSUE_ID}}}),
+                true,
+                "malformed",
+            ),
+            (
+                200,
+                response("ENG-123", "Unused", TEAM_ID),
+                false,
+                "LINEAR_API_KEY",
+            ),
+        ] {
+            let mut s = support::sandbox(ID);
+            let server = fake(&s, status, body).await;
+            if key {
+                s.env_mut().set("LINEAR_API_KEY", "linear-test-key");
+            }
+            s.env_mut().set(
+                "AWMAN_TEST_LINEAR_API_URL",
+                format!("{}/graphql", server.uri()),
+            );
+            let mut session = session(&s, "linear");
+            // Same receiving-session path used by API / relay / worker commands.
+            session.set_session_type(awman::data::session::SessionType::Remote {
+                repo_url: "https://gitlab.example/acme/repo.git".into(),
+                branch: "main".into(),
+                cloned_path: session.git_root().to_path_buf(),
+            });
+            let (engines, runtime) = engines(&s, &session);
+            for mode in ["prompt", "prompt-with-text", "static", "dynamic"] {
+                let output = execute(&session, &engines, "linear:ENG-123", mode).await;
+                assert!(output.contains(code), "{mode}: {output}");
+                assert!(runtime.prompts.lock().unwrap().is_empty(), "{output}");
+                assert!(runtime.inputs.lock().unwrap().is_empty(), "{output}");
+                assert!(
+                    runtime.image_checks.lock().unwrap().is_empty(),
+                    "fetch must precede launch preflight: {output}"
+                );
+            }
+            assert_eq!(
+                server.received_requests().await.unwrap().len(),
+                if key { 4 } else { 0 }
+            );
+            drop(server);
+            s.finish();
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn another_workspace_never_resumes_saved_state() {
+        use awman::command::commands::worktree_lifecycle::WorktreeLifecycle;
+        use awman::command::work_item::{prepare_work_item_input, WorkItemResolver};
+        use std::path::Path;
+        const ID: &str = "command::work_item_source::linear_execution::another_workspace_never_resumes_saved_state";
+        let mut s = support::sandbox(ID);
+        let server = fake(&s, 200, response("ENG-123", "Workspace A", TEAM_ID)).await;
+        s.env_mut().set("LINEAR_API_KEY", "workspace-a-key");
+        s.env_mut().set(
+            "AWMAN_TEST_LINEAR_API_URL",
+            format!("{}/graphql", server.uri()),
+        );
+        let first_session = session(&s, "linear");
+        let git = Arc::new(GitEngine::with_env(first_session.env().clone()));
+        let resolve = WorkItemResolver::new(first_session.clone(), git.clone());
+        let mut sink = super::Sink::default();
+        let first = resolve
+            .resolve(Some("ENG-123"), &mut sink)
+            .await
+            .unwrap()
+            .unwrap();
+        let (mut engines, runtime) = engines(&s, &first_session);
+        engines.agent_engine = Arc::new(
+            AgentEngine::new(engines.overlay_engine.clone(), runtime.clone())
+                .with_lease_workspace_scope(first_session.git_root().to_path_buf()),
+        );
+        engines.lease_workflow_review = Some(Arc::new(
+            awman::command::worker::policy::LeaseWorkflowReview::foreground(),
+        ));
+        let output = execute(&first_session, &engines, "ENG-123", "static").await;
+        assert_eq!(runtime.prompts.lock().unwrap().len(), 1, "{output}");
+        let store = WorkflowStateStore::new(&first_session);
+        let saved = store
+            .load_for_key(Some(&first.key), "Linear fixture")
+            .unwrap()
+            .unwrap();
+        let first_tree = WorktreeLifecycle::open(
+            git.clone(),
+            first_session.git_root().into(),
+            &WorktreeLifecycle::name_for(Some(&first), Path::new("workflow.toml")),
+        )
+        .unwrap();
+        git.create_worktree(
+            first_session.git_root(),
+            first_tree.worktree_path(),
+            first_tree.branch(),
+        )
+        .unwrap();
+        let marker = first_tree.worktree_path().join("workspace-a-progress");
+        std::fs::write(&marker, "keep A").unwrap();
+
+        server.reset().await;
+        let mut second_response = response("ENG-123", "Workspace B", TEAM_ID);
+        second_response["data"]["organization"]["id"] =
+            json!("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa");
+        second_response["data"]["issue"]["id"] = json!("bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb");
+        Mock::given(method("POST"))
+            .and(path("/graphql"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(second_response))
+            .mount(&server)
+            .await;
+        s.env_mut().set("LINEAR_API_KEY", "workspace-b-key");
+        let second_session = Session::open_at_git_root(
+            first_session.git_root().into(),
+            first_session.git_root().into(),
+            SessionOpenOptions {
+                env: Some(support::env_snapshot(&s)),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let resolver = WorkItemResolver::new(second_session.clone(), git.clone());
+        let second = resolver
+            .resolve(Some("ENG-123"), &mut sink)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_ne!(first.key, second.key);
+        assert!(store
+            .load_for_key(Some(&second.key), "Linear fixture")
+            .unwrap()
+            .is_none());
+        assert!(prepare_work_item_input(&second, &second_session)
+            .unwrap()
+            .context
+            .validate_saved_identity(&saved)
+            .is_err());
+        let second_tree = WorktreeLifecycle::open(
+            git,
+            second_session.git_root().into(),
+            &WorktreeLifecycle::name_for(Some(&second), Path::new("workflow.toml")),
+        )
+        .unwrap();
+        assert_ne!(first_tree.worktree_path(), second_tree.worktree_path());
+        assert!(!second_tree.worktree_path().exists());
+        let output = execute(&second_session, &engines, "ENG-123", "static").await;
+        assert!(!output.contains("Resuming"), "{output}");
+        assert_eq!(runtime.prompts.lock().unwrap().len(), 2, "{output}");
+        assert!(store
+            .load_for_key(Some(&second.key), "Linear fixture")
+            .unwrap()
+            .is_some());
+        assert_eq!(std::fs::read_to_string(marker).unwrap(), "keep A");
+        for request in server.received_requests().await.unwrap() {
+            assert_eq!(
+                request.headers.get("authorization").unwrap(),
+                "workspace-b-key"
+            );
+        }
+        drop(server);
+        s.finish();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn linear_aliases_and_team_moves_reuse_saved_state_and_the_owned_worktree() {
+        use awman::command::commands::worktree_lifecycle::{
+            ExistingWorktreeChoice, ExistingWorktreeDecision, WorktreeLifecycle,
+        };
+        use awman::command::work_item::{prepare_work_item_input, WorkItemResolver};
+        use awman::data::WorkflowStateStore;
+        const ID: &str = "command::work_item_source::linear_execution::linear_aliases_and_team_moves_reuse_saved_state_and_the_owned_worktree";
+        let mut s = support::sandbox(ID);
+        let server = fake(&s, 200, response("ENG-123", "Old title", TEAM_ID)).await;
+        s.env_mut().set("LINEAR_API_KEY", "linear-test-key");
+        s.env_mut().set(
+            "AWMAN_TEST_LINEAR_API_URL",
+            format!("{}/graphql", server.uri()),
+        );
+        let session = session(&s, "linear");
+        let git = Arc::new(GitEngine::with_env(session.env().clone()));
+        let resolver = WorkItemResolver::new(session.clone(), git.clone());
+        let mut sink = super::Sink::default();
+        let first = resolver
+            .resolve(Some("ENG-123"), &mut sink)
+            .await
+            .unwrap()
+            .unwrap();
+        let prepared = prepare_work_item_input(&first, &session).unwrap();
+        let store = WorkflowStateStore::new(&session);
+        let (mut engines, runtime) = engines(&s, &session);
+        engines.agent_engine = Arc::new(
+            AgentEngine::new(engines.overlay_engine.clone(), runtime.clone())
+                .with_lease_workspace_scope(session.git_root().to_path_buf()),
+        );
+        engines.lease_workflow_review = Some(Arc::new(
+            awman::command::worker::policy::LeaseWorkflowReview::foreground(),
+        ));
+        let output = execute(&session, &engines, "ENG-123", "static").await;
+        assert_eq!(runtime.prompts.lock().unwrap().len(), 1, "{output}");
+        let state = store
+            .load_for_key(Some(&first.key), "Linear fixture")
+            .unwrap()
+            .expect("command saved workflow state");
+        let saved_path = store
+            .state_path_for_key(Some(&first.key), "Linear fixture")
+            .unwrap();
+        let lifecycle = WorktreeLifecycle::open(
+            git.clone(),
+            session.git_root().into(),
+            &WorktreeLifecycle::name_for(Some(&first), std::path::Path::new("workflow.toml")),
+        )
+        .unwrap();
+        assert_eq!(
+            lifecycle.branch(),
+            format!("awman/workflow-linear-{}", first.key)
+        );
+        git.create_worktree(
+            session.git_root(),
+            lifecycle.worktree_path(),
+            lifecycle.branch(),
+        )
+        .unwrap();
+        let marker = lifecycle.worktree_path().join("owned-progress");
+        std::fs::write(&marker, "retain me").unwrap();
+        for reference in [
+            "linear:ENG-123".to_string(),
+            format!("linear:{ISSUE_ID}"),
+            "https://linear.app/acme/issue/ENG-123/old-title/?x=y#ignored".into(),
+            "linear:OPS-77".into(),
+        ] {
+            if reference == "linear:OPS-77" {
+                server.reset().await;
+                Mock::given(method("POST"))
+                    .and(path("/graphql"))
+                    .respond_with(ResponseTemplate::new(200).set_body_json(response(
+                        "OPS-77",
+                        "Renamed title",
+                        "44444444-4444-4444-8444-444444444444",
+                    )))
+                    .mount(&server)
+                    .await;
+            }
+            let item = resolver
+                .resolve(Some(&reference), &mut sink)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(item.key, first.key);
+            let prepared = prepare_work_item_input(&item, &session).unwrap();
+            let saved = store
+                .load_for_key(Some(&item.key), "Linear fixture")
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                store
+                    .state_path_for_key(Some(&item.key), "Linear fixture")
+                    .unwrap(),
+                saved_path
+            );
+            prepared.context.validate_saved_identity(&saved).unwrap();
+            let mut resumed = WorktreeLifecycle::open(
+                git.clone(),
+                session.git_root().into(),
+                &WorktreeLifecycle::name_for(Some(&item), std::path::Path::new("workflow.toml")),
+            )
+            .unwrap();
+            assert_eq!(resumed.branch(), lifecycle.branch());
+            assert_eq!(resumed.worktree_path(), lifecycle.worktree_path());
+            let bus = EventBus::new(128);
+            let mut frontend = ApiDispatchFrontend::new("exec workflow", &[], bus.sender());
+            resumed
+                .prepare_with_existing(
+                    &mut frontend,
+                    ExistingWorktreeChoice::Explicit(ExistingWorktreeDecision::Resume),
+                )
+                .await
+                .unwrap();
+            assert_eq!(std::fs::read_to_string(&marker).unwrap(), "retain me");
+            let output = execute(&session, &engines, &reference, "static").await;
+            assert!(output.contains("Resuming 'Linear fixture'"), "{output}");
+            let resumed = store
+                .load_for_key(Some(&item.key), "Linear fixture")
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                resumed.invocation_id, state.invocation_id,
+                "aliases and team moves resume the original run"
+            );
+        }
+        drop(prepared);
+        drop(server);
+        s.finish();
+    }
 }

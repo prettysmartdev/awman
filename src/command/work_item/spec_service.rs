@@ -159,7 +159,7 @@ pub async fn resolve_spec_edit_target(
                 .issue
                 .clone()
                 .ok_or_else(|| report(frontend, label, WorkItemError::InlineNotEditable))?;
-            let url = crate::data::issue::display_url(&issue.source_id);
+            let url = issue.display_source();
             Ok(SpecEditTarget::Remote {
                 item,
                 issue,
@@ -230,6 +230,7 @@ pub(crate) async fn create_new_spec(
     let resolver = WorkItemResolver::new(session.clone(), Arc::clone(&engines.git_engine));
     let target = resolver
         .creation_target()
+        .await
         .map_err(|e| report(frontend, LABEL, e))?;
     let seed: Option<ResolvedWorkItem> = match resolver
         .resolve(flags.work_item.as_deref(), &mut *frontend)
@@ -396,12 +397,13 @@ pub(crate) async fn create_new_spec(
         }
         WorkItemCreationTarget::Remote {
             provider,
-            scope,
+            destination,
             source,
+            ..
         } => {
             let body = apply_work_item_template(&template, kind, &title, &summary, "");
             frontend.write_message(UserMessage { level: MessageLevel::Info,
-                text: format!("new spec: creating a {provider} work item; draft edits are published to {scope} while the agent runs"),
+                text: format!("new spec: creating a {provider} work item in {destination}; draft edits are published there while the agent runs"),
             });
             let created = run_remote_edit(
                 engines,
@@ -440,7 +442,7 @@ pub(crate) async fn create_new_spec(
             Ok(NewSpecOutcome {
                 created_path: None,
                 number: created.as_ref().and_then(|i| i.number),
-                created_url: created.map(|i| i.source_id),
+                created_url: created.as_ref().map(Issue::display_source),
             })
         }
     }

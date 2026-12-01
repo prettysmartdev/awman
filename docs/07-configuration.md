@@ -376,13 +376,69 @@ choose a default in `.awman/config.json`; the built-in default is `local`.
 |---|---|
 | `local` | A number selects a file in `workItems.dir`; `new spec` creates a local file. |
 | `github` | A number selects an issue in the repository's GitHub `origin`; `new spec` creates a GitHub issue. |
+| `linear` | A Linear identifier such as `ENG-123` or an issue UUID selects that issue; `new spec` creates an issue in the configured Linear team. A bare number such as `42` is invalid. |
 | `http:<name>` | A value selects an item from the named HTTP provider; `new spec` creates an item there. |
 
-Explicit references such as `local:42`, a local Markdown path,
-`github:42`, `owner/repo#42`, a GitHub issue URL, `http:team:ABC-42`, or a
-URL under a configured HTTP provider can name their source directly. A bare
-number follows the configured source. awman reports an invalid source or
-missing item as an error; it does not silently switch sources.
+Explicit references select their source regardless of the default. Examples
+include `local:42`, a local Markdown path, `github:42`, `owner/repo#42`, a
+GitHub issue URL, `linear:ENG-123`, a Linear issue URL such as
+`https://linear.app/acme/issue/ENG-123`, `http:team:ABC-42`, or a URL under a
+configured HTTP provider. A bare value follows exactly the configured source;
+awman never probes other sources or falls back when resolution fails. With a
+Linear default, `42` is rejected: use `ENG-42` (the Linear identifier) or an
+explicit `linear:` reference. References are resolved deterministically against
+one source, so an item missing there is an error even if another provider has a
+matching number.
+
+With the `local` default, legacy labels such as `ENG-123` select local work item
+`0123` using their digits. Use `linear:ENG-123` to select the Linear issue
+regardless of the receiving process's default.
+
+### Linear settings and access
+
+Choose Linear as the repository's default and configure the team UUID used for
+new issues:
+
+```json
+{"workItems":{"source":"linear","linear":{"teamId":"<team-uuid>"}}}
+```
+
+The same settings can be applied through the config command:
+
+```sh
+awman config set workItems.source linear
+awman config set workItems.linear.teamId <team-uuid>
+```
+
+`teamId` is a Linear team UUID, not a team key such as `ENG`. Reads of existing
+issues need a Linear personal API key, but do not require a creation team.
+If you do set `teamId`, it must be a UUID: an invalid value fails configuration
+loading for every command, including local and GitHub work. Remove or correct
+the value before continuing.
+Creating a Linear issue also requires `workItems.linear.teamId`; awman checks
+that the team is accessible before it starts authoring. The key needs access to
+read the selected issue and create or update issues in the chosen team. Set the
+key in the environment of the process that performs the work:
+
+```sh
+export LINEAR_API_KEY=...
+```
+
+For local CLI or TUI use, set it on the host before starting awman. For daemon,
+worker, or remote execution, set it in the environment of the receiving server
+before that service starts (and restart the service after changing its
+environment). A key set only on a remote client is not sent to the server.
+`LINEAR_API_KEY` is used by awman to contact Linear and is not forwarded into
+the agent container. If you independently authorize the same variable through
+an agent environment overlay, that separate grant can make it available to the
+agent.
+
+Linear issue references can be an identifier (`linear:ENG-123`), an issue UUID
+(`linear:<issue-uuid>`), a bare identifier or UUID when Linear is the
+configured source, or a Linear issue URL. A URL may include the workspace slug, for
+example `https://linear.app/acme/issue/ENG-123`; its workspace must match the
+workspace accessible to the configured API key. Explicit references always
+select Linear even if another source is configured. See [Linear work items](10-github-integration.md#linear-work-items).
 
 HTTP provider definitions are trusted machine configuration and belong only
 in the global file (`$AWMAN_HOME/config.json`):
@@ -413,7 +469,7 @@ be changed through environment variables or `--set`.
 For GitHub, `workItems.source = "github"` uses `origin` for bare numbers;
 explicit `github:<N>`, `owner/repo#N`, and issue URLs can point elsewhere.
 Authenticate with `gh auth login` or `GITHUB_TOKEN`. For usage and publishing
-behavior, see [GitHub Integration](10-github-integration.md).
+behavior, see [GitHub and Linear Work Items](10-github-integration.md).
 
 ---
 
@@ -1081,7 +1137,8 @@ have the effective defaults above.
 | `overlays` (additive) | list<string> | `[]` | task | no | no | `AWMAN_OVERLAYS` | Overlays applied to every agent container; layers add to each other. |
 | `workItems.dir` | string | `"aspec/work-items"` | repo | no | yes | `AWMAN_WORK_ITEMS_DIR` | Work items directory, relative to the repo root. |
 | `workItems.template` | string | `null` | repo | no | no | `AWMAN_WORK_ITEMS_TEMPLATE` | Work item template (default <dir>/0000-template.md). |
-| `workItems.source` | string | `null` | repo | no | no | `AWMAN_WORK_ITEMS_SOURCE` | Default work item source: local, github, or a trusted http provider. |
+| `workItems.source` | string | `null` | repo | no | no | `AWMAN_WORK_ITEMS_SOURCE` | Default work item source: local, github, linear, or a trusted http provider. |
+| `workItems.linear.teamId` | string | `null` | repo | no | no | `AWMAN_WORK_ITEMS_LINEAR_TEAM_ID` | Linear team UUID used when new spec creates an issue. |
 | `workItems.providers.*.baseUrl` | string | `null` | global | no | no | — | Base URL for a trusted HTTP work item provider. |
 | `workItems.providers.*.tokenEnv` | string | `null` | global | no | no | — | Environment variable containing the HTTP provider token. |
 | `workflows.maxConcurrentSteps` | int ≥ 1 | `null` | task | no | no | `AWMAN_WORKFLOWS_MAX_CONCURRENT_STEPS` | Cap on concurrently running workflow steps (null = unlimited). |

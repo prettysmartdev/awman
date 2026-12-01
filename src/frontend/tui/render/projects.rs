@@ -297,7 +297,10 @@ pub(super) fn render_modal(app: &App, area: Rect, frame: &mut Frame) {
                         crate::data::frontend_protocol::RepoDraftSourceWire::Local { path } => {
                             format!("Repository: {}", path.display())
                         }
-                        crate::data::frontend_protocol::RepoDraftSourceWire::Remote { repo_url, .. } => {
+                        crate::data::frontend_protocol::RepoDraftSourceWire::Remote {
+                            repo_url,
+                            ..
+                        } => {
                             format!("Repository: {repo_url}")
                         }
                     },

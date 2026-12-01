@@ -19,6 +19,8 @@ pub const CONTINUOUS_EDIT_INTERVAL: Duration = Duration::from_secs(30);
 pub const RATE_LIMIT_BACKOFF: Duration = Duration::from_secs(60);
 /// Ceiling for the exponential retry delay after ordinary upload failures.
 pub const MAX_RETRY_BACKOFF: Duration = Duration::from_secs(300);
+const FINAL_ATTEMPTS: usize = 3;
+const FINAL_WAIT_BUDGET: Duration = Duration::from_secs(60);
 
 pub enum DraftSyncMode {
     Create { title: String },
@@ -37,6 +39,7 @@ pub struct DraftSyncRequest {
 pub enum DraftSyncEvent {
     Created {
         source_id: String,
+        identifier: Option<String>,
         number: Option<u32>,
         title: String,
     },
@@ -73,6 +76,12 @@ pub enum DraftSyncError {
         source: IssueSourceError,
         draft_path: PathBuf,
     },
+    #[error("{message}; retry in {retry_after_seconds} seconds; draft retained at {}", draft_path.display())]
+    RetryWait {
+        message: String,
+        retry_after_seconds: u64,
+        draft_path: PathBuf,
+    },
     #[error("cannot remove draft at {}: {source}", draft_path.display())]
     Cleanup {
         source: crate::data::error::DataError,
@@ -101,7 +110,7 @@ pub struct DraftVersion {
 pub enum UploadResult {
     Success,
     Retryable,
-    RateLimited,
+    RateLimited { retry_after: Option<Duration> },
     Paused(SyncPauseReason),
 }
 
@@ -233,8 +242,11 @@ impl DraftSyncState {
                         self.retry_after = at + retry_delay(self.failures);
                         self.retrying = true;
                     }
-                    UploadResult::RateLimited => {
-                        self.retry_after = at + RATE_LIMIT_BACKOFF;
+                    UploadResult::RateLimited { retry_after } => {
+                        let delay = retry_after
+                            .unwrap_or(RATE_LIMIT_BACKOFF)
+                            .clamp(POLL_INTERVAL, MAX_RETRY_BACKOFF);
+                        self.retry_after = at + delay;
                         self.retrying = true;
                     }
                     UploadResult::Paused(reason) => self.pause = Some(reason),
@@ -301,6 +313,8 @@ pub struct StoppedDraftSync {
     git_root: PathBuf,
     title: String,
     issue: Option<Issue>,
+    /// Provider-returned Markdown can differ from the description we sent.
+    remote_baseline: Option<String>,
     state: DraftSyncState,
     latest: Option<DraftSnapshot>,
     events: mpsc::UnboundedSender<DraftSyncEvent>,
@@ -333,6 +347,7 @@ impl DraftSync {
                 source: request.source,
                 git_root: request.git_root,
                 title,
+                remote_baseline: issue.as_ref().map(|i| i.body.clone()),
                 issue,
                 state,
                 latest: None,
@@ -399,7 +414,7 @@ impl RunningDraftSync {
 }
 
 enum PublishResult {
-    Published(Issue),
+    Published { issue: Issue, remote_body: String },
     Conflict,
     Failed(IssueSourceError),
 }
@@ -450,14 +465,20 @@ impl StoppedDraftSync {
             .clone();
         let source = self.source.clone();
         let issue = self.issue.clone();
+        let remote_baseline = self.remote_baseline.clone();
         let creating = issue.is_none();
         let root = self.git_root.clone();
         let title = self.title.clone();
         let result = tokio::task::spawn_blocking(move || {
             let result = if let Some(issue) = issue {
+                // Best-effort conflict check, not an atomic compare-and-swap.
+                // Accept both the sent text and the provider-returned rendering.
                 match source.fetch_issue(&issue.source_id, &root) {
                     Ok(current)
-                        if normalize_lines(&current.body) != normalize_lines(&issue.body) =>
+                        if normalize_lines(&current.body) != normalize_lines(&issue.body)
+                            && remote_baseline.as_ref().is_none_or(|baseline| {
+                                normalize_lines(&current.body) != normalize_lines(baseline)
+                            }) =>
                     {
                         return PublishResult::Conflict;
                     }
@@ -470,8 +491,8 @@ impl StoppedDraftSync {
             match result {
                 Ok(mut issue) => {
                     // Acknowledge exactly what was sent, never a newer draft.
-                    issue.body = body;
-                    PublishResult::Published(issue)
+                    let remote_body = std::mem::replace(&mut issue.body, body);
+                    PublishResult::Published { issue, remote_body }
                 }
                 Err(error) => PublishResult::Failed(error),
             }
@@ -489,10 +510,12 @@ impl StoppedDraftSync {
             error
         })?;
         let (completion, failure) = match result {
-            PublishResult::Published(issue) => {
+            PublishResult::Published { issue, remote_body } => {
+                self.remote_baseline = Some(remote_body);
                 if creating {
                     let _ = self.events.send(DraftSyncEvent::Created {
-                        source_id: issue.source_id.clone(),
+                        source_id: issue.display_source(),
+                        identifier: issue.display_identifier().map(str::to_owned),
                         number: issue.number,
                         title: issue.title.clone(),
                     });
@@ -523,14 +546,22 @@ impl StoppedDraftSync {
                         operation: IssueOperation::Create,
                         ..
                     } => UploadResult::Paused(SyncPauseReason::CreateOutcomeUnknown),
-                    IssueSourceError::RateLimited { .. } => UploadResult::RateLimited,
+                    IssueSourceError::RateLimited { retry_after, .. } => {
+                        UploadResult::RateLimited {
+                            retry_after: *retry_after,
+                        }
+                    }
                     _ => UploadResult::Retryable,
                 };
                 if !self.upload_failure || matches!(completion, UploadResult::Paused(_)) {
                     let recovery = if completion
                         == UploadResult::Paused(SyncPauseReason::CreateOutcomeUnknown)
                     {
-                        "; sync paused; check tracker before retrying"
+                        if self.source.provider_name() == "Linear" {
+                            "; sync paused; check Linear before retrying"
+                        } else {
+                            "; sync paused; check tracker before retrying"
+                        }
                     } else {
                         ""
                     };
@@ -562,36 +593,85 @@ impl StoppedDraftSync {
             draft_path: path.clone(),
         })?;
         let mut uploaded = false;
-        match self.state.advance(SyncInput::Finish {
-            at: self.started.elapsed(),
-        }) {
-            SyncAction::Paused(reason) => {
-                return Err(DraftSyncError::Paused {
-                    reason,
-                    draft_path: path,
-                })
-            }
-            SyncAction::Upload { sha256 } => {
-                let result = self.upload(sha256).await?;
-                if let Some(reason) = self.state.pause.clone() {
-                    return Err(DraftSyncError::Paused {
-                        reason,
+        // Linear advertises provider retry windows. Preserve other providers'
+        // existing one-shot final-save contract.
+        let linear = self.source.provider_prefix() == "lin";
+        let attempts = if linear { FINAL_ATTEMPTS } else { 1 };
+        let deadline = tokio::time::Instant::now() + FINAL_WAIT_BUDGET;
+        for attempt in 0..attempts {
+            // Finish bypasses debounce in the timing machine. The publisher owns
+            // the bounded wait, including an outstanding live-upload backoff.
+            if linear && self.state.pause.is_none() && self.state.pending() && self.state.retrying {
+                let remaining = self
+                    .state
+                    .retry_after
+                    .saturating_sub(self.started.elapsed());
+                if tokio::time::Instant::now() + remaining > deadline {
+                    return Err(DraftSyncError::RetryWait {
+                        message: "final upload wait exceeds 60 seconds".into(),
+                        retry_after_seconds: remaining.as_secs().saturating_add(1),
                         draft_path: path,
                     });
                 }
-                result.map_err(|source| DraftSyncError::Upload {
+                tokio::time::sleep(remaining).await;
+                // Re-read after waiting so only the latest safely read version is
+                // sent, then re-fetch and check the tracker in upload().
+                self.observe().map_err(|source| DraftSyncError::Read {
                     source,
                     draft_path: path.clone(),
                 })?;
-                uploaded = true;
             }
-            SyncAction::Finished => {}
-            SyncAction::None => {
-                return Err(DraftSyncError::Task {
-                    message: "final upload still in flight".into(),
-                    draft_path: path,
-                })
+            match self.state.advance(SyncInput::Finish {
+                at: self.started.elapsed(),
+            }) {
+                SyncAction::Paused(reason) => {
+                    return Err(DraftSyncError::Paused {
+                        reason,
+                        draft_path: path,
+                    })
+                }
+                SyncAction::Upload { sha256 } => {
+                    let result = self.upload(sha256).await?;
+                    if let Some(reason) = self.state.pause.clone() {
+                        return Err(DraftSyncError::Paused {
+                            reason,
+                            draft_path: path,
+                        });
+                    }
+                    if let Err(source) = result {
+                        if !linear {
+                            return Err(DraftSyncError::Upload {
+                                source,
+                                draft_path: path,
+                            });
+                        }
+                        if attempt + 1 == FINAL_ATTEMPTS {
+                            return Err(DraftSyncError::RetryWait {
+                                message: format!(
+                                    "final upload failed after {FINAL_ATTEMPTS} attempts: {source}"
+                                ),
+                                retry_after_seconds: self
+                                    .state
+                                    .retry_after
+                                    .saturating_sub(self.started.elapsed())
+                                    .as_secs()
+                                    .saturating_add(1),
+                                draft_path: path,
+                            });
+                        }
+                        continue;
+                    }
+                    uploaded = true;
+                }
+                SyncAction::Finished => {}
+                SyncAction::None => {
+                    return Err(DraftSyncError::Task {
+                        message: "final upload still in flight".into(),
+                        draft_path: path,
+                    })
+                }
             }
+            break;
         }
         self.draft
             .remove()
@@ -757,7 +837,7 @@ mod timing_tests {
     fn retry_is_no_earlier_than_next_poll_and_backoff_retains_the_latest_version() {
         for (result, due) in [
             (UploadResult::Retryable, 7),
-            (UploadResult::RateLimited, 66),
+            (UploadResult::RateLimited { retry_after: None }, 66),
         ] {
             let mut state = fresh();
             observe(&mut state, 1, "a");
@@ -801,6 +881,32 @@ mod timing_tests {
     }
 
     #[test]
+    fn provider_retry_delays_are_bounded_and_do_not_redebounce_new_edits() {
+        for (requested, delay) in [
+            (None, 60),
+            (Some(Duration::ZERO), 1),
+            (Some(at(3)), 3),
+            (Some(at(120)), 120),
+            (Some(at(3600)), 300),
+        ] {
+            let mut state = fresh();
+            observe(&mut state, 1, "a");
+            assert_eq!(tick(&mut state, 6), upload("a"));
+            complete(
+                &mut state,
+                6,
+                "a",
+                UploadResult::RateLimited {
+                    retry_after: requested,
+                },
+            );
+            observe(&mut state, 6, "latest");
+            assert_eq!(tick(&mut state, 6 + delay - 1), SyncAction::None);
+            assert_eq!(tick(&mut state, 6 + delay), upload("latest"));
+        }
+    }
+
+    #[test]
     fn finish_bypasses_debounce_and_backoff_but_never_an_in_flight_request() {
         let mut state = fresh();
         observe(&mut state, 1, "a");
@@ -810,7 +916,12 @@ mod timing_tests {
             state.advance(SyncInput::Finish { at: at(2) }),
             SyncAction::None
         );
-        complete(&mut state, 2, "a", UploadResult::RateLimited);
+        complete(
+            &mut state,
+            2,
+            "a",
+            UploadResult::RateLimited { retry_after: None },
+        );
         assert_eq!(state.advance(SyncInput::Finish { at: at(2) }), upload("b"));
     }
 

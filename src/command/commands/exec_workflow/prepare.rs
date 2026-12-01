@@ -18,10 +18,7 @@ pub(crate) fn notify_dynamic_unavailable(
     reason: &str,
     frontend: &mut dyn ExecWorkflowCommandFrontend,
 ) -> Result<(), CommandError> {
-    let identity = item
-        .number
-        .map(|n| format!("{n:04}"))
-        .unwrap_or_else(|| item.key.clone());
+    let identity = item.display_label();
     frontend.notify_dynamic_workflow_resume_unavailable(&identity, reason)
 }
 
@@ -210,7 +207,7 @@ pub(crate) fn offer_state_resume(
         saved.step_states.len(),
         start_points,
     )
-    .with_work_item_key(work_item.map(|wi| wi.key.clone()));
+    .with_work_item_context(work_item);
     match frontend.ask_workflow_resume(&prompt)? {
         WorkflowResumeDecision::ResumeFrom(start) => {
             if let Some(current) = work_item {
