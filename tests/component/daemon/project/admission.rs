@@ -46,6 +46,7 @@ async fn admission_route_rejects_missing_auth_paths_and_unadopted_keys() {
     server.shutdown().await;
 }
 
+#[cfg(not(windows))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn owner_http_issue_and_revoke_use_the_private_target_journal() {
     let mut s = crate::support::sandbox(

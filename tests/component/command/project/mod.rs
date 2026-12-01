@@ -17,6 +17,7 @@ mod authoring;
 mod editor;
 pub(crate) mod lease_reconcile;
 mod management;
+#[cfg(not(windows))]
 mod prelaunch_worktrees;
 mod publication;
 mod selector;

@@ -49,7 +49,9 @@ fn project_owned_creation_saves_the_chosen_default_agent() {
     assert!(!validation.ok);
     assert!(codes(&validation).contains(&"project_repo_config_invalid".into()));
     assert!(validation.issues.iter().any(|issue| {
-        issue.message.contains(".awman/config.json") && issue.message.contains("agents.default")
+        issue.message.contains(".awman")
+            && issue.message.contains("config.json")
+            && issue.message.contains("agents.default")
     }));
     std::fs::remove_file(&repo_config).unwrap();
     assert!(f.ops().validate(&d).ok);

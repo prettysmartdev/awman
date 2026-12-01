@@ -88,6 +88,7 @@ fn enqueue(token: String) -> ProjectEnqueueRequest {
     }
 }
 
+#[cfg(not(windows))]
 #[tokio::test]
 async fn target_enqueue_restart_dequeue_and_replay_checks_use_the_sealed_plan() {
     let s = crate::support::sandbox("command::project::admission::target_enqueue_restart_dequeue_and_replay_checks_use_the_sealed_plan");

@@ -517,10 +517,16 @@ async fn wizard_validation_create_cancel_and_errors_preserve_input() {
     assert!(!preview.contains("Some("));
     assert!(preview.contains("Setup origin"));
     assert!(preview.contains("Dockerfile refresh agent"));
-    // Long sandbox paths can wrap the setup check below the first viewport.
-    bare(&mut app, KeyCode::PageDown);
-    let scrolled = draw(&mut app, 120, 40);
-    assert!(scrolled.contains("Missing"));
+    // Long sandbox paths can wrap the setup check several pages below.
+    let mut review = preview;
+    for _ in 0..20 {
+        bare(&mut app, KeyCode::PageDown);
+        review.push_str(&draw(&mut app, 120, 40));
+        if review.contains("Missing") {
+            break;
+        }
+    }
+    assert!(review.contains("Missing"));
     bare(&mut app, KeyCode::Esc);
     assert!(!app.backend.projects().sidebar_visible);
     ctrl(&mut app, 'p');

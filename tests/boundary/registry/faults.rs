@@ -7,7 +7,7 @@ use std::{
     net::{SocketAddr, TcpStream},
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
-        mpsc, Arc,
+        mpsc, Arc, Mutex,
     },
     thread::JoinHandle,
     time::Duration,
@@ -24,6 +24,7 @@ pub enum Fault {
 pub struct Endpoint {
     pub addr: SocketAddr,
     pub requests: Arc<AtomicUsize>,
+    pub paths: Arc<Mutex<Vec<String>>>,
     pub blobs: Arc<AtomicUsize>,
     pub tokens: Arc<AtomicUsize>,
     stop: Arc<AtomicBool>,
@@ -36,12 +37,14 @@ impl Endpoint {
         let addr = listener.local_addr().unwrap();
         let stop = Arc::new(AtomicBool::new(false));
         let requests = Arc::new(AtomicUsize::new(0));
+        let paths = Arc::new(Mutex::new(Vec::new()));
         let blobs = Arc::new(AtomicUsize::new(0));
         let tokens = Arc::new(AtomicUsize::new(0));
         let (release, hold) = mpsc::channel();
-        let (done, seen, reads, issued) = (
+        let (done, seen, captured, reads, issued) = (
             stop.clone(),
             requests.clone(),
+            paths.clone(),
             blobs.clone(),
             tokens.clone(),
         );
@@ -65,8 +68,17 @@ impl Endpoint {
                     }
                     raw.push(byte[0]);
                 }
+                if !raw.ends_with(b"\r\n\r\n") {
+                    continue;
+                }
                 let request = String::from_utf8_lossy(&raw);
-                let path = request.split_whitespace().nth(1).unwrap_or("");
+                let mut parts = request.split_whitespace();
+                let (Some("GET"), Some(path)) = (parts.next(), parts.next()) else {
+                    // The owned port can be probed with a connect-and-close;
+                    // only HTTP requests count as acquisition attempts.
+                    continue;
+                };
+                captured.lock().unwrap().push(path.to_string());
                 let count = seen.fetch_add(1, Ordering::SeqCst) + 1;
                 let authorization = request
                     .lines()
@@ -151,6 +163,7 @@ impl Endpoint {
         Self {
             addr,
             requests,
+            paths,
             blobs,
             tokens,
             stop,

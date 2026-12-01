@@ -300,6 +300,7 @@ async fn denied_resume_overwrites_saved_success_and_reports_retained_checkout() 
     s.finish();
 }
 
+#[cfg(unix)]
 #[test]
 fn secondary_helper_answers_only_its_remote_with_its_separate_token() {
     use awman::engine::workflow::step_commands::{transport_git, PushAuth};

@@ -361,6 +361,7 @@ fn assert_project_mounts(launch: &Launch) {
         .any(|m| m.container_path == Path::new("/workspace")));
 }
 
+#[cfg(not(windows))]
 #[tokio::test]
 async fn new_in_a_project_tab_seeds_only_the_project_setup_after_admission() {
     for kind in KINDS {

@@ -23,7 +23,15 @@ impl ResolvedSkills {
         self.files
             .keys()
             .filter(|p| p.file_name().is_some_and(|n| n == "SKILL.md"))
-            .filter_map(|p| p.parent().map(|p| p.to_string_lossy().into_owned()))
+            .filter_map(|p| {
+                p.parent().map(|parent| {
+                    parent
+                        .components()
+                        .map(|part| part.as_os_str().to_string_lossy())
+                        .collect::<Vec<_>>()
+                        .join("/")
+                })
+            })
             .collect()
     }
 }

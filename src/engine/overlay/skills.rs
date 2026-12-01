@@ -194,7 +194,11 @@ impl OverlayEngine {
             detect_container_home(self.auth_resolver.home(), agent.as_str(), git_root)
                 .unwrap_or_else(|| "/root".into())
         });
-        let destination = Path::new(&container_home).join(native);
+        let destination = PathBuf::from(format!(
+            "{}/{}",
+            container_home.trim_end_matches('/'),
+            native.trim_start_matches('/')
+        ));
         let mount = |host_path: PathBuf, container_path: PathBuf| OverlaySpec {
             host_path,
             container_path,
@@ -260,7 +264,10 @@ impl OverlayEngine {
             let checked = source
                 .canonicalize()
                 .map_err(|e| EngineError::io(&source, e))?;
-            mounts.push(mount(checked, destination.join(name)));
+            mounts.push(mount(
+                checked,
+                PathBuf::from(format!("{}/{}", destination.display(), name)),
+            ));
         }
         Ok(mounts)
     }

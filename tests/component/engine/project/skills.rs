@@ -152,7 +152,7 @@ fn default_sessions_mount_each_requested_global_skill_from_its_own_directory() {
     assert_eq!(
         skills(false, &["guide"]).unwrap(),
         [(
-            dirs.global_dir().join("guide"),
+            dirs.global_dir().join("guide").canonicalize().unwrap(),
             Path::new("/home/agent/.codex/skills/guide").to_path_buf(),
             OverlayPermission::ReadOnly
         )]
