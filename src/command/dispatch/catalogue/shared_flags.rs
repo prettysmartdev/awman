@@ -29,6 +29,9 @@ use super::*;
 // owner-local host state and guarded terminal control. They are excluded so a
 // remote target can never be asked for a host profile by a flag in `args`.
 pub(super) const REMOTE_EXEC_EXCLUDED_FLAG_NAMES: &[&str] = &[
+    // WI 0118: `--project` selects an owner-local named project; a remote
+    // target admits its own project (target-issued admission), never a flag.
+    "project",
     "workdir",
     "worktree",
     "branch",
@@ -354,6 +357,22 @@ pub(super) const READ_ONLY_WORKSPACE_FLAG: [FlagSpec; 1] = [FlagSpec {
     optional: true,
 }];
 
+/// `--project <name|id>` (WI 0118) on `chat`, `exec prompt`, `exec workflow`,
+/// `ready` and `init`: run the command in that named project. A local-owner
+/// CLI option; resolved by `command::project::selector` before pinning.
+pub(super) const PROJECT_SELECTOR_FLAG_SPEC: [FlagSpec; 1] = [FlagSpec {
+    long: crate::command::project::selector::PROJECT_SELECTOR_FLAG,
+    short: None,
+    help: "Run in this named project (name or ID), as a project tab would. Local owner only; \
+           an unknown or unapproved project is an error.",
+    kind: FlagKind::String,
+    default: FlagDefault::None,
+    frontends: FrontendVisibility::CliOnly,
+    conflicts_with: &[],
+    implies: &[],
+    optional: true,
+}];
+
 /// `--settings-profile <NAME>` (WI 0070) on `chat`, `exec prompt` and `exec
 /// workflow`: a named, persistent, private provider settings/history store.
 /// NAME is validated as a `SettingsProfileName` in Layer 2; it is a name,
@@ -444,13 +463,15 @@ pub(super) const CHAT_FLAGS: [FlagSpec;
         + READ_ONLY_WORKSPACE_FLAG.len()
         + SETTINGS_PROFILE_FLAG.len()
         + AGENT_SESSION_FLAG.len()
-        + AUTOMATION_FLAG.len()] = concat_flags(&[
+        + AUTOMATION_FLAG.len()
+        + PROJECT_SELECTOR_FLAG_SPEC.len()] = concat_flags(&[
     &AGENT_RUN_FLAGS_NO_WORKTREE,
     &SESSION_WORKTREE_FLAGS,
     &READ_ONLY_WORKSPACE_FLAG,
     &SETTINGS_PROFILE_FLAG,
     &AGENT_SESSION_FLAG,
     &AUTOMATION_FLAG,
+    &PROJECT_SELECTOR_FLAG_SPEC,
 ]);
 
 pub(super) const EXEC_PROMPT_FLAGS: [FlagSpec;
@@ -462,7 +483,8 @@ pub(super) const EXEC_PROMPT_FLAGS: [FlagSpec;
         + SETTINGS_PROFILE_FLAG.len()
         + AGENT_SESSION_FLAG.len()
         + AUTOMATION_FLAG.len()
-        + PREREQUISITE_IDENTITY_FLAG.len()] = concat_flags(&[
+        + PREREQUISITE_IDENTITY_FLAG.len()
+        + PROJECT_SELECTOR_FLAG_SPEC.len()] = concat_flags(&[
     &AGENT_RUN_FLAGS_NO_WORKTREE,
     &WORK_ITEM_FLAG,
     &INTERACTIVE_FLAG,
@@ -472,6 +494,7 @@ pub(super) const EXEC_PROMPT_FLAGS: [FlagSpec;
     &AGENT_SESSION_FLAG,
     &AUTOMATION_FLAG,
     &PREREQUISITE_IDENTITY_FLAG,
+    &PROJECT_SELECTOR_FLAG_SPEC,
 ]);
 
 /// `--work-item`, which `exec workflow` lists before everything else.
@@ -640,7 +663,7 @@ pub(super) const CHECK_PREREQUISITES_FLAG: [FlagSpec; 1] = [FlagSpec {
 /// base run, so the base set is spliced rather than concatenated. The order is
 /// exactly what the literal had, because it is the order `--help` and the
 /// generated command reference print.
-pub(super) const EXEC_WORKFLOW_FLAGS: [FlagSpec; 25] = concat_flags(&[
+pub(super) const EXEC_WORKFLOW_FLAGS: [FlagSpec; 26] = concat_flags(&[
     &EXEC_WORKFLOW_LEADING_FLAGS,
     AGENT_RUN_BEFORE_WORKTREE,
     &INTERACTIVE_FLAG,
@@ -662,6 +685,7 @@ pub(super) const EXEC_WORKFLOW_FLAGS: [FlagSpec; 25] = concat_flags(&[
     }],
     &READ_ONLY_WORKSPACE_FLAG,
     &SETTINGS_PROFILE_FLAG,
+    &PROJECT_SELECTOR_FLAG_SPEC,
 ]);
 
 /// The three base flags `exec workflow` declares differently.

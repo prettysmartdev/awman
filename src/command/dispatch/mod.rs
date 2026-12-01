@@ -263,6 +263,7 @@ pub enum BuiltCommand {
     Attach(AttachCommand),
     Init(InitCommand),
     ProjectSetup(crate::command::project::setup::ProjectSetupCommand),
+    ProjectManage(crate::command::project::management::ProjectManageCommand),
     Ready(ReadyCommand),
     Chat(ChatCommand),
     Agents(AgentsCommand),
@@ -426,6 +427,33 @@ impl<F: CommandFrontend> Dispatch<F> {
             });
         }
         self.pin_project(session)
+    }
+
+    /// Resolve the shared `--project` selector (WI 0118). Policy lives in
+    /// `command::project::selector`; this only hands it the leaf, the caller
+    /// and a way to read the flag.
+    fn apply_project_selector(
+        &self,
+        path: &[&str],
+        session: &mut Session,
+    ) -> Result<(), CommandError> {
+        use crate::command::project::selector::{ProjectSelector, PROJECT_SELECTOR_FLAG};
+        let canonical: Vec<&str> = self.catalogue.canonical_path(path).into_iter().collect();
+        let Some(spec) = self.catalogue.lookup(&canonical) else {
+            return Ok(());
+        };
+        let selector = ProjectSelector {
+            path: &canonical,
+            spec,
+            frontend: self.frontend.kind(),
+            local_owner: self.project_local_owner(session),
+        };
+        if !selector.declared() {
+            return Ok(());
+        }
+        selector.apply(session, &|| {
+            self.frontend.flag_string(&canonical, PROJECT_SELECTOR_FLAG)
+        })
     }
 
     /// Authorize named-project bindings against a web primary's roots.
@@ -778,6 +806,14 @@ impl<F: DispatchFrontend> Dispatch<F> {
         // edits made since the session was opened or its previous command.
         {
             let mut session = self.session.write().await;
+            // WI 0118: an explicit `--project <name|id>` selects the project
+            // for this invocation before it is pinned. A leaf that does not
+            // declare the flag is untouched; a bad selector is an error and
+            // never falls back to Default.
+            if let Err(error) = self.apply_project_selector(path, &mut session) {
+                session.state_mut().fail_command(error.to_string());
+                return Err(error);
+            }
             // WI 0045: a named-project session pins its project for this
             // invocation (fresh authorization of every binding). A failure
             // leaves the tab unavailable for launches; never Default.
@@ -1384,6 +1420,14 @@ macro_rules! run_built_command {
                     .run_with_frontend(&mut frontend)
                     .await
                     .map(CommandOutcome::ProjectSetup)
+            }
+            // WI 0118: owner-local project management.
+            BuiltCommand::ProjectManage(command) => {
+                let mut frontend = $frontend;
+                command
+                    .run_with_frontend(&mut frontend)
+                    .await
+                    .map(CommandOutcome::ProjectManage)
             }
             $(
                 BuiltCommand::$variant(command) => {

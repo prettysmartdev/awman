@@ -442,6 +442,42 @@ message = "Update the client"
 ```
 
 Each repository has its own Git history; there is no cross-repository commit.
-`push_branch`, `create_pull_request`, `pull_branch` and `poll_ci` operate on the
-primary repository only, so do not give them a secondary `repo`. Changes left in
-a secondary repository are reported with their location at the end of the run.
+`pull_branch`, `poll_ci` and automatic merge/push/pull-request finalization
+operate on the primary repository only. Explicit secondary `push_branch` and
+`create_pull_request` steps require the separate authorization described below.
+Retained secondary checkouts are reported with their location at the end of the run.
+
+### Explicit publication of a secondary repository
+
+Automatic merge, push and pull-request creation apply to the primary repository.
+A named-project teardown may explicitly publish another bound repository:
+
+```toml
+[[teardown]]
+type = "push_branch"
+repo = "web"
+abort_on_failure = true
+[teardown.publication]
+remote = "https://github.com/example/web.git"
+token_env = "WEB_PUBLISH_TOKEN"
+
+[[teardown]]
+type = "create_pull_request"
+repo = "web"
+title = "Update web"
+base = "main"
+[teardown.publication]
+remote = "https://github.com/example/web.git"
+token_env = "WEB_PUBLISH_TOKEN"
+```
+
+`repo` selects a binding; it grants no credential authority. The publication
+block requests a separate owner consent for the stated binding, remote and
+operation for this run. Declining or running unattended grants nothing. Resume
+asks again. The current configured remote must still match the request exactly.
+Use a distinct token for the secondary; the primary token is never a fallback.
+Token-command and SSH secondary publication are currently refused. Dirty
+checkouts, missing remotes and unavailable grants remain unpublished, with the
+retained checkout reported. A retry checks for the same pushed head or an
+existing pull request before writing. Secondary checkouts remain retained even
+after an explicit publication; they are not automatically merged or removed.

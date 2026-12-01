@@ -7,9 +7,13 @@
 //! drivers never execute. Network operations (`ls-remote`, `fetch`) block;
 //! callers run them on a blocking worker.
 //!
-//! None of these helpers deletes, prunes, resets or force-updates a local
-//! branch or a working tree. The decision flow that chooses between them
-//! lives in the command layer (`command::commands::session_worktree`).
+//! Apart from the two prelaunch cleanup helpers
+//! ([`GitEngine::remove_clean_worktree`] and
+//! [`GitEngine::delete_branch_at`]), none of these helpers deletes, prunes,
+//! resets or force-updates a local branch or a working tree. The decision flow
+//! that chooses between them lives in the command layer
+//! (`command::commands::session_worktree` and
+//! `command::project::worktree_guard`).
 
 use std::ffi::OsStr;
 use std::path::{Component, Path, PathBuf};
@@ -54,6 +58,15 @@ pub enum WorktreeUpdate {
     Ahead,
     /// HEAD and the fetched commit have diverged; nothing touched.
     Diverged,
+}
+
+/// What [`GitEngine::inspect_unused_worktree`] observed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WorktreeChanges {
+    /// Uncommitted or untracked files are present.
+    pub dirty: bool,
+    /// HEAD is not at the creation commit, or another branch is checked out.
+    pub head_moved: bool,
 }
 
 /// Run hardened host git in `cwd` with a null stdin and captured output.
@@ -718,6 +731,87 @@ impl GitEngine {
             OsStr::new(commit),
         ];
         git_ok(self.env(), repo, &args).map(|_| ())
+    }
+
+    /// Whether a worktree is still exactly as it was added: on `branch`, at
+    /// `created_at`, with nothing uncommitted or untracked. An unknown
+    /// creation commit counts as moved; a git failure is an error, never
+    /// "unchanged".
+    pub fn inspect_unused_worktree(
+        &self,
+        worktree: &Path,
+        branch: &str,
+        created_at: Option<&str>,
+    ) -> Result<WorktreeChanges, EngineError> {
+        let status = git_ok(
+            self.env(),
+            worktree,
+            &["status", "--porcelain", "--untracked-files=normal"],
+        )?;
+        let head = self.resolve_commit(worktree, "HEAD")?;
+        let symbolic = run_git(self.env(), worktree, &["symbolic-ref", "--quiet", "HEAD"])?;
+        let on_branch = symbolic.status.success()
+            && String::from_utf8_lossy(&symbolic.stdout).trim() == format!("refs/heads/{branch}");
+        Ok(WorktreeChanges {
+            dirty: !status.is_empty(),
+            head_moved: !on_branch || created_at != Some(head.as_str()),
+        })
+    }
+
+    /// `git worktree remove <path>` without `--force`: git itself refuses a
+    /// worktree with changes or a lock, so a file written after the inspection
+    /// is never discarded.
+    pub fn remove_clean_worktree(&self, repo: &Path, path: &Path) -> Result<(), EngineError> {
+        let args: [&OsStr; 3] = [
+            OsStr::new("worktree"),
+            OsStr::new("remove"),
+            path.as_os_str(),
+        ];
+        git_ok(self.env(), repo, &args).map(|_| ())
+    }
+
+    /// Delete the local `branch` only while it still points at `commit`.
+    /// `Ok(false)` means it moved (or is checked out) and was kept.
+    ///
+    /// The deletion is one compare-and-swap (`git update-ref -d <ref>
+    /// <old-oid>`): a commit or ref update that lands after the comparison
+    /// makes Git refuse it instead of discarding the new work.
+    pub fn delete_branch_at(
+        &self,
+        repo: &Path,
+        branch: &str,
+        commit: &str,
+    ) -> Result<bool, EngineError> {
+        self.validate_branch_name(repo, branch)?;
+        if !is_full_oid(commit) {
+            return Err(EngineError::Git(format!(
+                "'{commit}' is not a full commit id"
+            )));
+        }
+        let reference = format!("refs/heads/{branch}");
+        if self.resolve_commit(repo, &reference)? != commit {
+            return Ok(false);
+        }
+        // `update-ref` does not refuse a checked-out branch the way
+        // `branch -D` does, so keep one that any worktree has checked out.
+        if self
+            .list_worktree_entries(repo)?
+            .iter()
+            .any(|entry| entry.branch.as_deref() == Some(branch))
+        {
+            return Ok(false);
+        }
+        let args = ["update-ref", "-d", reference.as_str(), commit];
+        let output = run_git(self.env(), repo, &args)?;
+        if output.status.success() {
+            return Ok(true);
+        }
+        // Refused: if the branch moved (or vanished), it is kept; otherwise
+        // report the failure.
+        match self.resolve_commit(repo, &reference) {
+            Ok(current) if current == commit => Err(failed(&args, &output)),
+            _ => Ok(false),
+        }
     }
 
     /// `git rev-parse --verify --quiet <rev>^{commit}` → full OID.

@@ -230,7 +230,7 @@ impl ProjectPin {
         Ok(pin)
     }
 }
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub struct ProjectLaunchRef {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -241,4 +241,21 @@ pub struct ProjectLaunchRef {
     pub subdir: Option<String>,
     pub bindings: Vec<RepoBindingId>,
     pub setup_source: SetupSource,
+}
+/// The admission token is bearer material: it is carried on the wire but never
+/// formatted, so an embedding request type cannot leak it through `Debug`.
+impl std::fmt::Debug for ProjectLaunchRef {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProjectLaunchRef")
+            .field(
+                "admission_token",
+                &self.admission_token.as_ref().map(|_| "<redacted>"),
+            )
+            .field("project_id", &self.project_id)
+            .field("primary", &self.primary)
+            .field("subdir", &self.subdir)
+            .field("bindings", &self.bindings)
+            .field("setup_source", &self.setup_source)
+            .finish()
+    }
 }

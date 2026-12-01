@@ -3,7 +3,10 @@
 use async_trait::async_trait;
 use serde::Serialize;
 
-use super::session_worktree::{report_kept_session_worktree, resolve_session_worktree};
+use super::session_worktree::{
+    preflight_project_session, prepare_project_session_worktrees, report_kept_session_worktree,
+    resolve_session_worktree, ProjectSessionLaunch,
+};
 use crate::command::commands::launch_policy::{
     ensure_agent_trusted, AgentPolicyRequest, LaunchModeDecision, LaunchPolicy, ModeRequest,
 };
@@ -11,6 +14,7 @@ use crate::command::commands::mount_scope::MountScope;
 use crate::command::commands::Command;
 use crate::command::dispatch::Engines;
 use crate::command::error::CommandError;
+use crate::command::project::worktree_guard::PrelaunchWorktreeGuard;
 use crate::data::message::{MessageLevel, UserMessage, UserMessageSink};
 use crate::data::session::{AgentName, Session};
 use crate::engine::agent::AgentRunOptions;
@@ -182,19 +186,63 @@ impl Command for ChatCommand {
                 "project job worktrees must be prepared before target admission".into(),
             ));
         }
-        let project_checkouts = match (&self.flags.session_worktree, invoker.project_membership()) {
-            (Some(target), Some(_)) => {
-                super::session_worktree::prepare_project_session_worktrees(
-                    target,
-                    &invoker,
-                    self.engines.git_engine.clone(),
-                    uuid::Uuid::new_v4(),
-                    frontend.as_mut(),
-                )
-                .await?
-            }
-            _ => Vec::new(),
-        };
+        // A named project's worktrees are allocated only for a launch that
+        // can happen, and held by `prelaunch` until a container owns them.
+        let (project_checkouts, prelaunch) =
+            match (&self.flags.session_worktree, invoker.project_membership()) {
+                (Some(target), Some(_)) => {
+                    if let Err(e) = preflight_project_session(
+                        &self.engines,
+                        &invoker,
+                        ProjectSessionLaunch {
+                            agent: &agent,
+                            agent_flag: &self.flags.agent,
+                            model_flag: &self.flags.model,
+                            launch_mode: self.flags.launch_mode,
+                            plan: self.flags.plan,
+                            yolo: ModeRequest {
+                                value: self.flags.yolo,
+                                explicit: self.flags.yolo_authorized,
+                            },
+                            auto: ModeRequest {
+                                value: self.flags.auto,
+                                explicit: self.flags.auto_explicit,
+                            },
+                            requested_access,
+                            allow_docker: self.flags.allow_docker,
+                            non_interactive: self.flags.non_interactive,
+                            overlays: &self.flags.overlay,
+                            automation: self.flags.automation.map(|_| {
+                                (
+                                    &["chat"][..],
+                                    "chat --automation uses the native terminal route, not ACP",
+                                )
+                            }),
+                        },
+                    ) {
+                        frontend.write_message(UserMessage {
+                            level: MessageLevel::Error,
+                            text: format!("chat: {e}"),
+                        });
+                        return Err(e);
+                    }
+                    let prepared = prepare_project_session_worktrees(
+                        target,
+                        &invoker,
+                        self.engines.git_engine.clone(),
+                        uuid::Uuid::new_v4(),
+                        frontend.as_mut(),
+                    )
+                    .await?;
+                    (prepared.checkouts, Some(prepared.guard))
+                }
+                _ => (Vec::new(), None),
+            };
+        let guarded = prelaunch.is_some();
+        let launched = prelaunch
+            .as_ref()
+            .map(PrelaunchWorktreeGuard::launch_marker)
+            .unwrap_or_default();
         let worktree = if let Some(target) = self
             .flags
             .session_worktree
@@ -217,7 +265,8 @@ impl Command for ChatCommand {
         };
 
         // Keep one reporting tail for all post-resolution returns, including
-        // setup/launch/ACP errors. The worktree is always retained.
+        // setup/launch/ACP errors. A Default session's worktree is always
+        // retained; a named project's unused ones are cleaned up below.
         let mut profile = None;
         let native_stream = crate::engine::agent_output::native_observation::NativeStream::new(
             self.profile_request.agent_session.clone(),
@@ -368,7 +417,7 @@ impl Command for ChatCommand {
                     plan, &launch_engine, &session, &agent, launch_mode,
                 )?;
             }
-            let _project_leases = project_launch::leases(&session, workspace_plan.as_deref())?;
+            let _project_leases = project_launch::leases(&session, workspace_plan.as_deref(), self.engines.runtime.as_ref())?;
             let (acp_cwd, acp_dirs) = project_launch::acp_paths(workspace_plan.as_ref(), &agent)?;
 
             // Emit deprecation warnings for legacy config fields.
@@ -560,6 +609,10 @@ impl Command for ChatCommand {
             };
             run_opts.automation_channel = automation_channel.clone();
 
+            if let Some(admitted) = &self.admitted_project {
+                admitted.recheck_launch(&self.engines, &agent)?;
+                run_opts.image_tag_override = admitted.run_options(&agent)?.image_tag_override;
+            }
             let resolved = match launch_engine.resolve_agent_options(
                 &session,
                 &agent,
@@ -590,6 +643,15 @@ impl Command for ChatCommand {
             frontend.report_agent_policy(agent_policy.policy, None);
 
             // 7. Build the agent instance.
+            if let Some(admitted) = &self.admitted_project {
+                admitted.recheck_launch(&self.engines, &agent)?;
+                admitted.validate_mount_union(&resolved)?;
+            }
+            // Cancelled while preparing: start nothing, so the attempt's
+            // unused worktrees can be removed.
+            if guarded && self.cancel.is_cancelled() {
+                return Err(CommandError::Aborted);
+            }
             let instance = match self.engines.runtime.build(resolved) {
                 Ok(i) => i,
                 Err(e) => {
@@ -631,6 +693,7 @@ impl Command for ChatCommand {
                 let cancel_timeout = session.effective_config().automation_timeouts()?.cancel.to_duration();
                 frontend.set_pty_active(true);
                 let container_frontend = frontend.container_frontend_for_pty();
+                launched.mark();
                 let (exit, finished) = crate::command::automation::launch::run_interactive(
                     run,
                     instance,
@@ -657,6 +720,7 @@ impl Command for ChatCommand {
                         return Err(CommandError::from(e));
                     }
                 };
+                launched.mark();
                 let mut acp = crate::engine::acp::AcpSession::from_transport(
                     execution,
                     transport,
@@ -701,6 +765,7 @@ impl Command for ChatCommand {
                         return Err(CommandError::from(e));
                     }
                 };
+                launched.mark();
                 frontend.set_stuck_sender(execution.stuck_sender());
                 let handle=execution.handle().clone();
                 let exit=tokio::select! {
@@ -731,6 +796,11 @@ impl Command for ChatCommand {
             })
         }
         .await;
+        // Image, overlay, auth, mount, launch-plan and cancellation failures
+        // all end here before a container owned the checkouts.
+        if let Some(prelaunch) = prelaunch {
+            prelaunch.settle(outcome.is_err(), frontend.as_mut());
+        }
         if observe_native && !native_stream.exact_resume_confirmed() {
             outcome = Err(CommandError::NativeSessionNotFound);
         }

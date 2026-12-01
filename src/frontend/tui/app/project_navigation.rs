@@ -4,6 +4,10 @@ use crate::command::instance::{OpenProjectTabRequest, OpenedTab};
 use crate::data::frontend_protocol::*;
 use crate::data::instance_snapshot::ProjectsProjection;
 use crate::data::project::RepoBindingId;
+use crate::data::project::{ProjectBatchSave, ProjectManagementAction};
+use crate::frontend::tui::dialogs::project_editor::{
+    DeleteAction, EditorAction, ProjectDeleteConfirm, ProjectEditor,
+};
 use crate::frontend::tui::dialogs::project_wizard::{Page, ProjectWizard, WizardAction};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
@@ -13,7 +17,25 @@ pub struct ProjectNavigation {
     pub wizard: Option<ProjectWizard>,
     pub tab_picker: Option<ProjectTabPicker>,
     pub error: Option<String>,
+    /// WI 0118: the project editor for a highlighted project (never switches to it).
+    pub editor: Option<ProjectEditor>,
+    /// WI 0118: the deletion confirmation for a highlighted project.
+    pub delete: Option<ProjectDeleteConfirm>,
     pending: Option<std::sync::mpsc::Receiver<Reply>>,
+    pending_op: PendingOp,
+}
+/// Which request the in-flight reply answers, so it reaches the right dialog.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PendingOp {
+    Other,
+    EditorOpen,
+    /// A fresh baseline for an open draft whose preview found a newer
+    /// revision. The draft is kept.
+    EditorRefresh,
+    EditorPreview,
+    EditorSave,
+    Approve,
+    Delete,
 }
 pub struct ProjectTabPicker {
     pub primary: usize,
@@ -36,14 +58,20 @@ impl ProjectNavigation {
             wizard: None,
             tab_picker: None,
             error: None,
+            editor: None,
+            delete: None,
             pending: None,
+            pending_op: PendingOp::Other,
         }
     }
     pub fn busy(&self) -> bool {
         self.pending.is_some()
     }
     pub fn modal(&self) -> bool {
-        self.wizard.is_some() || self.tab_picker.is_some()
+        self.wizard.is_some()
+            || self.tab_picker.is_some()
+            || self.editor.is_some()
+            || self.delete.is_some()
     }
 }
 
@@ -113,11 +141,15 @@ impl App {
         ));
     }
     fn project_operation(&mut self, request: ProjectRequest) {
+        self.project_operation_as(request, PendingOp::Other)
+    }
+    fn project_operation_as(&mut self, request: ProjectRequest, op: PendingOp) {
         if self.projects.busy() {
             return;
         }
         let (tx, rx) = std::sync::mpsc::channel();
         self.projects.pending = Some(rx);
+        self.projects.pending_op = op;
         let backend = self.backend.clone();
         self.runtime_handle.spawn_blocking(move || {
             let _ = tx.send(Reply::Operation(backend.project_request(request)));
@@ -246,8 +278,43 @@ impl App {
             }
             return true;
         }
+        if self.projects.editor.is_some() {
+            self.editor_key(key);
+            return true;
+        }
+        if let Some(dialog) = self.projects.delete.as_mut() {
+            match dialog.key(key) {
+                DeleteAction::None => {}
+                DeleteAction::Cancel => self.projects.delete = None,
+                DeleteAction::Confirm => {
+                    dialog.error = None;
+                    let request = ProjectRequest::Delete {
+                        project_id: dialog.project_id,
+                        revision: dialog.revision.clone(),
+                    };
+                    self.project_operation_as(request, PendingOp::Delete);
+                }
+            }
+            self.needs_redraw = true;
+            return true;
+        }
         if let Some(highlight) = self.projects.highlight {
             if self.projects.busy() {
+                return true;
+            }
+            // Selection mode owns Ctrl-E/Ctrl-D before tab or terminal
+            // handling. Both act on the *highlighted* named project without
+            // selecting it, and only when Layer 2's projection offers them;
+            // on Default or `+ New Project` they do nothing.
+            if key.modifiers == KeyModifiers::CONTROL
+                && matches!(key.code, KeyCode::Char('e') | KeyCode::Char('d'))
+            {
+                if key.code == KeyCode::Char('e') {
+                    self.open_highlighted_editor(highlight);
+                } else {
+                    self.confirm_highlighted_delete(highlight);
+                }
+                self.needs_redraw = true;
                 return true;
             }
             if key.modifiers == KeyModifiers::SHIFT
@@ -343,6 +410,265 @@ impl App {
         false
     }
 
+    /// The highlighted named project's entry, if the projection offers
+    /// `action` for it. Default and `+ New Project` have no such entry.
+    fn highlighted_offering(
+        &self,
+        highlight: usize,
+        action: ProjectManagementAction,
+    ) -> Option<&crate::data::instance_snapshot::ProjectEntry> {
+        self.projects
+            .projection
+            .entries
+            .get(highlight)
+            .filter(|entry| entry.id.is_some() && entry.actions.is_available(action))
+    }
+
+    fn open_highlighted_editor(&mut self, highlight: usize) {
+        let Some(project_id) = self
+            .highlighted_offering(highlight, ProjectManagementAction::OpenEditor)
+            .and_then(|entry| entry.id)
+        else {
+            // A named project whose record cannot be read has no editor;
+            // show Layer 2's repair diagnostic instead of doing nothing.
+            if let Some(entry) = self
+                .projects
+                .projection
+                .entries
+                .get(highlight)
+                .filter(|entry| entry.id.is_some())
+            {
+                if let crate::data::instance_snapshot::ProjectEntryStatus::Unavailable {
+                    message,
+                    ..
+                } = &entry.status
+                {
+                    let text = format!("{}: {message}", entry.name);
+                    self.status_bar.text = text.clone();
+                    self.projects.error = Some(text);
+                }
+            }
+            return;
+        };
+        self.projects.error = None;
+        self.project_operation_as(
+            ProjectRequest::EditorOpen { project_id },
+            PendingOp::EditorOpen,
+        );
+    }
+
+    fn confirm_highlighted_delete(&mut self, highlight: usize) {
+        let Some(entry) = self.highlighted_offering(highlight, ProjectManagementAction::Delete)
+        else {
+            return;
+        };
+        let (Some(project_id), Some(revision)) = (entry.id, entry.revision.clone()) else {
+            return;
+        };
+        let dialog = ProjectDeleteConfirm {
+            project_id,
+            name: entry.name.clone(),
+            revision,
+            hint: entry
+                .actions
+                .get(ProjectManagementAction::Delete)
+                .map(|a| a.hint.clone())
+                .unwrap_or_default(),
+            repos: entry
+                .repos
+                .iter()
+                .map(|r| format!("{} — {}", r.slug, r.root_display))
+                .collect(),
+            delete_focused: false,
+            error: None,
+        };
+        self.projects.error = None;
+        self.projects.delete = Some(dialog);
+    }
+
+    fn editor_key(&mut self, key: KeyEvent) {
+        let Some(editor) = self.projects.editor.as_mut() else {
+            return;
+        };
+        let project_id = editor.project_id;
+        self.needs_redraw = true;
+        match editor.key(key) {
+            EditorAction::None => {}
+            EditorAction::Close => self.projects.editor = None,
+            EditorAction::Preview => {
+                let candidate = editor.draft.clone();
+                self.project_operation_as(
+                    ProjectRequest::EditorPreview {
+                        project_id,
+                        candidate,
+                    },
+                    PendingOp::EditorPreview,
+                );
+            }
+            EditorAction::Save => {
+                let candidate = editor.draft.clone();
+                self.project_operation_as(
+                    ProjectRequest::EditorSave {
+                        project_id,
+                        candidate,
+                    },
+                    PendingOp::EditorSave,
+                );
+            }
+            EditorAction::Approve { revision } => {
+                editor.notice = None;
+                self.project_operation_as(
+                    ProjectRequest::Approve {
+                        project_id,
+                        revision,
+                    },
+                    PendingOp::Approve,
+                );
+            }
+        }
+    }
+
+    /// Route a reply to the editor or deletion dialog that asked for it.
+    /// Returns the reply when it belongs to another flow.
+    fn editor_reply(&mut self, op: PendingOp, result: ProjectResult) -> Option<ProjectResult> {
+        match (op, result) {
+            (
+                PendingOp::EditorOpen,
+                ProjectResult::Ok {
+                    response: ProjectResponse::Editor { baseline },
+                },
+            ) => {
+                match self.projects.editor.as_mut() {
+                    // Reopened after approval: start a fresh draft.
+                    Some(editor) if editor.project_id == baseline.project_id => {
+                        let notice = editor.notice.take();
+                        *editor = ProjectEditor::new(*baseline);
+                        editor.notice = notice;
+                    }
+                    _ => self.projects.editor = Some(ProjectEditor::new(*baseline)),
+                }
+                None
+            }
+            (
+                PendingOp::EditorPreview,
+                ProjectResult::Ok {
+                    response: ProjectResponse::EditorPreview { preview },
+                },
+            ) => {
+                let refresh = self
+                    .projects
+                    .editor
+                    .as_mut()
+                    .map(|editor| (editor.project_id, editor.previewed(preview)));
+                if let Some((project_id, true)) = refresh {
+                    // Another save landed first: fetch the newer baseline
+                    // without replacing the draft, so `r` can review it.
+                    self.project_operation_as(
+                        ProjectRequest::EditorOpen { project_id },
+                        PendingOp::EditorRefresh,
+                    );
+                }
+                None
+            }
+            (
+                PendingOp::EditorRefresh,
+                ProjectResult::Ok {
+                    response: ProjectResponse::Editor { baseline },
+                },
+            ) => {
+                if let Some(editor) = self.projects.editor.as_mut() {
+                    if editor.project_id == baseline.project_id {
+                        editor.baseline_refreshed(*baseline);
+                    }
+                }
+                None
+            }
+            (
+                PendingOp::EditorSave,
+                ProjectResult::Ok {
+                    response: ProjectResponse::EditorSave { result },
+                },
+            ) => {
+                match result {
+                    ProjectBatchSave::Saved { baseline, .. } => {
+                        self.status_bar.text = format!("Saved project {}", baseline.name);
+                        self.projects.editor = None;
+                        self.refresh_project_projection();
+                    }
+                    ProjectBatchSave::Refused { issues, baseline } => {
+                        if let Some(editor) = self.projects.editor.as_mut() {
+                            editor.refused(issues, baseline.map(|b| *b));
+                        }
+                    }
+                }
+                None
+            }
+            (
+                PendingOp::Approve,
+                ProjectResult::Ok {
+                    response: ProjectResponse::Project { .. } | ProjectResponse::Done,
+                },
+            ) => {
+                self.refresh_project_projection();
+                if let Some(editor) = self.projects.editor.as_mut() {
+                    editor.notice = Some("Approved. The project is available again.".into());
+                    let project_id = editor.project_id;
+                    self.project_operation_as(
+                        ProjectRequest::EditorOpen { project_id },
+                        PendingOp::EditorOpen,
+                    );
+                }
+                None
+            }
+            (
+                PendingOp::Delete,
+                ProjectResult::Ok {
+                    response: ProjectResponse::Done,
+                },
+            ) => {
+                if let Some(dialog) = self.projects.delete.take() {
+                    self.status_bar.text = format!("Deleted project {}", dialog.name);
+                }
+                self.refresh_project_projection();
+                None
+            }
+            (
+                PendingOp::EditorOpen
+                | PendingOp::EditorRefresh
+                | PendingOp::EditorPreview
+                | PendingOp::EditorSave
+                | PendingOp::Approve
+                | PendingOp::Delete,
+                ProjectResult::Error {
+                    code,
+                    message,
+                    issues,
+                },
+            ) => {
+                let error = format!(
+                    "{message} ({code}){}",
+                    issues
+                        .iter()
+                        .map(|i| format!("\n{}", i.message))
+                        .collect::<String>()
+                );
+                if op == PendingOp::Delete {
+                    if let Some(dialog) = self.projects.delete.as_mut() {
+                        dialog.error = Some(error);
+                        return None;
+                    }
+                } else if let Some(editor) = self.projects.editor.as_mut() {
+                    editor.notice = Some(error);
+                    return None;
+                }
+                self.status_bar.text = error.clone();
+                self.projects.error = Some(error);
+                None
+            }
+            (_, other) => Some(other),
+        }
+    }
+
     pub fn refresh_project_projection(&mut self) {
         let highlighted_project = self.projects.highlight.and_then(|index| {
             self.projects
@@ -431,6 +757,16 @@ impl App {
         };
         self.projects.pending = None;
         self.needs_redraw = true;
+        let op = std::mem::replace(&mut self.projects.pending_op, PendingOp::Other);
+        let reply = match reply {
+            Reply::Operation(result) if op != PendingOp::Other => {
+                match self.editor_reply(op, result) {
+                    Some(result) => Reply::Operation(result),
+                    None => return,
+                }
+            }
+            other => other,
+        };
         match reply {
             Reply::Operation(ProjectResult::Error {
                 code,

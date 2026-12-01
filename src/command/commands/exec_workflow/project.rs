@@ -107,6 +107,36 @@ pub(crate) fn resolve_workflow_plan(
     Ok(Some(plan))
 }
 
+/// Refuse a named-project run for what is knowable without a checkout — the
+/// command's overlays and context scopes, the project layout, runtime
+/// capability and every agent it can launch — before any worktree is
+/// allocated. The run resolves its real plan from the prepared checkouts.
+pub(crate) fn preflight_before_worktrees(
+    engines: &Engines,
+    session: &Session,
+    access: crate::data::workspace::WorkspaceAccess,
+    agents: &[(String, crate::data::config::agents::LaunchMode)],
+    overlays: &[String],
+) -> Result<(), CommandError> {
+    let mut cli_typed = Vec::new();
+    for spec in overlays {
+        cli_typed.extend(
+            parse_overlay_list_with_env(spec, session.env()).map_err(|reason| {
+                CommandError::InvalidOverlaySpec {
+                    spec: spec.clone(),
+                    reason,
+                }
+            })?,
+        );
+    }
+    let collected = session
+        .effective_config()
+        .collected_overlays(cli_typed, None, None)?;
+    LaunchPolicy::for_session(session).require_context_scopes(&collected.context_overlays)?;
+    resolve_workflow_plan(engines, session, access, &[], agents)?;
+    Ok(())
+}
+
 /// Every agent a static workflow can launch, with the launch mode of the
 /// steps that run it (ACP wins when any of its steps uses ACP).
 pub(crate) fn workflow_launch_agents(
@@ -155,4 +185,35 @@ pub fn project_guest_path(
             .find_map(|root| host.strip_prefix(root).ok())
             .map(|relative| repo.guest_path.join(relative))
     })
+}
+
+/// Primary prerequisite inference must never acquire a credential for an
+/// explicit secondary action. Its separate admission is evaluated per binding.
+pub(crate) fn primary_prerequisite_workflow(workflow: &Workflow, session: &Session) -> Workflow {
+    let mut primary = workflow.clone();
+    if let Some(pin) = session.project() {
+        for entry in &mut primary.teardown {
+            if !matches!(
+                entry.step,
+                crate::data::workflow_definition::TeardownStep::PushBranch { .. }
+                    | crate::data::workflow_definition::TeardownStep::CreatePullRequest { .. }
+            ) {
+                continue;
+            }
+            let selector = entry.repo.as_ref().map_or(
+                crate::data::project::publication::BoundRepoSelector::Primary,
+                |slug| crate::data::project::publication::BoundRepoSelector::Slug(slug.clone()),
+            );
+            if crate::command::project::publication::resolve_selector(pin, &selector)
+                != Some(pin.primary)
+            {
+                entry.step = crate::data::workflow_definition::TeardownStep::RunShell {
+                    command: String::new(),
+                    env: None,
+                };
+                entry.publication = None;
+            }
+        }
+    }
+    primary
 }

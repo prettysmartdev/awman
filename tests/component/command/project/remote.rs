@@ -132,3 +132,40 @@ async fn missing_target_admission_endpoint_never_falls_back_to_default() {
         .iter()
         .all(|r| !String::from_utf8_lossy(&r.body).contains(s.root().to_str().unwrap())));
 }
+
+#[tokio::test]
+async fn project_enqueue_carries_only_token_and_intent_and_redacts_remote_errors() {
+    let s = crate::support::sandbox("command::project::remote::project_enqueue_carries_only_token_and_intent_and_redacts_remote_errors");
+    let server = MockServer::builder()
+        .listener(s.ports().tcp_listener())
+        .start()
+        .await;
+    let mut project = reference();
+    let token = awman::data::project::admission::AdmissionToken::from_entropy([22; 32]).expose();
+    s.redact(&token);
+    project.admission_token = Some(token.clone());
+    Mock::given(matchers::method("POST"))
+        .and(matchers::path(format!(
+            "/v1/projects/{}/admissions",
+            project.project_id
+        )))
+        // A hostile or broken target must not get its echoed bearer into errors.
+        .respond_with(
+            ResponseTemplate::new(400).set_body_json(serde_json::json!({"message":token})),
+        )
+        .mount(&server)
+        .await;
+    let client = RemoteClient::new(&server.uri(), None).unwrap();
+    let cmd = awman::engine::remote::client::ExecArg::Prompt(Some("task".into())).into_request(&[]);
+    let error = client
+        .submit_project_command("target-session", &cmd, &project)
+        .await
+        .unwrap_err();
+    assert!(!error.to_string().contains(&token));
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(
+        requests[0].body_json::<serde_json::Value>().unwrap(),
+        serde_json::json!({"admission_token":token,"session_id":"target-session","prompt":"task"})
+    );
+}

@@ -292,6 +292,8 @@ impl WorkflowEngine {
                 && step.creates_pull_request()
                 && steps[..idx].iter().enumerate().any(|(push_idx, prior)| {
                     prior.pushes_branch()
+                        && self.secondary_publication(kind, push_idx)
+                            == self.secondary_publication(kind, idx)
                         && matches!(
                             self.state.phase_step_states(kind)[push_idx].status,
                             PhaseStepStatus::Failed { .. }
@@ -316,7 +318,11 @@ impl WorkflowEngine {
                 self.run_single_phase_step(kind, step, idx, &mut container_for_step);
 
             // No `on_failure` agent is ever launched once a cancel arrived.
-            if step_outcome.failed && options.allow_remediation && !self.cancel_requested() {
+            if step_outcome.failed
+                && options.allow_remediation
+                && !self.cancel_requested()
+                && self.secondary_publication(kind, idx).is_none()
+            {
                 let rem = on_failure_configs
                     .get(idx)
                     .and_then(|c| c.as_ref())
@@ -327,7 +333,10 @@ impl WorkflowEngine {
                         steps[..idx]
                             .iter()
                             .enumerate()
-                            .filter(|(_, s)| s.republishes_ci_fix())
+                            .filter(|(index, s)| {
+                                s.republishes_ci_fix()
+                                    && self.secondary_publication(kind, *index).is_none()
+                            })
                             .collect()
                     } else {
                         Vec::new()
@@ -541,10 +550,14 @@ impl WorkflowEngine {
             index: idx,
             description: self.state.phase_step_states(kind)[idx].description.clone(),
         };
-        match container_for_step(&step_ref) {
+        let publication_binding = self.secondary_publication(kind, idx);
+        let result = match container_for_step(&step_ref) {
             Ok(c) => {
                 let mut result = self.run_shell_phase_step(&*c, &command, env.as_ref(), kind, idx);
-                if kind == PhaseKind::Teardown && step.creates_pull_request() {
+                if kind == PhaseKind::Teardown
+                    && step.creates_pull_request()
+                    && publication_binding.is_none()
+                {
                     // GitHub indexes a push asynchronously, so a pull request
                     // opened right after push_branch can briefly see the
                     // branch as identical to its base. Wait and try again.
@@ -574,7 +587,15 @@ impl WorkflowEngine {
                 self.set_phase_step_failed(kind, idx, &error);
                 PhaseStepOutcome::failed(String::new(), error)
             }
+        };
+        if let Some(binding) = publication_binding {
+            self.record_publication(
+                binding,
+                &result.stdout,
+                result.failed.then_some(result.stderr.as_str()),
+            );
         }
+        result
     }
 
     /// Run on_failure remediation for a phase step. Returns the outcome of

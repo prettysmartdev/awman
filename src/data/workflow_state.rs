@@ -129,6 +129,12 @@ pub struct WorkflowState {
     /// runs reuse the same id (and the same `context(workflow)` directory).
     #[serde(default = "default_invocation_id")]
     pub invocation_id: uuid::Uuid,
+    /// Stable teardown index to binding, sealed before step execution.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub publication_bindings:
+        std::collections::BTreeMap<usize, crate::data::project::RepoBindingId>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub publications: Vec<crate::data::project::publication::RepoPublicationOutcome>,
     pub workflow_name: String,
     pub workflow_hash: String,
     #[serde(default)]
@@ -235,6 +241,17 @@ fn default_invocation_id() -> uuid::Uuid {
 }
 
 impl WorkflowState {
+    /// A completed main phase may still have explicit publication to retry.
+    /// Cancellation never becomes implicit permission to publish on recovery.
+    pub fn needs_publication_retry(&self) -> bool {
+        self.cancelled_at.is_none()
+            && self.publications.iter().any(|outcome| {
+                self.publication_bindings
+                    .values()
+                    .any(|id| *id == outcome.binding)
+                    && !outcome.status.is_published()
+            })
+    }
     /// Construct a fresh state for a workflow that is about to run for the first time.
     pub fn new(
         workflow_name: String,
@@ -259,6 +276,8 @@ impl WorkflowState {
         Self {
             schema_version: WORKFLOW_STATE_SCHEMA_VERSION,
             invocation_id: uuid::Uuid::new_v4(),
+            publication_bindings: Default::default(),
+            publications: Vec::new(),
             workflow_name,
             workflow_hash: hash,
             work_item,

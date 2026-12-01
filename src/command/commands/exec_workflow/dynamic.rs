@@ -5,6 +5,8 @@
 //! of `exec_workflow`, so it reaches that module's private items unchanged.
 
 use super::*;
+use crate::command::commands::worktree_lifecycle::PrimaryWorktree;
+use crate::command::project::worktree_guard::{LaunchMarker, PrelaunchWorktreeGuard};
 use crate::data::program_status::EffectiveStatus;
 use crate::engine::workflow::program_status::{
     countdown_duration, describe_status, reported_failure_reason, respond_to_report,
@@ -130,7 +132,10 @@ pub(crate) fn unresumed_dynamic_state_exists(state_git_root: &Path, key: &str) -
             // deliberately is not `is_complete()`: a failed or aborted run is
             // "complete" by that predicate — every step terminal — and it is
             // exactly the run whose missing workflow the user needs told about.
-            Ok(Some(state)) => completed_step_count(&state) < state.step_states.len(),
+            Ok(Some(state)) => {
+                completed_step_count(&state) < state.step_states.len()
+                    || state.needs_publication_retry()
+            }
             _ => false,
         }
     })
@@ -155,7 +160,7 @@ pub(crate) struct DynamicResumePlan {
     /// Validated step graph of the saved workflow.
     dag: crate::data::workflow_dag::WorkflowDag,
     /// The step the user chose to start from.
-    start_step: String,
+    start_step: Option<String>,
     /// Root the rewritten state must be written back to.
     state_root: PathBuf,
 }
@@ -513,6 +518,29 @@ impl ExecWorkflowCommand {
             PrerequisiteStart::CheckOnly(outcome) => return Ok(outcome),
         };
 
+        let project_launch_agents: Vec<_> = offered_agents
+            .iter()
+            .map(|agent| {
+                (
+                    agent.clone(),
+                    crate::data::config::agents::LaunchMode::Stdio,
+                )
+            })
+            .collect();
+        // Refused before a named project allocates any worktree.
+        if project_worktrees.is_some() {
+            preflight_before_worktrees(
+                &self.engines,
+                &base_session,
+                plan_access,
+                &project_launch_agents,
+                &effective_flags.overlay,
+            )?;
+        }
+        // Until a container starts, this owns what the attempt created: any
+        // failure, cancellation or early return removes only the clean, unused
+        // worktrees it added and names the rest.
+        let mut prelaunch = None;
         let (lifecycle, run_root, worktree_path, worktree_git_mount) = match lifecycle {
             Some(lifecycle) => {
                 // A confirmed resume answers the existing-worktree question
@@ -525,9 +553,17 @@ impl ExecWorkflowCommand {
                 let (lifecycle, worktree_path) =
                     frontend.prepare_worktree(lifecycle, choice).await?;
                 if let Some(set) = project_worktrees.as_mut() {
-                    frontend.with(|frontend| {
-                        set.after_primary(worktree_path.clone(), !primary_existed, frontend)
-                    })?;
+                    let primary = PrimaryWorktree {
+                        path: worktree_path.clone(),
+                        reused: primary_existed,
+                        branch: Some(lifecycle.branch().to_string()),
+                        created: lifecycle.created_worktree().cloned(),
+                        resumed: resume_plan.is_some(),
+                    };
+                    let (_, mut guard) =
+                        frontend.with(|frontend| set.after_primary_guarded(primary, frontend))?;
+                    guard.report_to(frontend.prelaunch_reporter());
+                    prelaunch = Some(guard);
                 }
                 let worktree_git_mount = if named_project {
                     None
@@ -553,17 +589,8 @@ impl ExecWorkflowCommand {
         };
         // One immutable plan for the leader, its repairs, every generated step,
         // retry and remediation agent (§12.1).
-        let project_launch_agents: Vec<_> = offered_agents
-            .iter()
-            .map(|agent| {
-                (
-                    agent.clone(),
-                    crate::data::config::agents::LaunchMode::Stdio,
-                )
-            })
-            .collect();
         // Held for the whole run (M3/F06); see the static runner.
-        let (project_plan, project_leases) = match resolve_workflow_plan(
+        let (project_plan, project_leases) = resolve_workflow_plan(
             &self.engines,
             &base_session,
             plan_access,
@@ -576,29 +603,34 @@ impl ExecWorkflowCommand {
             let leases = crate::command::commands::chat::project_launch::leases(
                 &base_session,
                 plan.as_deref(),
+                self.engines.runtime.as_ref(),
             )?;
             let contexts = match &plan {
                 Some(_) => ProjectRun::context_identities(&base_session, &self.engines)?,
                 None => Default::default(),
             };
             Ok((plan, (leases, contexts)))
-        }) {
-            Ok(admitted) => admitted,
-            Err(e) => {
-                if let Some(set) = &project_worktrees {
-                    frontend.with(|frontend| {
-                        set.rollback(set.checkouts(), frontend);
-                    });
-                }
-                return Err(e);
-            }
-        };
-        let project_run = project_plan.as_ref().map(|plan| ProjectRun {
-            plan: Arc::clone(plan),
-            worktrees: project_worktrees.take(),
-            _leases: project_leases.0,
-            contexts: project_leases.1,
-        });
+        })?;
+        let launched = prelaunch
+            .as_ref()
+            .map(PrelaunchWorktreeGuard::launch_marker)
+            .unwrap_or_default();
+        let project_run = project_plan
+            .as_ref()
+            .map(|plan| -> Result<_, CommandError> {
+                Ok(ProjectRun {
+                    git_sources: super::publication::capture_sources(
+                        plan,
+                        &self.engines.git_engine,
+                    )?,
+                    plan: Arc::clone(plan),
+                    worktrees: project_worktrees.take(),
+                    _leases: project_leases.0,
+                    contexts: project_leases.1,
+                    prelaunch: prelaunch.take(),
+                })
+            })
+            .transpose()?;
         // Pin the linked-worktree metadata before the leader can edit `.git`.
         prerequisites.flow.set_worktree(worktree_path.clone());
         let mount_path = run_root.clone();
@@ -627,7 +659,9 @@ impl ExecWorkflowCommand {
                 start_step,
                 state_root,
             } = *plan;
-            state.rewind_to(&dag, &start_step);
+            if let Some(start_step) = &start_step {
+                state.rewind_to(&dag, start_step);
+            }
             let store =
                 crate::data::workflow_state_store::WorkflowStateStore::at_git_root(state_root);
             store.save(&state).map_err(|e| {
@@ -637,7 +671,11 @@ impl ExecWorkflowCommand {
                 level: MessageLevel::Info,
                 text: format!(
                     "Resuming the previous dynamic workflow for work item {wi_key} \
-                     from step '{start_step}'"
+                     from {}",
+                    start_step
+                        .as_ref()
+                        .map(|s| format!("step '{s}'"))
+                        .unwrap_or_else(|| "unfinished repository publication".into())
                 ),
             });
             let workflow_name = crate::engine::workflow::workflow_name_for(&workflow);
@@ -831,6 +869,7 @@ impl ExecWorkflowCommand {
                     &mut engine_rx,
                     leader_grant_env.clone(),
                     project_plan.as_ref(),
+                    &launched,
                 )
                 .await?;
             match drive {
@@ -1019,6 +1058,16 @@ impl ExecWorkflowCommand {
 
         let start_points = workflow_resume_start_points(&dag, &previous.state);
         if start_points.is_empty() {
+            if previous.state.needs_publication_retry() {
+                return Ok(DynamicResumeOutcome::Resume(Box::new(DynamicResumePlan {
+                    workflow: previous.workflow,
+                    workflow_path: previous.workflow_path,
+                    state: previous.state,
+                    dag,
+                    start_step: None,
+                    state_root,
+                })));
+            }
             notify_dynamic_unavailable(work_item, "the previous dynamic workflow ran every step to completion; there is nothing to resume", frontend)?;
             return Ok(DynamicResumeOutcome::Fresh);
         }
@@ -1042,7 +1091,7 @@ impl ExecWorkflowCommand {
                     workflow_path: previous.workflow_path,
                     state: previous.state,
                     dag,
-                    start_step,
+                    start_step: Some(start_step),
                     state_root,
                 })))
             }
@@ -1183,6 +1232,7 @@ impl ExecWorkflowCommand {
             original_session: base_session,
             launch_modes,
             skip_state_resume_prompt,
+            agent_authored: true,
             prerequisites,
             project,
         };
@@ -1201,6 +1251,7 @@ impl ExecWorkflowCommand {
             self.workspace_access,
             self.settings_profile.as_ref(),
             self.profile_owner,
+            self.publication_owner,
         )
         .await
     }
@@ -1248,6 +1299,7 @@ impl ExecWorkflowCommand {
         engine_rx: &mut tokio::sync::mpsc::UnboundedReceiver<EngineRequest>,
         grant_env: Vec<(String, String)>,
         project_plan: Option<&Arc<crate::data::project::ResolvedProjectWorkspace>>,
+        launched: &LaunchMarker,
     ) -> Result<LeaderDriveOutcome, CommandError> {
         use crate::engine::agent_runtime::execution::{StuckEvent, KILLED_EXIT_CODE};
 
@@ -1389,6 +1441,7 @@ impl ExecWorkflowCommand {
             }
         };
 
+        launched.mark();
         let cancel = execution.cancel_handle();
         let mut stuck_rx = execution.subscribe_stuck();
         let handle = execution.handle().clone();

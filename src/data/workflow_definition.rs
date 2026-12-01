@@ -211,6 +211,9 @@ pub struct SetupStepEntry {
 /// A teardown step entry with optional per-step overlays.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TeardownStepEntry {
+    /// A request to ask the owner for this binding's credential; never authority.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub publication: Option<crate::data::project::publication::PublicationRequest>,
     #[serde(default)]
     pub overlays: Option<Vec<String>>,
     /// Named projects only: the bound repository slug whose checkout is this
@@ -332,6 +335,29 @@ impl Workflow {
         }?;
         validate_setup_teardown_overlays(&wf)?;
         validate_remediation_configs(&wf)?;
+        for (index, entry) in wf.teardown.iter().enumerate() {
+            if let Some(request) = &entry.publication {
+                if entry.repo.is_none()
+                    || !matches!(
+                        entry.step,
+                        TeardownStep::PushBranch { .. } | TeardownStep::CreatePullRequest { .. }
+                    )
+                {
+                    return Err(DataError::WorkflowState(format!("teardown step {index}: publication requests require an explicit repo and a push_branch or create_pull_request step")));
+                }
+                let remote =
+                    crate::data::workflow_prerequisites::GitRemoteUrl::parse(&request.remote);
+                if !crate::data::config::workflows::valid_env_name(&request.token_env)
+                    || remote.redacted != request.remote
+                    || !matches!(
+                        remote.kind,
+                        crate::data::workflow_prerequisites::GitRemoteKind::Https { .. }
+                    )
+                {
+                    return Err(DataError::WorkflowState(format!("teardown step {index}: publication requires a credential-free HTTPS remote and a valid token_env")));
+                }
+            }
+        }
         Ok(wf)
     }
 
@@ -361,10 +387,9 @@ impl Workflow {
     ///
     /// `slugs` is `None` for a Default-project session, where any selector is
     /// an error (there are no bindings to select). In a named project an
-    /// unknown slug is an error. Git fetch/publishing setup and teardown steps
-    /// (`pull_branch`, `push_branch`, `create_pull_request`, `poll_ci`) may
-    /// not select a secondary repository: the run's credential grants are
-    /// scoped to the primary repository and are never shared with another.
+    /// unknown slug is an error. Git fetch/CI steps remain primary-only.
+    /// Explicit secondary push/PR selectors require separate per-binding
+    /// admission; validation of a selector never grants authority.
     pub fn validate_repo_selectors(
         &self,
         slugs: Option<&[String]>,
@@ -380,14 +405,17 @@ impl Workflow {
             return Ok(());
         };
         for (location, repo) in &selectors {
-            if !slugs.iter().any(|s| s == repo) {
+            if !slugs.iter().any(|s| s.eq_ignore_ascii_case(repo)) {
                 return Err(DataError::WorkflowState(format!(
                     "{location}: unknown project repository `{repo}` (bound: {})",
                     slugs.join(", ")
                 )));
             }
         }
-        let secondary = |repo: &Option<String>| repo.as_deref().is_some_and(|r| primary != Some(r));
+        let secondary = |repo: &Option<String>| {
+            repo.as_deref()
+                .is_some_and(|r| !primary.is_some_and(|p| p.eq_ignore_ascii_case(r)))
+        };
         for (i, entry) in self.setup.iter().enumerate() {
             if secondary(&entry.repo)
                 && matches!(
@@ -402,14 +430,7 @@ impl Workflow {
             }
         }
         for (i, entry) in self.teardown.iter().enumerate() {
-            if secondary(&entry.repo)
-                && matches!(
-                    entry.step,
-                    TeardownStep::PushBranch { .. }
-                        | TeardownStep::CreatePullRequest { .. }
-                        | TeardownStep::PollCi { .. }
-                )
-            {
+            if secondary(&entry.repo) && matches!(entry.step, TeardownStep::PollCi { .. }) {
                 return Err(DataError::WorkflowState(format!(
                     "teardown step {i}: publishing steps cannot select secondary repository `{}`; workflow credential grants cover only the primary repository",
                     entry.repo.as_deref().unwrap_or_default()

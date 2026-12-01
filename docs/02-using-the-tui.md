@@ -674,9 +674,47 @@ Press **Ctrl+P** to select. The strip expands to show full project names. The ye
 | **Up** / **Down** | Move the highlight through the projects and the **+**. Nothing switches yet |
 | **Enter** or **Ctrl+P** | Switch to the highlighted project |
 | **Enter** on **+** | Open the New project wizard |
+| **Ctrl+E** | Open the highlighted project's overview without switching tabs (`Edit`, or `Review` when approval is needed) |
+| **Ctrl+D** | Ask to delete the highlighted named project |
 | **Esc** | Leave selection without switching |
 
 Outside selection, the arrow keys do what they normally do.
+
+The selection hint strip above the command box shows the actions available for
+the highlighted project. Ctrl-E and Ctrl-D do nothing on Default, **+ New
+Project**, or a project whose current state does not allow that action. On an
+open project whose configuration is missing or cannot be read, the strip shows
+**Ctrl-E Repair details**: Ctrl-E then shows why it is unavailable and, on the
+owner's machine, which project folder failed to load, so you can repair or
+restore its `config.json` (or press **x** in its empty view to close it). Outside
+project selection, Ctrl-D keeps its usual meaning of switching to the next tab.
+
+### Project overview and editor
+
+Press **Ctrl-E** while a named project is highlighted to open its centered
+overview without selecting that project. Choose **Project details**,
+**Project settings**, or **Review and save** with **Up/Down** and **Enter**.
+Changes in these sections stay in one draft; awman writes nothing until you
+review and save the whole draft.
+
+| Section | Keys |
+|---|---|
+| Project details | **Enter** edits the name, adds a repository, toggles setup source, or makes the selected repository primary. **m** changes mount scope; **p** makes primary; **r** or **Delete** removes a repository. **Esc** returns to overview. |
+| Project settings | The list shows project value, effective value, and setting source. **Enter** changes a value; **u** or **Delete** unsets it. **Esc** returns to overview. |
+| Review and save | Review pending changes, validation problems, and affected repositories. **Enter** or **s** saves when checks pass; **v** checks again; **r** reviews the kept draft against the latest revision after a conflict. **Esc** returns to overview. |
+| Approval review | A project needing approval shows changes since approval, or explains that previous binding details are unavailable and lists all current repositories. Press **a** to approve. |
+| Unsaved changes | **Esc** from the overview asks what to do. **d** discards and closes; **Esc**, **k**, or **Enter** keeps editing. |
+| Delete confirmation | **Ctrl-D** opens a confirmation naming the project folder that will be removed and noting that repositories remain. **Cancel** is selected by default; use **Left/Right** or **Tab**, then **Enter**, or press **y** to delete. **Esc** or **n** cancels. |
+
+On a stale revision or validation problem, the editor keeps the entire draft,
+shows the issues, and refreshes the displayed baseline, including when another
+save lands before your first check in **Review and save**; press **r** to
+review the kept draft against it. Removing the primary repository leaves the
+project with no primary until you choose another with **p**; awman never picks
+one for you. In a terminal too short for the input box, the field being edited
+is shown on one line with its name and value. An unapproved project
+is read-only until you approve it; after approval, the editor reopens in
+editable mode. **PgUp/PgDn** scroll long sections and dialogs.
 
 ### Tabs in a project
 
@@ -690,7 +728,9 @@ awman remembers the selected project for the next time you start it in the same 
 
 A project that [needs approval](07-configuration.md#editing-and-approving-a-project), or whose `config.json` is missing or unreadable, is marked `!` and cannot run until you fix it. If one of its repositories has moved or disappeared, new tabs and commands fail with an error naming it. awman never falls back to Default for a broken project.
 
-The TUI creates and selects projects. To rename, change or delete one, see [Managing projects](07-configuration.md#managing-projects).
+The TUI can create, select, review, edit, approve and delete projects. See
+[Managing projects](07-configuration.md#managing-projects) for command-line
+options and approval details.
 
 ---
 

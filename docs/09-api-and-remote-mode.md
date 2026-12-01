@@ -660,6 +660,40 @@ The worker feature uses a per-session FIFO queue to serialize command execution.
 
 Track progress with `GET /v1/worker/commands/{id}`, or inspect a session's queue depth, running command and recent completions with [`GET /v1/worker/sessions/{id}/queue`](#get-session-queue-status).
 
+### Target-issued project admission
+
+Queued jobs in a named project require a one-use admission issued by the
+target that owns the project. When `awman remote session start` or
+`awman remote exec prompt` runs from a named project tab, awman asks the target
+to admit the project binding and prompt. The target resolves the project and
+repositories from its own approved project record; the client does not send
+host paths, mount permissions, image identities, or configuration. The target
+then queues one headless prompt job against the admitted session.
+
+Admission is owner-local: only the authenticated owner using the target's
+local listener can issue or revoke it. API-key callers cannot adopt project
+admission, and the network listener does not grant this authority. The target
+project and binding must exist and remain approved and authorized there.
+Admission expires at the earlier of 24 hours after issue or its queue deadline.
+It can be used once for the sealed session and prompt; replay is refused. An
+admission that has started is not automatically retried after an uncertain
+failure or restart. Revoking an admission that has not started takes effect
+immediately; revoking a started one stops its next check from passing (the
+response says `"effective": "next_checkpoint"`) but does not stop a running
+agent. A finished admission cannot be revoked.
+
+This supports only a single first-party, headless `exec prompt` job using a
+target-prepared immutable image, with credential delivery disabled. The target
+refuses workflows and workflow pools, custom agent definitions, API-key
+adoption, secrets or provider credentials, selected project skills or
+explicitly requested global skills, host agent settings or native host state,
+environment and directory overlays, and configuration that cannot be frozen
+and rechecked. Changes to project settings, bindings or the prepared image
+before execution invalidate the admission. Docker Sandboxes and unsupported
+runtime or binding changes are refused too. Ordinary worker command
+submissions without project admission cannot run a named-project job. Windows
+named projects, Docker Sandboxes, and WSP project leases remain unsupported.
+
 ---
 
 ## HTTP API

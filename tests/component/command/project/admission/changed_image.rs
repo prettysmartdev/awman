@@ -1,0 +1,81 @@
+use awman::{
+    data::session::{AgentHandle, Session},
+    engine::{
+        agent_runtime::*,
+        container::{runtime::ImageMetadata, BuildRequest},
+        error::EngineError,
+    },
+};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
+pub(super) struct ChangedImage {
+    pub inner: Arc<super::super::chat_exec::Runtime>,
+    pub changed: AtomicBool,
+}
+impl AgentRuntimeEngine for ChangedImage {
+    fn runtime_name(&self) -> &'static str {
+        self.inner.runtime_name()
+    }
+    fn display_name(&self) -> &'static str {
+        self.inner.display_name()
+    }
+    fn capabilities(&self) -> &Capabilities {
+        self.inner.capabilities()
+    }
+    fn is_available(&self) -> bool {
+        true
+    }
+    fn ready_agent(
+        &self,
+        image: &str,
+        options: ReadyAgentOptions,
+        sink: &mut dyn awman::data::message::UserMessageSink,
+    ) -> Result<(), EngineError> {
+        self.inner.ready_agent(image, options, sink)
+    }
+    fn image_exists(&self, image: &str) -> Result<bool, EngineError> {
+        self.inner.image_exists(image)
+    }
+    fn image_home_dir(&self, image: &str) -> Result<Option<String>, EngineError> {
+        self.inner.image_home_dir(image)
+    }
+    fn inspect_image(&self, image: &str) -> Result<Option<ImageMetadata>, EngineError> {
+        let mut metadata = self.inner.inspect_image(image)?;
+        if self.changed.load(Ordering::SeqCst) {
+            if let Some(m) = &mut metadata {
+                m.id = format!("sha256:{}", "b".repeat(64));
+            }
+        }
+        Ok(metadata)
+    }
+    fn build_image(
+        &self,
+        request: &BuildRequest,
+        sink: &mut dyn FnMut(&str),
+    ) -> Result<(), EngineError> {
+        self.inner.build_image(request, sink)
+    }
+    fn build(&self, options: ResolvedAgentOptions) -> Result<Box<dyn AgentInstance>, EngineError> {
+        self.inner.build(options)
+    }
+    fn list_running(&self, session: &Session) -> Result<Vec<AgentHandle>, EngineError> {
+        self.inner.list_running(session)
+    }
+    fn list_running_all(&self) -> Result<Vec<AgentHandle>, EngineError> {
+        self.inner.list_running_all()
+    }
+    fn list_running_with_name_prefix(&self, prefix: &str) -> Result<Vec<AgentHandle>, EngineError> {
+        self.inner.list_running_with_name_prefix(prefix)
+    }
+    fn stats(&self, handle: &AgentHandle) -> Result<AgentStats, EngineError> {
+        self.inner.stats(handle)
+    }
+    fn stop(&self, handle: &AgentHandle) -> Result<(), EngineError> {
+        self.inner.stop(handle)
+    }
+    fn attach(&self, handle: &AgentHandle) -> Result<Box<dyn AgentInstance>, EngineError> {
+        self.inner.attach(handle)
+    }
+}

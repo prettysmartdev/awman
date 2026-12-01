@@ -499,10 +499,145 @@ impl PushPublisher {
     }
 }
 
+/// Explicit workflow publication mechanics. The command layer supplies an
+/// admitted destination and a container carrying only that binding's grant.
+impl crate::engine::git::GitEngine {
+    pub fn publish_in_container(
+        container: &dyn crate::engine::agent_runtime::background::AgentExec,
+        step: &crate::data::workflow_definition::TeardownStep,
+        options: &crate::engine::workflow::step_commands::StepCommandOptions,
+        branch: &str,
+        head: &str,
+    ) -> Result<crate::data::project::publication::PublicationStatus, EngineError> {
+        use crate::data::project::publication::PublicationStatus;
+        use crate::data::workflow_definition::TeardownStep;
+        use crate::engine::workflow::step_commands::{teardown_step_to_shell_with, transport_git};
+        let quote = |s: &str| format!("'{}'", s.replace('\'', "'\\''"));
+        let remote = options
+            .remote_url
+            .as_deref()
+            .ok_or_else(|| EngineError::Git("publication destination missing".into()))?;
+        let git = transport_git(options);
+        let (command, env) = teardown_step_to_shell_with(step, options);
+        let command = match step {
+            TeardownStep::PushBranch { .. } => {
+                // Probe before *every* retry. A lost successful push response
+                // cannot cause a second write. Never force or accept refspecs.
+                format!("set -eu; actual=$({git} ls-remote --heads -- {} {}); if [ \"$actual\" != {} ]; then {command}; fi",
+                    quote(remote), quote(&format!("refs/heads/{branch}")), quote(&format!("{head}\trefs/heads/{branch}")))
+            }
+            TeardownStep::CreatePullRequest { base, .. } => {
+                let base = base
+                    .as_ref()
+                    .map(|b| format!(" --base {}", quote(b)))
+                    .unwrap_or_default();
+                // gh must act on the granted repository, never one it infers
+                // from the container's cwd or another binding's remotes.
+                let repository = github_repository(remote).ok_or_else(|| {
+                    EngineError::Git(
+                        "pull request destination is not an HTTPS host/owner/name repository"
+                            .into(),
+                    )
+                })?;
+                // A failed lookup must not be mistaken for an empty result.
+                // If create's response is lost, the next run finds this PR.
+                // Only an *open* PR is reused: a merged or closed one never
+                // proposes the new commits, so a new PR is created.
+                format!("set -eu; export GH_REPO={}; existing=$(gh pr list --repo {} --state open --head {}{base} --json url --jq '.[0].url // empty'); if [ -n \"$existing\" ]; then printf 'awman_existing_pr\\n%s\\n' \"$existing\"; else {command}; fi", quote(&repository), quote(&repository), quote(branch))
+            }
+            _ => return Err(EngineError::Git("not a publication step".into())),
+        };
+        let command = format!("set -eu; test \"$(git rev-parse HEAD)\" = {} || exit 2; test \"$(git symbolic-ref --short HEAD)\" = {} || exit 2; status=$(git status --porcelain) || exit 2; if [ -n \"$status\" ]; then printf '%s\\n' 'secondary_publication_dirty_checkout' >&2; exit 2; fi; {command}", quote(head), quote(branch));
+        let result = container.exec(&command, env.as_ref())?;
+        if result.exit_code != 0 {
+            if result
+                .stderr
+                .contains("secondary_publication_dirty_checkout")
+            {
+                return Err(EngineError::Config(
+                    "secondary_publication_dirty_checkout".into(),
+                ));
+            }
+            // Credentialed transport output is not a user-facing error.
+            return Err(EngineError::Git(
+                "secondary publication failed; checkout retained; retry rechecks remote state"
+                    .into(),
+            ));
+        }
+        match step {
+            TeardownStep::PushBranch { .. } => Ok(PublicationStatus::Pushed {
+                branch: branch.into(),
+                head: head.into(),
+            }),
+            TeardownStep::CreatePullRequest { .. } => {
+                let url = result
+                    .stdout
+                    .lines()
+                    .find(|line| line.starts_with("https://") && line.contains("/pull/"))
+                    .ok_or_else(|| {
+                        EngineError::Git(
+                            "pull request response uncertain; retry checks existing pull requests"
+                                .into(),
+                        )
+                    })?;
+                Ok(PublicationStatus::PullRequest {
+                    branch: branch.into(),
+                    head: head.into(),
+                    url: url.into(),
+                    created: !result
+                        .stdout
+                        .lines()
+                        .any(|line| line == "awman_existing_pr"),
+                })
+            }
+            _ => unreachable!(),
+        }
+    }
+}
+
+/// `HOST/OWNER/NAME` for `gh --repo`/`GH_REPO`, from a credential-free HTTPS
+/// remote such as `https://github.com/owner/name.git`. `None` for anything
+/// else (another scheme, a port, extra path segments or unsafe characters).
+fn github_repository(remote: &str) -> Option<String> {
+    let rest = remote.strip_prefix("https://")?;
+    let rest = rest.strip_suffix('/').unwrap_or(rest);
+    let rest = rest.strip_suffix(".git").unwrap_or(rest);
+    let parts: Vec<&str> = rest.split('/').collect();
+    let [host, owner, name] = parts.as_slice() else {
+        return None;
+    };
+    let safe = |s: &str| {
+        !s.is_empty()
+            && !s.starts_with('-')
+            && s.chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+    };
+    (safe(host) && safe(owner) && safe(name)).then(|| format!("{host}/{owner}/{name}"))
+}
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    #[test]
+    fn pull_requests_target_only_a_plain_https_repository() {
+        assert_eq!(
+            github_repository("https://github.com/team/web.git").as_deref(),
+            Some("github.com/team/web")
+        );
+        assert_eq!(
+            github_repository("https://ghe.example/team/web").as_deref(),
+            Some("ghe.example/team/web")
+        );
+        for bad in [
+            "ssh://github.com/team/web.git",
+            "https://github.com:8443/team/web.git",
+            "https://github.com/team/web/extra",
+            "https://github.com/-team/web",
+            "/srv/secondary.git",
+        ] {
+            assert_eq!(github_repository(bad), None, "{bad}");
+        }
+    }
     #[test]
     fn failure_codes_follow_the_shared_table() {
         for (kind, stage, code) in [

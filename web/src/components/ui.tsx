@@ -32,7 +32,7 @@ export function Modal({ title, children, onDismiss, initialFocus }: { title: str
     (node?.querySelector<HTMLElement>(initialFocus ?? 'input:not(:disabled),textarea:not(:disabled),button:not(:disabled),[tabindex="0"]') ?? node)?.focus();
     const trap = (event: KeyboardEvent) => {
       if (event.key !== 'Tab' || event.ctrlKey || event.altKey || event.metaKey) return;
-      const nodes = [...(node?.querySelectorAll<HTMLElement>('button:not(:disabled),input:not(:disabled),textarea:not(:disabled),select,[tabindex="0"],a[href]') ?? [])];
+      const nodes = [...(node?.querySelectorAll<HTMLElement>('button:not(:disabled),input:not(:disabled),textarea:not(:disabled),select:not(:disabled),[tabindex="0"],a[href]') ?? [])].filter(node => !node.closest('[hidden]'));
       const first = nodes[0]; const last = nodes[nodes.length - 1];
       if (!first) { event.preventDefault(); return; }
       if (event.shiftKey && (document.activeElement === first || document.activeElement === node)) { last?.focus(); event.preventDefault(); }

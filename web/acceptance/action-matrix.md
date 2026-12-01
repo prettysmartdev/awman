@@ -327,6 +327,8 @@ Legend: parity `engine_trace` = identical engine-side outcome for the scripted a
 | `projects.strip` | Browse and select projects | Switch between project groups and see background attention | n/a | frontend_frame: ProjectsProjection snapshot and projects delta; select via ProjectRequest | Project square in the left strip; compact project selector on narrow layouts | visible_control: Left project strip or compact app-bar selector | present | `projects` | engine | required | wire_frame |
 | `projects.create` | Create a project | Group authorized repositories with a shared setup choice | n/a | frontend_frame: typed validate and create ProjectRequest operations | New project (+) button | visible_control: Project strip + button, including Default-only state | present | `projects` | engine | required | wire_frame |
 | `projects.observer` | Observer project permissions | Inspect project state without changing daemon-owned organization | n/a | frontend_frame: observer ProjectRequest mutation refusal | Project state remains visible; controls are disabled | visible_control: Project strip and dialogs | present | `projects` | engine | required | view_only |
+| `projects.editor` | View and edit authorized project metadata | Inspect an authorized project without switching tabs and save one metadata draft, retaining input after rejection | Ctrl-E | frontend_frame: editor_open/editor_preview/editor_save with ProjectEditorCandidate; server ProjectActionProjection and field issues | Project Details beside each named project; narrow Details menu; Save metadata | visible_control: Project strip Details or compact Details menu → Project details form | present | `projects` | engine | required | wire_frame |
+| `projects.owner_operations` | Owner project approval, deletion and configuration writes | Find the owner-shell repair path for approval, deletion and project settings | Ctrl-E / Ctrl-D | none: Browser provides guidance only; no owner-operation requests or config changes | unavailable: These actions require local owner authority; browser metadata saves always carry an empty config list. — Owner shell guidance from the project action projection | display: Project details → Owner shell guidance | unavailable | `projects` | engine | required | view_only |
 
 ## Web entry points to add or move
 
@@ -346,13 +348,13 @@ None.
 
 | status | rows |
 |---|---|
-| required | 221 |
-| total | 221 |
+| required | 223 |
+| total | 223 |
 
 ## Entry-point counts
 
 | entry | rows |
 |---|---|
-| present | 217 |
-| unavailable | 4 |
-| total | 221 |
+| present | 218 |
+| unavailable | 5 |
+| total | 223 |

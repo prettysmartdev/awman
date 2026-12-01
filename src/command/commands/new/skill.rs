@@ -142,13 +142,16 @@ pub(super) async fn run(
                     "skill name must be at most 64 characters".into(),
                 ));
             }
-            // Project-owned setup keeps skills in the project folder.
-            let setup = crate::engine::image_prep::image_setup_root(&command.session);
+            // Project-owned setup keeps skills in the project folder's
+            // `.awman/skills`; a repository setup uses its `.claude/skills`.
+            let setup = crate::command::project::authoring::authoring_setup_root(&command.session);
             let dirs = SkillDirs::from_setup_root(command.session.env(), &setup)?;
             let dir = if f.global {
                 dirs.global_dir()
+            } else if setup.is_project_owned() {
+                setup.skills_dir()
             } else {
-                dirs.repo_dir().expect("repository session")
+                SkillDirs::repo_dir_for(setup.path())
             }
             .join(&name);
             let path = dir.join("SKILL.md");
@@ -161,6 +164,10 @@ pub(super) async fn run(
             } else {
                 setup.path().to_path_buf()
             };
+            // Admit the launch before the seed exists (WI 0118).
+            let prepared = prepare_new(command, "new skill", frontend)?;
+            require_destination(&prepared, f.global, &path, "new skill", frontend)?;
+            let created_dirs = missing_dirs(&dir);
             write_seed(&root, &path, &seed)?;
             author_artifact(
                 command,
@@ -172,6 +179,11 @@ pub(super) async fn run(
                     yolo: f.yolo,
                     yolo_authorized: f.yolo_authorized,
                     summary,
+                },
+                prepared,
+                CreatedSeed {
+                    files: vec![(path.clone(), seed.into_bytes())],
+                    dirs: created_dirs,
                 },
                 frontend,
             )

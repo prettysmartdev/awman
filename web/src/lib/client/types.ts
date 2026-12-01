@@ -750,7 +750,7 @@ export type InstanceDelta =
 export type ProjectEntryStatus = { state: 'ready' | 'needs_approval' } | { state: 'unavailable'; code: string; message: string };
 export type ProjectSetupSource = 'primaryRepo' | 'project';
 export interface ProjectRepoView { id: Uuid; slug: string; root_display: string; mount_scope: 'gitRoot' | 'directory'; guest_path: string; is_primary: boolean; available: boolean }
-export interface ProjectEntry { id: Uuid | null; name: string; abbreviation: string; status: ProjectEntryStatus; tabs: TabId[]; last_tab: TabId | null; attention: number; setup_source: ProjectSetupSource | null; revision: string | null; repos: ProjectRepoView[] }
+export interface ProjectEntry { id: Uuid | null; name: string; abbreviation: string; status: ProjectEntryStatus; tabs: TabId[]; last_tab: TabId | null; attention: number; setup_source: ProjectSetupSource | null; revision: string | null; repos: ProjectRepoView[]; actions?: ProjectActionProjection }
 export interface MalformedProjectView { dir_name: string; code: string; message: string }
 export interface ProjectsProjection { revision: number; sidebar_visible: boolean; selected: Uuid | null; entries: ProjectEntry[]; malformed: MalformedProjectView[] }
 export type ProjectIssueField = { field: 'name' | 'primary' | 'setup_source' | 'general' } | { field: 'repo' | 'slug'; index: number };
@@ -759,6 +759,9 @@ export type RepoDraftSource = { kind: 'local'; path: string } | { kind: 'remote'
 export interface RepoDraft { slug?: string; source: RepoDraftSource; mount_scope?: 'gitRoot' | 'directory' }
 export interface ProjectDraft { name: string; repos: RepoDraft[]; primary: number; setup_source: ProjectSetupSource }
 export type ProjectRequestWire = { op: 'list' } | { op: 'validate'; draft: ProjectDraft } | { op: 'create'; draft: ProjectDraft }
+  | { op: 'editor_open'; project_id: Uuid }
+  | { op: 'editor_preview' | 'editor_save'; project_id: Uuid; candidate: ProjectEditorCandidate }
+  | { op: 'approval_review'; project_id: Uuid }
   | { op: 'edit'; project_id: Uuid; revision: string; edit: ProjectEditWire } | { op: 'approve'; project_id: Uuid; revision: string }
   | { op: 'delete'; project_id: Uuid; revision: string } | { op: 'select'; project_id: Uuid | null } | { op: 'close'; project_id: Uuid } | { op: 'reorder'; order: Uuid[] };
 export type ProjectEditWire = { edit: 'rename'; name: string } | { edit: 'add_repo'; repo: RepoDraft } | { edit: 'remove_repo'; repo: Uuid } | { edit: 'set_primary'; repo: Uuid } | { edit: 'set_setup_source'; source: ProjectSetupSource };
@@ -769,8 +772,41 @@ export interface ProjectValidation { ok: boolean; issues: ProjectIssue[]; previe
 export interface ProjectViewWire { id: Uuid; name: string; dir_name: string; project_dir: string; status: ProjectEntryStatus; revision: string; setup_source: ProjectSetupSource; primary_repo_id: Uuid; repos: ProjectRepoView[] }
 export interface ProjectListWire { projects: ProjectViewWire[]; malformed: MalformedProjectView[] }
 export type ProjectResponseWire = { kind: 'list'; projects: ProjectListWire } | { kind: 'validation'; validation: ProjectValidation }
+  | { kind: 'editor'; baseline: ProjectEditorBaseline }
+  | { kind: 'editor_preview'; preview: ProjectEditorPreview }
+  | { kind: 'editor_save'; result: ProjectBatchSave }
+  | { kind: 'approval_review'; review: ProjectBindingDiff }
   | { kind: 'project'; project: ProjectViewWire; next: ('first_tab' | 'refresh_audit')[] } | { kind: 'selected'; focus_tab?: TabId | null } | { kind: 'done' };
 export type ProjectResultWire = { status: 'ok'; response: ProjectResponseWire } | { status: 'error'; code: string; message: string; issues: ProjectIssue[] };
+
+// Mirrors data::project::{editor,binding_diff}; authority is projected by Layer 2.
+export type ProjectManagementAction = 'open_editor' | 'edit_metadata' | 'edit_config' | 'approve' | 'delete';
+export interface ProjectActionState { action: ProjectManagementAction; unavailable?: 'not_a_named_project' | 'owner_only' | 'observer' | 'binding_unauthorized' | 'needs_approval' | 'in_use' | 'unreconciled_use' | 'malformed' | 'not_applicable' | null; label: string; hint: string }
+export interface ProjectActionProjection { actions: ProjectActionState[] }
+export type ProjectMountScope = 'gitRoot' | 'directory';
+export interface EditorRepo { id: Uuid; slug: string; source: string; mount_scope: ProjectMountScope; guest_path: string; is_primary: boolean }
+export interface ProjectConfigEntry { key: string; project_value?: unknown; effective_value?: unknown; provenance: string; settable: boolean }
+export interface ProjectEditorBaseline { project_id: Uuid; revision: string; name: string; project_dir: string; repos: EditorRepo[]; primary: Uuid; setup_source: ProjectSetupSource; config: ProjectConfigEntry[]; actions: ProjectActionProjection; approval_review?: ProjectBindingDiff | null; read_only: boolean }
+export type CandidateRepo = { kind: 'existing'; id: Uuid; mount_scope?: ProjectMountScope } | { kind: 'new'; repo: RepoDraft };
+export type CandidatePrimary = { kind: 'existing'; value: Uuid } | { kind: 'index'; value: number } | { kind: 'unselected' };
+export interface CandidateMetadata { name: string; repos: CandidateRepo[]; primary: CandidatePrimary; setup_source: ProjectSetupSource }
+export type CandidateConfigChange = { op: 'set'; key: string; value: unknown } | { op: 'unset'; key: string };
+export interface ProjectEditorCandidate { opening_revision: string; metadata: CandidateMetadata; config: CandidateConfigChange[] }
+export type ProjectEditorField = { field: 'name' | 'primary' | 'setup_source' | 'revision' | 'authority' | 'lease' | 'general' } | { field: 'repo'; at: number } | { field: 'config'; at: string };
+export interface ProjectEditorIssue { code: string; field: ProjectEditorField; message: string }
+export interface PendingChange { field: ProjectEditorField; label: string; from?: string | null; to?: string | null }
+export interface AffectedBinding { id?: Uuid | null; slug: string; source: string; mount_scope: ProjectMountScope; guest_path: string; effect: 'added' | 'removed' | 'reauthorized' | 'changed' }
+export interface ProjectEditorPreview { ok: boolean; baseline_revision: string; issues: ProjectEditorIssue[]; metadata_changes: PendingChange[]; config_changes: PendingChange[]; affected_bindings: AffectedBinding[] }
+export type ProjectBatchSave = { outcome: 'saved'; revision: string; baseline: ProjectEditorBaseline } | { outcome: 'refused'; issues: ProjectEditorIssue[]; baseline?: ProjectEditorBaseline | null };
+export interface BindingDiffEntry { id: Uuid; slug: string; source: string; canonical_root?: string | null; mount_scope: ProjectMountScope; is_primary: boolean }
+export type BindingChange = { change: 'added' | 'removed'; binding: BindingDiffEntry }
+  | { change: 'moved'; id: Uuid; slug: string; from: string; to: string }
+  | { change: 'slug_changed'; id: Uuid; from: string; to: string }
+  | { change: 'mount_scope_changed'; id: Uuid; slug: string; from: ProjectMountScope; to: ProjectMountScope }
+  | { change: 'primary_changed'; from: Uuid; to: Uuid }
+  | { change: 'setup_source_changed'; from: ProjectSetupSource; to: ProjectSetupSource }
+  | { change: 'renamed'; from: string; to: string };
+export interface ProjectBindingDiff { baseline: 'recorded' | 'legacy_unavailable' | 'never_approved'; approved_digest?: string | null; current_digest: string; current_revision: string; changes: BindingChange[]; current: BindingDiffEntry[]; current_setup_source: ProjectSetupSource; issues: { binding?: Uuid | null; code: string; message: string }[] }
 
 export type InstanceDeltaType = InstanceDelta['delta'];
 export type InstanceDeltaOf<T extends InstanceDeltaType> = Extract<InstanceDelta, { delta: T }>;

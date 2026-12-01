@@ -27,7 +27,7 @@ mod session_worktree;
 pub mod transport;
 
 pub use frontend::{GitCommand, GitFrontend};
-pub use session_worktree::{FetchLocalOutcome, WorktreeEntry, WorktreeUpdate};
+pub use session_worktree::{FetchLocalOutcome, WorktreeChanges, WorktreeEntry, WorktreeUpdate};
 
 fn path_from_git_bytes(bytes: &[u8]) -> PathBuf {
     #[cfg(unix)]

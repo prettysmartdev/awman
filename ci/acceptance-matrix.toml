@@ -277,3 +277,39 @@ feature = "builtin"
 status = "covered"
 gate = "native-diagnostic"
 tests = ["awman-cli::guest exec::two_repository_project_and_setup_mounts_are_isolated_in_the_guest"]
+
+# WI 0118 named project follow-up.
+[[cell]]
+subsystem = "projects"
+mode = "contract"
+backend = "both"
+runtime = "private fake runtime"
+platform = "all-hosted"
+feature = "default"
+status = "covered"
+gate = "pr"
+tests = ["awman-cli::component command::project::management::a_local_owner_manages_a_project_from_create_to_delete_without_raw_api", "awman-cli::component security::project::editor_authority::a_browser_cannot_smuggle_owner_only_config_through_a_metadata_save", "awman-cli::component command::project::skills::project_discovery_and_native_delivery_agree_despite_competing_repositories", "awman-cli::component engine::project::skills::default_sessions_mount_each_requested_global_skill_from_its_own_directory", "awman-cli::component command::project::authoring::new_in_a_project_tab_seeds_only_the_project_setup_after_admission", "awman-cli::component command::project::publication::a_selector_never_lends_the_primary_credential_and_resume_rechecks_grants", "awman-cli::component command::project::prelaunch_worktrees::chat_late_launch_failure_removes_only_this_attempts_unused_worktrees", "awman-cli::component security::project::lease_reconcile::a_live_owner_keeps_every_marker_and_is_never_inspected_away", "awman-cli::component command::project::lease_reconcile::every_kind_of_crashed_use_clears_once_the_runtime_proves_absence", "awman-cli::component daemon::project::lease_reconcile::owner_delete_recovers_a_crash_after_startup_and_keeps_a_surviving_container", "awman-cli::component command::project::admission::target_enqueue_restart_dequeue_and_replay_checks_use_the_sealed_plan", "awman-cli::component command::project::admission::a_skill_added_after_admission_never_reaches_a_queued_agent"]
+
+[[cell]]
+subsystem = "projects"
+mode = "boundary"
+backend = "both"
+runtime = "docker"
+platform = "linux-x64"
+feature = "default"
+status = "blocked"
+reason = "no real-runtime test yet exercises project skill visibility, labeled-container crash reconciliation or per-binding Git publication"
+owner = "maintainer"
+release_impact = "do not claim WI 0118 skill delivery, crash recovery or secondary publication as qualified on a real runtime"
+
+[[cell]]
+subsystem = "projects"
+mode = "boundary"
+backend = "both"
+runtime = "apple-containers"
+platform = "macos-arm64"
+feature = "default"
+status = "blocked"
+reason = "Apple and builtin runtimes have no project-resource inspection, so crashed project markers are never cleared automatically there"
+owner = "maintainer"
+release_impact = "do not claim automatic crash-lease recovery on Apple Containers or the builtin runtime"

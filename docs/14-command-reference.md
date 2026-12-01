@@ -47,6 +47,7 @@ Available via: CLI, TUI, API
 |---|---|---|---|---|---|---|
 | `--agent` | string | `claude` | — | — | CLI, TUI, API | Code agent to install in the Dockerfile.dev container: claude, codex, opencode, opencode-v2, cursor, copilot, cline, antigravity, or the name of a custom agent defined in .awman/agents/ or ~/.awman/agents/. |
 | `--aspec` | bool | false | — | — | CLI, TUI, API | Download aspec templates to the current project. |
+| `--project` | string | — | — | — | CLI | Run in this named project (name or ID), as a project tab would. Local owner only; an unknown or unapproved project is an error. |
 
 ---
 
@@ -66,6 +67,7 @@ Available via: CLI, TUI, API
 | `--json` | bool | false | `--headless` | — | CLI, TUI, API | Suppress human output and print structured JSON. Implies --headless. |
 | `--agent` | string (optional) | — | — | — | CLI, TUI, API | Agent to check and build (overrides .awman/config.json). Reviews and approves a custom agent definition that needs approval. |
 | `--prepare-only` | bool | false | — | `--refresh` | CLI, TUI, API | Prepare images only: skip the host agent check, credential refresh and agent audit. Authentication is reported as not checked. |
+| `--project` | string | — | — | — | CLI | Run in this named project (name or ID), as a project tab would. Local owner only; an unknown or unapproved project is an error. |
 
 ---
 
@@ -93,6 +95,7 @@ Available via: CLI, TUI, API (local owner only; requires --automation, --setting
 | `--settings-profile` | string (optional) | — | — | — | CLI, TUI, API | Use a named private settings/history profile for the agent in this repository ([a-z0-9][a-z0-9_-]{0,62}; a name, not a path). |
 | `--agent-session` | string (optional) | — | — | — | CLI, TUI, API | Resume this exact agent-owned conversation id from the selected settings profile (requires --settings-profile; not an awman session id). |
 | `--automation` | enum, optional (`=value` only; bare = `auto`): auto, require_full | — | — | — | CLI, TUI, API | Own the agent's turn lifecycle and report status assurance: --automation (auto) or --automation=require_full (requires --settings-profile). |
+| `--project` | string | — | — | — | CLI | Run in this named project (name or ID), as a project tab would. Local owner only; an unknown or unapproved project is an error. |
 
 ---
 
@@ -342,6 +345,7 @@ Available via: CLI, TUI, API
 | `--agent-session` | string (optional) | — | — | — | CLI, TUI, API | Resume this exact agent-owned conversation id from the selected settings profile (requires --settings-profile; not an awman session id). |
 | `--automation` | enum, optional (`=value` only; bare = `auto`): auto, require_full | — | — | — | CLI, TUI, API | Own the agent's turn lifecycle and report status assurance: --automation (auto) or --automation=require_full (requires --settings-profile). |
 | `--prerequisite-identity` | string (optional) | — | — | — | CLI, TUI, API | Git identity for commit_changes and every agent container: host (your global git identity), "Name <email>", or deny. Never granted by --yes. |
+| `--project` | string | — | — | — | CLI | Run in this named project (name or ID), as a project tab would. Local owner only; an unknown or unapproved project is an error. |
 
 ### `awman exec workflow`
 
@@ -382,6 +386,7 @@ Available via: CLI, TUI, API
 | `--json` | bool | false | `--headless` | — | CLI, TUI, API | Print the workflow outcome and prerequisite report as JSON. |
 | `--read-only-workspace` | bool | false | — | `--allow-docker` | CLI, TUI, API | Mount the workspace read-only; the agent can write only to /awman/output, mounted contexts and /tmp. |
 | `--settings-profile` | string (optional) | — | — | — | CLI, TUI, API | Use a named private settings/history profile for the agent in this repository ([a-z0-9][a-z0-9_-]{0,62}; a name, not a path). |
+| `--project` | string | — | — | — | CLI | Run in this named project (name or ID), as a project tab would. Local owner only; an unknown or unapproved project is an error. |
 
 ---
 
@@ -1048,6 +1053,128 @@ Available via: CLI, TUI, API
 | `--no-audit` | bool | false | — | `--audit` | CLI, TUI, API | Do not run the Dockerfile refresh agent, and do not ask. |
 | `--build` | bool | false | — | — | CLI, TUI, API | Build the project base and agent images from the project folder. |
 | `--agent` | string | — | — | — | CLI, TUI, API | Agent to prepare and to run the refresh with; defaults to the configured agent. |
+
+### `awman project create`
+
+Create a named project.
+
+Create a named project that binds one or more local repositories or working directories. Each binding is checked and authorized now; nothing is created if any check fails.
+
+Available via: CLI, TUI
+
+Runs without a working agent runtime — reachable even when the configured runtime cannot be started on this host.
+
+| Argument | Kind | Required | Help |
+|---|---|---|---|
+| `name` | string | yes | Display name of the project. |
+
+| Flag | Kind | Default | Implies | Conflicts | Frontends | Help |
+|---|---|---|---|---|---|---|
+| `--repo` | string (repeatable) | [] | — | — | CLI, TUI | Bind a Git repository: [SLUG=]PATH. Repeatable; the first is the default primary. |
+| `--directory` | string (repeatable) | [] | — | — | CLI, TUI | Bind a plain directory (directory mount scope): [SLUG=]PATH. Repeatable. |
+| `--primary` | string | — | — | — | CLI, TUI | The default primary repository, by slug or path. |
+| `--setup-source` | enum: primary-repo, project | — | — | — | CLI, TUI | Where ordinary setup comes from: primary-repo (the primary repository's .awman) or project (the project's own folder). |
+| `--default-agent` | string | — | — | — | CLI, TUI | Default agent for a project with project-owned setup. |
+| `--json` | bool | false | — | — | CLI, TUI | Print the result as JSON. |
+
+### `awman project list`
+
+List named projects.
+
+Available via: CLI, TUI
+
+Runs without a working agent runtime — reachable even when the configured runtime cannot be started on this host.
+
+| Flag | Kind | Default | Implies | Conflicts | Frontends | Help |
+|---|---|---|---|---|---|---|
+| `--json` | bool | false | — | — | CLI, TUI | Print the result as JSON. |
+
+### `awman project show`
+
+Show a project's repositories, setup source and status.
+
+Show a project's repositories with their mount scopes, the default primary, the setup source, the status and the revision. For a project that changed outside awman it also shows the binding review (`project approve` uses the same review).
+
+Available via: CLI, TUI
+
+Runs without a working agent runtime — reachable even when the configured runtime cannot be started on this host.
+
+| Argument | Kind | Required | Help |
+|---|---|---|---|
+| `project` | string | yes | Project name or ID. |
+
+| Flag | Kind | Default | Implies | Conflicts | Frontends | Help |
+|---|---|---|---|---|---|---|
+| `--json` | bool | false | — | — | CLI, TUI | Print the result as JSON. |
+
+### `awman project edit`
+
+Change a project's name, repositories, primary, setup source or settings.
+
+Change a project in one save: every requested change is validated together, every resulting binding is re-authorized, and the project file is written once or not at all. Project settings use --config-set/--config-unset; `project.*` metadata is not a setting. A project that changed outside awman must be approved first.
+
+Available via: CLI, TUI
+
+Runs without a working agent runtime — reachable even when the configured runtime cannot be started on this host.
+
+| Argument | Kind | Required | Help |
+|---|---|---|---|
+| `project` | string | yes | Project name or ID. |
+
+| Flag | Kind | Default | Implies | Conflicts | Frontends | Help |
+|---|---|---|---|---|---|---|
+| `--name` | string | — | — | — | CLI, TUI | Rename the project (its ID does not change). |
+| `--add-repo` | string (repeatable) | [] | — | — | CLI, TUI | Add a Git repository: [SLUG=]PATH. Repeatable. |
+| `--add-directory` | string (repeatable) | [] | — | — | CLI, TUI | Add a plain directory (directory mount scope): [SLUG=]PATH. Repeatable. |
+| `--remove-repo` | string (repeatable) | [] | — | — | CLI, TUI | Remove a repository by slug or ID. Its files are not touched. Repeatable. |
+| `--mount-scope` | string (repeatable) | [] | — | — | CLI, TUI | Change a repository's mount scope: REPO=git-root\|directory. Repeatable. |
+| `--primary` | string | — | — | — | CLI, TUI | The default primary repository, by slug or ID. |
+| `--setup-source` | enum: primary-repo, project | — | — | — | CLI, TUI | Where ordinary setup comes from: primary-repo (the primary repository's .awman) or project (the project's own folder). |
+| `--config-set` | string (repeatable) | [] | — | — | CLI, TUI | Set a project setting: KEY=VALUE (as `config set` parses it). Repeatable. |
+| `--config-unset` | string (repeatable) | [] | — | — | CLI, TUI | Remove a project setting: KEY. Repeatable. |
+| `--dry-run` | bool | false | — | — | CLI, TUI | Show the changes, affected repositories and any problems without saving. |
+| `--revision` | string | — | — | — | CLI, TUI | The project revision this change starts from (from `project show --json`). A stale revision changes nothing. Defaults to the revision this command reads and shows. |
+| `--json` | bool | false | — | — | CLI, TUI | Print the result as JSON. |
+
+### `awman project approve`
+
+Review and approve a project's changed repositories or setup source.
+
+Show what changed since the project was last approved — added, removed and moved repositories, mount scopes, the primary and the setup source — and every current repository. With --yes, re-check and authorize every repository and approve exactly the reviewed revision.
+
+Available via: CLI, TUI
+
+Runs without a working agent runtime — reachable even when the configured runtime cannot be started on this host.
+
+| Argument | Kind | Required | Help |
+|---|---|---|---|
+| `project` | string | yes | Project name or ID. |
+
+| Flag | Kind | Default | Implies | Conflicts | Frontends | Help |
+|---|---|---|---|---|---|---|
+| `--yes` | bool | false | — | — | CLI, TUI | Commit the change. Without it the command only shows what it would do. |
+| `--revision` | string | — | — | — | CLI, TUI | The project revision this change starts from (from `project show --json`). A stale revision changes nothing. Defaults to the revision this command reads and shows. |
+| `--json` | bool | false | — | — | CLI, TUI | Print the result as JSON. |
+
+### `awman project delete`
+
+Delete a project's own folder. Its repositories are not touched.
+
+Show the project folder that would be removed and the repositories that stay. With --yes, remove the folder. Refused while a session, job or run of the project is active.
+
+Available via: CLI, TUI
+
+Runs without a working agent runtime — reachable even when the configured runtime cannot be started on this host.
+
+| Argument | Kind | Required | Help |
+|---|---|---|---|
+| `project` | string | yes | Project name or ID. |
+
+| Flag | Kind | Default | Implies | Conflicts | Frontends | Help |
+|---|---|---|---|---|---|---|
+| `--yes` | bool | false | — | — | CLI, TUI | Commit the change. Without it the command only shows what it would do. |
+| `--revision` | string | — | — | — | CLI, TUI | The project revision this change starts from (from `project show --json`). A stale revision changes nothing. Defaults to the revision this command reads and shows. |
+| `--json` | bool | false | — | — | CLI, TUI | Print the result as JSON. |
 
 ---
 

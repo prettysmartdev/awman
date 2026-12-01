@@ -1180,7 +1180,54 @@ prompt = "Update the client to call the new endpoint in /workspace/repos/api."
 
 `repo` sets where a step starts; the other repositories stay mounted. An unknown slug is an error, and so is any `repo` in a Default project run.
 
-Credentials and publishing cover the **primary repository only**. These steps cannot name another repository: `pull_branch` and `poll_ci` in setup; `push_branch`, `create_pull_request` and `poll_ci` in teardown. Other steps, such as `run_shell` and `commit_changes`, can.
+Automatic project publication covers the **primary repository only**. Setup `pull_branch` and `poll_ci`, and teardown `push_branch`, `create_pull_request` and `poll_ci`, cannot name a secondary repository through the ordinary workflow steps. Other steps, such as `run_shell` and `commit_changes`, can name one.
+
+### Explicitly publishing a secondary repository
+
+A named-project teardown can request a push or pull request for a secondary
+repository by setting `repo` and adding a `publication` block to that
+publishing step. For example:
+
+```toml
+[[teardown]]
+type = "push_branch"
+repo = "web"
+abort_on_failure = true
+[teardown.publication]
+remote = "https://github.com/example/web.git"
+token_env = "WEB_PUBLISH_TOKEN"
+```
+
+Use the same `repo` and `[teardown.publication]` fields on a
+`create_pull_request` teardown step to request a secondary pull request.
+
+The workflow entry is a request, not permission to use credentials. In an
+owner's interactive run, awman asks for consent for the named repository,
+destination host and remote, operation and token environment variable.
+Choose **Authorize this run** to grant it or **Leave unpublished** to deny
+it. Resuming asks again. Headless and non-owner runs do not grant secondary
+publication, and every publishing step needs its own `[teardown.publication]`
+block and this run's consent: a `repo` selector alone never publishes.
+
+`token_env` must name a variable you set aside for publication, ending in
+`_PUBLISH_TOKEN` (for example `WEB_PUBLISH_TOKEN`). awman refuses any other
+name, so a workflow cannot send an unrelated secret such as an API key to a
+Git host. A dynamic workflow written by a leader agent cannot request
+secondary publication at all; publish its retained checkout yourself. A secondary
+publication does not inherit the primary repository's token or host `gh`
+login, and the configured token must be available for the granted operation.
+Secondary publication currently supports HTTPS with `token_env`; SSH and
+credential-acquire commands are refused. If a publish is denied or fails,
+the workflow reports the retained checkout path so you can review and publish
+it yourself.
+
+Secondary publication is never added to automatic publishing: primary push,
+pull-request and CI repair behavior cannot publish a secondary repository on
+its own. The remote, binding and branch are checked when the requested action
+runs, and the remote must still be the URL the repository had before the
+first agent ran: if an agent changes it, the repository stays unpublished.
+A pull request is reused only while it is open; if the branch's earlier pull
+request was merged or closed, awman opens a new one.
 
 ### Checks before the first step
 
@@ -1195,7 +1242,7 @@ With `--worktree` (or the worktree implied by `--yolo`, `--auto` or `--dynamic`)
 - A writable run is refused, before anything is created, if the project includes a plain directory.
 - The primary repository's worktree behaves as described under [Worktrees](#worktrees), including the questions and [merge-back](#worktree-merge-back).
 - Worktree branches and directories of a project workflow include the project's folder name, so two projects that share a repository never use the same worktree. A branch that already existed before the run is never deleted, even when its unused worktree is removed.
-- Other repositories get a worktree named for the same run. It starts from the last commit, so uncommitted files are not in it. At the end, awman removes one that was not used, and keeps and lists any with changes: their path and branch. It **never merges or pushes them**; review and publish them yourself.
+- Other repositories get a worktree named for the same run. It starts from the last commit, so uncommitted files are not in it. At the end, awman removes one that was not used, and keeps and lists any with changes: their path and branch. It does not automatically merge or publish them; use the [explicit secondary publication](#explicitly-publishing-a-secondary-repository) request when a named-project workflow should push or open a pull request for one.
 - Resuming reuses the worktrees. A fresh run stops if another repository still has a worktree of that name; resume the earlier run, or remove it with `git worktree remove`.
 - If a merge fails, no merge-fix agent runs in a project, even if you or `--on-merge-failure agent` ask for one; awman says so and keeps the worktree for you to resolve.
 

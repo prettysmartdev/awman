@@ -39,6 +39,12 @@ impl SharedWorkflowFrontend {
         self.with(|frontend| frontend.replay_queued());
     }
 
+    /// Where a prelaunch worktree cleanup that runs on an early return
+    /// reports.
+    pub(crate) fn prelaunch_reporter(&self) -> Box<dyn UserMessageSink + Send> {
+        Box::new(PrelaunchReporter(self.clone()))
+    }
+
     pub(crate) fn into_agent_frontend(self) -> Box<dyn AgentFrontend> {
         Box::new(self.0)
     }
@@ -122,4 +128,23 @@ impl UserMessageSink for SharedWorkflowFrontend {
     fn report_image_stale(&mut self, warning: &crate::data::execution_event::ImageStaleWarning) {
         self.with(|frontend| frontend.report_image_stale(warning));
     }
+}
+
+struct PrelaunchReporter(SharedWorkflowFrontend);
+
+impl UserMessageSink for PrelaunchReporter {
+    fn write_message(&mut self, message: UserMessage) {
+        // Never block: an unwinding caller may still hold the frontend.
+        match (self.0).0.try_lock() {
+            Ok(mut frontend) => {
+                // The command is ending; queued output must reach the user.
+                frontend.set_pty_active(false);
+                frontend.replay_queued();
+                frontend.write_message(message);
+            }
+            Err(_) => tracing::warn!(target: "awman::prelaunch", "{}", message.text),
+        }
+    }
+
+    fn replay_queued(&mut self) {}
 }

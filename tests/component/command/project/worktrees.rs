@@ -531,3 +531,78 @@ fn host_ping_exclusions_cover_every_binding_checkout_and_setup() {
     assert!(pinned.contains(&f.pin.bindings[1].host_root));
     assert!(pinned.contains(&f.pin.setup_root.path().to_path_buf()));
 }
+
+/// A secondary that was created but cannot then be verified is kept and
+/// named, never force-removed: a concurrent writer's changes survive (review
+/// finding: verification failure bypassed the conservative guard).
+#[test]
+fn an_unverifiable_new_secondary_is_kept_with_concurrent_changes() {
+    use std::os::unix::fs::PermissionsExt;
+    let s = crate::support::sandbox(
+        "command::project::worktrees::an_unverifiable_new_secondary_is_kept_with_concurrent_changes",
+    );
+    let f = fixture(&s, false, false);
+    let plain = GitEngine::with_env(f.env.clone());
+    let web_root = f.pin.bindings[1].host_root.clone();
+    let web_tree = plain.worktree_path_named(&web_root, "demo").unwrap();
+    let real = s
+        .command("sh")
+        .args(["-c", "command -v git"])
+        .run()
+        .stdout_text();
+    let bin = s.work().join("verify-bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let mark = s.work().join("verify-fails");
+    // After the secondary's `worktree add`, another writer edits it, and the
+    // ownership check that follows fails.
+    std::fs::write(
+        bin.join("git"),
+        format!(
+            "#!/bin/sh\ncase \" $* \" in\n *\" --git-common-dir \"*) [ -f '{mark}' ] && exit 1;;\nesac\n'{real}' \"$@\"\nrc=$?\ncase \" $* \" in\n *\" worktree add \"*'{tree}'*) if [ $rc -eq 0 ]; then echo concurrent > '{tree}/concurrent.txt'; touch '{mark}'; fi;;\nesac\nexit $rc\n",
+            mark = mark.display(),
+            real = real.trim(),
+            tree = web_tree.display(),
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(bin.join("git"), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let mut vars: std::collections::BTreeMap<String, String> = s
+        .env()
+        .iter()
+        .map(|(k, v)| {
+            (
+                k.to_string_lossy().into_owned(),
+                v.to_string_lossy().into_owned(),
+            )
+        })
+        .collect();
+    let path = format!("{}:{}", bin.display(), vars.get("PATH").unwrap());
+    vars.insert("PATH".into(), path);
+    let git = Arc::new(GitEngine::with_env(
+        awman::data::config::env::EnvSnapshot::from_full_env(vars)
+            .with_invocation(s.work(), vec!["awman".into()]),
+    ));
+    let mut set = ProjectWorktreeSet::plan(
+        Arc::clone(&git),
+        &f.pin,
+        uuid::Uuid::new_v4(),
+        &name(),
+        WorkspaceAccess::ReadWrite,
+    )
+    .unwrap();
+    let mut sink = Sink::default();
+    let root = f.pin.primary_binding().host_root.clone();
+    assert!(prepare_all(&mut set, &plain, &root, &mut sink).is_err());
+    assert!(mark.exists(), "the injected failure ran");
+    assert_eq!(
+        std::fs::read_to_string(web_tree.join("concurrent.txt")).unwrap(),
+        "concurrent\n"
+    );
+    assert!(
+        sink.0
+            .iter()
+            .any(|m| m.contains("kept worktree") && m.contains(&web_tree.display().to_string())),
+        "{:?}",
+        sink.0
+    );
+}

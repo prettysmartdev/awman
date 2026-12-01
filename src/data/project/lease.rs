@@ -27,6 +27,13 @@ pub struct ProjectUseRecord {
     pub id: uuid::Uuid,
     pub project_id: ProjectId,
     pub owner: ProjectUseOwner,
+    /// The runtime endpoint (for example `docker:<daemon id>`) that may hold
+    /// this use's containers, recorded when a launch acquires the lease.
+    /// Reconciliation accepts an absence proof only from that endpoint.
+    /// `None` for a use that launches nothing, or whose endpoint could not
+    /// be identified (a launching owner then never clears automatically).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime: Option<String>,
 }
 /// The durable marker is removed on a normal drop; a process crash leaves it for explicit recovery.
 #[derive(Debug)]
@@ -108,6 +115,7 @@ impl ProjectLeaseStore {
         id: ProjectId,
         owner: ProjectUseOwner,
         setup: bool,
+        runtime: Option<String>,
     ) -> Result<ProjectUseLease, DataError> {
         let lifecycle = self.lock(id, "lifecycle", LockMode::Shared)?;
         let setup = if setup {
@@ -122,6 +130,7 @@ impl ProjectLeaseStore {
             id: uuid::Uuid::new_v4(),
             project_id: id,
             owner,
+            runtime,
         };
         let path = dir.join(format!("{}.json", record.id));
         let owner_lock =
@@ -143,13 +152,32 @@ impl ProjectLeaseStore {
         id: ProjectId,
         owner: ProjectUseOwner,
     ) -> Result<ProjectUseLease, DataError> {
-        self.acquire_record(id, owner, false)
+        self.acquire_record(id, owner, false, None)
+    }
+    /// A use that may start containers on `runtime` (its endpoint identity,
+    /// `None` when it could not be read).
+    pub fn acquire_launch_use(
+        &self,
+        id: ProjectId,
+        owner: ProjectUseOwner,
+        runtime: Option<String>,
+    ) -> Result<ProjectUseLease, DataError> {
+        self.acquire_record(id, owner, false, runtime)
     }
     pub fn acquire_writable_setup(&self, id: ProjectId) -> Result<ProjectUseLease, DataError> {
+        self.acquire_writable_setup_on(id, None)
+    }
+    /// A writable setup mount held by a launch on `runtime`.
+    pub fn acquire_writable_setup_on(
+        &self,
+        id: ProjectId,
+        runtime: Option<String>,
+    ) -> Result<ProjectUseLease, DataError> {
         self.acquire_record(
             id,
             ProjectUseOwner::WritableSetup(uuid::Uuid::new_v4()),
             true,
+            runtime,
         )
     }
     pub fn acquire_delete(&self, id: ProjectId) -> Result<File, DataError> {
@@ -172,26 +200,184 @@ impl ProjectLeaseStore {
         }
         Ok(lock)
     }
-    /// Call only after Layer 2 reconciles this exact persisted session/job/run with its runtime.
-    /// An alive owner can never be cleared, and an unknown record never authorizes cleanup.
-    pub fn reconcile_crashed_use(&self, record: &ProjectUseRecord) -> Result<(), DataError> {
-        let _lifecycle = self.lock(record.project_id, "lifecycle", LockMode::Exclusive)?;
-        let path = self
-            .records_dir(record.project_id)
-            .join(format!("{}.json", record.id));
-        let owner = private_files::lock_private_timeout(
-            &path.with_extension("lock"),
+    /// How many of `records` no process holds any more: markers a crash left
+    /// behind and reconciliation has not cleared. Read-only; a lock that cannot
+    /// be checked is not counted (the marker still blocks).
+    pub fn abandoned_uses(&self, records: &[ProjectUseRecord]) -> usize {
+        records
+            .iter()
+            .filter(|record| {
+                matches!(
+                    private_files::lock_private_timeout(
+                        &self.owner_lock_path(record),
+                        LockMode::Shared,
+                        Duration::ZERO,
+                        || Ok(()),
+                    ),
+                    Ok(Some(_))
+                )
+            })
+            .count()
+    }
+
+    fn marker_path(&self, record: &ProjectUseRecord) -> PathBuf {
+        self.records_dir(record.project_id)
+            .join(format!("{}.json", record.id))
+    }
+
+    fn owner_lock_path(&self, record: &ProjectUseRecord) -> PathBuf {
+        self.marker_path(record).with_extension("lock")
+    }
+
+    /// Remove the exact marker `record` only if no process holds the project or
+    /// the marker, and `proof` succeeds while this holds both the exclusive
+    /// lifecycle lock and the marker's owner lock. This closes the gap between
+    /// runtime inspection and marker removal. Only Layer 2 reconciliation may
+    /// supply `proof`; an unknown record never authorizes cleanup.
+    pub fn examine_crashed_use(
+        &self,
+        record: &ProjectUseRecord,
+        proof: impl FnOnce() -> Result<bool, DataError>,
+    ) -> Result<CrashedUseAttempt, DataError> {
+        private_files::create_private_dir(&self.root)?;
+        let Some(_lifecycle) = private_files::lock_private_timeout(
+            &self
+                .root
+                .join(format!("{}.lifecycle.lock", record.project_id)),
             LockMode::Exclusive,
             Duration::ZERO,
             || Ok(()),
         )?
-        .ok_or_else(|| DataError::Other("project use still has a live owner".into()))?;
+        else {
+            return Ok(CrashedUseAttempt::OwnerLive);
+        };
+        let path = self.marker_path(record);
+        let Some(_owner) = private_files::lock_private_timeout(
+            &self.owner_lock_path(record),
+            LockMode::Exclusive,
+            Duration::ZERO,
+            || Ok(()),
+        )?
+        else {
+            return Ok(CrashedUseAttempt::OwnerLive);
+        };
         let current: Option<ProjectUseRecord> = private_files::read_private_json(&path)?;
         if current.as_ref() != Some(record) {
-            return Err(DataError::Other("project recovery marker changed".into()));
+            return Ok(CrashedUseAttempt::MarkerChanged);
+        }
+        if !proof()? {
+            return Ok(CrashedUseAttempt::Unproven);
+        }
+        // Recheck after the potentially slow runtime query as well. A changed
+        // marker is never removed based on evidence collected for its prior bytes.
+        let current: Option<ProjectUseRecord> = private_files::read_private_json(&path)?;
+        if current.as_ref() != Some(record) {
+            return Ok(CrashedUseAttempt::MarkerChanged);
         }
         private_files::remove_private_file(&path)?;
-        drop(owner);
-        Ok(())
+        Ok(CrashedUseAttempt::Removed)
+    }
+}
+
+/// What [`ProjectLeaseStore::examine_crashed_use`] did with one marker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CrashedUseAttempt {
+    Removed,
+    /// A process still holds the project or this marker.
+    OwnerLive,
+    /// The marker on disk is not the record that was examined.
+    MarkerChanged,
+    /// The proof did not establish that the use has ended.
+    Unproven,
+}
+
+#[cfg(test)]
+mod reconciliation_lock_tests {
+    use super::*;
+    use crate::data::config::env::EnvSnapshot;
+
+    fn fixture(
+        label: &'static str,
+    ) -> (
+        awman_test_support::TestSandbox,
+        ProjectLeaseStore,
+        ProjectUseRecord,
+        PathBuf,
+    ) {
+        let sandbox = super::super::testing::named(label);
+        let env = EnvSnapshot::with_overrides([
+            ("HOME", sandbox.home().to_string_lossy().as_ref()),
+            (
+                "AWMAN_HOME",
+                sandbox.awman_home().to_string_lossy().as_ref(),
+            ),
+        ]);
+        let store = ProjectLeaseStore::from_env(&env).unwrap();
+        let record = ProjectUseRecord {
+            version: 1,
+            id: uuid::Uuid::new_v4(),
+            project_id: ProjectId::new(),
+            owner: ProjectUseOwner::Session(crate::data::session::SessionId::new()),
+            runtime: None,
+        };
+        let path = store
+            .records_dir(record.project_id)
+            .join(format!("{}.json", record.id));
+        private_files::create_private_dir(&store.records_dir(record.project_id)).unwrap();
+        private_files::write_private_json_atomic(&path, &record, || Ok(())).unwrap();
+        (sandbox, store, record, path)
+    }
+
+    #[test]
+    fn failed_runtime_proof_keeps_the_marker() {
+        let (_sandbox, store, record, path) = fixture("lease-runtime-proof-failed");
+        assert_eq!(store.abandoned_uses(std::slice::from_ref(&record)), 1);
+        assert_eq!(
+            store.examine_crashed_use(&record, || Ok(false)).unwrap(),
+            CrashedUseAttempt::Unproven
+        );
+        assert!(path.exists());
+    }
+
+    #[test]
+    fn a_held_use_is_neither_abandoned_nor_examined() {
+        let (_sandbox, store, record, _path) = fixture("lease-held-use");
+        let live = store.acquire_use(record.project_id).unwrap();
+        assert_eq!(store.abandoned_uses(std::slice::from_ref(live.record())), 0);
+        // Any live use of the project keeps every marker, even a dead one.
+        for marker in [live.record(), &record] {
+            assert_eq!(
+                store
+                    .examine_crashed_use(marker, || panic!("no inspection of a live project"))
+                    .unwrap(),
+                CrashedUseAttempt::OwnerLive
+            );
+        }
+        assert_eq!(store.outstanding_uses(record.project_id).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_marker_changed_during_runtime_inspection_is_kept() {
+        let (_sandbox, store, record, path) = fixture("lease-marker-changed-during-inspection");
+        let result = store.examine_crashed_use(&record, || {
+            let changed = ProjectUseRecord {
+                owner: ProjectUseOwner::Operation(uuid::Uuid::new_v4()),
+                ..record.clone()
+            };
+            private_files::write_private_json_atomic(&path, &changed, || Ok(()))?;
+            Ok(true)
+        });
+        assert_eq!(result.unwrap(), CrashedUseAttempt::MarkerChanged);
+        assert!(path.exists());
+    }
+
+    #[test]
+    fn exact_marker_is_removed_after_proof_under_locks() {
+        let (_sandbox, store, record, path) = fixture("lease-runtime-proof-success");
+        assert_eq!(
+            store.examine_crashed_use(&record, || Ok(true)).unwrap(),
+            CrashedUseAttempt::Removed
+        );
+        assert!(!path.exists());
     }
 }

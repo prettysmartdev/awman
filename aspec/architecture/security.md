@@ -312,6 +312,218 @@ This is the one sanctioned case of mounting part of the awman home into a contai
   selecting a project and opening a tab in one are refused for them by the same check that already
   protects other instance mutations.
 
+### Approved baseline and approval review (WI 0118)
+
+- The private approval record stores, for each project, the digest **and the canonical metadata
+  bytes that digest covers** (`ProjectMetadata::canonical_bytes`: key-sorted JSON without
+  insignificant whitespace). Both are written in the same atomic, locked store update that records
+  the approval; a record never carries a baseline that does not hash to its digest. Reading a
+  baseline re-hashes the bytes and refuses a mismatch or unparsable bytes: a damaged store yields no
+  baseline and no diff, never a guessed one.
+- The baseline is the only "before" side of a binding diff. The project file is agent-writable and
+  is never used as its own history. The diff is a Layer 2 read model computed against a freshly
+  verified current record: added, removed and moved roots, slug, mount scope, primary and setup
+  source changes, plus the complete current binding list with canonical roots (so a symlink or
+  reparse change, a shared Git common directory and a nested or submodule root are visible).
+- **Legacy records.** An approval written before this contract has a digest and no baseline. It
+  keeps approving unchanged metadata exactly as before. When that metadata changes, review states
+  `previous binding details unavailable` and shows every current binding; it never presents an
+  empty or invented diff. The next explicit approval records a baseline.
+- Approval remains an explicit local-owner action that re-validates and re-authorizes every
+  binding. A typed edit, a rename, an editor save or an agent's write never approves an unapproved
+  base. Approval review, like approval, is owner-only: `GET /v1/projects/{id}/approval` is refused
+  to browsers and API keys.
+
+### Project editor batch save (WI 0118)
+
+The project editor (TUI, browser, CLI, HTTP) edits through one typed candidate/preview/save
+operation over the existing project operations and config service.
+
+- A **candidate** is the complete intended result (name, the whole repository list with mount
+  scopes, primary, setup source, and ordinary project-config changes) plus the **opening revision**
+  the editor started from. Preview and save take the same value.
+- **Whole-candidate validation.** Preview and save validate the entire candidate and re-authorize
+  every resulting binding and every restrictive setting for the calling principal, exactly as
+  creation does. Issues are reported per field. Preview writes nothing.
+- **Compare-and-swap, one write.** Save takes the existing locks and leases in the existing order
+  (lifecycle, catalogue, project, approval), compares the opening revision with the current file,
+  authorizes the exact in-memory candidate, and only then publishes the one project file with a
+  single atomic rename and records its approval, or writes nothing. No reader ever observes a
+  candidate whose authorization is still pending. A settings-only candidate (unchanged metadata
+  digest) leaves the approval record untouched; for a metadata change, a stop between the file
+  and the approval write leaves the changed metadata unapproved (`NeedsApproval`), which fails
+  closed and is repaired by an explicit, reviewed approval. There is
+  no per-section write and no partial save. A stale revision, a validation or authorization issue,
+  an unapproved base, or a live writable-setup lease refuses the whole candidate, leaves the file
+  and the approval record unchanged, and returns the issues with a fresh baseline. The frontend
+  keeps the draft; nothing is merged automatically against changed authority.
+- **Owner-only fields.** Ordinary project-config changes require owner-local authority, like
+  `config set --project`. A candidate from a browser or API key that carries any config change is
+  refused as a whole; its metadata part is not applied either. Approval and deletion are not part
+  of a candidate at all. Project metadata (`project.*`) is never reachable through the config part,
+  and config changes obey the project layer's trust limits (no global-only keys, narrowing only).
+- **Action projection.** Layer 2 states, per project and caller, which management actions are
+  available and why not (`ProjectActionProjection`). Frontends render controls and key hints only
+  from it and treat a missing action as unavailable. The projection is presentation data: every
+  operation re-checks authority when it runs, and an owner-only action has no disabled-but-callable
+  path for other callers. Observers read filtered state and can save nothing.
+
+### Target-issued admission (WI 0118)
+
+A queued or remote named-project job runs only under an admission the executing target issued
+(`POST /v1/projects/{id}/admissions`, worker feature).
+
+- **Issue.** The target authenticates the caller, authorizes every binding against its own roots
+  and stored project, requires local-owner approval or adoption when the approving principal
+  differs from the caller, prepares and inspects the complete agent/image pool and context
+  identities, and seals a versioned private run snapshot. The request carries job intent only; a
+  client path, authority, image or configuration value is rejected, not ignored.
+- **Token.** 256 bits from the operating system's CSPRNG, opaque, returned once in the issuing
+  response. The target stores only its SHA-256 in private admission state outside every mount and
+  compares in constant time. A token never appears in logs, errors, events, process arguments,
+  environment variables or persisted job specifications other than as that hash.
+- **Binding.** One admission is bound to one target, one authenticated caller, one run ID and at
+  most one queued job, together with the sealed project revision, metadata digest, binding digest
+  and setup identity. Presenting it to another target, as another caller, or for another run or
+  job is refused.
+- **Expiry and consumption.** An admission that has not started expires 24 hours after issue or at
+  an earlier queue deadline supplied at issue; a deadline never extends the lifetime. An expired
+  job needs a new admission. Creating the job consumes the enqueue right, so a replay cannot create
+  a second job. After start, only a recorded retry or restart of the same run may reference the
+  admission, and only until terminal completion and owned cleanup.
+- **Recheck.** At dequeue, restart, retry and immediately before container launch the target loads
+  the snapshot and verifies: snapshot version; target, revision, binding and setup identities; the
+  current principal and revocation policy; source on-disk identities; frozen configuration and
+  definitions; the immutable image; and the complete mount union. The mount-union validator
+  classifies every resolved container option field exhaustively (a new field fails to compile until
+  classified) and accepts an engine-owned mount only at exactly a guarded path. At launch the target
+  policy is the intersection of the configuration on disk and the live configuration the job was
+  dequeued under, so a narrowing in either is honored. Current security may **narrow or
+  revoke** an admitted run. It never silently widens it, re-pins an image or re-reads live project
+  configuration. A daemon restart between enqueue and execution never replays a job whose outcome
+  is uncertain.
+- **Refusals.** Forged, unknown, replayed, expired, revoked and mismatched tokens and changed
+  sources or images fail before any agent starts, with stable codes that do not echo the token.
+  Custom definitions without frozen delivery and secret values without provider references are
+  refused at issue until those deliveries exist. Windows named projects, Docker Sandboxes project
+  launches and WSP project leases remain refused. Frontend selection and client paths grant nothing.
+- **Journal.** Lookups (including every queued job's dequeue) never rewrite the journal; a journal
+  over 16 MiB is refused, never truncated or reset. Terminal, revoked and expired-unstarted records
+  are pruned 7 days after they stop being usable, with their private run state. Revocation applies
+  only to an issued, enqueued or started admission, records who revoked it and when, and never
+  rewrites a terminal record; a started run is refused at its next checkpoint. Storage failures are
+  reported with a fixed message (HTTP 500), never raw private paths.
+
+### Secondary repository publication (WI 0118)
+
+- Automatic merge, push and pull-request creation apply to the primary repository only.
+- A workflow publishing step may name another bound repository with a stable selector. The
+  selector is not authority.
+- Publishing a secondary needs a **per-binding grant**: one binding, one normalized remote, the
+  allowed operations (push, pull request) and that repository's own credential. Layer 2 admits
+  each explicit action after checking the binding's current remote against the granted one, the
+  operation, and the grant; a missing, mismatched or denied grant leaves the repository unpublished
+  and reports its retained checkout.
+- The primary repository's token or key is never used for a secondary, as a default or as a retry.
+  Each credential reaches only the step container for its own repository under the existing
+  workflow-grant rules above.
+- Grants are ephemeral command state and are rechecked on resume. Publication state is recorded
+  per repository: a push of an unchanged head and a pull request that already exists are no-ops,
+  pushes are never forced, and a dirty retained checkout is not published.
+- A step's `publication` block (`remote` and `token_env`) is a request for the owner's separate
+  consent, never authority. It is denied for unattended and non-owner runs, asked anew on resume,
+  and a prerequisite token `use=deny` still restricts it. Only HTTPS token-environment grants are
+  supported; SSH and token-command references are refused. The variable must be dedicated to
+  publication (its name ends in `_PUBLISH_TOKEN`), so workflow content can never name an unrelated
+  process secret. A request in a workflow generated by a dynamic leader agent is refused. The
+  consent prompt names the destination host and remote as well as the variable. A step without its
+  own `publication` block is never published, and a remembered owner decision never stands in for
+  this run's consent (it is not keyed by project or workflow).
+- Each binding's remote URLs are captured with its Git metadata layout before the first agent runs
+  (including a dynamic leader). Publication requires the current remote to equal the captured one,
+  so an agent that rewrites a writable checkout's `remote.<name>.url` cannot choose where a granted
+  credential is sent.
+- An explicit pull request is created against the granted repository only (`gh --repo` and
+  `GH_REPO` derived from the granted HTTPS remote). Only an *open* pull request for the branch
+  counts as existing; a merged or closed one does not, and a new one is opened.
+- `WorkflowEngine` owns step state and `GitEngine` the Git mechanics; no frontend calls Git.
+
+### Crash-lease reconciliation (WI 0118)
+
+A crashed process can leave a project lifecycle marker. awman removes one automatically only on
+proof, at startup and before a project mutation or deletion:
+
+- Reconciliation holds the project's lifecycle lock exclusively and the marker's owner lock.
+- **Owner absence** is proven by taking the marker's owner lock and finding the recorded session
+  absent from live instance state: no instance whose owner lock is held lists it as a member tab.
+  A held lock, a live record, unreadable instance state or an ambiguous owner is not proof. Other
+  owner kinds hold their lock for their whole lifetime and have no other live state.
+- **Runtime absence** is proven by the runtime answering that no container or VM exists with the
+  label `awman.project=<project id>` (a superset of the marker's own containers). Inspection goes
+  through `AgentRuntimeEngine` capability methods; Layer 2 never matches a concrete backend.
+- A launching lease records the runtime **endpoint identity** (`project_runtime_endpoint`; for
+  Docker the daemon ID) in its marker. Runtime absence is accepted only from that same endpoint: a
+  different runtime, Docker context or `DOCKER_HOST`, or a launching marker with no recorded
+  endpoint, is `RuntimeUnqueryable`. Startup reconciles every project under this rule.
+- Recovery is owner-local: only local-owner project operations and startup reconcile. Browser,
+  API-key and observer callers never remove markers or inspect the runtime.
+- The exact marker that was examined is removed only when both proofs hold and the marker on disk
+  is unchanged. An unreachable runtime, a runtime without the inspection capability, a live
+  container, a changed marker or an ambiguous owner leaves the marker in place with a recovery
+  hint, and deletion stays blocked.
+- A caller-supplied count, a stale label on its own, an elapsed time or a frontend's view of open
+  tabs never authorizes removal. Normal recovery needs no manual file deletion.
+
+### Prelaunch worktree cleanup and project skills (WI 0118)
+
+- Session-worktree preparation records every worktree a launch attempt creates. Until the run or
+  container owns the checkouts, a cancelled or failed prelaunch removes only worktrees that this
+  attempt created and that are clean, at their creation commit and unused. Pre-existing, resumed,
+  dirty, committed or used worktrees are never removed; kept paths and cleanup failures are
+  reported. Postlaunch finalization is unchanged.
+- This cleanup applies to named-project launches; Default sessions keep their worktrees. A launch
+  that adopts an existing session or workflow worktree records that in private data
+  (`<data home>/worktree-adoptions/`, mode 0600, one lock shared with check-and-remove). The
+  creating attempt treats an adopted worktree, or a record it cannot prove absent, as used.
+  Older adoption evidence is dropped only inside the same locked step that creates the worktree,
+  and only while its path is absent, so a launch that lost the creation race never erases another
+  launch's adoption. A launch that cannot durably record its adoption is refused. Removal is
+  `git worktree remove` without `--force`; the branch is deleted only if this attempt created it,
+  no worktree has it checked out, and an atomic expected-old-value ref deletion
+  (`update-ref -d <ref> <creation commit>`) succeeds; a moved branch is kept. A new worktree that
+  cannot be verified after creation is kept and named, never force-removed. In `exec workflow`, ownership transfers
+  when the first container (setup, leader or step) starts; a paused run keeps its checkouts.
+- A project launch delivers skills from exactly one selected source: the primary repository's
+  supported skill path, or `<project>/.awman/skills` for project-owned setup. Global library skills
+  are resolved separately with documented precedence. A sibling repository never supplies or
+  shadows skills and a missing directory never falls back to one. Discovery and delivery use the
+  same resolved set, read with the held, no-follow, bounded readers above; an unsupported required
+  delivery mode is refused or reported, never silently dropped.
+- Primary-repository setup reads `<primary>/.claude/skills`. Selected setup skills are delivered
+  automatically; global skills only through `skill(*)` or explicit names. A selected skill replaces
+  the whole same-named global skill including its helpers, a global plain skill wins over a whole
+  same-named library, and library children keep their `library/skill` name. The verified bytes are
+  staged into one private read-only directory mounted at the agent's native skills path. The
+  launch that mounts it owns that directory and it is removed when the launch releases it; the
+  overlay engine keeps no copy. A Default named skill is mounted from the canonical path its
+  confinement check approved. Default
+  sessions are unchanged: each requested global skill or library is mounted from its own
+  directory, and `skill(*)` mounts the global skills directory.
+- A home-directory skill mount does not isolate a provider that also discovers skills inside a
+  bound repository. Each agent definition declares the repository-relative skill directories its
+  CLI discovers (`repo_skill_discovery`, separate from its home `skills_mount`); a definition that
+  does not (every custom agent) is checked against all known conventions. When any bound
+  repository, or any directory from a repository root down to the launch's working directory,
+  exposes one of those directories (or the native path) that is not the selected source and there
+  is no typed grant that can mask it, the required delivery is refused with
+  `skill_delivery_unsupported` before launch; nested repository overlays are not permitted for
+  this. Named-project ACP and sandbox delivery remain capability refusals.
+- Queued (target-admitted) jobs have no frozen skill delivery: a selected skills directory refuses
+  admission, and one that appears later refuses dequeue and launch.
+- `edit` and `new` in a named project resolve and authorize the bindings, definition and Dockerfile
+  trust, the writable setup lease, runtime capability and the agent launch before any local seed or
+  remote draft is created, and write only under the admitted setup root.
+
 Builtin image-import validation applies to the selected image. Before invoking
 Microsandbox's load-all archive API, awman projects the archive to exactly that
 image and the requested awman tag. Unselected images, layers and extra tags are

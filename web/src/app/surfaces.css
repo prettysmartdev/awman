@@ -157,3 +157,48 @@
 .acp-message h3 { margin: 0 0 var(--space-2); font-size: var(--text-xs); color: var(--muted); }
 .acp-message pre { margin: 0; }
 .config-row span { overflow: auto; text-overflow: clip; }
+/* Project details share the browser shell tokens; forms remain opaque in every preference. */
+.project-nav-item { display: grid; justify-items: center; gap: var(--space-1); }
+.project-nav-item .project-details { width: 56px; padding-inline: var(--space-1); font-size: var(--text-xs); }
+.project-editor { display: grid; gap: var(--space-4); min-width: 0; background: var(--surface); }
+.project-editor > p, .project-editor h3 { margin: 0; }
+.project-editor fieldset { display: grid; gap: var(--space-2); min-width: 0; margin: 0; border: 1px solid var(--border); border-radius: var(--radius); padding: var(--space-4); background: var(--surface); }
+.project-editor legend { font-weight: 650; padding-inline: var(--space-2); }
+.project-editor label { display: grid; gap: var(--space-1); min-width: 0; }
+.project-editor :is(input:not([type=radio]), select) { width: 100%; min-width: 0; min-height: 44px; background: var(--surface); color: var(--text); }
+.project-editor :is(input, select)[aria-invalid=true] { border-color: var(--danger); }
+.project-editor fieldset:disabled { opacity: 1; }
+.project-editor code { display: block; white-space: pre-wrap; overflow-wrap: anywhere; }
+.project-edit-repo { display: grid; gap: var(--space-3); min-width: 0; padding: var(--space-3); border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface-2); }
+.project-binding-actions { display: flex; flex-wrap: wrap; justify-content: space-between; gap: var(--space-2); }
+.project-binding-actions label { display: flex; align-items: center; gap: var(--space-2); min-height: 44px; }
+.project-editor :is(button, input[type=radio]) { flex-shrink: 0; }
+.project-editor button { min-height: 44px; white-space: normal; }
+.project-field-error { color: var(--danger); }
+.project-field-error p { margin: 0; }
+.project-error-summary:empty { display: none; }
+.project-error-summary:not(:empty) { color: var(--danger); background: var(--danger-soft); border: 1px solid var(--danger); border-radius: var(--radius-sm); padding: var(--space-3); }
+.project-guidance, .project-latest, .project-preview, .project-discard { padding: var(--space-4); border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface-2); overflow-wrap: anywhere; }
+.project-current ul, .project-preview ul { padding-left: var(--space-4); }
+.project-current li, .project-preview li { margin-block: var(--space-3); }
+.project-current li > span { display: block; }
+.project-save-actions { position: sticky; bottom: 0; margin: 0; padding-block: var(--space-3); background: var(--surface); border-top: 1px solid var(--border); }
+@media (max-width: 767px) {
+  .project-compact .project-details { display: inline-block; margin-inline: var(--space-1); min-height: 44px; }
+  .project-compact select { max-width: 30vw; }
+  .project-editor :is(fieldset, .project-guidance, .project-latest, .project-preview) { padding: var(--space-3); }
+  .project-save-actions { display: grid; grid-template-columns: minmax(0, 1fr); }
+  .project-save-actions button { width: 100%; }
+}
+.project-details-menu { display: inline-block; position: relative; margin-inline: var(--space-1); }
+.project-details-menu summary { cursor: pointer; display: inline-flex; align-items: center; min-height: 44px; padding-inline: var(--space-2); border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface); }
+.project-details-menu > div { position: absolute; top: 100%; right: 0; z-index: 35; width: min(70vw, 280px); max-height: 60dvh; overflow: auto; padding: var(--space-2); border: 1px solid var(--border); border-radius: var(--radius); box-shadow: var(--shadow); background: var(--surface); }
+.project-details-menu .project-details { width: 100%; margin: 0; text-align: left; overflow-wrap: anywhere; }
+.project-editor-fields:not([hidden]) { display: grid; gap: var(--space-4); min-width: 0; }
+@media (max-width: 767px) {
+  /* Give named-project navigation its own row so tab/actions stay reachable at 320px. */
+  .shell-app-bar:has(.project-details-menu) { flex-wrap: wrap; }
+  .shell-app-bar .project-compact:has(.project-details-menu) { display: flex; flex: 1 0 100%; align-items: center; gap: var(--space-1); }
+  .project-compact:has(.project-details-menu) select { flex: 1; width: 0; max-width: none; }
+  .project-compact .project-details-menu { flex-shrink: 0; margin: 0; }
+}

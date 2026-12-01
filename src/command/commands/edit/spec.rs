@@ -5,12 +5,13 @@ use std::path::Path;
 
 use super::*;
 use crate::command::commands::launch_policy::agent_session::{
-    resolve_agent, resolve_credentials, run_agent_session, AgentSessionError, AgentSessionRequest,
+    run_agent_session, AgentSessionError, AgentSessionRequest,
 };
 use crate::command::commands::launch_policy::LaunchPolicy;
 use crate::command::commands::prompt_templates::edit::{
     render_edit_prompt, EditLocation, EditPromptRequest, EditSubject,
 };
+use crate::command::project::authoring::{prepare_authoring, AuthoringRequest, PreparedAuthoring};
 use crate::command::work_item::draft_sync::{DraftSyncMode, FinalDraftSyncOutcome};
 use crate::command::work_item::edit::reject_explicit_read_only_repo_context;
 use crate::command::work_item::spec_service::{
@@ -55,8 +56,45 @@ pub(super) async fn run(
         ));
     }
     require_repository_mount(session, frontend, LABEL, "a spec")?;
-    let agent = resolve_agent(session, &flags.agent, LABEL, frontend)?;
-    let credentials = resolve_credentials(engines, session, &agent, LABEL, frontend)?;
+    let collected =
+        session
+            .effective_config()
+            .collected_overlays(cli_overlays.clone(), None, None)?;
+    // Agent, named-project admission and credentials before any draft.
+    let prepared = prepare_authoring(
+        engines,
+        session,
+        AuthoringRequest {
+            label: LABEL,
+            agent: &flags.agent,
+            other_guest_paths: collected
+                .directories
+                .iter()
+                .map(|d| std::path::PathBuf::from(&d.container))
+                .collect(),
+        },
+        frontend,
+    )?;
+    // A named project's local work item must live in its setup source and is
+    // opened at its admitted guest path, never a `/workspace` guess.
+    let resolved = match (resolved, &prepared.project) {
+        (
+            SpecEditTarget::Local {
+                item, host_path, ..
+            },
+            Some(project),
+        ) => project
+            .require_in_setup(&host_path)
+            .and_then(|()| project.guest_path(&host_path))
+            .map(|container_path| SpecEditTarget::Local {
+                item,
+                host_path,
+                container_path,
+            })
+            .map_err(|e| target_error(frontend, e.to_string()))?,
+        (resolved, _) => resolved,
+    };
+    let agent = prepared.agent.clone();
     frontend.write_message(UserMessage {
         level: MessageLevel::Info,
         text: format!(
@@ -65,11 +103,14 @@ pub(super) async fn run(
         ),
     });
 
-    let collected =
-        session
-            .effective_config()
-            .collected_overlays(cli_overlays.clone(), None, None)?;
     let mut run_opts = run_options(flags);
+    prepared.apply(&mut run_opts);
+    let workspace_access = prepared.workspace_access();
+    let PreparedAuthoring {
+        credentials,
+        project: _admission,
+        ..
+    } = prepared;
     run_opts.command_secrets = engines.command_secrets();
     run_opts.directory_overlays = collected.directories;
     run_opts.include_all_skills = collected.include_all_skills;
@@ -87,15 +128,18 @@ pub(super) async fn run(
             // Hash bytes, not metadata: rename saves and equal-size edits count.
             let (_, baseline) =
                 read_local_spec(&host_path).map_err(|message| target_error(frontend, message))?;
-            let (context_overlays, system_prompt) = LaunchPolicy::for_session(session)
-                .with_git(&engines.git_engine)
-                .resolve_context_overlays(
-                    &collected.context_overlays,
-                    &agent,
-                    None,
-                    None,
-                    frontend,
-                )?;
+            let policy = LaunchPolicy::for_session(session).with_git(&engines.git_engine);
+            let policy = match workspace_access {
+                Some(access) => policy.with_workspace_access(access),
+                None => policy,
+            };
+            let (context_overlays, system_prompt) = policy.resolve_context_overlays(
+                &collected.context_overlays,
+                &agent,
+                None,
+                None,
+                frontend,
+            )?;
             run_opts.context_overlays = context_overlays;
             run_opts.system_prompt = system_prompt;
             run_opts.initial_prompt = Some(prompt(

@@ -13,6 +13,8 @@ pub mod frontend_socket;
 pub mod local;
 pub mod outputs;
 pub mod projects;
+// WI 0118: target-issued admission.
+mod project_admissions;
 pub mod routes;
 pub mod terminals;
 pub mod workflow_view;

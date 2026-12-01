@@ -525,6 +525,7 @@ impl LocalTaskEvaluator {
         let _project_leases = crate::command::commands::chat::project_launch::leases(
             &session,
             workspace_plan.as_deref(),
+            self.engines.runtime.as_ref(),
         )?;
         // One decision per run: every agent this run spawns (leader, repairs,
         // workflow steps) runs the same way, sized as configured now.

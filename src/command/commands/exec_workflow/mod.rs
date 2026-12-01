@@ -367,6 +367,7 @@ pub enum WorkflowResumeDecision {
 /// — every step succeeded or was skipped.
 pub struct ExecWorkflowCommand {
     profile_owner: bool,
+    publication_owner: bool,
     settings_profile: Option<crate::data::settings_profile::SettingsProfileName>,
     flags: ExecWorkflowCommandFlags,
     engines: Engines,
@@ -424,6 +425,7 @@ impl ExecWorkflowCommand {
     pub fn new(flags: ExecWorkflowCommandFlags, engines: Engines, session: Session) -> Self {
         Self {
             profile_owner: true,
+            publication_owner: false,
             settings_profile: None,
             flags,
             engines,
@@ -541,6 +543,7 @@ impl ExecWorkflowCommand {
         Ok(Self::new(flags, ctx.engines.clone(), ctx.session.clone())
             .with_frontend_kind(ctx.caller.frontend())
             .with_profile_owner(ctx.caller.profile_owner())
+            .with_publication_owner(ctx.project_local_owner)
             .mirroring_into(Arc::clone(&ctx.managed_session))
             .with_cancellation(ctx.cancel.clone())
             .with_output_dir(ctx.output_dir.clone())
@@ -617,6 +620,12 @@ impl ExecWorkflowCommand {
         self
     }
 
+    /// Explicit project-owner authority, supplied by the dispatch admission context.
+    pub fn with_publication_owner(mut self, owner: bool) -> Self {
+        self.publication_owner = owner;
+        self
+    }
+
     pub fn with_profile_owner(mut self, owner: bool) -> Self {
         self.profile_owner = owner;
         self
@@ -647,7 +656,8 @@ mod merge_fix_prompt;
 pub(crate) mod phase_container;
 mod prepare;
 mod prerequisites;
-mod project;
+pub(crate) mod project;
+mod publication;
 mod shared_frontend;
 pub(crate) use shared_frontend::SharedWorkflowFrontend;
 

@@ -453,6 +453,14 @@ pub struct ProjectEntry {
     pub revision: Option<String>,
     #[serde(default)]
     pub repos: Vec<ProjectRepoView>,
+    /// WI 0118: the management actions this frontend may offer for the
+    /// project, decided by Layer 2. Empty (and absent on the wire) means
+    /// none is available; a frontend never infers one.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::data::project::ProjectActionProjection::is_empty"
+    )]
+    pub actions: crate::data::project::ProjectActionProjection,
 }
 impl ProjectEntry {
     pub fn default_project(tabs: Vec<TabId>, last_tab: Option<TabId>, attention: u32) -> Self {
@@ -467,6 +475,7 @@ impl ProjectEntry {
             setup_source: None,
             revision: None,
             repos: vec![],
+            actions: Default::default(),
         }
     }
 }

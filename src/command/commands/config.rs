@@ -695,6 +695,136 @@ fn project_view(session: &Session, name: &str) -> Result<Session, CommandError> 
     Ok(view)
 }
 
+// ─── WI 0118: the project editor's config section ───────────────────────────
+
+/// Every ordinary configuration key for an approved project record: the
+/// project file's value, the effective value a session in this project
+/// resolves, and the layer that supplies it. `project.*` metadata is never
+/// listed. Reads only the approved record's bindings.
+pub fn project_config_entries(
+    env: &crate::data::config::env::EnvSnapshot,
+    record: &crate::data::project::ProjectRecord,
+) -> Result<Vec<crate::data::project::ProjectConfigEntry>, CommandError> {
+    use crate::data::project::{BindingSource, ProjectConfigEntry, ProjectStatus};
+    if record.status != ProjectStatus::Ready {
+        return Err(CommandError::ProjectNeedsApproval {
+            name: record.metadata.name.to_string(),
+        });
+    }
+    let mut repos = Vec::new();
+    let mut primary = None;
+    for binding in &record.metadata.repos {
+        let BindingSource::Local { root } = &binding.source else {
+            return Err(CommandError::Other(
+                "project config inspection requires target-resolved remote bindings".into(),
+            ));
+        };
+        repos.push((binding.id, binding.slug.clone(), root.clone()));
+        if binding.id == record.metadata.primary_repo_id {
+            primary = Some(root.clone());
+        }
+    }
+    let source = crate::data::config::ProjectConfigSource { record, repos };
+    let mut layers = crate::data::config::ConfigLayers::load_with_project(
+        env,
+        primary.as_deref(),
+        Some(&source),
+        Default::default(),
+    )?;
+    layers.refresh_env(env)?;
+    let config =
+        crate::data::config::EffectiveConfig::resolve(layers, Default::default(), env.clone())?;
+    let layers = config.layers();
+    let (global, repo) = (layers.global.to_value(), layers.repo.to_value());
+    let project = layers.project.as_ref().map(|p| p.file.to_value());
+    let effective = config.masked_value();
+    let source_of = |path: &str| config.source_of(path);
+    let rows = collect_config_rows(&ConfigDocs {
+        project: project.as_ref(),
+        global: &global,
+        repo: &repo,
+        effective: &effective,
+        source: &source_of,
+    });
+    Ok(rows
+        .into_iter()
+        .filter(|row| !matches!(row.shape, ConfigRowKind::MapHeader { .. }))
+        .map(|row| ProjectConfigEntry {
+            key: row.field,
+            project_value: row.project_value.map(serde_json::Value::String),
+            effective_value: row.effective_value.map(serde_json::Value::String),
+            provenance: row.source.as_str().to_string(),
+            settable: row.project_writable && !row.read_only,
+        })
+        .collect())
+}
+
+/// Apply ordinary project-config changes to a project document. Returns
+/// one `(key, code, message)` per refused change; `project.*` metadata and
+/// keys the project layer may not hold are refused. The caller validates
+/// the whole resulting document afterwards.
+pub fn apply_project_config_changes(
+    doc: &mut serde_json::Value,
+    changes: &[crate::data::project::CandidateConfigChange],
+) -> Vec<(String, &'static str, String)> {
+    use crate::data::project::CandidateConfigChange;
+    let mut refused = vec![];
+    for change in changes {
+        let path = change.key();
+        if path == "project" || path.starts_with("project.") {
+            refused.push((
+                path.to_string(),
+                "project_config_metadata",
+                "project metadata is changed through the project details, not configuration"
+                    .to_string(),
+            ));
+            continue;
+        }
+        let key =
+            match resolve_for_edit(path, matches!(change, CandidateConfigChange::Unset { .. })) {
+                Ok(key) => key,
+                Err(e) => {
+                    refused.push((
+                        path.to_string(),
+                        "project_config_key_invalid",
+                        e.to_string(),
+                    ));
+                    continue;
+                }
+            };
+        if !FileKind::Project.admits(key.scope) || key.kind == ValueKind::Object {
+            refused.push((
+                path.to_string(),
+                "project_config_scope",
+                format!(
+                    "{path} cannot be set for a project (allowed in: {})",
+                    key.scope.allowed_files()
+                ),
+            ));
+            continue;
+        }
+        match change {
+            CandidateConfigChange::Unset { .. } => remove_config_field(doc, path),
+            CandidateConfigChange::Set { value, .. } => {
+                let parsed = match value {
+                    serde_json::Value::String(raw) => fields::parse_input(key, raw),
+                    other => Ok(other.clone()),
+                };
+                match parsed {
+                    Ok(value) if value.is_null() => remove_config_field(doc, path),
+                    Ok(value) => set_config_field(doc, path, value),
+                    Err(e) => refused.push((
+                        path.to_string(),
+                        "project_config_value_invalid",
+                        e.to_string(),
+                    )),
+                }
+            }
+        }
+    }
+    refused
+}
+
 fn scope_name(kind: FileKind) -> &'static str {
     match kind {
         FileKind::Project => "project",

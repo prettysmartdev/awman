@@ -1,13 +1,21 @@
 //! Decision flow for retained chat and exec-prompt worktrees.
 //!
-//! All git/GitHub operations run in one blocking worker. This module never
-//! removes a worktree or branch, including when launch or refresh fails.
+//! All git/GitHub operations run in one blocking worker. Selection itself never
+//! removes a worktree or branch, including when refresh fails, and a Default
+//! session's worktree is retained whatever happens to its launch. A named
+//! project's preparation returns a [`PrelaunchWorktreeGuard`]: if the launch
+//! fails or is cancelled before a container owns the checkouts, it removes
+//! only the clean, unused worktrees this invocation created and names the rest.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use super::worktree_lifecycle::{add_unadopted_worktree, adopt_existing_worktree, PrimaryWorktree};
+use crate::command::commands::launch_policy::{AgentPolicyRequest, LaunchPolicy, ModeRequest};
 use crate::command::dispatch::catalogue::SessionWorktreeTarget;
+use crate::command::dispatch::Engines;
 use crate::command::error::CommandError;
+use crate::command::project::worktree_guard::{CreatedWorktree, PrelaunchWorktreeGuard};
 use crate::data::checkout_paths::{
     branch_worktree_dir_name, pull_request_worktree_dir_name, WorktreePaths,
 };
@@ -25,6 +33,8 @@ pub(crate) struct SessionWorktree {
     pub branch: Option<String>,
     /// The first worktree-list entry, which owns paths and image identity.
     pub invoker_root: PathBuf,
+    /// What this resolution added; `None` when it reused a worktree.
+    pub created: Option<CreatedWorktree>,
 }
 
 impl SessionWorktree {
@@ -191,6 +201,7 @@ impl Resolver<'_> {
             path,
             branch,
             invoker_root: self.root.to_path_buf(),
+            created: None,
         }
     }
 
@@ -240,12 +251,28 @@ impl Resolver<'_> {
         Ok(Some(self.result(path, Some(branch.to_string()))))
     }
 
-    fn announce_reuse(&mut self, worktree: &SessionWorktree) {
+    fn announce_reuse(&mut self, worktree: &SessionWorktree) -> Result<(), CommandError> {
+        self.adopt(worktree)?;
         self.info(format!(
             "Reusing worktree {} ({}).",
             worktree.path.display(),
             worktree.branch.as_deref().unwrap_or("detached HEAD")
         ));
+        Ok(())
+    }
+
+    /// A reused worktree may belong to a launch that is still preparing it;
+    /// record the use so that launch never removes it as unused. Its cleanup
+    /// may have finished just before, so the path must still be there.
+    fn adopt(&mut self, worktree: &SessionWorktree) -> Result<(), CommandError> {
+        adopt_existing_worktree(self.git, &worktree.path)?;
+        if !worktree.path.exists() {
+            return Err(CommandError::Other(format!(
+                "Worktree {} was removed while this launch was selecting it; retry",
+                worktree.path.display()
+            )));
+        }
+        Ok(())
     }
 
     fn refresh(&mut self, worktree: &SessionWorktree, commit: &str) -> Result<(), CommandError> {
@@ -308,7 +335,7 @@ impl Resolver<'_> {
     ) -> Result<SessionWorktree, CommandError> {
         match self.checked_out(branch)? {
             Some(worktree) => {
-                self.announce_reuse(&worktree);
+                self.announce_reuse(&worktree)?;
                 self.refresh_reused(&worktree, how)?;
                 Ok(worktree)
             }
@@ -355,6 +382,7 @@ impl Resolver<'_> {
         &mut self,
         path: &Path,
         branch: &str,
+        branch_created: bool,
         added: Result<(), crate::engine::error::EngineError>,
     ) -> Result<(SessionWorktree, bool), CommandError> {
         if let Err(error) = added {
@@ -363,7 +391,7 @@ impl Resolver<'_> {
                 // prepared registration behind. Only collision errors prove
                 // the other-launcher case; do not hide an unrelated failure.
                 if concurrent_add_failure(&error) {
-                    self.announce_reuse(&worktree);
+                    self.announce_reuse(&worktree)?;
                     return Ok((worktree, true));
                 }
             }
@@ -382,7 +410,13 @@ impl Resolver<'_> {
                 path.display()
             )));
         }
-        Ok((self.result(path, Some(branch.to_string())), false))
+        let mut worktree = self.result(path, Some(branch.to_string()));
+        worktree.created = Some(CreatedWorktree {
+            branch: branch.to_string(),
+            commit: self.git.head_sha(&worktree.path).ok(),
+            branch_created,
+        });
+        Ok((worktree, false))
     }
 
     fn resolve_branch(
@@ -406,7 +440,7 @@ impl Resolver<'_> {
             _ => Refresh::Nothing,
         };
         if let Some(worktree) = self.checked_out(branch)? {
-            self.announce_reuse(&worktree);
+            self.announce_reuse(&worktree)?;
             self.refresh_reused(&worktree, &how)?;
             return Ok(worktree);
         };
@@ -422,8 +456,10 @@ impl Resolver<'_> {
                 self.info(format!(
                     "Checking out '{branch}' tracking {remote}/{branch}."
                 ));
-                self.git
-                    .create_worktree_tracking(self.root, &path, branch, remote)
+                let git = self.git;
+                add_unadopted_worktree(git, &path, || {
+                    git.create_worktree_tracking(self.root, &path, branch, remote)
+                })
             }
             (true, true) => {
                 let outcome = match self.git.fetch_local_branch_ff(
@@ -439,16 +475,22 @@ impl Resolver<'_> {
                     Err(error) => return Err(error.into()),
                 };
                 self.warn_kept_local(outcome, branch);
-                self.git.add_worktree_existing(self.root, &path, branch)
+                add_unadopted_worktree(self.git, &path, || {
+                    self.git.add_worktree_existing(self.root, &path, branch)
+                })
             }
-            (false, true) => self.git.add_worktree_existing(self.root, &path, branch),
+            (false, true) => add_unadopted_worktree(self.git, &path, || {
+                self.git.add_worktree_existing(self.root, &path, branch)
+            }),
             (false, false) => {
                 self.info(format!("Creating branch '{branch}' from invoking HEAD {base}. Uncommitted changes in the invoking checkout are not carried into the worktree."));
-                self.git
-                    .create_worktree_from_commit(self.root, &path, branch, &base)
+                add_unadopted_worktree(self.git, &path, || {
+                    self.git
+                        .create_worktree_from_commit(self.root, &path, branch, &base)
+                })
             }
         };
-        let (worktree, reused) = self.finish_add(&path, branch, added)?;
+        let (worktree, reused) = self.finish_add(&path, branch, !local, added)?;
         // A concurrent launcher may have checked out a different local tip.
         // Apply the same clean/strictly-behind rule as any other reuse.
         if reused {
@@ -511,7 +553,7 @@ impl Resolver<'_> {
         }
         let how = Refresh::PullRequest(&remote, pr.number);
         if let Some(worktree) = self.checked_out(&branch)? {
-            self.announce_reuse(&worktree);
+            self.announce_reuse(&worktree)?;
             self.refresh_reused(&worktree, &how)?;
             return Ok(worktree);
         }
@@ -519,7 +561,8 @@ impl Resolver<'_> {
             Ok(path) => path,
             Err(error) => return self.reuse_after_collision(&branch, error, &how),
         };
-        let added = if self.git.local_branch_exists(self.root, &branch)? {
+        let local = self.git.local_branch_exists(self.root, &branch)?;
+        let added = if local {
             let outcome = match self.git.fetch_local_branch_ff(
                 self.root,
                 &remote,
@@ -533,7 +576,9 @@ impl Resolver<'_> {
                 Err(error) => return Err(error.into()),
             };
             self.warn_kept_local(outcome, &branch);
-            self.git.add_worktree_existing(self.root, &path, &branch)
+            add_unadopted_worktree(self.git, &path, || {
+                self.git.add_worktree_existing(self.root, &path, &branch)
+            })
         } else {
             let commit = self
                 .git
@@ -541,7 +586,7 @@ impl Resolver<'_> {
             self.git
                 .create_worktree_from_commit(self.root, &path, &branch, &commit)
         };
-        let (worktree, reused) = self.finish_add(&path, &branch, added)?;
+        let (worktree, reused) = self.finish_add(&path, &branch, !local, added)?;
         if reused {
             self.refresh_reused(&worktree, &how)?;
         }
@@ -595,7 +640,9 @@ impl Resolver<'_> {
                 path.display()
             ));
         }
-        Ok(self.result(path, entry.branch.clone()))
+        let worktree = self.result(path, entry.branch.clone());
+        self.adopt(&worktree)?;
+        Ok(worktree)
     }
 
     fn missing_name(&self, name: &str) -> CommandError {
@@ -738,22 +785,34 @@ pub(crate) fn anchor_relative_overlays(
     Ok(())
 }
 
+/// What a named-project session prepared before its launch.
+#[derive(Debug)]
+pub struct PreparedProjectWorktrees {
+    pub checkouts: Vec<crate::data::project::RepoCheckout>,
+    /// Hold until a container owns the checkouts; see
+    /// [`PrelaunchWorktreeGuard`].
+    pub guard: PrelaunchWorktreeGuard,
+}
+
 /// Isolate every writable binding of a named-project session (WI 0045 §22.7).
 ///
 /// The primary binding resolves `target` exactly like a Default session
-/// (`--branch`/`--pr`/`--worktree`); that worktree is retained after the
-/// session as today. Every secondary Git binding gets a fresh worktree with an
+/// (`--branch`/`--pr`/`--worktree`); a launched session retains that worktree
+/// as today. Every secondary Git binding gets a fresh worktree with an
 /// invocation-owned name derived from `run_id`, so two sessions never share a
 /// writable secondary checkout. A plain-directory binding cannot be isolated
-/// and is refused before anything is created. When a secondary fails, only the
-/// secondary worktrees this call created and left unused are removed again.
+/// and is refused before anything is created.
+///
+/// If a secondary fails, or the returned guard is dropped or cleaned up before
+/// a container starts, only the worktrees this call added that are still clean
+/// and unused (the primary included) are removed; the rest are named.
 pub async fn prepare_project_session_worktrees(
     target: &SessionWorktreeTarget,
     session: &Session,
     git: Arc<GitEngine>,
     run_id: uuid::Uuid,
     sink: &mut dyn UserMessageSink,
-) -> Result<Vec<crate::data::project::RepoCheckout>, CommandError> {
+) -> Result<PreparedProjectWorktrees, CommandError> {
     let pin = session
         .project()
         .cloned()
@@ -763,8 +822,11 @@ pub async fn prepare_project_session_worktrees(
             slug: plain.slug.to_string(),
         });
     }
-    let primary = resolve_session_worktree(target, session, Arc::clone(&git), sink).await?;
+    let target = target.clone();
+    let invoker = session.clone();
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    // One worker: if this future is dropped, the result it returns is dropped
+    // with its guard, which cleans up.
     let worker = tokio::task::spawn_blocking(move || {
         let mut sink = BlockingMessageSink(tx);
         let name = super::worktree_lifecycle::WorktreeName::Workflow(format!(
@@ -778,8 +840,23 @@ pub async fn prepare_project_session_worktrees(
             &name,
             crate::data::workspace::WorkspaceAccess::ReadWrite,
         )?;
-        // The primary worktree belongs to the session selector: never removed.
-        let mut checkouts = set.after_primary(primary.path.clone(), false, &mut sink)?;
+        let primary = resolve_blocking(
+            &target,
+            &invoker,
+            &git,
+            &PullRequestClient::default(),
+            &mut sink,
+        )?;
+        let (mut checkouts, guard) = set.after_primary_guarded(
+            PrimaryWorktree {
+                path: primary.path.clone(),
+                reused: true,
+                branch: primary.branch.clone(),
+                created: primary.created.clone(),
+                resumed: false,
+            },
+            &mut sink,
+        )?;
         if let Some(checkout) = checkouts.iter_mut().find(|c| c.binding == pin.primary) {
             checkout.branch = primary
                 .branch
@@ -787,7 +864,7 @@ pub async fn prepare_project_session_worktrees(
                 .or_else(|| git.current_branch(&primary.path))
                 .unwrap_or_default();
         }
-        Ok::<_, CommandError>(checkouts)
+        Ok::<_, CommandError>(PreparedProjectWorktrees { checkouts, guard })
     });
     while let Some(message) = rx.recv().await {
         sink.write_message(message);
@@ -795,6 +872,109 @@ pub async fn prepare_project_session_worktrees(
     worker
         .await
         .map_err(|e| CommandError::Other(format!("project worktree preparation failed: {e}")))?
+}
+
+/// The launch inputs [`preflight_project_session`] checks.
+pub(crate) struct ProjectSessionLaunch<'a> {
+    pub agent: &'a crate::data::session::AgentName,
+    pub agent_flag: &'a Option<String>,
+    pub model_flag: &'a Option<String>,
+    pub launch_mode: Option<crate::data::config::LaunchMode>,
+    pub plan: bool,
+    pub yolo: ModeRequest,
+    pub auto: ModeRequest,
+    pub requested_access: crate::data::workspace::WorkspaceAccess,
+    pub allow_docker: bool,
+    pub non_interactive: bool,
+    pub overlays: &'a [String],
+    /// With `--automation`: the command path and its refusal of an ACP route.
+    pub automation: Option<(&'a [&'a str], &'a str)>,
+}
+
+/// Refuse a named-project launch for anything that is knowable without a
+/// checkout (agent route and policy, configuration, runtime capability, project
+/// layout and agent definition), before any worktree is allocated. The command
+/// resolves each of these again for the launch itself; nothing is written,
+/// asked or prepared here.
+pub(crate) fn preflight_project_session(
+    engines: &Engines,
+    session: &Session,
+    launch: ProjectSessionLaunch<'_>,
+) -> Result<(), CommandError> {
+    use super::chat::project_launch::access_for;
+    use super::launch_policy::LaunchModeDecision;
+    let policy = LaunchPolicy::for_session(session);
+    let decision = policy.single_agent_launch_mode(
+        launch.agent,
+        launch.agent_flag,
+        launch.model_flag,
+        launch.launch_mode,
+    )?;
+    let resolved = policy.resolve_agent_policy(
+        AgentPolicyRequest {
+            agent: launch.agent,
+            plan: launch.plan,
+            yolo: launch.yolo,
+            auto: launch.auto,
+            requested_access: launch.requested_access,
+            launch: decision,
+            allow_docker: launch.allow_docker,
+            non_interactive: launch.non_interactive,
+            model_requested: launch.model_flag.is_some(),
+        },
+        &engines.agent_engine,
+    )?;
+    let access = access_for(session, launch.plan, resolved.policy.workspace_access);
+    super::workspace_access::preflight_workspace_access(
+        access,
+        launch.allow_docker,
+        engines.runtime.as_ref(),
+    )?;
+    let engine = super::workspace_access::agent_engine_for(access, &engines.agent_engine);
+    let collected = session.effective_config().collected_overlays(
+        LaunchPolicy::parse_overlay_flags(launch.overlays)?,
+        None,
+        None,
+    )?;
+    policy.require_context_scopes(&collected.context_overlays)?;
+    let mode = if decision == LaunchModeDecision::Acp {
+        crate::data::config::LaunchMode::Acp
+    } else {
+        crate::data::config::LaunchMode::Stdio
+    };
+    if let Some(plan) = crate::command::project::launch_plan::resolve_launch_plan(
+        session,
+        engines.runtime.as_ref(),
+        &engines.git_engine,
+        crate::command::project::launch_plan::LaunchPlanRequest {
+            access,
+            agent: Some(launch.agent),
+            other_guest_paths: collected
+                .directories
+                .iter()
+                .map(|d| PathBuf::from(&d.container))
+                .collect(),
+            checkouts: &[],
+        },
+    )? {
+        crate::command::project::launch_plan::preflight_project_agent(
+            &plan,
+            &engine,
+            session,
+            launch.agent,
+            mode,
+        )?;
+    }
+    let definition = engine.resolve_definition(session, launch.agent)?;
+    if let Some((command, acp_refusal)) = launch.automation {
+        crate::command::automation::launch::require_adapter(command, &definition)?;
+        if decision == LaunchModeDecision::Acp {
+            return Err(CommandError::NativeCapabilityUnavailable(
+                acp_refusal.into(),
+            ));
+        }
+    }
+    Ok(())
 }
 
 impl crate::engine::git::GitFrontend for BlockingMessageSink {}

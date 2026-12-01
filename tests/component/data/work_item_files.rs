@@ -174,3 +174,25 @@ fn templates_outside_the_checkout_are_never_read() {
         "# {{title}}"
     );
 }
+
+/// A work-item directory replaced by a link after the caller validated it
+/// cannot carry the new seed into an unrelated directory (review finding:
+/// path-based create after containment check).
+#[cfg(unix)]
+#[test]
+fn a_seed_is_never_written_through_an_ancestor_swapped_after_validation() {
+    let sandbox = support::sandbox(
+        "data::work_item_files::a_seed_is_never_written_through_an_ancestor_swapped_after_validation",
+    );
+    let root = repo(&sandbox);
+    let items = root.join("aspec/work-items");
+    std::fs::create_dir_all(&items).unwrap();
+    let unrelated = sandbox.tmp().join("unrelated-repository");
+    std::fs::create_dir_all(&unrelated).unwrap();
+    awman::data::fs::path_guard::validate_under_root(&root, &items, "outside").unwrap();
+    // Another writer swaps the validated directory for a link.
+    std::fs::rename(&items, root.join("aspec/old-work-items")).unwrap();
+    std::os::unix::fs::symlink(&unrelated, &items).unwrap();
+    assert!(write_new_local_work_item(&root, &items, 1, "probe", "seed").is_err());
+    assert_eq!(std::fs::read_dir(&unrelated).unwrap().count(), 0);
+}

@@ -195,11 +195,16 @@ impl ProjectMetadata {
         self.binding(self.primary_repo_id)
             .expect("validated project primary")
     }
+    /// The canonical serialization that approval binds (WI 0118): the bytes
+    /// [`Self::digest`] hashes and the bytes the private approval record
+    /// keeps as its baseline. Object keys are sorted and there is no
+    /// insignificant whitespace.
+    pub fn canonical_bytes(&self) -> Vec<u8> {
+        serde_json::to_string(&serde_json::to_value(self).expect("metadata serializes"))
+            .expect("JSON serializes")
+            .into_bytes()
+    }
     pub fn digest(&self) -> String {
-        crate::data::fs::hash::sha256_hex(
-            serde_json::to_string(&serde_json::to_value(self).expect("metadata serializes"))
-                .expect("JSON serializes")
-                .as_bytes(),
-        )
+        crate::data::fs::hash::sha256_hex(self.canonical_bytes())
     }
 }

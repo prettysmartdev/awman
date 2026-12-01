@@ -920,13 +920,7 @@ async fn run_session_start(
             let pin = session.project().ok_or(CommandError::ProjectPlanMissing)?;
             let mut intent = pin.launch_ref(String::new());
             intent.admission_token = None;
-            let request = crate::engine::remote::client::StartCommandRequest {
-                interaction: None,
-                subcommand: "chat".into(),
-                args: Vec::new(),
-                labels: Default::default(),
-            };
-            let project = client.admit_project(&intent, &request).await?;
+            let project = intent;
             StartSessionRequest {
                 session_type: "local".into(),
                 project: Some(project),

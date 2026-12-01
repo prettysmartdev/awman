@@ -143,6 +143,59 @@ impl DockerBackend {
 }
 
 impl ContainerBackend for DockerBackend {
+    fn project_resources_present(
+        &self,
+        project_id: crate::data::project::ProjectId,
+    ) -> Result<bool, EngineError> {
+        let project = format!("label=awman.project={project_id}");
+        let cli = self.cli();
+        let output = crate::engine::host_cli::checked_output(
+            cli.command()
+                .args([
+                    "ps",
+                    "-a",
+                    "--no-trunc",
+                    "--filter",
+                    &project,
+                    "--format",
+                    "{{.ID}}",
+                ])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null()),
+            cli.bin,
+        )?;
+        if !output.status.success() {
+            return Err(EngineError::Container(
+                "project runtime inspection failed".into(),
+            ));
+        }
+        Ok(!String::from_utf8_lossy(&output.stdout).trim().is_empty())
+    }
+    /// The daemon ID (`docker info`): stable for one daemon, different for
+    /// another context, `DOCKER_HOST` or a rootless socket.
+    fn project_runtime_endpoint(&self) -> Result<String, EngineError> {
+        let cli = self.cli();
+        let output = crate::engine::host_cli::checked_output(
+            cli.command()
+                .args(["info", "--format", "{{.ID}}"])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null()),
+            cli.bin,
+        )?;
+        let id = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        if !output.status.success()
+            || id.is_empty()
+            || id.len() > 256
+            || !id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, ':' | '-' | '_' | '.'))
+        {
+            return Err(EngineError::Container(
+                "the Docker daemon identity could not be read".into(),
+            ));
+        }
+        Ok(format!("docker:{id}"))
+    }
     fn inspect_image(
         &self,
         tag: &str,

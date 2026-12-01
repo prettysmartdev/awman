@@ -13,6 +13,7 @@ use crate::{
     data::{
         config::LaunchMode,
         context::RepoContextIdentities,
+        fs::skill_dirs::SkillDirs,
         project::*,
         session::{AgentName, Session},
         worker::{lease_images::LeaseImageBinding, JobSpec, ProjectJobSpec},
@@ -27,6 +28,29 @@ fn refused(reason: impl Into<String>) -> CommandError {
         code: "project_remote_mismatch",
         message: reason.into(),
     })
+}
+
+fn queued_skills_unsupported() -> CommandError {
+    CommandError::Project(crate::command::error::ProjectOpErrorData {
+        code: "project_admission_unsupported",
+        message: "queued project skills require frozen delivery".into(),
+    })
+}
+
+/// Queued jobs have no frozen skill delivery, so a selected skills directory
+/// refuses admission and, if it appears later, the launch. A directory whose
+/// presence cannot be checked counts as present.
+pub(crate) fn refuse_unfrozen_skills(
+    session: &Session,
+    pin: &ProjectPin,
+) -> Result<(), CommandError> {
+    if SkillDirs::from_setup_root(session.env(), &pin.setup_root)?
+        .repo_dir()
+        .is_some_and(|path| path.try_exists().unwrap_or(true))
+    {
+        return Err(queued_skills_unsupported());
+    }
+    Ok(())
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -50,8 +74,239 @@ pub struct AdmittedProjectJob {
     pub contexts: RepoContextIdentities,
     pub session: Session,
     _leases: Vec<ProjectUseLease>,
+    /// Native skill directories of the admitted agent definitions, relative to
+    /// the container home. Queued skills are not frozen, so whatever is
+    /// delivered there must be empty.
+    skill_destinations: Vec<String>,
+    pub(crate) output_dir: Option<std::path::PathBuf>,
+    pub(crate) admission: Option<crate::data::project::admission::AdmissionBinding>,
 }
 impl AdmittedProjectJob {
+    /// Validate the complete resolved mount union. Unknown delivery mechanisms
+    /// fail closed; an engine-generated temporary mount must carry its owner guard.
+    pub fn validate_mount_union(
+        &self,
+        options: &crate::engine::agent_runtime::ResolvedAgentOptions,
+    ) -> Result<(), CommandError> {
+        if self.admission.is_none() {
+            return Ok(());
+        }
+        use crate::data::config::overlays::OverlayPermission;
+        let crate::engine::agent_runtime::ResolvedAgentOptions::Container(options) = options else {
+            return Err(refused(
+                "project admission runtime cannot deliver sealed mounts",
+            ));
+        };
+        let view = options
+            .project_workspace
+            .as_ref()
+            .ok_or(CommandError::ProjectPlanMissing)?;
+        // Every resolved field is classified here, with no `..`: a new field
+        // fails to compile until someone decides whether it can deliver a host
+        // path or credential into an admitted job.
+        let crate::engine::container::options::ResolvedContainerOptions {
+            // Validated below: the sealed plan, image and every host mount.
+            project_workspace: _,
+            image: _,
+            overlays: _,
+            agent_settings: _,
+            system_prompt_file: _,
+            system_prompt_env_file: _,
+            prompt_files: _,
+            allow_docker: _,
+            // Credentials: refused below unless empty.
+            agent_credentials: _,
+            refreshable_credentials: _,
+            env_passthrough: _,
+            env_overrides: _,
+            resolved_env_grants: _,
+            lease_factory,
+            // Guest-only paths or settings: no host source.
+            tmpfs: _,
+            tmpfs_bare_paths: _,
+            working_dir: _,
+            agent_add_dirs: _,
+            read_only_workspace: _,
+            native_resume: _,
+            env_literal: _,
+            // Engine-owned guards and bookkeeping, never a mount source.
+            mount_guard: _,
+            output_redaction: _,
+            host_env: _,
+            agent_identity: _,
+            program_status: _,
+            labels: _,
+            name: _,
+            // VM sizing and network policy; its state directory is compared,
+            // never mounted.
+            builtin_launch: _,
+            // Agent invocation shape.
+            entrypoint: _,
+            seeded_prompt: _,
+            headless_prompt_in_argv: _,
+            interactive_seed_flag: _,
+            headless_prompt_flag: _,
+            interactive: _,
+            agent_output_format: _,
+            acp: _,
+            yolo: _,
+            auto: _,
+            plan: _,
+            cpu: _,
+            memory: _,
+            disallowed_tools: _,
+            allowed_tools: _,
+            model: _,
+            dockerfile_user: _,
+            agent_mode_flags: _,
+            agent_flags: _,
+            managed_agent_flags: _,
+            disallowed_tools_flag: _,
+            allowed_tools_flag: _,
+            remove_on_exit: _,
+            system_prompt_inline: _,
+            startup_grace: _,
+            full_transcript: _,
+        } = &**options;
+        // A credential-refresh lease delivers live credentials.
+        if lease_factory.is_some() {
+            return Err(refused("unsealed credential delivery is unsupported"));
+        }
+        if !self.snapshot.agents().any(|agent| {
+            self.snapshot.image_for(agent).is_some_and(|image| {
+                options
+                    .image
+                    .as_ref()
+                    .is_some_and(|selected| selected.0 == image.identity)
+            })
+        }) {
+            return Err(refused("resolved image differs from sealed admission"));
+        }
+        options.validate_project_workspace(view)?;
+        if !options.agent_credentials.is_empty()
+            || !options.refreshable_credentials.is_empty()
+            || !options.env_passthrough.is_empty()
+            || !options.env_overrides.is_empty()
+            || options
+                .resolved_env_grants
+                .as_ref()
+                .is_some_and(|g| !g.is_empty())
+        {
+            return Err(refused("unsealed credential delivery is unsupported"));
+        }
+        if view.plan().to_persisted() != self.snapshot.plan().to_persisted() || options.allow_docker
+        {
+            return Err(refused("project mount union differs from admission"));
+        }
+        let mut mounts = options.overlays.clone();
+        if let Some(settings) = &options.agent_settings {
+            mounts.extend(settings.overlays.clone());
+        }
+        for (host, guest) in options
+            .system_prompt_file
+            .iter()
+            .map(|(h, g, _)| (h, g))
+            .chain(
+                options
+                    .system_prompt_env_file
+                    .iter()
+                    .map(|(_, h, g)| (h, g)),
+            )
+        {
+            mounts.push(crate::engine::container::options::OverlaySpec {
+                host_path: host.clone(),
+                container_path: guest.clone(),
+                permission: OverlayPermission::ReadOnly,
+            });
+        }
+        for mount in &mounts {
+            let sealed = self.snapshot.mounts().iter().any(|m| {
+                m.source == mount.host_path
+                    && m.destination == mount.container_path
+                    && (!m.read_only || mount.permission == OverlayPermission::ReadOnly)
+            });
+            // Exactly the guarded path: a guard for a directory does not
+            // vouch for anything else beneath or beside it.
+            let owned = options
+                .prompt_files
+                .iter()
+                .any(|g| mount.host_path == g.host_path());
+            let output = self.output_dir.as_ref() == Some(&mount.host_path)
+                && mount.container_path == std::path::Path::new("/awman/output");
+            // Execution-owned does not mean sealed: a skills carrier staged
+            // from a directory that gained content after admission would
+            // deliver unfrozen bytes under its owner guard.
+            if !sealed
+                && self
+                    .skill_destinations
+                    .iter()
+                    .any(|native| mount.container_path.ends_with(native))
+                && !std::fs::read_dir(&mount.host_path)
+                    .is_ok_and(|mut entries| entries.next().is_none())
+            {
+                return Err(queued_skills_unsupported());
+            }
+            if !sealed && !owned && !output {
+                return Err(refused(format!(
+                    "unsealed project mount delivery is unsupported at {} (source {})",
+                    mount.container_path.display(),
+                    mount.host_path.display()
+                )));
+            }
+        }
+        Ok(())
+    }
+    pub fn recheck_launch(&self, engines: &Engines, agent: &AgentName) -> Result<(), CommandError> {
+        refuse_unfrozen_skills(&self.session, self.snapshot.pin())?;
+        self.snapshot.reverify_sources()?;
+        let store = ProjectStore::from_env(self.session.env())?;
+        let reference = self
+            .snapshot
+            .pin()
+            .launch_ref(self.snapshot.run_id().to_string());
+        let (pin, _) = ProjectSessionBinder::new(&store, &engines.git_engine)
+            .with_env(self.session.env())
+            .resolve_launch_ref(&reference, &BindingAuthorizer::LocalOwner)?;
+        // Compare the authorized filesystem identity independently of the grant's representation.
+        if pin.config_revision != self.snapshot.pin().config_revision
+            || pin.metadata_digest != self.snapshot.pin().metadata_digest
+            || pin.binding_set_digest() != self.snapshot.pin().binding_set_digest()
+        {
+            return Err(refused("project changed before launch"));
+        }
+        reverify_launch_plan(
+            self.snapshot.plan(),
+            engines.runtime.as_ref(),
+            &engines.git_engine,
+        )?;
+        let definition = engines
+            .agent_engine
+            .resolve_definition(&self.session, agent)?;
+        if self
+            .snapshot
+            .definition_for(agent.as_str())
+            .is_none_or(|d| d.bytes != format!("{:?}", definition.definition()).as_bytes())
+        {
+            return Err(refused("agent definition changed before launch"));
+        }
+        let image = self
+            .snapshot
+            .image_for(agent.as_str())
+            .ok_or_else(|| refused("agent outside admitted pool"))?;
+        if image.runtime != engines.runtime.runtime_name()
+            || engines
+                .runtime
+                .inspect_image(&image.identity)?
+                .is_none_or(|m| m.id != image.identity)
+        {
+            return Err(refused("immutable image changed before launch"));
+        }
+        if let Some(binding) = &self.admission {
+            crate::command::project::admission::check_launch(&self.session, engines, binding)?;
+        }
+        Ok(())
+    }
+
     pub fn job_spec(&self, spec: JobSpec) -> ProjectJobSpec {
         ProjectJobSpec {
             spec,
@@ -105,6 +360,7 @@ pub fn admit(
         .resolve_launch_ref(reference, authorizer)?;
     let mut session = seed.clone();
     session.pin_project(pin.clone(), &record)?;
+    restore_target_global(&mut session, seed)?;
     let plan = resolve_launch_plan(
         &session,
         engines.runtime.as_ref(),
@@ -160,7 +416,7 @@ pub fn admit(
     // Never persist literal credential values. A missing provider-reference
     // integration refuses admission rather than weakening private state.
     let frozen = FrozenEffectiveConfig::capture(&session.effective_config(), &|_, _| None)?;
-    let snapshot = ProjectRunSnapshot::new(
+    let mut snapshot = ProjectRunSnapshot::new(
         uuid::Uuid::new_v4(),
         pin,
         frozen,
@@ -170,7 +426,45 @@ pub fn admit(
         definitions,
         None,
     )?;
-    let leases = crate::command::commands::chat::project_launch::leases(&session, Some(&plan))?;
+    snapshot.capture_delivery_sources(seed.env())?;
+    let overlays = session
+        .effective_config()
+        .collected_overlays(Vec::new(), None, None)?;
+    let mut mounts = crate::engine::container::options::project_mounts(&plan);
+    let (context_mounts, _) = LaunchPolicy::for_session(&session)
+        .with_git(&engines.git_engine)
+        .with_workspace_access(access)
+        .with_context_identities(contexts.clone())
+        .resolve_context_overlays(
+            &overlays.context_overlays,
+            &agents[0],
+            None,
+            None,
+            &mut crate::data::message::RecordingMessageSink::default(),
+        )?;
+    mounts.extend(context_mounts.into_iter().map(|m| {
+        crate::engine::container::options::OverlaySpec {
+            host_path: m.host_path,
+            container_path: m.container_path,
+            permission: m.permission,
+        }
+    }));
+    snapshot.seal_mounts(
+        mounts
+            .into_iter()
+            .map(|m| crate::data::project::run::FrozenProjectMount {
+                source: m.host_path,
+                destination: m.container_path,
+                read_only: m.permission
+                    == crate::data::config::overlays::OverlayPermission::ReadOnly,
+            })
+            .collect(),
+    )?;
+    let leases = crate::command::commands::chat::project_launch::leases(
+        &session,
+        Some(&plan),
+        engines.runtime.as_ref(),
+    )?;
     session.freeze_project_config()?;
     ProjectRunStore::from_env(seed.env())?.commit(&snapshot)?;
     let admission_file = admission_path(&session, snapshot.run_id())?;
@@ -188,12 +482,29 @@ pub fn admit(
         || Ok(()),
     )?;
     bind_images(&mut session, &snapshot, agents)?;
+    let skill_destinations = skill_destinations(engines, &session, agents)?;
     Ok(AdmittedProjectJob {
         snapshot,
         contexts,
         session,
         _leases: leases,
+        skill_destinations,
+        admission: None,
+        output_dir: None,
     })
+}
+
+fn skill_destinations(
+    engines: &Engines,
+    session: &Session,
+    agents: &[AgentName],
+) -> Result<Vec<String>, CommandError> {
+    let mut destinations = Vec::new();
+    for agent in agents {
+        let definition = engines.agent_engine.resolve_definition(session, agent)?;
+        destinations.extend(definition.definition().skills_mount.clone());
+    }
+    Ok(destinations)
 }
 
 /// Reopen only the target's sealed snapshot. Reauthorization can revoke a run;
@@ -241,6 +552,7 @@ pub fn resume(
     })?;
     let mut session = seed.clone();
     session.pin_project(snapshot.pin().clone(), &record)?;
+    restore_target_global(&mut session, seed)?;
     let current_config = FrozenEffectiveConfig::capture(&session.effective_config(), &|_, _| None)?;
     if serde_json::to_value(&current_config).map_err(|e| refused(e.to_string()))?
         != serde_json::to_value(snapshot.config()).map_err(|e| refused(e.to_string()))?
@@ -267,7 +579,10 @@ pub fn resume(
             .image_for(agent.as_str())
             .ok_or_else(|| refused("agent is outside admitted pool"))?;
         if image.runtime != engines.runtime.runtime_name()
-            || !engines.runtime.image_exists(&image.identity)?
+            || engines
+                .runtime
+                .inspect_image(&image.identity)?
+                .is_none_or(|m| m.id != image.identity)
         {
             return Err(refused(
                 "admitted project image is unavailable on the target runtime",
@@ -275,8 +590,10 @@ pub fn resume(
         }
     }
     bind_images(&mut session, &snapshot, agents)?;
-    let contexts =
-        RepoContextIdentities::from_map(&job.context_identities).map_err(CommandError::from)?;
+    let contexts = RepoContextIdentities::from_map(snapshot.context_identities())?;
+    if contexts.to_map() != job.context_identities {
+        return Err(refused("context identities differ from sealed snapshot"));
+    }
     let record: AdmissionRecord =
         crate::data::fs::private_files::read_private_json(&admission_path(&session, run)?)?
             .ok_or_else(|| refused("target project admission record is missing"))?;
@@ -289,14 +606,33 @@ pub fn resume(
     {
         return Err(refused("project job fields differ from target admission"));
     }
-    let leases =
-        crate::command::commands::chat::project_launch::leases(&session, Some(snapshot.plan()))?;
+    let leases = crate::command::commands::chat::project_launch::leases(
+        &session,
+        Some(snapshot.plan()),
+        engines.runtime.as_ref(),
+    )?;
+    let skill_destinations = skill_destinations(engines, &session, agents)?;
     Ok(AdmittedProjectJob {
         snapshot,
         contexts,
         session,
         _leases: leases,
+        skill_destinations,
+        admission: None,
+        output_dir: None,
     })
+}
+// pin_project reloads file layers. Preserve the target's authoritative live
+// global layer across that reload, including restrictive daemon overrides.
+fn restore_target_global(session: &mut Session, seed: &Session) -> Result<(), CommandError> {
+    let mut layers = session.effective_config().layers().clone();
+    layers.global = seed.effective_config().layers().global.clone();
+    session.replace_config(crate::data::config::EffectiveConfig::resolve(
+        layers,
+        session.effective_config().flags().clone(),
+        session.env().clone(),
+    )?)?;
+    Ok(())
 }
 fn bind_images(
     session: &mut Session,

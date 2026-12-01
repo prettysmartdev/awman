@@ -52,6 +52,15 @@ impl DeferredBackend {
 }
 
 impl ContainerBackend for DeferredBackend {
+    fn project_resources_present(
+        &self,
+        project_id: crate::data::project::ProjectId,
+    ) -> Result<bool, EngineError> {
+        self.get()?.project_resources_present(project_id)
+    }
+    fn project_runtime_endpoint(&self) -> Result<String, EngineError> {
+        self.get()?.project_runtime_endpoint()
+    }
     fn inspect_image(
         &self,
         tag: &str,

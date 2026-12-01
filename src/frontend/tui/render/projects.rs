@@ -156,7 +156,37 @@ pub(super) fn selection_help(projection: &ProjectsProjection, highlight: usize) 
             ProjectEntryStatus::Unavailable { message, .. } => format!(" — {message}"),
         })
         .unwrap_or_default();
-    format!("{name}{issue} · ↑/↓ highlight · Enter/Ctrl-P select · Esc cancel")
+    format!(
+        "{name}{issue}{} · ↑/↓ highlight · Enter/Ctrl-P select · Esc cancel",
+        management_hints(projection, highlight)
+    )
+}
+
+/// `Ctrl-E <label>` / `Ctrl-D <label>` for the highlighted named project,
+/// only for actions Layer 2's projection offers (WI 0118). Default and
+/// `+ New Project` have no named entry, so they never show either.
+fn management_hints(projection: &ProjectsProjection, highlight: usize) -> String {
+    use crate::data::project::ProjectManagementAction as A;
+    let Some(entry) = projection.entries.get(highlight).filter(|e| e.id.is_some()) else {
+        return String::new();
+    };
+    // A record that cannot be read has no actions, only Layer 2's repair
+    // diagnostic, which Ctrl-E shows.
+    if matches!(entry.status, ProjectEntryStatus::Unavailable { .. })
+        && !entry.actions.is_available(A::OpenEditor)
+    {
+        return " · Ctrl-E Repair details".into();
+    }
+    [("Ctrl-E", A::OpenEditor), ("Ctrl-D", A::Delete)]
+        .into_iter()
+        .filter_map(|(key, action)| {
+            entry
+                .actions
+                .get(action)
+                .filter(|a| a.is_available())
+                .map(|a| format!(" · {key} {}", a.label))
+        })
+        .collect()
 }
 
 pub(super) fn render_empty(app: &App, area: Rect, frame: &mut Frame) {
@@ -218,6 +248,14 @@ pub(super) fn render_empty(app: &App, area: Rect, frame: &mut Frame) {
 
 pub(super) fn render_modal(app: &App, area: Rect, frame: &mut Frame) {
     if !app.projects.modal() || area.is_empty() {
+        return;
+    }
+    if let Some(editor) = &app.projects.editor {
+        super::project_editor::render_editor(editor, app.projects.busy(), area, frame);
+        return;
+    }
+    if let Some(dialog) = &app.projects.delete {
+        super::project_editor::render_delete(dialog, app.projects.busy(), area, frame);
         return;
     }
     let width = area.width.saturating_sub(4).clamp(1, 92);
@@ -297,7 +335,10 @@ pub(super) fn render_modal(app: &App, area: Rect, frame: &mut Frame) {
                         crate::data::frontend_protocol::RepoDraftSourceWire::Local { path } => {
                             format!("Repository: {}", path.display())
                         }
-                        crate::data::frontend_protocol::RepoDraftSourceWire::Remote { repo_url, .. } => {
+                        crate::data::frontend_protocol::RepoDraftSourceWire::Remote {
+                            repo_url,
+                            ..
+                        } => {
                             format!("Repository: {repo_url}")
                         }
                     },

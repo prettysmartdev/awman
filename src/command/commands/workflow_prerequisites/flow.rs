@@ -280,6 +280,8 @@ pub struct PreparedPrerequisites {
     pub needs: WorkflowPrerequisites,
     pub report: WorkflowPrerequisiteReport,
     pub grants: PrerequisiteGrants,
+    /// Preserve initial primary token identity across refresh/narrowing; never secondary authority.
+    pub(crate) primary_tokens: Vec<SecretString>,
     pub flow: WorkflowPrerequisiteFlow,
     /// The run's single redaction set: every granted token value is in it.
     pub redaction: RedactionSet,
@@ -746,6 +748,12 @@ impl WorkflowPrerequisiteFlow {
         Ok(PreparedPrerequisites {
             needs: resolved_needs,
             report: outcome.report,
+            primary_tokens: outcome
+                .grants
+                .token
+                .iter()
+                .map(|t| t.secret.clone())
+                .collect(),
             grants: outcome.grants,
             flow: self,
             redaction,
@@ -1784,7 +1792,12 @@ impl WorkflowPrerequisiteFlow {
         redaction: &RedactionSet,
         frontend: &mut dyn WorkflowPrerequisiteFrontend,
     ) -> Result<(WorkflowPrerequisites, WorkflowPrerequisiteReport), CommandError> {
-        let mut needs = self.applicable(&WorkflowPrerequisites::from_workflow(workflow));
+        let mut needs = self.applicable(&WorkflowPrerequisites::from_workflow(
+            &crate::command::commands::exec_workflow::project::primary_prerequisite_workflow(
+                workflow,
+                &self.session,
+            ),
+        ));
         let destinations: std::collections::BTreeSet<_> = self
             .remotes_for(&needs)
             .into_values()

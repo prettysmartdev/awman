@@ -2736,16 +2736,7 @@ impl FrontendSession {
                     .and_then(|hosted| hosted.state().instance.clone());
                 let result = match instance {
                     // An API key never has the local owner's authority.
-                    Some(_)
-                        if self.api_key
-                            && matches!(
-                                request,
-                                crate::data::frontend_protocol::ProjectRequest::Create { .. }
-                                    | crate::data::frontend_protocol::ProjectRequest::Edit { .. }
-                                    | crate::data::frontend_protocol::ProjectRequest::Approve { .. }
-                                    | crate::data::frontend_protocol::ProjectRequest::Delete { .. }
-                            ) =>
-                    {
+                    Some(_) if self.api_key && request.refused_for_api_keys() => {
                         crate::command::project::ops::ProjectOpError::api_key_forbidden()
                             .to_result()
                     }

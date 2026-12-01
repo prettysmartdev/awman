@@ -17,8 +17,7 @@ use super::{
 };
 use crate::command::commands::agent_setup::AgentLaunchFrontend;
 use crate::command::commands::launch_policy::agent_session::{
-    build_instance, resolve_agent, resolve_credentials, run_agent_session, AgentSessionError,
-    AgentSessionRequest,
+    build_instance, run_agent_session, AgentSessionError, AgentSessionRequest,
 };
 use crate::command::commands::launch_policy::LaunchPolicy;
 use crate::command::commands::prompt_templates::render_new_spec_prompt;
@@ -194,6 +193,17 @@ pub(crate) async fn create_new_spec(
     let git_root = session.git_root().to_path_buf();
     let config = session.effective_config();
     let template_path = config.work_items_template(&git_root);
+    // Local work items and their template resolve against the checkout, or
+    // against a named project's setup folder when that is where the setting
+    // (or a project-owned setup source) puts them.
+    let work_root = config.path_base("workItems.dir", &git_root).to_path_buf();
+    let template_root = if template_path.starts_with(&work_root) {
+        work_root.clone()
+    } else {
+        config
+            .path_base("workItems.template", &git_root)
+            .to_path_buf()
+    };
 
     if !template_path.exists() {
         frontend.write_message(UserMessage {
@@ -208,7 +218,7 @@ pub(crate) async fn create_new_spec(
         });
     }
     let template = match crate::data::fs::work_item_files::read_work_item_template(
-        &git_root,
+        &template_root,
         &template_path,
     ) {
         Ok(t) => t,
@@ -282,8 +292,33 @@ pub(crate) async fn create_new_spec(
             (kind, title, summary)
         }
     };
-    let agent = resolve_agent(&session, &None, LABEL, frontend)?;
-    let credentials = resolve_credentials(engines, &session, &agent, LABEL, frontend)?;
+    if let WorkItemCreationTarget::Local { .. } = &target {
+        if engines.agent_engine.read_only_workspace() {
+            return Err(CommandError::Other(
+                "a spec cannot be created through a read-only repository mount".into(),
+            ));
+        }
+    }
+    let collected = session
+        .effective_config()
+        .collected_overlays(Vec::new(), None, None)?;
+    // Agent, named-project admission (bindings, trust, plan, leases) and
+    // credentials: all before a local file or a remote draft exists.
+    let prepared = crate::command::project::authoring::prepare_authoring(
+        engines,
+        &session,
+        crate::command::project::authoring::AuthoringRequest {
+            label: LABEL,
+            agent: &None,
+            other_guest_paths: collected
+                .directories
+                .iter()
+                .map(|d| PathBuf::from(&d.container))
+                .collect(),
+        },
+        frontend,
+    )?;
+    let agent = prepared.agent.clone();
     let mut run_opts = AgentRunOptions {
         non_interactive,
         yolo_authorized: flags.yolo_authorized,
@@ -293,18 +328,37 @@ pub(crate) async fn create_new_spec(
         command_secrets: engines.command_secrets(),
         ..Default::default()
     };
+    prepared.apply(&mut run_opts);
+    let workspace_access = prepared.workspace_access();
+    let crate::command::project::authoring::PreparedAuthoring {
+        credentials,
+        project: admission,
+        ..
+    } = prepared;
     match target {
         WorkItemCreationTarget::Local { directory } => {
             crate::data::fs::path_guard::validate_under_root(
-                &git_root,
+                &work_root,
                 &directory,
                 "new spec requires a work item directory inside the mounted repository",
             )?;
-            if engines.agent_engine.read_only_workspace() {
-                return Err(CommandError::Other(
-                    "a spec cannot be created through a read-only repository mount".into(),
-                ));
+            if let Some(project) = &admission {
+                project
+                    .require_in_setup(&directory)
+                    .map_err(|e| report_command(frontend, LABEL, e))?;
             }
+            let policy = LaunchPolicy::for_session(&session).with_git(&engines.git_engine);
+            let policy = match workspace_access {
+                Some(access) => policy.with_workspace_access(access),
+                None => policy,
+            };
+            let (context_overlays, system_prompt) = policy.resolve_context_overlays(
+                &collected.context_overlays,
+                &agent,
+                None,
+                None,
+                frontend,
+            )?;
             let number = crate::data::fs::work_item_files::next_work_item_number(&directory)
                 .map_err(|e| report_data(frontend, LABEL, "failed to number the work item", e))?;
             let body = apply_work_item_template(
@@ -314,31 +368,42 @@ pub(crate) async fn create_new_spec(
                 &summary,
                 &format!("{number:04}"),
             );
+            let created_dirs = crate::command::project::authoring::missing_dirs(&directory);
             let dest = crate::data::fs::work_item_files::write_new_local_work_item(
-                &git_root,
+                &work_root,
                 &directory,
                 number,
                 &slugify(&title),
                 &body,
             )
             .map_err(|e| report_data(frontend, LABEL, "failed to write work item", e))?;
-            let path = Path::new("/workspace")
-                .join(super::resolver::repo_relative_display(&git_root, &dest))
-                .display()
-                .to_string();
-            let collected =
-                session
-                    .effective_config()
-                    .collected_overlays(Vec::new(), None, None)?;
-            let (context_overlays, system_prompt) = LaunchPolicy::for_session(&session)
-                .with_git(&engines.git_engine)
-                .resolve_context_overlays(
-                    &collected.context_overlays,
-                    &agent,
-                    None,
-                    None,
-                    frontend,
-                )?;
+            // The agent never ran: remove the unchanged seed, or name it.
+            let discard_seed = |frontend: &mut dyn NewSpecFrontend, error: CommandError| {
+                let kept = crate::command::project::authoring::remove_unused_seed(
+                    &[(dest.clone(), body.clone().into_bytes())],
+                    &created_dirs,
+                );
+                for path in kept {
+                    frontend.write_message(UserMessage {
+                        level: MessageLevel::Warning,
+                        text: format!(
+                            "{LABEL}: could not remove the unused work item at {}",
+                            path.display()
+                        ),
+                    });
+                }
+                error
+            };
+            let path = match &admission {
+                Some(project) => match project.guest_path(&dest) {
+                    Ok(path) => path,
+                    Err(e) => return Err(discard_seed(frontend, e)),
+                },
+                None => Path::new("/workspace")
+                    .join(super::resolver::repo_relative_display(&git_root, &dest))
+                    .display()
+                    .to_string(),
+            };
             run_opts.context_overlays = context_overlays;
             run_opts.system_prompt = system_prompt;
             run_opts.directory_overlays = collected.directories;
@@ -376,12 +441,14 @@ pub(crate) async fn create_new_spec(
                         dest.display()
                     )))
                 }
-                Err(AgentSessionError::Launch(error)) => return Err(error),
+                Err(AgentSessionError::Launch(error)) => return Err(discard_seed(frontend, error)),
                 Err(AgentSessionError::Wait(error)) => return Err(error.into()),
             }
-            let content =
-                crate::data::fs::work_item_files::read_local_work_item(&git_root, &git_root, &dest)
-                    .map_err(|e| CommandError::Other(e.to_string()))?;
+            drop(admission);
+            let content = crate::data::fs::work_item_files::read_local_work_item(
+                &work_root, &work_root, &dest,
+            )
+            .map_err(|e| CommandError::Other(e.to_string()))?;
             if content.content.trim().is_empty() {
                 return Err(CommandError::Other(format!(
                     "new spec: agent left a blank work item at {}",
@@ -507,6 +574,10 @@ pub async fn run_remote_spec_edit_with_overlays(
     engines
         .require_container_runtime()
         .map_err(CommandError::from)?;
+    // A named project's draft is created only after its launch was admitted.
+    if session.project_membership().is_some() && run_opts.workspace_plan.is_none() {
+        return Err(CommandError::ProjectPlanMissing);
+    }
     let git_root = session.git_root().to_path_buf();
     let origin_url = engines.git_engine.remote_effective_url(&git_root, "origin");
     let mut collected = session
@@ -545,15 +616,19 @@ pub async fn run_remote_spec_edit_with_overlays(
         error
     };
     let instance = {
-        let resolved = LaunchPolicy::for_session(session)
-            .with_git(&engines.git_engine)
-            .resolve_context_overlays(
-                &collected.context_overlays,
-                agent,
-                None,
-                None,
-                &mut *frontend,
-            );
+        // A named project's admitted plan declares the context access.
+        let policy = LaunchPolicy::for_session(session).with_git(&engines.git_engine);
+        let policy = match &run_opts.workspace_plan {
+            Some(plan) => policy.with_workspace_access(plan.access()),
+            None => policy,
+        };
+        let resolved = policy.resolve_context_overlays(
+            &collected.context_overlays,
+            agent,
+            None,
+            None,
+            &mut *frontend,
+        );
         match resolved {
             Ok((context_overlays, system_prompt)) => {
                 run_opts.context_overlays = context_overlays;
@@ -656,6 +731,18 @@ fn report(
         text: format!("{label}: {error}"),
     });
     CommandError::WorkItem(error)
+}
+
+fn report_command(
+    frontend: &mut dyn AgentLaunchFrontend,
+    label: &str,
+    error: CommandError,
+) -> CommandError {
+    frontend.write_message(UserMessage {
+        level: MessageLevel::Error,
+        text: format!("{label}: {error}"),
+    });
+    error
 }
 
 fn report_data(

@@ -26,16 +26,39 @@ pub(crate) fn access_for(
 pub(crate) fn leases(
     session: &Session,
     plan: Option<&ResolvedProjectWorkspace>,
+    runtime: &dyn crate::engine::agent_runtime::AgentRuntimeEngine,
 ) -> Result<Vec<ProjectUseLease>, CommandError> {
     let Some(plan) = plan else {
         return Ok(Vec::new());
     };
     let store = ProjectLeaseStore::from_env(session.env())?;
-    let mut leases = vec![store.acquire_use(plan.project_id())?];
+    // The endpoint these containers will run on. Crash recovery trusts an
+    // absence proof only from the same endpoint; without one the marker
+    // never clears automatically (fail closed).
+    let endpoint = launch_endpoint(runtime);
+    let mut leases = vec![store.acquire_launch_use(
+        plan.project_id(),
+        crate::data::project::ProjectUseOwner::Session(session.id()),
+        endpoint.clone(),
+    )?];
     if plan.setup_mount().is_some() && !plan.access().is_read_only() {
-        leases.push(store.acquire_writable_setup(plan.project_id())?);
+        leases.push(store.acquire_writable_setup_on(plan.project_id(), endpoint)?);
     }
     Ok(leases)
+}
+
+/// The runtime endpoint identity a launching lease records, if the runtime
+/// can name one.
+pub(crate) fn launch_endpoint(
+    runtime: &dyn crate::engine::agent_runtime::AgentRuntimeEngine,
+) -> Option<String> {
+    match runtime.project_runtime_endpoint() {
+        Ok(endpoint) => Some(endpoint),
+        Err(error) => {
+            tracing::debug!(%error, "project runtime endpoint unavailable; crash recovery for this launch will need the runtime to be identified");
+            None
+        }
+    }
 }
 
 /// Use the same view as the engine, including the containing repo for a subdir cwd.

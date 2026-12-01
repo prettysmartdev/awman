@@ -678,6 +678,151 @@ impl ProjectStore {
         Self::check_revision(&fresh, access.revision())?;
         Ok(fresh)
     }
+    /// The lifecycle lease store (read-only use: outstanding markers for the
+    /// action projection and editor preview).
+    pub fn leases(&self) -> &ProjectLeaseStore {
+        &self.leases
+    }
+
+    /// WI 0118 batch save: write one complete project file (metadata and
+    /// ordinary settings) against `expected` and record its approval, or
+    /// change nothing.
+    ///
+    /// Locks and leases are taken in the existing order (lifecycle use,
+    /// setup mutation, catalogue, project, approval). The base must be
+    /// approved: a save never approves an unapproved base. `authorize` is
+    /// Layer 2's re-authorization of the exact record just written; when it
+    /// or the approval write fails, the original bytes are restored so the
+    /// file and the approval record stay as they were.
+    pub fn save_candidate(
+        &self,
+        id: ProjectId,
+        expected: &ProjectRevision,
+        file: &ConfigFile,
+        authorize: &mut dyn FnMut(
+            &ProjectRecord,
+        ) -> Result<AuthorizedProjectAccess, ProjectStoreError>,
+    ) -> Result<ProjectRecord, ProjectStoreError> {
+        let _use = self
+            .leases
+            .acquire_use(id)
+            .map_err(|e| ProjectStoreError::InUse(e.to_string()))?;
+        let _setup = self
+            .leases
+            .acquire_mutation(id)
+            .map_err(|e| ProjectStoreError::InUse(e.to_string()))?;
+        let _catalogue = self.catalogue_lock()?;
+        let record = self.find(id)?;
+        let _project = self.project_lock(&record.dir_name)?;
+        Self::check_revision(&record, expected)?;
+        if record.status != ProjectStatus::Ready {
+            return Err(ProjectStoreError::NeedsApproval(
+                record.metadata.name.to_string(),
+            ));
+        }
+        let metadata = file
+            .project
+            .as_ref()
+            .ok_or_else(|| ProjectStoreError::Malformed {
+                path: record.config_path.clone(),
+                reason: "a project file needs its project section".into(),
+            })?;
+        metadata.validate()?;
+        if metadata.id != id {
+            return Err(ProjectStoreError::DuplicateId(metadata.id));
+        }
+        if self.discover().projects.iter().any(|p| {
+            p.metadata.id != id && p.metadata.name.collation_key() == metadata.name.collation_key()
+        }) {
+            return Err(ProjectStoreError::NameConflict(metadata.name.to_string()));
+        }
+        let (original, _) =
+            config_file::read_config_file_with_revision(&self.projects_dir, &record.config_path)
+                .map_err(|e| io(&record.config_path, e))?
+                .ok_or_else(|| ProjectStoreError::NotFound(record.dir_name.to_string()))?;
+        if ProjectRevision::of_bytes(original.as_bytes()) != record.revision {
+            return Err(ProjectStoreError::RevisionConflict {
+                expected: expected.clone(),
+                actual: ProjectRevision::of_bytes(original.as_bytes()),
+            });
+        }
+        // Authorize the exact in-memory candidate before anything becomes
+        // visible: a concurrent reader sees either the original file or a
+        // fully authorized candidate, never one whose authorization is still
+        // pending.
+        ConfigFile::from_value(file.to_value(), FileKind::Project).map_err(|e| {
+            ProjectStoreError::Malformed {
+                path: record.config_path.clone(),
+                reason: e.to_string(),
+            }
+        })?;
+        let text = serde_json::to_string_pretty(file).map_err(|e| io(&record.config_path, e))?;
+        let candidate = ProjectRecord {
+            dir_name: record.dir_name.clone(),
+            dir: record.dir.clone(),
+            config_path: record.config_path.clone(),
+            metadata: metadata.clone(),
+            settings: file.clone(),
+            revision: ProjectRevision::of_bytes(text.as_bytes()),
+            status: ProjectStatus::Ready,
+        };
+        let access = authorize(&candidate)?;
+        access
+            .require(id, ProjectAction::Approve)
+            .map_err(|e| ProjectStoreError::NeedsApproval(e.to_string()))?;
+        access
+            .verify_record(&candidate)
+            .map_err(|e| ProjectStoreError::NeedsApproval(e.to_string()))?;
+        // An ordinary-settings-only change keeps the approved metadata, so
+        // its approval record is not rewritten.
+        let metadata_changed = metadata.digest() != record.metadata.digest();
+        if metadata_changed {
+            // Refuse an unusable approval store before publishing anything.
+            self.approvals
+                .prepare_for_mutation()
+                .map_err(|e| io(&record.dir, e))?;
+        }
+        // One atomic rename publishes the authorized candidate. If the
+        // process stops before the approval below is recorded, the changed
+        // metadata is merely unapproved (NeedsApproval): fail closed, and the
+        // owner's approval review shows the exact change.
+        config_file::write_config_file_if_revision(
+            &self.projects_dir,
+            &record.config_path,
+            &text,
+            Some(record.revision.as_str()),
+        )
+        .map_err(|e| match e {
+            DataError::RevisionConflict { .. } => ProjectStoreError::RevisionConflict {
+                expected: expected.clone(),
+                actual: self
+                    .read_record(&record.dir_name)
+                    .map(|r| r.revision)
+                    .unwrap_or_else(|_| ProjectRevision::of_bytes(b"")),
+            },
+            e => io(&record.config_path, e),
+        })?;
+        if metadata_changed {
+            if let Err(error) = self.approvals.record_authorized(&access, &record.dir) {
+                // Put the exact original bytes back so the file, its revision
+                // and the approval record are what they were before the save.
+                if let Err(restore) = config_file::write_config_file_if_revision(
+                    &self.projects_dir,
+                    &record.config_path,
+                    &original,
+                    Some(candidate.revision.as_str()),
+                ) {
+                    return Err(io(
+                        &record.config_path,
+                        format!("{error}; restoring the previous project file failed: {restore}"),
+                    ));
+                }
+                return Err(io(&record.dir, error));
+            }
+        }
+        self.find(id)
+    }
+
     /// A bare UUID/revision cannot authorize metadata.
     pub fn approve(
         &self,

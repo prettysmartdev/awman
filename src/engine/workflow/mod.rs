@@ -54,6 +54,7 @@ pub mod poll_ci;
 pub mod prerequisite_grants;
 pub mod prerequisites;
 pub mod program_status;
+mod publication;
 pub mod step_commands;
 pub mod timing;
 

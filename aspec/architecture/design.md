@@ -457,6 +457,23 @@ resolver; shared daemon/frontend contracts precede TUI/web and launch consumers.
 and HTTP capability negotiation preserve old/new Default behavior without exposing named tabs as
 Default. See the work item's reviewed design ownership and handoff tables for exact APIs.
 
+### Project follow-up layering (WI 0118)
+
+The security contracts are in [`security.md`](./security.md) (approved baseline, editor batch save,
+target-issued admission, secondary publication, crash-lease reconciliation). Their placement:
+
+| Layer | Owns |
+|---|---|
+| 0 `data::project` | The approval record and its baseline; the binding-diff read model (`binding_diff`); editor baseline/candidate/preview/issue/save and the action projection (`editor`); admission token, snapshot version and record (`admission`); publication selector, grant and outcome (`publication`); reconciliation evidence and verdict (`reconcile`); the prelaunch worktree record (`worktree_guard`), which also persists the private worktree adoption records. Otherwise types and pure decisions only. |
+| 1 engines | Mounts and skill delivery (`OverlayEngine`), Git mechanics for publication and worktrees (`GitEngine`), publication step state (`WorkflowEngine`), labeled-container inspection as an `AgentRuntimeEngine` capability. |
+| 2 `command::project` | `management` (catalogue commands), `editor`, `approval_diff`, `actions`, `selector` (`--project`), `admission`, `publication`, `lease_reconcile`, `worktree_guard`, `skills`, `authoring`. Every decision, authorization and persistence call. |
+| 3 frontends | Key capture, dialogs, forms and HTTP/frame translation. A frontend shows what the action projection and previews say; it never decides availability, validates a candidate or persists a project. |
+
+The TUI highlight and the browser's selected project are display state. A command acts on its
+`Session` and a freshly authorized project pin; an editor or delete action acts on the project ID
+it names, re-authorized by Layer 2 for that caller. `ProjectRequest` frames and `/v1/projects/*`
+routes carry the same typed values, so CLI, TUI, browser and API cannot diverge.
+
 A project groups sessions and binds one or more repositories or working directories. This section
 states the architecture every layer must follow; types and signatures are in the work item's
 design record.

@@ -164,6 +164,7 @@ pub fn preflight_project_agent(
         return Err(invalid("project plan differs from session pin"));
     }
     let def = engine.resolve_definition(session, agent)?;
+    super::skills::preflight(session, &def)?;
     let view = ProjectLaunchView::new(
         Arc::new(plan.clone()),
         agent.as_str(),

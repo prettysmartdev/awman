@@ -83,6 +83,7 @@ fn resolve_in(
         git_root: &fx.repo,
         definition_root: &fx.repo,
         cwd,
+        setup_root: None,
     })
 }
 
@@ -558,5 +559,126 @@ fn in_place_validation_never_parses_a_swapped_symlink_or_ancestor() {
             .all(|p| !p.contains("PRIVATE-SENTINEL")),
         "outside content leaked: {:?}",
         report.problems
+    );
+}
+
+// ── named project with a project-owned setup root (WI 0118) ──
+
+fn project_setup(fx: &Fx) -> (PathBuf, crate::data::project::SetupRoot) {
+    let root = fx.repo.parent().unwrap().join("project-setup");
+    std::fs::create_dir_all(root.join(".awman")).unwrap();
+    let root = std::fs::canonicalize(root).unwrap();
+    let setup = crate::data::project::SetupRoot::Project {
+        root: root.clone(),
+        project_id: crate::data::project::ProjectId::new(),
+        dir_name: crate::data::project::ProjectDirName::parse("project-setup").unwrap(),
+    };
+    (root, setup)
+}
+
+fn resolve_project(
+    fx: &Fx,
+    setup: &crate::data::project::SetupRoot,
+    kind: ArtifactKind,
+    reference: &str,
+) -> Result<ArtifactTarget, EditTargetError> {
+    resolve_artifact_target(&ArtifactRequest {
+        kind,
+        reference,
+        global: false,
+        env: &fx.env,
+        git_root: &fx.repo,
+        definition_root: setup.path(),
+        cwd: &fx.repo,
+        setup_root: Some(setup),
+    })
+}
+
+#[test]
+fn project_owned_setup_is_the_only_repository_scope() {
+    let fx = fx("project_owned_setup_is_the_only_repository_scope");
+    let (root, setup) = project_setup(&fx);
+    // The bound checkout has competing artifacts with the same names.
+    write(&fx.repo.join("aspec/workflows/release.toml"), WORKFLOW_TOML);
+    write(&fx.repo.join(".claude/skills/demo/SKILL.md"), SKILL_MD);
+    write(&fx.repo.join(".awman/agents/bot.toml"), AGENT_TOML);
+    write(&root.join(".awman/workflows/release.toml"), WORKFLOW_TOML);
+    write(&root.join(".awman/skills/demo/SKILL.md"), SKILL_MD);
+    write(&root.join(".awman/agents/bot.toml"), AGENT_TOML);
+
+    let workflow = resolve_project(&fx, &setup, ArtifactKind::Workflow, "release").unwrap();
+    assert_eq!(workflow.root, root.join(".awman/workflows"));
+    assert_eq!(workflow.workspace_rel.as_deref(), Some(".awman/workflows"));
+    let skill = resolve_project(&fx, &setup, ArtifactKind::Skill, "demo").unwrap();
+    assert_eq!(skill.root, root.join(".awman/skills/demo"));
+    assert!(skill.edits_in_place());
+    let agent = resolve_project(&fx, &setup, ArtifactKind::Agent, "bot").unwrap();
+    assert_eq!(agent.root, root.join(".awman/agents"));
+    assert!(agent.edits_in_place());
+
+    // The checkout's copies are not reachable by path either.
+    for (kind, path) in [
+        (
+            ArtifactKind::Workflow,
+            fx.repo.join("aspec/workflows/release.toml"),
+        ),
+        (ArtifactKind::Skill, fx.repo.join(".claude/skills/demo")),
+        (ArtifactKind::Agent, fx.repo.join(".awman/agents/bot.toml")),
+    ] {
+        let error = resolve_project(&fx, &setup, kind, &path.display().to_string()).unwrap_err();
+        assert!(
+            matches!(error, EditTargetError::OutsideScope { .. }),
+            "{kind}: {error}"
+        );
+    }
+}
+
+#[test]
+fn project_owned_setup_never_falls_back_to_the_checkout_and_guards_metadata() {
+    let fx = fx("project_owned_setup_never_falls_back_to_the_checkout_and_guards_metadata");
+    let (root, setup) = project_setup(&fx);
+    write(
+        &fx.repo.join(".claude/skills/only-in-repo/SKILL.md"),
+        SKILL_MD,
+    );
+    write(
+        &fx.repo.join("aspec/workflows/only-in-repo.toml"),
+        WORKFLOW_TOML,
+    );
+    assert!(matches!(
+        resolve_project(&fx, &setup, ArtifactKind::Skill, "only-in-repo").unwrap_err(),
+        EditTargetError::NotFound { .. }
+    ));
+    assert!(matches!(
+        resolve_project(&fx, &setup, ArtifactKind::Workflow, "only-in-repo").unwrap_err(),
+        EditTargetError::NotFound { .. }
+    ));
+    // Project files outside the managed artifact directory are not artifacts.
+    write(&root.join("stray.toml"), WORKFLOW_TOML);
+    let error = resolve_project(
+        &fx,
+        &setup,
+        ArtifactKind::Workflow,
+        &root.join("stray.toml").display().to_string(),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(error, EditTargetError::OutsideScope { .. }),
+        "{error}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn project_owned_managed_directory_must_not_be_a_symlink() {
+    let fx = fx("project_owned_managed_directory_must_not_be_a_symlink");
+    let (root, setup) = project_setup(&fx);
+    write(&fx.repo.join("elsewhere/release.toml"), WORKFLOW_TOML);
+    std::os::unix::fs::symlink(fx.repo.join("elsewhere"), root.join(".awman/workflows")).unwrap();
+    let error = resolve_project(&fx, &setup, ArtifactKind::Workflow, "release").unwrap_err();
+    assert!(matches!(error, EditTargetError::Unsafe { .. }), "{error}");
+    assert_eq!(
+        std::fs::read_to_string(fx.repo.join("elsewhere/release.toml")).unwrap(),
+        WORKFLOW_TOML
     );
 }

@@ -644,3 +644,5 @@ async fn empty_project_and_picker_never_forward_to_a_hidden_pty() {
     drop(app);
     s.finish();
 }
+
+mod editor;

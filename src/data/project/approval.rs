@@ -26,6 +26,8 @@ pub struct AuthorizedProjectAccess {
     principal: String,
     action: ProjectAction,
     metadata_digest: String,
+    /// The canonical metadata bytes `metadata_digest` was computed from.
+    metadata_canonical: Vec<u8>,
     revision: ProjectRevision,
     folder: PathBuf,
     folder_identity: String,
@@ -47,6 +49,7 @@ impl AuthorizedProjectAccess {
             principal,
             action,
             metadata_digest: record.metadata.digest(),
+            metadata_canonical: record.metadata.canonical_bytes(),
             revision: record.revision.clone(),
             folder: record
                 .dir
@@ -100,6 +103,34 @@ struct Approval {
     folder: PathBuf,
     identity: String,
     principal: String,
+    /// The canonical metadata bytes `digest` covers (WI 0118), written in the
+    /// same atomic store update as the digest. Absent on records written
+    /// before the baseline contract: those are "legacy digest-only".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    baseline: Option<String>,
+}
+/// What the private approval record holds for one project (WI 0118).
+///
+/// The baseline is the only trustworthy "before" side of a binding diff: the
+/// project file itself is agent-writable. A legacy record proves only that
+/// *some* metadata with this digest was approved; its bindings are unknown
+/// and must be reported as unavailable, never as an empty set.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ApprovedBaseline {
+    /// The approved metadata, re-verified against the stored digest.
+    Recorded {
+        metadata: Box<super::ProjectMetadata>,
+        digest: String,
+    },
+    /// Approved before baselines were recorded: digest only.
+    LegacyDigestOnly { digest: String },
+}
+impl ApprovedBaseline {
+    pub fn digest(&self) -> &str {
+        match self {
+            Self::Recorded { digest, .. } | Self::LegacyDigestOnly { digest } => digest,
+        }
+    }
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Approvals {
@@ -147,6 +178,32 @@ impl ProjectApprovalStore {
     pub fn approved_digest(&self, id: ProjectId) -> Result<Option<String>, DataError> {
         Ok(self.load()?.records.get(&id).map(|r| r.digest.clone()))
     }
+    /// The approved baseline for `id`, or `None` when the project was never
+    /// approved. A stored baseline whose bytes do not hash to the stored
+    /// digest, or do not parse as metadata, is an error: a damaged store
+    /// yields no baseline and no diff, never an invented one.
+    pub fn approved_baseline(&self, id: ProjectId) -> Result<Option<ApprovedBaseline>, DataError> {
+        let Some(approval) = self.load()?.records.remove(&id) else {
+            return Ok(None);
+        };
+        let Some(bytes) = approval.baseline else {
+            return Ok(Some(ApprovedBaseline::LegacyDigestOnly {
+                digest: approval.digest,
+            }));
+        };
+        if crate::data::fs::hash::sha256_hex(bytes.as_bytes()) != approval.digest {
+            return Err(DataError::Other(
+                "project approval baseline does not match its digest".into(),
+            ));
+        }
+        let metadata: super::ProjectMetadata = serde_json::from_str(&bytes).map_err(|_| {
+            DataError::Other("project approval baseline is not valid project metadata".into())
+        })?;
+        Ok(Some(ApprovedBaseline::Recorded {
+            metadata: Box::new(metadata),
+            digest: approval.digest,
+        }))
+    }
     pub(crate) fn matches(&self, id: ProjectId, digest: &str, folder: &Path) -> bool {
         self.load()
             .ok()
@@ -186,6 +243,11 @@ impl ProjectApprovalStore {
                     .map_err(|e| DataError::io(folder, e))?,
                 identity: folder_identity(folder)?,
                 principal: access.principal.clone(),
+                baseline: Some(
+                    String::from_utf8(access.metadata_canonical.clone()).map_err(|_| {
+                        DataError::Other("project metadata is not valid UTF-8".into())
+                    })?,
+                ),
             },
         );
         private_files::write_private_json_atomic(&self.path, &data, || Ok(()))

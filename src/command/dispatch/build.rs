@@ -75,6 +75,14 @@ pub fn project_setup(ctx: &BuildContext) -> Result<BuiltCommand, CommandError> {
     ))
 }
 
+/// `project create|list|show|edit|approve|delete` (WI 0118): one constructor
+/// for every leaf, which selects the action from the canonical path.
+pub fn project_manage(ctx: &BuildContext) -> Result<BuiltCommand, CommandError> {
+    Ok(BuiltCommand::ProjectManage(
+        crate::command::project::management::ProjectManageCommand::from_context(ctx)?,
+    ))
+}
+
 pub fn ready(ctx: &BuildContext) -> Result<BuiltCommand, CommandError> {
     ReadyCommand::build_from_input(ctx)
 }

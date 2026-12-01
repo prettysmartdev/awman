@@ -494,22 +494,49 @@ impl WorkItemResolver {
         }
     }
 
-    fn resolve_local_number(&self, number: u32) -> Result<ResolvedWorkItem, WorkItemError> {
+    /// Where local work items are confined: the checkout, or the named
+    /// project's setup folder when `workItems.dir` resolves there (a
+    /// project-owned setup source, or a project-layer setting). Default
+    /// sessions always get the checkout.
+    fn local_work_root(&self) -> PathBuf {
         let git_root = self.session.git_root();
-        let path = find_work_item_file(&self.session, git_root, number)?;
-        let file = read_local_work_item(git_root, self.session.working_dir(), &path)?;
-        Ok(local_item(git_root, Some(number), file.path, file.content))
+        self.session
+            .effective_config()
+            .path_base("workItems.dir", git_root)
+            .to_path_buf()
+    }
+
+    fn resolve_local_number(&self, number: u32) -> Result<ResolvedWorkItem, WorkItemError> {
+        let root = self.local_work_root();
+        let path = find_work_item_file(&self.session, &root, number)?;
+        let file = read_local_work_item(&root, self.session.working_dir(), &path)?;
+        Ok(local_item(&root, Some(number), file.path, file.content))
     }
 
     fn resolve_local_path(&self, path: &Path) -> Result<ResolvedWorkItem, WorkItemError> {
-        let git_root = self.session.git_root();
-        let file = read_local_work_item(git_root, self.session.working_dir(), path)?;
+        // A path into a project's setup folder is confined there; every other
+        // path stays confined to the checkout.
+        let work_root = self.local_work_root();
+        let joined = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            self.session.working_dir().join(path)
+        };
+        let root = if work_root.as_path() != self.session.git_root()
+            && crate::data::fs::path_guard::canonicalize_lenient(&joined).starts_with(
+                crate::data::fs::path_guard::canonicalize_lenient(&work_root),
+            ) {
+            work_root
+        } else {
+            self.session.git_root().to_path_buf()
+        };
+        let file = read_local_work_item(&root, self.session.working_dir(), path)?;
         let number = file
             .path
             .file_name()
             .and_then(|n| n.to_str())
             .and_then(leading_file_number);
-        Ok(local_item(git_root, number, file.path, file.content))
+        Ok(local_item(&root, number, file.path, file.content))
     }
 
     async fn resolve_remote(

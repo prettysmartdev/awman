@@ -405,7 +405,7 @@ Worktrees created by `--branch` and `--pr` live under `~/.awman/worktrees/<repo-
 Details that apply to all three:
 
 - **Worktrees are kept.** awman never merges, discards or deletes these worktrees, and there is no prompt afterwards. When the session ends it prints `Worktree kept at <path> (<branch>).` Remove one yourself with `git worktree remove`.
-- **Already checked out is reused.** If the branch is already checked out in another worktree of this repository, awman uses that one. If it is checked out in your main checkout, the command stops and tells you to switch that checkout to another branch or run without the flag.
+- **Already checked out is reused.** If the branch is already checked out in another worktree of this repository, awman uses that one. awman records privately that this launch is using it, so a launch that created it and then failed never removes it; if that record cannot be written, the launch is refused. If it is checked out in your main checkout, the command stops and tells you to switch that checkout to another branch or run without the flag.
 - **Reused worktrees are refreshed carefully.** awman fast-forwards a reused worktree only if it is clean and strictly behind its remote; one with uncommitted changes, local commits or diverged history is left as it is, with a warning. This also applies when another session is already running in that worktree: if its tree is clean and behind, the second launch fast-forwards it underneath the first. Use `--worktree <name>` for the second session if you want to join it without any fetch or fast-forward.
 - **A taken path is never overwritten.** If the default `br-`/`pr-` directory already exists for something else, the command stops and names it. A stale worktree registration also stops the command; run `git worktree prune` yourself after inspecting it.
 - **Your checkout's configuration applies.** Agent, trust, repo config and overlays come from the checkout you ran the command in, not from the worktree. See [Security & Isolation](04-security-and-isolation.md#session-worktrees).
@@ -656,6 +656,29 @@ A tab in a named [project](01-concepts.md#projects) runs `chat`, `exec prompt` a
 
 The agent starts in `/workspace/repos/<slug>` for the primary repository, or in the subdirectory you chose for the tab. Only the repositories themselves are mounted, never a directory that contains them. A linked worktree's shared Git directory is mounted as well, so Git works in it. If any repository is missing or unreadable, the launch fails; awman does not start with only some of them.
 
+### Skills in a project
+
+Named-project sessions discover and deliver skills from the selected setup
+source: `<project>/.awman/skills/` for project-owned setup, or the primary
+repository's `.claude/skills/` for primary-repository setup. Sibling
+repositories are never searched, even if the selected source has no matching
+skill. Project skills take precedence over same-named global skills, including
+their supporting files; awman does not combine files from the shadowed global
+skill. Explicit `skill(name)` and `skill(*)` overlays can add global skills
+that are not shadowed by the selected source. For details on global and pulled
+libraries, see [Skills](#skills).
+
+The project skill directory must be isolated from competing repository-native
+skill discovery. awman checks the skill folders each agent's CLI discovers
+inside a repository (for example `.claude/skills` for Claude, OpenCode,
+Cursor, Copilot and Cline; `.codex/skills` and `.agents/skills` for Codex;
+`.opencode/skill` for OpenCode; `.github/skills` for Copilot) in every bound
+repository and in each folder between a repository root and the working
+directory. A custom agent is checked against all of these. A competing folder
+that is not the selected source makes that launch unsupported; awman reports
+the refusal rather than using that repository's skills. Named
+project ACP and sandbox launches are also unsupported.
+
 awman tells the agent, in its system prompt, the project's name, each repository's path and whether it is writable, the current directory, the setup source and, with project-owned setup, which setup files it can edit. Your context and workflow instructions follow.
 
 ### Which agents work in a project
@@ -691,14 +714,13 @@ An unsupported combination stops before the agent starts, with `agent <name> can
 
 - `ready` checks and prepares images from the project's [setup source](07-configuration.md#choosing-the-setup-source). With project-owned setup, `ready --refresh` runs the Dockerfile audit across every bound repository and rebuilds the project images.
 - With project-owned setup, `init` and [`project setup`](07-configuration.md#refreshing-the-dockerfile-with-an-agent) also prepare the project folder. With primary-repository setup, run `init` and `ready --refresh` in a Default tab in that repository.
-- `edit …`, `new spec`, `new workflow`, `new skill` and `new agent` use an agent to write a file, and that agent cannot be launched in a project tab yet. Run them in a Default tab; a `new` command tried in a project tab may leave a starter file behind. `new skill --pull` is not affected.
+- `edit …`, `new spec`, `new workflow`, `new skill` and `new agent` can author files from a project tab. With project-owned setup, project targets are written under the project setup folder; with primary-repository setup, they are written in the selected primary repository's setup tree. Global targets keep their global scope. The agent must be able to write the workspace, so authoring is refused for read-only project runs. `new skill --pull` remains a library-install operation.
 
 ### Not yet supported
 
-Named projects run from the TUI and web app on the machine that holds the repositories. These are not available for named projects:
+Named projects run from the TUI and web app on the machine that holds the repositories. There is no `--project` selector for shell `chat`/`exec` or `awman remote`; remote commands issued from a named-project tab use the target-issued admission described in [API and remote mode](09-api-and-remote-mode.md#target-issued-project-admission). These are not available for named projects:
 
-- selecting a project from `awman chat`, `awman exec …` or `awman remote`;
-- `chat` and `exec prompt` jobs submitted through the worker API;
+- named-project jobs submitted directly through the ordinary worker command API;
 - squad tasks and work-server leases.
 
 ---

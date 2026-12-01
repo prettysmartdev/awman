@@ -6,6 +6,7 @@ pub(super) async fn run(
     f: NewWorkflowFlags,
     frontend: &mut dyn NewCommandFrontend,
 ) -> Result<NewOutcome, CommandError> {
+    const LABEL: &str = "new workflow";
     command.engines.require_container_runtime()?;
     let title = f
         .input
@@ -16,16 +17,15 @@ pub(super) async fn run(
     let name = crate::command::work_item::spec_service::slugify(&title);
     // Project-owned setup keeps its workflows in the project folder's
     // `.awman/workflows`; nothing is written to a bound repository.
-    let setup = crate::engine::image_prep::image_setup_root(&command.session);
+    let setup = crate::command::project::authoring::authoring_setup_root(&command.session);
     let dirs = WorkflowDirs::from_setup_root(command.session.env(), &setup)?;
     let dir = if f.global {
         dirs.global_dir()
     } else if setup.is_project_owned() {
         setup.workflows_dir()
     } else {
-        command
-            .session
-            .git_root()
+        setup
+            .path()
             .join(crate::data::fs::edit_target::REPO_ASPEC_WORKFLOWS_DIR)
     };
     let path = dir.join(format!("{name}.{}", f.format));
@@ -42,11 +42,13 @@ pub(super) async fn run(
     };
     let root = if f.global {
         crate::data::fs::data_paths::data_home(command.session.env())?
-    } else if setup.is_project_owned() {
-        setup.path().to_path_buf()
     } else {
-        command.session.git_root().to_path_buf()
+        setup.path().to_path_buf()
     };
+    // Admit the launch before the seed exists (WI 0118).
+    let prepared = prepare_new(command, LABEL, frontend)?;
+    require_destination(&prepared, f.global, &path, LABEL, frontend)?;
+    let created_dirs = missing_dirs(&dir);
     write_seed(&root, &path, &seed)?;
     author_artifact(
         command,
@@ -58,6 +60,11 @@ pub(super) async fn run(
             yolo: f.yolo,
             yolo_authorized: f.yolo_authorized,
             summary,
+        },
+        prepared,
+        CreatedSeed {
+            files: vec![(path.clone(), seed.into_bytes())],
+            dirs: created_dirs,
         },
         frontend,
     )
