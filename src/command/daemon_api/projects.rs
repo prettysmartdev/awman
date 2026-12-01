@@ -7,9 +7,11 @@
 //! may bind only directories its worker workdir policy admits. Approve and
 //! delete are local-owner only.
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
+use crate::command::project::lease_reconcile::LeaseReconciler;
 use crate::command::project::ops::{revision_from_wire, ProjectOpError, ProjectOperations};
 use crate::command::project::session::BindingAuthorizer;
 use crate::command::session_create::SessionCreatePolicy;
@@ -19,6 +21,7 @@ use crate::data::frontend_protocol::{
     ProjectViewWire,
 };
 use crate::data::project::{ProjectId, ProjectStore, SetupSource};
+use crate::engine::agent_runtime::AgentRuntimeEngine;
 use crate::engine::git::GitEngine;
 
 /// Who is calling the HTTP project routes.
@@ -77,6 +80,7 @@ pub struct ProjectsApi<'a> {
     env: &'a EnvSnapshot,
     git: &'a GitEngine,
     caller: ProjectCaller,
+    reconciler: Option<LeaseReconciler>,
 }
 
 impl<'a> ProjectsApi<'a> {
@@ -92,7 +96,21 @@ impl<'a> ProjectsApi<'a> {
             env,
             git,
             caller,
+            reconciler: None,
         })
+    }
+
+    /// Reconcile crashed project uses against `runtime` before a mutation.
+    /// Without it, markers are only cleared by startup reconciliation.
+    pub fn with_runtime(
+        mut self,
+        runtime: Arc<dyn AgentRuntimeEngine>,
+    ) -> Result<Self, ProjectOpError> {
+        self.reconciler = Some(
+            LeaseReconciler::new(self.env, runtime)
+                .map_err(|e| ProjectOpError::new("project_unavailable", e.to_string()))?,
+        );
+        Ok(self)
     }
 
     fn with_ops<T>(&self, f: impl FnOnce(&ProjectOperations<'_>) -> T) -> T {
@@ -113,12 +131,11 @@ impl<'a> ProjectsApi<'a> {
                 }
             }
         };
-        f(&ProjectOperations::new(
-            &self.store,
-            self.git,
-            self.env,
-            authorizer,
-        ))
+        let mut ops = ProjectOperations::new(&self.store, self.git, self.env, authorizer);
+        if let Some(reconciler) = &self.reconciler {
+            ops = ops.with_reconciler(reconciler);
+        }
+        f(&ops)
     }
 
     pub fn list(&self) -> ProjectListWire {
@@ -181,5 +198,44 @@ impl<'a> ProjectsApi<'a> {
     }
     pub fn delete(&self, id: ProjectId, revision: &str) -> Result<(), ProjectOpError> {
         self.with_ops(|ops| ops.delete(id, &revision_from_wire(revision)))
+    }
+}
+
+// ─── WI 0118: project editor and approval review ────────────────────────────
+//
+// The HTTP routes and the frame protocol call these; the policy is in
+// `command::project::editor` and `command::project::approval_diff`.
+impl ProjectsApi<'_> {
+    pub fn editor_open(
+        &self,
+        id: ProjectId,
+    ) -> Result<crate::data::project::ProjectEditorBaseline, ProjectOpError> {
+        self.with_ops(|ops| crate::command::project::editor::ProjectEditor::new(ops).open(id))
+    }
+    pub fn editor_preview(
+        &self,
+        id: ProjectId,
+        candidate: crate::data::project::ProjectEditorCandidate,
+    ) -> Result<crate::data::project::ProjectEditorPreview, ProjectOpError> {
+        self.with_ops(|ops| {
+            crate::command::project::editor::ProjectEditor::new(ops).preview(id, &candidate)
+        })
+    }
+    pub fn editor_save(
+        &self,
+        id: ProjectId,
+        candidate: crate::data::project::ProjectEditorCandidate,
+    ) -> Result<crate::data::project::ProjectBatchSave, ProjectOpError> {
+        self.with_ops(|ops| {
+            crate::command::project::editor::ProjectEditor::new(ops).save(id, &candidate)
+        })
+    }
+    pub fn approval_review(
+        &self,
+        id: ProjectId,
+    ) -> Result<crate::data::project::ProjectBindingDiff, ProjectOpError> {
+        self.with_ops(|ops| {
+            crate::command::project::approval_diff::ApprovalReview::new(ops).review(id)
+        })
     }
 }

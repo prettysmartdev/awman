@@ -1703,19 +1703,73 @@ impl<F: ApiCommandFrontendFactory> QueueWorker<F> {
                 .await;
             return;
         }
-        let dispatch = Dispatch::new(frontend, session, engines)
-            .with_profile_owner(
-                cmd.listener == "local"
-                    && crate::data::fs::agent_profiles::command_owner(
-                        &self.paths,
-                        &session_id,
-                        &command_id,
-                    )
-                    .unwrap_or(false),
-            )
-            .with_cancellation(cancel)
-            .with_command_secrets(command_secrets)
-            .with_output_dir(self.paths.command_output_dir(&session_id, &command_id));
+        let settings = self
+            .daemon_settings
+            .as_ref()
+            .map(|source| source())
+            .unwrap_or_else(|| {
+                crate::data::config::daemon::DaemonSettings::from_merged(
+                    &engines.global_config.daemon.clone().unwrap_or_default(),
+                )
+            });
+        let policy = crate::command::session_create::SessionCreatePolicy::new(
+            settings
+                .worker
+                .push_work_dirs
+                .iter()
+                .map(Into::into)
+                .collect(),
+            self.paths.session_dir(&session_id),
+        )
+        .with_workdir_roots(
+            settings
+                .worker
+                .push_work_dir_roots
+                .iter()
+                .map(Into::into)
+                .collect(),
+        );
+        let project = crate::command::project::admission::dequeue(
+            &*session.read().await,
+            &engines,
+            &policy,
+            &cmd,
+        );
+        let dispatch = match project {
+            Ok(Some(admitted)) => {
+                crate::command::project::admission::queue::QueuedDispatch::Project(
+                    Box::new(crate::command::project::admission::queue::build(
+                        admitted,
+                        &cmd,
+                        engines,
+                        cancel,
+                        self.paths.command_output_dir(&session_id, &command_id),
+                    )),
+                    frontend,
+                )
+            }
+            Err(error) => crate::command::project::admission::queue::QueuedDispatch::Project(
+                Box::new(Err(error)),
+                frontend,
+            ),
+            Ok(None) => {
+                crate::command::project::admission::queue::QueuedDispatch::Ordinary(Box::new(
+                    Dispatch::new(frontend, session, engines)
+                        .with_profile_owner(
+                            cmd.listener == "local"
+                                && crate::data::fs::agent_profiles::command_owner(
+                                    &self.paths,
+                                    &session_id,
+                                    &command_id,
+                                )
+                                .unwrap_or(false),
+                        )
+                        .with_cancellation(cancel)
+                        .with_command_secrets(command_secrets)
+                        .with_output_dir(self.paths.command_output_dir(&session_id, &command_id)),
+                ))
+            }
+        };
         tracing::info!(
             worker_id = %self.worker_id,
             command_id = %command_id,
@@ -1969,6 +2023,43 @@ impl<F: ApiCommandFrontendFactory> QueueWorker<F> {
             .await;
         self.cleanup_event_bus(&command_id).await;
         self.post_execution_check(&session_id, &command_id).await;
+        // A project admission is retired only after terminal publication and
+        // owned cleanup. Inspection/storage uncertainty leaves it Started,
+        // which remains non-replayable on every restart.
+        let retired = (|| -> Result<(), crate::command::error::CommandError> {
+            let admissions = crate::data::project::admission::store::AdmissionStore::from_env(
+                self.sessions.env(),
+            )?;
+            if let Some(record) = admissions
+                .for_job(&command_id)
+                .map_err(crate::command::project::admission::storage)?
+            {
+                if self
+                    .store
+                    .get_command(&command_id)?
+                    .is_some_and(|row| row.status.is_terminal())
+                    && self
+                        .paths
+                        .read_command_cleanup(&session_id, &command_id)?
+                        .is_none()
+                    && self
+                        .engines
+                        .runtime
+                        .list_running_with_name_prefix(
+                            &super::owned_runtime::command_container_prefix(&command_id),
+                        )?
+                        .is_empty()
+                {
+                    admissions
+                        .finish(&record.record.binding)
+                        .map_err(crate::command::project::admission::storage)?;
+                }
+            }
+            Ok(())
+        })();
+        if retired.is_err() {
+            tracing::warn!(command_id = %command_id, "project admission retained pending owned cleanup");
+        }
     }
 
     /// Bounds of this command's push-back: its cancellation token and its

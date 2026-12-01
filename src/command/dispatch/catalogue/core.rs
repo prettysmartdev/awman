@@ -84,6 +84,7 @@ pub(super) const INIT: CommandSpec = CommandSpec {
             implies: &[],
             optional: true,
         },
+        PROJECT_SELECTOR_FLAG_SPEC[0],
     ],
     api_availability: ApiAvailability::Standard,
     build: crate::command::dispatch::build::init,
@@ -198,6 +199,7 @@ pub(super) const READY: CommandSpec = CommandSpec {
             implies: &[],
             optional: true,
         },
+        PROJECT_SELECTOR_FLAG_SPEC[0],
     ],
     // Worker push clients can run ready and receive typed results/events.
     api_availability: ApiAvailability::Standard,

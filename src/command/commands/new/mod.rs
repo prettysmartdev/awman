@@ -9,6 +9,9 @@ use crate::command::commands::skill_library::{
 use crate::command::commands::Command;
 use crate::command::dispatch::{BuildContext, Engines};
 use crate::command::error::CommandError;
+use crate::command::project::authoring::{
+    missing_dirs, prepare_authoring, remove_unused_seed, AuthoringRequest, PreparedAuthoring,
+};
 use crate::data::fs::{SkillDirs, WorkflowDirs};
 use crate::data::message::{MessageLevel, UserMessage, UserMessageSink};
 use crate::data::session::Session;
@@ -73,13 +76,71 @@ struct NewSession {
     summary: String,
 }
 
+/// What one `new` attempt wrote before its agent ran: removed again if the
+/// agent never ran and nothing changed it (WI 0118).
+struct CreatedSeed {
+    files: Vec<(std::path::PathBuf, Vec<u8>)>,
+    dirs: Vec<std::path::PathBuf>,
+}
+
+/// Resolve the agent, admit a named-project launch and resolve credentials
+/// before any seed exists. Config-level directory overlays are the only
+/// extra mounts a creation session adds.
+fn prepare_new(
+    command: &NewCommand,
+    label: &str,
+    frontend: &mut dyn NewCommandFrontend,
+) -> Result<PreparedAuthoring, CommandError> {
+    let collected =
+        command
+            .session
+            .effective_config()
+            .collected_overlays(Vec::new(), None, None)?;
+    prepare_authoring(
+        &command.engines,
+        &command.session,
+        AuthoringRequest {
+            label,
+            agent: &None,
+            other_guest_paths: collected
+                .directories
+                .iter()
+                .map(|d| std::path::PathBuf::from(&d.container))
+                .collect(),
+        },
+        frontend,
+    )
+}
+
+/// A repository-scope destination must lie in the admitted setup source.
+fn require_destination(
+    prepared: &PreparedAuthoring,
+    global: bool,
+    destination: &std::path::Path,
+    label: &str,
+    frontend: &mut dyn NewCommandFrontend,
+) -> Result<(), CommandError> {
+    match (&prepared.project, global) {
+        (Some(project), false) => project.require_in_setup(destination).inspect_err(|e| {
+            frontend.write_message(UserMessage {
+                level: MessageLevel::Error,
+                text: format!("{label}: {e}"),
+            });
+        }),
+        _ => Ok(()),
+    }
+}
+
 /// Use the same staging, prompt, validation and cancellation path as editing.
+#[allow(clippy::too_many_arguments)]
 async fn author_artifact(
     command: &NewCommand,
     kind: crate::data::fs::edit_target::ArtifactKind,
     path: &std::path::Path,
     global: bool,
     authoring: NewSession,
+    prepared: PreparedAuthoring,
+    seed: CreatedSeed,
     frontend: &mut dyn NewCommandFrontend,
 ) -> Result<(), CommandError> {
     use crate::command::commands::edit::{
@@ -106,38 +167,68 @@ async fn author_artifact(
     let mut edit = EditCommand::new(subcommand, command.engines.clone(), command.session.clone())
         .with_cancellation(command.cancel.clone());
     edit.creating = true;
-    crate::command::commands::edit::artifact::run(&edit, kind, flags, frontend).await?;
-    Ok(())
+    match crate::command::commands::edit::artifact::run(
+        &edit,
+        kind,
+        flags,
+        Some(prepared),
+        frontend,
+    )
+    .await
+    {
+        Ok(_) => Ok(()),
+        // The agent ran: whatever it or the user wrote stays where it is.
+        Err(error @ CommandError::Edit(crate::command::commands::edit::EditError::Session(_))) => {
+            Err(error)
+        }
+        // The agent never ran: only the generated seed exists. Remove it
+        // unless something changed it, and name anything that had to stay.
+        Err(error) => {
+            let kept = remove_unused_seed(&seed.files, &seed.dirs);
+            for path in kept {
+                frontend.write_message(UserMessage {
+                    level: MessageLevel::Warning,
+                    text: format!(
+                        "new {kind}: kept {}; it changed or could not be removed",
+                        path.display()
+                    ),
+                });
+            }
+            Err(error)
+        }
+    }
 }
 
 /// Create only a seed file, refusing existing files and symlinked ancestors.
+///
+/// The write is anchored at `root` and walks every component with
+/// descriptor-relative, no-follow opens, so an ancestor swapped for a link
+/// after validation cannot carry the seed outside the admitted root.
 fn write_seed(
     root: &std::path::Path,
     path: &std::path::Path,
     body: &str,
 ) -> Result<(), CommandError> {
-    use crate::data::error::DataError;
-    use std::io::Write;
+    use crate::data::fs::repo_tree::{CreateOutcome, RepoTree};
     crate::data::fs::path_guard::validate_under_root(
         root,
         path,
         "creation target escapes its root",
     )?;
-    for parent in path.ancestors().take_while(|parent| *parent != root) {
-        crate::data::fs::path_guard::ensure_not_symlinked(parent)?;
+    let tree = RepoTree::open(root).map_err(|e| CommandError::Other(e.to_string()))?;
+    let rel = tree
+        .relative(path)
+        .ok_or_else(|| CommandError::Other("creation target escapes its root".into()))?;
+    match tree
+        .create_new(&rel, body.as_bytes())
+        .map_err(|e| CommandError::Other(e.to_string()))?
+    {
+        CreateOutcome::Created => Ok(()),
+        CreateOutcome::Existing => Err(CommandError::Other(format!(
+            "{} already exists",
+            path.display()
+        ))),
     }
-    let parent = path
-        .parent()
-        .ok_or_else(|| CommandError::Other("creation target has no parent".into()))?;
-    std::fs::create_dir_all(parent).map_err(|e| DataError::io(parent, e))?;
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)
-        .map_err(|e| DataError::io(path, e))?;
-    file.write_all(body.as_bytes())
-        .map_err(|e| DataError::io(path, e))?;
-    Ok(())
 }
 
 #[derive(Debug, Clone, Default)]
@@ -447,3 +538,32 @@ pub mod agent;
 mod skill;
 mod spec;
 mod workflow;
+
+#[cfg(all(test, unix))]
+mod seed_tests {
+    use super::write_seed;
+    use awman_test_support::{TestCase, TestSandbox};
+
+    /// A seed ancestor replaced by a link (after any earlier validation) is
+    /// refused, and the link's target stays untouched.
+    #[test]
+    fn a_seed_is_never_written_through_a_linked_ancestor() {
+        let s = TestSandbox::for_test(TestCase::component(concat!(
+            module_path!(),
+            "::a_seed_is_never_written_through_a_linked_ancestor"
+        )));
+        let root = s.work().canonicalize().unwrap();
+        let unrelated = s.tmp().canonicalize().unwrap().join("unrelated");
+        std::fs::create_dir_all(&unrelated).unwrap();
+        std::fs::create_dir_all(root.join(".awman")).unwrap();
+        std::os::unix::fs::symlink(&unrelated, root.join(".awman/workflows")).unwrap();
+        let target = root.join(".awman/workflows/seed.toml");
+        assert!(write_seed(&root, &target, "seed").is_err());
+        assert_eq!(std::fs::read_dir(&unrelated).unwrap().count(), 0);
+        // A plain path is created once and never overwritten.
+        let plain = root.join(".awman/skills/x/SKILL.md");
+        write_seed(&root, &plain, "one").unwrap();
+        assert!(write_seed(&root, &plain, "two").is_err());
+        assert_eq!(std::fs::read_to_string(plain).unwrap(), "one");
+    }
+}

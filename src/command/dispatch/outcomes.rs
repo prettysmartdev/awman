@@ -12,6 +12,7 @@ pub enum CommandOutcome {
     Attach(crate::command::commands::attach::AttachOutcome),
     Init(crate::command::commands::init::InitOutcome),
     ProjectSetup(crate::command::project::setup::ProjectSetupOutcome),
+    ProjectManage(crate::command::project::management::ProjectManageOutcome),
     Ready(crate::command::commands::ready::ReadyOutcome),
     Chat(crate::command::commands::chat::ChatOutcome),
     Agents(crate::command::commands::agents::AgentsOutcome),

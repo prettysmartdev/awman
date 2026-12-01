@@ -378,11 +378,11 @@ impl ProjectList {
 // ─── Operations ─────────────────────────────────────────────────────────────
 
 /// One resolved draft binding.
-struct ResolvedRepo {
-    slug: RepoSlug,
-    root: PathBuf,
-    mount_scope: BindingMountScope,
-    is_git: bool,
+pub(crate) struct ResolvedRepo {
+    pub(crate) slug: RepoSlug,
+    pub(crate) root: PathBuf,
+    pub(crate) mount_scope: BindingMountScope,
+    pub(crate) is_git: bool,
 }
 
 pub struct ProjectOperations<'a> {
@@ -390,9 +390,16 @@ pub struct ProjectOperations<'a> {
     git: &'a GitEngine,
     env: &'a EnvSnapshot,
     authorizer: BindingAuthorizer<'a>,
+    /// A read-only observer frontend (WI 0118): it reads filtered state and
+    /// mutates nothing, whatever its binding authority.
+    observer: bool,
+    /// Crash-lease reconciliation run before a mutation or deletion takes
+    /// its lease (WI 0118, M3b). `None` reconciles nothing, so an existing
+    /// marker keeps blocking exactly as before.
+    reconciler: Option<&'a dyn crate::command::project::lease_reconcile::ProjectUseReconciler>,
 }
 
-fn not_local_owner(action: &str) -> ProjectOpError {
+pub(crate) fn not_local_owner(action: &str) -> ProjectOpError {
     ProjectOpError::new(
         "project_binding_unauthorized",
         format!("only the local owner (CLI or TUI) can {action} a project"),
@@ -411,12 +418,76 @@ impl<'a> ProjectOperations<'a> {
             git,
             env,
             authorizer,
+            observer: false,
+            reconciler: None,
         }
+    }
+    /// Mark the caller as a read-only observer (WI 0118).
+    pub fn as_observer(mut self, observer: bool) -> Self {
+        self.observer = observer;
+        self
+    }
+    /// Run `reconciler` before `edit`, `approve`, `delete` and an editor save
+    /// take their mutation or delete lease (WI 0118 lease seam).
+    pub fn with_reconciler(
+        mut self,
+        reconciler: &'a dyn crate::command::project::lease_reconcile::ProjectUseReconciler,
+    ) -> Self {
+        self.reconciler = Some(reconciler);
+        self
     }
     pub fn authorizer(&self) -> &BindingAuthorizer<'a> {
         &self.authorizer
     }
-    fn binder(&self) -> ProjectSessionBinder<'_> {
+    pub fn store(&self) -> &ProjectStore {
+        self.store
+    }
+    pub fn env(&self) -> &EnvSnapshot {
+        self.env
+    }
+    pub fn git(&self) -> &GitEngine {
+        self.git
+    }
+    pub fn is_observer(&self) -> bool {
+        self.observer
+    }
+    /// Who is asking, for the action projection and owner-only checks.
+    pub fn caller(&self) -> crate::command::project::actions::ActionCaller {
+        use crate::command::project::actions::ActionCaller;
+        if self.observer {
+            return ActionCaller::Observer;
+        }
+        match &self.authorizer {
+            BindingAuthorizer::LocalOwner => ActionCaller::LocalOwner,
+            BindingAuthorizer::LaunchContext { .. } => ActionCaller::Browser,
+            BindingAuthorizer::ApiPolicy { .. } | BindingAuthorizer::Pinned { .. } => {
+                ActionCaller::ApiKey
+            }
+        }
+    }
+    /// Reconcile crashed uses of `id` before a mutation takes its lease.
+    /// Whatever stays unreconciled keeps blocking through the lease store.
+    pub(crate) fn reconcile_before_mutation(&self, id: ProjectId) {
+        // An observer mutates nothing, lease markers included. Recovery is an
+        // owner-local lifecycle action: a browser or API-key caller never
+        // triggers marker removal or runtime inspection (the markers keep
+        // blocking and the owner shell recovers them).
+        if self.observer || !self.authorizer.is_local_owner() {
+            return;
+        }
+        if let Some(reconciler) = self.reconciler {
+            if reconciler.reconcile(id).has_unreconciled() {
+                tracing::info!(project = %id, "project has unreconciled lifecycle uses");
+            }
+        }
+    }
+    pub(crate) fn refuse_observer(&self) -> Result<(), ProjectOpError> {
+        if self.observer {
+            return Err(ProjectOpError::observer());
+        }
+        Ok(())
+    }
+    pub(crate) fn binder(&self) -> ProjectSessionBinder<'_> {
         ProjectSessionBinder::new(self.store, self.git).with_env(self.env)
     }
 
@@ -450,7 +521,7 @@ impl<'a> ProjectOperations<'a> {
         }
         Ok(ProjectView { record })
     }
-    fn visible(&self, record: &ProjectRecord) -> bool {
+    pub(crate) fn visible(&self, record: &ProjectRecord) -> bool {
         self.authorizer.is_local_owner()
             || record.metadata.repos.iter().all(|r| match &r.source {
                 BindingSource::Local { root } => self.authorizer.may_see(root),
@@ -563,7 +634,7 @@ impl<'a> ProjectOperations<'a> {
 
     /// Resolve all drafts, assign unique slugs and check overlaps against
     /// each other and `existing` bindings.
-    fn resolve_repos(
+    pub(crate) fn resolve_repos(
         &self,
         drafts: &[RepoDraft],
         existing: &[RepoBinding],
@@ -839,6 +910,7 @@ impl<'a> ProjectOperations<'a> {
     /// validate → stage (project-owned setup scaffolded in the same stage)
     /// → commit → authorize and approve. Any failure leaves no project.
     pub fn create(&self, draft: &ProjectDraft) -> Result<ProjectView, ProjectOpError> {
+        self.refuse_observer()?;
         let validation = self.validate(draft);
         if !validation.ok {
             let code = validation
@@ -935,6 +1007,7 @@ impl<'a> ProjectOperations<'a> {
         expected: &ProjectRevision,
         edit: ProjectEdit,
     ) -> Result<ProjectView, ProjectOpError> {
+        self.refuse_observer()?;
         let record = self.store.find(id)?;
         if &record.revision != expected {
             return Err(ProjectStoreError::RevisionConflict {
@@ -1028,14 +1101,52 @@ impl<'a> ProjectOperations<'a> {
         // becomes the approved metadata.
         self.binder()
             .authorize_bindings(&metadata, &self.authorizer)?;
-        let replacement = metadata.clone();
-        let updated = self.store.update_metadata(id, expected, &mut |m| {
-            *m = replacement.clone();
-            Ok(())
-        })?;
+        let mut file = record.settings.clone();
+        file.project = Some(metadata);
         Ok(ProjectView {
-            record: self.approve_record(&updated)?,
+            record: self.save_and_approve(id, expected, &file)?,
         })
+    }
+
+    /// Write one complete project file against `expected` and record its
+    /// approval for this caller in the same locked operation, or change
+    /// nothing (WI 0118). The written record is re-authorized binding by
+    /// binding before its approval is recorded.
+    pub(crate) fn save_and_approve(
+        &self,
+        id: ProjectId,
+        expected: &ProjectRevision,
+        file: &crate::data::config::ConfigFile,
+    ) -> Result<ProjectRecord, ProjectOpError> {
+        self.refuse_observer()?;
+        self.reconcile_before_mutation(id);
+        let mut auth_error: Option<ProjectOpError> = None;
+        let mut authorize = |written: &ProjectRecord| {
+            let checked = self
+                .binder()
+                .authorize_bindings(&written.metadata, &self.authorizer)
+                .map_err(ProjectOpError::from)
+                .and_then(|_| {
+                    AuthorizedProjectAccess::checked(
+                        written,
+                        self.authorizer.principal().into(),
+                        ProjectAction::Approve,
+                    )
+                    .map_err(|e| ProjectOpError::new("project_unavailable", e.to_string()))
+                });
+            checked.map_err(|e| {
+                let message = e.message.clone();
+                auth_error = Some(e);
+                ProjectStoreError::NeedsApproval(message)
+            })
+        };
+        let saved = self
+            .store
+            .save_candidate(id, expected, file, &mut authorize);
+        match saved {
+            Ok(record) => Ok(record),
+            Err(e) => Err(auth_error.take().unwrap_or_else(|| e.into())),
+        }
     }
 
     /// Re-validate every binding of an externally edited project and record
@@ -1045,10 +1156,12 @@ impl<'a> ProjectOperations<'a> {
         id: ProjectId,
         expected: &ProjectRevision,
     ) -> Result<ProjectView, ProjectOpError> {
+        self.refuse_observer()?;
         if !self.authorizer.is_local_owner() {
             return Err(not_local_owner("approve"));
         }
         let record = self.store.find(id)?;
+        self.reconcile_before_mutation(id);
         if &record.revision != expected {
             return Err(ProjectStoreError::RevisionConflict {
                 expected: expected.clone(),
@@ -1064,15 +1177,17 @@ impl<'a> ProjectOperations<'a> {
     /// Remove the project folder (never bound repositories or context).
     /// Refused while any session, job or setup writer holds a lease.
     pub fn delete(&self, id: ProjectId, expected: &ProjectRevision) -> Result<(), ProjectOpError> {
+        self.refuse_observer()?;
         if !self.authorizer.is_local_owner() {
             return Err(not_local_owner("delete"));
         }
+        self.reconcile_before_mutation(id);
         Ok(self.store.delete(id, expected)?)
     }
 }
 
 /// Issue codes are produced from a closed set; map them back to statics.
-fn static_code(code: &str) -> &'static str {
+pub(crate) fn static_code(code: &str) -> &'static str {
     const CODES: &[&str] = &[
         "project_name_invalid",
         "project_name_conflict",

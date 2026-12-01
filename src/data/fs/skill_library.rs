@@ -39,12 +39,12 @@ fn default_subdir() -> String {
 
 /// Read a library's persisted metadata from `<library_dir>/.awman.json`.
 ///
-/// A missing file surfaces as `DataError::Io`, not a default value — callers
+/// A missing or unsafe file returns an error, never a default value — callers
 /// that want "not pulled yet" semantics must check for that themselves.
 pub fn read_library_meta(library_dir: &Path) -> Result<SkillLibraryMeta, DataError> {
     let path = library_dir.join(LIBRARY_META_FILENAME);
-    let content = std::fs::read_to_string(&path).map_err(|e| DataError::io(&path, e))?;
-    serde_json::from_str(&content).map_err(|e| DataError::config_parse(&path, e))
+    let content = super::skill_dirs::read_skill_file(library_dir, LIBRARY_META_FILENAME)?;
+    serde_json::from_slice(&content).map_err(|e| DataError::config_parse(&path, e))
 }
 
 /// Write a library's metadata to `<library_dir>/.awman.json`, creating the

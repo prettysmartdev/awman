@@ -38,6 +38,11 @@ impl JobStore {
                     created_at  TEXT NOT NULL
                 );
                 CREATE INDEX IF NOT EXISTS worker_jobs_kind ON worker_jobs (origin_kind, created_at);
+                CREATE TABLE IF NOT EXISTS target_project_jobs (
+                    command_id TEXT PRIMARY KEY,
+                    run_id TEXT NOT NULL UNIQUE,
+                    admission_hash TEXT NOT NULL UNIQUE
+                );
                 CREATE TABLE IF NOT EXISTS command_outputs_mounts (
                     command_id TEXT PRIMARY KEY,
                     mounted    INTEGER NOT NULL
@@ -93,6 +98,26 @@ impl JobStore {
         })
     }
 
+    /// Layer 2 already consumed the enqueue right in its private journal. This
+    /// side table records only identifiers/hash, never the presented token.
+    pub fn insert_target_job(
+        &self,
+        command_id: &str,
+        origin: &JobOrigin,
+        spec: &JobSpec,
+        run: uuid::Uuid,
+        hash: &crate::data::project::admission::AdmissionTokenHash,
+    ) -> Result<(), DataError> {
+        let origin_json = serde_json::to_string(origin).map_err(json_err)?;
+        let spec_json = serde_json::to_string(spec).map_err(json_err)?;
+        self.store.with_conn(|conn| {
+            let tx = conn.unchecked_transaction()?;
+            tx.execute("INSERT INTO target_project_jobs (command_id, run_id, admission_hash) VALUES (?1, ?2, ?3)", params![command_id, run.to_string(), hash.as_str()])?;
+            tx.execute("INSERT INTO worker_jobs (command_id, origin_kind, origin, spec, created_at) VALUES (?1, 'push', ?2, ?3, ?4)", params![command_id, origin_json, spec_json, chrono::Utc::now().to_rfc3339()])?;
+            tx.commit()?;
+            Ok(())
+        })
+    }
     /// The stored origin and spec of `command_id`, if it is a worker job.
     pub fn get(&self, command_id: &str) -> Result<Option<(JobOrigin, JobSpec)>, DataError> {
         let row: Option<(String, String)> = self.store.with_conn(|conn| {

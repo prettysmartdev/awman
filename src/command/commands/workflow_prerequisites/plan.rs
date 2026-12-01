@@ -78,7 +78,11 @@ impl WorkflowPreflightPlan {
             agents.push(session.configured_agent().as_str().to_owned());
         }
         Ok(Self::new(
-            WorkflowPrerequisites::from_workflow(workflow),
+            WorkflowPrerequisites::from_workflow(
+                &crate::command::commands::exec_workflow::project::primary_prerequisite_workflow(
+                    workflow, session,
+                ),
+            ),
             agents,
             default.unwrap_or_else(|| session.configured_agent().as_str().to_owned()),
             session,

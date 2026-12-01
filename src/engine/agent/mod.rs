@@ -1805,6 +1805,33 @@ impl AgentEngine {
                 session.working_dir(),
             )?;
         }
+        // Check the actual run checkouts as well as the admitted original roots:
+        // a worktree can contain a competing repository-native skill directory.
+        if let (Some(view), Some(native)) = (&view, &def.skills_mount) {
+            let dirs = crate::data::fs::skill_dirs::SkillDirs::from_setup_root(
+                session.env(),
+                &view.plan().pin().setup_root,
+            )?;
+            // The guest cwd maps back to the host checkout that contains it.
+            let cwd = view.plan().repos().iter().find_map(|repo| {
+                view.cwd()
+                    .strip_prefix(&repo.guest_path)
+                    .ok()
+                    .map(|relative| repo.host_path.join(relative))
+            });
+            let directories = crate::data::fs::skill_dirs::discovery_directories(
+                view.plan()
+                    .repos()
+                    .iter()
+                    .map(|repo| repo.host_path.as_path()),
+                cwd.as_deref(),
+            );
+            dirs.check_repository_discovery(
+                &directories,
+                def.repo_skill_discovery.as_deref(),
+                Path::new(native),
+            )?;
+        }
         let request = OverlayRequest {
             directories: run.directory_overlays.clone(),
             ssh_directories: run.ssh_directories.clone(),
@@ -1827,6 +1854,17 @@ impl AgentEngine {
             &run.command_mounts,
             run.profile_state.as_ref(),
         )?;
+        // Take each skill carrier now: if this build fails before a launch
+        // owns it, dropping it here removes the staged copy.
+        let mut skill_guards = std::collections::HashMap::new();
+        for spec in &overlays {
+            if let Some(guard) = self
+                .overlay_engine
+                .take_skill_mount_guard(&spec.host_path)?
+            {
+                skill_guards.insert(spec.host_path.clone(), guard);
+            }
+        }
         if let Some(profile) = &run.profile_state {
             if let Some(spec) = &def.profile_state {
                 let home = Path::new(container_home.as_deref().unwrap_or("/root"));
@@ -1850,6 +1888,9 @@ impl AgentEngine {
         }
         let sanctioned_mounts = overlays.clone();
         for spec in overlays {
+            if let Some(guard) = skill_guards.remove(&spec.host_path) {
+                options.push(ContainerOption::RetainMountGuard(guard));
+            }
             options.push(ContainerOption::Overlay(spec));
         }
         for staged in staged_credentials {

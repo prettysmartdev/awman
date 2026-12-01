@@ -570,6 +570,15 @@ impl ContainerRuntime {
 }
 
 impl AgentRuntimeEngine for ContainerRuntime {
+    fn project_resources_present(
+        &self,
+        project_id: crate::data::project::ProjectId,
+    ) -> Result<bool, EngineError> {
+        self.backend.project_resources_present(project_id)
+    }
+    fn project_runtime_endpoint(&self) -> Result<String, EngineError> {
+        self.backend.project_runtime_endpoint()
+    }
     fn inspect_image(&self, tag: &str) -> Result<Option<ImageMetadata>, EngineError> {
         self.inspect_image(tag)
     }

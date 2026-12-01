@@ -211,6 +211,13 @@ impl ProjectDefinitionSnapshot {
         self.sha256 == crate::data::fs::hash::sha256_hex(&self.bytes)
     }
 }
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FrozenProjectMount {
+    pub source: PathBuf,
+    pub destination: PathBuf,
+    pub read_only: bool,
+}
 #[derive(Debug, Clone)]
 pub struct ProjectRunSnapshot {
     run_id: uuid::Uuid,
@@ -222,6 +229,8 @@ pub struct ProjectRunSnapshot {
     images: BTreeMap<String, ImmutableProjectImage>,
     definitions: BTreeMap<String, ProjectDefinitionSnapshot>,
     workflow: Option<ProjectDefinitionSnapshot>,
+    delivery_sources: BTreeMap<PathBuf, String>,
+    mounts: Vec<FrozenProjectMount>,
 }
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -236,6 +245,8 @@ struct PersistedRun {
     images: BTreeMap<String, ImmutableProjectImage>,
     definitions: BTreeMap<String, ProjectDefinitionSnapshot>,
     workflow: Option<ProjectDefinitionSnapshot>,
+    delivery_sources: BTreeMap<PathBuf, String>,
+    mounts: Vec<FrozenProjectMount>,
 }
 impl ProjectRunSnapshot {
     // Every input is part of the one sealed invocation record.
@@ -314,6 +325,8 @@ impl ProjectRunSnapshot {
             images,
             definitions,
             workflow,
+            delivery_sources: BTreeMap::new(),
+            mounts: Vec::new(),
         })
     }
     pub fn run_id(&self) -> uuid::Uuid {
@@ -331,15 +344,69 @@ impl ProjectRunSnapshot {
     pub fn plan(&self) -> &ResolvedProjectWorkspace {
         &self.plan
     }
+    pub fn mounts(&self) -> &[FrozenProjectMount] {
+        &self.mounts
+    }
+    pub fn seal_mounts(&mut self, mounts: Vec<FrozenProjectMount>) -> Result<(), DataError> {
+        for mount in &mounts {
+            self.delivery_sources.insert(
+                mount.source.clone(),
+                super::approval::folder_identity(&mount.source)?,
+            );
+        }
+        self.mounts = mounts;
+        Ok(())
+    }
+    pub fn agents(&self) -> impl Iterator<Item = &str> {
+        self.images.keys().map(String::as_str)
+    }
+    pub fn context_identities(&self) -> &BTreeMap<String, String> {
+        &self.context_identities
+    }
+    pub fn admission_identities(&self) -> Result<admission::AdmissionIdentities, DataError> {
+        Ok(admission::AdmissionIdentities {
+            revision: self.pin.config_revision.to_string(),
+            metadata_digest: self.pin.metadata_digest.clone(),
+            bindings_digest: self.pin.binding_set_digest(),
+            setup_source: self.pin.setup_source,
+            setup_identity: super::approval::folder_identity(self.pin.setup_root.path())?,
+        })
+    }
     pub fn image_for(&self, agent: &str) -> Option<&ImmutableProjectImage> {
         self.images.get(agent)
     }
     pub fn definition_for(&self, agent: &str) -> Option<&ProjectDefinitionSnapshot> {
         self.definitions.get(agent)
     }
+    /// Context directories are target-owned and prepared before sealing. This
+    /// records object identity, so replacing a context root cannot redirect a run.
+    pub fn capture_delivery_sources(&mut self, env: &EnvSnapshot) -> Result<(), DataError> {
+        let home = data_paths::data_home(env)?;
+        let mut paths = vec![
+            home.join("context/global"),
+            home.join("context/project")
+                .join(self.project_id().to_string()),
+        ];
+        crate::data::context::RepoContextIdentities::from_map(&self.context_identities)?;
+        paths.extend(
+            self.context_identities
+                .values()
+                .map(|p| home.join("context").join(p)),
+        );
+        for path in paths {
+            private_files::create_private_dir(&path)?;
+            self.delivery_sources
+                .insert(path.clone(), super::approval::folder_identity(&path)?);
+        }
+        Ok(())
+    }
     /// Filesystem identity checks supplement, never replace, current command authorization.
     pub fn reverify_sources(&self) -> Result<(), DataError> {
-        for (path, identity) in &self.source_identities {
+        for (path, identity) in self
+            .source_identities
+            .iter()
+            .chain(self.delivery_sources.iter())
+        {
             if &super::approval::folder_identity(path)? != identity {
                 return Err(DataError::Other(
                     "project source directory was replaced".into(),
@@ -350,7 +417,7 @@ impl ProjectRunSnapshot {
     }
     fn persisted(&self) -> PersistedRun {
         PersistedRun {
-            version: 1,
+            version: 2,
             run_id: self.run_id,
             pin: self.pin.to_persisted(),
             config: self.config.clone(),
@@ -360,6 +427,8 @@ impl ProjectRunSnapshot {
             images: self.images.clone(),
             definitions: self.definitions.clone(),
             workflow: self.workflow.clone(),
+            delivery_sources: self.delivery_sources.clone(),
+            mounts: self.mounts.clone(),
         }
     }
 }
@@ -422,7 +491,7 @@ impl ProjectRunStore {
         let dir = self.locate(run)?;
         let p: PersistedRun = private_files::read_private_json(&dir.join("snapshot.json"))?
             .ok_or_else(|| DataError::Other("project snapshot missing".into()))?;
-        if p.version != 1 || p.run_id != run {
+        if p.version != 2 || p.run_id != run {
             return Err(DataError::Other(
                 "unsupported/mismatched project snapshot".into(),
             ));
@@ -455,6 +524,8 @@ impl ProjectRunStore {
             ));
         }
         snapshot.source_identities = p.source_identities;
+        snapshot.delivery_sources = p.delivery_sources;
+        snapshot.mounts = p.mounts;
         snapshot.reverify_sources()?;
         Ok(snapshot)
     }

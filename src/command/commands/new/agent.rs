@@ -73,9 +73,27 @@ pub(super) async fn run(
         .iter()
         .map(|(file, body)| (file.as_str(), body.as_bytes()))
         .collect();
+    let destination = match scope {
+        DefinitionScope::Global => dirs.global_dir(),
+        DefinitionScope::Repo => dirs
+            .repo_dir()
+            .ok_or_else(|| CommandError::Other("no repository definition directory".into()))?,
+    };
+    // Admit the launch before any definition file exists (WI 0118).
+    let prepared = prepare_new(command, "new agent", frontend)?;
+    require_destination(&prepared, f.global, &destination, "new agent", frontend)?;
+    let created_dirs = missing_dirs(&destination);
     let paths = dirs.publish(scope, &bodies)?;
     let files_written = paths.iter().map(|p| p.display().to_string()).collect();
     let path = paths[0].clone();
+    let seed = CreatedSeed {
+        files: paths
+            .iter()
+            .zip(&files)
+            .map(|(path, (_, body))| (path.clone(), body.as_bytes().to_vec()))
+            .collect(),
+        dirs: created_dirs,
+    };
 
     author_artifact(
         command,
@@ -88,6 +106,8 @@ pub(super) async fn run(
             yolo_authorized: f.yolo_authorized,
             summary,
         },
+        prepared,
+        seed,
         frontend,
     )
     .await?;

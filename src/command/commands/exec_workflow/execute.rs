@@ -5,6 +5,7 @@
 //! of `exec_workflow`, so it reaches that module's private items unchanged.
 
 use super::*;
+use crate::command::commands::worktree_lifecycle::PrimaryWorktree;
 
 // ─── Command impl ─────────────────────────────────────────────────────────────
 
@@ -318,36 +319,53 @@ impl Command for ExecWorkflowCommand {
         // Named projects isolate every writable Git binding (§12.2). The set
         // is planned before anything is created: a writable plain-directory
         // binding is refused here.
-        let mut project_worktrees =
-            if named_project && self.flags.worktree && !self.session.session_type().is_remote() {
-                let pin = self
-                    .session
-                    .project()
-                    .ok_or(CommandError::ProjectPlanMissing)?;
-                match crate::command::commands::worktree_lifecycle::ProjectWorktreeSet::plan(
-                    Arc::clone(&self.engines.git_engine),
-                    pin,
-                    uuid::Uuid::new_v4(),
-                    &WorktreeLifecycle::name_for(work_item.as_ref(), &workflow_path)
-                        .in_project(&pin.dir_name),
-                    plan_access,
-                ) {
-                    Ok(set) => Some(set),
-                    Err(e) => {
-                        frontend.write_message(UserMessage {
-                            level: MessageLevel::Error,
-                            text: format!("exec workflow: {e}"),
-                        });
-                        return Err(e);
-                    }
+        let isolate_bindings =
+            named_project && self.flags.worktree && !self.session.session_type().is_remote();
+        if isolate_bindings {
+            if let Err(e) = preflight_before_worktrees(
+                &self.engines,
+                &self.session,
+                plan_access,
+                &workflow_launch_agents(&workflow, &self.session, &self.flags, &launch_modes),
+                &self.flags.overlay,
+            ) {
+                frontend.write_message(UserMessage {
+                    level: MessageLevel::Error,
+                    text: format!("exec workflow: {e}"),
+                });
+                return Err(e);
+            }
+        }
+        let mut project_worktrees = if isolate_bindings {
+            let pin = self
+                .session
+                .project()
+                .ok_or(CommandError::ProjectPlanMissing)?;
+            match crate::command::commands::worktree_lifecycle::ProjectWorktreeSet::plan(
+                Arc::clone(&self.engines.git_engine),
+                pin,
+                uuid::Uuid::new_v4(),
+                &WorktreeLifecycle::name_for(work_item.as_ref(), &workflow_path)
+                    .in_project(&pin.dir_name),
+                plan_access,
+            ) {
+                Ok(set) => Some(set),
+                Err(e) => {
+                    frontend.write_message(UserMessage {
+                        level: MessageLevel::Error,
+                        text: format!("exec workflow: {e}"),
+                    });
+                    return Err(e);
                 }
-            } else {
-                None
-            };
+            }
+        } else {
+            None
+        };
         let project_primary_lifecycle = project_worktrees
             .as_ref()
             .and_then(|set| set.primary_lifecycle());
         let mut primary_existed = false;
+        let mut resumed_run = false;
         let worktree_lifecycle = if self.flags.worktree
             && !self.session.session_type().is_remote()
             && (!named_project || project_primary_lifecycle.is_some())
@@ -414,6 +432,7 @@ impl Command for ExecWorkflowCommand {
                 }
             };
             state_resume_settled = true;
+            resumed_run = resumed;
 
             primary_existed = lifecycle.worktree_path().exists();
             let prepared_worktree = frontend
@@ -443,14 +462,30 @@ impl Command for ExecWorkflowCommand {
             None
         };
 
-        // Prepare every secondary binding now that the primary exists; on a
-        // failure only the unused worktrees this attempt created are removed.
+        // Prepare every secondary binding now that the primary exists. Until
+        // a container starts, `prelaunch` owns what this attempt created: any
+        // failure, cancellation or early return from here removes only the
+        // clean, unused worktrees it added and names the rest.
         let mut checkouts = Vec::new();
-        if let (Some(set), Some(path)) = (project_worktrees.as_mut(), worktree_path.as_ref()) {
-            match frontend
-                .with(|frontend| set.after_primary(path.clone(), !primary_existed, frontend))
-            {
-                Ok(prepared) => checkouts = prepared,
+        let mut prelaunch = None;
+        if let (Some(set), Some(path), Some(lifecycle)) = (
+            project_worktrees.as_mut(),
+            worktree_path.as_ref(),
+            worktree_lifecycle.as_ref(),
+        ) {
+            let primary = PrimaryWorktree {
+                path: path.clone(),
+                reused: primary_existed,
+                branch: Some(lifecycle.branch().to_string()),
+                created: lifecycle.created_worktree().cloned(),
+                resumed: resumed_run,
+            };
+            match frontend.with(|frontend| set.after_primary_guarded(primary, frontend)) {
+                Ok((prepared, mut guard)) => {
+                    guard.report_to(frontend.prelaunch_reporter());
+                    checkouts = prepared;
+                    prelaunch = Some(guard);
+                }
                 Err(e) => {
                     frontend.write_message(UserMessage {
                         level: MessageLevel::Error,
@@ -475,6 +510,7 @@ impl Command for ExecWorkflowCommand {
             let leases = crate::command::commands::chat::project_launch::leases(
                 &self.session,
                 plan.as_deref(),
+                self.engines.runtime.as_ref(),
             )?;
             let contexts = match &plan {
                 Some(_) => ProjectRun::context_identities(&self.session, &self.engines)?,
@@ -484,11 +520,6 @@ impl Command for ExecWorkflowCommand {
         }) {
             Ok(admitted) => admitted,
             Err(e) => {
-                if let Some(set) = &project_worktrees {
-                    frontend.with(|frontend| {
-                        set.rollback(set.checkouts(), frontend);
-                    });
-                }
                 frontend.write_message(UserMessage {
                     level: MessageLevel::Error,
                     text: format!("exec workflow: {e}"),
@@ -554,13 +585,23 @@ impl Command for ExecWorkflowCommand {
             original_session: self.session,
             launch_modes,
             skip_state_resume_prompt: state_resume_settled,
+            agent_authored: false,
             prerequisites,
-            project: project_plan.map(|plan| ProjectRun {
-                plan,
-                worktrees: project_worktrees,
-                _leases: project_leases.0,
-                contexts: project_leases.1,
-            }),
+            project: project_plan
+                .map(|plan| -> Result<_, CommandError> {
+                    Ok(ProjectRun {
+                        git_sources: super::publication::capture_sources(
+                            &plan,
+                            &self.engines.git_engine,
+                        )?,
+                        plan,
+                        worktrees: project_worktrees,
+                        _leases: project_leases.0,
+                        contexts: project_leases.1,
+                        prelaunch,
+                    })
+                })
+                .transpose()?,
         };
         execute_prepared_with_outputs(
             &self.flags,
@@ -577,6 +618,7 @@ impl Command for ExecWorkflowCommand {
             self.workspace_access,
             self.settings_profile.as_ref(),
             self.profile_owner,
+            self.publication_owner,
         )
         .await
     }

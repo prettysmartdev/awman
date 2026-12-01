@@ -80,6 +80,14 @@ pub const CONTRACT_PATHS: &[&str] = &[
     "link",
     "queue pick",
     "project setup",
+    // WI 0118: owner-local project management (never offered through the API
+    // or a relay; journeys in `command::project::management`).
+    "project create",
+    "project list",
+    "project show",
+    "project edit",
+    "project approve",
+    "project delete",
 ];
 
 /// The worker may execute agents, workflow/squad operations and environment
@@ -374,10 +382,12 @@ fn exec_prompt_flags_are_the_base_set_plus_work_item() {
             "agent-session",
             "automation",
             "prerequisite-identity",
+            "project",
         ]
     );
-    // Remote derivation drops the local-only selectors (worktree selectors and the
-    // owner-local profile, native-session and automation flags) and adds transport.
+    // Remote derivation drops the local-only selectors (worktree selectors, the
+    // owner-local profile, native-session and automation flags and the
+    // owner-local `--project` selector) and adds transport.
     assert_eq!(
         flag_names(&["remote", "exec", "prompt"]),
         [
@@ -445,6 +455,7 @@ fn exec_workflow_flags_keep_their_documented_order() {
         "json",
         "read-only-workspace",
         "settings-profile",
+        "project",
     ];
     assert_eq!(flag_names(&["exec", "workflow"]), expected);
     let remote: Vec<&str> = ["session", "follow"]
@@ -452,7 +463,7 @@ fn exec_workflow_flags_keep_their_documented_order() {
         .chain(
             expected
                 .into_iter()
-                .filter(|name| !["worktree", "json", "settings-profile"].contains(name)),
+                .filter(|name| !["worktree", "json", "settings-profile", "project"].contains(name)),
         )
         .collect();
     assert_eq!(flag_names(&["remote", "exec", "workflow"]), remote);

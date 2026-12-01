@@ -25,3 +25,12 @@ pub mod workspace;
 pub use workspace::*;
 pub mod run;
 pub use run::*;
+// WI 0118 shared contracts (types only; behavior lives in `command::project`).
+pub mod admission;
+pub mod binding_diff;
+pub mod editor;
+pub mod publication;
+pub mod reconcile;
+pub mod worktree_guard;
+pub use binding_diff::*;
+pub use editor::*;

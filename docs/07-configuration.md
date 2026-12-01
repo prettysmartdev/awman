@@ -242,7 +242,7 @@ With **project-owned setup**, creating the project adds `config.json`, a `Docker
 
 If the selected source is missing a file or cannot be read, awman says so and stops. It never borrows the file from another repository or from the other source. Adding a repository or changing the primary does not change the setup source.
 
-> **Skills:** skills kept in the project folder are not yet made available to agents. Use [`skill()` overlays](08-overlays.md#skillname) for skills the project's agents need.
+**Project skills.** A named project uses skills from its selected setup source: `<project>/.awman/skills/` with project-owned setup, or the primary repository's `.claude/skills/` with primary-repository setup. Bound sibling repositories are not searched. A selected project skill takes precedence over a same-named global skill; explicitly requested global skills remain available through [`skill()` overlays](08-overlays.md#skillname). If another bound repository (or a folder between a repository root and the working directory) has a skill directory the agent's CLI would discover there, such as `.claude/skills`, `.agents/skills`, `.opencode/skill` or `.github/skills`, awman refuses that launch rather than risk using the competing skills. Named-project ACP and sandbox launches are not supported.
 
 ### The project-folder build context
 
@@ -311,6 +311,46 @@ A primary-repository project has no project-wide refresh. To refresh its Dockerf
 
 ### Managing projects
 
+The owner-local `awman project` commands create, inspect, edit, approve and
+delete named projects. They are available on macOS and Linux; named projects
+are not supported on Windows.
+
+```sh
+# Create and inspect
+awman project create Payments --repo api=/home/me/code/api --repo web=/home/me/code/web --primary api
+awman project list
+awman project show Payments
+
+# Change metadata and settings together; preview first if desired
+awman project edit Payments --name Billing --primary web --setup-source project --dry-run
+awman project edit Payments --config-set agents.default=codex --config-unset agents.yolo
+
+# Review an out-of-band change, then approve that reviewed revision
+awman project approve Payments
+awman project approve Payments --yes
+
+# Preview deletion, then confirm it
+awman project delete Payments
+awman project delete Payments --yes
+```
+
+`project create` accepts repeatable `--repo [SLUG=]PATH` Git repositories and
+`--directory [SLUG=]PATH` plain directories. `--primary` accepts a slug or
+path. The setup source is `primary-repo` or `project`. `project edit` also
+accepts `--add-repo`, `--add-directory`, `--remove-repo`, `--mount-scope
+REPO=git-root|directory`, `--primary`, `--setup-source`, repeated
+`--config-set KEY=VALUE`, and repeated `--config-unset KEY`. Settings are
+ordinary project configuration keys; the protected `project.*` metadata is
+changed only through the metadata options. `project.*` cannot be set with
+`config`, `--set`, or environment variables.
+
+Create and edit validate every resulting binding before saving. Edit applies
+all requested metadata and setting changes in one save; `--dry-run` shows the
+preview, affected repositories, and any problems. A stale `--revision` refuses
+the whole change. Projects remain local-owner operations and are not available
+through browser/API-key or relayed authority. TUI project tabs can also edit
+details and settings through their project overview.
+
 **Settings.** Use `--project` with the project's name or folder name:
 
 ```sh
@@ -326,43 +366,39 @@ A value that comes from the project file shows `project` as its source; `--json`
 
 #### Editing and approving a project
 
-There are no dedicated commands or screens yet for renaming, changing or deleting a project. Use the [daemon API](09-api-and-remote-mode.md#awman-daemon-api) on the daemon's own computer. It needs the engine feature and a running daemon (restart one that was already running):
+The project section determines which host directories can be mounted, so a
+change made directly to `config.json` leaves the project needing approval and
+unavailable for runs. `awman project show NAME` and `awman project approve
+NAME` display the approval review: added or removed repositories, path moves,
+slug or mount-scope changes, the primary repository, setup-source changes,
+and any binding problems. `project approve` without `--yes` only reviews; use
+`--yes` to re-authorize every repository and approve exactly the revision
+shown. If the file changes before approval, the stale revision is refused.
 
-```sh
-awman config set daemon.features.engine.enabled true --global
-awman daemon start --background
-awman daemon api --raw GET /v1/projects --json
-```
-
-The list gives each project's `id`, current `revision`, status and repository IDs. Every change names the revision, and awman rejects it if the project has changed since:
-
-```sh
-# Rename
-awman daemon api --raw PATCH /v1/projects/<id> \
-  --data '{"revision":"<revision>","edit":{"edit":"rename","name":"Billing"}}'
-
-# Approve changes made to the project section outside awman
-awman daemon api --raw POST /v1/projects/<id>/approve --data '{"revision":"<revision>"}'
-
-# Delete
-awman daemon api --raw DELETE '/v1/projects/<id>?revision=<revision>'
-```
-
-| `edit` object | Change |
-|---|---|
-| `{"edit":"rename","name":"…"}` | Rename |
-| `{"edit":"add_repo","repo":{"source":{"kind":"local","path":"/abs/path"}}}` | Add a repository (optional `slug` and `mount_scope`, `gitRoot` or `directory`, inside `repo`) |
-| `{"edit":"remove_repo","repo":"<repo id>"}` | Remove a repository (choose another primary first if it is the primary) |
-| `{"edit":"set_primary","repo":"<repo id>"}` | Change the default primary |
-| `{"edit":"set_setup_source","source":"project"}` | Change the setup source (`primaryRepo` or `project`). No setup files are copied; after switching to `project`, run `project setup` to create them |
-
-A project **needs approval** when its `project` section was changed by hand or by an agent. It stays listed but cannot run until you have reviewed the file and approved it; approval checks every repository again. A project must be approved before it can be edited.
+Older projects may have a digest-only approval record with no saved binding
+details. In that case awman says the previous binding details are unavailable
+and lists every current repository for review; it does not invent a change
+diff. Approval records a full baseline for later reviews. A project that has
+never been approved is identified separately.
 
 **Deleting** removes the project folder, including its settings and project-owned setup. It never deletes your repositories or [context directories](08-overlays.md#contextproject-and-repository-context-in-a-project). Deletion is refused while a `chat`, `exec prompt`, `exec workflow` or `project setup` refresh run is using the project; with a writable project folder, settings changes are refused too until that run ends. A TUI workspace that already listed the project may show it as unavailable; press **x** in its empty view to close it from that workspace without deleting any files.
 
 The `.locks` folder inside `projects/` is normal awman state. If an older failed deletion left `.deleted-*` folders there, inspect them for setup files you want to keep before removing them. They are not listed as projects.
 
-If awman is killed during a run in a project, a lock record can be left behind. Deletion, and for a writable project-owned run also settings changes, then fail with an "in use" or "unreconciled" error. After making sure nothing is still running for the project, remove its records from `<home>/project-leases/<project id>/`, where `<home>` is awman's data home.
+If awman stops unexpectedly during a project run, it may leave a use marker.
+On Docker, awman checks for project containers before clearing a marker it can
+prove is abandoned. Reconciliation runs at startup, during owner `project`
+commands, and when the owner's TUI project editor opens, previews or saves; a
+marker is retained while a project container may still be running, and while a
+running awman workspace still has the session open as a tab. The check is made
+against the same Docker daemon that started the run: after you switch runtime,
+Docker context or `DOCKER_HOST`, switch back to clear the marker. If the runtime
+cannot prove that no project container remains, the project stays protected
+and the operation reports that it is still in use. Browser and API-key callers
+never clear markers; recover from the owner's shell. Apple Containers and the builtin
+runtime do not currently provide this recovery inspection, so a stale marker
+there may continue to block project changes. Do not delete lease records by
+hand while a project may still be running.
 
 ---
 
@@ -549,7 +585,6 @@ $AWMAN_HOME/
   projects/<folder>/               named projects (under the config home)
   context/                         context directories, including context/project/<id>/
   project-approvals.json           which project definitions are approved
-  project-leases/<id>/             records of projects in use
   project-instance-state/          each instance's selected project
   data/awman.db                    sessions, commands, runs and squad tasks
   data/repos/<repo-hash>/state.json

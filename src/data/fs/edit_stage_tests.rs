@@ -18,6 +18,7 @@ fn global_target(fx: &Fx, kind: ArtifactKind, reference: &str) -> ArtifactTarget
         git_root: &fx.repo,
         definition_root: &fx.repo,
         cwd: &fx.repo,
+        setup_root: None,
     })
     .unwrap()
 }

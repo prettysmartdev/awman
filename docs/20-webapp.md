@@ -132,9 +132,25 @@ runs in a project, and which agents and runtimes support it, see
 
 A project created in the TUI also appears here, but the browser can open and run
 it only if all its repositories are inside registered workspaces; other paths
-are hidden. The web app cannot rename, change, approve or delete projects; see
-[Managing projects](07-configuration.md#managing-projects). If your daemon is
-too old for projects, only Default is available: update awman.
+are hidden. Choose **Details** beside a project to view and edit its metadata
+without selecting it or switching tabs. On a narrow screen, open the **Details**
+menu and choose the project. The editor can change the name, repositories and
+their mount scopes, primary repository, and setup source. Removing the primary
+repository leaves none selected; choose another before saving. **Preview changes**
+shows the affected bindings; **Save metadata** saves the complete draft. If the
+project changed while you were editing, the draft is retained and the editor
+shows the latest project details. Review those details and choose **Keep draft
+and review against latest** before retrying.
+
+The browser editor does not change project settings, approve a project, or
+delete one. Its **Manage from the owner shell** section provides the relevant
+`awman project` command for approval, deletion, or settings changes. Use those
+commands from the machine that owns the daemon and project files; see
+[Managing projects](07-configuration.md#managing-projects). A project needing
+approval can be viewed but remains unavailable for new runs until approved.
+Read-only browser views can inspect project details, but cannot select or
+create projects. If your daemon is too old for project views, only Default is
+available: update awman.
 
 ## Getting around the workspace
 

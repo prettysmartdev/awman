@@ -100,6 +100,25 @@ pub struct ReadyAgentOptions {
 /// Layer 2 programs against; paradigm-specific decisions branch on
 /// `capabilities()` or `runtime_name()`, never on concrete types.
 pub trait AgentRuntimeEngine: Send + Sync {
+    /// Whether any runtime resource labeled for this project still exists, for
+    /// any invocation (crash-lease reconciliation). Implementations must
+    /// include stopped-but-not-removed containers; `Err` means absence was not
+    /// proven, which is also the answer of a runtime that cannot inspect.
+    fn project_resources_present(
+        &self,
+        _project_id: crate::data::project::ProjectId,
+    ) -> Result<bool, EngineError> {
+        Err(EngineError::NotImplemented("project resource inspection"))
+    }
+    /// A stable identity of the endpoint `project_resources_present` asks
+    /// (for Docker, the daemon ID). A project-use marker records it when a
+    /// launch acquires its lease; reconciliation trusts an absence proof only
+    /// from the same endpoint. `Err` means no identity, so no proof.
+    fn project_runtime_endpoint(&self) -> Result<String, EngineError> {
+        Err(EngineError::NotImplemented(
+            "project runtime endpoint identity",
+        ))
+    }
     /// The daemon's shared terminal registry, carried through runtime wrappers.
     fn terminal_hub(&self) -> Option<Arc<crate::engine::terminal_hub::TerminalHub>> {
         None

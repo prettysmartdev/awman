@@ -154,15 +154,13 @@ fn transient_server_errors_and_mid_blob_disconnect_retry_the_same_source() {
 }
 #[test]
 fn retry_exhaustion_and_bad_digest_never_publish_partial_images() {
-    for (fault, expected, id) in [
+    for (fault, id) in [
         (
             Fault::Unavailable(usize::MAX),
-            3,
             "registry::resilience::retry_exhaustion_and_bad_digest_never_publish_partial_images",
         ),
         (
             Fault::CorruptBlob,
-            2,
             "registry::resilience::retry_exhaustion_and_bad_digest_never_publish_partial_images",
         ),
     ] {
@@ -170,11 +168,21 @@ fn retry_exhaustion_and_bad_digest_never_publish_partial_images() {
         let endpoint = Endpoint::start(&s, registry, fault);
         let (acquirer, request) = pull(&s, &endpoint, Duration::from_secs(10));
         no_cached_success(&acquirer, &request);
-        assert_eq!(
-            endpoint.requests.load(Ordering::SeqCst),
-            expected,
-            "wrong retry classification"
-        );
+        match fault {
+            Fault::Unavailable(_) => assert_eq!(
+                endpoint.requests.load(Ordering::SeqCst),
+                3,
+                "transient outage did not exhaust exactly three attempts: {:?}",
+                endpoint.paths.lock().unwrap()
+            ),
+            Fault::CorruptBlob => assert_eq!(
+                endpoint.blobs.load(Ordering::SeqCst),
+                1,
+                "permanent digest mismatch retried the corrupt blob: {:?}",
+                endpoint.paths.lock().unwrap()
+            ),
+            _ => unreachable!(),
+        }
         drop(endpoint);
         s.finish();
     }

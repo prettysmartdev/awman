@@ -115,6 +115,16 @@ impl AgentRuntimeEngine for CommandOwnedRuntime {
     ) -> crate::engine::container::agent_version::CliVersionStatus {
         self.inner.probe_agent_cli_version(tag, requirement)
     }
+    // Crash-lease reconciliation behind the daemon needs the real answer.
+    fn project_resources_present(
+        &self,
+        project_id: crate::data::project::ProjectId,
+    ) -> Result<bool, EngineError> {
+        self.inner.project_resources_present(project_id)
+    }
+    fn project_runtime_endpoint(&self) -> Result<String, EngineError> {
+        self.inner.project_runtime_endpoint()
+    }
     fn inspect_image(
         &self,
         tag: &str,

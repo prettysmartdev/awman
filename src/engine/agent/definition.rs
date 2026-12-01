@@ -430,6 +430,13 @@ pub struct AgentDefinition {
     /// relative to the container `$HOME`. `None` means the agent has no known
     /// skills directory and the skills overlay is skipped with a warning.
     pub skills_mount: Option<String>,
+    /// Repository-relative skill directories this agent's CLI discovers
+    /// inside a working tree and its ancestors (separate from
+    /// `skills_mount`, the home path awman delivers to). A named-project
+    /// launch refuses a competing one in a bound repository. `None` means
+    /// unknown: every known convention
+    /// (`data::fs::skill_dirs::REPOSITORY_SKILL_DISCOVERY_PATHS`) is checked.
+    pub repo_skill_discovery: Option<Vec<String>>,
     /// Which host credential scheme, if any, awman passes through for this
     /// agent. Consumed by `engine::auth::keychain`. Always `None` for a
     /// custom definition.

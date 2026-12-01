@@ -236,6 +236,8 @@ pub(crate) struct CommandLayerFactory {
     pub(crate) project_plan: Option<Arc<crate::data::project::ResolvedProjectWorkspace>>,
     /// The invocation's frozen repository-context identities (M4/F16).
     pub(crate) project_contexts: Option<crate::data::context::RepoContextIdentities>,
+    /// Set once a container of this run owns the checkouts.
+    pub(crate) launched: crate::command::project::worktree_guard::LaunchMarker,
 }
 
 /// The plan and working directory one workflow agent launches with.
@@ -271,11 +273,17 @@ pub fn step_project_launch(
     };
     let cwd = match repo {
         None => None,
-        Some(slug) => Some(plan.cwd_for_slug(slug).ok_or_else(|| {
-            EngineError::Config(format!(
-                "workflow step selects unknown project repository '{slug}'"
-            ))
-        })?),
+        Some(slug) => Some(
+            plan.repos()
+                .iter()
+                .find(|r| r.slug.as_str().eq_ignore_ascii_case(slug))
+                .map(|r| r.guest_path.clone())
+                .ok_or_else(|| {
+                    EngineError::Config(format!(
+                        "workflow step selects unknown project repository '{slug}'"
+                    ))
+                })?,
+        ),
     };
     Ok((Some(plan), cwd))
 }
@@ -738,6 +746,7 @@ impl CommandLayerFactory {
                 .map_err(|e| EngineError::Other(e.to_string()))?;
         }
         let execution = instance.run_with_frontend(Box::new(proxy))?;
+        self.launched.mark();
         if let Some(profile) = profile {
             self.profiles
                 .lock()

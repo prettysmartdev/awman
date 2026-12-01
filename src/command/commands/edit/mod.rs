@@ -382,12 +382,18 @@ impl Command for EditCommand {
 /// the target mapping depends on it. Ask for mount-scope consent like other
 /// launches and refuse, rather than silently widen, a current-directory-only
 /// choice. Must run before anything is staged or launched.
+///
+/// A named project has no such choice: each binding's approved mount scope
+/// and the admitted launch plan decide every mount (WI 0118).
 pub(crate) fn require_repository_mount(
     session: &Session,
     frontend: &mut dyn AgentLaunchFrontend,
     label: &str,
     what: &str,
 ) -> Result<(), CommandError> {
+    if session.project_membership().is_some() {
+        return Ok(());
+    }
     let mount = crate::command::commands::mount_scope::MountScope::resolve(
         session.working_dir(),
         session.git_root(),

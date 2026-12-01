@@ -274,9 +274,15 @@ impl InstanceProjects {
         ));
         for id in &self.state.open {
             let tabs_of = group(Some(*id));
+            let open_tabs = tabs_of.len();
             let attention_of = tabs_of.iter().map(attention).sum();
             let last_of = last(Some(*id));
-            let entry = match self.discovery.projects.iter().find(|p| p.metadata.id == *id) {
+            let entry = match self
+                .discovery
+                .projects
+                .iter()
+                .find(|p| p.metadata.id == *id)
+            {
                 Some(record) => ProjectEntry {
                     id: Some(*id),
                     name: record.metadata.name.to_string(),
@@ -288,6 +294,12 @@ impl InstanceProjects {
                     setup_source: Some(record.metadata.setup_source),
                     revision: Some(record.revision.to_string()),
                     repos: repo_views(record, authorizer),
+                    actions: crate::command::project::actions::ProjectActions::for_authorizer(
+                        authorizer,
+                    )
+                    .with_leases(self.store.leases())
+                    .with_open_sessions(open_tabs)
+                    .project(record),
                 },
                 None => ProjectEntry {
                     id: Some(*id),
@@ -295,7 +307,7 @@ impl InstanceProjects {
                     abbreviation: String::new(),
                     status: ProjectEntryStatus::Unavailable {
                         code: "project_unavailable".into(),
-                        message: "this project's configuration is missing or malformed; repair it or close the project".into(),
+                        message: unavailable_diagnostic(&self.discovery, authorizer),
                     },
                     tabs: tabs_of,
                     last_tab: last_of,
@@ -303,6 +315,7 @@ impl InstanceProjects {
                     setup_source: None,
                     revision: None,
                     repos: vec![],
+                    actions: Default::default(),
                 },
             };
             entries.push(entry);
@@ -483,4 +496,29 @@ impl InstanceProjects {
             .root()
             .join("project-instance-state"))
     }
+}
+
+/// The repair diagnostic for an open project whose record is missing or
+/// cannot be read. Malformed metadata is never treated as authority: this is
+/// text only. The local owner also sees which project folders failed to load
+/// and why (their errors carry host paths, so other callers do not).
+fn unavailable_diagnostic(
+    discovery: &crate::data::project::ProjectDiscovery,
+    authorizer: &BindingAuthorizer<'_>,
+) -> String {
+    let mut message = String::from(
+        "this project's configuration is missing or malformed. Repair or restore its config.json in the project folder (or close the project); its repositories are not affected",
+    );
+    if authorizer.is_local_owner() && !discovery.malformed.is_empty() {
+        message.push_str(". Project folders that failed to load: ");
+        let failed: Vec<String> = discovery
+            .malformed
+            .iter()
+            .map(|m| format!("{} ({}: {})", m.dir.display(), m.error.code(), m.error))
+            .collect();
+        message.push_str(&failed.join("; "));
+    } else if authorizer.is_local_owner() {
+        message.push_str(". No project folder with this project's ID was found; run `awman project list` to see the available projects");
+    }
+    message
 }

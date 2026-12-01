@@ -76,10 +76,9 @@ fn repo_selectors_follow_the_bound_slugs_and_keep_publishing_primary_only() {
     assert!(error
         .to_string()
         .contains("unknown project repository `cli`"));
-    // Automatic publishing never targets a secondary through the run's grants.
+    // Fetch/CI remain primary-only. Explicit push/PR need separate admission.
     for secondary_publish in [
-        "[[teardown]]\ntype = \"push_branch\"\nrepo = \"web\"\n",
-        "[[teardown]]\ntype = \"create_pull_request\"\nrepo = \"web\"\n",
+        "[[teardown]]\ntype = \"poll_ci\"\nrepo = \"web\"\n",
         "[[setup]]\ntype = \"pull_branch\"\nrepo = \"web\"\n",
     ] {
         let wf = Workflow::parse(

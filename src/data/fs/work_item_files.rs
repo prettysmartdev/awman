@@ -253,16 +253,36 @@ pub fn write_new_local_work_item(
     slug: &str,
     body: &str,
 ) -> Result<PathBuf, DataError> {
+    use crate::data::fs::repo_tree::{CreateOutcome, RepoTree};
     use std::io::Write;
-    let _ = git_root;
     if slug.is_empty() || slug.contains(['/', '\\']) || slug == "." || slug == ".." {
         return Err(DataError::InvalidPath {
             path: directory.to_path_buf(),
             reason: format!("invalid work item slug {slug:?}"),
         });
     }
-    std::fs::create_dir_all(directory).map_err(|e| DataError::io(directory, e))?;
     let path = directory.join(format!("{number:04}-{slug}.md"));
+    // Inside the checkout the write is anchored at its root with no-follow,
+    // descriptor-relative opens: an ancestor replaced by a link after the
+    // caller validated it cannot carry the file elsewhere.
+    if let Some((tree, rel)) = RepoTree::open(git_root)
+        .ok()
+        .and_then(|tree| tree.relative(&path).map(|rel| (tree, rel)))
+    {
+        return match tree.create_new(&rel, body.as_bytes()) {
+            Ok(CreateOutcome::Created) => Ok(path),
+            Ok(CreateOutcome::Existing) => Err(DataError::io(
+                &path,
+                std::io::Error::new(std::io::ErrorKind::AlreadyExists, "file exists"),
+            )),
+            Err(e) => Err(DataError::InvalidPath {
+                path,
+                reason: e.to_string(),
+            }),
+        };
+    }
+    // A configured location outside the checkout keeps the plain creation.
+    std::fs::create_dir_all(directory).map_err(|e| DataError::io(directory, e))?;
     let mut file = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)

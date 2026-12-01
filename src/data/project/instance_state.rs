@@ -132,6 +132,47 @@ impl InstanceProjectStateStore {
         )?
         .ok_or_else(|| DataError::Other("project instance owner is already active".into()))
     }
+    /// Whether a live instance (one whose owner lock is held) still lists
+    /// `session` as a member tab. A dead instance's leftover state is
+    /// ignored. `Err` means some state could not be read, so liveness is not
+    /// known (crash recovery then keeps the marker).
+    pub fn session_is_live(&self, session: SessionId) -> Result<bool, DataError> {
+        let entries = match std::fs::read_dir(&self.root) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(DataError::io(&self.root, e)),
+        };
+        for entry in entries {
+            let entry = entry.map_err(|e| DataError::io(&self.root, e))?;
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                continue;
+            }
+            let Some(owner) = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .and_then(|s| InstanceOwnerKey::parse(s).ok())
+            else {
+                continue;
+            };
+            let state: InstanceProjectState =
+                private_files::read_private_json(&path)?.unwrap_or_default();
+            if !state.membership.contains_key(&session) {
+                continue;
+            }
+            // The owner lock is held for the instance's lifetime.
+            let probe = private_files::lock_private_timeout(
+                &self.root.join(format!("{}.lock", owner.as_str())),
+                private_files::LockMode::Exclusive,
+                std::time::Duration::ZERO,
+                || Ok(()),
+            )?;
+            if probe.is_none() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
     pub fn load(&self, owner: &InstanceOwnerKey) -> Result<InstanceProjectState, DataError> {
         let state: InstanceProjectState =
             private_files::read_private_json(&self.path(owner))?.unwrap_or_default();

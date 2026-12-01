@@ -113,6 +113,7 @@ fn base(name: &str, display_name: &str) -> AgentDefinition {
         // opencode). Project configuration must stay visible, read-only.
         read_only_workspace_redirects: Vec::new(),
         skills_mount: None,
+        repo_skill_discovery: None,
         credential_source: CredentialSource::None,
         ping_argv: None,
         static_env: Vec::new(),
@@ -153,6 +154,7 @@ pub fn first_party(name: &str) -> Option<AgentDefinition> {
             system_prompt_flag: Some("--append-system-prompt-file".into()),
             settings_mount: SettingsMount::Claude,
             skills_mount: Some(".claude/skills".into()),
+            repo_skill_discovery: Some(strings(&[".claude/skills"])),
             credential_source: CredentialSource::ClaudeKeychainOauth,
             // The cheapest Claude model is pinned so the refresh ping never
             // uses the account default (which may be a premium model).
@@ -209,6 +211,7 @@ pub fn first_party(name: &str) -> Option<AgentDefinition> {
                 seed_from_home: None,
             }],
             skills_mount: Some(".codex/skills".into()),
+            repo_skill_discovery: Some(strings(&[".codex/skills", ".agents/skills"])),
             // The host ping runs in a private empty directory, outside any
             // Git repository. `codex exec` otherwise rejects that cwd before
             // it can check authentication.
@@ -244,6 +247,12 @@ pub fn first_party(name: &str) -> Option<AgentDefinition> {
             settings_mount: SettingsMount::Direct(".config/opencode".into()),
             extra_settings_mounts: strings(&[".local/share/opencode"]),
             skills_mount: Some(".config/opencode/skills".into()),
+            repo_skill_discovery: Some(strings(&[
+                ".opencode/skill",
+                ".opencode/skills",
+                ".claude/skills",
+                ".agents/skills",
+            ])),
             // A host `opencode` cannot say which major it is (and a host 2.x
             // binary starts a shared background service), so readiness is
             // proven inside the image by `cli_version` instead.
@@ -337,6 +346,12 @@ pub fn first_party(name: &str) -> Option<AgentDefinition> {
                 },
             ],
             skills_mount: Some(".config/opencode/skills".into()),
+            repo_skill_discovery: Some(strings(&[
+                ".opencode/skill",
+                ".opencode/skills",
+                ".claude/skills",
+                ".agents/skills",
+            ])),
             ping_argv: None,
             sandbox_auth_env_vars: Vec::new(),
             cli_version: Some(CliMajorRequirement {
@@ -398,6 +413,11 @@ pub fn first_party(name: &str) -> Option<AgentDefinition> {
                 seed_from_home: None,
             }],
             skills_mount: Some(".cursor/skills".into()),
+            repo_skill_discovery: Some(strings(&[
+                ".cursor/skills",
+                ".claude/skills",
+                ".agents/skills",
+            ])),
             credential_source: CredentialSource::None,
             // CURSOR_API_KEY only when the user names it with env()/a secret.
             auth_env: Vec::new(),
@@ -431,6 +451,12 @@ pub fn first_party(name: &str) -> Option<AgentDefinition> {
             },
             settings_mount: SettingsMount::Direct(".copilot".into()),
             skills_mount: Some(".copilot/skills".into()),
+            repo_skill_discovery: Some(strings(&[
+                ".github/skills",
+                ".claude/skills",
+                ".agents/skills",
+                ".copilot/skills",
+            ])),
             ping_argv: Some(strings(&["copilot", "-p"])),
             sandbox_auth_env_vars: strings(&["COPILOT_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN"]),
             ..base("copilot", "GitHub Copilot CLI")
@@ -464,6 +490,12 @@ pub fn first_party(name: &str) -> Option<AgentDefinition> {
             system_prompt_flag: Some("--system".into()),
             settings_mount: SettingsMount::Direct(".cline/data".into()),
             skills_mount: Some(".cline/skills".into()),
+            repo_skill_discovery: Some(strings(&[
+                ".cline/skills",
+                ".clinerules/skills",
+                ".claude/skills",
+                ".agents/skills",
+            ])),
             ping_argv: Some(strings(&["cline", "--json"])),
             ..base("cline", "Cline")
         },
@@ -489,6 +521,11 @@ pub fn first_party(name: &str) -> Option<AgentDefinition> {
             },
             settings_mount: SettingsMount::Antigravity,
             skills_mount: Some(".gemini/antigravity-cli/skills".into()),
+            repo_skill_discovery: Some(strings(&[
+                ".agent/skills",
+                ".agents/skills",
+                ".gemini/skills",
+            ])),
             credential_source: CredentialSource::AntigravityKeychainFile,
             ping_argv: Some(strings(&["agy", "--print"])),
             ..base("antigravity", "Antigravity")

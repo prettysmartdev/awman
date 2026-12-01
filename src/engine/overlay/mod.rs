@@ -168,6 +168,8 @@ pub struct OverlayEngine {
     /// sanitized `~/.claude.json` and copied `~/.claude/` contents from
     /// leaking to `/tmp` after process exit.
     sanitized: std::sync::Mutex<Vec<tempfile::TempDir>>,
+    skill_carriers:
+        std::sync::Mutex<HashMap<PathBuf, crate::engine::container::options::MountGuard>>,
 }
 
 impl std::fmt::Debug for OverlayEngine {
@@ -455,6 +457,7 @@ impl OverlayEngine {
             secret_files_provider: default_secret_files_provider(env),
             credential_provider,
             sanitized: std::sync::Mutex::new(Vec::new()),
+            skill_carriers: std::sync::Mutex::new(HashMap::new()),
         })
     }
 
@@ -467,6 +470,7 @@ impl OverlayEngine {
             secret_files_provider: default_secret_files_provider(env),
             credential_provider,
             sanitized: std::sync::Mutex::new(Vec::new()),
+            skill_carriers: std::sync::Mutex::new(HashMap::new()),
         }
     }
 
@@ -552,6 +556,7 @@ impl OverlayEngine {
             .map_err(|e| EngineError::Config(format!("lease mount scope: {e}")))?;
         let mut by_key: HashMap<String, OverlaySpec> = HashMap::new();
         let mut staged_credentials = Vec::new();
+        let mut settings_keys = std::collections::HashSet::new();
         let project_context_home = ProjectContextHome::resolve(session)?;
 
         // 1. The typed ssh() grant takes the canonical SSH destination when
@@ -662,13 +667,51 @@ impl OverlayEngine {
             staged_credentials.extend(staged);
             for spec in agent_overlays {
                 let key = OverlayPathResolver::conflict_key(&spec.host_path);
+                settings_keys.insert(key.clone());
                 insert_or_merge(&mut by_key, key, spec);
             }
         }
 
-        // 3. Skills overlay (mount ~/.awman/skills/ read-only into agent's native path).
-        if request.include_all_skills || !request.named_skills.is_empty() {
-            if let Some(agent) = &request.agent {
+        // 3. Skills. A named project delivers its one selected setup source
+        // (globals only on request); a Default session mounts the requested
+        // global skills.
+        if let Some(agent) = &request.agent {
+            if session.project_membership().is_some() {
+                let pin = session.project().ok_or_else(|| {
+                    EngineError::Config("project skills require an admitted setup root".into())
+                })?;
+                let dirs = crate::data::fs::skill_dirs::SkillDirs::from_setup_root(
+                    session.env(),
+                    &pin.setup_root,
+                )
+                .map_err(EngineError::Data)?;
+                if let Some(native) = definition
+                    .as_ref()
+                    .and_then(|def| def.skills_mount.as_deref())
+                {
+                    dirs.check_native_repo_sources(
+                        pin.bindings
+                            .iter()
+                            .map(|binding| binding.host_root.as_path()),
+                        Path::new(native),
+                    )
+                    .map_err(EngineError::Data)?;
+                }
+                for spec in self.resolved_skill_overlays(
+                    &dirs,
+                    definition.as_deref(),
+                    agent,
+                    request.include_all_skills,
+                    &request.named_skills,
+                    &request.container_home,
+                    session.git_root(),
+                )? {
+                    self.separate_skill_settings_mount(&mut by_key, &settings_keys, &spec)?;
+                    skills::validate_skill_mount(&by_key, &spec)?;
+                    let key = OverlayPathResolver::conflict_key(&spec.host_path);
+                    insert_or_merge(&mut by_key, key, spec);
+                }
+            } else {
                 for spec in self.skill_overlays_for_with_env(
                     session.env(),
                     definition.as_deref(),

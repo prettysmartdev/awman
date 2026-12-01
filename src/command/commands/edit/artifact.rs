@@ -16,11 +16,14 @@ use std::path::PathBuf;
 
 use super::*;
 use crate::command::commands::launch_policy::agent_session::{
-    resolve_agent, resolve_credentials, run_agent_session, AgentSessionError, AgentSessionRequest,
+    run_agent_session, AgentSessionError, AgentSessionRequest,
 };
 use crate::command::commands::launch_policy::LaunchPolicy;
 use crate::command::commands::prompt_templates::edit::{
     render_edit_prompt, EditLocation, EditPromptRequest, EditSubject,
+};
+use crate::command::project::authoring::{
+    authoring_setup_root, prepare_authoring, AuthoringRequest, PreparedAuthoring,
 };
 use crate::command::work_item::edit::{
     reject_explicit_read_only_repo_context, require_writable_repo_context,
@@ -33,10 +36,14 @@ use crate::data::fs::edit_target::{
 use crate::data::WorkflowFormat;
 
 /// Run `edit workflow|skill|agent` for one resolved kind.
+///
+/// `prepared` is the launch `new` admitted before writing its seed; `edit`
+/// passes `None` and is admitted here, before anything is staged.
 pub(crate) async fn run(
     command: &EditCommand,
     kind: ArtifactKind,
     flags: EditArtifactFlags,
+    prepared: Option<PreparedAuthoring>,
     frontend: &mut dyn AgentLaunchFrontend,
 ) -> Result<EditOutcome, CommandError> {
     let edit_kind = edit_kind(kind);
@@ -49,6 +56,9 @@ pub(crate) async fn run(
     let engines = command.engines();
     let session = command.session();
     let common = &flags.common;
+    // A named project authors its pinned setup root, never a bound sibling.
+    let setup_root = authoring_setup_root(session);
+    let project_setup = session.project().map(|_| &setup_root);
 
     // 1. Resolve the typed target. Lookup only; nothing is created.
     let target = resolve_artifact_target(&ArtifactRequest {
@@ -59,6 +69,7 @@ pub(crate) async fn run(
         git_root: session.git_root(),
         definition_root: session.definition_root(),
         cwd: session.working_dir(),
+        setup_root: project_setup,
     })
     .map_err(|e| {
         let text = e.to_string();
@@ -106,9 +117,42 @@ pub(crate) async fn run(
     }
     require_repository_mount(session, frontend, label, &format!("a {}", kind.as_str()))?;
 
-    // 3. Agent and credentials, once, before staging (design §4.7).
-    let agent = resolve_agent(session, &common.agent, label, frontend)?;
-    let credentials = resolve_credentials(engines, session, &agent, label, frontend)?;
+    let mut collected = session
+        .effective_config()
+        .collected_overlays(cli_overlays, None, None)?;
+    let overlay_guest_paths: Vec<PathBuf> = collected
+        .directories
+        .iter()
+        .map(|d| PathBuf::from(&d.container))
+        .collect();
+
+    // 3. Agent, project admission and credentials, once, before staging
+    //    (design §4.7; WI 0118: a named project is admitted here).
+    let prepared = match prepared {
+        Some(prepared) => {
+            if let Some(project) = &prepared.project {
+                project.check_layout(&overlay_guest_paths)?;
+            }
+            prepared
+        }
+        None => prepare_authoring(
+            engines,
+            session,
+            AuthoringRequest {
+                label,
+                agent: &common.agent,
+                other_guest_paths: overlay_guest_paths,
+            },
+            frontend,
+        )?,
+    };
+    if let (Some(project), true) = (&prepared.project, target.edits_in_place()) {
+        project
+            .require_in_setup(&target.root)
+            .inspect_err(|e| error(frontend, label, &e.to_string()))?;
+    }
+    let workspace_access = prepared.workspace_access();
+    let agent = prepared.agent.clone();
     frontend.write_message(UserMessage {
         level: MessageLevel::Info,
         text: format!(
@@ -120,9 +164,16 @@ pub(crate) async fn run(
         ),
     });
 
-    let mut collected = session
-        .effective_config()
-        .collected_overlays(cli_overlays, None, None)?;
+    // In a named project the in-place bundle is opened at its admitted guest
+    // path (`/awman/project/...` or `/workspace/repos/<primary>/...`).
+    let in_place_guest = match (&prepared.project, target.edits_in_place()) {
+        (Some(project), true) => Some(
+            project
+                .guest_path(&target.root)
+                .inspect_err(|e| error(frontend, label, &e.to_string()))?,
+        ),
+        _ => None,
+    };
 
     // 4. Staged only: a private copy under the writable repo context.
     let stage = if target.edits_in_place() {
@@ -152,23 +203,37 @@ pub(crate) async fn run(
     };
 
     // 5. Context overlays, target, prompt and run options.
-    let resolved = LaunchPolicy::for_session(session)
-        .with_git(&engines.git_engine)
-        .resolve_context_overlays(
-            &collected.context_overlays,
-            &agent,
-            None,
-            None,
-            &mut *frontend,
-        );
+    let policy = LaunchPolicy::for_session(session).with_git(&engines.git_engine);
+    let policy = match workspace_access {
+        Some(access) => policy.with_workspace_access(access),
+        None => policy,
+    };
+    let resolved = policy.resolve_context_overlays(
+        &collected.context_overlays,
+        &agent,
+        None,
+        None,
+        &mut *frontend,
+    );
     let (context_overlays, system_prompt) = match resolved {
         Ok(v) => v,
         Err(e) => return Err(discard(stage, frontend, label, e)),
     };
-    let edit_target = build_edit_target(edit_kind, &target, stage.as_ref());
+    let edit_target = build_edit_target(
+        edit_kind,
+        &target,
+        stage.as_ref(),
+        in_place_guest.as_deref(),
+    );
     let prompt = render_prompt(&target, &edit_target, common, command.creating);
 
     let mut run_opts = run_options(common);
+    prepared.apply(&mut run_opts);
+    let PreparedAuthoring {
+        credentials,
+        project: _admission,
+        ..
+    } = prepared;
     run_opts.command_secrets = engines.command_secrets();
     run_opts.initial_prompt = Some(prompt);
     run_opts.context_overlays = context_overlays;
@@ -271,11 +336,18 @@ fn build_edit_target(
     kind: EditKind,
     target: &ArtifactTarget,
     stage: Option<&EditStage>,
+    in_place_guest: Option<&str>,
 ) -> EditTarget {
+    let in_place = |rel: &str| -> String {
+        match in_place_guest {
+            Some(base) => guest_join(base, rel),
+            None => workspace_path(target, rel),
+        }
+    };
     let container_path = |rel: &str| -> String {
         match stage {
             Some(stage) => stage.container_path(rel),
-            None => workspace_path(target, rel),
+            None => in_place(rel),
         }
     };
     let files = target
@@ -289,7 +361,7 @@ fn build_edit_target(
         .collect();
     let bundle_dir = target.directory_bundle.then(|| match stage {
         Some(stage) => stage.paths().container_dir.clone(),
-        None => workspace_path(target, ""),
+        None => in_place(""),
     });
     EditTarget {
         kind,
@@ -303,6 +375,15 @@ fn build_edit_target(
         },
         files,
         bundle_dir,
+    }
+}
+
+/// `<base>/<rel>`, or `base` itself for an empty `rel`.
+fn guest_join(base: &str, rel: &str) -> String {
+    if rel.is_empty() {
+        base.trim_end_matches('/').to_string()
+    } else {
+        format!("{}/{rel}", base.trim_end_matches('/'))
     }
 }
 
@@ -546,7 +627,7 @@ mod tests {
             ArtifactScope::Repo,
             Some(".claude/skills/x"),
         );
-        let edit = build_edit_target(EditKind::Skill, &t, None);
+        let edit = build_edit_target(EditKind::Skill, &t, None, None);
         assert_eq!(edit.persistence, EditPersistence::InPlace);
         assert_eq!(edit.scope, EditScope::Repo);
         assert_eq!(
@@ -562,9 +643,36 @@ mod tests {
     }
 
     #[test]
+    fn project_in_place_targets_use_the_admitted_guest_path() {
+        let t = target(
+            ArtifactKind::Skill,
+            ArtifactScope::Repo,
+            Some(".awman/skills/x"),
+        );
+        let edit = build_edit_target(
+            EditKind::Skill,
+            &t,
+            None,
+            Some("/awman/project/.awman/skills/x"),
+        );
+        assert_eq!(
+            edit.files[0].container_path,
+            "/awman/project/.awman/skills/x/SKILL.md"
+        );
+        assert_eq!(
+            edit.bundle_dir.as_deref(),
+            Some("/awman/project/.awman/skills/x")
+        );
+        assert!(!edit
+            .files
+            .iter()
+            .any(|f| f.container_path.starts_with("/workspace/")));
+    }
+
+    #[test]
     fn repo_root_workspace_rel_has_no_double_slash() {
         let t = target(ArtifactKind::Workflow, ArtifactScope::Repo, Some(""));
-        let edit = build_edit_target(EditKind::Workflow, &t, None);
+        let edit = build_edit_target(EditKind::Workflow, &t, None, None);
         assert_eq!(edit.files[0].container_path, "/workspace/release.yaml");
         assert_eq!(edit.bundle_dir, None);
     }
@@ -576,14 +684,14 @@ mod tests {
             ArtifactScope::Repo,
             Some("aspec/workflows"),
         );
-        let edit = build_edit_target(EditKind::Workflow, &t, None);
+        let edit = build_edit_target(EditKind::Workflow, &t, None, None);
         let prompt = render_prompt(&t, &edit, &flags(), false);
         assert!(prompt.contains("/workspace/aspec/workflows/release.yaml"));
         assert!(prompt.contains("YAML"));
         assert!(prompt.contains("rename step {path}"));
 
         let a = target(ArtifactKind::Agent, ArtifactScope::Global, Some("x"));
-        let edit = build_edit_target(EditKind::Agent, &a, None);
+        let edit = build_edit_target(EditKind::Agent, &a, None, None);
         assert_eq!(edit.scope, EditScope::Global);
         let prompt = render_prompt(&a, &edit, &flags(), false);
         assert!(prompt.contains("/workspace/x/Dockerfile.bot"));

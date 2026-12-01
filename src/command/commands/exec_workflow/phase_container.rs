@@ -26,6 +26,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use super::SharedWorkflowFrontend;
+use crate::command::project::worktree_guard::LaunchMarker;
 use crate::engine::agent_runtime::background::{AgentExec, ExecOutput};
 use crate::engine::agent_runtime::execution::AgentInstance;
 use crate::engine::container::options::OverlaySpec;
@@ -67,11 +68,17 @@ impl PhaseProject<'_> {
         };
         let cwd = match self.repos.get(index).cloned().flatten() {
             None => self.plan.primary_cwd().to_path_buf(),
-            Some(slug) => self.plan.cwd_for_slug(&slug).ok_or_else(|| {
-                EngineError::Config(format!(
-                    "setup/teardown step selects unknown project repository '{slug}'"
-                ))
-            })?,
+            Some(slug) => self
+                .plan
+                .repos()
+                .iter()
+                .find(|r| r.slug.as_str().eq_ignore_ascii_case(&slug))
+                .map(|r| r.guest_path.clone())
+                .ok_or_else(|| {
+                    EngineError::Config(format!(
+                        "setup/teardown step selects unknown project repository '{slug}'"
+                    ))
+                })?,
         };
         let view = crate::data::project::ProjectLaunchView::new(
             Arc::clone(self.plan),
@@ -110,6 +117,8 @@ pub(crate) struct PhaseContainerFactory<'a> {
     pub transport: Option<&'a Arc<crate::engine::git::remote_push::RemotePushGit>>,
     /// Named projects: mount the invocation plan instead of `workdir`.
     pub project: Option<PhaseProject<'a>>,
+    /// Set once a container of this run owns the checkouts.
+    pub launched: &'a LaunchMarker,
 }
 impl PhaseContainerFactory<'_> {
     pub fn build(
@@ -144,7 +153,8 @@ impl PhaseContainerFactory<'_> {
                             builtin_launch: launch,
                         },
                     )
-                    .with_project(view.clone()),
+                    .with_project(view.clone())
+                    .with_launch_marker(self.launched.clone()),
                 )
             } else {
                 let name = self
@@ -173,6 +183,7 @@ impl PhaseContainerFactory<'_> {
                         },
                     )?,
                 };
+                self.launched.mark();
                 if let Some(seed) = self.git_cache_seed {
                     background.seed_git_credentials(seed)?;
                 }
@@ -237,6 +248,7 @@ pub(crate) struct InteractivePhaseContainer {
     /// The named-project view; when set `workspace.workdir` is its guest cwd.
     project: Option<crate::data::project::ProjectLaunchView>,
     failure_transcript: std::sync::Mutex<Option<PathBuf>>,
+    launched: LaunchMarker,
 }
 
 impl InteractivePhaseContainer {
@@ -255,7 +267,14 @@ impl InteractivePhaseContainer {
             workspace,
             project: None,
             failure_transcript: Default::default(),
+            launched: Default::default(),
         }
+    }
+
+    /// Mark `launched` once this step's container has started.
+    pub(crate) fn with_launch_marker(mut self, launched: LaunchMarker) -> Self {
+        self.launched = launched;
+        self
     }
 
     /// Mount the invocation's project plan instead of the single workspace.
@@ -322,6 +341,7 @@ impl InteractivePhaseContainer {
                     return Err(e);
                 }
             };
+        self.launched.mark();
         let transcript = execution.output_tail();
 
         let exit = tokio::runtime::Handle::current().block_on(execution.wait());

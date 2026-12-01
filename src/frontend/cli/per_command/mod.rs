@@ -24,6 +24,8 @@ mod daemon;
 mod exec_prompt;
 mod exec_workflow;
 mod init;
+// WI 0118: project management rendering.
+mod project;
 pub(crate) mod ready;
 pub(crate) mod ready_source_prompt;
 pub(crate) mod relay;

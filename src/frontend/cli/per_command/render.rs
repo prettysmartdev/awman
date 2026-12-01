@@ -48,6 +48,7 @@ pub fn render(outcome: &CommandOutcome, json: bool) -> Option<String> {
         CommandOutcome::Init(o) => render_init(o),
         CommandOutcome::ProjectSetup(o) if json => Some(to_json(o)),
         CommandOutcome::ProjectSetup(o) => Some(render_project_setup(o)),
+        CommandOutcome::ProjectManage(o) => super::project::render_project_manage(o, json),
         CommandOutcome::Ready(o) => render_ready(o),
         CommandOutcome::ExecPrompt(o) => render_exec_prompt(o),
         CommandOutcome::ExecWorkflow(o) if json => {

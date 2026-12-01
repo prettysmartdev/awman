@@ -815,12 +815,38 @@ pub enum ProjectRequest {
     Reorder {
         order: Vec<crate::data::project::ProjectId>,
     },
+    /// WI 0118: what the project editor shows before any change.
+    EditorOpen {
+        project_id: crate::data::project::ProjectId,
+    },
+    /// WI 0118: validate one whole candidate; writes nothing.
+    EditorPreview {
+        project_id: crate::data::project::ProjectId,
+        candidate: crate::data::project::ProjectEditorCandidate,
+    },
+    /// WI 0118: commit one whole candidate against its opening revision, or
+    /// nothing.
+    EditorSave {
+        project_id: crate::data::project::ProjectId,
+        candidate: crate::data::project::ProjectEditorCandidate,
+    },
+    /// WI 0118: the binding diff a local owner reviews before `Approve`.
+    ApprovalReview {
+        project_id: crate::data::project::ProjectId,
+    },
 }
 impl ProjectRequest {
     /// Whether the request changes projects or instance state. Observers
     /// (every secondary frontend) may send only non-mutating requests.
     pub fn is_mutation(&self) -> bool {
-        !matches!(self, Self::List | Self::Validate { .. })
+        !matches!(
+            self,
+            Self::List
+                | Self::Validate { .. }
+                | Self::EditorOpen { .. }
+                | Self::EditorPreview { .. }
+                | Self::ApprovalReview { .. }
+        )
     }
     pub fn name(&self) -> &'static str {
         match self {
@@ -833,7 +859,25 @@ impl ProjectRequest {
             Self::Select { .. } => "select",
             Self::Close { .. } => "close",
             Self::Reorder { .. } => "reorder",
+            Self::EditorOpen { .. } => "editor_open",
+            Self::EditorPreview { .. } => "editor_preview",
+            Self::EditorSave { .. } => "editor_save",
+            Self::ApprovalReview { .. } => "approval_review",
         }
+    }
+    /// Whether only the local owner may send this request at all. An API
+    /// key is refused before Layer 2 runs; a browser is refused by Layer 2
+    /// where the contract reserves the action for the owner.
+    pub fn refused_for_api_keys(&self) -> bool {
+        matches!(
+            self,
+            Self::Create { .. }
+                | Self::Edit { .. }
+                | Self::Approve { .. }
+                | Self::Delete { .. }
+                | Self::EditorSave { .. }
+                | Self::ApprovalReview { .. }
+        )
     }
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -857,6 +901,23 @@ pub enum ProjectResponse {
         focus_tab: Option<TabId>,
     },
     Done,
+    /// WI 0118: `EditorOpen`.
+    Editor {
+        baseline: Box<crate::data::project::ProjectEditorBaseline>,
+    },
+    /// WI 0118: `EditorPreview`.
+    EditorPreview {
+        preview: crate::data::project::ProjectEditorPreview,
+    },
+    /// WI 0118: `EditorSave`. A correctable refusal is a result, not an
+    /// error, so the frontend keeps its draft.
+    EditorSave {
+        result: crate::data::project::ProjectBatchSave,
+    },
+    /// WI 0118: `ApprovalReview`.
+    ApprovalReview {
+        review: Box<crate::data::project::ProjectBindingDiff>,
+    },
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]

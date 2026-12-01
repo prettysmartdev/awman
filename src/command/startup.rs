@@ -103,6 +103,22 @@ impl Startup {
         let notices = detected.take_notices();
         let engines = Engines::from_detected_with_config(detected, &session, &process_config)
             .context("failed to construct engines")?;
+        // Crash recovery runs before the frontend can mutate project state.
+        // Unsupported/unreachable runtime inspection leaves markers intact.
+        if let Ok(projects) = crate::data::project::ProjectStore::from_env(session.env()) {
+            if let Ok(reconciler) = crate::command::project::lease_reconcile::LeaseReconciler::new(
+                session.env(),
+                engines.runtime.clone(),
+            ) {
+                for project in projects.discover().projects {
+                    let _ =
+                        crate::command::project::lease_reconcile::ProjectUseReconciler::reconcile(
+                            &reconciler,
+                            project.metadata.id,
+                        );
+                }
+            }
+        }
         engines.inherit_process_settings(&mut session)?;
         engines.validate_process_config(&session.effective_config())?;
 

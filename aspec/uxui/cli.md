@@ -248,7 +248,10 @@ host explicitly.
 Created worktrees live under `~/.awman/worktrees/<repo-key>/` as `br-<branch>`
 (with a hash suffix when the branch name had to be sanitised) or `pr-<N>`.
 They are retained: the commands report `Worktree kept at <path> (<branch>).`
-on exit and never merge, delete or prune.
+on exit and never merge, delete or prune. In a named project, a launch that fails
+or is cancelled before a container starts removes the clean, unused worktrees it
+created (the selected primary worktree included) and names every worktree it kept
+or could not remove. Default-project sessions are unchanged.
 Agent, trust, config and overlays resolve from the invoking checkout, not the
 worktree.
 
@@ -527,6 +530,45 @@ unsupported-attachment error; named sessions are never relabeled Default.
   unapproved or missing project is listed as unavailable with its reason,
   its sessions cannot start new launches until it is repaired, and it is
   never treated as Default.
+- **Managing projects (WI 0118).** `project create|list|show|edit|approve|delete` are owner-local
+  commands over the same typed operations the TUI and browser use. They are not offered through
+  the API or a relay. `show` prints repositories, mount scopes, primary, setup source and status,
+  and for a project that needs approval the binding review (or `previous binding details
+  unavailable` plus every current binding for a legacy approval). `approve` prints that review and
+  commits only on explicit confirmation. `delete` names the project-owned folder it removes and
+  states that repositories remain. Mutations name the revision they started from; a stale revision
+  changes nothing. `project.*` metadata stays out of `config set`; `config --project` shows each
+  ordinary value with its effective value and provenance and writes only the project file.
+- **`--project <name|id>` (WI 0118).** `chat`, `exec prompt`, `exec workflow`, `ready` and `init`
+  accept one shared selector that runs the command in that named project. It is a local-owner
+  flag: browsers, API keys and relays cannot use it. The command pins and authorizes the project
+  like a project tab does. An unknown, ambiguous, unapproved or unavailable selector is an error;
+  nothing falls back to Default. Without the flag every command behaves as before.
+- **TUI project editor (WI 0118).** While the strip is in selection mode and a **named** project
+  is highlighted, Ctrl-E opens a centered overview for that highlighted project and Ctrl-D opens
+  a confirm/cancel deletion dialog for it. Neither switches projects. On Default and on `+ New
+  Project` both keys do nothing and leave the selection unchanged. These keys are captured in
+  selection mode before tab or terminal handling; outside selection Ctrl-D keeps its next-tab
+  meaning. `Ctrl-E Edit` and `Ctrl-D Delete` appear in the status strip directly above the command
+  box, next to the existing selection hints, only while a named project is highlighted in
+  selection mode and only for an action the Layer 2 action projection reports as available.
+  The overview lists selectable sections: project details (name, repositories and mount scopes,
+  primary, setup source) and ordinary project configuration (effective value and provenance). A
+  section opens its own detail/edit screen; returning keeps its changes in one draft. A final
+  review shows every pending metadata and config change, validation issues and affected bindings
+  from the Layer 2 preview, and one Save commits the whole candidate. Esc backs out one screen;
+  leaving with unsaved changes asks whether to discard or keep editing. On a stale revision or a
+  validation failure the whole draft is kept, the precise errors are shown and the baseline is
+  refreshed before a retry. An unavailable project's row has the same entry for repair: it shows
+  the approval review, and a project that needs approval stays read-only until explicit approval
+  succeeds. The dialogs use the existing centered-dialog, focus and narrow-terminal patterns and
+  never interrupt background tabs.
+- **Browser project editor (WI 0118).** The browser shows project details and offers the metadata
+  edits its launch-context authority permits, through the same candidate/preview/save operation,
+  with one clear primary Save, field-level errors, focus restoration, screen-reader status text
+  and layouts that work from desktop to narrow screens (WI 0160 shell and design tokens).
+  Approval, deletion and project-config changes are owner-only: the browser shows owner-shell
+  guidance from the action projection and exposes no control or request for them.
 - **Read-only observers** see project state and cannot create, edit,
   approve, delete or select projects or open tabs.
 

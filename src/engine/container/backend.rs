@@ -35,6 +35,19 @@ pub(super) struct ProbeRequest<'a> {
 /// What every container backend must support. The concrete type is hidden
 /// behind `Arc<dyn ContainerBackend>` and never escapes this module.
 pub(super) trait ContainerBackend: Send + Sync {
+    /// Search all runtime resources, including stopped containers, by the
+    /// exact project and invocation labels.
+    fn project_resources_present(
+        &self,
+        _project_id: crate::data::project::ProjectId,
+    ) -> Result<bool, EngineError> {
+        Err(EngineError::NotImplemented("project resource inspection"))
+    }
+    fn project_runtime_endpoint(&self) -> Result<String, EngineError> {
+        Err(EngineError::NotImplemented(
+            "project runtime endpoint identity",
+        ))
+    }
     fn inspect_image(
         &self,
         tag: &str,

@@ -169,6 +169,12 @@ pub struct ArtifactRequest<'a> {
     pub definition_root: &'a Path,
     /// Base for relative path references (the invocation directory).
     pub cwd: &'a Path,
+    /// A named project's pinned setup root. When it is project-owned, it
+    /// replaces `git_root` as the one repository-scope location: workflows,
+    /// skills and agents live in its `.awman/`, and no bound repository
+    /// (primary or sibling) is searched or editable. `None` (Default
+    /// sessions) and a primary-repository setup keep the checkout rules.
+    pub setup_root: Option<&'a crate::data::project::SetupRoot>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -348,7 +354,13 @@ impl Located {
 
 struct Ctx<'a> {
     req: &'a ArtifactRequest<'a>,
+    /// Canonical repository-scope root: the checkout, or a project-owned
+    /// setup folder (see [`ArtifactRequest::setup_root`]).
     git_root: PathBuf,
+    /// `git_root` is a project-owned setup folder.
+    project_owned: bool,
+    /// Where repository-scope agent definitions live (`<root>/.awman/agents`).
+    definition_root: PathBuf,
     workflows: WorkflowDirs,
     skills: SkillDirs,
     agents: AgentDirs,
@@ -356,15 +368,31 @@ struct Ctx<'a> {
 
 impl<'a> Ctx<'a> {
     fn new(req: &'a ArtifactRequest<'a>) -> Result<Self, EditTargetError> {
-        let git_root =
-            std::fs::canonicalize(req.git_root).map_err(|e| DataError::io(req.git_root, e))?;
+        let project_owned = req.setup_root.is_some_and(|root| root.is_project_owned());
+        let (repo_root, definition_root) = match req.setup_root {
+            Some(root) if project_owned => (root.path(), root.path()),
+            _ => (req.git_root, req.definition_root),
+        };
+        let git_root = std::fs::canonicalize(repo_root).map_err(|e| DataError::io(repo_root, e))?;
         Ok(Self {
             req,
+            project_owned,
+            definition_root: definition_root.to_path_buf(),
             workflows: WorkflowDirs::from_env(req.env, Some(git_root.clone()))?,
             skills: SkillDirs::from_env(req.env, Some(git_root.clone()))?,
-            agents: AgentDirs::from_env(req.env, Some(req.definition_root.to_path_buf()))?,
+            agents: AgentDirs::from_env(req.env, Some(definition_root.to_path_buf()))?,
             git_root,
         })
+    }
+
+    /// `<setup>/.awman/skills` for a project-owned setup, else the
+    /// checkout's `.claude/skills`.
+    fn repo_skills_dir(&self) -> PathBuf {
+        if self.project_owned {
+            self.git_root.join(".awman").join("skills")
+        } else {
+            SkillDirs::repo_dir_for(&self.git_root)
+        }
     }
 
     fn kind(&self) -> ArtifactKind {
@@ -379,19 +407,34 @@ impl<'a> Ctx<'a> {
             lexical,
             scope: RootScope::Global,
         };
+        // A project-owned setup folder also holds trusted metadata, config
+        // and Dockerfiles: only its managed artifact directory is editable.
+        let managed = |dir: PathBuf| AllowedRoot {
+            guards: vec![self.git_root.join(".awman"), dir.clone()],
+            lexical: dir,
+            scope: RootScope::Repo,
+        };
         let repo = AllowedRoot {
             lexical: self.git_root.clone(),
             scope: RootScope::Repo,
             guards: Vec::new(),
         };
         match self.kind() {
+            ArtifactKind::Workflow if self.project_owned => vec![
+                global(self.workflows.global_dir()),
+                managed(WorkflowDirs::repo_dir_for(&self.git_root)),
+            ],
+            ArtifactKind::Skill if self.project_owned => vec![
+                global(self.skills.global_dir()),
+                managed(self.repo_skills_dir()),
+            ],
             ArtifactKind::Workflow => vec![global(self.workflows.global_dir()), repo],
             ArtifactKind::Skill => vec![global(self.skills.global_dir()), repo],
             ArtifactKind::Agent => {
                 let mut roots = vec![global(self.agents.global_dir())];
                 if let Some(dir) = self.agents.repo_dir() {
                     roots.push(AllowedRoot {
-                        guards: vec![self.req.definition_root.join(".awman"), dir.clone()],
+                        guards: vec![self.definition_root.join(".awman"), dir.clone()],
                         lexical: dir,
                         scope: RootScope::Repo,
                     });
@@ -575,6 +618,8 @@ impl<'a> Ctx<'a> {
     fn workflow_dirs(&self, global: bool) -> Vec<PathBuf> {
         if global {
             vec![self.workflows.global_dir()]
+        } else if self.project_owned {
+            vec![WorkflowDirs::repo_dir_for(&self.git_root)]
         } else {
             vec![
                 self.git_root.join(REPO_ASPEC_WORKFLOWS_DIR),
@@ -628,7 +673,7 @@ impl<'a> Ctx<'a> {
         if !safe_segment(name) {
             return Err(invalid(self.kind(), name, "not a valid skill name"));
         }
-        let repo = SkillDirs::repo_dir_for(&self.git_root).join(name);
+        let repo = self.repo_skills_dir().join(name);
         let global = self.skills.global_dir().join(name);
         let is_skill = |dir: &Path| dir.join(SKILL_FILE).exists();
         if !self.req.global {

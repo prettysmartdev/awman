@@ -462,6 +462,7 @@ impl ProjectSetupCommand {
             Some(scope) => crate::command::commands::chat::project_launch::leases(
                 &self.session,
                 Some(&scope.plan),
+                self.engines.runtime.as_ref(),
             )?,
             None => Vec::new(),
         };

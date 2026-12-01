@@ -11,9 +11,10 @@ Custom agents still run only inside containers. Nothing about a definition lets 
 | Scope | Location | Applies to |
 |-------|----------|------------|
 | Repo | `<repo>/.awman/agents/<name>.toml` | This repository only |
+| Project-owned setup | `<project>/.awman/agents/<name>.toml` | Sessions using this project's project-owned setup |
 | Global | `~/.awman/agents/<name>.toml` | Every repository |
 
-The file name (without `.toml`) is the agent name. Names must match `^[a-z0-9][a-z0-9_-]{0,63}$` and cannot be one of the built-in agent names. If the same name exists in both places, the **repo definition wins**.
+The file name (without `.toml`) is the agent name. Names must match `^[a-z0-9][a-z0-9_-]{0,63}$` and cannot be one of the built-in agent names. A named project's selected setup source supplies its definitions: project-owned setup uses the project folder, while primary-repository setup uses the selected primary repository. A project session does not search sibling repositories. In Default sessions, if a name exists in both repo and global scope, the **repo definition wins**.
 
 Referenced Dockerfiles (see [Escape-hatch Dockerfile](#escape-hatch-dockerfile)) live next to the TOML file.
 
@@ -38,6 +39,15 @@ A container-capable runtime and repository are required. `--prompt` supplies
 the summary for headless use; `--json` implies headless mode. `--yolo` launches
 the authoring agent in its configured most-permissive mode.
 
+You can run `awman new agent` or `awman edit agent` from a project tab. Without
+`--global`, the definition and companion Dockerfile are authored in that tab's
+selected setup source: the project setup tree with project-owned setup, or the
+primary repository setup tree with primary-repository setup. Global targets
+keep their global scope. Project authoring requires a writable project
+session; a read-only run is refused before a draft or starter file is
+created. The resulting definition still needs review and approval with
+`awman ready --agent <name>` before use.
+
 The resulting definition is validated but is never built, run or approved by
 creation. Review it with `awman ready --agent <name>` before using it. Global
 files are authored through a private staged copy, without mounting your home.
@@ -51,7 +61,7 @@ awman new skill --pull builtin
 awman chat --overlay "skill(awman/create-custom-agent)"
 ```
 
-Then ask the agent, for example: *"Add support for the pi coding agent to awman."* The agent writes `.awman/agents/<name>.toml` (and a Dockerfile if one is needed) inside the container; it cannot run `awman` or touch your `~/.awman`. When it finishes, review the file, then run `awman ready --agent <name>` on your host to approve it and build the image. See [Overlays](08-overlays.md#skillname) for how `skill(awman/...)` resolves.
+Then ask the agent, for example: *"Add support for the pi coding agent to awman."* In a Default tab, the agent writes `.awman/agents/<name>.toml` (and a Dockerfile if one is needed) inside the container; from a named project tab it writes into that project's selected setup source. It cannot run `awman` or touch your `~/.awman`. When it finishes, review the file, then run `awman ready --agent <name>` in the matching setup context to approve it and build the image. See [Overlays](08-overlays.md#skillname) for how `skill(awman/...)` resolves.
 
 ---
 

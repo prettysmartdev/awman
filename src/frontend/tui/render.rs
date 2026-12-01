@@ -21,6 +21,7 @@ use crate::frontend::tui::workflow_view;
 mod command_box;
 mod dialog;
 mod execution_window;
+mod project_editor;
 mod projects;
 mod sidebar;
 mod squad;
@@ -63,7 +64,7 @@ pub fn render_frame(app: &mut App, frame: &mut Frame) {
     }
     if app.project_empty() {
         projects::render_empty(app, content_area, frame);
-        projects::render_modal(app, content_area, frame);
+        projects::render_modal(app, area, frame);
         if let Some(dialog) = &app.active_dialog {
             dialog::render_dialog(dialog, content_area, frame);
         }

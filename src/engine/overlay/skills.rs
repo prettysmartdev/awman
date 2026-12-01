@@ -1,4 +1,7 @@
-//! Mounting the global skills library into a container.
+//! Skill delivery. A Default session mounts each requested global skill from
+//! its own host directory; a named project receives one resolved set (its
+//! selected setup source plus requested globals) in a private carrier mounted
+//! over the agent's native skills directory.
 //!
 //! Split out of `engine/overlay/mod.rs` by WI 0114 F-51. A child module of
 //! `overlay`, so it reaches `OverlayEngine`'s private items unchanged.
@@ -138,8 +141,8 @@ impl OverlayEngine {
         )
     }
 
-    /// [`Self::skill_overlays`] for an already-resolved definition. `None`
-    /// means `agent` did not resolve: the overlay is skipped with a warning.
+    /// [`Self::skill_overlays`] for an already-resolved definition. With
+    /// `None`, skill overlays are skipped with a warning.
     pub(crate) fn skill_overlays_for(
         &self,
         definition: Option<&AgentDefinition>,
@@ -160,6 +163,10 @@ impl OverlayEngine {
         )
     }
 
+    /// Default-session delivery: one read-only mount per requested skill under
+    /// the agent's native skills directory, or the whole global skills
+    /// directory for `skill(*)`. Named projects use
+    /// [`Self::resolved_skill_overlays`] instead.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn skill_overlays_for_with_env(
         &self,
@@ -171,137 +178,189 @@ impl OverlayEngine {
         container_home_override: &Option<String>,
         git_root: &Path,
     ) -> Result<Vec<OverlaySpec>, EngineError> {
-        // Early return when no skills requested.
         if !include_all && names.is_empty() {
             return Ok(vec![]);
         }
-        let skill_dirs = crate::data::fs::skill_dirs::SkillDirs::from_env(env, None)
-            .map_err(EngineError::Data)?;
-        let host_skills_dir = skill_dirs.global_dir();
-        if !host_skills_dir.exists() {
-            tracing::debug!(
-                path = %host_skills_dir.display(),
-                "global skills directory does not exist; skipping skills overlay"
+        let Some(native) = definition.and_then(|def| def.skills_mount.as_deref()) else {
+            tracing::warn!(
+                agent = agent.as_str(),
+                "agent has no skills directory; skill overlays are skipped"
             );
             return Ok(vec![]);
-        }
-
-        let home = self.auth_resolver.home();
+        };
+        let dirs = crate::data::fs::skill_dirs::SkillDirs::from_env(env, None)
+            .map_err(EngineError::Data)?;
         let container_home = container_home_override.clone().unwrap_or_else(|| {
-            detect_container_home(home, agent.as_str(), git_root)
-                .unwrap_or_else(|| "/root".to_string())
+            detect_container_home(self.auth_resolver.home(), agent.as_str(), git_root)
+                .unwrap_or_else(|| "/root".into())
         });
-
-        // Where this agent reads skills from, per its definition.
-        let container_path = match definition {
-            Some(def) => match &def.skills_mount {
-                Some(rel) => format!("{container_home}/{rel}"),
-                None => {
-                    tracing::warn!(
-                        agent = agent.as_str(),
-                        "skills overlay is not supported for this agent; no known skills directory"
-                    );
-                    return Ok(vec![]);
-                }
-            },
-            None => {
+        let destination = PathBuf::from(format!(
+            "{}/{}",
+            container_home.trim_end_matches('/'),
+            native.trim_start_matches('/')
+        ));
+        let mount = |host_path: PathBuf, container_path: PathBuf| OverlaySpec {
+            host_path,
+            container_path,
+            permission: OverlayPermission::ReadOnly,
+        };
+        let global = dirs.global_dir();
+        if include_all {
+            if !global.is_dir() {
                 tracing::warn!(
-                    agent = agent.as_str(),
-                    "skills overlay: unknown agent, skipping"
+                    path = %global.display(),
+                    "no global skills directory; skill(*) mounts nothing"
                 );
                 return Ok(vec![]);
             }
-        };
-
-        if include_all {
-            Ok(vec![OverlaySpec {
-                host_path: OverlayPathResolver::canonicalize_lossy(&host_skills_dir),
-                container_path: PathBuf::from(container_path),
-                permission: OverlayPermission::ReadOnly,
-            }])
-        } else {
-            let mut specs = Vec::new();
-            for name in names {
-                match name.split_once('/') {
-                    // ── Single skill inside a pulled library: `library/skill` ──
-                    //
-                    // Mount only `<library>/<subdir>/<skill>` at
-                    // `{container_path}/<library>/<skill>`, preserving the
-                    // library namespace so `skill(lib)` and `skill(lib/skill)`
-                    // never collide on container path when both are requested.
-                    Some((library, skill)) => {
-                        validate_skill_reference_segment(library, name)?;
-                        validate_skill_reference_segment(skill, name)?;
-                        let library_dir = skill_dirs.library_dir(library);
-                        if !library_dir.exists() {
+            return Ok(vec![mount(global, destination)]);
+        }
+        let mut mounts = Vec::new();
+        for name in names {
+            let (library, skill) = match name.split_once('/') {
+                Some((library, skill)) => (library, Some(skill)),
+                None => (name.as_str(), None),
+            };
+            validate_skill_reference_segment(library, name)?;
+            if let Some(skill) = skill {
+                validate_skill_reference_segment(skill, name)?;
+            }
+            let plain = global.join(library);
+            // A hand-authored skill wins over a library of the same name.
+            let source = if skill.is_none() && plain.exists() {
+                plain
+            } else {
+                let library_dir = dirs.library_dir(library);
+                let meta = read_library_meta(&library_dir).map_err(|error| {
+                    EngineError::Other(format!(
+                        "named skill '{name}' not found: no skill or readable pulled library \
+                         '{library}' under {} ({error})",
+                        global.display()
+                    ))
+                })?;
+                let root = library_dir.join(validate_library_subdir(&meta.subdir)?);
+                match skill {
+                    None => root,
+                    Some(skill) => {
+                        let path = root.join(skill);
+                        if !path.join("SKILL.md").is_file() {
                             return Err(EngineError::Other(format!(
-                                "skill library '{library}' not found in {} (for named skill '{name}')",
-                                skill_dirs.library_root().display()
+                                "named skill '{name}' not found: pulled library '{library}' has \
+                                 no skill '{skill}' with a SKILL.md"
                             )));
                         }
-                        let meta = read_library_meta(&library_dir).map_err(EngineError::Data)?;
-                        let subdir = validate_library_subdir(&meta.subdir)?;
-                        let skill_path = library_dir.join(&subdir).join(skill);
-                        // A skill is a directory holding a `SKILL.md`. Merely
-                        // existing is not enough: mounting an arbitrary
-                        // directory inside a clone would expose non-skill
-                        // content (including `.git/`) to the agent.
-                        if !skill_path.is_dir() || !skill_path.join("SKILL.md").is_file() {
-                            return Err(EngineError::Other(format!(
-                                "skill '{skill}' not found in library '{library}' (looked for a SKILL.md in {})",
-                                skill_path.display()
-                            )));
-                        }
-                        specs.push(OverlaySpec {
-                            host_path: OverlayPathResolver::canonicalize_lossy(&skill_path),
-                            container_path: PathBuf::from(format!(
-                                "{container_path}/{library}/{skill}"
-                            )),
-                            permission: OverlayPermission::ReadOnly,
-                        });
-                    }
-                    // ── No slash: a plain skill, or a whole pulled library ──
-                    None => {
-                        validate_skill_reference_segment(name, name)?;
-                        // 1. Plain skill wins — a user's own local skill is
-                        //    never shadowed by a same-named pulled library.
-                        let plain_dir = host_skills_dir.join(name);
-                        if plain_dir.exists() {
-                            specs.push(OverlaySpec {
-                                host_path: OverlayPathResolver::canonicalize_lossy(&plain_dir),
-                                container_path: PathBuf::from(format!("{container_path}/{name}")),
-                                permission: OverlayPermission::ReadOnly,
-                            });
-                            continue;
-                        }
-                        // 2. Whole library — mount `<library>/<subdir>` at
-                        //    `{container_path}/<name>`, giving the same mount
-                        //    shape as any other named skill (a directory of
-                        //    `<skill>/SKILL.md` entries).
-                        let library_dir = skill_dirs.library_dir(name);
-                        if library_dir.exists() {
-                            let meta =
-                                read_library_meta(&library_dir).map_err(EngineError::Data)?;
-                            let subdir = validate_library_subdir(&meta.subdir)?;
-                            let mount = library_dir.join(&subdir);
-                            specs.push(OverlaySpec {
-                                host_path: OverlayPathResolver::canonicalize_lossy(&mount),
-                                container_path: PathBuf::from(format!("{container_path}/{name}")),
-                                permission: OverlayPermission::ReadOnly,
-                            });
-                            continue;
-                        }
-                        // 3. Nothing resolved — name both search locations.
-                        return Err(EngineError::Other(format!(
-                            "named skill '{name}' not found in {} or {}",
-                            host_skills_dir.display(),
-                            skill_dirs.library_root().display()
-                        )));
+                        path
                     }
                 }
+            };
+            if !source.is_dir() || !skill_path_confined(&global, &source) {
+                return Err(EngineError::Other(format!(
+                    "named skill '{name}' is not a directory inside {}",
+                    global.display()
+                )));
             }
-            Ok(specs)
+            // Mount exactly the path that was checked: the canonical one, so
+            // an entry swapped for a link after the check is not followed.
+            let checked = source
+                .canonicalize()
+                .map_err(|e| EngineError::io(&source, e))?;
+            mounts.push(mount(
+                checked,
+                PathBuf::from(format!("{}/{}", destination.display(), name)),
+            ));
         }
+        Ok(mounts)
+    }
+
+    /// Named-project delivery. Both stdio and ACP use this native-directory
+    /// carrier; the source bytes have already passed the same resolver
+    /// discovery uses.
+    #[allow(clippy::too_many_arguments)]
+    pub fn resolved_skill_overlays(
+        &self,
+        dirs: &crate::data::fs::skill_dirs::SkillDirs,
+        definition: Option<&AgentDefinition>,
+        agent: &AgentName,
+        include_all: bool,
+        names: &[String],
+        container_home_override: &Option<String>,
+        git_root: &Path,
+    ) -> Result<Vec<OverlaySpec>, EngineError> {
+        let resolved = dirs
+            .resolve(include_all, names)
+            .map_err(EngineError::Data)?;
+        if resolved.files.is_empty()
+            && (dirs.repo_dir().is_none()
+                || definition.is_some_and(|def| def.skills_mount.is_none()))
+        {
+            return Ok(vec![]);
+        }
+        let rel = definition
+            .and_then(|def| def.skills_mount.as_deref())
+            .ok_or_else(|| {
+                EngineError::Config(format!(
+                    "skill_delivery_unsupported: {} has no native skill directory",
+                    agent.as_str()
+                ))
+            })?;
+        if rel.is_empty()
+            || !Path::new(rel)
+                .components()
+                .all(|c| matches!(c, std::path::Component::Normal(_)))
+        {
+            return Err(EngineError::Config(
+                "skill_delivery_unsupported: invalid native skill directory".into(),
+            ));
+        }
+        let container_home = container_home_override.clone().unwrap_or_else(|| {
+            detect_container_home(self.auth_resolver.home(), agent.as_str(), git_root)
+                .unwrap_or_else(|| "/root".into())
+        });
+        let tmp = tempfile::Builder::new()
+            .prefix("awman-skills-")
+            .tempdir()
+            .map_err(|e| EngineError::Config(format!("skill staging failed: {e}")))?;
+        for (path, bytes) in resolved.files {
+            let target = tmp.path().join(path);
+            if let Some(parent) = target.parent() {
+                std::fs::create_dir_all(parent).map_err(|e| EngineError::io(parent, e))?;
+            }
+            std::fs::write(&target, bytes).map_err(|e| EngineError::io(&target, e))?;
+        }
+        let guard = crate::engine::container::options::MountGuard::new_dir(tmp);
+        let host_path = guard.host_path().to_path_buf();
+        self.skill_carriers
+            .lock()
+            .map_err(|_| EngineError::Config("skill carrier lock unavailable".into()))?
+            .insert(host_path.clone(), guard);
+        Ok(vec![OverlaySpec {
+            host_path,
+            container_path: Path::new(&container_home).join(rel),
+            permission: OverlayPermission::ReadOnly,
+        }])
+    }
+
+    /// Hand the carrier's ownership to the launch that mounts it (runtime
+    /// create, admission and confirmed exit); an ordinary OverlaySpec alone
+    /// cannot prove execution-private storage. The engine keeps no copy: the
+    /// staged skill bytes are removed when that launch releases the guard,
+    /// instead of living as long as a daemon or TUI process.
+    pub(crate) fn take_skill_mount_guard(
+        &self,
+        path: &Path,
+    ) -> Result<Option<crate::engine::container::options::MountGuard>, EngineError> {
+        Ok(self
+            .skill_carriers
+            .lock()
+            .map_err(|_| EngineError::Config("skill carrier lock unavailable".into()))?
+            .remove(path))
+    }
+
+    /// How many staged skill carriers are waiting for a launch to take them.
+    pub fn pending_skill_carriers(&self) -> usize {
+        self.skill_carriers
+            .lock()
+            .map_or(0, |carriers| carriers.len())
     }
 }
 
@@ -310,6 +369,103 @@ fn skill_path_confined(root: &Path, path: &Path) -> bool {
         (Ok(root), Ok(path)) => path.starts_with(root),
         _ => false,
     }
+}
+
+/// A staged native settings root must not hide the separately resolved skills
+/// carrier. Split only its siblings; never retain host-native skill discovery.
+impl OverlayEngine {
+    pub(super) fn separate_skill_settings_mount(
+        &self,
+        mounts: &mut HashMap<String, OverlaySpec>,
+        settings_keys: &std::collections::HashSet<String>,
+        skill: &OverlaySpec,
+    ) -> Result<(), EngineError> {
+        let ancestors: Vec<_> = mounts
+            .iter()
+            .filter(|(key, m)| {
+                settings_keys.contains(*key)
+                    && skill.container_path != m.container_path
+                    && skill.container_path.starts_with(&m.container_path)
+            })
+            .map(|(k, _)| k.clone())
+            .collect();
+        for key in ancestors {
+            let mut parent = mounts.remove(&key).expect("listed mount");
+            let private = self
+                .sanitized
+                .lock()
+                .map_err(|_| EngineError::Config("skill settings staging lock unavailable".into()))?
+                .iter()
+                .any(|dir| parent.host_path.starts_with(dir.path()));
+            if !private {
+                // Splitting a mutable host settings root into child mounts would
+                // follow agent-planted child symlinks at runtime mount time. Freeze
+                // it first using the same bounded no-follow reader as skills.
+                let files = crate::data::fs::skill_dirs::snapshot_tree(&parent.host_path, false)
+                    .map_err(EngineError::Data)?;
+                let tmp = tempfile::Builder::new()
+                    .prefix("awman-skill-settings-")
+                    .tempdir()
+                    .map_err(|e| {
+                        EngineError::Config(format!("skill settings staging failed: {e}"))
+                    })?;
+                for (relative, bytes) in files {
+                    let target = tmp.path().join(relative);
+                    if let Some(dir) = target.parent() {
+                        std::fs::create_dir_all(dir).map_err(|e| EngineError::io(dir, e))?;
+                    }
+                    std::fs::write(&target, bytes).map_err(|e| EngineError::io(&target, e))?;
+                }
+                parent.host_path = self.retain_tempdir(tmp);
+            }
+            let mut pending = vec![parent];
+            while let Some(parent) = pending.pop() {
+                for entry in std::fs::read_dir(&parent.host_path)
+                    .map_err(|e| EngineError::io(&parent.host_path, e))?
+                {
+                    let entry = entry.map_err(|e| EngineError::io(&parent.host_path, e))?;
+                    let guest = parent.container_path.join(entry.file_name());
+                    if guest == skill.container_path {
+                        continue;
+                    }
+                    let kind = entry
+                        .file_type()
+                        .map_err(|e| EngineError::io(entry.path(), e))?;
+                    if kind.is_symlink() || (!kind.is_dir() && !kind.is_file()) {
+                        return Err(EngineError::Config(
+                            "skill settings contain a symlink or special file".into(),
+                        ));
+                    }
+                    let spec = OverlaySpec {
+                        host_path: entry.path(),
+                        container_path: guest,
+                        permission: parent.permission,
+                    };
+                    if skill.container_path.starts_with(&spec.container_path) {
+                        pending.push(spec);
+                        continue;
+                    }
+                    mounts.insert(OverlayPathResolver::conflict_key(&spec.host_path), spec);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+pub(super) fn validate_skill_mount(
+    mounts: &HashMap<String, OverlaySpec>,
+    skill: &OverlaySpec,
+) -> Result<(), EngineError> {
+    let guest = OverlayPathResolver::normalize_lexically(&skill.container_path);
+    for mount in mounts.values() {
+        let other = OverlayPathResolver::normalize_lexically(&mount.container_path);
+        if guest.starts_with(&other) || other.starts_with(&guest) {
+            return Err(EngineError::Config(
+                "skill delivery collides with another mount".into(),
+            ));
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

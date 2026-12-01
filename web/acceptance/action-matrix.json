@@ -7213,6 +7213,70 @@
       "feature": "engine",
       "status": "required",
       "parity": "view_only"
+    },
+    {
+      "id": "projects.editor",
+      "screen": "workspace",
+      "title": "View and edit authorized project metadata",
+      "tui": {
+        "key": "Ctrl-E",
+        "interaction": "highlighted named project overview"
+      },
+      "daemon": {
+        "kind": "frontend_frame",
+        "detail": "editor_open/editor_preview/editor_save with ProjectEditorCandidate; server ProjectActionProjection and field issues"
+      },
+      "browser": {
+        "availability": "available",
+        "control": "Project Details beside each named project; narrow Details menu; Save metadata",
+        "shortcut": null,
+        "alt_shortcut": null,
+        "reason": null
+      },
+      "goal": "Inspect an authorized project without switching tabs and save one metadata draft, retaining input after rejection",
+      "web_entry": {
+        "surface": "visible_control",
+        "location": "Project strip Details or compact Details menu → Project details form",
+        "also": [],
+        "state": "present",
+        "gap": null
+      },
+      "capability": "projects",
+      "feature": "engine",
+      "status": "required",
+      "parity": "wire_frame"
+    },
+    {
+      "id": "projects.owner_operations",
+      "screen": "workspace",
+      "title": "Owner project approval, deletion and configuration writes",
+      "tui": {
+        "key": "Ctrl-E / Ctrl-D",
+        "interaction": "owner project management"
+      },
+      "daemon": {
+        "kind": "none",
+        "detail": "Browser provides guidance only; no owner-operation requests or config changes"
+      },
+      "browser": {
+        "availability": "unavailable",
+        "control": "Owner shell guidance from the project action projection",
+        "shortcut": null,
+        "alt_shortcut": null,
+        "reason": "These actions require local owner authority; browser metadata saves always carry an empty config list."
+      },
+      "goal": "Find the owner-shell repair path for approval, deletion and project settings",
+      "web_entry": {
+        "surface": "display",
+        "location": "Project details → Owner shell guidance",
+        "also": [],
+        "state": "unavailable",
+        "gap": null
+      },
+      "capability": "projects",
+      "feature": "engine",
+      "status": "required",
+      "parity": "view_only"
     }
   ]
 }

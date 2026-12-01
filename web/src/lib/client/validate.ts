@@ -1,3 +1,4 @@
+import { isProjectActions, isProjectResponse } from './projectValidation';
 // Runtime validation of inbound awman.frontend.v1 frames (design §5.4).
 //
 // TypeScript types describe the wire, but the daemon is a separate program
@@ -80,7 +81,7 @@ const isPendingDialog = (v: unknown) => isObj(v) && isStr(v.dialog_id) && isStr(
 const isProjectEntry = (v: unknown) => isObj(v) && nullable(isStr)(v.id) && isStr(v.name) && isStr(v.abbreviation)
   && isObj(v.status) && oneOf(['ready', 'needs_approval', 'unavailable'])(v.status.state)
   && Array.isArray(v.tabs) && v.tabs.every(isStr) && nullable(isStr)(v.last_tab) && isInt(v.attention)
-  && nullable(oneOf(['primaryRepo', 'project']))(v.setup_source) && nullable(isStr)(v.revision) && Array.isArray(v.repos);
+  && nullable(oneOf(['primaryRepo', 'project']))(v.setup_source) && nullable(isStr)(v.revision) && Array.isArray(v.repos) && (v.actions === undefined || isProjectActions(v.actions));
 const isProjectsProjection = (v: unknown) => isObj(v) && isInt(v.revision) && isBool(v.sidebar_visible)
   && nullable(isStr)(v.selected) && isArrayOf(isProjectEntry)(v.entries) && Array.isArray(v.malformed);
 
@@ -182,7 +183,7 @@ export function isEngineFrame(v: Obj): v is Obj & EngineFrame {
   if (!oneOf(ENGINE_FRAME_TYPES)(v.type)) return false;
   switch (v.type as EngineFrame['type']) {
     case 'worker_queue': return isInt(v.request_id) && isQueueReply(v.reply);
-    case 'project_result': return isStr(v.request_id) && isObj(v.result) && (v.result.status === 'ok' ? isObj(v.result.response) : v.result.status === 'error' && isStr(v.result.code) && isStr(v.result.message) && Array.isArray(v.result.issues));
+    case 'project_result': return isStr(v.request_id) && isObj(v.result) && (v.result.status === 'ok' ? isProjectResponse(v.result.response) : v.result.status === 'error' && isStr(v.result.code) && isStr(v.result.message) && Array.isArray(v.result.issues));
     case 'welcome':
       return isStr(v.frontend_id) && v.frontend_id.length > 0 && isStr(v.instance_id) && isStr(v.protocol) && isStr(v.build) && oneOf(ROLES)(v.role) && (v.capabilities === undefined || isArrayOf(isStr)(v.capabilities));
     case 'snapshot': {

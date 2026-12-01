@@ -4,6 +4,7 @@
 //! terminal, and returns a typed Layer 2 enum value when the user responds.
 //! Cancellable with Esc.
 
+pub(crate) mod project_editor;
 pub(crate) mod project_wizard;
 pub use crate::data::config::show::{ConfigShowRejectedEdit, ConfigShowRow};
 pub use crate::data::dialog::*;

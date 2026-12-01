@@ -243,7 +243,11 @@ impl RemoteClient {
     ) -> Result<StartSessionResponse, EngineError> {
         self.preflight_project_session(req).await?;
         let url = self.core.url(&["worker", "sessions"]);
-        let mut request = self.core.http().post(&url).json(req);
+        let mut session_intent = req.clone();
+        if let Some(project) = &mut session_intent.project {
+            project.admission_token = None;
+        }
+        let mut request = self.core.http().post(&url).json(&session_intent);
         if let Some(key) = idempotency_key {
             request = request.header("Idempotency-Key", key);
         }
@@ -280,7 +284,7 @@ impl RemoteClient {
         &self,
         req: &StartSessionRequest,
     ) -> Result<(), EngineError> {
-        if let Some(project) = &req.project {
+        if req.project.is_some() {
             if req.workdir.is_some()
                 || req.repo_url.is_some()
                 || req.branch.is_some()
@@ -289,11 +293,6 @@ impl RemoteClient {
                 || req.push
             {
                 return Err(EngineError::Config("project_remote_mismatch: project requests accept target binding IDs, never client-local workspace or clone paths".into()));
-            }
-            if project.admission_token.as_deref().is_none_or(str::is_empty) {
-                return Err(EngineError::Config(
-                    "project_remote_missing: request needs a target-issued admission token".into(),
-                ));
             }
             self.require_projects().await?;
         }
@@ -313,63 +312,75 @@ impl RemoteClient {
                 "project_remote_mismatch: admission intent already has a token".into(),
             ));
         }
+        Self::project_prompt(command)?;
         let id = intent.project_id.to_string();
         let response = self
             .send_command_with_headers(
                 &["projects", &id, "admissions"],
                 &[
-                    ("project", serde_json::json!(intent)),
-                    ("command", serde_json::json!(command)),
+                    ("primary", serde_json::json!(intent.primary)),
+                    ("subdir", serde_json::json!(intent.subdir)),
                 ],
                 &[],
             )
-            .await?;
-        let admitted: crate::data::project::ProjectLaunchRef =
-            serde_json::from_value(response.body).map_err(|e| {
-                EngineError::Config(format!("invalid target project admission: {e}"))
+            .await
+            .map_err(|_| EngineError::Config("target project admission refused".into()))?;
+        let admitted: crate::data::project::admission::ProjectAdmissionResponse =
+            serde_json::from_value(response.body).map_err(|_| {
+                EngineError::Config("invalid target project admission response".into())
             })?;
-        let mut expected = intent.clone();
-        expected.admission_token = admitted.admission_token.clone();
-        if admitted != expected
-            || admitted
-                .admission_token
-                .as_deref()
-                .is_none_or(str::is_empty)
-        {
-            return Err(EngineError::Config(
-                "project_remote_mismatch: target admission differs from intent".into(),
-            ));
-        }
-        Ok(admitted)
+        crate::data::project::admission::AdmissionToken::parse(&admitted.admission_token)
+            .map_err(|_| EngineError::Config("invalid target project admission response".into()))?;
+        let mut reference = intent.clone();
+        reference.admission_token = Some(admitted.admission_token);
+        Ok(reference)
     }
 
+    fn project_prompt(request: &StartCommandRequest) -> Result<&str, EngineError> {
+        if request.subcommand != "exec prompt"
+            || request.interaction == Some(crate::data::config::daemon::Interaction::Interactive)
+            || !request.labels.is_empty()
+        {
+            return Err(EngineError::Config(
+                "project_admission_unsupported: only headless prompt intent is supported".into(),
+            ));
+        }
+        match request.args.as_slice() {
+            [separator, prompt] if separator == "--" && !prompt.trim().is_empty() => Ok(prompt),
+            [prompt] if !prompt.starts_with('-') && !prompt.trim().is_empty() => Ok(prompt),
+            _ => Err(EngineError::Config(
+                "project_admission_unsupported: project prompt overrides are not supported".into(),
+            )),
+        }
+    }
     pub async fn submit_project_command(
         &self,
         session_id: &str,
         request: &StartCommandRequest,
         project: &crate::data::project::ProjectLaunchRef,
     ) -> Result<ExecJobResponse, EngineError> {
-        self.require_projects().await?;
-        if project.admission_token.as_deref().is_none_or(str::is_empty) {
-            return Err(EngineError::Config(
-                "project_remote_missing: named command needs target admission".into(),
-            ));
-        }
+        let prompt = Self::project_prompt(request)?;
+        let token = project
+            .admission_token
+            .as_deref()
+            .ok_or_else(|| EngineError::Config("project_admission_unknown".into()))?;
+        crate::data::project::admission::AdmissionToken::parse(token)
+            .map_err(|_| EngineError::Config("project_admission_unknown".into()))?;
+        let id = project.project_id.to_string();
         let response = self
             .send_command_with_headers(
-                &["worker", "commands"],
+                &["projects", &id, "admissions"],
                 &[
-                    ("subcommand", serde_json::json!(request.subcommand)),
-                    ("interaction", serde_json::json!(request.interaction)),
-                    ("args", serde_json::json!(request.args)),
-                    ("labels", serde_json::json!(request.labels)),
-                    ("project", serde_json::json!(project)),
+                    ("admission_token", serde_json::json!(token)),
+                    ("session_id", serde_json::json!(session_id)),
+                    ("prompt", serde_json::json!(prompt)),
                 ],
-                &[("x-awman-session", session_id)],
+                &[],
             )
-            .await?;
+            .await
+            .map_err(|_| EngineError::Config("target project enqueue refused".into()))?;
         serde_json::from_value(response.body)
-            .map_err(|e| EngineError::Config(format!("invalid project command response: {e}")))
+            .map_err(|_| EngineError::Config("invalid project command response".into()))
     }
 
     /// `DELETE /v1/worker/sessions/{id}` — kill a session.
@@ -461,6 +472,12 @@ impl RemoteClient {
         request: &StartRunRequest,
         idempotency_key: Option<&str>,
     ) -> Result<StartRunResponse, EngineError> {
+        if request.session.project.is_some() {
+            return Err(EngineError::Config(
+                "project_admission_unsupported: create a target session and use project admission"
+                    .into(),
+            ));
+        }
         self.preflight_project_session(&request.session).await?;
         let headers = idempotency_key
             .map(|key| vec![("Idempotency-Key", key)])

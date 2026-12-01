@@ -27,6 +27,10 @@ pub fn is_project_operation(op: Operation) -> bool {
             | Operation::EngineProjectsEdit
             | Operation::EngineProjectsApprove
             | Operation::EngineProjectsDelete
+            | Operation::EngineProjectsEditorOpen
+            | Operation::EngineProjectsEditorPreview
+            | Operation::EngineProjectsEditorSave
+            | Operation::EngineProjectsApprovalReview
     )
 }
 
@@ -88,7 +92,9 @@ pub(super) fn handle(
     // The daemon's own environment (configured homes), never the caller's.
     let git = api.engines.git_engine.clone();
     let env = git.env().clone();
-    let projects = match ProjectsApi::new(&env, &git, caller(api, principal, browser)) {
+    let projects = match ProjectsApi::new(&env, &git, caller(api, principal, browser))
+        .and_then(|p| p.with_runtime(api.engines.runtime.clone()))
+    {
         Ok(p) => p,
         Err(e) => return op_error(e),
     };
@@ -138,6 +144,22 @@ pub(super) fn handle(
                 })?;
             projects.delete(id()?, &revision)?;
             Ok(StatusCode::NO_CONTENT.into_response())
+        }
+        // WI 0118: project editor and approval review.
+        Operation::EngineProjectsEditorOpen => {
+            Ok(Json(projects.editor_open(id()?)?).into_response())
+        }
+        Operation::EngineProjectsEditorPreview => Ok(Json(
+            projects
+                .editor_preview(id()?, decode!(crate::data::project::ProjectEditorCandidate))?,
+        )
+        .into_response()),
+        Operation::EngineProjectsEditorSave => Ok(Json(
+            projects.editor_save(id()?, decode!(crate::data::project::ProjectEditorCandidate))?,
+        )
+        .into_response()),
+        Operation::EngineProjectsApprovalReview => {
+            Ok(Json(projects.approval_review(id()?)?).into_response())
         }
         _ => Err(ProjectOpError::new("not_found", "not a project operation")),
     })();

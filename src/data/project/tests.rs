@@ -639,7 +639,9 @@ fn prompt_data_and_setup_identity() {
 fn sqlite_legacy_rows_and_project_identity_round_trip() {
     use crate::data::fs::api_db::SqliteSessionStore;
     let s = sandbox("project::sqlite_legacy_rows_and_project_identity_round_trip");
-    let db = SqliteSessionStore::open(&s.work()).unwrap();
+    // The same migrations and statements in memory: an on-disk database
+    // spends most of this unit tier's 1 s budget in fsync on slow hosts.
+    let db = SqliteSessionStore::open_in_memory().unwrap();
     db.insert_session("legacy", s.work().to_str().unwrap(), "2026-11-29T00:00:00Z")
         .unwrap();
     assert!(db
@@ -815,6 +817,7 @@ fn crashed_use_markers_block_mutation_and_delete_until_reconciled() {
         id: uuid::Uuid::new_v4(),
         project_id: project,
         owner: ProjectUseOwner::WritableSetup(uuid::Uuid::new_v4()),
+        runtime: None,
     };
     let path = s
         .awman_home()
@@ -824,7 +827,10 @@ fn crashed_use_markers_block_mutation_and_delete_until_reconciled() {
     crate::data::fs::private_files::write_private_json_atomic(&path, &record, || Ok(())).unwrap();
     assert!(store.acquire_delete(project).is_err());
     assert!(store.acquire_mutation(project).is_err());
-    store.reconcile_crashed_use(&record).unwrap();
+    assert_eq!(
+        store.examine_crashed_use(&record, || Ok(true)).unwrap(),
+        crate::data::project::lease::CrashedUseAttempt::Removed
+    );
     assert!(store.acquire_delete(project).is_ok());
     s.finish();
 }
@@ -892,4 +898,77 @@ fn colliding_names_and_ids_resolve_in_favour_of_the_approved_record() {
         store.find(pending.metadata.id),
         Err(ProjectStoreError::DuplicateId(_))
     ));
+}
+
+// ─── WI 0118: approval baseline ─────────────────────────────────────────────
+
+#[test]
+fn approval_records_the_canonical_metadata_bytes_with_the_digest() {
+    let s = sandbox("data::project::approval_baseline_recorded");
+    let e = env(&s);
+    let store = ProjectStore::from_env(&e).unwrap();
+    let created = store.create(draft(&s, "Shop")).unwrap();
+    let approved = authorize(&store, &created);
+    let approvals = ProjectApprovalStore::from_env(&e).unwrap();
+    let baseline = approvals
+        .approved_baseline(approved.metadata.id)
+        .unwrap()
+        .expect("an approved project has a baseline");
+    match &baseline {
+        ApprovedBaseline::Recorded { metadata, digest } => {
+            assert_eq!(**metadata, approved.metadata);
+            assert_eq!(digest, &approved.metadata.digest());
+            assert_eq!(
+                crate::data::fs::hash::sha256_hex(metadata.canonical_bytes()),
+                *digest
+            );
+        }
+        other => panic!("expected a recorded baseline, got {other:?}"),
+    }
+    assert_eq!(
+        approvals
+            .approved_digest(approved.metadata.id)
+            .unwrap()
+            .as_deref(),
+        Some(baseline.digest())
+    );
+    assert_eq!(approvals.approved_baseline(ProjectId::new()).unwrap(), None);
+}
+
+#[test]
+fn a_digest_only_approval_is_legacy_and_a_mismatched_baseline_is_refused() {
+    let s = sandbox("data::project::approval_baseline_legacy");
+    let e = env(&s);
+    let store = ProjectStore::from_env(&e).unwrap();
+    let created = store.create(draft(&s, "Shop")).unwrap();
+    let approved = authorize(&store, &created);
+    let id = approved.metadata.id;
+    let approvals = ProjectApprovalStore::from_env(&e).unwrap();
+    let path = crate::data::fs::data_paths::data_home(&e)
+        .unwrap()
+        .join("project-approvals.json");
+    let read =
+        || -> serde_json::Value { serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap() };
+
+    // A record written before the baseline contract has no `baseline` field.
+    let mut legacy = read();
+    legacy["records"][id.to_string()]
+        .as_object_mut()
+        .unwrap()
+        .remove("baseline")
+        .expect("new approvals carry a baseline");
+    std::fs::write(&path, serde_json::to_vec(&legacy).unwrap()).unwrap();
+    assert_eq!(
+        approvals.approved_baseline(id).unwrap(),
+        Some(ApprovedBaseline::LegacyDigestOnly {
+            digest: approved.metadata.digest()
+        })
+    );
+    // The legacy digest still approves the unchanged project.
+    assert_eq!(store.find(id).unwrap().status, ProjectStatus::Ready);
+
+    // Baseline bytes that do not hash to the digest are never returned.
+    legacy["records"][id.to_string()]["baseline"] = json!("{\"name\":\"other\"}");
+    std::fs::write(&path, serde_json::to_vec(&legacy).unwrap()).unwrap();
+    assert!(approvals.approved_baseline(id).is_err());
 }

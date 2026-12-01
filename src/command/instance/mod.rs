@@ -1157,7 +1157,16 @@ impl EngineInstance {
             None => BindingAuthorizer::LocalOwner,
             Some(roots) => BindingAuthorizer::LaunchContext { roots },
         };
-        let ops = ProjectOperations::new(&store, &self.engines.git_engine, &env, authorizer);
+        let reconciler = crate::command::project::lease_reconcile::LeaseReconciler::new(
+            &env,
+            self.engines.runtime.clone(),
+        )
+        .ok();
+        let mut ops = ProjectOperations::new(&store, &self.engines.git_engine, &env, authorizer)
+            .as_observer(observer);
+        if let Some(reconciler) = reconciler.as_ref() {
+            ops = ops.with_reconciler(reconciler);
+        }
         let revision = crate::command::project::ops::revision_from_wire;
         let live = self.live_sessions();
         let ok = |response| ProjectResult::Ok { response };
@@ -1255,6 +1264,44 @@ impl EngineInstance {
                 Ok(Ok(())) => ok(ProjectResponse::Done),
                 Ok(Err(e)) | Err(e) => command_error(e),
             },
+            // WI 0118: the editor and the approval review. Policy lives in
+            // `command::project`.
+            ProjectRequest::EditorOpen { project_id } => {
+                match crate::command::project::editor::ProjectEditor::new(&ops).open(project_id) {
+                    Ok(baseline) => ok(ProjectResponse::Editor {
+                        baseline: Box::new(baseline),
+                    }),
+                    Err(e) => e.to_result(),
+                }
+            }
+            ProjectRequest::EditorPreview {
+                project_id,
+                candidate,
+            } => match crate::command::project::editor::ProjectEditor::new(&ops)
+                .preview(project_id, &candidate)
+            {
+                Ok(preview) => ok(ProjectResponse::EditorPreview { preview }),
+                Err(e) => e.to_result(),
+            },
+            ProjectRequest::EditorSave {
+                project_id,
+                candidate,
+            } => match crate::command::project::editor::ProjectEditor::new(&ops)
+                .save(project_id, &candidate)
+            {
+                Ok(result) => ok(ProjectResponse::EditorSave { result }),
+                Err(e) => e.to_result(),
+            },
+            ProjectRequest::ApprovalReview { project_id } => {
+                match crate::command::project::approval_diff::ApprovalReview::new(&ops)
+                    .review(project_id)
+                {
+                    Ok(review) => ok(ProjectResponse::ApprovalReview {
+                        review: Box::new(review),
+                    }),
+                    Err(e) => e.to_result(),
+                }
+            }
         };
         if matches!(result, ProjectResult::Ok { .. }) {
             let _ = self.with_projects(|p| p.refresh(&live));

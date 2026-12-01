@@ -7,5 +7,5 @@ pub(super) async fn run(
     f: EditArtifactFlags,
     frontend: &mut dyn EditCommandFrontend,
 ) -> Result<EditOutcome, CommandError> {
-    artifact::run(command, ArtifactKind::Workflow, f, frontend).await
+    artifact::run(command, ArtifactKind::Workflow, f, None, frontend).await
 }

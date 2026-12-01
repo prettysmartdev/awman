@@ -69,6 +69,13 @@ pub enum Operation {
     EngineProjectsEdit,
     EngineProjectsApprove,
     EngineProjectsDelete,
+    // WI 0118 project editor and approval review.
+    EngineProjectsEditorOpen,
+    EngineProjectsEditorPreview,
+    EngineProjectsEditorSave,
+    EngineProjectsApprovalReview,
+    // WI 0118 target-issued admission for queued and remote project jobs.
+    WorkerProjectsAdmit,
 
     CoreHealth,
     CoreFeaturesPatch,
@@ -176,7 +183,12 @@ impl Operation {
             | Self::EngineProjectsGet
             | Self::EngineProjectsEdit
             | Self::EngineProjectsApprove
-            | Self::EngineProjectsDelete => Feature::Engine,
+            | Self::EngineProjectsDelete
+            | Self::EngineProjectsEditorOpen
+            | Self::EngineProjectsEditorPreview
+            | Self::EngineProjectsEditorSave
+            | Self::EngineProjectsApprovalReview => Feature::Engine,
+            Self::WorkerProjectsAdmit => Feature::Worker,
             Self::CoreHealth
             | Self::CoreFeaturesPatch
             | Self::CoreKeysList
@@ -281,6 +293,11 @@ impl Operation {
             Self::EngineProjectsEdit => "engine.projects.edit",
             Self::EngineProjectsApprove => "engine.projects.approve",
             Self::EngineProjectsDelete => "engine.projects.delete",
+            Self::EngineProjectsEditorOpen => "engine.projects.editor.open",
+            Self::EngineProjectsEditorPreview => "engine.projects.editor.preview",
+            Self::EngineProjectsEditorSave => "engine.projects.editor.save",
+            Self::EngineProjectsApprovalReview => "engine.projects.approval.review",
+            Self::WorkerProjectsAdmit => "worker.projects.admit",
 
             Self::CoreHealth => "core.health",
             Self::CoreFeaturesPatch => "core.features.patch",
@@ -389,6 +406,7 @@ impl Operation {
                 | Self::EngineLaunchContextsDelete
                 | Self::EngineProjectsApprove
                 | Self::EngineProjectsDelete
+                | Self::EngineProjectsApprovalReview
                 | Self::CoreConfigGet
                 | Self::CoreConfigReload
                 | Self::CoreShutdown

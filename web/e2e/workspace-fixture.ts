@@ -25,6 +25,7 @@ import { Workspace } from '@/components/Workspace';
 import { InstanceStore } from '@/lib/client/instanceStore';
 import { Subject } from '@/lib/client/observable';
 import frames from '../test/lib/fixtures/engine-frames.json';
+import { baseline as editorBase, preview as editorPreview } from '../test/components/projectEditorFixtures';
 const q = new URLSearchParams(location.search);
 const source = structuredClone(frames.find(f => f.type === 'snapshot'));
 source.pending_dialogs = [];
@@ -36,11 +37,16 @@ source.tabs = Array.from({ length: Number(q.get('tabs') || 1) }, (_, i) => {
 });
 source.active_tab_hint = 'tab_0';
 const projectId = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee';
+let editorBaseline = { ...structuredClone(editorBase), name: 'Fixture project' };
+if (q.get('repair') === '1' || q.get('role') === 'secondary') {
+  editorBaseline.read_only = true;
+  editorBaseline.actions.actions = editorBaseline.actions.actions.map(a => a.action === 'edit_metadata' ? { ...a, unavailable: q.get('repair') === '1' ? 'needs_approval' : 'observer', hint: 'Use the owner shell to review and approve this project.' } : a);
+}
 if (q.get('projects') === '1' && source.tabs.length > 1) {
   source.tabs[1].project_id = projectId;
   source.projects = { revision: 1, sidebar_visible: true, selected: projectId, malformed: [], entries: [
     { id: null, name: 'Default', abbreviation: 'D', status: { state: 'ready' }, tabs: ['tab_0'], last_tab: 'tab_0', attention: 0, setup_source: null, revision: null, repos: [] },
-    { id: projectId, name: 'Fixture project', abbreviation: 'FP', status: { state: 'ready' }, tabs: ['tab_1'], last_tab: 'tab_1', attention: 1, setup_source: 'primaryRepo', revision: 'fixture-rev', repos: [] },
+    { id: projectId, actions: editorBaseline.actions, name: 'Fixture project', abbreviation: 'FP', status: { state: q.get('repair') === '1' ? 'needs_approval' : 'ready' }, tabs: ['tab_1'], last_tab: 'tab_1', attention: 1, setup_source: 'primaryRepo', revision: 'fixture-rev', repos: [] },
   ] };
 }
 for (const tab of source.tabs) {
@@ -63,12 +69,25 @@ const client = {
   launchContexts: async () => ({ items: [], default_id: null }),
 };
 const sent = [];
+let editorSaves = 0;
 const connection = {
   store, state: new Subject('open'), role: new Subject(q.get('role') || 'primary'), id: 'fixture', close() {}, send(frame) { sent.push(frame); },
   uiRequest: async request => { sent.push({ ui: request }); return {}; }, onFrame: () => () => {},
   queueRequest: async () => ({ result: 'snapshot', value: { items: [], loaded: true, new_since_seen: 0, for_you: 0 } }),
   projectRequest: async request => {
     sent.push({ project: request });
+    if (request.op === 'editor_open') return { kind: 'editor', baseline: structuredClone(editorBaseline) };
+    if (request.op === 'editor_preview') return { kind: 'editor_preview', preview: { ...editorPreview, baseline_revision: editorBaseline.revision } };
+    if (request.op === 'editor_save') {
+      editorSaves++;
+      if (q.get('editorError') === 'validation') return { kind: 'editor_save', result: { outcome: 'refused', baseline: editorBaseline, issues: [{ code: 'project_name_invalid', field: { field: 'name' }, message: 'This name is already in use.' }] } };
+      if (q.get('editorError') === 'stale' && editorSaves === 1) {
+        editorBaseline = { ...editorBaseline, name: 'Changed elsewhere', revision: 'r2', repos: editorBaseline.repos.map(r => ({ ...r, source: '/changed/root' })) };
+        return { kind: 'editor_save', result: { outcome: 'refused', baseline: structuredClone(editorBaseline), issues: [{ code: 'project_revision_conflict', field: { field: 'revision' }, message: 'The project changed since opening.' }] } };
+      }
+      editorBaseline = { ...editorBaseline, name: request.candidate.metadata.name, revision: 'r3' };
+      return { kind: 'editor_save', result: { outcome: 'saved', baseline: structuredClone(editorBaseline), revision: 'r3' } };
+    }
     if (request.op === 'select') {
       const snapshot = store.get().snapshot;
       if (snapshot?.projects) store.applyDelta({ delta: 'projects', value: { ...snapshot.projects, selected: request.project_id } });

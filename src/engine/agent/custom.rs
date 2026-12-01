@@ -145,6 +145,8 @@ pub fn convert(
         session_storage_dirs: Vec::new(),
         read_only_workspace_redirects: Vec::new(),
         skills_mount: file.settings.as_ref().and_then(|s| s.skills_dir.clone()),
+        // A custom CLI's repository discovery is unknown.
+        repo_skill_discovery: None,
         credential_source: CredentialSource::None,
         ping_argv: file.ping.as_ref().map(|p| p.command.clone()),
         static_env: file

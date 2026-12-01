@@ -992,6 +992,44 @@ pub const ROUTES: &[RouteSpec] = &[
         local_only: true,
         capability: Some("projects"),
     },
+    // WI 0118: project editor (baseline, whole-candidate preview, batch save)
+    // and the owner-only approval review.
+    RouteSpec {
+        method: "GET",
+        path: "/v1/projects/{id}/editor",
+        op: Operation::EngineProjectsEditorOpen,
+        local_only: false,
+        capability: Some("projects"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/v1/projects/{id}/editor/preview",
+        op: Operation::EngineProjectsEditorPreview,
+        local_only: false,
+        capability: Some("projects"),
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/v1/projects/{id}/editor/save",
+        op: Operation::EngineProjectsEditorSave,
+        local_only: false,
+        capability: Some("projects"),
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/v1/projects/{id}/approval",
+        op: Operation::EngineProjectsApprovalReview,
+        local_only: true,
+        capability: Some("projects"),
+    },
+    // WI 0118: target-issued admission for queued and remote project jobs.
+    RouteSpec {
+        method: "POST",
+        path: "/v1/projects/{id}/admissions",
+        op: Operation::WorkerProjectsAdmit,
+        local_only: false,
+        capability: Some("projects"),
+    },
     RouteSpec {
         method: "GET",
         path: "/v1/health",
@@ -1663,6 +1701,7 @@ async fn no_store(
 fn worker_route(op: Operation, filter: MethodFilter) -> MethodRouter<Arc<AppState>> {
     match op {
         Operation::WorkerWorkdirs => axum::routing::on(filter, handle_workdirs),
+        Operation::WorkerProjectsAdmit => super::project_admissions::route(filter),
         Operation::WorkerSessionsList => axum::routing::on(filter, handle_list_sessions),
         Operation::WorkerSessionsCreate => axum::routing::on(filter, handle_create_session),
         Operation::WorkerSessionsGet => axum::routing::on(filter, handle_get_session),

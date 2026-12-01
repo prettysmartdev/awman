@@ -521,10 +521,16 @@ async fn wizard_validation_create_cancel_and_errors_preserve_input() {
     assert!(!preview.contains("Some("));
     assert!(preview.contains("Setup origin"));
     assert!(preview.contains("Dockerfile refresh agent"));
-    for _ in 0..5 {
+    // Long sandbox paths can wrap the setup check several pages below.
+    let mut review = preview;
+    for _ in 0..20 {
         bare(&mut app, KeyCode::PageDown);
+        review.push_str(&draw(&mut app, 120, 40));
+        if review.contains("Missing") {
+            break;
+        }
     }
-    assert!(draw(&mut app, 120, 40).contains("Missing"));
+    assert!(review.contains("Missing"));
     bare(&mut app, KeyCode::Esc);
     assert!(!app.backend.projects().sidebar_visible);
     ctrl(&mut app, 'p');
@@ -651,3 +657,5 @@ async fn empty_project_and_picker_never_forward_to_a_hidden_pty() {
     drop(app);
     s.finish();
 }
+
+mod editor;

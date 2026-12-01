@@ -5,7 +5,8 @@ vi.mock('@/components/TerminalPanel', () => ({ TerminalPanel: () => <div data-ke
 import { Workspace } from '@/components/Workspace';
 import type { OutboundFrame } from '@/lib/client/frontendSocket';
 import type { ProjectEntry } from '@/lib/client/types';
-import { harness } from '../screens/helpers';
+import { baseline, actions } from './projectEditorFixtures';
+import { harness, request } from '../screens/helpers';
 
 afterEach(() => { sessionStorage.clear(); });
 
@@ -20,7 +21,7 @@ function show({ owner, selected }: { owner: 'default' | 'named'; selected: 'defa
   h.s.tabs = [tab];
   const base = { status: { state: 'ready' as const }, last_tab: null, attention: 0, revision: null };
   const defaultEntry: ProjectEntry = { ...base, id: null, name: 'Default', abbreviation: 'D', tabs: owner === 'default' ? [tab.tab_id] : [], setup_source: null, repos: [] };
-  const named: ProjectEntry = { ...base, id: PROJECT_ID, name: 'Payments', abbreviation: 'PA', tabs: owner === 'named' ? [tab.tab_id] : [], setup_source: 'project', revision: 'r1', repos: [
+  const named: ProjectEntry = { ...base, id: PROJECT_ID, actions, name: 'Payments', abbreviation: 'PA', tabs: owner === 'named' ? [tab.tab_id] : [], setup_source: 'project', revision: 'r1', repos: [
     { id: API_REPO, slug: 'api', root_display: '/work/api', mount_scope: 'gitRoot', guest_path: '/workspace/repos/api', is_primary: true, available: true },
     { id: WEB_REPO, slug: 'web', root_display: '/work/web', mount_scope: 'gitRoot', guest_path: '/workspace/repos/web', is_primary: false, available: true },
   ] };
@@ -82,5 +83,33 @@ describe('tab-list New tab follows the selected project (F14)', () => {
     fireEvent.change(within(dialog).getByLabelText('Path'), { target: { value: '/repo/sub' } });
     fireEvent.click(within(dialog).getByRole('button', { name: 'Open' }));
     expect(openFrames(h.send)).toEqual([{ type: 'open_tab', dir: '/repo/sub', options: { kind: 'normal', annotations: {}, startup: 'ready' } }]);
+  });
+});
+
+
+describe('project details entry', () => {
+  it('opens the unselected project without switching tabs, including an empty selected project', async () => {
+    const h = show({ owner: 'named', selected: 'default' });
+    const projectRequest = vi.fn().mockResolvedValue({ kind: 'editor', baseline: { ...baseline, project_id: PROJECT_ID } });
+    Object.assign(h.connection, { projectRequest });
+    fireEvent.click(screen.getAllByRole('button', { name: 'Project details: Payments' })[0]!);
+    await screen.findByLabelText('Project name');
+    expect(projectRequest).toHaveBeenCalledExactlyOnceWith({ op: 'editor_open', project_id: PROJECT_ID });
+    expect(h.store.get().snapshot?.projects?.selected).toBeNull();
+    expect(screen.getByRole('heading', { name: 'No tabs in Default' })).toBeTruthy();
+  });
+
+  it('retains the editor draft when a background engine dialog arrives', async () => {
+    const h = show({ owner: 'default', selected: 'default' });
+    Object.assign(h.connection, { projectRequest: vi.fn().mockResolvedValue({ kind: 'editor', baseline: { ...baseline, project_id: PROJECT_ID } }) });
+    fireEvent.click(screen.getAllByRole('button', { name: 'Project details: Payments' })[0]!);
+    fireEvent.change(await screen.findByLabelText('Project name'), { target: { value: 'Unsaved edit' } });
+    act(() => h.emit({ type: 'dialog_request', dialog_id: 'background', tab_id: h.tab.tab_id, request: request('yes_no') }));
+    expect(screen.getByLabelText('Project name')).toHaveProperty('value', 'Unsaved edit');
+    expect(screen.getByRole('dialog', { name: 'Project details' })).toBeTruthy();
+    expect(h.store.get().dialogs.some(d => d.dialogId === 'background')).toBe(true);
+    fireEvent.click(screen.getByRole('button', { name: 'Close' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Discard changes' }));
+    expect(screen.getByRole('dialog', { name: request('yes_no').title })).toBeTruthy();
   });
 });
