@@ -64,7 +64,7 @@ awman new spec
 awman exec workflow --dynamic --work-item 0042
 ```
 
-`new spec` asks for a title and summary, then an agent writes the work item. Use the number it creates in the workflow command. You can also use a GitHub issue with `--work-item github:84` or a Markdown file path. Before starting, awman checks the workflow's image, Git and credential prerequisites. See [Dynamic workflows](06-dynamic-workflows.md) for options and [Workflows](05-workflows.md) for writing your own steps.
+`new spec` asks for a title and summary, then an agent writes the work item. Use the number it creates in the workflow command. You can also use a GitHub issue with `--work-item github:84`, a Linear issue with `--work-item linear:ENG-123`, or a Markdown file path. Linear access needs `LINEAR_API_KEY` in the environment of the awman process that resolves the reference. Before starting, awman checks the workflow's image, Git and credential prerequisites. See [GitHub and Linear work items](10-github-integration.md), [Dynamic workflows](06-dynamic-workflows.md) for options and [Workflows](05-workflows.md) for writing your own steps.
 
 ## Work across several repositories
 
@@ -85,7 +85,7 @@ To take tasks offered by a work server, use `awman link <server-url>`, then `awm
 - [Concepts](01-concepts.md) explains the main pieces.
 - [Using the TUI](02-using-the-tui.md) covers navigation and shortcuts.
 - [Agent sessions](03-agent-sessions.md) covers agents, permissions, authentication, and one-off prompts.
-- [Workflows](05-workflows.md) covers multi-step work; [dynamic workflows](06-dynamic-workflows.md) let an agent design the steps.
+- [Workflows](05-workflows.md) covers multi-step work; [dynamic workflows](06-dynamic-workflows.md) let an agent design the steps; [GitHub and Linear work items](10-github-integration.md) explains tracker references and edits.
 - [Command reference](14-command-reference.md) lists every command and flag.
 
 [Back to contents](contents.md) · [Next: Concepts →](01-concepts.md)

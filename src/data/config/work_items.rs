@@ -15,6 +15,7 @@ pub enum WorkItemSource {
     #[default]
     Local,
     Github,
+    Linear,
     Http {
         name: String,
     },
@@ -25,8 +26,17 @@ pub enum WorkItemSource {
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum WorkItemConfigError {
-    #[error("unknown work item source `{value}` (expected `local`, `github`, or `http:<name>`)")]
+    #[error(
+        "unknown work item source `{value}` (expected `local`, `github`, `linear`, or `http:<name>`)"
+    )]
     UnknownSource { value: String },
+    #[error("workItems.linear.teamId must be a Linear team UUID")]
+    InvalidLinearTeamId { value: String },
+    #[error(
+        "workItems.source is \"linear\" but workItems.linear.teamId is not set; set it to the \
+         UUID of the team new issues belong to"
+    )]
+    MissingLinearTeamId,
     #[error("invalid work item provider name `{name}` (must match [a-z0-9][a-z0-9_-]{{0,62}})")]
     InvalidProviderName { name: String },
     #[error("unknown work item provider `{name}`")]
@@ -44,6 +54,7 @@ impl WorkItemSource {
         match value {
             "local" => Ok(Self::Local),
             "github" => Ok(Self::Github),
+            "linear" => Ok(Self::Linear),
             _ => match value.strip_prefix("http:") {
                 Some(name) => {
                     validate_provider_name(name)?;
@@ -60,6 +71,7 @@ impl WorkItemSource {
         match self {
             Self::Local => "local".into(),
             Self::Github => "github".into(),
+            Self::Linear => "linear".into(),
             Self::Http { name } => format!("http:{name}"),
             Self::Invalid(value) => value.clone(),
         }
@@ -153,6 +165,26 @@ fn valid_env_name(name: &str) -> bool {
         && chars.all(|c| c == '_' || c.is_ascii_alphanumeric())
 }
 
+/// The `workItems.linear` block. It names only the team new issues belong to:
+/// the API host is fixed and the key comes from `LINEAR_API_KEY`, so
+/// `deny_unknown_fields` rejects any attempt to configure either.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct LinearWorkItemsConfig {
+    /// Team UUID used when creating an issue.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub team_id: Option<String>,
+}
+
+/// The canonical (lowercase) form of a `workItems.linear.teamId` value.
+pub fn parse_linear_team_id(value: &str) -> Result<String, WorkItemConfigError> {
+    crate::data::work_item_ref::canonical_uuid(value).ok_or_else(|| {
+        WorkItemConfigError::InvalidLinearTeamId {
+            value: value.into(),
+        }
+    })
+}
+
 /// The `workItems` block. Provider definitions are trusted global config;
 /// repo config may only select a provider by name.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -168,6 +200,8 @@ pub struct WorkItemsConfig {
     pub source: Option<WorkItemSource>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub providers: Option<BTreeMap<String, WorkItemProviderConfig>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linear: Option<LinearWorkItemsConfig>,
 }
 
 impl WorkItemsConfig {
@@ -177,11 +211,23 @@ impl WorkItemsConfig {
         }
         Ok(())
     }
+
+    /// `linear.teamId`, when present, is a UUID.
+    pub fn validate_linear(&self) -> Result<(), WorkItemConfigError> {
+        if let Some(team_id) = self.linear.as_ref().and_then(|l| l.team_id.as_deref()) {
+            parse_linear_team_id(team_id)?;
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::data::config::effective::{ConfigLayers, EffectiveConfig};
+    use crate::data::config::env::EnvSnapshot;
+    use crate::data::config::file::{ConfigFile, FileKind};
+    use crate::data::config::{fields, ConfigOverrides};
 
     #[test]
     fn http_base_urls_are_accepted_only_on_loopback() {
@@ -297,6 +343,215 @@ mod tests {
                 .unwrap_err()
                 .to_string();
         assert!(error.contains("global config file"), "{error}");
+    }
+
+    const TEAM: &str = "5e1f0000-0000-4000-8000-0000000000ab";
+
+    fn repo_file(work_items: serde_json::Value) -> Result<ConfigFile, crate::data::DataError> {
+        ConfigFile::from_value(
+            serde_json::json!({ "workItems": work_items }),
+            FileKind::Repo,
+        )
+    }
+
+    fn effective(repo: ConfigFile, env: &EnvSnapshot) -> EffectiveConfig {
+        EffectiveConfig::resolve(
+            ConfigLayers {
+                repo,
+                env: ConfigOverrides::from_env(env, |_| Vec::new()).unwrap(),
+                ..Default::default()
+            },
+            Default::default(),
+            env.clone(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn linear_source_and_team_round_trip() {
+        let value = serde_json::json!({
+            "source": "linear",
+            "linear": { "teamId": TEAM }
+        });
+        let config: WorkItemsConfig = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(config.source, Some(WorkItemSource::Linear));
+        assert_eq!(
+            config.linear,
+            Some(LinearWorkItemsConfig {
+                team_id: Some(TEAM.into())
+            })
+        );
+        assert_eq!(serde_json::to_value(&config).unwrap(), value);
+        assert_eq!(
+            WorkItemSource::parse("linear").unwrap(),
+            WorkItemSource::Linear
+        );
+        assert_eq!(WorkItemSource::Linear.as_config_value(), "linear");
+        for value in ["Linear", "linear:", "linear:ENG"] {
+            assert!(WorkItemSource::parse(value).is_err(), "{value}");
+        }
+
+        let effective = effective(repo_file(value).unwrap(), &EnvSnapshot::default());
+        assert_eq!(effective.work_item_source(), Ok(WorkItemSource::Linear));
+        assert_eq!(effective.linear_team_id(), Ok(Some(TEAM.into())));
+        assert!(effective.load_warnings().is_empty());
+    }
+
+    #[test]
+    fn the_unset_source_stays_local_and_linear_needs_no_team_to_read() {
+        let unset = effective(ConfigFile::default(), &EnvSnapshot::default());
+        assert_eq!(unset.work_item_source(), Ok(WorkItemSource::Local));
+        assert_eq!(unset.linear_team_id(), Ok(None));
+        for value in [
+            serde_json::json!({ "source": "linear" }),
+            serde_json::json!({ "source": "linear", "linear": {} }),
+        ] {
+            let linear = effective(repo_file(value).unwrap(), &EnvSnapshot::default());
+            assert_eq!(linear.work_item_source(), Ok(WorkItemSource::Linear));
+            assert_eq!(linear.linear_team_id(), Ok(None));
+            assert!(linear.load_warnings().is_empty());
+        }
+    }
+
+    #[test]
+    fn repo_config_cannot_choose_a_linear_host_variable_or_token() {
+        for key in ["apiUrl", "baseUrl", "tokenEnv", "apiKey", "token"] {
+            let value = serde_json::json!({ "linear": { "teamId": TEAM, key: "x" } });
+            assert!(repo_file(value.clone()).is_err(), "{key}");
+            assert!(
+                serde_json::from_value::<WorkItemsConfig>(value).is_err(),
+                "{key}"
+            );
+            let path = format!("workItems.linear.{key}");
+            assert!(fields::resolve(&path).is_err(), "{path}");
+        }
+    }
+
+    #[test]
+    fn linear_team_id_must_be_a_uuid_in_every_input() {
+        let key = fields::resolve("workItems.linear.teamId").unwrap().key;
+        assert_eq!(key.scope, fields::KeyScope::Repo);
+        assert!(!key.sensitive);
+        for bad in ["", "ENG", "5e1f000000004000800000000000ab", "{x}"] {
+            let error = repo_file(serde_json::json!({ "linear": { "teamId": bad } }))
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("workItems.linear.teamId"), "{error}");
+            assert!(fields::parse_input(key, bad).is_err(), "{bad:?}");
+            let env = EnvSnapshot::with_overrides([("AWMAN_WORK_ITEMS_LINEAR_TEAM_ID", bad)]);
+            // An empty variable is "unset", not a value.
+            assert_eq!(
+                ConfigOverrides::from_env(&env, |_| Vec::new()).is_err(),
+                !bad.is_empty(),
+                "{bad:?}"
+            );
+            // An override that skipped input parsing is refused at merge time.
+            let layers = ConfigLayers {
+                set: ConfigOverrides::new(vec![(
+                    "workItems.linear.teamId".into(),
+                    serde_json::json!(bad),
+                )]),
+                ..Default::default()
+            };
+            assert!(
+                EffectiveConfig::resolve(layers, Default::default(), env).is_err(),
+                "{bad:?}"
+            );
+        }
+        assert_eq!(
+            fields::parse_input(key, TEAM).unwrap(),
+            serde_json::json!(TEAM)
+        );
+        assert_eq!(
+            fields::parse_input(key, "null").unwrap(),
+            serde_json::Value::Null
+        );
+    }
+
+    #[test]
+    fn linear_team_id_is_lowercased_and_the_environment_wins_over_the_file() {
+        let upper = TEAM.to_ascii_uppercase();
+        let file = || repo_file(serde_json::json!({ "linear": { "teamId": upper } })).unwrap();
+        assert_eq!(
+            effective(file(), &EnvSnapshot::default()).linear_team_id(),
+            Ok(Some(TEAM.into()))
+        );
+        let other = "1a2b3c4d-0000-4000-8000-abcdefabcdef";
+        let env = EnvSnapshot::with_overrides([("AWMAN_WORK_ITEMS_LINEAR_TEAM_ID", other)]);
+        assert_eq!(
+            effective(file(), &env).linear_team_id(),
+            Ok(Some(other.into()))
+        );
+    }
+
+    #[test]
+    fn linear_settings_do_not_select_or_disturb_another_source() {
+        for source in ["local", "github"] {
+            let file = repo_file(serde_json::json!({
+                "source": source,
+                "linear": { "teamId": TEAM }
+            }))
+            .unwrap();
+            let config = effective(file, &EnvSnapshot::default());
+            assert_eq!(
+                config.work_item_source(),
+                Ok(WorkItemSource::parse(source).unwrap())
+            );
+            assert!(config.load_warnings().is_empty());
+        }
+    }
+
+    #[test]
+    fn an_invalid_team_id_is_refused_when_layers_are_resolved() {
+        // Built directly, so file loading has not had a chance to refuse it.
+        let repo = ConfigFile {
+            work_items: Some(WorkItemsConfig {
+                linear: Some(LinearWorkItemsConfig {
+                    team_id: Some("not-a-uuid".into()),
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let error = EffectiveConfig::from_files(
+            Default::default(),
+            repo,
+            Default::default(),
+            Default::default(),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("workItems.linear.teamId"), "{error}");
+    }
+
+    #[test]
+    fn linear_credential_and_test_endpoint_come_only_from_the_environment() {
+        use crate::data::config::env::{
+            AWMAN_TEST_ISOLATION, AWMAN_TEST_LINEAR_API_URL, LINEAR_API_KEY,
+        };
+        let empty = EnvSnapshot::with_overrides([(LINEAR_API_KEY, "")]);
+        assert_eq!(empty.linear_api_key(), None);
+        assert_eq!(EnvSnapshot::default().linear_api_key(), None);
+        let set = EnvSnapshot::with_overrides([(LINEAR_API_KEY, "key")]);
+        assert_eq!(set.linear_api_key(), Some("key"));
+
+        let url = "http://127.0.0.1:9/graphql";
+        for isolation in ["", "0", "off"] {
+            let env = EnvSnapshot::with_overrides([
+                (AWMAN_TEST_ISOLATION, isolation),
+                (AWMAN_TEST_LINEAR_API_URL, url),
+            ]);
+            assert_eq!(env.test_linear_api_url(), None, "{isolation:?}");
+        }
+        let isolated = EnvSnapshot::with_overrides([
+            (AWMAN_TEST_ISOLATION, "1"),
+            (AWMAN_TEST_LINEAR_API_URL, url),
+        ]);
+        assert_eq!(isolated.test_linear_api_url(), Some(url));
+        // Never read as a config variable.
+        assert!(ConfigOverrides::from_env(&isolated, |_| Vec::new())
+            .unwrap()
+            .is_empty());
     }
 
     #[test]

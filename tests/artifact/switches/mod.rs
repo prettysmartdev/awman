@@ -112,3 +112,131 @@ fn release_has_no_countdown_fault_injection_hooks() {
         assert!(!bytes.windows(hook.len()).any(|window| window == hook.as_bytes()), "release-reachable fault injection hook remains: {hook}; owner layer0/engine must remove it");
     }
 }
+
+// This protocol fixture has no dependency on awman's library. The proof below
+// observes only the exact candidate executable and its network requests.
+#[allow(dead_code)]
+#[path = "../../component/support/linear.rs"]
+mod linear;
+
+#[tokio::test(flavor = "multi_thread")]
+async fn linear_endpoint_override_is_isolated_and_loopback_only() {
+    use awman_test_support::fixtures::RepoBuilder;
+    let mut s =
+        support::sandbox("switches::linear_endpoint_override_is_isolated_and_loopback_only");
+    let a = support::artifact(&mut s);
+    let api = linear::LinearFake::start(&s).await;
+    api.configure(&mut s);
+    let repo = RepoBuilder::new(&s, "repo")
+        .file("README.md", "private fixture")
+        .init();
+    let args = [
+        "edit",
+        "spec",
+        "linear:ENG-123",
+        "--headless",
+        "--prompt",
+        "Verify",
+        "--json",
+    ];
+
+    // A failing private proxy observes the fixed HTTPS destination without
+    // contacting it. An erroneously honored override bypasses that proxy and
+    // reaches api instead; its scripted 401 prevents any agent launch.
+    api.script(
+        "AwmanIssue",
+        linear::Reply::Json(401, serde_json::json!({})),
+    );
+    let listener = s.ports().tcp_listener();
+    listener.set_nonblocking(true).unwrap();
+    let proxy_url = format!("http://{}", listener.local_addr().unwrap());
+    let proxy = tokio::task::spawn_blocking(move || {
+        use std::io::{BufRead, Write};
+        use std::time::Duration;
+        let (mut stream, _) = awman_test_support::wait_for(
+            "fixed-endpoint proxy connection",
+            Duration::from_secs(10),
+            || listener.accept().ok(),
+        );
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut request = String::new();
+        std::io::BufReader::new(&mut stream)
+            .read_line(&mut request)
+            .unwrap();
+        stream
+            .write_all(
+                b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            )
+            .unwrap();
+        request
+    });
+    let out = s
+        .command(&a.exe)
+        .current_dir(repo.path())
+        .env("AWMAN_TEST_ISOLATION", "0")
+        .env("AWMAN_TEST_LINEAR_API_URL", api.uri())
+        .env("HTTPS_PROXY", &proxy_url)
+        .env("https_proxy", &proxy_url)
+        .env("HTTP_PROXY", &proxy_url)
+        .env("http_proxy", &proxy_url)
+        .env("ALL_PROXY", &proxy_url)
+        .env("all_proxy", &proxy_url)
+        .env("NO_PROXY", "")
+        .env("no_proxy", "")
+        .args(args)
+        .run();
+    assert!(!out.exit.success(), "{out:?}");
+    assert!(
+        api.requests().is_empty(),
+        "non-isolated executable honored the override"
+    );
+    assert_eq!(
+        proxy.await.unwrap(),
+        "CONNECT api.linear.app:443 HTTP/1.1\r\n"
+    );
+    for endpoint in [
+        "http://example.com/graphql".to_string(),
+        "https://example.com/graphql".to_string(),
+        api.uri().replace("http://", "http://user:password@"),
+        format!("{}?token=secret", api.uri()),
+        format!("{}#secret", api.uri()),
+    ] {
+        let out = support::run_artifact(&s, &a)
+            .current_dir(repo.path())
+            .env("AWMAN_TEST_ISOLATION", "1")
+            .env("AWMAN_TEST_LINEAR_API_URL", &endpoint)
+            .args(args)
+            .run();
+        assert!(!out.exit.success(), "{out:?}");
+        assert!(
+            format!("{}{}", out.stdout_text(), out.stderr_text())
+                .contains("destination disabled under test isolation"),
+            "{out:?}"
+        );
+        assert!(
+            api.requests().is_empty(),
+            "rejected override sent credentials: {endpoint}"
+        );
+    }
+    // The sole online leg uses product isolation (public destinations refused)
+    // and a sandbox-owned literal loopback listener. No host agent can launch.
+    let _out = s
+        .command(&a.exe)
+        .current_dir(repo.path())
+        .env("AWMAN_TEST_ISOLATION", "1")
+        .env("AWMAN_TEST_LINEAR_API_URL", api.uri())
+        .args(args)
+        .run();
+    let requests = api.requests();
+    assert_eq!(
+        requests.len(),
+        1,
+        "positive control must fetch through the fake"
+    );
+    assert_eq!(requests[0].operation, "AwmanIssue");
+    assert_eq!(requests[0].authorization.as_deref(), Some(linear::API_KEY));
+    drop(api);
+    support::no_helpers(&s);
+}

@@ -41,23 +41,30 @@ awman exec workflow --dynamic --work-item 42
 # Explicit GitHub issue, independent of the configured default
 awman exec workflow --dynamic --work-item github:42
 
+# Explicit Linear issue, independent of the configured default
+awman exec workflow --dynamic --work-item linear:ENG-123
+
 # Explicit local path
 awman exec workflow --dynamic --work-item docs/requests/import.md
 ```
 
 A bare value is resolved according to `workItems.source`: `local` looks in
-`workItems.dir`, `github` looks on the repository's GitHub `origin`, and
-`http:<name>` uses that globally configured HTTP provider. Explicit local
-paths, GitHub references (`github:<N>`, `#<N>`, `owner/repo#N`, or a GitHub
-issue URL), and HTTP provider IDs or URLs select their source directly. A
-missing or unreadable item is an error; dynamic workflows do not start without
-their required input. See [Work item source configuration](07-configuration.md#work-item-sources).
+`workItems.dir`, `github` looks on the repository's GitHub `origin`, `linear`
+accepts a Linear identifier such as `ENG-123`, and `http:<name>` uses that
+globally configured HTTP provider. With Linear selected, a bare number such
+as `42` is invalid; use the issue identifier. Explicit local paths, GitHub
+references (`github:<N>`, `#<N>`, `owner/repo#N`, or a GitHub issue URL),
+Linear identifiers/UUIDs/URLs, and HTTP provider IDs or URLs select their
+source directly. A missing or unreadable item is an error; dynamic workflows
+do not start without their required input. See [Work item source configuration](07-configuration.md#work-item-sources).
 
 For ordinary `exec workflow` runs, the resolved item's content is available
 to workflow templates as `{{work_item_content}}`; numbered items also
 provide `{{work_item_number}}` and `{{work_item}}`. Use
 `{{work_item_section:[Name]}}` to include a named section. These variables
-come from the resolved work item, whether it is local or remote.
+come from the resolved work item, whether it is local or remote. For Linear
+items, `{{work_item_number}}` expands to the human identifier, such as
+`ENG-123`, rather than a numeric team-local issue number.
 
 ## Workflow prerequisites
 
@@ -426,7 +433,7 @@ All flag errors are surfaced before any container work begins.
 | Flag | Description |
 |------|-------------|
 | `--dynamic` | Enable dynamic mode — the leader agent designs the workflow file |
-| `--work-item <N>` | Required with `--dynamic`; the work item number to pass to the leader |
+| `--work-item <REF>` | Required with `--dynamic`; the reference to the work item to pass to the leader |
 | `--leader <agent::model>` | Override the agent container and model used for the leader step |
 | `--model <NAME>` | Default model for the generated workflow's steps; also the leader's model when neither `--leader` nor `defaultLeader` is set |
 | `--agent-flag=<ARG>` | Extra argument for the selected agent (`--agent`, else config): the leader when it runs that agent, and generated steps that use the workflow's default agent. Other agents keep their configured [`agents.flags`](07-configuration.md#pass-extra-flags-to-an-agent) |

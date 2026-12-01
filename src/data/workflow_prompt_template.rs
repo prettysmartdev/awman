@@ -40,12 +40,14 @@ pub fn substitute_prompt(template: &str, work_item: Option<&WorkItemContext>) ->
         let end = start + end + 2;
         let token = &rest[start + 2..end - 2];
         let replacement = match token {
-            "work_item_number" => Some(
-                work_item
-                    .and_then(|wi| wi.number)
-                    .map(|n| format!("{n:04}"))
-                    .unwrap_or_default(),
-            ),
+            "work_item_number" => Some(match work_item {
+                Some(wi) => match (wi.number, wi.identifier.as_deref()) {
+                    (Some(n), _) => format!("{n:04}"),
+                    (None, Some(identifier)) => identifier.to_string(),
+                    (None, None) => String::new(),
+                },
+                None => String::new(),
+            }),
             "work_item" => Some(
                 work_item
                     .map(|wi| {
@@ -87,6 +89,10 @@ pub fn substitute_prompt(template: &str, work_item: Option<&WorkItemContext>) ->
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct WorkItemContext {
     pub number: Option<u32>,
+    /// Human identifier for providers without a global number (Linear:
+    /// `ENG-123`). Rendered by `{{work_item_number}}` when `number` is `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identifier: Option<String>,
     pub key: String,
     pub title: String,
     pub source_id: String,
@@ -95,9 +101,18 @@ pub struct WorkItemContext {
 }
 
 impl WorkItemContext {
+    /// A human label for messages and agent context. Persistence keeps `key`.
+    pub fn display_label(&self) -> String {
+        self.number
+            .map(|n| format!("{n:04}"))
+            .or_else(|| self.identifier.clone())
+            .unwrap_or_else(|| self.key.clone())
+    }
+
     pub fn from_legacy(number: u32, content: String) -> Self {
         Self {
             number: Some(number),
+            identifier: None,
             key: format!("{number:04}"),
             title: String::new(),
             source_id: String::new(),
@@ -169,6 +184,7 @@ mod placeholder_tests {
     fn nonnumeric_identity_and_replacement_text_stay_data() {
         let context = WorkItemContext {
             number: None,
+            identifier: None,
             key: "remote-1234567890abcdef12345678".into(),
             title: "{{work_item_content}}".into(),
             source_id: "https://tracker.example/items/PROJ-7".into(),
@@ -195,5 +211,43 @@ mod placeholder_tests {
             substitute_prompt("{{work_item_number}}", Some(&numbered)).rendered,
             "12345"
         );
+    }
+
+    #[test]
+    fn work_item_number_uses_the_identifier_only_without_a_number() {
+        let key = "remote-1234567890abcdef12345678";
+        let mut context = WorkItemContext {
+            number: None,
+            identifier: Some("ENG-123".into()),
+            key: key.into(),
+            title: String::new(),
+            source_id: String::new(),
+            content_hash: String::new(),
+            content: String::new(),
+        };
+        let render = |context: Option<&WorkItemContext>| {
+            substitute_prompt(
+                "{{work_item_number}}|{{work_item}}|{{work_item_key}}",
+                context,
+            )
+            .rendered
+        };
+        assert_eq!(render(Some(&context)), format!("ENG-123|{key}|{key}"));
+        // A global number keeps its four-digit rendering.
+        context.number = Some(42);
+        assert_eq!(render(Some(&context)), format!("0042|42|{key}"));
+        context.number = None;
+        context.identifier = None;
+        assert_eq!(render(Some(&context)), format!("|{key}|{key}"));
+        assert_eq!(render(None), "||");
+    }
+
+    #[test]
+    fn saved_contexts_without_an_identifier_still_load() {
+        let context = WorkItemContext::from_legacy(42, "body".into());
+        let saved = serde_json::to_value(&context).unwrap();
+        assert!(saved.get("identifier").is_none(), "{saved}");
+        let loaded: WorkItemContext = serde_json::from_value(saved).unwrap();
+        assert_eq!(loaded.identifier, None);
     }
 }

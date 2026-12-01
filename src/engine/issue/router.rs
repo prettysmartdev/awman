@@ -1,12 +1,13 @@
 //! Deterministic routing of explicit parsed references. Layer 2 selects defaults.
 use super::{
     http::{canonical_work_item_url, url_matches_base},
-    GithubIssueSource, HttpIssueSource, Issue, IssueSource, IssueSourceError,
+    GithubIssueSource, HttpIssueSource, Issue, IssueSource, IssueSourceError, LinearIssueSource,
 };
 use crate::data::{
     config::{env::EnvSnapshot, work_items::WorkItemProviderConfig},
+    issue::{LinearCreationScope, LINEAR_PROVIDER},
     message::UserMessageSink,
-    work_item_ref::{GithubRepository, WorkItemRef},
+    work_item_ref::{GithubRepository, LinearIssueRef, WorkItemRef},
 };
 use crate::engine::git::GitEngine;
 use std::{collections::BTreeMap, path::Path, sync::Arc};
@@ -15,6 +16,14 @@ pub struct RoutedIssueSource {
     pub provider: String,
     pub input: String,
     pub source: Arc<dyn IssueSource>,
+}
+/// The Linear transport: production, or a test replacement with its preflight.
+enum LinearSlot {
+    Production(Arc<LinearIssueSource>),
+    Replaced {
+        source: Arc<dyn IssueSource>,
+        scope: Option<LinearCreationScope>,
+    },
 }
 struct HttpEntry {
     validation: HttpIssueSource,
@@ -28,6 +37,7 @@ pub struct IssueSourceRouter {
     /// bad entry fails only references that could reach it, never `github:`
     /// or another provider's `http:<name>:<id>`.
     invalid: BTreeMap<String, String>,
+    linear: LinearSlot,
 }
 impl IssueSourceRouter {
     pub fn new(
@@ -80,7 +90,41 @@ impl IssueSourceRouter {
             github_origin: GithubIssueSource::new(git_engine, env.clone()),
             http: entries,
             invalid,
+            linear: LinearSlot::Production(Arc::new(LinearIssueSource::new(env, None))),
         })
+    }
+    /// Production: set the creation team from `workItems.linear.teamId`.
+    pub fn with_linear_team(mut self, team_id: Option<String>) -> Self {
+        if let LinearSlot::Production(source) = &self.linear {
+            self.linear = LinearSlot::Production(Arc::new(source.with_team(team_id)));
+        }
+        self
+    }
+    /// Tests: replace the Linear transport with a spy, and the scope the
+    /// preflight returns (`None` makes [`Self::linear_creation_scope`] fail).
+    pub fn with_linear_source(
+        mut self,
+        source: Arc<dyn IssueSource>,
+        scope: Option<LinearCreationScope>,
+    ) -> Self {
+        self.linear = LinearSlot::Replaced { source, scope };
+        self
+    }
+    pub fn linear(&self) -> Arc<dyn IssueSource> {
+        match &self.linear {
+            LinearSlot::Production(source) => source.clone(),
+            LinearSlot::Replaced { source, .. } => source.clone(),
+        }
+    }
+    /// Validate the key and creation team before `new spec`. Blocking; call
+    /// from `spawn_blocking`.
+    pub fn linear_creation_scope(&self) -> Result<LinearCreationScope, IssueSourceError> {
+        match &self.linear {
+            LinearSlot::Production(source) => source.creation_scope(),
+            LinearSlot::Replaced { scope, .. } => scope.clone().ok_or_else(|| {
+                super::transport::error(LINEAR_PROVIDER, "no Linear creation scope is available")
+            }),
+        }
     }
     pub fn github(&self) -> Arc<dyn IssueSource> {
         self.github.clone()
@@ -175,6 +219,22 @@ impl IssueSourceRouter {
                     provider: format!("http:{name}"),
                     input,
                     source: entry.source.clone(),
+                })
+            }
+            // Never consults `self.invalid`: an HTTP definition cannot own Linear.
+            WorkItemRef::Linear { issue, workspace } => {
+                let id = match issue {
+                    LinearIssueRef::Identifier(identifier) => identifier.to_string(),
+                    LinearIssueRef::Uuid(uuid) => uuid.clone(),
+                };
+                let input = match workspace {
+                    Some(slug) => format!("{slug}/{id}"),
+                    None => id,
+                };
+                Ok(RoutedIssueSource {
+                    provider: LINEAR_PROVIDER.into(),
+                    input,
+                    source: self.linear(),
                 })
             }
             _ => Err(IssueSourceError::InvalidRef {

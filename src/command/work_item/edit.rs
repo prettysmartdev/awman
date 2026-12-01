@@ -204,12 +204,18 @@ pub async fn wait_with_draft_sync(
 fn forward_event(event: DraftSyncEvent, sink: &mut dyn UserMessageSink) {
     let (level, text) = match event {
         DraftSyncEvent::Created {
-            source_id, number, ..
+            source_id,
+            number,
+            identifier,
+            ..
         } => {
-            let number = number.map(|n| format!(" (#{n})")).unwrap_or_default();
+            let identifier = identifier
+                .map(|id| format!(" ({id})"))
+                .or_else(|| number.map(|n| format!(" (#{n})")))
+                .unwrap_or_default();
             (
                 MessageLevel::Info,
-                format!("Created work item: {source_id}{number}"),
+                format!("Created work item: {source_id}{identifier}"),
             )
         }
         DraftSyncEvent::Warning { message } => (MessageLevel::Warning, message),

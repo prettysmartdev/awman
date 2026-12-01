@@ -170,6 +170,7 @@ impl GithubIssueSource {
                 } else if stderr.contains("rate limit") || stderr.contains("http 429") {
                     Some(IssueSourceError::RateLimited {
                         provider: PROVIDER.into(),
+                        retry_after: None,
                     })
                 } else if stderr.contains("permission")
                     || stderr.contains("http 403")
@@ -360,6 +361,7 @@ fn json_issue(
         title: value.title,
         body: value.body.unwrap_or_default(),
         provider: PROVIDER.into(),
+        linear: None,
     })
 }
 impl IssueSource for GithubIssueSource {
@@ -429,6 +431,7 @@ impl IssueSource for GithubIssueSource {
                 title: title.into(),
                 body: body.into(),
                 provider: PROVIDER.into(),
+                linear: None,
             });
         }
         let bytes = self.rest(

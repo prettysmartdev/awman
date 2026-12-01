@@ -218,6 +218,10 @@ impl WorkflowEngine {
             total_steps: total,
             steps,
             work_item_number,
+            work_item_identifier: self
+                .work_item_context
+                .as_ref()
+                .and_then(|c| c.identifier.clone()),
             work_item_title,
         })
     }

@@ -322,6 +322,17 @@ impl WorkflowResumePrompt {
         self
     }
 
+    pub fn with_work_item_context(mut self, item: Option<&WorkItemContext>) -> Self {
+        if let Some(item) = item {
+            if self.work_item.is_none() {
+                self.body
+                    .insert_str(0, &format!("Work item: {}\n\n", item.display_label()));
+            }
+            self.work_item_key = Some(item.key.clone());
+        }
+        self
+    }
+
     /// The unattended answer: pick up at the step the previous run stopped on,
     /// which is always the first offered start point. Frontends with nobody to
     /// ask use this rather than discarding the saved work. Falls back to

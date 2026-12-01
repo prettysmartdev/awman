@@ -8,6 +8,7 @@
 #![allow(dead_code)]
 
 pub mod backend;
+pub mod linear;
 
 use awman::data::config::env::EnvSnapshot;
 use awman_test_support::{OwnedCommand, TestCase, TestSandbox};

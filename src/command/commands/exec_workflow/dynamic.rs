@@ -702,6 +702,7 @@ impl ExecWorkflowCommand {
             total_steps: 0,
             steps: Vec::new(),
             work_item_number: work_item_context.number,
+            work_item_identifier: work_item_context.identifier.clone(),
             work_item_title: Some(work_item_context.title.clone()),
         };
         // The leader always gets context(workflow); in a named project it
@@ -766,10 +767,7 @@ impl ExecWorkflowCommand {
             .max_concurrent_steps();
         let guidance = dynamic.guidance_texts();
         let leader_prompt = crate::data::dynamic_workflow_assets::build_leader_prompt(
-            &item
-                .number
-                .map(|n| format!("{n:04}"))
-                .unwrap_or_else(|| wi_key.clone()),
+            &work_item_context.display_label(),
             &leader_work_item_path.display().to_string(),
             &agents_section,
             session_max_concurrent_steps,
@@ -1032,7 +1030,7 @@ impl ExecWorkflowCommand {
             previous.state.step_states.len(),
             start_points,
         )
-        .with_work_item_key(Some(work_item.key.clone()));
+        .with_work_item_context(Some(work_item));
 
         match frontend.ask_workflow_resume(&prompt)? {
             WorkflowResumeDecision::ResumeFrom(start_step) => {
@@ -1845,6 +1843,7 @@ mod resolver_tests {
     fn context(key: String, source_id: &str, body: &str) -> WorkItemContext {
         WorkItemContext {
             number: Some(7),
+            identifier: None,
             key,
             title: "Seven".into(),
             source_id: source_id.into(),

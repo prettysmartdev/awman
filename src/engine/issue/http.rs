@@ -303,6 +303,7 @@ impl HttpIssueSource {
             title: value.title,
             body: value.body,
             provider: self.provider.clone(),
+            linear: None,
         })
     }
 }
@@ -400,6 +401,7 @@ impl IssueSource for HttpIssueSource {
             title,
             body,
             provider: self.provider.clone(),
+            linear: None,
         })
     }
     fn create_issue(

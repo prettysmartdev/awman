@@ -208,7 +208,8 @@ struct CreateCommandRequest {
     labels: Labels,
     /// An inline work item for `exec prompt` / `exec workflow`: staged
     /// privately and treated as a remote work item, whatever
-    /// `workItems.source` says. Exclusive with `--work-item`.
+    /// `workItems.source` says. Exclusive with `--work-item` (including
+    /// Linear references, resolved with the receiving host's credentials).
     #[serde(default)]
     work_item: Option<crate::data::work_item::InlineWorkItemInput>,
     /// `POST /v1/worker/commands` only: the session, as an alternative to the

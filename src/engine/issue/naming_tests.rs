@@ -26,6 +26,7 @@ fn issue(id: &str, number: Option<u32>, title: &str) -> Issue {
         title: title.into(),
         body: String::new(),
         provider: "http:example".into(),
+        linear: None,
     }
 }
 #[test]

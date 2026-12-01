@@ -1,6 +1,7 @@
 //! Layer 1 provider transport. Source selection and retry policy belong to Layer 2.
 pub mod github;
 pub mod http;
+pub mod linear;
 pub mod router;
 mod transport;
 
@@ -11,6 +12,7 @@ pub use crate::data::issue::{slugify, Issue, IssueOperation, IssueSourceError};
 use crate::data::message::UserMessageSink;
 pub use github::GithubIssueSource;
 pub use http::HttpIssueSource;
+pub use linear::{LinearIssueSource, LINEAR_API_URL};
 pub use router::{IssueSourceRouter, RoutedIssueSource};
 use std::path::Path;
 

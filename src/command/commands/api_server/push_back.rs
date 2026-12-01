@@ -382,6 +382,9 @@ mod tests {
             "#42",
             "acme/app#42",
             "http:corp:42",
+            "linear:ENG-42",
+            "linear:33333333-3333-4333-8333-333333333333",
+            "https://linear.app/acme/issue/ENG-42/title",
         ] {
             assert_eq!(
                 message(&["--work-item", value, "go"], &local),
@@ -395,6 +398,10 @@ mod tests {
             default
         );
         assert_eq!(message(&["go"], &local), default);
+        assert_eq!(
+            message(&["--work-item", "ENG-42", "go"], &WorkItemSource::Linear),
+            default
+        );
     }
 
     #[test]
