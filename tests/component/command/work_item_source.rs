@@ -1100,6 +1100,7 @@ async fn api_rejects_inline_plus_linear_refs_and_keeps_edit_spec_unavailable() {
         .list_commands_for_session(&session.session_id, 10)
         .unwrap()
         .is_empty());
+    drop(fixture);
     s.finish();
 }
 

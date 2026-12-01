@@ -507,7 +507,10 @@ mod tests {
         assert!(wizard.lines().iter().any(|line| line == "✓ Git root"));
         key(&mut wizard, KeyCode::Enter);
         key(&mut wizard, KeyCode::Char('a'));
-        assert_eq!(wizard.editor.text, "/private/");
+        assert_eq!(
+            wizard.editor.text,
+            format!("/private{}", std::path::MAIN_SEPARATOR)
+        );
         wizard.editor.set_text("/private/web");
         key(&mut wizard, KeyCode::Enter);
         assert_eq!(wizard.editor.text, "web");

@@ -511,13 +511,20 @@ async fn wizard_validation_create_cancel_and_errors_preserve_input() {
     settled(&mut app);
     let wizard = app.projects.wizard.as_ref().unwrap();
     assert!(wizard.validation.as_ref().unwrap().ok);
+    assert!(wizard
+        .lines()
+        .iter()
+        .any(|line| line.starts_with("Missing ")));
     let preview = draw(&mut app, 120, 40);
     assert!(preview.contains("Step 8 of 8"));
     assert!(preview.contains("REPOSITORIES"));
     assert!(!preview.contains("Some("));
     assert!(preview.contains("Setup origin"));
-    assert!(preview.contains("Missing"));
     assert!(preview.contains("Dockerfile refresh agent"));
+    for _ in 0..5 {
+        bare(&mut app, KeyCode::PageDown);
+    }
+    assert!(draw(&mut app, 120, 40).contains("Missing"));
     bare(&mut app, KeyCode::Esc);
     assert!(!app.backend.projects().sidebar_visible);
     ctrl(&mut app, 'p');
