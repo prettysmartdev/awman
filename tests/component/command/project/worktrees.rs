@@ -535,6 +535,7 @@ fn host_ping_exclusions_cover_every_binding_checkout_and_setup() {
 /// A secondary that was created but cannot then be verified is kept and
 /// named, never force-removed: a concurrent writer's changes survive (review
 /// finding: verification failure bypassed the conservative guard).
+#[cfg(unix)]
 #[test]
 fn an_unverifiable_new_secondary_is_kept_with_concurrent_changes() {
     use std::os::unix::fs::PermissionsExt;

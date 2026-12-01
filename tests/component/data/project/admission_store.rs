@@ -232,6 +232,7 @@ fn lookups_never_rewrite_the_journal_and_size_is_bounded() {
     store.issue(r.clone()).unwrap();
     let journal = s.awman_home().join("project-admissions/journal.json");
     let modified = std::fs::metadata(&journal).unwrap().modified().unwrap();
+    #[cfg(unix)]
     let inode = {
         use std::os::unix::fs::MetadataExt;
         std::fs::metadata(&journal).unwrap().ino()
@@ -241,8 +242,11 @@ fn lookups_never_rewrite_the_journal_and_size_is_bounded() {
         assert!(store.for_run(r.binding.run_id).unwrap().is_some());
         store.target().unwrap();
     }
-    use std::os::unix::fs::MetadataExt;
-    assert_eq!(std::fs::metadata(&journal).unwrap().ino(), inode);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        assert_eq!(std::fs::metadata(&journal).unwrap().ino(), inode);
+    }
     assert_eq!(
         std::fs::metadata(&journal).unwrap().modified().unwrap(),
         modified

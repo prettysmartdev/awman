@@ -937,6 +937,7 @@ fn a_launch_that_lost_creation_never_erases_another_launchs_adoption() {
 
 /// Cleanup's branch deletion is a compare-and-swap: a commit landing after
 /// the comparison keeps the branch (review finding: non-atomic delete).
+#[cfg(unix)]
 #[test]
 fn a_branch_that_moves_just_before_deletion_is_kept() {
     use std::os::unix::fs::PermissionsExt;

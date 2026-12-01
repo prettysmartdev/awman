@@ -516,8 +516,11 @@ async fn wizard_validation_create_cancel_and_errors_preserve_input() {
     assert!(preview.contains("REPOSITORIES"));
     assert!(!preview.contains("Some("));
     assert!(preview.contains("Setup origin"));
-    assert!(preview.contains("Missing"));
     assert!(preview.contains("Dockerfile refresh agent"));
+    // Long sandbox paths can wrap the setup check below the first viewport.
+    bare(&mut app, KeyCode::PageDown);
+    let scrolled = draw(&mut app, 120, 40);
+    assert!(scrolled.contains("Missing"));
     bare(&mut app, KeyCode::Esc);
     assert!(!app.backend.projects().sidebar_visible);
     ctrl(&mut app, 'p');
