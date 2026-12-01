@@ -554,7 +554,11 @@ unsupported-attachment error; named sessions are never relabeled Default.
   selection mode and only for an action the Layer 2 action projection reports as available.
   The overview lists selectable sections: project details (name, repositories and mount scopes,
   primary, setup source) and ordinary project configuration (effective value and provenance). A
-  section opens its own detail/edit screen; returning keeps its changes in one draft. A final
+  section opens its own detail/edit screen; returning keeps its changes in one draft.
+  Repository rows open a focused action menu for primary selection, mount scope and removal.
+  Project settings reuse the TUI config-show table and schema parser, limited to project-level
+  keys, with format help, a marked draft column and explicitly labelled saved effective values.
+  Invalid input stays in the editor for correction; global-only keys are omitted. A final
   review shows every pending metadata and config change, validation issues and affected bindings
   from the Layer 2 preview, and one Save commits the whole candidate. Esc backs out one screen;
   leaving with unsaved changes asks whether to discard or keep editing. On a stale revision or a

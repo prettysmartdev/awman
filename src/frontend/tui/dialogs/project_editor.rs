@@ -107,6 +107,9 @@ pub struct ProjectEditor {
     pub overview_cursor: usize,
     pub details_cursor: usize,
     pub settings_cursor: usize,
+    /// Focused repository action menu.
+    pub repository: Option<usize>,
+    pub repository_action: usize,
     pub text: Option<(TextTarget, TextEdit)>,
     /// The latest preview of the draft, if it is still current.
     pub preview: Option<ProjectEditorPreview>,
@@ -122,7 +125,15 @@ pub struct ProjectEditor {
 }
 
 impl ProjectEditor {
-    pub fn new(baseline: ProjectEditorBaseline) -> Self {
+    pub fn new(mut baseline: ProjectEditorBaseline) -> Self {
+        // Scope comes from the shared catalogue, not a second key allowlist.
+        baseline.config.retain(|entry| {
+            crate::data::config::fields::resolve(&entry.key).is_ok_and(|resolved| {
+                use crate::data::config::fields::{FileKind, KeyScope};
+                resolved.key.scope != KeyScope::ProjectMeta
+                    && FileKind::Project.admits(resolved.key.scope)
+            })
+        });
         let pristine = crate::command::project::editor::candidate_from_baseline(&baseline);
         // A repair entry opens on the overview too; the review is its first
         // section.
@@ -135,6 +146,8 @@ impl ProjectEditor {
             overview_cursor: 0,
             details_cursor: 0,
             settings_cursor: 0,
+            repository: None,
+            repository_action: 0,
             text: None,
             preview: None,
             issues: vec![],
@@ -196,7 +209,7 @@ impl ProjectEditor {
     ) {
         if let Some(baseline) = baseline {
             self.stale = baseline.revision != self.draft.opening_revision;
-            self.baseline = baseline;
+            self.baseline = Self::new(baseline).baseline;
         }
         self.preview = None;
         self.issues = issues;
@@ -222,7 +235,7 @@ impl ProjectEditor {
     /// display the new baseline and offer an explicit review (`r`).
     pub fn baseline_refreshed(&mut self, baseline: ProjectEditorBaseline) {
         self.stale = baseline.revision != self.draft.opening_revision;
-        self.baseline = baseline;
+        self.baseline = Self::new(baseline).baseline;
     }
 
     /// The draft changed: any preview no longer describes it.
@@ -302,6 +315,70 @@ impl ProjectEditor {
             })
     }
 
+    /// Adapt the draft to the config-show table. Effective values describe
+    /// the saved configuration until the whole candidate is committed.
+    pub fn config_table(&self) -> super::ConfigShowState {
+        use crate::data::config::{
+            fields,
+            show::{ConfigRowKind, ConfigShowRow},
+        };
+        let rows = self
+            .baseline
+            .config
+            .iter()
+            .map(|entry| {
+                let hint = fields::resolve(&entry.key).ok().map(|r| {
+                    format!(
+                        "{} · {}",
+                        crate::command::commands::config::value_hint(r.key)
+                            .unwrap_or_else(|| r.key.kind.describe()),
+                        r.key.doc
+                    )
+                });
+                let draft = match self.staged_config(&entry.key) {
+                    Some(Some(value)) => format!("{} *", display_value(value)),
+                    Some(None) => "(inherit) *".into(),
+                    None => entry
+                        .project_value
+                        .as_ref()
+                        .map(display_value)
+                        .unwrap_or_default(),
+                };
+                ConfigShowRow {
+                    field: entry.key.clone(),
+                    global: entry.provenance.clone(),
+                    repo: draft,
+                    project: String::new(),
+                    effective: entry
+                        .effective_value
+                        .as_ref()
+                        .map(display_value)
+                        .unwrap_or_default(),
+                    read_only: !entry.settable || !self.may_edit_config(),
+                    global_writable: false,
+                    repo_writable: entry.settable && self.may_edit_config(),
+                    project_writable: entry.settable && self.may_edit_config(),
+                    value_hint: hint,
+                    shape: ConfigRowKind::Scalar,
+                }
+            })
+            .collect();
+        let mut editor = TextEdit::new(false);
+        if let Some((TextTarget::Config(_), edit)) = &self.text {
+            editor.set_text(&edit.text);
+            editor.cursor = edit.cursor;
+        }
+        super::ConfigShowState {
+            rows,
+            selected: self.settings_cursor,
+            editing: self.text.is_some(),
+            edit_column: 1,
+            editor,
+            new_entry: None,
+            error: self.notice.clone(),
+        }
+    }
+
     // ── Keys ────────────────────────────────────────────────────────────
 
     pub fn key(&mut self, key: KeyEvent) -> EditorAction {
@@ -315,10 +392,37 @@ impl ProjectEditor {
                 _ => EditorAction::None,
             };
         }
+        if let Some(index) = self.repository {
+            match key.code {
+                KeyCode::Esc => self.repository = None,
+                KeyCode::Up => self.repository_action = self.repository_action.saturating_sub(1),
+                KeyCode::Down => self.repository_action = (self.repository_action + 1).min(2),
+                KeyCode::Enter if self.may_edit_metadata() => match self.repository_action {
+                    0 => self.make_primary(index),
+                    1 => self.toggle_mount_scope(index),
+                    _ => {
+                        self.remove_repo(index);
+                        self.repository = None;
+                        self.details_cursor = self.details_cursor.min(self.detail_rows().len() - 1);
+                    }
+                },
+                _ => {}
+            }
+            return EditorAction::None;
+        }
         if self.text.is_some() {
             return self.text_key(key);
         }
         match key.code {
+            KeyCode::PageUp if self.screen == Screen::Settings => {
+                self.settings_cursor = self.settings_cursor.saturating_sub(10);
+                return EditorAction::None;
+            }
+            KeyCode::PageDown if self.screen == Screen::Settings => {
+                self.settings_cursor =
+                    (self.settings_cursor + 10).min(self.baseline.config.len().saturating_sub(1));
+                return EditorAction::None;
+            }
             KeyCode::PageUp => {
                 self.scroll = self.scroll.saturating_sub(5);
                 return EditorAction::None;
@@ -396,7 +500,10 @@ impl ProjectEditor {
                     self.text = Some((TextTarget::AddRepository, TextEdit::new(false)))
                 }
                 DetailRow::SetupSource => self.toggle_setup_source(),
-                DetailRow::Repo(i) => self.make_primary(i),
+                DetailRow::Repo(i) => {
+                    self.repository = Some(i);
+                    self.repository_action = 0;
+                }
             },
             KeyCode::Char(' ') if row == DetailRow::SetupSource => self.toggle_setup_source(),
             KeyCode::Char('p') => {
@@ -489,13 +596,14 @@ impl ProjectEditor {
                 self.settings_cursor = (self.settings_cursor + 1).min(count.saturating_sub(1))
             }
             _ if !self.may_edit_config() => {}
-            KeyCode::Enter => {
+            KeyCode::Enter | KeyCode::Char('e') => {
                 if let Some(entry) = self.baseline.config.get(self.settings_cursor) {
                     if entry.settable {
                         let current = match self.staged_config(&entry.key) {
                             Some(v) => v.cloned(),
                             None => entry.project_value.clone(),
                         };
+                        self.notice = None;
                         let mut edit = TextEdit::new(false);
                         edit.set_text(&current.map(|v| display_value(&v)).unwrap_or_default());
                         edit.move_end();
@@ -586,10 +694,22 @@ impl ProjectEditor {
     fn text_key(&mut self, key: KeyEvent) -> EditorAction {
         let (target, edit) = self.text.as_mut().unwrap();
         match key.code {
-            KeyCode::Esc => self.text = None,
+            KeyCode::Esc => {
+                self.text = None;
+                self.notice = None;
+            }
             KeyCode::Enter => {
                 let value = edit.text.clone();
                 let target = target.clone();
+                if let TextTarget::Config(ref field) = target {
+                    use crate::data::config::fields;
+                    let result = fields::resolve(field)
+                        .and_then(|r| fields::parse_input(r.key, value.trim()));
+                    if let Err(error) = result {
+                        self.notice = Some(error.to_string());
+                        return EditorAction::None;
+                    }
+                }
                 self.text = None;
                 self.commit_text(target, value);
             }
@@ -634,7 +754,7 @@ impl ProjectEditor {
                     .iter()
                     .find(|e| e.key == key)
                     .and_then(|e| e.project_value.clone());
-                let value = parse_value(&value);
+                let value = serde_json::Value::String(value.trim().to_string());
                 // Typing back the stored value stages nothing.
                 if base.as_ref() != Some(&value) {
                     self.draft
@@ -645,12 +765,6 @@ impl ProjectEditor {
         }
         self.touched();
     }
-}
-
-/// Text input → JSON value: valid JSON is taken as typed (numbers, booleans,
-/// lists), anything else is a string. Layer 2 validates the value.
-pub fn parse_value(text: &str) -> serde_json::Value {
-    serde_json::from_str(text.trim()).unwrap_or_else(|_| serde_json::Value::String(text.into()))
 }
 
 /// A value for display: strings without quotes, everything else as JSON.

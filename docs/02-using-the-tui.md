@@ -699,8 +699,8 @@ review and save the whole draft.
 
 | Section | Keys |
 |---|---|
-| Project details | **Enter** edits the name, adds a repository, toggles setup source, or makes the selected repository primary. **m** changes mount scope; **p** makes primary; **r** or **Delete** removes a repository. **Esc** returns to overview. |
-| Project settings | The list shows project value, effective value, and setting source. **Enter** changes a value; **u** or **Delete** unsets it. **Esc** returns to overview. |
+| Project details | **Enter** edits the name, adds a repository, toggles setup source, or opens repository settings. In repository settings, choose an action with **Up/Down** and **Enter**: make primary, change mount scope, or remove from the project. **m** changes mount scope; **p** makes primary; **r** or **Delete** removes a repository. **Esc** returns to overview. |
+| Project settings | The config table shows only project-level settings, with the project draft, saved effective value, and source. **Enter** or **e** edits a value using the same formats as `config show`; the detail pane explains the setting and expected format. **u** or **Delete** removes the project override so it inherits again. An asterisk marks a pending change. **Esc** returns to overview. |
 | Review and save | Review pending changes, validation problems, and affected repositories. **Enter** or **s** saves when checks pass; **v** checks again; **r** reviews the kept draft against the latest revision after a conflict. **Esc** returns to overview. |
 | Approval review | A project needing approval shows changes since approval, or explains that previous binding details are unavailable and lists all current repositories. Press **a** to approve. |
 | Unsaved changes | **Esc** from the overview asks what to do. **d** discards and closes; **Esc**, **k**, or **Enter** keeps editing. |

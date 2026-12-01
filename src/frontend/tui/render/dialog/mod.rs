@@ -132,7 +132,7 @@ pub(super) fn render_dialog(dialog: &dialogs::Dialog, area: Rect, frame: &mut Fr
     }
 }
 
-mod input;
+pub(super) mod input;
 mod misc;
 mod queue;
 mod review;
