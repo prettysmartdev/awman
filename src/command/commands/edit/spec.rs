@@ -72,6 +72,7 @@ pub(super) async fn run(
     let mut run_opts = run_options(flags);
     run_opts.command_secrets = engines.command_secrets();
     run_opts.directory_overlays = collected.directories;
+    run_opts.ssh_directories = collected.ssh_directories;
     run_opts.include_all_skills = collected.include_all_skills;
     run_opts.named_skills = collected.named_skills;
     run_opts.env_passthrough =

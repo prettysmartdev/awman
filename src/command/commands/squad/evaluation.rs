@@ -1186,12 +1186,11 @@ impl LocalTaskEvaluator {
         // user-specified overlay: it is how the leader reports its verdict for
         // this run, and its container path is fixed and documented so the
         // prompt can name it outright.
-        let mut directory_overlays = collected.directories.clone();
-        directory_overlays.push(crate::engine::overlay::DirectorySpec {
+        let run_mount = crate::engine::overlay::DirectorySpec {
             host: run_log_dir.to_string_lossy().into_owned(),
             container: RUN_DIR_CONTAINER_PATH.to_string(),
             permission: OverlayPermission::ReadWrite,
-        });
+        };
 
         AgentRunOptions {
             yolo: Some(YoloMode::Enabled),
@@ -1208,7 +1207,9 @@ impl LocalTaskEvaluator {
             } else {
                 Some(collected.env_passthrough.clone())
             },
-            directory_overlays,
+            directory_overlays: collected.directories.clone(),
+            ssh_directories: collected.ssh_directories.clone(),
+            command_mounts: vec![run_mount],
             include_all_skills: collected.include_all_skills,
             named_skills: collected.named_skills.clone(),
             context_overlays: vec![ContextOverlay {

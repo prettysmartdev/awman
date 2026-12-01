@@ -239,6 +239,8 @@ pub struct AgentRunOptions {
     pub env_passthrough: Option<Vec<String>>,
     /// User-supplied directory overlays.
     pub directory_overlays: Vec<DirectorySpec>,
+    /// Narrowly typed read-only `ssh()` mounts, kept apart from `dir()`.
+    pub ssh_directories: Vec<DirectorySpec>,
     /// Host-authored outputs and verified Git sidecars, never parsed from
     /// repository/config/workflow overlay expressions.
     pub command_mounts: Vec<DirectorySpec>,
@@ -1805,6 +1807,7 @@ impl AgentEngine {
         }
         let request = OverlayRequest {
             directories: run.directory_overlays.clone(),
+            ssh_directories: run.ssh_directories.clone(),
             include_all_skills: run.include_all_skills,
             named_skills: run.named_skills.clone(),
             agent: Some(agent.clone()),
@@ -2247,7 +2250,10 @@ impl AgentEngine {
             }
             tracing::debug!("--allow-docker is a no-op for a published SBX workload");
         }
-        if !run.directory_overlays.is_empty() || !run.command_mounts.is_empty() {
+        if !run.directory_overlays.is_empty()
+            || !run.ssh_directories.is_empty()
+            || !run.command_mounts.is_empty()
+        {
             return Err(def.sbx_option_refusal("directory overlays or command mounts"));
         }
         if run.include_all_skills || !run.named_skills.is_empty() {

@@ -752,6 +752,60 @@ fn dir_overlays_never_mount_awman_state_or_credential_stores() {
         let error = mounts(&named, vec![], vec![overlay]).unwrap_err();
         assert!(error.contains("protected host state"), "{entry}: {error}");
     }
+    let ssh = awman::data::config::overlays::parse_overlay_list_with_env("ssh()", &f.env).unwrap();
+    let collected = named
+        .effective_config()
+        .collected_overlays(ssh, None, None)
+        .unwrap();
+    assert_eq!(collected.ssh_directories.len(), 1);
+    let ssh_mounts = OverlayEngine::new(&named)
+        .unwrap()
+        .build_overlays(
+            &named,
+            &OverlayRequest {
+                ssh_directories: collected.ssh_directories,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(ssh_mounts.len(), 1);
+    assert_eq!(ssh_mounts[0].host_path, home.join(".ssh"));
+    assert_eq!(ssh_mounts[0].permission, OverlayPermission::ReadOnly);
+    let forged = OverlayEngine::new(&named)
+        .unwrap()
+        .build_overlays(
+            &named,
+            &OverlayRequest {
+                ssh_directories: vec![dir(
+                    &home.join(".ssh"),
+                    "/data/keys",
+                    OverlayPermission::ReadWrite,
+                )],
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+    assert!(forged.to_string().contains("invalid ssh() mount grant"));
+    #[cfg(unix)]
+    {
+        std::fs::remove_dir(home.join(".ssh")).unwrap();
+        std::os::unix::fs::symlink(home.join(".gnupg"), home.join(".ssh")).unwrap();
+        let alias = OverlayEngine::new(&named)
+            .unwrap()
+            .build_overlays(
+                &named,
+                &OverlayRequest {
+                    ssh_directories: vec![dir(
+                        &home.join(".ssh"),
+                        "~/.ssh",
+                        OverlayPermission::ReadOnly,
+                    )],
+                    ..Default::default()
+                },
+            )
+            .unwrap_err();
+        assert!(alias.to_string().contains("must be a real directory"));
+    }
     // An ordinary directory is still mounted.
     let ordinary = f.sandbox.work().join("ordinary");
     std::fs::create_dir_all(&ordinary).unwrap();

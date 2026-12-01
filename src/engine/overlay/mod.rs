@@ -94,6 +94,8 @@ pub struct ContextOverlay {
 pub struct OverlayRequest {
     /// Inline directory specs (host:container[:perm]).
     pub directories: Vec<DirectorySpec>,
+    /// Read-only credential mounts produced only by `ssh()` expressions.
+    pub ssh_directories: Vec<DirectorySpec>,
     /// When true, mount all skill directories.
     pub include_all_skills: bool,
     /// Named skills to mount (when `include_all_skills` is false).
@@ -552,13 +554,35 @@ impl OverlayEngine {
         let mut staged_credentials = Vec::new();
         let project_context_home = ProjectContextHome::resolve(session)?;
 
-        // 1. User-supplied directory overlays.
-        for (spec, command_authored) in request
-            .directories
+        // 1. The typed ssh() grant takes the canonical SSH destination when
+        // another overlay names the same host source. General user directories
+        // and command-authored mounts follow it.
+        for (spec, command_authored, ssh_grant) in request
+            .ssh_directories
             .iter()
-            .map(|s| (s, false))
-            .chain(command_mounts.iter().map(|s| (s, true)))
+            .map(|s| (s, false, true))
+            .chain(request.directories.iter().map(|s| (s, false, false)))
+            .chain(command_mounts.iter().map(|s| (s, true, false)))
         {
+            if ssh_grant {
+                let expected = session.env().home_dir().map(|home| home.join(".ssh"));
+                if expected
+                    .as_ref()
+                    .is_none_or(|path| spec.host != path.to_string_lossy())
+                    || spec.container != "~/.ssh"
+                    || spec.permission != OverlayPermission::ReadOnly
+                {
+                    return Err(EngineError::Config("invalid ssh() mount grant".into()));
+                }
+                let source = std::fs::symlink_metadata(&spec.host).map_err(|e| {
+                    EngineError::Config(format!("ssh() host directory is unavailable: {e}"))
+                })?;
+                if !source.file_type().is_dir() {
+                    return Err(EngineError::Config(
+                        "ssh() host path must be a real directory, not a symlink".into(),
+                    ));
+                }
+            }
             let resolved = self.resolve_user_overlay(
                 spec,
                 session.working_dir(),
@@ -577,7 +601,15 @@ impl OverlayEngine {
             // WI 0045: no general overlay, in any session or container kind
             // (agents, setup/teardown phases, background steps), may mount
             // awman's own state; a named project also refuses credential stores.
-            if !command_authored {
+            if ssh_grant {
+                // The typed grant covers only the SSH store, never an alias
+                // into awman's own config or data home.
+                crate::engine::container::options::refuse_protected_overlay_source(
+                    &resolved.host_path,
+                    session.env(),
+                    false,
+                )?;
+            } else if !command_authored {
                 crate::engine::container::options::refuse_protected_overlay_source(
                     &resolved.host_path,
                     session.env(),

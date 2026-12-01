@@ -568,6 +568,7 @@ impl Command for ExecPromptCommand {
                     frontend.as_mut(),
                 )?;
             let directory_overlays = collected.directories;
+            let ssh_directories = collected.ssh_directories;
             let mut command_mounts = Vec::new();
             let outputs_dir = self
                 .output_dir
@@ -617,6 +618,7 @@ impl Command for ExecPromptCommand {
                     Some(collected.env_passthrough)
                 },
                 directory_overlays,
+                ssh_directories,
                 command_mounts,
                 include_all_skills: collected.include_all_skills,
                 named_skills: collected.named_skills,

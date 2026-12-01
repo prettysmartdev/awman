@@ -502,6 +502,7 @@ impl Command for ChatCommand {
                     Some(collected.env_passthrough)
                 },
                 directory_overlays: collected.directories,
+                ssh_directories: collected.ssh_directories,
                 include_all_skills: collected.include_all_skills,
                 named_skills: collected.named_skills,
                 system_prompt,
@@ -540,10 +541,8 @@ impl Command for ChatCommand {
                         // workspace: a read-only chat must not commit or
                         // rewrite refs there.
                         super::workspace_access::restrict_to_access(&mut overlay, workspace_access);
-                        run_opts.command_mounts.push(overlay);
-                    } else {
-                        run_opts.directory_overlays.push(overlay);
                     }
+                    run_opts.command_mounts.push(overlay);
                 }
             }
 

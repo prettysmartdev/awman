@@ -167,6 +167,10 @@ The following rules refine the project contract below:
   writable at another guest path. Dedicated context/output/credential constructors retain only
   their exact existing scope grants; generic overlays never inherit the setup exception. Reject
   global config/data/trust stores configured inside the selected project folder.
+  `ssh()` retains its typed read-only grant for exactly the session owner's `~/.ssh` at the
+  container user's `~/.ssh`; parsing and collection must keep it distinct from `dir()` so a
+  repository-provided directory overlay cannot borrow that credential exception. A symlinked
+  `.ssh` source or an alias into awman's config/data home does not receive the grant.
 - Host reads of live agent-editable setup must use held no-follow directory/file handles, regular
   file checks, bounded reads and identity verification, including Windows reparse protection.
   Check-then-open is insufficient. Refuse multiply linked protected setup inputs and special files.

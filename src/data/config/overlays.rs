@@ -91,10 +91,13 @@ pub struct ContextOverlaySpec {
     pub permission: OverlayPermission,
 }
 
-/// A parsed overlay expression: directory mount, skill, env passthrough, or context.
+/// A parsed overlay expression. `ssh()` keeps its credential provenance
+/// separate from a general directory mount through collection and launch.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum TypedOverlay {
     Directory(DirectorySpec),
+    /// The narrowly typed, read-only `ssh()` credential grant.
+    Ssh(DirectorySpec),
     Skill(SkillSpec),
     Env(String),
     Context(ContextOverlaySpec),
@@ -104,6 +107,7 @@ pub enum TypedOverlay {
 #[derive(Debug, Clone, Default)]
 pub struct CollectedOverlays {
     pub directories: Vec<DirectorySpec>,
+    pub ssh_directories: Vec<DirectorySpec>,
     pub include_all_skills: bool,
     pub named_skills: Vec<String>,
     pub env_passthrough: Vec<String>,
@@ -270,7 +274,7 @@ fn parse_single_typed_overlay(
             }
             let home = home.ok_or_else(|| "ssh(): home directory is unavailable in this session".to_string())?;
             let ssh_host = home.join(".ssh").to_string_lossy().into_owned();
-            Ok(TypedOverlay::Directory(DirectorySpec {
+            Ok(TypedOverlay::Ssh(DirectorySpec {
                 host: ssh_host,
                 container: "~/.ssh".to_string(),
                 permission: OverlayPermission::ReadOnly,
@@ -458,6 +462,7 @@ impl EffectiveConfig {
     ) -> Result<CollectedOverlays, DataError> {
         let ec = self;
         let mut dirs = Vec::new();
+        let mut ssh_directories = Vec::new();
         let mut include_all_skills = false;
         let mut named_skills: Vec<String> = Vec::new();
         let mut env_passthrough: Vec<String> = Vec::new();
@@ -465,6 +470,11 @@ impl EffectiveConfig {
 
         let mut process_typed = |typed: TypedOverlay| match typed {
             TypedOverlay::Directory(spec) => dirs.push(spec),
+            TypedOverlay::Ssh(spec) => {
+                if !ssh_directories.contains(&spec) {
+                    ssh_directories.push(spec);
+                }
+            }
             TypedOverlay::Skill(SkillSpec::All) => include_all_skills = true,
             TypedOverlay::Skill(SkillSpec::Named(name)) => {
                 if !named_skills.contains(&name) {
@@ -534,6 +544,7 @@ impl EffectiveConfig {
 
         Ok(CollectedOverlays {
             directories: dirs,
+            ssh_directories,
             include_all_skills,
             named_skills,
             env_passthrough,

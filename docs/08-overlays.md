@@ -57,7 +57,7 @@ Mounts your SSH key directory into the container for Git operations and SSH-base
 ssh()
 ```
 
-This is shorthand that expands to mounting `~/.ssh` from the host as read-only into `~/.ssh` inside the container. It takes no arguments.
+This grants a read-only mount of `~/.ssh` from the host at `~/.ssh` inside the container. It takes no arguments.
 
 **Why:** When your workflow needs to push code to a remote repository or authenticate via SSH, you need access to your private keys. `ssh()` makes this automatic without manual directory wiring.
 
@@ -68,7 +68,7 @@ type = "push_branch"
 overlays = ["ssh()"]
 ```
 
-**Security:** SSH keys are always mounted read-only. The agent cannot modify or replace your keys, only use them for authentication.
+**Security:** SSH keys are always mounted read-only. The host `~/.ssh` must be a real directory, not a symlink. The agent cannot modify or replace your keys, only use them for authentication.
 
 ### `env(VAR_NAME)`
 
@@ -779,7 +779,7 @@ Paths starting with `~/` are expanded to your home directory when the overlay is
 
 ```
 dir(~/my-data:/container/data:ro)  →  dir(/home/alice/my-data:/container/data:ro)
-ssh()                              →  dir(/home/alice/.ssh:~/.ssh:ro)  [internally]
+ssh()                              →  read-only typed mount of /home/alice/.ssh at ~/.ssh
 ```
 
 This expansion happens at parse time, so the paths are absolute in all downstream layers.

@@ -669,7 +669,10 @@ impl AgentDefinition {
             if run.allow_docker && route.is_owned_workload() {
                 return Err(self.sbx_option_refusal("--allow-docker"));
             }
-            if !run.directory_overlays.is_empty() || !run.command_mounts.is_empty() {
+            if !run.directory_overlays.is_empty()
+                || !run.ssh_directories.is_empty()
+                || !run.command_mounts.is_empty()
+            {
                 return Err(self.sbx_option_refusal("directory overlays or command mounts"));
             }
         }

@@ -70,6 +70,7 @@ fn directories(collected: &CollectedOverlays) -> String {
         collected
             .directories
             .iter()
+            .chain(collected.ssh_directories.iter())
             .map(|dir| {
                 format!(
                     "- `{}` ({}) — from host `{}`",

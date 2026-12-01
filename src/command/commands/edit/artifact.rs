@@ -174,6 +174,7 @@ pub(crate) async fn run(
     run_opts.context_overlays = context_overlays;
     run_opts.system_prompt = system_prompt;
     run_opts.directory_overlays = collected.directories;
+    run_opts.ssh_directories = collected.ssh_directories;
     run_opts.include_all_skills = collected.include_all_skills;
     run_opts.named_skills = collected.named_skills;
     run_opts.env_passthrough =

@@ -1,12 +1,137 @@
 //! Overlay environment delivery through the agent option builder.
 
 use awman::command::dispatch::Engines;
+use awman::command::work_item::{prepare_work_item_input, ResolvedWorkItem, WorkItemOrigin};
+use awman::data::config::overlays::TypedOverlay;
 use awman::data::secret::{CommandSecrets, SecretString};
 use awman::data::session::{AgentName, Session, SessionOpenOptions};
 use awman::engine::agent::AgentRunOptions;
 use awman::engine::container::options::ResolvedContainerOptions;
+use awman::engine::overlay::{OverlayEngine, OverlayRequest};
 use awman_test_support::fixtures::RepoBuilder;
 use std::sync::Arc;
+
+#[test]
+fn private_work_item_is_available_to_phase_as_command_mount_but_not_as_user_directory() {
+    let s = crate::support::sandbox(
+        "engine::overlay::private_work_item_is_available_to_phase_as_command_mount_but_not_as_user_directory",
+    );
+    let repo = RepoBuilder::new(&s, "private-phase-input")
+        .file("README.md", "fixture")
+        .init();
+    let session = Session::open_at_git_root(
+        repo.path().into(),
+        repo.path().into(),
+        SessionOpenOptions {
+            env: Some(crate::support::env_snapshot(&s)),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let item = ResolvedWorkItem {
+        origin: WorkItemOrigin::Remote {
+            source_id: "https://github.com/example/repo/issues/7".into(),
+            provider: "github".into(),
+        },
+        number: Some(7),
+        key: "remote-0123456789abcdef01234567".into(),
+        title: "Test issue".into(),
+        slug: None,
+        content: "# Test issue\n".into(),
+        issue: None,
+    };
+    let input = prepare_work_item_input(&item, &session).unwrap();
+    let Some(TypedOverlay::Directory(mount)) = input.overlay.as_ref() else {
+        panic!("remote work item must be staged as a file mount");
+    };
+    let engine = OverlayEngine::new(&session).unwrap();
+    let request = OverlayRequest {
+        directories: vec![mount.clone()],
+        ..Default::default()
+    };
+    let refused = engine.build_overlays(&session, &request).unwrap_err();
+    assert!(
+        refused.to_string().contains("protected host state"),
+        "{refused}"
+    );
+    let resolved = engine
+        .build_scoped_overlays(
+            &session,
+            &OverlayRequest::default(),
+            None,
+            std::slice::from_ref(mount),
+        )
+        .unwrap()
+        .0;
+    assert_eq!(resolved.len(), 1);
+    assert_eq!(
+        resolved[0].host_path.as_path(),
+        input.private_file.as_ref().unwrap().path()
+    );
+    assert_eq!(resolved[0].container_path, input.container_path);
+    assert_eq!(
+        resolved[0].permission,
+        awman::engine::container::options::OverlayPermission::ReadOnly
+    );
+    drop(input);
+    s.finish();
+}
+
+#[test]
+fn private_squad_run_directory_is_available_as_command_mount() {
+    let s = crate::support::sandbox(
+        "engine::overlay::private_squad_run_directory_is_available_as_command_mount",
+    );
+    let repo = RepoBuilder::new(&s, "squad-run-mount")
+        .file("README.md", "fixture")
+        .init();
+    let session = Session::open_at_git_root(
+        repo.path().into(),
+        repo.path().into(),
+        SessionOpenOptions {
+            env: Some(crate::support::env_snapshot(&s)),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let run_dir = awman::data::fs::data_paths::data_home(session.env())
+        .unwrap()
+        .join("squad/tasks/example/runs/one");
+    std::fs::create_dir_all(&run_dir).unwrap();
+    let mount = awman::engine::overlay::DirectorySpec {
+        host: run_dir.display().to_string(),
+        container: awman::engine::squad::RUN_DIR_CONTAINER_PATH.into(),
+        permission: awman::engine::container::options::OverlayPermission::ReadWrite,
+    };
+    let engine = OverlayEngine::new(&session).unwrap();
+    let request = OverlayRequest {
+        directories: vec![mount.clone()],
+        ..Default::default()
+    };
+    let refused = engine.build_overlays(&session, &request).unwrap_err();
+    assert!(refused.to_string().contains("protected host state"));
+
+    let resolved = engine
+        .build_scoped_overlays(
+            &session,
+            &OverlayRequest::default(),
+            None,
+            std::slice::from_ref(&mount),
+        )
+        .unwrap()
+        .0;
+    assert_eq!(resolved.len(), 1);
+    assert_eq!(resolved[0].host_path, run_dir);
+    assert_eq!(
+        resolved[0].container_path,
+        std::path::PathBuf::from(&mount.container)
+    );
+    assert_eq!(
+        resolved[0].permission,
+        awman::engine::container::options::OverlayPermission::ReadWrite
+    );
+    s.finish();
+}
 
 #[test]
 fn agent_builder_injects_only_overlay_requested_secrets_as_private_overrides() {

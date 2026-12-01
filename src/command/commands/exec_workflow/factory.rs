@@ -548,6 +548,7 @@ impl CommandLayerFactory {
                 Some(collected.env_passthrough)
             },
             directory_overlays,
+            ssh_directories: collected.ssh_directories,
             command_mounts,
             include_all_skills: collected.include_all_skills,
             named_skills: collected.named_skills,

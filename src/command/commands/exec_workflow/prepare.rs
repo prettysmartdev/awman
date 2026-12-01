@@ -436,8 +436,15 @@ pub(crate) async fn execute_prepared_with_outputs(
     let setup_repos: Vec<Option<String>> = workflow.setup.iter().map(|e| e.repo.clone()).collect();
     let teardown_repos: Vec<Option<String>> =
         workflow.teardown.iter().map(|e| e.repo.clone()).collect();
-    let mut phase_cli_typed = cli_typed.clone();
-    phase_cli_typed.extend(work_item_overlay.clone());
+    let phase_cli_typed = cli_typed.clone();
+    let phase_command_mounts: Vec<_> = work_item_overlay
+        .as_ref()
+        .and_then(|overlay| match overlay {
+            TypedOverlay::Directory(directory) => Some(directory.clone()),
+            _ => None,
+        })
+        .into_iter()
+        .collect();
     let mut prerequisites = prerequisites;
     // The pre-teardown re-check probes the checkout the steps really mount.
     prerequisites.flow.set_worktree(worktree_path.clone());
@@ -743,6 +750,7 @@ pub(crate) async fn execute_prepared_with_outputs(
                 engines,
                 &session,
                 &phase_cli_typed,
+                &phase_command_mounts,
                 &setup_entry_overlays,
                 worktree_git_mount.as_ref(),
                 &base_image,
@@ -977,6 +985,7 @@ pub(crate) async fn execute_prepared_with_outputs(
                     engines,
                     &session,
                     &phase_cli_typed,
+                    &phase_command_mounts,
                     &teardown_entry_overlays,
                     worktree_git_mount.as_ref(),
                     &base_image,
@@ -1681,6 +1690,7 @@ pub(crate) fn collect_single_entry_overlays(
     engines: &Engines,
     session: &Session,
     cli_typed: &[TypedOverlay],
+    command_mounts: &[crate::engine::overlay::DirectorySpec],
     entry_overlays: Option<&[String]>,
     image_tag: Option<&str>,
 ) -> Result<
@@ -1724,6 +1734,7 @@ pub(crate) fn collect_single_entry_overlays(
         .or_else(|| crate::engine::overlay::detect_home_from_dockerfile(&dockerfile_path));
     let request = crate::engine::overlay::OverlayRequest {
         directories: collected.directories,
+        ssh_directories: collected.ssh_directories,
         include_all_skills: false,
         named_skills: Vec::new(),
         agent: None,
@@ -1735,7 +1746,8 @@ pub(crate) fn collect_single_entry_overlays(
     };
     let overlay_specs = engines
         .overlay_engine
-        .build_overlays(session, &request)
+        .build_scoped_overlays(session, &request, None, command_mounts)
+        .map(|(overlays, _)| overlays)
         .map_err(|e| {
             CommandError::Other(format!(
                 "failed to resolve overlays for setup/teardown container: {e}",
@@ -1777,6 +1789,7 @@ pub(crate) fn resolve_phase_overlays(
     engines: &Engines,
     session: &Session,
     cli_typed: &[TypedOverlay],
+    command_mounts: &[crate::engine::overlay::DirectorySpec],
     entries: &[Option<Vec<String>>],
     worktree_git_mount: Option<&crate::engine::container::options::OverlaySpec>,
     image_tag: &str,
@@ -1788,6 +1801,7 @@ pub(crate) fn resolve_phase_overlays(
                 engines,
                 session,
                 cli_typed,
+                command_mounts,
                 entry.as_deref(),
                 Some(image_tag),
             )?;
@@ -1829,14 +1843,24 @@ pub(crate) async fn finish_cancelled_cleanup(
             crate::command::work_item::prepare_work_item_input(&item, original_session)
         })
         .transpose()?;
-    if let Some(input) = &recovery_input {
-        cleanup.cli_overlays.retain(|overlay| {
-            !matches!(overlay,
-            TypedOverlay::Directory(directory)
-                if directory.container == input.container_path.to_string_lossy())
-        });
-        cleanup.cli_overlays.extend(input.overlay.clone());
-    }
+    // Older cleanup records saved the private input alongside user overlays.
+    // Remove that stale source; the newly staged file is a command mount.
+    let recovery_command_mounts: Vec<_> = recovery_input
+        .as_ref()
+        .and_then(|input| {
+            cleanup.cli_overlays.retain(|overlay| {
+                !matches!(overlay,
+                    TypedOverlay::Directory(directory)
+                        if directory.container == input.container_path.to_string_lossy())
+            });
+            input.overlay.as_ref()
+        })
+        .and_then(|overlay| match overlay {
+            TypedOverlay::Directory(directory) => Some(directory.clone()),
+            _ => None,
+        })
+        .into_iter()
+        .collect();
     // A named-project run resumes its cleanup with the binding map it ran
     // with. A Default record can never be finished from a named session (or
     // the reverse): the mounts would not be the ones the run used.
@@ -1921,6 +1945,7 @@ pub(crate) async fn finish_cancelled_cleanup(
             engines,
             &session,
             &cleanup.cli_overlays,
+            &recovery_command_mounts,
             &entries,
             mount.as_ref(),
             &cleanup.image,
