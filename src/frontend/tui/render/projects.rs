@@ -433,17 +433,10 @@ pub(super) fn render_modal(app: &App, area: Rect, frame: &mut Frame) {
             }
         })
         .collect();
-    let rows = text
-        .iter()
-        .map(|line| line.width().max(1).div_ceil(body.width.max(1) as usize))
-        .sum::<usize>();
+    let paragraph = Paragraph::new(text).wrap(Wrap { trim: false });
+    let rows = paragraph.line_count(body.width);
     let scroll = scroll.min(rows.saturating_sub(body.height as usize) as u16);
-    frame.render_widget(
-        Paragraph::new(text)
-            .wrap(Wrap { trim: false })
-            .scroll((scroll, 0)),
-        body,
-    );
+    frame.render_widget(paragraph.scroll((scroll, 0)), body);
     if let Some(editor) = editor.filter(|_| input_height > 0) {
         let box_area = Rect::new(inner.x, footer_y - 3, inner.width, 3);
         let block = Block::default()
