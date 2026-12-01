@@ -31,6 +31,9 @@ awman exec workflow aspec/workflows/implement-hard.toml --work-item 0027
 # Run a workflow against a GitHub issue, regardless of workItems.source
 awman exec workflow aspec/workflows/implement-hard.toml --work-item github:84
 
+# Run a workflow against a Linear issue
+awman exec workflow aspec/workflows/implement-hard.toml --work-item linear:ENG-123
+
 # Run a workflow without a work item
 awman exec workflow aspec/workflows/dependency-upgrade.toml
 
@@ -38,7 +41,7 @@ awman exec workflow aspec/workflows/dependency-upgrade.toml
 awman exec workflow --dynamic --work-item 42
 ```
 
-Use `exec workflow` to run any workflow file. If you don't want to write a workflow file yourself, see [Dynamic Workflows](06-dynamic-workflows.md) — `--dynamic` launches a leader agent that designs a purpose-built workflow for its required work item and then executes it automatically. A regular workflow can run without a work item; associate one with `--work-item` for template substitution. A missing or unreadable reference is an error, and dynamic workflows require an item. See [API mode](09-api-and-remote-mode.md) for usage in CI and scripting contexts. For GitHub issues, see [GitHub Integration](10-github-integration.md).
+Use `exec workflow` to run any workflow file. If you don't want to write a workflow file yourself, see [Dynamic Workflows](06-dynamic-workflows.md) — `--dynamic` launches a leader agent that designs a purpose-built workflow for its required work item and then executes it automatically. A regular workflow can run without a work item; associate one with `--work-item` for template substitution. A missing or unreadable reference is an error, and dynamic workflows require an item. See [API mode](09-api-and-remote-mode.md) for usage in CI and scripting contexts. For GitHub and Linear work items, see [GitHub and Linear integration](10-github-integration.md).
 
 The TUI shows the **Workflow Overview** between the execution window and the command box. After each step, press **Enter** to advance or **Esc** to pause. State is saved so you can resume later.
 
@@ -798,12 +801,12 @@ Template variables are substituted in step `prompt` values and in the string fie
 
 | Variable | Replaced with |
 |----------|--------------|
-| `{{work_item_number}}` | Zero-padded four-digit work item number (e.g. `0027`) |
-| `{{work_item}}` | Bare numeric work item number (e.g. `27`) |
+| `{{work_item_number}}` | Zero-padded four-digit number when available (e.g. `0027`); a Linear identifier (e.g. `ENG-123`) for Linear items |
+| `{{work_item}}` | Bare numeric work item number (e.g. `27`); otherwise the stable work item key |
 | `{{work_item_content}}` | Full text of the work item Markdown file |
 | `{{work_item_section:[Name]}}` | Content of the named `## Name` section from the work item file (case-insensitive heading match, trailing colons stripped) |
 
-When a work item is supplied, its content and available number are substituted for these variables. Without an item, `{{work_item*}}` placeholders are replaced with empty strings and a warning is emitted. A reference that does not resolve is an error; awman does not continue with an empty substitute.
+When a work item is supplied, its content and available number or identifier are substituted for these variables. Without an item, `{{work_item*}}` placeholders are replaced with empty strings and a warning is emitted. A reference that does not resolve is an error; awman does not continue with an empty substitute.
 
 A section that the work item does not have is replaced with an empty string. Any other `{{...}}` text is left as written.
 
@@ -1048,7 +1051,7 @@ The main `exec workflow` flags (see the [Command Reference](14-command-reference
 
 | Flag | Description |
 |------|-------------|
-| `--work-item <REF>` | Supply a local or external work item for [template variables](#template-variables). Bare values follow `workItems.source`; explicit local, GitHub and HTTP references select their source |
+| `--work-item <REF>` | Supply a local or external work item for [template variables](#template-variables). Bare values follow `workItems.source`; explicit local, GitHub, Linear and HTTP references select their source |
 | `--agent <NAME>` | Default agent for steps that don't name one (a workflow-level `agent` takes precedence) |
 | `--model <NAME>` | Default model for steps that don't set one (a workflow-level `model` takes precedence) |
 | `--agent-flag=<ARG>` | Extra argument for the default agent's command, replacing its `agents.flags` entry. Repeatable |

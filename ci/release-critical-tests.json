@@ -7,6 +7,7 @@
     "awman-cli::artifact signed_boot::linux_artifact_runs_an_offline_session"
   ],
   "artifact.access-reduction": [
+    "awman-cli::artifact switches::linear_endpoint_override_is_isolated_and_loopback_only",
     "awman-cli::artifact switches::runtime_opt_ins_have_no_effect_without_isolation",
     "awman-cli::artifact switches::test_isolation_only_reduces_access"
   ],

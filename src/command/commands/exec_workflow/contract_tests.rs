@@ -331,3 +331,20 @@ fn prerequisite_review_describes_the_whole_workflow_and_image_preparation() {
     let concrete = crate::command::prompts::prerequisite_report(&report, next);
     assert!(concrete.body.contains("calculated for this workflow"));
 }
+
+#[test]
+fn linear_resume_displays_the_identifier_without_changing_the_state_key() {
+    let mut item =
+        crate::data::workflow_prompt_template::WorkItemContext::from_legacy(7, "body".into());
+    assert_eq!(item.display_label(), "0007");
+    item.number = None;
+    item.identifier = Some("ENG-123".into());
+    item.key = "remote-012345678901234567890123".into();
+    let prompt = WorkflowResumePrompt::new("Workflow".into(), None, None, true, 0, 1, vec![])
+        .with_work_item_context(Some(&item));
+    assert_eq!(prompt.work_item_key.as_deref(), Some(item.key.as_str()));
+    assert!(prompt.body.contains("Work item: ENG-123"));
+    assert!(!prompt.body.contains(&item.key));
+    item.identifier = None;
+    assert_eq!(item.display_label(), item.key);
+}

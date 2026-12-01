@@ -72,6 +72,15 @@ failure tails, and protects secrets spanning byte chunks.
   scoped, but `workItems.providers.<name>` definitions are global-only. A
   repository checkout is untrusted input and cannot choose the destination
   that receives a user's provider token or replace trusted provider settings.
+  Linear uses the fixed first-party endpoint and receives its API key from the
+  receiving awman process's `LINEAR_API_KEY` environment. The repository may
+  select `workItems.source = "linear"` and provide a Linear team UUID for
+  creation, but cannot configure a provider URL or key. A remote client does
+  not forward its Linear key to the server. The key is consumed by awman for
+  issue operations and is not granted to the agent unless an independent,
+  explicit environment grant authorizes it. Linear issue drafts publish while
+  an edit agent runs; cancellation is not rollback. A conflict or uncertain
+  create retains the draft for recovery and an uncertain create is not retried.
   HTTP providers must use HTTPS, except for literal loopback HTTP used by a
   local service. Provider URLs must stay under the configured base URL;
   URL validation happens before credentials are attached, redirects are not

@@ -446,6 +446,7 @@ mod tests {
                         title: "Title".into(),
                         body: body.into(),
                         provider: "http:test".into(),
+                        linear: None,
                     }),
                     uploaded: false,
                 },

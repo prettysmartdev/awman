@@ -444,6 +444,18 @@ async fn remediation_inherits_workflow_progress_and_invocation() {
         assert!(!prompt.contains("one-shot"));
         assert!(!prompt.contains("step 1 of"));
     }
+    let context = workflow.work_item_context.as_mut().unwrap();
+    context.number = None;
+    context.identifier = Some("ENG-123".into());
+    context.title = "Linear context title".into();
+    let info = workflow.build_workflow_step_info("build").unwrap();
+    assert_eq!(info.work_item_number, None);
+    assert_eq!(info.work_item_identifier.as_deref(), Some("ENG-123"));
+    let prompt = ContextPromptBuilder::new()
+        .with_workflow(&info)
+        .build()
+        .unwrap();
+    assert!(prompt.contains("Work item: ENG-123\nLinear context title\n"));
     s.finish();
 }
 

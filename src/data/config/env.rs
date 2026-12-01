@@ -38,6 +38,10 @@ pub const AWMAN_TEST_PREFIX: &str = "AWMAN_TEST_";
 /// `GITHUB_TOKEN` — optional token used by the GitHub issue provider.
 pub const GITHUB_TOKEN: &str = "GITHUB_TOKEN";
 
+/// `LINEAR_API_KEY` — the Linear personal API key, the only credential of the
+/// Linear issue provider. There is no config key for it or for another name.
+pub const LINEAR_API_KEY: &str = "LINEAR_API_KEY";
+
 /// Trusted host Git transport overrides, preserved by remote-session push-back.
 pub const AWMAN_LEASE_CREDENTIAL_FILE: &str = "AWMAN_LEASE_CREDENTIAL_FILE";
 /// WI 0145: the push-session credential socket the hidden Git helper relays
@@ -94,6 +98,11 @@ pub const AWMAN_TEST_SBX: &str = "AWMAN_TEST_SBX";
 /// runtime's state directory.
 pub const AWMAN_TEST_BUILTIN: &str = "AWMAN_TEST_BUILTIN";
 
+/// `AWMAN_TEST_LINEAR_API_URL` — under [`AWMAN_TEST_ISOLATION`] only, a
+/// loopback GraphQL fake used in place of the fixed Linear endpoint. See
+/// [`EnvSnapshot::test_linear_api_url`].
+pub const AWMAN_TEST_LINEAR_API_URL: &str = "AWMAN_TEST_LINEAR_API_URL";
+
 /// Every `AWMAN_*` name awman reads as a **process variable** rather than as
 /// config: the storage root, the session id, the squad bearer key and the
 /// test switches. None of these is ever resolved against the key table, and
@@ -110,6 +119,7 @@ pub const PROCESS_VARS: &[&str] = &[
     AWMAN_TEST_APPLE_CONTAINER,
     AWMAN_TEST_SBX,
     AWMAN_TEST_BUILTIN,
+    AWMAN_TEST_LINEAR_API_URL,
 ];
 
 /// Whether `name` is an `AWMAN_*` config variable (as opposed to a process
@@ -543,6 +553,19 @@ impl EnvSnapshot {
     /// `GITHUB_TOKEN` if set and non-empty.
     pub fn github_token(&self) -> Option<&str> {
         self.get(GITHUB_TOKEN).filter(|v| !v.is_empty())
+    }
+
+    /// `LINEAR_API_KEY` if set and non-empty.
+    pub fn linear_api_key(&self) -> Option<&str> {
+        self.get(LINEAR_API_KEY).filter(|v| !v.is_empty())
+    }
+
+    /// `AWMAN_TEST_LINEAR_API_URL` if set and non-empty, and only when this
+    /// snapshot is under test isolation. The caller still has to require a
+    /// loopback address before sending a request there.
+    pub fn test_linear_api_url(&self) -> Option<&str> {
+        self.get(AWMAN_TEST_LINEAR_API_URL)
+            .filter(|v| !v.is_empty() && self.test_isolation())
     }
 
     /// `SHELL` if set and non-empty.

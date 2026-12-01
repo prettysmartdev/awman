@@ -11,6 +11,7 @@ pub struct WorkflowStepInfo {
     pub total_steps: usize,
     pub steps: Vec<(String, WorkflowStepState)>,
     pub work_item_number: Option<u32>,
+    pub work_item_identifier: Option<String>,
     pub work_item_title: Option<String>,
 }
 
@@ -202,13 +203,19 @@ fn render_workflow_prompt(info: &WorkflowStepInfo) -> String {
         out.push_str(&format!("  {marker} {name} — {label}\n"));
     }
 
-    if let Some(wi_num) = info.work_item_number {
+    let label = info
+        .work_item_number
+        .map(|n| format!("#{n}"))
+        .or_else(|| info.work_item_identifier.clone());
+    if let Some(label) = label {
         out.push('\n');
         if let Some(ref title) = info.work_item_title {
-            out.push_str(&format!("Work item: #{wi_num}\n{title}\n"));
+            out.push_str(&format!("Work item: {label}\n{title}\n"));
         } else {
-            out.push_str(&format!("Work item: #{wi_num}\n"));
+            out.push_str(&format!("Work item: {label}\n"));
         }
+    } else if let Some(title) = &info.work_item_title {
+        out.push_str(&format!("\nWork item: {title}\n"));
     }
 
     out.push_str(

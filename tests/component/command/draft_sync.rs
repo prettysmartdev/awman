@@ -96,7 +96,10 @@ impl FakeSource {
                     provider,
                     detail: "response lost".into(),
                 },
-                Failure::RateLimited => IssueSourceError::RateLimited { provider },
+                Failure::RateLimited => IssueSourceError::RateLimited {
+                    provider,
+                    retry_after: None,
+                },
             });
         }
         let mut issue = self.remote.lock().unwrap();
@@ -160,6 +163,7 @@ impl Fixture {
                 title: "User title".into(),
                 body: "seed\n".into(),
                 provider: "fake".into(),
+                linear: None,
             }),
             calls: Mutex::new(vec![]),
             attempts,
@@ -984,4 +988,424 @@ async fn tracker_holds(source: &Arc<FakeSource>, body: &'static str) {
     })
     .await
     .unwrap();
+}
+
+mod linear_sync {
+    use super::*;
+    use crate::support::{
+        self,
+        linear::{self, LinearFake, Reply},
+    };
+    use awman::engine::issue::LinearIssueSource;
+    use serde_json::json;
+
+    const LIMIT: Duration = Duration::from_secs(15);
+    struct LinearDraft {
+        sandbox: TestSandbox,
+        api: LinearFake,
+        path: PathBuf,
+        running: Option<RunningDraftSync>,
+        events: UnboundedReceiver<DraftSyncEvent>,
+    }
+
+    impl LinearDraft {
+        async fn start(id: &'static str) -> Self {
+            Self::with_body(id, None).await
+        }
+        async fn with_body(id: &'static str, body: Option<&str>) -> Self {
+            let mut sandbox = support::sandbox(id);
+            let api = LinearFake::start(&sandbox).await;
+            api.configure(&mut sandbox);
+            if let Some(body) = body {
+                api.edit(linear::ISSUE_ID, |i| i.description = Some(body.into()));
+            }
+            let source = Arc::new(LinearIssueSource::new(
+                &support::env_snapshot(&sandbox),
+                None,
+            ));
+            let root = sandbox.work();
+            let fetch = source.clone();
+            let issue =
+                tokio::task::spawn_blocking(move || fetch.fetch_issue(linear::IDENTIFIER, &root))
+                    .await
+                    .unwrap()
+                    .unwrap();
+            let resolver = ContextDirResolver::at_home(sandbox.awman_home());
+            let paths = resolver.work_item_draft_paths(None, &sandbox.work(), uuid::Uuid::new_v4());
+            let draft = WorkItemDraft::create(paths, &issue.body).unwrap();
+            let path = draft.paths().host_path.clone();
+            let (running, events) = DraftSync::start(DraftSyncRequest {
+                draft,
+                seeded_body: issue.body.clone(),
+                mode: DraftSyncMode::Update { issue },
+                source,
+                git_root: sandbox.work(),
+            });
+            Self {
+                sandbox,
+                api,
+                path,
+                running: Some(running),
+                events,
+            }
+        }
+        fn edit(&self, text: &str) {
+            std::fs::write(&self.path, text).unwrap();
+        }
+        fn updates(&self) -> usize {
+            self.api
+                .operations()
+                .iter()
+                .filter(|op| *op == "AwmanIssueUpdate")
+                .count()
+        }
+        async fn wait_updates(&self, n: usize) {
+            awman_test_support::wait_for_async("update request", LIMIT, || async {
+                (self.updates() >= n).then_some(())
+            })
+            .await;
+        }
+        async fn warning(&mut self) -> String {
+            match tokio::time::timeout(LIMIT, self.events.recv())
+                .await
+                .unwrap()
+                .unwrap()
+            {
+                DraftSyncEvent::Warning { message } => message,
+                other => panic!("{other:?}"),
+            }
+        }
+        async fn finish(self) {
+            assert!(self.running.is_none(), "settle sync before closing tracker");
+            drop(self.api);
+            tokio::task::spawn_blocking(move || self.sandbox.finish())
+                .await
+                .unwrap();
+        }
+    }
+
+    fn returned_update(description: &str) -> serde_json::Value {
+        json!({"data":{"issueUpdate":{"success":true,"issue":{
+            "id":linear::ISSUE_ID,"identifier":linear::IDENTIFIER,"title":"Fix the widget",
+            "description":description,"url":"https://linear.app/acme/issue/ENG-123/some-title",
+            "team":{"id":linear::TEAM_ID,"key":linear::TEAM_KEY,"name":linear::TEAM_NAME}
+        }}}})
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn provider_normalization_and_sent_markdown_are_both_valid_conflict_baselines() {
+        for remote in ["* item\n", "- item\n"] {
+            let mut f = LinearDraft::start("command::draft_sync::linear_sync::provider_normalization_and_sent_markdown_are_both_valid_conflict_baselines").await;
+            // Linear can render a list with a different marker from the sent Markdown.
+            f.api.script(
+                "AwmanIssueUpdate",
+                Reply::Json(200, returned_update("* item\n")),
+            );
+            f.edit("- item\n");
+            f.wait_updates(1).await;
+            let stopped = f.running.take().unwrap().stop().await.unwrap();
+            f.api.edit(linear::ISSUE_ID, |issue| {
+                issue.description = Some(remote.into())
+            });
+            f.edit("Latest Markdown 🦀\n");
+            let result = stopped.final_upload().await.unwrap();
+            assert_eq!(
+                result.issue.unwrap().body,
+                "Latest Markdown 🦀\n",
+                "summary uses sent text"
+            );
+            assert_eq!(f.updates(), 2, "format normalization is not a conflict");
+            assert!(!f.path.exists());
+            f.finish().await;
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn inflight_linear_update_settles_before_final_upload_of_the_latest_version() {
+        let mut f = LinearDraft::start("command::draft_sync::linear_sync::inflight_linear_update_settles_before_final_upload_of_the_latest_version").await;
+        f.api.script(
+            "AwmanIssueUpdate",
+            Reply::Delayed(Duration::from_millis(800)),
+        );
+        f.edit("Live request");
+        f.wait_updates(1).await;
+        f.edit("Latest during request");
+        let mut stop = tokio::spawn(f.running.take().unwrap().stop());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), &mut stop)
+                .await
+                .is_err(),
+            "stop must settle the provider response"
+        );
+        assert_eq!(f.updates(), 1, "one mutation in flight");
+        let stopped = tokio::time::timeout(LIMIT, stop)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        stopped.final_upload().await.unwrap();
+        assert_eq!(f.updates(), 2);
+        let sent: Vec<_> = f
+            .api
+            .requests()
+            .into_iter()
+            .filter(|r| r.operation == "AwmanIssueUpdate")
+            .map(|r| r.variables)
+            .collect();
+        assert_eq!(
+            sent,
+            [
+                json!({"id":linear::ISSUE_ID,"input":{"description":"Live request"}}),
+                json!({"id":linear::ISSUE_ID,"input":{"description":"Latest during request"}})
+            ]
+        );
+        assert_eq!(
+            f.api
+                .issue(linear::ISSUE_ID)
+                .unwrap()
+                .description
+                .as_deref(),
+            Some("Latest during request")
+        );
+        assert!(!f.path.exists());
+        f.finish().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn retry_after_delay_and_final_retry_recheck_remote_for_conflicts() {
+        let mut f = LinearDraft::start("command::draft_sync::linear_sync::retry_after_delay_and_final_retry_recheck_remote_for_conflicts").await;
+        f.api.script(
+            "AwmanIssueUpdate",
+            Reply::WithHeaders(429, vec![("Retry-After".into(), "2".into())], json!({})),
+        );
+        f.api
+            .script("AwmanIssueUpdate", Reply::Json(503, json!({})));
+        f.edit("First version");
+        assert!(f.warning().await.contains("rate limit"));
+        let limited_at = tokio::time::Instant::now();
+        f.edit("Newest version");
+        assert_eq!(f.updates(), 1, "no immediate retry or loop");
+        f.wait_updates(2).await;
+        assert!(limited_at.elapsed() >= Duration::from_millis(1800));
+        // The final upload bypasses delay but still fetches and checks the remote.
+        f.api.edit(linear::ISSUE_ID, |issue| {
+            issue.description = Some("Competing edit during retry".into())
+        });
+        let outcome = f
+            .running
+            .take()
+            .unwrap()
+            .stop()
+            .await
+            .unwrap()
+            .final_upload()
+            .await;
+        assert!(matches!(
+            outcome,
+            Err(DraftSyncError::Paused {
+                reason: SyncPauseReason::RemoteConflict,
+                ..
+            })
+        ));
+        assert_eq!(
+            f.updates(),
+            2,
+            "retry cannot overwrite a competing description"
+        );
+        assert_eq!(std::fs::read_to_string(&f.path).unwrap(), "Newest version");
+        f.finish().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_temporary_linear_failure_retries_and_finalizes_successfully() {
+        let mut f = LinearDraft::start("command::draft_sync::linear_sync::a_temporary_linear_failure_retries_and_finalizes_successfully").await;
+        f.api
+            .script("AwmanIssueUpdate", Reply::Json(503, json!({})));
+        f.edit("Retry me");
+        assert!(f.warning().await.contains("Draft upload failed"));
+        f.wait_updates(2).await;
+        let outcome = f
+            .running
+            .take()
+            .unwrap()
+            .stop()
+            .await
+            .unwrap()
+            .final_upload()
+            .await
+            .unwrap();
+        assert_eq!(outcome.issue.unwrap().body, "Retry me");
+        assert_eq!(f.updates(), 2);
+        let reads = f
+            .api
+            .operations()
+            .into_iter()
+            .filter(|op| op == "AwmanIssue")
+            .count();
+        assert_eq!(
+            reads, 3,
+            "initial resolution and one conflict check per attempt"
+        );
+        assert!(!f.path.exists());
+        f.finish().await;
+    }
+    #[tokio::test(flavor = "multi_thread")]
+    async fn omitted_description_never_overwrites_a_competing_empty_baseline_edit() {
+        let mut f = LinearDraft::with_body("command::draft_sync::linear_sync::omitted_description_never_overwrites_a_competing_empty_baseline_edit", Some("")).await;
+        f.api.edit(linear::ISSUE_ID, |i| {
+            i.description = Some("COMPETING REMOTE EDIT".into())
+        });
+        let mut data = returned_update("")["data"]["issueUpdate"]["issue"].clone();
+        data.as_object_mut().unwrap().remove("description");
+        for _ in 0..3 {
+            f.api.script("AwmanIssue", Reply::Json(200, json!({"data":{"organization":{"id":linear::WORKSPACE_ID,"urlKey":"acme"},"issue":data}})));
+        }
+        f.edit("my next edit");
+        let result = f
+            .running
+            .take()
+            .unwrap()
+            .stop()
+            .await
+            .unwrap()
+            .final_upload()
+            .await;
+        assert!(result
+            .unwrap_err()
+            .to_string()
+            .contains("malformed GraphQL response"));
+        assert!(f.warning().await.contains("malformed GraphQL response"));
+        assert_eq!(f.updates(), 0);
+        assert_eq!(
+            f.api
+                .issue(linear::ISSUE_ID)
+                .unwrap()
+                .description
+                .as_deref(),
+            Some("COMPETING REMOTE EDIT")
+        );
+        assert_eq!(std::fs::read_to_string(&f.path).unwrap(), "my next edit");
+        f.finish().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn final_upload_honors_the_live_retry_after_before_any_request() {
+        let mut f = LinearDraft::start("command::draft_sync::linear_sync::final_upload_honors_the_live_retry_after_before_any_request").await;
+        f.api.script(
+            "AwmanIssueUpdate",
+            Reply::WithHeaders(
+                429,
+                vec![("Retry-After".into(), "2".into())],
+                json!({"errors":[{"extensions":{"code":"RATELIMITED"}}]}),
+            ),
+        );
+        f.edit("Rate limited live edit");
+        assert!(f.warning().await.contains("Draft upload failed"));
+        let stopped = f.running.take().unwrap().stop().await.unwrap();
+        f.edit("Latest final version");
+        let before = f.api.requests().len();
+        let limited_at = f.api.requests().last().unwrap().observed_at;
+        let outcome = stopped.final_upload().await.unwrap();
+        let requests = f.api.requests();
+        assert_eq!(requests[before].operation, "AwmanIssue");
+        assert!(
+            requests[before].observed_at.duration_since(limited_at) >= Duration::from_secs(2),
+            "even the conflict query must respect Retry-After"
+        );
+        assert_eq!(outcome.issue.unwrap().body, "Latest final version");
+        assert_eq!(f.updates(), 2);
+        assert!(!f.path.exists());
+        f.finish().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn final_rate_limits_exhaust_a_bounded_budget_and_name_the_wait() {
+        let mut f = LinearDraft::start("command::draft_sync::linear_sync::final_rate_limits_exhaust_a_bounded_budget_and_name_the_wait").await;
+        for _ in 0..3 {
+            f.api.script(
+                "AwmanIssueUpdate",
+                Reply::WithHeaders(429, vec![("Retry-After".into(), "1".into())], json!({})),
+            );
+        }
+        f.edit("Retain this");
+        let error = f
+            .running
+            .take()
+            .unwrap()
+            .stop()
+            .await
+            .unwrap()
+            .final_upload()
+            .await
+            .unwrap_err();
+        let message = error.to_string();
+        assert!(
+            message.contains("retry in") && message.contains("3 attempts"),
+            "{message}"
+        );
+        assert!(message.contains(f.path.to_str().unwrap()));
+        assert_eq!(f.updates(), 3);
+        assert_eq!(std::fs::read_to_string(&f.path).unwrap(), "Retain this");
+        f.finish().await;
+    }
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_transient_final_failure_retries_with_a_fresh_conflict_check() {
+        let mut f = LinearDraft::start("command::draft_sync::linear_sync::a_transient_final_failure_retries_with_a_fresh_conflict_check").await;
+        f.api
+            .script("AwmanIssueUpdate", Reply::Json(503, json!({})));
+        f.edit("Final body");
+        let outcome = f
+            .running
+            .take()
+            .unwrap()
+            .stop()
+            .await
+            .unwrap()
+            .final_upload()
+            .await
+            .unwrap();
+        assert_eq!(outcome.issue.unwrap().body, "Final body");
+        assert_eq!(
+            f.api.operations(),
+            [
+                "AwmanIssue",
+                "AwmanIssue",
+                "AwmanIssueUpdate",
+                "AwmanIssue",
+                "AwmanIssueUpdate"
+            ]
+        );
+        assert!(!f.path.exists());
+        f.finish().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_long_final_retry_delay_is_reported_without_early_requests() {
+        let mut f = LinearDraft::start("command::draft_sync::linear_sync::a_long_final_retry_delay_is_reported_without_early_requests").await;
+        f.api.script(
+            "AwmanIssueUpdate",
+            Reply::WithHeaders(429, vec![("Retry-After".into(), "120".into())], json!({})),
+        );
+        f.edit("Keep this draft");
+        let started = std::time::Instant::now();
+        let error = f
+            .running
+            .take()
+            .unwrap()
+            .stop()
+            .await
+            .unwrap()
+            .final_upload()
+            .await
+            .unwrap_err();
+        let message = error.to_string();
+        assert!(
+            message.contains("wait exceeds 60 seconds") && message.contains("retry in"),
+            "{message}"
+        );
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert_eq!(f.updates(), 1);
+        assert_eq!(std::fs::read_to_string(&f.path).unwrap(), "Keep this draft");
+        f.finish().await;
+    }
 }

@@ -337,6 +337,10 @@ fn issue_flag_is_absent_from_every_command_and_work_item_is_shared() {
     for form in [
         "local:",
         "github:",
+        "linear:<TEAM>-<N>",
+        "linear:<issue-uuid>",
+        "https://linear.app/<workspace>/issue/",
+        "ENG-123",
         "owner/repo#",
         "http:",
         "workItems.source",
@@ -557,6 +561,53 @@ fn remote_exec_forwards_the_work_item_unparsed() {
     );
     let request = ExecArg::Prompt(Some("go".into())).into_request(&forwarded);
     assert_eq!(request.args, ["--work-item=PROJ-12", "--", "go"]);
+    for reference in [
+        "linear:eng-123",
+        "linear:33333333-3333-4333-8333-333333333333",
+        "https://linear.app/acme/issue/ENG-123/title",
+    ] {
+        let forwarded = vec!["--work-item".into(), reference.into()];
+        let request = ExecArg::Prompt(None).into_request(&forwarded);
+        assert_eq!(request.args, forwarded);
+        assert!(!serde_json::to_string(&request)
+            .unwrap()
+            .contains("LINEAR_API_KEY"));
+        let request = ExecArg::Workflow(Some("workflow.toml".into())).into_request(&forwarded);
+        assert!(request.args.windows(2).any(|pair| pair == forwarded));
+    }
+}
+
+#[test]
+fn linear_edit_refs_keep_positional_relay_and_api_contracts() {
+    let catalogue = CommandCatalogue::get();
+    let spec = catalogue.lookup(&["edit", "spec"]).unwrap();
+    assert!(spec.api_availability.is_disabled());
+    assert!(catalogue.is_relay_allowed(&["edit", "spec"]));
+    for name in ["work-item", "issue", "interview"] {
+        assert!(spec.find_flag(name).is_none());
+    }
+    for form in [
+        "linear:<TEAM>-<N>",
+        "linear:<issue-uuid>",
+        "https://linear.app/",
+        "ENG-123",
+    ] {
+        assert!(spec.arguments[0].help.contains(form));
+    }
+    for reference in [
+        "linear:ENG-123",
+        "linear:33333333-3333-4333-8333-333333333333",
+        "https://linear.app/acme/issue/ENG-123/title",
+    ] {
+        let parsed = catalogue
+            .parse_raw_args(
+                &["edit", "spec"],
+                &args(&[reference, "--prompt", "Fix criteria"]),
+            )
+            .unwrap();
+        assert_eq!(parsed.argument("ref").as_deref(), Some(reference));
+    }
+    assert!(catalogue.lookup_with_aliases(&["specs", "amend"]).is_none());
 }
 
 // ── WI 0059: `edit` replaces the removed `specs` command ───────────────────
@@ -635,11 +686,17 @@ fn work_item_short_alias_parses_on_every_supporting_command() {
             spec.flags.iter().filter(|f| f.short == Some('w')).count(),
             1
         );
-        for spelling in [vec!["-w", "github:42"], vec!["--work-item", "github:42"]] {
+        for spelling in [
+            vec!["-w", "github:42"],
+            vec!["--work-item", "github:42"],
+            vec!["-w", "linear:ENG-123"],
+            vec!["--work-item", "linear:ENG-123"],
+        ] {
+            let reference = spelling[1];
             let parsed = catalogue.parse_raw_args(&path, &args(&spelling)).unwrap();
             assert_eq!(
                 parsed.flag_string("work-item").as_deref(),
-                Some("github:42"),
+                Some(reference),
                 "{path:?}"
             );
             let mut argv = vec!["awman"];
@@ -655,7 +712,7 @@ fn work_item_short_alias_parses_on_every_supporting_command() {
             }
             assert_eq!(
                 leaf.get_one::<String>("work-item").map(String::as_str),
-                Some("github:42")
+                Some(reference)
             );
         }
     }

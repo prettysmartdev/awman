@@ -112,15 +112,17 @@ command and no alias for the retired spec-amendment subcommand.
 
 ## Creation and editing agent sessions
 
-`new spec|workflow|skill|agent` and `edit spec|workflow|skill|agent` always use
-an agent to author the selected files. The only built-in authoring questions
-are simple title/name, type and summary inputs. There is no workflow step
-builder, skill body editor, direct issue-creation shortcut or `--interview`
-flag. Scaffolding establishes the target and its format; it is never a
-successful alternative to running the agent. Existing files are edited only
-through the agent session. Headless and JSON sessions remain supported, with
-explicit inputs replacing questions. Skill-library pulls remain import
-operations and do not launch an authoring agent.
+`new spec|workflow|skill|agent` and `edit spec|workflow|skill|agent` use an
+agent to author the selected artifact. For a remote work item, the agent edits
+a private issue-body draft and awman publishes it while the agent runs. The
+only built-in authoring questions are simple title/name, type and summary
+inputs. There is no workflow step builder, skill body editor, direct
+issue-creation shortcut or `--interview` flag. Interactive `edit spec …
+--amend` is the interview. Scaffolding establishes the target and its format;
+it is never a successful alternative to running the agent. Headless and JSON
+sessions remain supported, with explicit inputs replacing questions.
+Skill-library pulls remain import operations and do not launch an authoring
+agent.
 
 For creation, `--title` and `--prompt` supply the title/name and summary;
 `new agent` takes its name positionally. Headless creation requires these
@@ -146,10 +148,14 @@ Commands that accept a work item use the shared `--work-item <REF>` flag,
 with `-w <REF>` as its short alias on every command that supports it.
 The value is a single reference, not a comma-separated list. Its grammar is:
 
-- A bare value, resolved using `workItems.source` (`local`, `github`, or
-  `http:<provider-name>`).
+- A bare value, resolved using `workItems.source` (`local`, `github`, `linear`,
+  or `http:<provider-name>`). Under the Linear source, a bare numeric value
+  such as `42` is invalid; use a Linear identifier such as `ENG-42` or an
+  issue UUID.
 - `local:<N>` or a local Markdown path.
 - `github:<N>`, `#<N>`, `owner/repo#<N>`, or a GitHub issue URL.
+- `linear:<TEAM>-<N>`, `linear:<issue-uuid>`, or a Linear issue URL. A bare
+  Linear identifier is accepted when `workItems.source` is `linear`.
 - `http:<provider-name>:<id>` or a URL belonging to that provider's
   configured base URL.
 
@@ -159,12 +165,37 @@ contain `:`, `/` and `#`. A value with exactly one `/` before a `#`
 is an error, never a local path. Errors that echo a URL omit its credentials,
 query and fragment.
 
+Malformed HTTP(S) scheme attempts are errors before local path detection.
+Use `./` for a local filename beginning with an ambiguous scheme. Linear URLs
+reject backslashes, literal or encoded dot segments, encoded separators and
+encoded hosts before URL normalization; scheme/host case and the default HTTPS
+port remain accepted.
+
 An explicit reference selects its source regardless of the configured
-default. A bare value never triggers source probing: resolution uses exactly
+default. Linear workflow template `{{work_item_number}}` uses the Linear
+identifier (for example `ENG-123`) because Linear issues do not have a global
+numeric work-item number. A bare value never triggers source probing: resolution uses exactly
 the configured source. Unknown sources, missing items and provider errors
 fail the command; they do not fall back to local files or another provider.
 The `--issue` spelling is removed and frontends that still receive it give a
 migration hint to use `--work-item github:<N>`.
+
+Linear reads require `LINEAR_API_KEY` in the awman process that receives and
+resolves the command; creation also requires `workItems.linear.teamId`. Remote
+clients do not forward their key to the receiving server. The tracker key is
+not passed into the agent environment unless separately authorized. Remote
+issue edits publish draft changes while the agent runs; cancellation does not
+undo published changes, and conflicting edits or uncertain creates retain a
+recoverable draft.
+
+Linear final draft publishing honors an outstanding retry delay, attempts at most
+three uploads within a 60-second wait budget, and rechecks conflicts before
+each update. Exhaustion reports the remaining delay and retains the draft.
+Uncertain creation is terminal for the session and is never retried.
+
+An omitted creation team does not affect reads. A configured invalid team UUID
+is a configuration error for every command, consistently with validation of
+other configured values; it must be removed or corrected before use.
 
 ## Session worktree selectors
 

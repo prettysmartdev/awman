@@ -119,6 +119,7 @@ pub(super) fn status(
         {
             IssueSourceError::RateLimited {
                 provider: provider.into(),
+                retry_after: None,
             }
         }
         403 => IssueSourceError::Forbidden {
@@ -131,6 +132,7 @@ pub(super) fn status(
         },
         429 => IssueSourceError::RateLimited {
             provider: provider.into(),
+            retry_after: None,
         },
         300..=399 | 408 | 500..=599 if operation == IssueOperation::Create => unknown(provider),
         _ => error(

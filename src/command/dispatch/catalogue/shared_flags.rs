@@ -430,10 +430,11 @@ pub(super) const AUTOMATION_FLAG: [FlagSpec; 1] = [FlagSpec {
 /// Help for `--work-item`: every reference form the resolver accepts, so the
 /// grammar is described once for `exec prompt`, `exec workflow` and `new spec`.
 pub(super) const WORK_ITEM_HELP: &str =
-    "Work item to use. A bare value (42, 0042, WI-42, PROJ-123) is looked up in \
+    "Work item to use. A bare value (42, 0042, WI-42, ENG-123, PROJ-123) is looked up in \
      the configured workItems.source. Explicit forms ignore that setting: \
      local:<N>, a path to a local .md file, github:<N> or #<N> (issue on origin), \
-     owner/repo#<N>, a GitHub issue URL, http:<provider>:<id>, or a URL under a \
+     owner/repo#<N>, a GitHub issue URL, linear:<TEAM>-<N>, linear:<issue-uuid>, \
+     https://linear.app/<workspace>/issue/<TEAM>-<N>, http:<provider>:<id>, or a URL under a \
      configured workItems.providers baseUrl.";
 
 /// `--work-item` (WI 0147), the one flag that names a work item on every

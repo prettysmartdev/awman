@@ -100,7 +100,8 @@ impl ConfigFile {
             .and_then(|work_items| work_items.source.as_ref())
         {
             return Err(DataError::Other(format!(
-                "invalid workItems.source `{value}`; expected `local`, `github`, or `http:<name>`"
+                "invalid workItems.source `{value}`; expected `local`, `github`, `linear`, or \
+                 `http:<name>`"
             )));
         }
         Self::from_value_at(self.to_value(), kind, path)?;
@@ -165,6 +166,7 @@ impl ConfigFile {
         if let Some(work_items) = &self.work_items {
             work_items
                 .validate_providers()
+                .and_then(|()| work_items.validate_linear())
                 .map_err(|e| DataError::Other(format!("workItems: {e}")))?;
         }
         if let Some(agents) = &self.agents {

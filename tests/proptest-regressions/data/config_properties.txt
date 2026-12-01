@@ -1,0 +1,14 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc fac55f796c916af55a5314da45414d915c7f3a85893bbe9d5c2371b7b9269168 # shrinks to agent = "a", scrollback = 1
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc fac55f796c916af55a5314da45414d915c7f3a85893bbe9d5c2371b7b9269168 # shrinks to first = "a", second = "a", third = "a"

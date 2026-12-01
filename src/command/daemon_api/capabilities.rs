@@ -105,6 +105,7 @@ pub const CAPABILITIES: &[&str] = &[
     // WI 0147: `--work-item` accepts github / http providers / local files by
     // `workItems.source`; `--issue` was replaced.
     "work_item_sources",
+    "work_item_linear",
     // WI 0148: `init` is available to API clients and returns its project
     // file list in the typed command result.
     "api_init",
@@ -233,7 +234,7 @@ mod tests {
     #[test]
     fn work_item_capabilities_are_static_and_leave_the_lease_one_alone() {
         let base = advertised(false, &[]);
-        for flag in ["inline_work_item", "work_item_sources"] {
+        for flag in ["inline_work_item", "work_item_sources", "work_item_linear"] {
             assert_eq!(
                 base.iter().filter(|c| c.as_str() == flag).count(),
                 1,
@@ -306,7 +307,8 @@ mod read_only_workspace_tests {
         // It is the last static capability, before any pull capability.
         let with_pull = advertised_with(false, true, PULL_CAPABILITIES);
         let at = |flag: &str| with_pull.iter().position(|c| c == flag).unwrap();
-        assert!(at("work_item_sources") < at(RO));
+        assert!(at("work_item_sources") < at("work_item_linear"));
+        assert!(at("work_item_linear") < at(RO));
         assert!(at(RO) < at("worker_pull"));
     }
 

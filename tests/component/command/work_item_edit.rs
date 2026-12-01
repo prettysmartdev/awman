@@ -575,7 +575,8 @@ async fn github_new_spec_creates_an_issue_without_a_file_or_number() {
     );
     // The destination is named before anything is published.
     assert!(
-        log.all_text().contains("published to github:acme/widgets"),
+        log.all_text()
+            .contains("creating a github work item in github:acme/widgets"),
         "{}",
         log.all_text()
     );
@@ -1737,5 +1738,606 @@ async fn seeded_creation_from_a_remote_issue_leaves_the_issue_untouched() {
         assert!(r.writes(backend).await.is_empty(), "{backend:?}");
         assert_eq!(outcome.url, None);
         r.finish().await;
+    }
+}
+
+// Linear journeys use the same command services and fake runtime as the other
+// providers, with bounded GraphQL requests to a sandbox-owned loopback server.
+mod linear_edit {
+    use super::*;
+    use crate::support::linear::{self, LinearFake, Recorded, Reply};
+    use awman::command::commands::edit::{EditError, EditOutcome, EditPersistence, EditScope};
+
+    const REF: &str = "linear:ENG-123";
+    const URL: &str = "https://linear.app/acme/issue/ENG-123/some-title";
+    const BODY: &str =
+        "## Raw description\n\nUnicode 🦀 — [private link](https://example.invalid/image.png)\n";
+    type EditTask = tokio::task::JoinHandle<Result<EditOutcome, CommandError>>;
+
+    struct LinearWorld {
+        w: World,
+        api: LinearFake,
+    }
+
+    impl LinearWorld {
+        async fn new(id: &'static str, config: serde_json::Value) -> Self {
+            let mut sandbox = support::sandbox(id);
+            let api = LinearFake::start(&sandbox).await;
+            api.configure(&mut sandbox);
+            api.edit(linear::ISSUE_ID, |issue| {
+                issue.description = Some(BODY.into())
+            });
+            let w = world_in(sandbox, config, &[], json!({}));
+            Self { w, api }
+        }
+
+        fn command(&self, flags: EditCommonFlags) -> EditCommand {
+            EditCommand::new(
+                EditSubcommand::Spec(EditSpecFlags { common: flags }),
+                self.w.engines.clone(),
+                self.w.session.clone(),
+            )
+        }
+
+        async fn start(&self, flags: EditCommonFlags) -> (EditTask, Log) {
+            let (front, log) = self.w.front("unused");
+            let command = self.command(flags);
+            let mut task = tokio::spawn(async move { command.run_with_frontend(front).await });
+            agent_running(&self.w.docker, &mut task).await;
+            assert_path_before_launch(&log);
+            (task, log)
+        }
+
+        fn writes(&self) -> Vec<Recorded> {
+            self.api
+                .requests()
+                .into_iter()
+                .filter(|r| r.operation == "AwmanIssueCreate" || r.operation == "AwmanIssueUpdate")
+                .collect()
+        }
+
+        async fn wait_body(&self, id: &str, body: &str) {
+            awman_test_support::wait_for_async("tracker received the body", LIMIT, || async {
+                self.api
+                    .issue(id)
+                    .is_some_and(|i| i.description.as_deref() == Some(body))
+                    .then_some(())
+            })
+            .await;
+        }
+
+        async fn wait_message(&self, log: &Log, text: &str) {
+            awman_test_support::wait_for_async("sync reported its outcome", LIMIT, || async {
+                log.all_text().contains(text).then_some(())
+            })
+            .await;
+        }
+
+        async fn finish(self) {
+            drop(self.api);
+            tokio::task::spawn_blocking(move || self.w.sandbox.finish())
+                .await
+                .unwrap();
+        }
+    }
+
+    fn flags() -> EditCommonFlags {
+        EditCommonFlags {
+            reference: REF.into(),
+            amend: true,
+            headless: true,
+            ..Default::default()
+        }
+    }
+
+    fn creation_config() -> serde_json::Value {
+        json!({"workItems":{"source":"linear","linear":{"teamId":linear::TEAM_ID}}})
+    }
+
+    fn assert_updates(r: &LinearWorld, bodies: &[&str]) {
+        let writes = r.writes();
+        assert_eq!(writes.len(), bodies.len(), "{writes:?}");
+        for (request, body) in writes.iter().zip(bodies) {
+            assert_eq!(request.operation, "AwmanIssueUpdate");
+            assert_eq!(
+                request.variables,
+                json!({"id":linear::ISSUE_ID,"input":{"description":body}})
+            );
+        }
+        for read in r
+            .api
+            .requests()
+            .iter()
+            .filter(|r| r.operation == "AwmanIssue")
+            .skip(1)
+        {
+            assert_eq!(read.variables["id"], linear::ISSUE_ID, "re-fetch by UUID");
+        }
+        assert!(r.w.gh.calls().is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn prompt_amend_interactive_and_json_keep_raw_markdown_and_display_urls() {
+        for (amend, headless, json_mode, supplied) in [
+            (false, true, false, Some("Tighten the wording")),
+            (true, false, false, None),
+            (false, true, true, Some("Keep the links")),
+        ] {
+            // Existing reads/edits need no creation team and override a local default.
+            let r = LinearWorld::new("command::work_item_edit::linear_edit::prompt_amend_interactive_and_json_keep_raw_markdown_and_display_urls", json!({})).await;
+            let (task, log) = r
+                .start(EditCommonFlags {
+                    amend,
+                    headless,
+                    json: json_mode,
+                    prompt: supplied.map(str::to_owned),
+                    ..flags()
+                })
+                .await;
+            let draft = log.draft_path().unwrap();
+            assert_eq!(std::fs::read_to_string(&draft).unwrap(), BODY);
+            assert!(log.all_text().contains(URL));
+            let edited = format!("{BODY}\nEdited without a title heading\n");
+            std::fs::write(&draft, &edited).unwrap();
+            r.w.docker.release();
+            let outcome = finish(task).await.unwrap();
+            assert_eq!(outcome.amend, amend);
+            assert_eq!(outcome.headless, headless);
+            assert_eq!(outcome.changed, [URL]);
+            assert_eq!(
+                outcome.target.identity,
+                format!("linear:{}:{}", linear::WORKSPACE_ID, linear::ISSUE_ID)
+            );
+            assert_eq!(
+                outcome.target.scope,
+                EditScope::Remote {
+                    provider: "linear".into()
+                }
+            );
+            assert!(
+                matches!(&outcome.target.persistence, EditPersistence::RemoteDraft { issue_url, .. } if issue_url == URL)
+            );
+            let serialized = serde_json::to_value(&outcome).unwrap();
+            assert_eq!(serialized["changed"], json!([URL]));
+            assert_eq!(serialized["target"]["scope"]["provider"], "linear");
+            assert_eq!(serialized["target"]["persistence"]["issue_url"], URL);
+            assert!(!serialized.to_string().contains(linear::API_KEY));
+            assert_updates(&r, &[&edited]);
+            assert!(!draft.exists());
+            assert_eq!(
+                r.api
+                    .issue(linear::ISSUE_ID)
+                    .unwrap()
+                    .description
+                    .as_deref(),
+                Some(edited.as_str())
+            );
+            r.finish().await;
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn noop_and_temporary_empty_saves_make_no_write() {
+        for body in [Some(BODY), None] {
+            let r = LinearWorld::new("command::work_item_edit::linear_edit::noop_and_temporary_empty_saves_make_no_write", json!({})).await;
+            r.api.edit(linear::ISSUE_ID, |issue| {
+                issue.description = body.map(str::to_owned)
+            });
+            let (task, log) = r.start(flags()).await;
+            let draft = log.draft_path().unwrap();
+            assert_eq!(
+                std::fs::read_to_string(&draft).unwrap(),
+                body.unwrap_or_default()
+            );
+            if body.is_none() {
+                std::fs::write(&draft, " \n\t").unwrap();
+            }
+            r.w.docker.release();
+            assert!(finish(task).await.unwrap().changed.is_empty());
+            assert_updates(&r, &[]);
+            assert!(!draft.exists());
+            r.finish().await;
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn live_save_then_final_restore_uses_uuid_after_a_team_move() {
+        let r = LinearWorld::new("command::work_item_edit::linear_edit::live_save_then_final_restore_uses_uuid_after_a_team_move", json!({})).await;
+        let (task, log) = r.start(flags()).await;
+        let draft = log.draft_path().unwrap();
+        std::fs::write(&draft, "Live edit").unwrap();
+        r.wait_body(linear::ISSUE_ID, "Live edit").await;
+        r.api.move_team(linear::ISSUE_ID, "OPS-9");
+        r.api.edit(linear::ISSUE_ID, |i| i.title = "Renamed".into());
+        std::fs::write(&draft, BODY).unwrap();
+        r.w.docker.release();
+        let outcome = finish(task).await.unwrap();
+        assert!(
+            outcome.changed.is_empty(),
+            "restored the original description"
+        );
+        assert_updates(&r, &["Live edit", BODY]);
+        assert!(!draft.exists());
+        assert_eq!(r.api.issue(linear::ISSUE_ID).unwrap().identifier, "OPS-9");
+        r.finish().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn concurrent_description_change_pauses_and_retains_latest_draft() {
+        let r = LinearWorld::new("command::work_item_edit::linear_edit::concurrent_description_change_pauses_and_retains_latest_draft", json!({})).await;
+        let (task, log) = r.start(flags()).await;
+        let draft = log.draft_path().unwrap();
+        r.api.edit(linear::ISSUE_ID, |issue| {
+            issue.description = Some("Other editor".into())
+        });
+        std::fs::write(&draft, "My edit").unwrap();
+        r.wait_message(&log, "sync paused").await;
+        std::fs::write(&draft, "Latest recovery content").unwrap();
+        r.w.docker.release();
+        let error = finish(task).await.unwrap_err();
+        assert!(error.to_string().contains("RemoteConflict"), "{error}");
+        assert!(error.to_string().contains(draft.to_str().unwrap()));
+        assert_eq!(
+            std::fs::read_to_string(&draft).unwrap(),
+            "Latest recovery content"
+        );
+        assert_updates(&r, &[]);
+        r.finish().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn permission_and_revoked_key_pause_with_separate_execution_failure() {
+        for (status, reason) in [(403, "Permission"), (401, "Authentication")] {
+            let r = LinearWorld::new("command::work_item_edit::linear_edit::permission_and_revoked_key_pause_with_separate_execution_failure", json!({})).await;
+            r.w.docker.on(&["run"]).hold_until_released().exit(7);
+            r.api
+                .script("AwmanIssueUpdate", Reply::Json(status, json!({})));
+            let (task, log) = r.start(flags()).await;
+            let draft = log.draft_path().unwrap();
+            std::fs::write(&draft, "Saved before permission loss").unwrap();
+            r.wait_message(&log, "Draft upload failed").await;
+            std::fs::write(&draft, "Recovery after permission loss").unwrap();
+            r.w.docker.release();
+            let error = finish(task).await.unwrap_err();
+            let CommandError::Edit(EditError::Session(failure)) = error else {
+                panic!("{error:?}")
+            };
+            assert!(failure.execution.unwrap().contains("7"));
+            let save = failure.save.unwrap();
+            assert!(save.message.contains(reason), "{save:?}");
+            assert_eq!(save.retained.as_slice(), std::slice::from_ref(&draft));
+            assert_eq!(
+                std::fs::read_to_string(&draft).unwrap(),
+                "Recovery after permission loss"
+            );
+            assert_updates(&r, &["Saved before permission loss"]);
+            assert!(!log.all_text().contains(linear::API_KEY));
+            r.finish().await;
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn cancellation_and_nonzero_exit_still_publish_the_final_draft() {
+        for cancelled in [false, true] {
+            let r = LinearWorld::new("command::work_item_edit::linear_edit::cancellation_and_nonzero_exit_still_publish_the_final_draft", json!({})).await;
+            r.w.docker.on(&["run"]).hold_until_released().exit(5);
+            let token = tokio_util::sync::CancellationToken::new();
+            let (front, log) = r.w.front("unused");
+            let command = r.command(flags()).with_cancellation(token.clone());
+            let mut task = tokio::spawn(async move { command.run_with_frontend(front).await });
+            agent_running(&r.w.docker, &mut task).await;
+            let draft = log.draft_path().unwrap();
+            std::fs::write(&draft, "Final saved content").unwrap();
+            if cancelled {
+                token.cancel();
+            }
+            r.w.docker.release();
+            let result = finish(task).await;
+            if let Err(CommandError::Edit(EditError::Session(failure))) = result {
+                assert!(failure.save.is_none(), "execution and save are independent");
+                assert_eq!(failure.changed, [URL]);
+            } else {
+                assert!(cancelled, "nonzero exit is reported");
+            }
+            assert_updates(&r, &["Final saved content"]);
+            assert!(!draft.exists());
+            r.finish().await;
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn failed_launch_discards_the_unedited_private_draft() {
+        let mut r = LinearWorld::new("command::work_item_edit::linear_edit::failed_launch_discards_the_unedited_private_draft", json!({})).await;
+        // Remote drafts use writable context even with a read-only checkout.
+        // Exposing Docker in that launch is refused by build_instance, after
+        // draft allocation and before any agent can start.
+        r.w.engines.agent_engine = Arc::new(
+            awman::engine::agent::AgentEngine::new(
+                r.w.engines.overlay_engine.clone(),
+                r.w.engines.runtime.clone(),
+            )
+            .with_read_only_workspace(true),
+        );
+        let (front, log) = r.w.front("unused");
+        let error = r
+            .command(EditCommonFlags {
+                allow_docker: true,
+                ..flags()
+            })
+            .run_with_frontend(front)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("--allow-docker"), "{error}");
+        let draft = log
+            .draft_path()
+            .expect("draft allocated before runtime preparation");
+        assert!(!draft.exists());
+        assert_updates(&r, &[]);
+        assert!(r.w.drafts().is_empty());
+        assert!(r.w.docker_runs().is_empty());
+        r.finish().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn readonly_context_and_unsafe_draft_are_refused() {
+        let r = LinearWorld::new(
+            "command::work_item_edit::linear_edit::readonly_context_and_unsafe_draft_are_refused",
+            json!({"overlays":["context(repo:ro)"]}),
+        )
+        .await;
+        let (front, _) = r.w.front("unused");
+        assert!(r.command(flags()).run_with_frontend(front).await.is_err());
+        assert!(r.w.docker_runs().is_empty());
+        assert!(r.w.drafts().is_empty());
+        r.finish().await;
+
+        let r = LinearWorld::new(
+            "command::work_item_edit::linear_edit::readonly_context_and_unsafe_draft_are_refused",
+            json!({}),
+        )
+        .await;
+        let (task, log) = r.start(flags()).await;
+        let draft = log.draft_path().unwrap();
+        std::fs::write(&draft, [0xff, 0xfe]).unwrap();
+        r.w.docker.release();
+        let error = finish(task).await.unwrap_err();
+        assert!(error.to_string().contains(draft.to_str().unwrap()));
+        assert_updates(&r, &[]);
+        assert!(draft.exists());
+        r.finish().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn headless_creation_uses_the_template_without_a_local_number() {
+        let r = LinearWorld::new("command::work_item_edit::linear_edit::headless_creation_uses_the_template_without_a_local_number", creation_config()).await;
+        let before = r.w.work_item_files();
+        let command = NewCommand::new(
+            NewSubcommand::Spec(NewSpecFlags {
+                non_interactive: true,
+                input: awman::command::commands::new::NewInput {
+                    title: Some("New Linear spec".into()),
+                    summary: Some("Brief".into()),
+                },
+                ..Default::default()
+            }),
+            r.w.engines.clone(),
+            r.w.session.clone(),
+        );
+        let (front, log) = r.w.front("unused");
+        let mut task = tokio::spawn(async move { command.run_with_frontend(front).await });
+        agent_running(&r.w.docker, &mut task).await;
+        let draft = log.draft_path().unwrap();
+        let body = std::fs::read_to_string(&draft).unwrap();
+        assert!(body.contains("Number: []"));
+        assert!(body.contains("Title: New Linear spec"));
+        assert!(body.contains("- Brief"));
+        std::fs::write(&draft, format!("{body}\nAuthored details")).unwrap();
+        r.w.docker.release();
+        let NewOutcome::Spec(outcome) = finish(task).await.unwrap() else {
+            panic!("spec outcome")
+        };
+        assert_eq!(outcome.path, None);
+        assert_eq!(outcome.number, None);
+        assert_eq!(
+            outcome.url.as_deref(),
+            Some("https://linear.app/acme/issue/ENG-201/some-title")
+        );
+        assert_eq!(r.w.work_item_files(), before);
+        let writes = r.writes();
+        assert_eq!(writes.len(), 1);
+        assert_eq!(writes[0].operation, "AwmanIssueCreate");
+        assert_eq!(writes[0].variables["input"]["teamId"], linear::TEAM_ID);
+        assert_eq!(writes[0].variables["input"]["title"], "New Linear spec");
+        assert!(log.all_text().contains("(ENG-201)"));
+        let messages = log.messages();
+        let destination = messages
+            .iter()
+            .position(|t| t.contains("Linear workspace \"Acme\" (acme), team ENG \"Engineering\""))
+            .unwrap();
+        let draft_message = messages
+            .iter()
+            .position(|t| t.starts_with("Work item draft:"))
+            .unwrap();
+        assert!(destination < draft_message);
+        assert_eq!(
+            r.api.operations().first().map(String::as_str),
+            Some("AwmanCreationScope")
+        );
+        assert!(!draft.exists());
+        r.finish().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn interview_creates_once_on_meaningful_change_then_updates_by_uuid() {
+        let r = LinearWorld::new("command::work_item_edit::linear_edit::interview_creates_once_on_meaningful_change_then_updates_by_uuid", creation_config()).await;
+        let command = r.w.new_spec(None);
+        let (front, log) = r.w.front("Interview title");
+        let mut task = tokio::spawn(async move { command.run_with_frontend(front).await });
+        agent_running(&r.w.docker, &mut task).await;
+        assert!(r.writes().is_empty());
+        let draft = log.draft_path().unwrap();
+        std::fs::write(&draft, "First meaningful draft").unwrap();
+        r.wait_message(&log, "Created work item:").await;
+        let created = r
+            .api
+            .issues()
+            .into_iter()
+            .find(|i| i.id != linear::ISSUE_ID)
+            .unwrap();
+        std::fs::write(&draft, "Second live draft").unwrap();
+        r.wait_body(&created.id, "Second live draft").await;
+        std::fs::write(&draft, "Latest final draft").unwrap();
+        r.w.docker.release();
+        finish(task).await.unwrap();
+        let writes = r.writes();
+        assert_eq!(
+            writes
+                .iter()
+                .map(|r| r.operation.as_str())
+                .collect::<Vec<_>>(),
+            ["AwmanIssueCreate", "AwmanIssueUpdate", "AwmanIssueUpdate"]
+        );
+        for request in writes.iter().skip(1) {
+            assert_eq!(request.variables["id"], created.id);
+        }
+        assert_eq!(
+            r.api.issue(&created.id).unwrap().description.as_deref(),
+            Some("Latest final draft")
+        );
+        assert!(!draft.exists());
+        r.finish().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn unchanged_interview_creates_nothing_and_discards_the_draft() {
+        let r = LinearWorld::new(
+            "command::work_item_edit::linear_edit::unchanged_interview_creates_nothing_and_discards_the_draft",
+            creation_config(),
+        ).await;
+        let command = r.w.new_spec(None);
+        let (front, log) = r.w.front("Unchanged interview");
+        let mut task = tokio::spawn(async move { command.run_with_frontend(front).await });
+        agent_running(&r.w.docker, &mut task).await;
+        let draft = log.draft_path().unwrap();
+        r.w.docker.release();
+        let NewOutcome::Spec(outcome) = finish(task).await.unwrap() else {
+            panic!("spec outcome")
+        };
+        assert!(outcome.path.is_none() && outcome.url.is_none() && outcome.number.is_none());
+        assert!(r.writes().is_empty());
+        assert!(log.all_text().contains("no work item was created"));
+        assert!(!draft.exists());
+        r.finish().await;
+    }
+
+    async fn uncertain_reply(id: &'static str, reply: Reply) {
+        let r = LinearWorld::new(id, creation_config()).await;
+        r.api.script("AwmanIssueCreate", reply);
+        let command = r.w.new_spec(None);
+        let (front, log) = r.w.front("Uncertain creation");
+        let mut task = tokio::spawn(async move { command.run_with_frontend(front).await });
+        agent_running(&r.w.docker, &mut task).await;
+        let draft = log.draft_path().unwrap();
+        std::fs::write(&draft, "Published perhaps").unwrap();
+        r.wait_message(&log, "check Linear before retrying").await;
+        std::fs::write(&draft, "Latest recovery draft").unwrap();
+        r.w.docker.release();
+        assert!(finish(task).await.is_err());
+        assert_eq!(
+            r.writes().len(),
+            1,
+            "live polling and finalization must not recreate"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&draft).unwrap(),
+            "Latest recovery draft"
+        );
+        assert!(log.all_text().contains(draft.to_str().unwrap()));
+        r.finish().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn partial_rate_limited_create_pauses_instead_of_recreating() {
+        for status in [200, 400] {
+            uncertain_reply("command::work_item_edit::linear_edit::partial_rate_limited_create_pauses_instead_of_recreating", Reply::Json(status, json!({"data":{"issueCreate":{"success":true,"issue":{"id":linear::ISSUE_ID}}},"errors":[{"extensions":{"code":"RATELIMITED"}}]}))).await;
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn absent_create_success_pauses_instead_of_recreating() {
+        uncertain_reply("command::work_item_edit::linear_edit::absent_create_success_pauses_instead_of_recreating", Reply::Json(200, json!({"data":{"issueCreate":{}}}))).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn server_error_on_create_keeps_the_latest_recovery_draft() {
+        uncertain_reply("command::work_item_edit::linear_edit::server_error_on_create_keeps_the_latest_recovery_draft", Reply::Raw(503, String::new())).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn redirected_create_keeps_the_latest_recovery_draft() {
+        uncertain_reply("command::work_item_edit::linear_edit::redirected_create_keeps_the_latest_recovery_draft", Reply::Redirect("http://127.0.0.1:1/unused".into())).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn invalid_json_after_create_keeps_the_latest_recovery_draft() {
+        uncertain_reply("command::work_item_edit::linear_edit::invalid_json_after_create_keeps_the_latest_recovery_draft", Reply::Raw(200, "{broken".into())).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn uncertain_create_is_never_repeated_and_retains_recovery_content() {
+        let r = LinearWorld::new("command::work_item_edit::linear_edit::uncertain_create_is_never_repeated_and_retains_recovery_content", creation_config()).await;
+        r.api.script(
+            "AwmanIssueCreate",
+            Reply::Json(
+                200,
+                json!({"data":{"issueCreate":{"success":true,"issue":null}}}),
+            ),
+        );
+        let command = r.w.new_spec(None);
+        let (front, log) = r.w.front("Uncertain creation");
+        let mut task = tokio::spawn(async move { command.run_with_frontend(front).await });
+        agent_running(&r.w.docker, &mut task).await;
+        let draft = log.draft_path().unwrap();
+        std::fs::write(&draft, "Published perhaps").unwrap();
+        r.wait_message(&log, "check Linear before retrying").await;
+        std::fs::write(&draft, "Latest recovery draft").unwrap();
+        r.w.docker.release();
+        assert!(finish(task).await.is_err());
+        assert_eq!(r.writes().len(), 1);
+        assert_eq!(
+            std::fs::read_to_string(&draft).unwrap(),
+            "Latest recovery draft"
+        );
+        assert!(log.all_text().contains(draft.to_str().unwrap()));
+        r.finish().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn creation_preflight_and_duplicate_seeds_fail_before_launch_or_publication() {
+        for (config, seed, expected) in [
+            (json!({"workItems":{"source":"linear"}}), None, "teamId"),
+            (
+                json!({"workItems":{"source":"linear","linear":{"teamId":"0b1e2c3d-0000-4000-8000-000000000999"}}}),
+                None,
+                "teamId",
+            ),
+            (creation_config(), Some(REF), "edit spec linear:ENG-123"),
+        ] {
+            let r = LinearWorld::new("command::work_item_edit::linear_edit::creation_preflight_and_duplicate_seeds_fail_before_launch_or_publication", config).await;
+            let (front, _) = r.w.front("unused");
+            let error =
+                r.w.new_spec(seed)
+                    .run_with_frontend(front)
+                    .await
+                    .unwrap_err();
+            assert!(error.to_string().contains(expected), "{error}");
+            assert!(
+                r.w.docker.calls().is_empty(),
+                "before image checks or launch"
+            );
+            assert!(r.writes().is_empty());
+            assert!(r.w.drafts().is_empty());
+            r.finish().await;
+        }
     }
 }

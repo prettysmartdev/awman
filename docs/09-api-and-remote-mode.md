@@ -375,7 +375,7 @@ awman exec prompt "Security review for: " --work-item github:84
 awman exec prompt "Implement caching for the API layer" --yolo --headless
 ```
 
-A prompt, `--work-item`, or both is required. With both, your text comes first, followed by the resolved work item content ([GitHub Integration](10-github-integration.md)). A reference that cannot be resolved is a hard error.
+A prompt, `--work-item`, or both is required. With both, your text comes first, followed by the resolved work item content ([GitHub and Linear work items](10-github-integration.md)). A reference that cannot be resolved is a hard error.
 
 `exec prompt` accepts the same agent flags as `chat` (`--headless`/`-n`, `--plan`, `--auto`, `--yolo`, `--agent`, `--model`, `--overlay`, `--agent-flag`, `--allow-docker`); see [Agent Sessions](03-agent-sessions.md#flags-common-to-chat-and-other-agent-launching-commands) and the [Command Reference](14-command-reference.md#awman-exec-prompt).
 
@@ -398,11 +398,14 @@ awman exec workflow ./aspec/workflows/implement-feature.toml --work-item 0053
 # Or fetch a GitHub issue instead
 awman exec workflow ./aspec/workflows/implement-feature.toml --work-item github:84
 
+# Or fetch a Linear issue instead
+awman exec workflow ./aspec/workflows/implement-feature.toml --work-item linear:ENG-123
+
 # Non-interactive workflow run
 awman exec workflow ./aspec/workflows/review.toml --headless
 ```
 
-`awman new` and `awman edit` run authoring agents and support headless use. A headless edit needs `--prompt` (or `--amend`, which can run without one). Headless creation needs `--title` and `--prompt`, except that `new agent` takes its name positionally and `new spec --work-item` can use the referenced item's title and body. `--json` implies headless mode. All new/edit authoring commands support `--yolo`:
+Authoring commands such as `awman new spec` and `awman edit spec` run agents and support headless use from the local CLI. A headless edit needs `--prompt` (or `--amend`, which can run without one). Headless creation needs `--title` and `--prompt`, and `new spec --work-item` can use the referenced item's title and body. `--json` implies headless mode. These authoring commands are not exposed through the worker API or `awman remote`; use the local CLI where the Linear credential is available. The interactive `edit spec … --amend` session asks clarifying questions as needed; there is no `--interview` flag.
 
 ```sh
 awman edit agent custom --headless --prompt "Correct the model setting"
@@ -419,7 +422,7 @@ See [Editing existing artifacts](03-agent-sessions.md#editing-existing-artifacts
 warning: workflow prompt references {{work_item_*}} but no --work-item was supplied; placeholders rendered as empty strings
 ```
 
-With `--work-item <ref>`, awman resolves one work item and substitutes its content and available number. Bare values follow the effective `workItems.source` for that run; explicit local paths/numbers, GitHub references, HTTP provider IDs and provider URLs select their source directly. A missing, ambiguous, inaccessible, or unfetchable referenced item stops the command before agent launch; there is no local fallback. Dynamic workflows require a work item even when the request otherwise has no template variables. For remote CLI runs, the server session's effective configuration controls resolution.
+With `--work-item <ref>`, awman resolves one work item and substitutes its content and available number or identifier. Bare values follow the effective `workItems.source` for that run; explicit local paths/numbers, GitHub references, Linear identifiers/UUIDs/URLs, HTTP provider IDs and provider URLs select their source directly. With Linear as the default, a bare number such as `42` is rejected; use an identifier such as `ENG-42`. For Linear items, `{{work_item_number}}` expands to the identifier, for example `ENG-123`. A missing, ambiguous, inaccessible, or unfetchable referenced item stops the command before agent launch; there is no local fallback. Dynamic workflows require a work item even when the request otherwise has no template variables. Remote CLI runs forward the reference without resolving it on the client; the server session's effective configuration and server environment control resolution. The receiving server must have `LINEAR_API_KEY`; the remote client key is not forwarded. The key remains outside the agent unless the server's operator separately authorizes it through an agent environment overlay.
 
 ### Inline work items
 
@@ -3013,4 +3016,4 @@ For a pre-provisioned, long-lived session, set `AWMAN_REMOTE_SESSION` instead of
 
 ---
 
-[← Overlays](08-overlays.md) · [Next: GitHub Integration →](10-github-integration.md)
+[← Overlays](08-overlays.md) · [Next: GitHub and Linear Work Items →](10-github-integration.md)
