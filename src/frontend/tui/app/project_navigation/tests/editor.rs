@@ -759,3 +759,105 @@ async fn a_malformed_open_project_shows_its_repair_diagnostic() {
     drop(backend);
     s.finish();
 }
+
+#[tokio::test]
+async fn settings_use_scoped_table_and_shared_value_parser() {
+    let s = case!("settings_use_scoped_table_and_shared_value_parser");
+    let (mut app, backend) = fixture(&s);
+    let (_, billing) = two_projects(&mut app, &s);
+    open_editor(&mut app, billing);
+    open_section(&mut app, "Project settings");
+    let editor = app.projects.editor.as_ref().unwrap();
+    assert!(!editor
+        .baseline
+        .config
+        .iter()
+        .any(|e| e.key == "runtime.kind"));
+    let frame = draw(&mut app, 120, 40);
+    assert!(frame.contains("Project draft"));
+    assert!(frame.contains("Effective (saved)"));
+
+    for (field, value) in [
+        ("runtime.dockerfile", "123"),
+        ("agents.yolo.disallowedTools", "Write,Edit"),
+    ] {
+        let editor = app.projects.editor.as_mut().unwrap();
+        editor.settings_cursor = editor
+            .baseline
+            .config
+            .iter()
+            .position(|e| e.key == field)
+            .unwrap();
+        bare(&mut app, KeyCode::Enter);
+        type_text(&mut app, value);
+        bare(&mut app, KeyCode::Enter);
+        assert!(app.projects.editor.as_ref().unwrap().text.is_none());
+    }
+    // Invalid typed values stay in the input and can be corrected or cancelled.
+    let editor = app.projects.editor.as_mut().unwrap();
+    editor.settings_cursor = editor
+        .baseline
+        .config
+        .iter()
+        .position(|e| e.key == "agents.stuckTimeout")
+        .unwrap();
+    bare(&mut app, KeyCode::Enter);
+    type_text(&mut app, "wrong");
+    bare(&mut app, KeyCode::Enter);
+    let editor = app.projects.editor.as_ref().unwrap();
+    assert!(editor.text.is_some());
+    assert!(editor.notice.is_some());
+    bare(&mut app, KeyCode::Esc);
+    bare(&mut app, KeyCode::Esc);
+    open_section(&mut app, "Review and save");
+    settled(&mut app);
+    assert!(app.projects.editor.as_ref().unwrap().save_offered());
+    bare(&mut app, KeyCode::Enter);
+    settled(&mut app);
+    assert!(app.projects.editor.is_none());
+    let saved: serde_json::Value = serde_json::from_str(&config_bytes(&app, billing)).unwrap();
+    assert_eq!(saved["runtime"]["dockerfile"], "123");
+    assert_eq!(
+        saved["agents"]["yolo"]["disallowedTools"],
+        serde_json::json!(["Write", "Edit"])
+    );
+    drop(app);
+    drop(backend);
+    s.finish();
+}
+
+#[tokio::test]
+async fn repository_menu_stages_scope_without_writing_until_save() {
+    let s = case!("repository_menu_stages_scope_without_writing_until_save");
+    let repo = awman_test_support::fixtures::RepoBuilder::new(&s, "Billing").init();
+    let (mut app, backend) = fixture(&s);
+    let (_, billing) = two_projects(&mut app, &s);
+    let before = config_bytes(&app, billing);
+    open_editor(&mut app, billing);
+    open_section(&mut app, "Project details");
+    bare(&mut app, KeyCode::Down);
+    bare(&mut app, KeyCode::Enter);
+    assert_eq!(app.projects.editor.as_ref().unwrap().repository, Some(0));
+    assert!(draw(&mut app, 120, 40).contains("Remove from project"));
+    bare(&mut app, KeyCode::Down);
+    bare(&mut app, KeyCode::Enter);
+    assert!(app.projects.editor.as_ref().unwrap().dirty());
+    assert_eq!(config_bytes(&app, billing), before);
+    bare(&mut app, KeyCode::Esc);
+    assert_eq!(
+        app.projects.editor.as_ref().unwrap().screen,
+        Screen::Details
+    );
+    bare(&mut app, KeyCode::Esc);
+    open_section(&mut app, "Review and save");
+    settled(&mut app);
+    assert!(app.projects.editor.as_ref().unwrap().save_offered());
+    bare(&mut app, KeyCode::Enter);
+    settled(&mut app);
+    assert!(app.projects.editor.is_none());
+    assert_ne!(config_bytes(&app, billing), before);
+    drop(app);
+    drop(backend);
+    drop(repo);
+    s.finish();
+}

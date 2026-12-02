@@ -30,6 +30,50 @@ fn setup_label(source: SetupSource) -> &'static str {
 fn body(editor: &ProjectEditor) -> (Vec<String>, usize) {
     let mut lines = vec![];
     let mut cursor_line = 0;
+    if let Some(index) = editor.repository {
+        if let Some((slug, source, scope, primary, _)) = editor.repo_view(index) {
+            lines.push(format!("{HEADING}{slug}"));
+            lines.push(source);
+            lines.push(String::new());
+            lines.push("Choose how this repository is used by the project.".into());
+            lines.push(String::new());
+            let actions = [
+                (
+                    if primary {
+                        "Primary repository ✓"
+                    } else {
+                        "Make primary repository"
+                    }
+                    .to_string(),
+                    "The default working directory for new sessions.".to_string(),
+                ),
+                (
+                    format!("Mount scope: {}", scope_label(scope)),
+                    "Choose this directory only or the full Git root.".to_string(),
+                ),
+                (
+                    "Remove from project".to_string(),
+                    "Keeps the repository and its files on disk.".to_string(),
+                ),
+            ];
+            for (i, (label, description)) in actions.into_iter().enumerate() {
+                if i == editor.repository_action {
+                    cursor_line = lines.len();
+                }
+                lines.push(format!(
+                    "{}[ {label} ]",
+                    if i == editor.repository_action {
+                        "› "
+                    } else {
+                        "  "
+                    }
+                ));
+                lines.push(format!("    {description}"));
+                lines.push(String::new());
+            }
+        }
+        return (lines, cursor_line);
+    }
     let marker = |selected: bool| if selected { "› " } else { "  " };
     match editor.screen {
         Screen::Overview => {
@@ -47,6 +91,7 @@ fn body(editor: &ProjectEditor) -> (Vec<String>, usize) {
                     section.title()
                 ));
                 lines.push(format!("    {}", section_summary(editor, section)));
+                lines.push(String::new());
             }
             lines.push(String::new());
             lines.push(if editor.dirty() {
@@ -77,6 +122,12 @@ fn body(editor: &ProjectEditor) -> (Vec<String>, usize) {
                                 if new { " [new]" } else { "" },
                             ));
                             lines.push(format!("    mount scope: {}", scope_label(scope)));
+                            if selected && editor.may_edit_metadata() {
+                                lines.push(
+                                    "    [Enter] Repository settings   [p] Make primary".into(),
+                                );
+                            }
+                            lines.push(String::new());
                         }
                         issues(editor, &ProjectEditorField::Repo(index), &mut lines);
                     }
@@ -118,9 +169,9 @@ fn body(editor: &ProjectEditor) -> (Vec<String>, usize) {
                     entry.key,
                     if entry.settable { "" } else { " (read-only)" }
                 ));
-                lines.push(format!("    project: {project}"));
+                lines.push(format!("    project draft: {project}"));
                 lines.push(format!(
-                    "    effective: {} (from {})",
+                    "    effective (saved): {} (from {})",
                     entry
                         .effective_value
                         .as_ref()
@@ -342,6 +393,9 @@ fn approval_lines(editor: &ProjectEditor, lines: &mut Vec<String>) {
 }
 
 fn footer(editor: &ProjectEditor) -> String {
+    if editor.repository.is_some() {
+        return "[↑/↓] choose action   [Enter] apply to draft   [Esc] back".into();
+    }
     if editor.confirm_discard {
         return "[d] discard changes  [Esc/k] keep editing".into();
     }
@@ -385,7 +439,8 @@ fn styled(line: String) -> Line<'static> {
         Line::styled(
             line,
             Style::default()
-                .fg(Color::Cyan)
+                .fg(Color::Black)
+                .bg(Color::Cyan)
                 .add_modifier(Modifier::BOLD),
         )
     } else {
@@ -437,14 +492,27 @@ fn input_line(edit: &TextEdit, input: Rect, frame: &mut Frame) {
 }
 
 fn dialog_area(area: Rect, max_height: u16) -> Rect {
-    let width = area.width.saturating_sub(4).clamp(1, 92);
+    let width = area.width.saturating_sub(4).clamp(1, 116);
     let height = area.height.saturating_sub(2).clamp(1, max_height);
     dialogs::centered_fixed(width, height, area)
 }
 
 pub(super) fn render_editor(editor: &ProjectEditor, busy: bool, area: Rect, frame: &mut Frame) {
+    if editor.screen == Screen::Settings
+        && !editor.confirm_discard
+        && area.width >= 65
+        && area.height >= 16
+    {
+        super::dialog::input::render_config_table(
+            &editor.config_table(),
+            Some(&editor.draft.metadata.name),
+            area,
+            frame,
+        );
+        return;
+    }
     let title = format!("Project · {}", editor.baseline.name);
-    let inner = dialogs::render_dialog_frame(&title, Color::Cyan, dialog_area(area, 28), frame);
+    let inner = dialogs::render_dialog_frame(&title, Color::Cyan, dialog_area(area, 38), frame);
     if inner.is_empty() {
         return;
     }

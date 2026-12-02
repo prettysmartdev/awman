@@ -298,7 +298,7 @@ fn writability(key: &ConfigKey) -> (bool, bool) {
     )
 }
 
-fn value_hint(key: &ConfigKey) -> Option<String> {
+pub(crate) fn value_hint(key: &ConfigKey) -> Option<String> {
     Some(match key.kind {
         ValueKind::Enum(values) => values.join(" | "),
         ValueKind::Bool => "true | false".into(),

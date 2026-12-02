@@ -381,10 +381,23 @@ pub(crate) fn cursor_window(text: &str, cursor: usize, max: usize) -> String {
 /// or the Ctrl+N add-mapping prompt — so long values are never lost to cell
 /// truncation.
 pub(crate) fn render_config_show(state: &dialogs::ConfigShowState, area: Rect, frame: &mut Frame) {
+    render_config_table(state, None, area, frame);
+}
+
+/// Shared config table, optionally scoped to a project draft.
+pub(crate) fn render_config_table(
+    state: &dialogs::ConfigShowState,
+    project: Option<&str>,
+    area: Rect,
+    frame: &mut Frame,
+) {
     let popup = dialogs::centered_rect(90, 90, area);
     frame.render_widget(Clear, popup);
     let block = Block::default()
-        .title(" awman config ")
+        .title(project.map_or_else(
+            || " awman config ".to_string(),
+            |name| format!(" {name} · Project settings "),
+        ))
         .title_alignment(Alignment::Center)
         .borders(Borders::ALL)
         .border_type(ratatui::widgets::BorderType::Rounded)
@@ -402,7 +415,9 @@ pub(crate) fn render_config_show(state: &dialogs::ConfigShowState, area: Rect, f
     // The add-entry lines name the header the entry goes under and the scope
     // it will be written to, as the inline editor does: Ctrl+N writes to
     // whichever column is selected.
-    let scope = if state.edit_column == 0 {
+    let scope = if project.is_some() {
+        "project draft"
+    } else if state.edit_column == 0 {
         "global"
     } else {
         "repo"
@@ -472,7 +487,11 @@ pub(crate) fn render_config_show(state: &dialogs::ConfigShowState, area: Rect, f
     let detail_lines = detail_text.chars().count().div_ceil(detail_width).max(1) as u16;
     let max_detail = (inner.height / 3).max(2);
     let detail_height = detail_lines.clamp(2, max_detail);
-    let hint_height: u16 = 2;
+    let hint_height: u16 = if project.is_some() && inner.height >= 12 {
+        4
+    } else {
+        2
+    };
 
     let chunks = Layout::default()
         .direction(Direction::Vertical)
@@ -500,16 +519,36 @@ pub(crate) fn render_config_show(state: &dialogs::ConfigShowState, area: Rect, f
         .add_modifier(Modifier::BOLD);
     let header = Row::new(vec![
         Cell::from("Field").style(header_style),
-        Cell::from("Global").style(header_style),
-        Cell::from("Repo").style(header_style),
-        Cell::from("Effective").style(header_style),
+        Cell::from(if project.is_some() {
+            "Source"
+        } else {
+            "Global"
+        })
+        .style(header_style),
+        Cell::from(if project.is_some() {
+            "Project draft"
+        } else {
+            "Repo"
+        })
+        .style(header_style),
+        Cell::from(if project.is_some() {
+            "Effective (saved)"
+        } else {
+            "Effective"
+        })
+        .style(header_style),
     ])
     .height(1);
 
     // Window rows so the selection stays visible when the table has more
     // rows than fit (e.g. expanded map members),
     // mirroring the ListPicker windowing pattern above.
-    let visible = (table_area.height.saturating_sub(1)) as usize;
+    let row_height = if project.is_some() && table_area.height >= 16 {
+        2
+    } else {
+        1
+    };
+    let visible = (table_area.height.saturating_sub(1) / row_height) as usize;
     let start = state
         .selected
         .saturating_sub(visible.saturating_sub(1))
@@ -559,7 +598,8 @@ pub(crate) fn render_config_show(state: &dialogs::ConfigShowState, area: Rect, f
                 gcell,
                 rcell,
                 Cell::from(sidebar::truncate_path(&row.effective, col_w)),
-            ]);
+            ])
+            .height(row_height);
             if is_selected {
                 r.style(Style::default().fg(Color::White).bg(Color::DarkGray))
             } else if row.read_only {
@@ -678,5 +718,34 @@ pub(crate) fn render_config_show(state: &dialogs::ConfigShowState, area: Rect, f
             Line::from(spans)
         }
     });
-    frame.render_widget(Paragraph::new(hint_lines), hint_area);
+    if project.is_some() {
+        hint_lines[1] = Line::from(if state.editing {
+            " Enter: keep in draft   Esc: cancel edit"
+        } else {
+            " ↑↓: select   Enter/e: edit   u: inherit   Esc: back"
+        });
+    }
+    if project.is_some() {
+        let keys = hint_lines.pop().unwrap_or_default();
+        frame.render_widget(
+            Paragraph::new(hint_lines).wrap(ratatui::widgets::Wrap { trim: false }),
+            Rect::new(
+                hint_area.x,
+                hint_area.y,
+                hint_area.width,
+                hint_area.height.saturating_sub(1),
+            ),
+        );
+        frame.render_widget(
+            Paragraph::new(keys),
+            Rect::new(
+                hint_area.x,
+                hint_area.bottom().saturating_sub(1),
+                hint_area.width,
+                1,
+            ),
+        );
+    } else {
+        frame.render_widget(Paragraph::new(hint_lines), hint_area);
+    }
 }
