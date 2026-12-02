@@ -534,6 +534,28 @@ pub(crate) async fn execute_prepared_with_outputs(
         }
     }
 
+    // A recreated checkout is not the one recorded by a saved run, even if
+    // the filesystem immediately reuses its inode. Check creation ownership
+    // after the resume decision (Fresh deletes state), before any runtime work.
+    if invocation_id.is_none()
+        && project_plan.is_some()
+        && prelaunch.as_ref().is_some_and(|guard| guard.has_created())
+    {
+        let root = workflow_state_root.ok_or(CommandError::ProjectPlanMissing)?;
+        let store = crate::data::workflow_state_store::WorkflowStateStore::at_git_root(root);
+        if store
+            .load_for_key(
+                work_item_context.as_ref().map(|item| item.key.as_str()),
+                &crate::engine::workflow::workflow_name_for(&workflow),
+            )?
+            .is_some()
+        {
+            return Err(CommandError::Other(
+                "project checkout map changed: a worktree was recreated; refusing to resume; start a fresh workflow run after reviewing the current prerequisites".into(),
+            ));
+        }
+    }
+
     // 6. Set PTY active — queues user messages during the engine run.
     frontend.set_pty_active(true);
     let shared = frontend.clone();

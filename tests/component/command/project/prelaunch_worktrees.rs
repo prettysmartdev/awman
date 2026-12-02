@@ -788,8 +788,8 @@ async fn workflow_removes_a_new_secondary_but_keeps_the_preexisting_primary() {
     let runtime = Arc::new(FailingRuntime::new());
     let (result, output) = run_workflow(&f, engines(&s, &f, runtime.clone()), flags).await;
 
-    // The previous secondary was removed. A newly allocated checkout has a
-    // different identity and cannot silently replace the saved resume map.
+    // The previous secondary was removed. A newly allocated checkout cannot
+    // replace the saved resume map, even if the filesystem reuses its inode.
     assert!(
         result.unwrap_err().to_string().contains("checkout map"),
         "{output}"

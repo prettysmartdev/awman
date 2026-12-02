@@ -1429,6 +1429,8 @@ kept is reported with that branch.
 
 Workflow state of a project run is saved privately in awman's data home, under the project, never in a bound repository. A paused run is offered for resume only while the project's settings and repositories are unchanged; after a change awman says the paused run was not resumed and starts from the beginning.
 
+Resuming also requires the original worktrees. If a worktree was removed and preparation recreates it, awman refuses to resume the saved progress. Review the current prerequisites and start a fresh workflow run instead.
+
 While it runs, a project workflow keeps:
 
 - **Its images.** If an image is rebuilt mid-run (for example from another tab), the next step stops with "changed while this invocation was running"; rerun the workflow to use the new image.
