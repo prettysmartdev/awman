@@ -160,6 +160,10 @@ impl AgentRuntimeEngine for CommandOwnedRuntime {
         self.inner.runtime_name()
     }
 
+    fn runtime_kind(&self) -> Option<crate::data::config::runtime::RuntimeKind> {
+        self.inner.runtime_kind()
+    }
+
     fn display_name(&self) -> &'static str {
         self.inner.display_name()
     }
@@ -177,26 +181,24 @@ impl AgentRuntimeEngine for CommandOwnedRuntime {
     }
 
     fn build(&self, options: ResolvedAgentOptions) -> Result<Box<dyn AgentInstance>, EngineError> {
+        // The terminal records the agent under the name it was resolved as
+        // (a custom agent keeps its own name). A container launch states it
+        // with `AgentIdentity`; without one the agent is unknown, never the
+        // executable it wraps. A sandbox launch's kit selector is that name.
+        use crate::engine::container::options::ModelFlagForm;
+        fn model_text(model: Option<&ModelFlagForm>) -> Option<String> {
+            model.map(|m| match m {
+                ModelFlagForm::Argument(s) | ModelFlagForm::Shorthand(s) => s.clone(),
+            })
+        }
         let (agent, model) = match &options {
-            ResolvedAgentOptions::Container(opts) => (
-                opts.entrypoint
-                    .as_ref()
-                    .and_then(|e| e.0.first())
-                    .cloned()
-                    .unwrap_or_default(),
-                opts.model.as_ref(),
-            ),
-            ResolvedAgentOptions::Sandbox(opts) => (opts.agent_id.clone(), opts.model.as_ref()),
-        };
-        let model = model.map(|m| match m {
-            crate::engine::container::options::ModelFlagForm::Argument(s)
-            | crate::engine::container::options::ModelFlagForm::Shorthand(s) => s.clone(),
-        });
-        let (agent, model) = match &options {
-            ResolvedAgentOptions::Container(opts) => {
-                opts.agent_identity.clone().unwrap_or((agent, model))
+            ResolvedAgentOptions::Container(opts) => opts
+                .agent_identity
+                .clone()
+                .unwrap_or_else(|| (String::new(), model_text(opts.model.as_ref()))),
+            ResolvedAgentOptions::Sandbox(opts) => {
+                (opts.agent_id.clone(), model_text(opts.model.as_ref()))
             }
-            _ => (agent, model),
         };
         let options = match options {
             ResolvedAgentOptions::Container(mut container)
@@ -246,7 +248,7 @@ impl AgentRuntimeEngine for CommandOwnedRuntime {
         let instance = self.inner.build(options)?;
         Ok(match (&self.hub, &self.owner) {
             (Some(hub), Some(owner)) => crate::engine::agent_runtime::execution::with_terminal_launch(instance,
-                crate::engine::agent_runtime::execution::TerminalLaunch { hub: hub.clone(), owner: owner.clone(), agent, model, handle: Default::default(), drain: Arc::new(crate::engine::agent_runtime::output_tail::OutputTail::with_default_capacity()), automation: None }),
+                crate::engine::agent_runtime::execution::TerminalLaunch { hub: hub.clone(), owner: owner.clone(), agent, model, runtime: self.inner.runtime_kind(), handle: Default::default(), drain: Arc::new(crate::engine::agent_runtime::output_tail::OutputTail::with_default_capacity()), automation: None }),
             _ => instance,
         })
     }

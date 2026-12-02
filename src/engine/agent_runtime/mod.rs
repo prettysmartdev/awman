@@ -132,6 +132,16 @@ pub trait AgentRuntimeEngine: Send + Sync {
     /// "docker-sbx-experimental"). Used for log lines and config round-trips.
     fn runtime_name(&self) -> &'static str;
 
+    /// Which backend this runtime is, as typed data for labels and launch
+    /// metadata. `None` only for a runtime that is none of awman's backends
+    /// (a test double); callers treat that as unknown, never as Docker.
+    ///
+    /// The default reads [`Self::runtime_name`], so a wrapper that forwards
+    /// the name forwards the kind. The real runtimes answer from their backend.
+    fn runtime_kind(&self) -> Option<crate::data::config::runtime::RuntimeKind> {
+        crate::data::config::runtime::RuntimeKind::from_engine_name(self.runtime_name())
+    }
+
     /// User-facing display name (e.g. "Docker", "Apple Containers",
     /// "Docker Sandboxes (experimental)").
     fn display_name(&self) -> &'static str;

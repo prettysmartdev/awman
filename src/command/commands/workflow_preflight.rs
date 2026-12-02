@@ -1179,4 +1179,92 @@ mod dynamic_flag_tests {
         flags.plan = true;
         assert!(validate_dynamic_flags(&flags, true).is_err());
     }
+
+    /// WI 0113: the submit-time leader window is described by the agent and
+    /// model `--leader` or `defaultLeader` resolve to, never by `--agent`.
+    #[test]
+    fn a_resolved_leader_override_describes_the_submitted_leader_window() {
+        use crate::command::commands::agent_setup::HasAgentFrontend;
+        use crate::command::commands::exec_workflow::dynamic::leader_launch_facts;
+        use crate::command::dispatch::{catalogue::CommandCatalogue, parsed_input};
+        use crate::command::instance::feeds::{ContainerSlotEvent, TabCommandFeeds};
+        use crate::command::instance::frontend::{DialogChannels, InstanceCommandFrontend};
+        use crate::data::config::agents::LaunchMode;
+        use crate::data::config::effective::{Layer, ResolvedDynamicWorkflows, Sourced};
+        use crate::data::config::runtime::RuntimeKind;
+        use awman_test_support::{TestCase, TestSandbox};
+
+        let s = TestSandbox::for_test(TestCase::component(
+            "command::commands::workflow_preflight::dynamic_flag_tests::a_resolved_leader_override_describes_the_submitted_leader_window",
+        ));
+        let session = Session::open_at_directory_root(s.work(), Default::default()).unwrap();
+        let mut by_flag = dynamic_flags(Some("github:7"));
+        by_flag.agent = Some("claude".into());
+        by_flag.leader = Some("codex::gpt-5".into());
+        let mut by_config = dynamic_flags(Some("github:7"));
+        by_config.agent = Some("claude".into());
+        by_config.model = Some("ignored-for-the-leader".into());
+        let configured = |leader: Option<&str>| ResolvedDynamicWorkflows {
+            default_leader: leader.map(|value| Sourced {
+                value: value.into(),
+                source: Layer::Repo,
+            }),
+            agents_to_models: None,
+            guidance: Vec::new(),
+            guidance_counts: Default::default(),
+        };
+        for (flags, resolved, expected) in [
+            (by_flag, configured(Some("gemini::pro")), ("codex", "gpt-5")),
+            (
+                by_config,
+                configured(Some("gemini::pro")),
+                ("gemini", "pro"),
+            ),
+        ] {
+            let (agent, model) = resolve_leader_model(&flags, &session, &resolved).unwrap();
+            let feeds = TabCommandFeeds::new();
+            let submitted = feeds.container.launch_id();
+            let (requests, _requests_rx) = std::sync::mpsc::channel();
+            let (_responses, responses_rx) = std::sync::mpsc::channel();
+            let (stdout, _stdout_rx) = tokio::sync::mpsc::unbounded_channel();
+            let (stdin_tx, stdin_rx) = tokio::sync::mpsc::unbounded_channel();
+            let mut frontend = InstanceCommandFrontend::new(
+                parsed_input::parse(
+                    "exec workflow --dynamic --agent claude --work-item github:7",
+                    CommandCatalogue::get(),
+                )
+                .unwrap(),
+                DialogChannels::new(requests, responses_rx),
+                crate::engine::agent_runtime::frontend::AgentIo {
+                    stdout: stdout.clone(),
+                    stderr: stdout,
+                    stdin_tx,
+                    stdin_rx,
+                    resize: None,
+                    initial_size: None,
+                },
+                feeds.clone(),
+            );
+            frontend.report_launch(leader_launch_facts(
+                &agent,
+                model.as_deref(),
+                Some(RuntimeKind::Docker),
+                LaunchMode::Stdio,
+                "leader",
+            ));
+            let events: Vec<_> = feeds.container.events.lock().unwrap().drain(..).collect();
+            let [ContainerSlotEvent::LaunchDescribed { launch }] = &events[..] else {
+                panic!("the submitted leader window is described in place");
+            };
+            assert_eq!(launch.launch_id, submitted);
+            let identity = launch.facts.subject.agent().expect("an agent");
+            assert_eq!(
+                (identity.name.as_str(), identity.model.as_deref()),
+                (expected.0, Some(expected.1))
+            );
+            assert_eq!(launch.facts.runtime, Some(RuntimeKind::Docker));
+            assert_eq!(launch.facts.step.as_deref(), Some("leader"));
+        }
+        s.finish();
+    }
 }

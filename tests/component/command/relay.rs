@@ -218,8 +218,10 @@ async fn attaching_stuck_events_preserves_workflow_requests_and_parallel_backbon
     feeds
         .container
         .push(ContainerSlotEvent::SequentialLaunched {
-            launch_id,
-            title: Some("initial step".into()),
+            launch: awman::data::launch_metadata::LaunchMetadata::new(
+                launch_id,
+                awman::data::launch_metadata::LaunchFacts::phase("initial step"),
+            ),
             io: ContainerSlotIo {
                 stdout_rx: stdout_rx.into(),
                 stdin_tx,
@@ -253,8 +255,10 @@ async fn attaching_stuck_events_preserves_workflow_requests_and_parallel_backbon
     feeds
         .container
         .push(ContainerSlotEvent::SequentialLaunched {
-            launch_id: uuid::Uuid::new_v4(),
-            title: Some("next step".into()),
+            launch: awman::data::launch_metadata::LaunchMetadata::new(
+                awman::data::launch_metadata::LaunchId::new(),
+                awman::data::launch_metadata::LaunchFacts::phase("next step"),
+            ),
             io: ContainerSlotIo {
                 stdout_rx: stdout_rx.into(),
                 stdin_tx,
@@ -317,6 +321,237 @@ fn workflow_progress_is_relayed_even_when_the_phase_does_not_change() {
         assert!(events.iter().any(|event| matches!(event, InstanceEvent::Delta(InstanceDelta::Phase {
             current_workflow: Some(workflow), .. }) if workflow.current_step.as_deref() == Some(step) && workflow.completed_steps == completed)));
     }
+    drop(relay);
+    s.finish();
+}
+
+#[tokio::test]
+async fn launch_metadata_and_status_are_forwarded_without_inheritance_or_late_updates() {
+    use awman::data::{
+        config::{agents::LaunchMode, runtime::RuntimeKind},
+        launch_metadata::{LaunchFacts, LaunchId, LaunchMetadata},
+        program_status::{EffectiveStatus, ProgramState},
+        session::AgentName,
+    };
+    use awman::engine::terminal_hub::{TerminalHub, TerminalHubConfig};
+    let s = crate::support::sandbox("command::relay::launch_metadata_and_status_are_forwarded_without_inheritance_or_late_updates");
+    let session = Session::open_at_directory_root(
+        s.work(),
+        SessionOpenOptions {
+            env: Some(crate::support::env_snapshot(&s)),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let feeds = TabCommandFeeds::new();
+    let hub = std::sync::Arc::new(TerminalHub::new(TerminalHubConfig::default()));
+    let mut relay = TabRelay::new(
+        TabId::new(),
+        &session,
+        TabKindWire::Normal,
+        feeds.clone(),
+        Some(hub.clone()),
+        (80, 24),
+    );
+    let io = || {
+        let (_tx, stdout_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (stdin_tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let (resize_tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        ContainerSlotIo {
+            stdout_rx: stdout_rx.into(),
+            stdin_tx,
+            resize_tx,
+        }
+    };
+    let id = LaunchId::new();
+    feeds
+        .container
+        .push(ContainerSlotEvent::SequentialLaunched {
+            launch: LaunchMetadata::unknown(id),
+            io: io(),
+        });
+    relay.pump(Some(&session));
+    let launch = LaunchMetadata::new(
+        id,
+        LaunchFacts::agent(
+            AgentName::new("custom-reviewer").unwrap(),
+            Some("resolved".into()),
+        )
+        .on_runtime(Some(RuntimeKind::BuiltinExperimental))
+        .via(LaunchMode::Acp),
+    );
+    feeds.container.push(ContainerSlotEvent::LaunchDescribed {
+        launch: launch.clone(),
+    });
+    let events = relay.pump(Some(&session));
+    assert!(events.iter().any(|e| matches!(e, InstanceEvent::Delta(InstanceDelta::SlotLaunchDescribed { launch: forwarded, .. }) if forwarded == &launch)));
+    let snapshot = relay.snapshot();
+    assert_eq!(snapshot.slots[0].launch_metadata(), launch);
+    let record = hub
+        .get(snapshot.slots[0].terminal_id.as_ref().unwrap())
+        .unwrap();
+    assert_eq!(record.launch_facts().subject, launch.facts.subject);
+    assert_eq!(record.runtime, launch.facts.runtime);
+
+    feeds.container.push(ContainerSlotEvent::GroupStarted);
+    let old = LaunchMetadata::new(
+        LaunchId::new(),
+        LaunchFacts::agent(AgentName::new("claude").unwrap(), None)
+            .on_runtime(Some(RuntimeKind::DockerSbxExperimental))
+            .for_step("review"),
+    );
+    let new = LaunchMetadata::new(
+        LaunchId::new(),
+        LaunchFacts::agent(AgentName::new("custom-reviewer").unwrap(), None)
+            .on_runtime(Some(RuntimeKind::Docker))
+            .for_step("review"),
+    );
+    for launch in [old.clone(), new.clone()] {
+        feeds
+            .container
+            .push(ContainerSlotEvent::Launched { launch, io: None });
+    }
+    let status = Some(EffectiveStatus {
+        state: ProgramState::Blocked,
+        kind: None,
+        progress: None,
+        msg: None,
+        app: None,
+        id: None,
+    });
+    feeds.container.push(ContainerSlotEvent::Reported {
+        step_name: "review".into(),
+        launch_id: new.launch_id,
+        status: status.clone(),
+    });
+    for event in [
+        ContainerSlotEvent::Reported {
+            step_name: "review".into(),
+            launch_id: old.launch_id,
+            status: None,
+        },
+        ContainerSlotEvent::ContainerName {
+            step_name: "review".into(),
+            launch_id: old.launch_id,
+            container_name: "obsolete".into(),
+        },
+        ContainerSlotEvent::AttachedExited {
+            step_name: "review".into(),
+            launch_id: old.launch_id,
+        },
+    ] {
+        feeds.container.push(event);
+    }
+    relay.pump(Some(&session));
+    let snapshot = relay.snapshot();
+    let slot = snapshot.slots.iter().find(|s| !s.dormant).unwrap();
+    assert_eq!(slot.launch_metadata(), new);
+    assert_eq!(slot.program_status, status);
+    assert!(slot.container_name.is_empty());
+    feeds.container.push(ContainerSlotEvent::Reported {
+        step_name: "review".into(),
+        launch_id: new.launch_id,
+        status: None,
+    });
+    relay.pump(Some(&session));
+    assert!(relay
+        .snapshot()
+        .slots
+        .iter()
+        .all(|s| s.program_status.is_none()));
+    drop(relay);
+    s.finish();
+}
+
+/// WI 0113 F5: a daemon-hosted setup/teardown window's terminal record keeps
+/// the phase title (and transport) its launch published, so an ordinary
+/// attach to that terminal names the step, not a generic agent — both for a
+/// window opened with its facts and for one described after it opened.
+#[tokio::test]
+async fn terminal_records_keep_published_phase_titles_for_attach() {
+    use awman::command::commands::attach::AttachSlot;
+    use awman::data::{
+        config::{agents::LaunchMode, runtime::RuntimeKind},
+        launch_metadata::{LaunchFacts, LaunchId, LaunchMetadata, LaunchSubject},
+        workflow_state::PhaseKind,
+    };
+    use awman::engine::terminal_hub::{TerminalHub, TerminalHubConfig};
+    let s = crate::support::sandbox(
+        "command::relay::terminal_records_keep_published_phase_titles_for_attach",
+    );
+    let session = Session::open_at_directory_root(
+        s.work(),
+        SessionOpenOptions {
+            env: Some(crate::support::env_snapshot(&s)),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let feeds = TabCommandFeeds::new();
+    let hub = std::sync::Arc::new(TerminalHub::new(TerminalHubConfig::default()));
+    let mut relay = TabRelay::new(
+        TabId::new(),
+        &session,
+        TabKindWire::Normal,
+        feeds.clone(),
+        Some(hub.clone()),
+        (80, 24),
+    );
+    let io = || {
+        let (_tx, stdout_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (stdin_tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let (resize_tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        ContainerSlotIo {
+            stdout_rx: stdout_rx.into(),
+            stdin_tx,
+            resize_tx,
+        }
+    };
+    let attached = |relay: &TabRelay| {
+        let snapshot = relay.snapshot();
+        let terminal = snapshot.slots[0].terminal_id.clone().unwrap();
+        AttachSlot::from_record("attach".into(), &hub.get(&terminal).unwrap()).launch
+    };
+
+    // Opened with its facts.
+    let setup = LaunchFacts::phase_step(PhaseKind::Setup, "run_shell: install")
+        .on_runtime(Some(RuntimeKind::BuiltinExperimental));
+    feeds
+        .container
+        .push(ContainerSlotEvent::SequentialLaunched {
+            launch: LaunchMetadata::new(LaunchId::new(), setup.clone()),
+            io: io(),
+        });
+    relay.pump(Some(&session));
+    let facts = attached(&relay);
+    assert_eq!(
+        facts.subject,
+        LaunchSubject::Phase {
+            title: "[setup] run_shell: install".into()
+        }
+    );
+    assert_eq!(facts.runtime, Some(RuntimeKind::BuiltinExperimental));
+
+    // Opened unknown, then described.
+    let id = LaunchId::new();
+    feeds
+        .container
+        .push(ContainerSlotEvent::SequentialLaunched {
+            launch: LaunchMetadata::unknown(id),
+            io: io(),
+        });
+    relay.pump(Some(&session));
+    assert_eq!(attached(&relay).subject, LaunchSubject::Unknown);
+    let teardown = LaunchFacts::phase_step(PhaseKind::Teardown, "run_shell: verify")
+        .on_runtime(Some(RuntimeKind::Docker))
+        .via(LaunchMode::Acp);
+    feeds.container.push(ContainerSlotEvent::LaunchDescribed {
+        launch: LaunchMetadata::new(id, teardown.clone()),
+    });
+    relay.pump(Some(&session));
+    let facts = attached(&relay);
+    assert_eq!(facts.subject, teardown.subject);
+    assert_eq!(facts.transport, Some(LaunchMode::Acp));
     drop(relay);
     s.finish();
 }

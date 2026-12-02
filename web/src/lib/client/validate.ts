@@ -61,7 +61,7 @@ function isSlot(v: unknown): boolean {
     && isStr(v.slot_id) && isStr(v.step_name) && isStr(v.agent_display_name) && isStr(v.container_name)
     && nullable(isStr)(v.terminal_id) && nullable(isAcp)(v.acp) && nullable(isObj)(v.stats)
     && nullable(isObj)(v.program_status) && isBool(v.stuck) && oneOf(COUNTDOWN_KINDS)(v.countdown_kind)
-    && nullable(isYolo)(v.yolo) && isBool(v.sandboxed) && nullable(isStr)(v.phase_step_title) && isBool(v.dormant);
+    && nullable(isYolo)(v.yolo) && (v.sandboxed === undefined || isBool(v.sandboxed)) && nullable(isStr)(v.phase_step_title) && isBool(v.dormant);
 }
 
 export function isTabSnapshot(v: unknown): boolean {

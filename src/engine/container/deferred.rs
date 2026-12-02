@@ -74,6 +74,9 @@ impl ContainerBackend for DeferredBackend {
         self.get()?.list_images_by_repo(repo)
     }
 
+    fn kind(&self) -> crate::data::config::runtime::RuntimeKind {
+        crate::data::config::runtime::RuntimeKind::BuiltinExperimental
+    }
     fn name(&self) -> &'static str {
         "builtin"
     }

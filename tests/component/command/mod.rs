@@ -14,6 +14,7 @@ mod differential;
 mod draft_sync;
 mod edit_artifacts;
 mod failures;
+mod launch_metadata;
 mod misplaced_flags;
 mod models;
 mod native_plan;
@@ -38,3 +39,5 @@ mod settings_profiles;
 mod credential_rotation;
 
 pub(crate) mod project;
+
+mod attach_metadata;

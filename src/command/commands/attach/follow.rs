@@ -196,13 +196,7 @@ impl AttachCommand {
                         let step_name = format!("{label}:{}", record.id);
                         let slot_cancel = tasks.cancel.child_token();
                         let task = match frontend.bind_terminal_slot(
-                            AttachSlot {
-                                step_name: step_name.clone(),
-                                agent: record.agent.clone(),
-                                container: source
-                                    .and_then(|s| s.container.clone())
-                                    .unwrap_or_else(|| record.id.to_string()),
-                            },
+                            AttachSlot::from_record(step_name.clone(), record),
                             stream,
                             self.read_only,
                             self.host_output_policy,

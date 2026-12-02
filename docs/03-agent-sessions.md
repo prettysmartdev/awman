@@ -107,12 +107,16 @@ exits, matching the headless behavior of stdio agents.
 
 ### ACP in the TUI
 
-The full TUI agent window for ACP — a dedicated purple-bordered window with
+A dedicated TUI view for ACP — an agent window with
 inline structured updates, command-box follow-ups, and dialog permission
 prompts — is **not yet available**. Launching an ACP session in the TUI renders
 update summaries in the message area and does not present interactive follow-up
 or permission dialogs; a permission request that is not pre-approved by
 `--yolo`/`--auto` is denied.
+
+ACP has no colour of its own. A window for an ACP session is coloured by
+[reported status](02-using-the-tui.md#window-titles-and-colours) like any other
+and carries `[ACP]` in its title, beside the isolation label.
 
 For the interactive ACP experience today, run `awman chat --set agents.launchMode=acp`
 from the CLI (outside the TUI).

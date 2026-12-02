@@ -130,6 +130,33 @@ async fn ctrl_t_dialog_reports_unresolved_squad_home() {
 fn press(app: &mut App, key: KeyCode, modifiers: KeyModifiers) {
     key_handler::handle_key_event(app, KeyEvent::new(key, modifiers));
 }
+/// One rendered row as a user reads it: the blank cell ratatui pads after a
+/// wide glyph (`🔒`) is not part of the text.
+fn row_text<'a>(cells: impl IntoIterator<Item = &'a ratatui::buffer::Cell>) -> String {
+    let mut text = String::new();
+    let mut padding = 0;
+    for cell in cells {
+        if padding > 0 {
+            padding -= 1;
+            continue;
+        }
+        text.push_str(cell.symbol());
+        padding = unicode_width::UnicodeWidthStr::width(cell.symbol()).saturating_sub(1);
+    }
+    text
+}
+/// The whole frame as text, one line per row.
+fn draw_rows(app: &mut App, width: u16, height: u16) -> String {
+    let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+    terminal
+        .draw(|frame| render::render_frame(app, frame))
+        .unwrap();
+    let buffer = terminal.backend().buffer();
+    (0..height)
+        .map(|y| row_text((0..width).map(|x| &buffer[(x, y)])))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
 fn draw(app: &mut App, width: u16, height: u16) -> String {
     let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
     terminal
@@ -160,7 +187,14 @@ async fn final_review_reopens_while_the_agent_output_stays_available() {
     let (dialog_tx, dialog_rx) = std::sync::mpsc::channel();
     let (answer_tx, answer_rx) = std::sync::mpsc::channel();
     let tab = app.active_tab_mut();
-    tab.start_container("agent".into(), "still-running".into(), 80, 24);
+    tab.start_container(
+        crate::data::launch_metadata::LaunchMetadata::unknown(
+            crate::data::launch_metadata::LaunchId::new(),
+        ),
+        "still-running".into(),
+        80,
+        24,
+    );
     tab.execution_phase = tabs::ExecutionPhase::Running {
         command: "exec workflow".into(),
     };
@@ -170,7 +204,10 @@ async fn final_review_reopens_while_the_agent_output_stays_available() {
     let (stdin_tx, _stdin_rx) = tokio::sync::mpsc::unbounded_channel();
     let (resize_tx, _resize_rx) = tokio::sync::mpsc::unbounded_channel();
     container.launch(
-        Some("final".into()),
+        crate::data::launch_metadata::LaunchMetadata::new(
+            crate::data::launch_metadata::LaunchId::new(),
+            crate::data::launch_metadata::LaunchFacts::phase("final"),
+        ),
         ContainerSlotIo {
             stdout_rx: stdout_rx.into(),
             stdin_tx,
@@ -505,114 +542,6 @@ async fn closed_remote_dialog_is_discarded_without_losing_the_next_dialog() {
 }
 
 #[tokio::test]
-async fn narrow_workflow_window_preserves_the_reported_step_status() {
-    use crate::data::program_status::{EffectiveStatus, ProgramState};
-    let s = TestSandbox::for_test(TestCase::component(
-        "frontend::tui::contracts::narrow_workflow_window_preserves_the_reported_step_status",
-    ));
-    let mut app = app(&s);
-    let mut slot = tabs::ContainerSlot::new("build".into(), "claude".into(), 1000);
-    slot.set_program_status(Some(EffectiveStatus {
-        state: ProgramState::Idle,
-        kind: None,
-        progress: None,
-        msg: None,
-        app: None,
-        id: None,
-    }));
-    let (left, right) = container_view::slot_titles_with_status(
-        &slot,
-        " 🔒 Claude Code (containerized) — build ".into(),
-        " very-long-container-name | ... | ... | 00:42 ".into(),
-        76,
-    );
-    assert!(left.contains("build — idle"), "{left}");
-    assert!(right.is_empty(), "statistics must yield to status");
-    app.tabs[0].container_slots.push(slot);
-    let mut terminal = Terminal::new(TestBackend::new(80, 30)).unwrap();
-    terminal
-        .draw(|frame| {
-            container_view::render_container_maximized(&mut app.tabs[0], frame.area(), 0, frame)
-        })
-        .unwrap();
-    let text: String = terminal
-        .backend()
-        .buffer()
-        .content
-        .iter()
-        .map(|cell| cell.symbol())
-        .collect();
-    assert!(text.contains("build — idle"), "{text}");
-
-    // The state must also survive names that fill the border on their own.
-    let slot = &mut app.tabs[0].container_slots[0];
-    slot.step_name = "audit-actions-and-ia".into();
-    slot.set_program_status(Some(EffectiveStatus {
-        state: ProgramState::Working,
-        kind: None,
-        progress: Some(42),
-        msg: None,
-        app: None,
-        id: None,
-    }));
-    for width in [48, 64, 80] {
-        let (left, right) = container_view::slot_titles_with_status(
-            slot,
-            " 🔒 A very long agent name (containerized) — audit-actions-and-ia ".into(),
-            " container-name | CPU | memory | 00:42 ".into(),
-            width,
-        );
-        assert!(left.contains(" — ◐ 42% working"), "{left}");
-        assert!(left.contains("actions-and-ia"), "{left}");
-        assert!(right.is_empty());
-        assert!(unicode_width::UnicodeWidthStr::width(left.as_str()) <= usize::from(width - 2));
-    }
-    let mut terminal = Terminal::new(TestBackend::new(64, 30)).unwrap();
-    terminal
-        .draw(|frame| {
-            container_view::render_container_bars(&app.tabs[0], frame.area(), frame, false);
-        })
-        .unwrap();
-    let text: String = terminal
-        .backend()
-        .buffer()
-        .content
-        .iter()
-        .map(|cell| cell.symbol())
-        .collect();
-    assert!(text.contains("actions-and-ia] — ◐ 42% working"), "{text}");
-
-    let slot = &mut app.tabs[0].container_slots[0];
-    slot.set_program_status(Some(EffectiveStatus {
-        state: ProgramState::Working,
-        kind: None,
-        progress: None,
-        msg: Some("正在检查工作流程中的所有步骤".repeat(10)),
-        app: None,
-        id: None,
-    }));
-    let (left, right) = container_view::slot_titles_with_status(
-        slot,
-        " audit-actions-and-ia ".into(),
-        String::new(),
-        64,
-    );
-    assert!(left.contains("working"));
-    assert!(unicode_width::UnicodeWidthStr::width(left.as_str()) <= 62);
-    assert!(right.is_empty());
-    slot.set_program_status(None);
-    let (left, _) = container_view::slot_titles_with_status(
-        slot,
-        " audit-actions-and-ia ".into(),
-        String::new(),
-        64,
-    );
-    assert_eq!(left, " audit-actions-and-ia ");
-    drop(app);
-    s.finish();
-}
-
-#[tokio::test]
 async fn resumed_report_clears_builtin_dialog_ownership_and_deadline() {
     let s = TestSandbox::for_test(TestCase::component(
         "frontend::tui::contracts::resumed_report_clears_builtin_dialog_ownership_and_deadline",
@@ -752,13 +681,25 @@ async fn squad_detach_returns_grid_and_discards_late_events_and_completion() {
         tab.execution_phase = ExecutionPhase::Running {
             command: "squad attach task".into(),
         };
-        tab.start_container("agent".into(), "daemon-owned".into(), 80, 24);
+        tab.start_container(
+            crate::data::launch_metadata::LaunchMetadata::unknown(
+                crate::data::launch_metadata::LaunchId::new(),
+            ),
+            "daemon-owned".into(),
+            80,
+            24,
+        );
         tab.container_window_state = tabs::ContainerWindowState::Maximized;
     }
     events.push(ContainerSlotEvent::Launched {
-        step_name: "queued".into(),
-        agent: "agent".into(),
-        model: None,
+        launch: crate::data::launch_metadata::LaunchMetadata::new(
+            crate::data::launch_metadata::LaunchId::new(),
+            crate::data::launch_metadata::LaunchFacts {
+                subject: crate::data::launch_metadata::LaunchSubject::recorded_agent("agent", None),
+                step: Some("queued".into()),
+                ..Default::default()
+            },
+        ),
         io: None,
     });
     press(&mut app, KeyCode::Char('\\'), KeyModifiers::CONTROL);
@@ -771,9 +712,14 @@ async fn squad_detach_returns_grid_and_discards_late_events_and_completion() {
     assert!(app.active_tab().command_result_rx.is_none());
     assert!(app.active_tab().container_slots.is_empty());
     events.push(ContainerSlotEvent::Launched {
-        step_name: "late".into(),
-        agent: "agent".into(),
-        model: None,
+        launch: crate::data::launch_metadata::LaunchMetadata::new(
+            crate::data::launch_metadata::LaunchId::new(),
+            crate::data::launch_metadata::LaunchFacts {
+                subject: crate::data::launch_metadata::LaunchSubject::recorded_agent("agent", None),
+                step: Some("late".into()),
+                ..Default::default()
+            },
+        ),
         io: None,
     });
     assert!(result_tx
@@ -881,8 +827,14 @@ async fn squad_waiting_and_timeout_are_visible_and_ctrl_c_drops_dialogs() {
     });
     assert!(draw(&mut app, 140, 40).contains("The agent terminal did not start within 10 seconds"));
     let (agent_input, mut received_input) = tokio::sync::mpsc::unbounded_channel();
-    app.active_tab_mut()
-        .start_container("agent".into(), "daemon-owned".into(), 80, 24);
+    app.active_tab_mut().start_container(
+        crate::data::launch_metadata::LaunchMetadata::unknown(
+            crate::data::launch_metadata::LaunchId::new(),
+        ),
+        "daemon-owned".into(),
+        80,
+        24,
+    );
     app.active_tab_mut()
         .focused_slot_mut()
         .unwrap()
@@ -942,4 +894,5 @@ async fn squad_new_tab_cancel_opens_nothing_and_relative_confirm_uses_home() {
     s.finish();
 }
 
+mod launch_frames;
 mod squad_follow;

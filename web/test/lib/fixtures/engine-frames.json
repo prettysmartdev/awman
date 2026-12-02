@@ -180,7 +180,16 @@
             "yolo": null,
             "sandboxed": false,
             "phase_step_title": null,
-            "dormant": false
+            "dormant": false,
+            "launch": {
+              "launch_id": "7d0f5e2c-3b1a-4c9d-8e6f-2a1b3c4d5e6f",
+              "subject": {
+                "kind": "agent",
+                "name": "Claude"
+              },
+              "runtime": "docker",
+              "transport": "stdio"
+            }
           }
         ],
         "focused_slot": "7d0f5e2c-3b1a-4c9d-8e6f-2a1b3c4d5e6f",

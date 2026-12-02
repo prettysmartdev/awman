@@ -64,7 +64,9 @@ pub use overlays::{
 pub use overrides::ConfigOverrides;
 pub use remote::{RemoteConfig, RemoteTarget, ResolvedRemoteTarget};
 pub use resolved_builtin::{BuiltinProcessConfig, ResolvedBuiltinConfig};
-pub use runtime::{RuntimeConfig, RuntimeKind, RuntimeSelection, UnknownRuntimeValue};
+pub use runtime::{
+    RuntimeConfig, RuntimeIsolation, RuntimeKind, RuntimeSelection, UnknownRuntimeValue,
+};
 pub use squad::SquadConfig;
 pub use state::RepoState;
 pub use tui::TuiConfig;

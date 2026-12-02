@@ -11,8 +11,8 @@
 //! - **Maximized overlay** (`render_acp_maximized`): the focused ACP slot in
 //!   the same centered ~95% overlay `render_container_maximized` uses, with the
 //!   agent name / step as the left title and update/elapsed stats on the right.
-//!   The border is drawn in [`ACP_BORDER_COLOR`] instead of green.
-//! - **Minimized bars** (`render_acp_bars`): one 3-row purple rounded strip per
+//!   Live frame presentation is shared with stdio windows.
+//! - **Minimized bars** (`render_acp_bars`): one 3-row rounded strip per
 //!   non-focused ACP slot, positioned so it interleaves cleanly with the stdio
 //!   bars `render_container_bars` draws for the same tab.
 //!
@@ -21,20 +21,12 @@
 //! `outer_area` every frame like the container overlay does.
 
 use ratatui::prelude::*;
-use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph, Wrap};
+use ratatui::widgets::{Clear, Paragraph, Wrap};
 
 use crate::engine::acp::{ContentBlock, SessionUpdate};
-use crate::frontend::tui::container_view::{
-    slot_status_text, slot_titles_with_status, PARALLEL_BAR_HEIGHT,
-};
+use crate::frontend::tui::container_view::{slot_frame, PARALLEL_BAR_HEIGHT};
+use crate::frontend::tui::frame_presenter::{FrameHints, LiveFrame};
 use crate::frontend::tui::tabs::{format_duration, ContainerSlot, Tab};
-
-/// Identity color for ACP agent windows: a distinct purple (`#9333EA`).
-///
-/// Deliberately **not** `Color::Magenta`, which `tab_color` already uses for
-/// remote tabs and the yolo-countdown flash — an RGB purple keeps the ACP
-/// window visually separate from those states.
-pub const ACP_BORDER_COLOR: Color = Color::Rgb(147, 51, 234);
 
 /// Render the focused ACP window when Maximized.
 ///
@@ -49,54 +41,13 @@ pub fn render_acp_maximized(
     workflow_overview_height: u16,
     frame: &mut Frame,
 ) {
-    // Identical sizing to render_container_maximized.
-    let top_reserved: u16 = 3;
-    let bottom_reserved: u16 = 5 + workflow_overview_height;
-    let exec_height = outer_area
-        .height
-        .saturating_sub(top_reserved + bottom_reserved);
-    let exec_width = outer_area.width;
-
-    let window_height = ((exec_height as u32 * 95 / 100) as u16).max(5);
-    let window_width = ((exec_width as u32 * 95 / 100) as u16).max(10);
-    let offset_x = (exec_width.saturating_sub(window_width)) / 2;
-    let offset_y = top_reserved + (exec_height.saturating_sub(window_height)) / 2;
-    let window_area = Rect {
-        x: outer_area.x + offset_x,
-        y: outer_area.y + offset_y,
-        width: window_width,
-        height: window_height,
-    };
+    let window_area = LiveFrame::maximized_area(outer_area, workflow_overview_height);
 
     let Some(slot) = tab.focused_slot() else {
         return;
     };
     let Some(state) = slot.acp_state() else {
         return;
-    };
-
-    // Titles.
-    let agent_name = slot
-        .container_info
-        .as_ref()
-        .map(|i| i.agent_display_name.as_str())
-        .unwrap_or("Agent");
-    // While a workflow runs, show the step this window is executing: the
-    // slot's own step (parallel group slots), else the workflow's current
-    // step (sequential steps run in the backbone slot, whose step_name is
-    // empty).
-    let step_name: Option<String> = Some(slot.step_name.clone())
-        .filter(|s| !s.is_empty())
-        .or_else(|| {
-            tab.shared
-                .workflow
-                .snapshot()
-                .view
-                .and_then(|view| view.current_step)
-        });
-    let left_title = match step_name {
-        Some(step) => format!(" \u{1F512} {} (acp) \u{2014} {} ", agent_name, step),
-        None => format!(" \u{1F512} {} (acp) ", agent_name),
     };
 
     // Read the shared render state.
@@ -119,36 +70,16 @@ pub fn render_acp_maximized(
         lines_update_count(&lines),
         format_duration(elapsed)
     );
-    let (left_title, right_title) =
-        slot_titles_with_status(slot, left_title, right_title, window_width);
-
+    let presentation = slot_frame(slot, right_title);
     frame.render_widget(Clear, window_area);
-
-    let mut block = Block::default()
-        .title(Line::from(left_title).alignment(Alignment::Left))
-        .title(Line::from(right_title).alignment(Alignment::Right))
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(ACP_BORDER_COLOR));
-
-    if scroll_offset > 0 {
-        block = block.title(
-            Line::from(Span::styled(
-                format!(" \u{2191} scrollback ({} lines) ", scroll_offset),
-                Style::default().fg(Color::Yellow),
-            ))
-            .alignment(Alignment::Center),
-        );
-    }
-    if pending {
-        block = block.title_bottom(
-            Line::from(Span::styled(
-                " \u{23F3} permission requested \u{2014} respond in the dialog ",
-                Style::default().fg(Color::Yellow),
-            ))
-            .alignment(Alignment::Center),
-        );
-    }
+    let block = presentation.maximized_block_with_hints(
+        window_area.width,
+        FrameHints {
+            scrollback: (scroll_offset > 0)
+                .then(|| format!("↑ scrollback ({} lines)", scroll_offset)),
+            interaction: pending.then_some("⏳ permission requested — respond in the dialog"),
+        },
+    );
 
     let inner = block.inner(window_area);
     frame.render_widget(block, window_area);
@@ -227,35 +158,12 @@ fn render_one_acp_bar(slot: &ContainerSlot, area: Rect, frame: &mut Frame) {
         .acp_state()
         .and_then(|s| s.lock().ok().map(|g| g.history.len()))
         .unwrap_or(0);
-    let step_segment = if slot.step_name.is_empty() {
-        String::new()
-    } else {
-        format!(" [{}]", slot.step_name)
-    };
-    let status_segment = slot_status_text(slot, 60)
-        .map(|status| format!(" | {status}"))
-        .unwrap_or_default();
-    let content = format!(
-        "\u{1F512} {}{}{} | acp | {} updates | {}",
-        slot.agent_name(),
-        step_segment,
-        status_segment,
+    let stats = format!(
+        " {} updates | {} ",
         update_count,
         format_duration(slot.elapsed_secs()),
     );
-
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(ACP_BORDER_COLOR));
-
-    let para = Paragraph::new(Line::from(vec![Span::styled(
-        format!(" {}", content),
-        Style::default().fg(ACP_BORDER_COLOR),
-    )]))
-    .block(block);
-
-    frame.render_widget(para, area);
+    slot_frame(slot, stats).render_minimized(area, frame);
 }
 
 // ─── Internals ──────────────────────────────────────────────────────────

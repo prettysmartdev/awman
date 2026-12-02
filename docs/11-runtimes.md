@@ -29,6 +29,8 @@ awman config set runtime.kind sbx --global # experimental, Apple Silicon or Linu
 awman config set runtime.kind builtin     # experimental, Apple Silicon or Linux x86_64 with KVM; see below
 ```
 
+In the TUI, each agent window is labelled with the isolation of the runtime it was launched on: `(containerized)` for `docker` and `apple`, `(sandboxed)` for `sbx`, and `(microvm)` for `builtin`. See [Window titles and colours](02-using-the-tui.md#window-titles-and-colours).
+
 You can switch among the supported runtimes at any time — each keeps its own separate state and does not interfere with the others. See [Switching runtimes](#switching-runtimes).
 
 [Custom agents](15-custom-agents.md) (including `crush` and `maki`) run on `docker`, `apple` and `builtin`.

@@ -618,6 +618,12 @@ pub async fn run_remote_spec_edit_with_overlays(
         }
         error
     };
+    // The spec agent as resolved, on the runtime it is about to be built on.
+    frontend.report_launch(
+        crate::data::launch_metadata::LaunchFacts::agent(agent.clone(), run_opts.model.clone())
+            .on_runtime(engines.runtime.runtime_kind())
+            .via(run_opts.launch_mode),
+    );
     let instance = {
         // A named project's admitted plan declares the context access.
         let policy = LaunchPolicy::for_session(session).with_git(&engines.git_engine);

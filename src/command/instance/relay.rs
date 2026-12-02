@@ -15,8 +15,6 @@
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
-use chrono::Utc;
-
 use crate::command::commands::agents::{AgentsTuiContext, TuiTabSnapshot};
 use crate::command::dispatch::CommandOutcome;
 use crate::command::error::CommandError;
@@ -36,7 +34,6 @@ use crate::data::message::MessageLevel;
 use crate::data::program_status::EffectiveStatus;
 use crate::data::session::{Session, SessionId};
 use crate::data::terminal::{DetachReason, TerminalOwner, TerminalOwnerInfo};
-use crate::data::workflow_state::CountdownKind;
 use crate::engine::agent_runtime::execution::{AgentStats, StuckEvent};
 use crate::engine::terminal_hub::bridge::BridgedTerminal;
 use crate::engine::terminal_hub::{TerminalHub, TerminalRegistration};
@@ -146,7 +143,7 @@ pub fn command_result_wire(result: &Result<CommandOutcome, CommandError>) -> Com
 /// parallel-group step (keyed by step name).
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum SlotKey {
-    Sequential(uuid::Uuid),
+    Sequential(crate::data::launch_metadata::LaunchId),
     Step(String),
 }
 
@@ -286,14 +283,13 @@ pub struct TabRelay {
     feeds: TabCommandFeeds,
     command: Option<TabFeeds>,
     hub: Option<Arc<TerminalHub>>,
-    sandboxed: bool,
     pty_size: (u16, u16),
     slots: Vec<RelaySlot>,
     focused: Option<SlotId>,
     engine_requests: Option<tokio::sync::mpsc::UnboundedSender<EngineRequest>>,
     stuck: Option<tokio::sync::broadcast::Receiver<StuckEvent>>,
     /// The sequential launch whose agent reports arrive on `stuck`.
-    stuck_launch: Option<uuid::Uuid>,
+    stuck_launch: Option<crate::data::launch_metadata::LaunchId>,
     projection: Projection,
     status_log: Vec<StatusLine>,
     phase: ExecutionPhase,
@@ -337,7 +333,6 @@ impl TabRelay {
             feeds,
             command: None,
             hub,
-            sandboxed: false,
             pty_size,
             slots: Vec::new(),
             focused: None,
@@ -418,18 +413,16 @@ impl TabRelay {
     /// ends, and its first container slot as a hub terminal.
     pub fn bind(&mut self, submitted: SubmittedCommand) -> Vec<InstanceEvent> {
         self.command = Some(submitted.feeds);
-        self.sandboxed = submitted.sandboxed;
         self.yolo_mode = submitted.display.unattended;
         let mut events = vec![self.delta(InstanceDelta::YoloMode {
             tab_id: self.tab_id.clone(),
             on: self.yolo_mode,
         })];
-        let launch_id = self.feeds.container.launch_id();
+        // The bound slot opens with the submitted (unknown)
+        // launch; `LaunchDescribed` fills it in.
         events.extend(self.open_slot(
-            SlotKey::Sequential(launch_id),
-            String::new(),
-            submitted.display.agent_display_name.clone(),
-            None,
+            SlotKey::Sequential(submitted.launch.launch_id),
+            submitted.launch,
             Some(submitted.slot_io),
             false,
         ));
@@ -443,58 +436,61 @@ impl TabRelay {
     fn open_slot(
         &mut self,
         key: SlotKey,
-        step_name: String,
-        agent: String,
-        model: Option<String>,
+        launch: crate::data::launch_metadata::LaunchMetadata,
         io: Option<ContainerSlotIo>,
         dormant: bool,
     ) -> Vec<InstanceEvent> {
         let slot_id = match &key {
-            SlotKey::Sequential(launch_id) => SlotId(*launch_id),
+            SlotKey::Sequential(launch_id) => SlotId(launch_id.0),
             SlotKey::Step(_) => SlotId(uuid::Uuid::new_v4()),
         };
         let mut events = Vec::new();
         let terminal = match (io, &self.hub) {
-            (Some(io), Some(hub)) => Some(hub.bridge_agent_channels(
-                TerminalRegistration {
-                    automation: None,
-                    owner: TerminalOwnerInfo {
-                        owner: TerminalOwner::Tab(self.tab_id.clone()),
-                        feature: FeatureName::Engine,
-                        source: None,
-                        attempt: 1,
-                        allow_remote_input: false,
+            (Some(io), Some(hub)) => Some(
+                hub.bridge_agent_channels(
+                    TerminalRegistration {
+                        runtime: launch.facts.runtime,
+                        automation: None,
+                        owner: TerminalOwnerInfo {
+                            owner: TerminalOwner::Tab(self.tab_id.clone()),
+                            feature: FeatureName::Engine,
+                            source: None,
+                            attempt: 1,
+                            allow_remote_input: false,
+                        },
+                        // Identity from the launch's facts.
+                        agent: launch
+                            .facts
+                            .subject
+                            .agent()
+                            .map(|agent| agent.name.as_str().to_string())
+                            .unwrap_or_default(),
+                        model: launch
+                            .facts
+                            .subject
+                            .agent()
+                            .and_then(|agent| agent.model.clone()),
+                        cols: self.pty_size.0,
+                        rows: self.pty_size.1,
                     },
-                    agent: agent.clone(),
-                    model: model.clone(),
-                    cols: self.pty_size.0,
-                    rows: self.pty_size.1,
-                },
-                io.stdout_rx.into_unbounded(),
-                io.stdin_tx,
-                io.resize_tx,
-            )),
+                    io.stdout_rx.into_unbounded(),
+                    io.stdin_tx,
+                    io.resize_tx,
+                ),
+            ),
             _ => None,
         };
+        if let Some(terminal) = &terminal {
+            // The record keeps every published fact (a phase title, the
+            // transport), not only an agent name, for an attach to show.
+            terminal.handle.describe_launch(&launch.facts);
+        }
         let terminal_id = terminal.as_ref().map(|t| t.handle.id().clone());
-        let snapshot = SlotSnapshot {
-            slot_id,
-            step_name,
-            agent_display_name: agent,
-            model,
-            container_name: String::new(),
-            terminal_id: terminal_id.clone(),
-            acp: None,
-            started_at: Utc::now(),
-            stats: None,
-            program_status: None,
-            stuck: false,
-            countdown_kind: CountdownKind::default(),
-            yolo: None,
-            sandboxed: self.sandboxed,
-            phase_step_title: None,
-            dormant,
-        };
+        let mut snapshot = SlotSnapshot::for_launch(slot_id, launch, terminal_id.clone(), dormant);
+        snapshot.placement = Some(match &key {
+            SlotKey::Sequential(_) => crate::data::instance_snapshot::SlotPlacement::Sequential,
+            SlotKey::Step(_) => crate::data::instance_snapshot::SlotPlacement::Step,
+        });
         events.push(self.delta(InstanceDelta::SlotLaunched {
             tab_id: self.tab_id.clone(),
             slot: snapshot.clone(),
@@ -520,6 +516,17 @@ impl TabRelay {
     }
 
     fn close_slot(&mut self, key: &SlotKey, exit_code: Option<i32>) -> Vec<InstanceEvent> {
+        self.close_slot_as(key, exit_code, false)
+    }
+
+    /// `retired`: the command ended this window without a successor (see
+    /// `ContainerSlotEvent::SequentialRetired`).
+    fn close_slot_as(
+        &mut self,
+        key: &SlotKey,
+        exit_code: Option<i32>,
+        retired: bool,
+    ) -> Vec<InstanceEvent> {
         let Some(idx) = self.slots.iter().position(|slot| &slot.key == key) else {
             return Vec::new();
         };
@@ -550,6 +557,7 @@ impl TabRelay {
             slot_id: slot.snapshot.slot_id,
             exit_code,
             final_screen,
+            retired,
         }));
         if self.focused == Some(slot.snapshot.slot_id) {
             self.focused = self.slots.last().map(|s| s.snapshot.slot_id);
@@ -585,6 +593,15 @@ impl TabRelay {
         }
         self.pump_slot_events(&mut events);
         self.pump_stuck(&mut events);
+        self.feeds.signals.set_status(
+            EffectiveStatus::most_urgent(
+                self.slots
+                    .iter()
+                    .filter(|s| !s.snapshot.dormant)
+                    .filter_map(|s| s.snapshot.program_status.as_ref()),
+            )
+            .cloned(),
+        );
         self.pump_feeds(&mut events);
         self.pump_channels(&mut events);
         if let Some(session) = session {
@@ -626,24 +643,35 @@ impl TabRelay {
         };
         let tab_id = self.tab_id.clone();
         for event in queued {
+            let step = match &event {
+                ContainerSlotEvent::AttachedExited { step_name, .. }
+                | ContainerSlotEvent::ContainerName { step_name, .. }
+                | ContainerSlotEvent::Exited { step_name, .. }
+                | ContainerSlotEvent::Reported { step_name, .. }
+                | ContainerSlotEvent::Stuck { step_name, .. }
+                | ContainerSlotEvent::Unstuck { step_name, .. }
+                | ContainerSlotEvent::CountdownKind { step_name, .. }
+                | ContainerSlotEvent::YoloStarted { step_name, .. }
+                | ContainerSlotEvent::YoloTick { step_name, .. }
+                | ContainerSlotEvent::YoloFinished { step_name, .. } => Some(step_name),
+                _ => None,
+            };
+            if let (Some(step), Some(id)) = (step, event.launch_id()) {
+                if !self.slots.iter().any(|slot| {
+                    slot.key == SlotKey::Step(step.clone())
+                        && slot.snapshot.launch_metadata().launch_id == id
+                }) {
+                    continue;
+                }
+            }
             match event {
-                ContainerSlotEvent::SequentialLaunched {
-                    launch_id,
-                    title,
-                    io,
-                } => {
-                    // A new sequential launch replaces the backbone slot. It
-                    // keeps the agent's name, as the builtin presenter does;
-                    // the title names the step it runs.
+                ContainerSlotEvent::SequentialLaunched { launch, io } => {
+                    // A new sequential launch replaces the backbone slot with
+                    // its own metadata.
                     let previous = self
                         .slots
                         .iter()
                         .find(|slot| matches!(slot.key, SlotKey::Sequential(_)));
-                    let agent = previous
-                        .map(|slot| slot.snapshot.agent_display_name.clone())
-                        .filter(|name| !name.is_empty())
-                        .or_else(|| title.clone())
-                        .unwrap_or_default();
                     let in_group = previous.is_some_and(|slot| slot.snapshot.dormant);
                     let backbone: Vec<SlotKey> = self
                         .slots
@@ -659,13 +687,36 @@ impl TabRelay {
                         self.projection.stuck = false;
                     }
                     events.extend(self.open_slot(
-                        SlotKey::Sequential(launch_id),
-                        title.unwrap_or_default(),
-                        agent,
-                        None,
+                        SlotKey::Sequential(launch.launch_id),
+                        launch,
                         Some(io),
                         in_group,
                     ));
+                }
+                ContainerSlotEvent::LaunchDescribed { launch } => {
+                    if let Some(slot) = self.slot_mut(&SlotKey::Sequential(launch.launch_id)) {
+                        let described = SlotSnapshot::for_launch(
+                            slot.snapshot.slot_id,
+                            launch.clone(),
+                            slot.snapshot.terminal_id.clone(),
+                            slot.snapshot.dormant,
+                        );
+                        slot.snapshot.step_name = described.step_name;
+                        slot.snapshot.agent_display_name = described.agent_display_name;
+                        slot.snapshot.model = described.model;
+                        slot.snapshot.sandboxed = described.sandboxed;
+                        slot.snapshot.phase_step_title = described.phase_step_title;
+                        slot.snapshot.launch = described.launch;
+                        if let Some(terminal) = &slot.terminal {
+                            terminal.handle.describe_launch(&launch.facts);
+                        }
+                        let slot_id = slot.snapshot.slot_id;
+                        events.push(self.delta(InstanceDelta::SlotLaunchDescribed {
+                            tab_id: tab_id.clone(),
+                            slot_id,
+                            launch,
+                        }));
+                    }
                 }
                 ContainerSlotEvent::SequentialRunning {
                     launch_id,
@@ -688,11 +739,21 @@ impl TabRelay {
                     events
                         .extend(self.close_slot(&SlotKey::Sequential(launch_id), Some(exit_code)));
                 }
+                ContainerSlotEvent::SequentialRetired { launch_id } => {
+                    events.extend(self.close_slot_as(&SlotKey::Sequential(launch_id), None, true));
+                }
                 ContainerSlotEvent::EngineAttached {
                     launch_id,
                     requests,
                     stuck,
                 } => {
+                    if !self
+                        .slots
+                        .iter()
+                        .any(|s| s.key == SlotKey::Sequential(launch_id))
+                    {
+                        continue;
+                    }
                     // The workflow request sender arrives before the step's
                     // stuck receiver. A later stuck-only handover must not
                     // erase the sender used for Ctrl-W in daemon mode.
@@ -717,19 +778,16 @@ impl TabRelay {
                         tab_id: tab_id.clone(),
                     }));
                 }
-                ContainerSlotEvent::Launched {
-                    step_name,
-                    agent,
-                    model,
-                    io,
-                } => {
-                    let key = SlotKey::Step(step_name.clone());
+                ContainerSlotEvent::Launched { launch, io } => {
+                    // Parallel and attach producers supply the slot key.
+                    let key = SlotKey::Step(launch.facts.step.clone().unwrap_or_default());
                     events.extend(self.close_slot(&key, None));
-                    events.extend(self.open_slot(key, step_name, agent, model, io, false));
+                    events.extend(self.open_slot(key, launch, io, false));
                 }
                 ContainerSlotEvent::ContainerName {
                     step_name,
                     container_name,
+                    ..
                 } => {
                     if let Some(slot) = self.slot_mut(&SlotKey::Step(step_name)) {
                         slot.snapshot.container_name = container_name.clone();
@@ -741,16 +799,18 @@ impl TabRelay {
                         }));
                     }
                 }
-                ContainerSlotEvent::Exited { step_name } => {
+                ContainerSlotEvent::Exited { step_name, .. } => {
                     events.extend(self.close_slot(&SlotKey::Step(step_name), None));
                 }
-                ContainerSlotEvent::Stuck { step_name } => {
+                ContainerSlotEvent::Stuck { step_name, .. } => {
                     events.extend(self.set_slot_stuck(&step_name, true));
                 }
-                ContainerSlotEvent::Unstuck { step_name } => {
+                ContainerSlotEvent::Unstuck { step_name, .. } => {
                     events.extend(self.set_slot_stuck(&step_name, false));
                 }
-                ContainerSlotEvent::Reported { step_name, status } => {
+                ContainerSlotEvent::Reported {
+                    step_name, status, ..
+                } => {
                     if let Some(slot) = self.slot_mut(&SlotKey::Step(step_name)) {
                         slot.snapshot.program_status = status.clone();
                         if status.is_some() {
@@ -763,7 +823,9 @@ impl TabRelay {
                         });
                     }
                 }
-                ContainerSlotEvent::CountdownKind { step_name, kind } => {
+                ContainerSlotEvent::CountdownKind {
+                    step_name, kind, ..
+                } => {
                     if let Some(slot) = self.slot_mut(&SlotKey::Step(step_name)) {
                         slot.snapshot.countdown_kind = kind;
                         let slot_id = slot.snapshot.slot_id;
@@ -777,6 +839,7 @@ impl TabRelay {
                 ContainerSlotEvent::YoloStarted {
                     step_name,
                     cancel_flag,
+                    ..
                 } => {
                     if let Some(slot) = self.slot_mut(&SlotKey::Step(step_name)) {
                         slot.yolo_cancel = Some(cancel_flag);
@@ -785,6 +848,7 @@ impl TabRelay {
                 ContainerSlotEvent::YoloTick {
                     step_name,
                     remaining_secs,
+                    ..
                 } => {
                     if let Some(slot) = self.slot_mut(&SlotKey::Step(step_name.clone())) {
                         let state = YoloState {
@@ -801,7 +865,7 @@ impl TabRelay {
                         }));
                     }
                 }
-                ContainerSlotEvent::YoloFinished { step_name } => {
+                ContainerSlotEvent::YoloFinished { step_name, .. } => {
                     if let Some(slot) = self.slot_mut(&SlotKey::Step(step_name)) {
                         slot.snapshot.yolo = None;
                         slot.yolo_cancel = None;
@@ -832,15 +896,6 @@ impl TabRelay {
                 }
             }
         }
-        self.feeds.signals.set_status(
-            EffectiveStatus::most_urgent(
-                self.slots
-                    .iter()
-                    .filter(|slot| !slot.snapshot.dormant)
-                    .filter_map(|slot| slot.snapshot.program_status.as_ref()),
-            )
-            .cloned(),
-        );
     }
 
     fn set_slot_stuck(&mut self, step_name: &str, stuck: bool) -> Option<InstanceEvent> {
@@ -856,6 +911,14 @@ impl TabRelay {
     }
 
     fn pump_stuck(&mut self, events: &mut Vec<InstanceEvent>) {
+        if !self
+            .stuck_launch
+            .is_some_and(|id| self.slots.iter().any(|s| s.key == SlotKey::Sequential(id)))
+        {
+            self.stuck = None;
+            self.stuck_launch = None;
+            return;
+        }
         let Some(stuck) = self.stuck.as_mut() else {
             return;
         };
@@ -927,8 +990,14 @@ impl TabRelay {
     /// sequential slot that owns the report channel. The engine-side signals
     /// get it too: dialog deferral reads them, as the local TUI's do.
     fn report_program_status(&mut self, status: Option<EffectiveStatus>) -> Option<InstanceEvent> {
-        self.feeds.signals.set_status(status.clone());
         let launch_id = self.stuck_launch?;
+        if !self
+            .slots
+            .iter()
+            .any(|s| s.key == SlotKey::Sequential(launch_id))
+        {
+            return None;
+        }
         // A reporting agent is never stuck; the presenter clears its flag on
         // the report, so the relayed state does too.
         if status.is_some() {
@@ -941,7 +1010,7 @@ impl TabRelay {
         }
         Some(InstanceEvent::ProgramStatus {
             tab_id: self.tab_id.clone(),
-            slot_id: SlotId(launch_id),
+            slot_id: SlotId(launch_id.0),
             status,
         })
     }
@@ -1153,6 +1222,14 @@ impl TabRelay {
     }
 
     /// The tab as a snapshot.
+    /// The current snapshot of one live slot.
+    pub fn slot_snapshot(&self, slot_id: &SlotId) -> Option<SlotSnapshot> {
+        self.slots
+            .iter()
+            .find(|slot| &slot.snapshot.slot_id == slot_id)
+            .map(|slot| slot.snapshot.clone())
+    }
+
     pub fn snapshot(&self) -> TabSnapshot {
         let workflow = self.feeds.workflow.snapshot();
         TabSnapshot {

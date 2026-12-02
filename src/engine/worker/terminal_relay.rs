@@ -770,6 +770,7 @@ mod tests {
         let (stdin, input) = input_channel();
         let handle = hub.register(
             TerminalRegistration {
+                runtime: None,
                 automation: None,
                 owner: TerminalOwnerInfo {
                     owner: owner.clone(),

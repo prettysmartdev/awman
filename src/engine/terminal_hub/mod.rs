@@ -153,6 +153,8 @@ pub struct TerminalRegistration {
     pub owner: TerminalOwnerInfo,
     pub agent: String,
     pub model: Option<String>,
+    /// The backend the agent runs in, when the registering launch knew.
+    pub runtime: Option<crate::data::config::runtime::RuntimeKind>,
     pub cols: u16,
     pub rows: u16,
 }
@@ -184,6 +186,28 @@ pub struct TerminalHandle {
 }
 
 impl TerminalHandle {
+    /// Fill a provisional bound terminal's facts without changing ownership.
+    pub fn describe_launch(&self, facts: &crate::data::launch_metadata::LaunchFacts) {
+        let Some(hub) = self.hub.upgrade() else {
+            return;
+        };
+        let mut state = hub.state.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(entry) = state
+            .terminals
+            .get_mut(&self.id)
+            .filter(|e| e.generation == self.generation)
+        {
+            entry.record.agent = facts
+                .subject
+                .agent()
+                .map(|a| a.name.to_string())
+                .unwrap_or_default();
+            entry.record.model = facts.subject.agent().and_then(|a| a.model.clone());
+            entry.record.runtime = facts.runtime;
+            entry.record.launch = Some(facts.clone());
+        }
+    }
+
     pub fn id(&self) -> &TerminalId {
         &self.id
     }
@@ -454,6 +478,8 @@ impl TerminalHub {
             source: registration.owner.source,
             agent: registration.agent,
             model: registration.model,
+            runtime: registration.runtime,
+            launch: None,
             attempt: registration.owner.attempt,
             cols,
             rows,

@@ -187,9 +187,12 @@ impl WorkflowFrontend for InstanceCommandFrontend {
     fn report_agent_status(&mut self, step_name: &str, status: Option<&EffectiveStatus>) {
         self.signals.set_step_status(step_name, status.cloned());
         if self.parallel_group_active {
-            self.push_container_slot_event(ContainerSlotEvent::Reported {
-                step_name: step_name.to_string(),
-                status: status.cloned(),
+            self.push_step_event(step_name, |step_name, launch_id| {
+                ContainerSlotEvent::Reported {
+                    step_name,
+                    launch_id,
+                    status: status.cloned(),
+                }
             });
         }
         let label = status
@@ -336,13 +339,17 @@ impl WorkflowFrontend for InstanceCommandFrontend {
         // step; a retry of that step readies it again.
         self.phase_stream_open = false;
 
+        // Only the I/O is prepared here. The launch is announced with the
+        // facts its factory publishes (`report_launch`) just before the
+        // container is built, so identity and I/O replace the previous
+        // launch's together.
         if self.parallel_group_active {
             // Parallel steps get their own fresh slot (with a fresh parser)
             // via the Launched event — no PTY reset, which would wipe the
             // currently-focused group slot's live content.
-            self.recreate_parallel_container_io(&step.name);
+            self.prepare_step_launch(&step.name);
         } else {
-            self.recreate_container_io();
+            self.prepare_sequential_launch();
         }
 
         self.messages
@@ -380,7 +387,12 @@ impl WorkflowFrontend for InstanceCommandFrontend {
     fn on_phase_step_started(&mut self, kind: PhaseKind, description: &str) {
         self.messages
             .info(format!("{}: {description}", kind.label()));
-        self.phase_stream_title = Some(format!("[{}] {description}", kind.label()));
+        // Titles the window if the step streams output; the step's factory
+        // replaces these facts with its runtime before the step starts.
+        self.publish_launch(crate::data::launch_metadata::LaunchFacts::phase_step(
+            kind,
+            description,
+        ));
         self.phase_stream_open = false;
     }
 
@@ -392,7 +404,7 @@ impl WorkflowFrontend for InstanceCommandFrontend {
     fn on_phase_step_output(&mut self, _kind: PhaseKind, line: &str) {
         if !self.phase_stream_open {
             self.phase_stream_open = true;
-            self.launch_sequential_container(self.phase_stream_title.clone());
+            self.open_phase_stream();
         }
         let _ = self.stdout_tx.send(format!("{line}\r\n").into_bytes());
     }
@@ -437,68 +449,71 @@ impl WorkflowFrontend for InstanceCommandFrontend {
 
     fn report_parallel_group_started(&mut self, _step_names: &[String]) {
         self.parallel_group_active = true;
-        self.pending_step_slot_io.clear();
+        self.launches.reset_steps();
         // Tell the TUI to stash the sequential backbone slot while the
         // group's per-step slots own the display.
         self.push_container_slot_event(ContainerSlotEvent::GroupStarted);
     }
 
     fn report_parallel_step_launched(&mut self, step_name: &str, agent: &str, model: Option<&str>) {
-        let io = self.pending_step_slot_io.remove(step_name);
-        self.push_container_slot_event(ContainerSlotEvent::Launched {
-            step_name: step_name.to_string(),
-            agent: agent.to_string(),
-            model: model.map(|m| m.to_string()),
-            io,
-        });
+        self.open_step_slot(step_name, agent, model);
     }
 
     fn report_parallel_step_dequeued(&mut self, step_name: &str, agent: &str, model: Option<&str>) {
         // A queued step took a freed slot — same visual as a launch.
-        let io = self.pending_step_slot_io.remove(step_name);
-        self.push_container_slot_event(ContainerSlotEvent::Launched {
-            step_name: step_name.to_string(),
-            agent: agent.to_string(),
-            model: model.map(|m| m.to_string()),
-            io,
-        });
+        self.open_step_slot(step_name, agent, model);
     }
 
     fn report_parallel_step_container(&mut self, step_name: &str, container_name: &str) {
-        self.push_container_slot_event(ContainerSlotEvent::ContainerName {
-            step_name: step_name.to_string(),
-            container_name: container_name.to_string(),
+        self.push_step_event(step_name, |step_name, launch_id| {
+            ContainerSlotEvent::ContainerName {
+                step_name,
+                launch_id,
+                container_name: container_name.to_string(),
+            }
         });
     }
 
     fn report_parallel_step_exited(&mut self, step_name: &str, _exit_code: i32) {
-        self.push_container_slot_event(ContainerSlotEvent::Exited {
-            step_name: step_name.to_string(),
+        self.push_step_event(step_name, |step_name, launch_id| {
+            ContainerSlotEvent::Exited {
+                step_name,
+                launch_id: Some(launch_id),
+            }
         });
     }
 
     fn report_parallel_group_finished(&mut self) {
         self.parallel_group_active = false;
-        self.pending_step_slot_io.clear();
+        self.launches.reset_steps();
         self.push_container_slot_event(ContainerSlotEvent::GroupFinished);
     }
 
     fn report_parallel_step_stuck(&mut self, step_name: &str) {
-        self.push_container_slot_event(ContainerSlotEvent::Stuck {
-            step_name: step_name.to_string(),
+        self.push_step_event(step_name, |step_name, launch_id| {
+            ContainerSlotEvent::Stuck {
+                step_name,
+                launch_id,
+            }
         });
     }
 
     fn report_parallel_step_unstuck(&mut self, step_name: &str) {
-        self.push_container_slot_event(ContainerSlotEvent::Unstuck {
-            step_name: step_name.to_string(),
+        self.push_step_event(step_name, |step_name, launch_id| {
+            ContainerSlotEvent::Unstuck {
+                step_name,
+                launch_id,
+            }
         });
     }
 
     fn parallel_step_countdown_started(&mut self, step_name: &str, kind: CountdownKind) {
-        self.push_container_slot_event(ContainerSlotEvent::CountdownKind {
-            step_name: step_name.to_string(),
-            kind,
+        self.push_step_event(step_name, |step_name, launch_id| {
+            ContainerSlotEvent::CountdownKind {
+                step_name,
+                launch_id,
+                kind,
+            }
         });
         self.parallel_step_yolo_countdown_started(step_name);
     }
@@ -508,9 +523,12 @@ impl WorkflowFrontend for InstanceCommandFrontend {
             std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         self.pending_parallel_yolo_cancel
             .insert(step_name.to_string(), cancel_flag.clone());
-        self.push_container_slot_event(ContainerSlotEvent::YoloStarted {
-            step_name: step_name.to_string(),
-            cancel_flag,
+        self.push_step_event(step_name, |step_name, launch_id| {
+            ContainerSlotEvent::YoloStarted {
+                step_name,
+                launch_id,
+                cancel_flag,
+            }
         });
     }
 
@@ -525,17 +543,23 @@ impl WorkflowFrontend for InstanceCommandFrontend {
                 return Ok(YoloTickOutcome::Cancel);
             }
         }
-        self.push_container_slot_event(ContainerSlotEvent::YoloTick {
-            step_name: step_name.to_string(),
-            remaining_secs: remaining.as_secs(),
+        self.push_step_event(step_name, |step_name, launch_id| {
+            ContainerSlotEvent::YoloTick {
+                step_name,
+                launch_id,
+                remaining_secs: remaining.as_secs(),
+            }
         });
         Ok(YoloTickOutcome::Continue)
     }
 
     fn parallel_step_yolo_countdown_finished(&mut self, step_name: &str) {
         self.pending_parallel_yolo_cancel.remove(step_name);
-        self.push_container_slot_event(ContainerSlotEvent::YoloFinished {
-            step_name: step_name.to_string(),
+        self.push_step_event(step_name, |step_name, launch_id| {
+            ContainerSlotEvent::YoloFinished {
+                step_name,
+                launch_id,
+            }
         });
     }
 }
@@ -545,8 +569,10 @@ impl WorkflowFrontend for InstanceCommandFrontend {
 /// so the escalated-from-step-confirm board and the direct board never drift.
 impl InstanceCommandFrontend {
     /// Close the container window a streamed phase step readied, the same
-    /// way a container exit closes a PTY step's window.
+    /// way a container exit closes a PTY step's window. Facts the step never
+    /// used (it wrote nothing) are dropped.
     fn close_phase_stream(&mut self, exit_code: i32) {
+        self.drop_pending_phase();
         if std::mem::take(&mut self.phase_stream_open) {
             self.container.exited(exit_code);
         }

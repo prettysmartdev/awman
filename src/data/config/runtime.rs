@@ -99,6 +99,37 @@ impl RuntimeSelection {
         }
     }
 
+    /// The machine name the runtime engine reports for this backend
+    /// (`AgentRuntimeEngine::runtime_name`). It differs from the config
+    /// spelling for Apple Containers and Docker Sandboxes.
+    pub const fn engine_name(self) -> &'static str {
+        match self {
+            Self::Docker => "docker",
+            Self::AppleContainers => "apple-containers",
+            Self::DockerSbxExperimental => "docker-sbx-experimental",
+            Self::BuiltinExperimental => "builtin",
+        }
+    }
+
+    /// The backend a runtime engine's machine name identifies. `None` for a
+    /// name no backend reports; an unknown name never becomes Docker.
+    pub fn from_engine_name(name: &str) -> Option<Self> {
+        Self::ALL
+            .iter()
+            .copied()
+            .find(|selection| selection.engine_name() == name)
+    }
+
+    /// How this backend isolates an agent. A fact about the backend, not its
+    /// capability tier: builtin is container-tier and still a microVM.
+    pub const fn isolation(self) -> RuntimeIsolation {
+        match self {
+            Self::Docker | Self::AppleContainers => RuntimeIsolation::Containerized,
+            Self::DockerSbxExperimental => RuntimeIsolation::Sandboxed,
+            Self::BuiltinExperimental => RuntimeIsolation::Microvm,
+        }
+    }
+
     /// Every valid spelling, comma-separated, for error messages.
     pub fn valid_values() -> String {
         Self::ALL
@@ -110,6 +141,38 @@ impl RuntimeSelection {
 }
 
 impl std::fmt::Display for RuntimeSelection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// The kind of isolation an agent runs in, as every frontend words it.
+///
+/// Derived only from the backend that ran the launch
+/// ([`RuntimeSelection::isolation`]). ACP is a transport, never an isolation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RuntimeIsolation {
+    /// A Docker or Apple container.
+    Containerized,
+    /// A Docker Sandboxes (`sbx`) sandbox.
+    Sandboxed,
+    /// The builtin runtime's microVM.
+    Microvm,
+}
+
+impl RuntimeIsolation {
+    /// The word shown beside an agent's name.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Containerized => "containerized",
+            Self::Sandboxed => "sandboxed",
+            Self::Microvm => "microvm",
+        }
+    }
+}
+
+impl std::fmt::Display for RuntimeIsolation {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(self.as_str())
     }

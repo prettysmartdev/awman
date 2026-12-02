@@ -53,7 +53,7 @@ impl WorkflowEngine {
         self.active_steps.clear();
 
         let (stuck_tx, mut stuck_rx) =
-            tokio::sync::mpsc::unbounded_channel::<(String, StuckEvent)>();
+            tokio::sync::mpsc::unbounded_channel::<(String, u64, StuckEvent)>();
         let mut waits: ParallelWaits = FuturesUnordered::new();
 
         // Launch the initial batch.
@@ -264,7 +264,17 @@ impl WorkflowEngine {
                 _ = cancel.cancelled() => {
                     return Ok(GroupOutcome::Ended(self.cancel_parallel_group()?));
                 }
-                Some((name, event)) = stuck_rx.recv() => {
+                Some((name, attempt, event)) = stuck_rx.recv() => {
+                    // A status from an attempt that is no longer the step's
+                    // current execution (restarted, retried or finished) is
+                    // dropped before it touches state or reaches a frontend.
+                    if !self
+                        .active_steps
+                        .iter()
+                        .any(|s| s.step_name == name && s.launch_id == attempt)
+                    {
+                        continue;
+                    }
                     // Final agents remain alive for review in non-yolo mode
                     // too. Wait for all peers before offering Finish.
                     let ready_for_review = matches!(&event,
@@ -459,6 +469,8 @@ impl WorkflowEngine {
         // Forward this container's stuck broadcast into the unified fan-in
         // channel, tagged with the step name, so the select loop stays
         // fixed-arity regardless of how many containers are live.
+        let launch_id = self.next_launch_id;
+        self.next_launch_id += 1;
         let mut rx = execution.subscribe_stuck();
         let fwd = stuck_tx.clone();
         let fwd_name = step.name.clone();
@@ -466,7 +478,7 @@ impl WorkflowEngine {
             loop {
                 match rx.recv().await {
                     Ok(ev) => {
-                        if fwd.send((fwd_name.clone(), ev)).is_err() {
+                        if fwd.send((fwd_name.clone(), launch_id, ev)).is_err() {
                             break;
                         }
                     }
@@ -477,8 +489,6 @@ impl WorkflowEngine {
         });
 
         let name = step.name.clone();
-        let launch_id = self.next_launch_id;
-        self.next_launch_id += 1;
         let factory = self.agent_factory.clone();
         waits.push(Box::pin(async move {
             let mut execution = execution;

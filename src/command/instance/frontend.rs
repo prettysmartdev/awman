@@ -86,8 +86,8 @@ pub struct InstanceCommandFrontend {
     pub(crate) attach_status: Arc<Mutex<Option<UserMessage>>>,
     pub(crate) attach_daemon_reachable: Option<Arc<std::sync::atomic::AtomicBool>>,
     pub(crate) parallel_group_active: bool,
-    pub(crate) pending_step_slot_io:
-        HashMap<String, crate::command::instance::feeds::ContainerSlotIo>,
+    /// Launches announced, prepared or pending on this command's windows.
+    pub(crate) launches: super::per_command::LaunchPublisher,
     /// Per-step cancel flags for in-flight parallel yolo countdowns, keyed by
     /// step name. Created in `parallel_step_yolo_countdown_started`, shared
     /// with the slot via `ContainerSlotEvent::YoloStarted` so the TUI event
@@ -99,11 +99,6 @@ pub struct InstanceCommandFrontend {
     /// table reopens with that row selected (the `config show` edit loop
     /// presents the dialog again after every save).
     pub(crate) last_config_edit_field: Option<String>,
-    /// The window title for the setup/teardown step now running, set when it
-    /// starts. A step on the filtered background stream (one holding a token
-    /// grant) has no PTY, so its redacted output lines are written into the
-    /// container window under this title instead of the status log.
-    pub(crate) phase_stream_title: Option<String>,
     /// Whether the current phase step's filtered output has readied the
     /// container window; cleared when the step ends or a PTY launch takes the
     /// window over.
@@ -249,10 +244,9 @@ impl InstanceCommandFrontend {
             attach_status,
             attach_daemon_reachable: None,
             parallel_group_active: false,
-            pending_step_slot_io: HashMap::new(),
+            launches: Default::default(),
             pending_parallel_yolo_cancel: HashMap::new(),
             last_config_edit_field: None,
-            phase_stream_title: None,
             phase_stream_open: false,
             host_output_policy: crate::data::terminal::HostOutputPolicy::default(),
             presentation: Arc::new(PlainPresentation),
@@ -260,62 +254,6 @@ impl InstanceCommandFrontend {
             kind: FrontendKind::Tui,
             host_terminals: None,
         }
-    }
-
-    /// Each sequential launch owns a complete set of channels. Publishing them
-    /// in the lifecycle queue orders the old exit before the new parser/I/O.
-    pub(crate) fn recreate_container_io(&mut self) {
-        self.launch_sequential_container(None);
-    }
-
-    pub(crate) fn launch_sequential_container(&mut self, title: Option<String>) {
-        let (stdout_tx, stdout_rx) = tokio::sync::mpsc::unbounded_channel();
-        let (stdin_tx, stdin_rx) = tokio::sync::mpsc::unbounded_channel();
-        let (resize_tx, resize_rx) = tokio::sync::mpsc::unbounded_channel();
-        let initial_size = self.pty_size.get();
-        self.container_io = Some(AgentIo {
-            stdout: stdout_tx.clone(),
-            stderr: stdout_tx.clone(),
-            stdin_tx: stdin_tx.clone(),
-            stdin_rx,
-            resize: Some(resize_rx),
-            initial_size: Some(initial_size),
-        });
-        self.stdout_tx = stdout_tx;
-        self.container.launch(
-            title,
-            crate::command::instance::feeds::ContainerSlotIo {
-                stdout_rx: stdout_rx.into(),
-                stdin_tx,
-                resize_tx,
-            },
-        );
-    }
-
-    pub(crate) fn recreate_parallel_container_io(&mut self, step_name: &str) {
-        let (stdout_tx, stdout_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
-        let (stdin_tx, stdin_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
-        let stdin_tx_for_engine = stdin_tx.clone();
-        let (resize_tx, resize_rx) = tokio::sync::mpsc::unbounded_channel::<(u16, u16)>();
-
-        let initial_size = self.pty_size.get();
-
-        self.container_io = Some(AgentIo {
-            stdout: stdout_tx.clone(),
-            stderr: stdout_tx,
-            stdin_tx: stdin_tx_for_engine,
-            stdin_rx,
-            resize: Some(resize_rx),
-            initial_size: Some(initial_size),
-        });
-        self.pending_step_slot_io.insert(
-            step_name.to_string(),
-            crate::command::instance::feeds::ContainerSlotIo {
-                stdout_rx: stdout_rx.into(),
-                stdin_tx,
-                resize_tx,
-            },
-        );
     }
 
     /// Push a parallel-slot lifecycle event into the shared queue for the

@@ -54,6 +54,7 @@ async fn running(id: &'static str) -> (Host, LeaseResource, TerminalHandle) {
     let (stdin, _input) = input_channel();
     let terminal = host.api().api.runtime.core().terminal_hub().register(
         TerminalRegistration {
+            runtime: None,
             automation: None,
             owner: TerminalOwnerInfo {
                 owner: TerminalOwner::Command(CommandId::parse(&job).unwrap()),

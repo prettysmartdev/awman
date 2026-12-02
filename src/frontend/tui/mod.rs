@@ -41,6 +41,7 @@ pub mod container_view;
 mod dialog_router;
 pub mod dialogs;
 mod event_loop;
+pub mod frame_presenter;
 pub mod git_sidebar;
 pub mod hints;
 mod input_reader;

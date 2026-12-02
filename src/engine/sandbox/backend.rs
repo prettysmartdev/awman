@@ -24,6 +24,9 @@ pub(super) trait SandboxBackend: Send + Sync {
     /// per-resource metrics today; implementations return zeros.
     fn stats(&self, handle: &AgentHandle) -> Result<AgentStats, EngineError>;
 
+    /// Which backend this is. Its engine name is [`Self::name`].
+    fn kind(&self) -> crate::data::config::runtime::RuntimeKind;
+
     /// Static name used by `SandboxRuntime::runtime_name`.
     fn name(&self) -> &'static str;
 

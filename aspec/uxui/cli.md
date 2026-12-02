@@ -142,6 +142,27 @@ Tabs and container windows show reported status and use the usual silence
 fallback when an agent does not report. Creation and editing prompts constrain
 which files may change but do not suppress the agent's completion summary.
 
+## TUI live container windows
+
+Every live window (stdio or ACP body, maximized or minimized) is presented by
+one policy from the metadata Layer 2 publishes for the launch it shows:
+
+- Title: the configured agent name, or the setup/teardown step title; then the
+  isolation of that launch's runtime: `(containerized)` (docker, apple),
+  `(sandboxed)` (sbx) or `(microvm)` (builtin). ACP is a separate `[ACP]`
+  indicator, never a runtime label. Unknown facts stay visibly unknown (`agent`,
+  no isolation label) and are never filled from the previous launch or the
+  viewer's configuration.
+- Colour: that launch's reported status only — working blue, done/idle green,
+  blocked yellow, error red, no report green.
+- Stuck (`⚠`) and countdown (`Yolo in Ns`) are indicators, not colour
+  overrides. In narrow frames the reported state takes priority.
+
+This supersedes the fixed purple ACP window of WI 0104 and the stuck/countdown
+colour overrides on minimized bars of WI 0096. ACP also has no special tab or
+execution-window colour. Tab colour precedence (including the stuck and
+countdown tab colours) is unchanged.
+
 ## Work item reference grammar
 
 Commands that accept a work item use the shared `--work-item <REF>` flag,

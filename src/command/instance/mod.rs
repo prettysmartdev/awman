@@ -174,11 +174,13 @@ pub struct SubmitRequest {
 
 /// What a submission hands back to the presenting tab.
 pub struct SubmittedCommand {
-    /// Layer 2's answer to "what does this run look like" (agent name,
-    /// unattended indicator).
+    /// Layer 2's answer to "what does this run look like" (the unattended
+    /// indicator).
     pub display: LaunchDisplay,
-    /// Whether the runtime is sandbox-class (labels the overlay).
-    pub sandboxed: bool,
+    /// The first slot's launch. Unknown at submission: the command
+    /// describes it (`ContainerSlotEvent::LaunchDescribed`) or replaces it
+    /// once it resolves what it runs; nothing is previewed as its identity.
+    pub launch: crate::data::launch_metadata::LaunchMetadata,
     /// Consumer ends of the command result and dialog channels.
     pub feeds: TabFeeds,
     /// The first container slot's I/O (the N==1 slot).
@@ -786,6 +788,8 @@ impl EngineInstance {
 
         let command_cancel = feeds.command_cancel.clone();
         let command_bytes = feeds.command_bytes.clone();
+        let first_launch =
+            crate::data::launch_metadata::LaunchMetadata::unknown(feeds.container.launch_id());
         let wake = self.wake.lock().unwrap().clone();
         let frontend = InstanceCommandFrontend::new(
             parsed.clone(),
@@ -820,8 +824,9 @@ impl EngineInstance {
         if let Some(gateway) = self.squad_gateway() {
             dispatch = dispatch.with_task_gateway(gateway);
         }
-        // What the tab shows while the command runs — the overlay's agent
-        // name, the unattended indicator — is a Layer 2 answer.
+        // The unattended indicator the tab shows while the command runs is a
+        // Layer 2 answer. What the command launches is published by the
+        // command itself once resolved.
         let display = {
             let path_refs: Vec<&str> = path_owned.iter().map(String::as_str).collect();
             dispatch.launch_display(&path_refs)
@@ -928,7 +933,7 @@ impl EngineInstance {
 
         Ok(SubmittedCommand {
             display,
-            sandboxed: self.engines.is_sandboxed(),
+            launch: first_launch,
             feeds: TabFeeds {
                 command_result_rx: result_rx,
                 dialog_request_rx: dialog_req_rx,

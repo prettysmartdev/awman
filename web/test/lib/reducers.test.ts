@@ -86,6 +86,22 @@ describe('InstanceDelta reducers', () => {
     expect(after.focused_slot).toBe(after.slots[after.slots.length - 1]?.slot_id ?? null);
   });
 
+  it('a described slot re-sent as slot_launched relabels the same window in place', () => {
+    // The daemon sends this upsert to readers without the launch_metadata
+    // capability when a command resolves its agent after the window opened.
+    const base = SNAPSHOT.tabs[0]!;
+    const unknown = { ...base.slots[0]!, slot_id: 'slot_leader', agent_display_name: '', model: null, launch: { launch_id: 'slot_leader' } };
+    let state = applyDelta(SNAPSHOT, { delta: 'slot_launched', value: { tab_id: base.tab_id, slot: unknown } });
+    state = applyDelta(state, { delta: 'focused_slot', value: { tab_id: base.tab_id, slot_id: 'slot_leader' } });
+    const before = tab(state, base.tab_id)!.slots.length;
+    const described = { ...unknown, agent_display_name: 'codex', model: 'gpt-5', launch: { launch_id: 'slot_leader', subject: { kind: 'agent', name: 'codex', model: 'gpt-5' } } };
+    state = applyDelta(state, { delta: 'slot_launched', value: { tab_id: base.tab_id, slot: described } });
+    const after = tab(state, base.tab_id)!;
+    expect(after.slots.length).toBe(before);
+    expect(after.focused_slot).toBe('slot_leader');
+    expect(after.slots.find(s => s.slot_id === 'slot_leader')).toMatchObject({ agent_display_name: 'codex', model: 'gpt-5' });
+  });
+
   it('group_finished clears dormant flags', () => {
     const base = SNAPSHOT.tabs[0]!;
     const dormant = { ...base.slots[0]!, slot_id: 'slot_d', dormant: true };

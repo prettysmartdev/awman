@@ -54,7 +54,7 @@ Supported terminals can show awman's activity and agent status in their tab bar.
 ┌─── ● running: exec workflow ───────────────────────────────┐
 │ $ docker run --rm -it ...                                   │
 │                                                             │
-│  ╭─ 🔒 Claude Code (containerized) ── myproj | 5% | 200mb ─╮│
+│  ╭─ 🔒 claude (containerized) ─────── myproj | 5% | 200mb ─╮│
 │  │                                                          ││
 │  │  [agent output here]                                     ││
 │  │                                                          ││
@@ -154,15 +154,56 @@ Whenever awman launches a container to run a code agent, a **container window** 
 Workflow [setup and teardown](05-workflows.md#container-execution-model) steps get the same window: each step's shell command runs in its own container, its output appears here live, and you can type into it if the command asks for input. The window closes when the command exits.
 
 ```
-╭─ 🔒 Claude Code (containerized) ── myproject | 5% | 200mb ──╮
-│                                                               │
-│  [agent output — full terminal emulation]                    │
-│                                                               │
-╰───────────────────────────────────────────────────────────────╯
+╭ 🔒 claude (containerized) ──── awman-12345-1 | 5.0% | 200MiB | 2m ╮
+│                                                                   │
+│  [agent output — full terminal emulation]                         │
+│                                                                   │
+╰───────────────────────────────────────────────────────────────────╯
   ctrl-m minimize  ·  ctrl-\ detach  ·  scroll ↕ history
 ```
 
-The title bar shows the agent, `(containerized)`, the workflow step when one is running, and on the right the container name, live CPU usage, memory, and total runtime. Stats are polled from the container runtime every 3 seconds. Docker Sandboxes does not report resource statistics.
+The title bar shows the agent, how it is isolated, and the workflow step when one is running. On the right it shows the container name, live CPU usage, memory, and total runtime. Stats are polled from the container runtime every 3 seconds, starting once the window's own container has reported its name; until then the statistics are left blank rather than borrowed from another container. Docker Sandboxes does not report resource statistics.
+
+### Window titles and colours
+
+Every running agent window uses the same title and colour rules, maximized or minimized, whether it holds a chat, a prompt, an authoring command, a workflow step or an attached run.
+
+**Title.** `🔒`, then the agent's configured name (a [custom agent](15-custom-agents.md) appears under its own name), then the isolation of the runtime it was launched on:
+
+| Label | Runtime |
+|---|---|
+| `(containerized)` | `docker` or `apple` |
+| `(sandboxed)` | `sbx` (Docker Sandboxes) |
+| `(microvm)` | `builtin` |
+
+A session that uses the [ACP launch mode](03-agent-sessions.md#acp-launch-mode) also carries `[ACP]`. This says how awman talks to the agent, not how the agent is isolated, so it appears beside the isolation label: `🔒 claude (sandboxed) [ACP]`.
+
+A workflow step's name follows the label: `— implement` in a maximized window, `[implement]` on a minimized bar. A setup or teardown window is titled with its phase and step description instead of an agent name, for example `🔒 [setup] Install dependencies (containerized)`.
+
+Each workflow step, retry and dynamic-workflow leader or repair run gets the title of the agent and runtime it was actually launched with. An attached window (`awman attach`, `awman squad attach`) shows the target's agent (or, for a workflow setup or teardown step, that step's title) and runtime, whatever your own configuration says. Attaching replaces the window the command opened with the target's window; no empty placeholder window stays behind.
+
+When awman does not know which agent a window runs, it is titled `agent`; when it does not know the runtime, there is no isolation label. You can see this with a launch reported by an older awman daemon.
+
+**Colour.** The window's border takes its colour from the status that agent [reports](#multi-tab-support); on a minimized bar, the text does too. ACP and ordinary sessions use the same colours.
+
+| Colour | Reported status |
+|---|---|
+| Blue | Working |
+| Green | Done or idle |
+| Yellow | Blocked |
+| Red | Error |
+| Green | No report, including after the agent clears its status or before a new launch has reported |
+
+**Indicators.** Silence and countdowns are shown separately and never change the window's colour:
+
+| Indicator | Meaning |
+|---|---|
+| `⚠` before `🔒` | The agent does not report status and has produced no output for the [stuck timeout](#stuck-detection) |
+| `Yolo in Ns`, beside the statistics | A countdown, such as a [yolo](03-agent-sessions.md#permission-modes) auto-advance, is running for this window |
+
+The reported state, such as `◐ working` or `✓ done`, follows the title and takes priority in a narrow window: long names are shortened, and the right-hand side (countdown and statistics) is left off when it does not fit.
+
+An attached window learns its status from the output replayed to it and from later reports, so it can stay green until the agent next reports.
 
 ### Keyboard and mouse
 
@@ -203,7 +244,7 @@ This mirrors tmux's copy-mode behavior: scrolling enters historical view, reachi
 
 Mouse click, drag, and drag-release events are never forwarded to the agent. They always perform awman's native text selection, ensuring you can always select and copy text from the container overlay, even when the agent has mouse tracking enabled.
 
-Scrollback holds up to 10,000 lines by default (`tui.scrollbackLines` in [Configuration](07-configuration.md)). While scrolled, the title bar shows `↑ scrollback (N / M lines)` where `N` is your current offset and `M` is the total depth.
+Scrollback holds up to 10,000 lines by default (`tui.scrollbackLines` in [Configuration](07-configuration.md)). While scrolled, the window's bottom border shows `↑ scrollback (N / M lines)` where `N` is your current offset and `M` is the total depth.
 
 awman always intercepts **Ctrl+Y**; with no active selection it does nothing, and the agent never receives it.
 
@@ -212,12 +253,16 @@ awman always intercepts **Ctrl+Y**; with no active selection it does nothing, an
 Press **Ctrl+M** to cycle the container window between three states:
 
 1. **Maximized** — container fills the screen
-2. **Minimized** — container collapses to a 1-line status bar
+2. **Minimized** — container collapses to a status bar with one line of text
 3. **Hidden** — container is not displayed (agent keeps running)
 
 ```
-─ 🔒 claude | myproject | 5% | 200mb | 1m 23s ─────────────────
+╭──────────────────────────────────────────────────────────────────────────────╮
+│ 🔒 claude (containerized) | awman-12345-1 | 5.0% | 200MiB | 1m               │
+╰──────────────────────────────────────────────────────────────────────────────╯
 ```
+
+The bar has the same title and [colour](#window-titles-and-colours) as the maximized window.
 
 When you cycle the container window, awman automatically resizes the running container's PTY to match the new display dimensions. This ensures interactive agents see the correct terminal size.
 
@@ -241,7 +286,7 @@ it interrupts work you may want to leave running.
 not a byte reaches the agent:
 
 - On an ordinary tab, the container window is minimized. The command keeps
-  running, output keeps streaming into its 1-line status bar, and **Ctrl+M**
+  running, its status bar stays in view, and **Ctrl+M**
   brings the view back.
 - On the [squad tab](12-squad.md#attaching-to-a-running-task), the attach session
   ends: the local attach clients are closed, every container the squad daemon is
@@ -256,7 +301,7 @@ The container window closes and a summary bar appears:
 
 ```
 ╭──────────────────────────────────────────────────────────────────────╮
-│ Claude Code | awman-12345-1 | avg 4.2% | avg 210MiB | 1m 47s | exit 0 │
+│ claude | awman-12345-1 | avg 4.2% | avg 210MiB | 1m 47s | exit 0      │
 ╰──────────────────────────────────────────────────────────────────────╯
 ```
 
@@ -273,28 +318,23 @@ The window does **not** close while the container is still alive: a stuck agent 
 Workflow steps that don't depend on each other can run at the same time, each in its own container — see [Parallel workflows](05-workflows.md#parallel-workflows) for how the engine decides what runs concurrently. When more than one container is running, the container window changes shape: one container is **focused** and shown maximized as usual, while each of the others renders as a **minimized status bar** underneath it — the same rounded strip a single container shows when minimized, stacked one per background container. The maximized window's title also names the workflow step its container is running.
 
 ```
-╭─ 🔒 claude (containerized) — implement ─ awman-impl-1 | 5.0% | 200MiB | 2m ─╮
+╭ 🔒 claude (containerized) — implement ──── awman-impl-1 | 5.0% | 200MiB | 2m ╮
 │                                                                              │
-│  [focused container's output — full terminal emulation]                     │
+│  [focused container's output — full terminal emulation]                      │
 │                                                                              │
 ╰──────────────────────────────────────────────────────────────────────────────╯
 ╭──────────────────────────────────────────────────────────────────────────────╮
-│ 🔒 codex [tests] | awman-tests-2 | 12.5% | 256MiB | 45s                      │
+│ 🔒 codex (containerized) [tests] — ◐ working | awman-tests-2 | 12.5% | 45s   │
 ╰──────────────────────────────────────────────────────────────────────────────╯
 ╭──────────────────────────────────────────────────────────────────────────────╮
-│ ⚠ 🔒 claude [docs] | awman-docs-3 | 0.1% | 64MiB | 1m                        │
+│ ⚠ 🔒 claude (containerized) [docs] | Yolo in 42s | awman-docs-3 | 0.1% | 1m  │
 ╰──────────────────────────────────────────────────────────────────────────────╯
   Ctrl-S switch  ·  Ctrl-M toggle  ·  Ctrl-W workflow
 ```
 
-Each minimized bar reads `🔒 agent [step_name] | container | cpu | mem | duration` — the same live stats the maximized title shows, polled per container. Every container in the group is polled independently and refreshes about every 3 seconds, whether it is focused or minimized; a container shows `... | ...` in place of CPU and memory for the moment between its launch and its first sample:
+Each minimized bar reads `🔒 agent (isolation) [step_name]`, then the reported state if there is one, then `container | cpu | mem | duration` — the same live stats the maximized title shows (abbreviated in the example). Every container in the group is polled independently and refreshes about every 3 seconds, whether it is focused or minimized; a container shows `... | ...` in place of CPU and memory for the moment between its launch and its first sample.
 
-| Appearance | Meaning |
-|---|---|
-| Green border and text | Container running normally (agent does not report its status) |
-| Blue / green / yellow / red | The agent reports its status: working, done or idle, blocked, error — the same colours as the [tab glyphs](#multi-tab-support). The maximized container window's border uses the same colour |
-| Yellow, `⚠` prefix | No output for longer than the stuck timeout — [stuck](05-workflows.md#stuck-steps) |
-| Flashing purple / yellow, `Yolo in Ns` | A [yolo](03-agent-sessions.md#permission-modes) auto-advance countdown is running for that container; the color alternates every second and the bar shows the seconds remaining |
+Each bar follows the [titles, colours and indicators](#window-titles-and-colours) of its own agent. In the example, the first bar is blue because `codex` reports `working`. The second is green because its agent does not report; `⚠` marks it as silent and `Yolo in 42s` shows its countdown.
 
 The focused container never shows a bar of its own — its step name, container name, and live stats are already in the maximized window's title line. If the *focused* container is the one counting down, its countdown appears as the same modal dialog a single container shows (see [Auto-advance when stuck](05-workflows.md#auto-advance-when-stuck-yolo-mode)) instead of a minimized bar, since there's no bar for the focused container to show it in.
 
@@ -494,11 +534,13 @@ These indicators also appear for agents launched by `new spec`, `new workflow`
 and `new skill`, and by `edit spec|workflow|skill|agent`,
 including specs stored in a remote tracker.
 
-A yolo countdown overrides these colours. A reporting agent is never marked
+A yolo countdown overrides these tab colours; container windows keep their
+status colour. A reporting agent is never marked
 stuck: it does not turn yellow from silence or get the `⚠️` silence prefix.
 An agent that does not report keeps the usual colours and the silence warning.
 
-The container window title and minimized status bar also show the reported
+The container window title and minimized status bar use the same colours (see
+[Window titles and colours](#window-titles-and-colours)) and show the reported
 glyph and state, followed by the blocked kind (when present) and the agent's
 message. For example, `🔒 blocked: permission — Allow this edit?`. The message
 is displayed as plain text with invisible/control characters removed and is
@@ -514,7 +556,6 @@ All tabs share one width: wide enough for the longest tab label (at least 20 col
 | Grey | Idle or completed |
 | Blue | Running (container window hidden, or no container) |
 | Green | Running with a visible container window |
-| Purple | Running with a visible [ACP](03-agent-sessions.md#acp-launch-mode) agent window |
 | Cyan | The [squad tab](#the-squad-tab) |
 | Magenta | Showing a run in a remote (server-cloned) session, for example a squad run you attached to |
 | Red | Exited with error |
@@ -743,6 +784,8 @@ If a running container produces no output for longer than the stuck timeout (30 
 - Scroll with the mouse wheel
 
 **Active-tab suppression:** On the currently active tab, any keypress or mouse scroll also resets the stuck timer directly. If you are actively reading or scrolling through output, the tab will not turn yellow or show any stuck indicator — the timer only starts when both the container and the user have been idle for the full timeout. Background tabs are not affected by this; they use output time alone to determine stuck state.
+
+A silent agent's window and minimized bar get a `⚠` prefix but keep their [colour](#window-titles-and-colours); the yellow warning colour applies to the tab.
 
 For workflow tabs, awman goes further: the [workflow control board](05-workflows.md#workflow-control-board-tui-only) opens automatically so you can act without having to notice the yellow indicator. In yolo mode, background tabs show a live countdown directly in the tab bar instead of a dialog. See [Workflows](05-workflows.md) and [Permission modes](03-agent-sessions.md#permission-modes) for details.
 

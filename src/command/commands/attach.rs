@@ -70,8 +70,22 @@ impl AttachViewState {
 
 pub struct AttachSlot {
     pub step_name: String,
-    pub agent: String,
+    pub launch: crate::data::launch_metadata::LaunchFacts,
     pub container: String,
+}
+
+impl AttachSlot {
+    pub fn from_record(step_name: String, record: &TerminalRecord) -> Self {
+        Self {
+            step_name,
+            launch: record.launch_facts(),
+            container: record
+                .source
+                .as_ref()
+                .and_then(|s| s.container.clone())
+                .unwrap_or_else(|| record.id.to_string()),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -106,13 +120,13 @@ pub trait AttachCommandFrontend: UserMessageSink + Send {
 
     fn bind_terminal_slot(
         &mut self,
-        _slot: AttachSlot,
+        slot: AttachSlot,
         stream: TerminalStream,
         read_only: bool,
         policy: HostOutputPolicy,
         _cancel: CancellationToken,
     ) -> Result<tokio::task::JoinHandle<()>, CommandError> {
-        self.bind_terminal(stream, read_only, policy)
+        self.bind_terminal(slot, stream, read_only, policy)
     }
     /// Start the attach session. The returned token ends it on Ctrl-C (a
     /// `user` detach); the TUI cancels it when the tab closes.
@@ -139,6 +153,7 @@ pub trait AttachCommandFrontend: UserMessageSink + Send {
     /// through `HostOutputFilter` whenever stdout is a TTY; there is no flag.
     fn bind_terminal(
         &mut self,
+        slot: AttachSlot,
         stream: TerminalStream,
         read_only: bool,
         policy: HostOutputPolicy,
@@ -273,7 +288,7 @@ impl Command for AttachCommand {
             }
             let paths = DataPaths::from_env(&self.env)?;
             let endpoint = discover(&paths.daemon())?.ok_or(CommandError::DaemonNotRunning)?;
-            let terminal_id = match &self.target {
+            let record = match &self.target {
                 AttachTarget::Task(id) => {
                     use super::squad::attach::{
                         resolve_task_terminal, AttachStartupPolicy, TaskAttachEnd,
@@ -298,7 +313,7 @@ impl Command for AttachCommand {
                     )
                     .await?
                     {
-                        TaskTerminalResolution::Ready(record) => record.id,
+                        TaskTerminalResolution::Ready(record) => *record,
                         TaskTerminalResolution::End(end) => {
                             frontend.attach_status(crate::data::message::UserMessage {
                                 level: if end == TaskAttachEnd::StartupTimedOut {
@@ -321,13 +336,32 @@ impl Command for AttachCommand {
                         }
                     }
                 }
-                AttachTarget::Terminal(id) => id.clone(),
+                AttachTarget::Terminal(id) => {
+                    let client = LocalClient::new(endpoint.address.clone())
+                        .with_timeout(Duration::from_secs(10));
+                    let path = format!("/v1/terminals/{id}");
+                    let response = tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => return Err(CommandError::Aborted),
+                        response = client.send("GET", &path, None) => response?,
+                    };
+                    if response.status >= 400 {
+                        return Err(CommandError::Other(format!(
+                            "daemon returned HTTP {} resolving terminal",
+                            response.status
+                        )));
+                    }
+                    serde_json::from_value::<TerminalRecord>(response.body).map_err(|error| {
+                        CommandError::Other(format!("invalid terminal record: {error}"))
+                    })?
+                }
                 AttachTarget::Command(id) => {
                     let client = LocalClient::new(endpoint.address.clone())
                         .with_timeout(Duration::from_secs(10));
                     resolve_owner_terminal(&client, id.as_str(), self.step()).await?
                 }
             };
+            let terminal_id = record.id.clone();
             frontend.terminal_ready();
             let hangup = frontend.hangup();
             let options = TerminalClientOptions {
@@ -346,8 +380,12 @@ impl Command for AttachCommand {
             if cancel.is_cancelled() {
                 return Err(CommandError::Aborted);
             }
-            let session =
-                frontend.bind_terminal(stream, self.read_only, self.host_output_policy)?;
+            let session = frontend.bind_terminal(
+                AttachSlot::from_record("attach".into(), &record),
+                stream,
+                self.read_only,
+                self.host_output_policy,
+            )?;
             let (detach_reason, _) = wait_attach(cancel, hangup).await;
             // The viewer sends Detached and closes before its frontend or runtime
             // is torn down. Bound a dead peer's close handshake.
@@ -370,7 +408,7 @@ async fn resolve_owner_terminal(
     client: &LocalClient,
     owner_id: &str,
     step: Option<&str>,
-) -> Result<TerminalId, CommandError> {
+) -> Result<TerminalRecord, CommandError> {
     let mut records = Vec::new();
     let mut cursor = None;
     loop {
@@ -395,7 +433,7 @@ async fn resolve_owner_terminal(
     }
     let record = select_terminal(records, step)
         .ok_or_else(|| CommandError::Other(format!("no terminal is available for {owner_id}")))?;
-    Ok(record.id)
+    Ok(record)
 }
 
 fn validate_step_target(target: &AttachTarget, step: Option<&str>) -> Result<(), CommandError> {

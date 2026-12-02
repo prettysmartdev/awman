@@ -7,24 +7,11 @@ use crate::command::error::CommandError;
 use crate::command::instance::frontend::InstanceCommandFrontend;
 use crate::data::dialog::{DialogRequest, DialogResponse};
 use crate::data::message::UserMessageSink;
-use crate::data::workflow_state::PhaseKind;
 
 impl ExecWorkflowCommandFrontend for InstanceCommandFrontend {
     fn report_workflow_context_path(&mut self, host_path: &std::path::Path) {
         self.workflow
             .set_context_path(Some(host_path.to_path_buf()));
-    }
-
-    /// Same slot preparation a sequential agent step gets in
-    /// `report_step_interactive_launch`: fresh PTY channels, a parser reset so
-    /// the previous container's screen is cleared, and no stale container name.
-    /// The window is titled with the step, not the agent.
-    fn report_phase_step_interactive_launch(&mut self, kind: PhaseKind, description: &str) {
-        self.launch_sequential_container(Some(format!("[{}] {description}", kind.label())));
-        self.messages.info(format!(
-            "Launching {} step in new container...",
-            kind.label()
-        ));
     }
 
     fn report_workflow_summary(&mut self, summary: &WorkflowSummary) {

@@ -19,6 +19,7 @@ mod edit;
 mod exec_prompt;
 mod exec_workflow;
 mod init;
+mod launch;
 mod mount_scope;
 mod new;
 mod new_spec;
@@ -33,3 +34,4 @@ mod worktree_lifecycle;
 
 pub use acp_frontend::{AcpPromptReceiver, AcpPromptSender, InstanceAcpFrontend};
 pub use container_frontend::InstanceContainerProxy;
+pub(crate) use launch::LaunchPublisher;

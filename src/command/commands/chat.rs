@@ -640,6 +640,13 @@ impl Command for ChatCommand {
                 frontend.write_message(message);
             }
             frontend.report_agent_policy(agent_policy.policy, None);
+            // The launch as resolved: the agent under its configured name, the
+            // runtime it is about to be built on and its transport.
+            frontend.report_launch(
+                crate::data::launch_metadata::LaunchFacts::agent(agent.clone(), run_opts.model.clone())
+                    .on_runtime(self.engines.runtime.runtime_kind())
+                    .via(run_opts.launch_mode),
+            );
 
             // 7. Build the agent instance.
             if let Some(admitted) = &self.admitted_project {

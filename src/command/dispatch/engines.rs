@@ -343,11 +343,6 @@ impl Engines {
             ))
     }
 
-    /// Whether the active runtime is sandbox-class.
-    pub fn is_sandboxed(&self) -> bool {
-        self.sandbox_runtime.is_some()
-    }
-
     /// Drain notices the container runtime has queued since the last call
     /// (startup, or a deferred backend opening later). A sandbox-class bundle
     /// has no container runtime and so no notices.
@@ -399,15 +394,7 @@ impl Engines {
         binding: &ProcessBinding,
         runtime: &dyn AgentRuntimeEngine,
     ) -> Result<(), EngineError> {
-        use crate::data::config::runtime::RuntimeKind;
-        let actual = match runtime.runtime_name() {
-            "docker" => Some(RuntimeKind::Docker),
-            "apple-containers" => Some(RuntimeKind::AppleContainers),
-            "docker-sbx-experimental" => Some(RuntimeKind::DockerSbxExperimental),
-            "builtin" => Some(RuntimeKind::BuiltinExperimental),
-            _ => None,
-        };
-        if actual != Some(binding.runtime_kind) {
+        if runtime.runtime_kind() != Some(binding.runtime_kind) {
             return Err(EngineError::Other(format!(
                 "runtime construction disagrees with runtime.kind: configured {}; constructed {}",
                 binding.runtime_kind,

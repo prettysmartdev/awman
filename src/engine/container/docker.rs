@@ -361,6 +361,10 @@ impl ContainerBackend for DockerBackend {
         )
     }
 
+    fn kind(&self) -> crate::data::config::runtime::RuntimeKind {
+        crate::data::config::runtime::RuntimeKind::Docker
+    }
+
     fn name(&self) -> &'static str {
         "docker"
     }

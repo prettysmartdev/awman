@@ -1261,3 +1261,165 @@ async fn unconfirmed_stop_and_unrelated_errors_do_not_offer_retry() {
         assert!(failures.lock().unwrap().is_empty());
     }
 }
+
+/// Retries the first failed step offered, then aborts on any later board.
+/// Every status callback and board is forwarded so the test can observe what
+/// the scheduler acted on.
+struct RetryOnceFrontend {
+    boards: tokio::sync::mpsc::UnboundedSender<Option<String>>,
+    statuses: tokio::sync::mpsc::UnboundedSender<(String, ProgramState)>,
+    retried: bool,
+}
+
+impl UserMessageSink for RetryOnceFrontend {
+    fn write_message(&mut self, _: UserMessage) {}
+    fn replay_queued(&mut self) {}
+}
+
+impl WorkflowFrontend for RetryOnceFrontend {
+    fn supports_interactive_recovery(&self) -> bool {
+        true
+    }
+
+    fn show_workflow_control_board(
+        &mut self,
+        _: &WorkflowState,
+        actions: &AvailableActions,
+    ) -> Result<NextAction, EngineError> {
+        self.boards.send(actions.focused_step.clone()).unwrap();
+        if let (false, Some(step_name)) = (self.retried, actions.retry_failed_step.clone()) {
+            self.retried = true;
+            return Ok(NextAction::RetryFailedStep { step_name });
+        }
+        Ok(NextAction::Abort)
+    }
+
+    fn confirm_resume(&mut self, _: &ResumeMismatch) -> Result<bool, EngineError> {
+        Ok(true)
+    }
+
+    fn yolo_countdown_tick(
+        &mut self,
+        _: &str,
+        _: Duration,
+        _: Duration,
+    ) -> Result<YoloTickOutcome, EngineError> {
+        Ok(YoloTickOutcome::Continue)
+    }
+
+    fn report_agent_status(&mut self, step_name: &str, status: Option<&EffectiveStatus>) {
+        if let Some(status) = status {
+            self.statuses
+                .send((step_name.to_string(), status.state))
+                .unwrap();
+        }
+    }
+
+    fn report_step_status(&mut self, _: &WorkflowStep, _: WorkflowStepStatus) {}
+    fn report_workflow_completed(&mut self, _: &WorkflowOutcome) {}
+}
+
+/// WI 0113 F1: a status the first attempt of a parallel step still emits after
+/// the step was retried travels the real stuck fan-in, but it is never taken
+/// as the retry's: no status callback, no control board.
+#[tokio::test]
+async fn a_retried_parallel_step_ignores_its_previous_attempts_reports() {
+    fn report(state: ProgramState) -> StuckEvent {
+        StuckEvent::Reported(Some(EffectiveStatus {
+            state,
+            kind: None,
+            progress: None,
+            msg: None,
+            app: None,
+            id: None,
+        }))
+    }
+    async fn next<T>(rx: &mut tokio::sync::mpsc::UnboundedReceiver<T>) -> T {
+        tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("the scheduler acted in time")
+            .expect("channel open")
+    }
+
+    let s = TestSandbox::for_test(TestCase::component(
+        "engine::workflow::contracts::a_retried_parallel_step_ignores_its_previous_attempts_reports",
+    ));
+    let trace = Arc::new(Mutex::new(Trace::default()));
+    let (boards_tx, mut boards) = tokio::sync::mpsc::unbounded_channel();
+    let (statuses_tx, mut statuses) = tokio::sync::mpsc::unbounded_channel();
+    let (started, mut launches) = tokio::sync::mpsc::unbounded_channel();
+    let session = Session::open_at_directory_root(
+        s.work(),
+        SessionOpenOptions {
+            env: Some(environment(&s)),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut workflow = definition(true);
+    workflow.steps.truncate(2);
+    let mut engine = WorkflowEngine::new(
+        &session,
+        WorkflowSpec::new(workflow).with_work_item_context(None),
+        WorkflowEngineDeps {
+            frontend: Box::new(RetryOnceFrontend {
+                boards: boards_tx,
+                statuses: statuses_tx,
+                retried: false,
+            }),
+            agent_factory: Box::new(Runtime {
+                trace: trace.clone(),
+                hold: true,
+                started,
+            }),
+        },
+    )
+    .unwrap();
+    let task = tokio::spawn(async move { engine.run_to_completion().await.unwrap() });
+    let mut first_two = vec![next(&mut launches).await, next(&mut launches).await];
+    first_two.sort();
+    assert_eq!(first_two, ["build", "lint"]);
+    let build_index = trace
+        .lock()
+        .unwrap()
+        .launched
+        .iter()
+        .position(|s| s == "build")
+        .unwrap();
+    // Attempt A's status sender outlives its execution, as a runtime's
+    // broadcast can: its forwarder into the fan-in stays live.
+    let attempt_a = trace.lock().unwrap().reports["build"].clone();
+
+    // A fails; the board offers the retry, which launches attempt B.
+    trace.lock().unwrap().held[build_index].send(1).unwrap();
+    next(&mut boards).await; // the failure board, which retries
+    assert_eq!(next(&mut launches).await, "build");
+    let attempt_b = trace.lock().unwrap().reports["build"].clone();
+    assert!(!Arc::ptr_eq(&attempt_a, &attempt_b));
+
+    // A's late `blocked` reaches the fan-in after the retry.
+    attempt_a.send(report(ProgramState::Blocked)).unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(300), statuses.recv())
+            .await
+            .is_err(),
+        "the previous attempt's report was taken as the retry's"
+    );
+    assert!(
+        boards.try_recv().is_err(),
+        "the previous attempt's report opened a board"
+    );
+
+    // B's own report is still delivered and opens B's board (which aborts).
+    attempt_b.send(report(ProgramState::Blocked)).unwrap();
+    assert_eq!(
+        next(&mut statuses).await,
+        ("build".to_string(), ProgramState::Blocked)
+    );
+    assert_eq!(next(&mut boards).await.as_deref(), Some("build"));
+    tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .unwrap()
+        .unwrap();
+    s.finish();
+}

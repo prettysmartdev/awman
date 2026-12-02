@@ -1766,6 +1766,7 @@ impl crate::command::commands::attach::AttachCommandFrontend for ApiDispatchFron
 
     fn bind_terminal(
         &mut self,
+        _slot: crate::command::commands::attach::AttachSlot,
         _stream: crate::engine::remote::terminal_client::TerminalStream,
         _read_only: bool,
         _policy: crate::data::terminal::HostOutputPolicy,

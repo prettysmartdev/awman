@@ -134,6 +134,16 @@ impl Gateway {
         &self,
         step: Option<&str>,
     ) -> (TerminalHandle, tokio::sync::mpsc::Receiver<Vec<u8>>) {
+        self.register_as(step, "fixture", None)
+    }
+    /// A terminal recorded with its own agent and runtime: what the viewer
+    /// must show for it, whatever it runs on itself.
+    fn register_as(
+        &self,
+        step: Option<&str>,
+        agent: &str,
+        runtime: Option<crate::data::config::runtime::RuntimeKind>,
+    ) -> (TerminalHandle, tokio::sync::mpsc::Receiver<Vec<u8>>) {
         let (stdin, rx) = input_channel();
         let mut source = EventSource::phase(if step.is_none() {
             EventSourcePhase::Leader
@@ -144,6 +154,7 @@ impl Gateway {
         source.container = Some(step.unwrap_or("leader").into());
         let handle = self.hub.register(
             TerminalRegistration {
+                runtime,
                 automation: None,
                 owner: TerminalOwnerInfo {
                     owner: TerminalOwner::Run(self.run_id()),
@@ -152,7 +163,7 @@ impl Gateway {
                     attempt: 1,
                     allow_remote_input: false,
                 },
-                agent: "fixture".into(),
+                agent: agent.into(),
                 model: None,
                 cols: 80,
                 rows: 6,
@@ -465,8 +476,18 @@ async fn squad_dispatch_follows_one_run_through_handoff_detach_reconnect_and_rep
         .as_mut()
         .unwrap()
         .current_phase = WorkflowPhase::Main;
-    let (build, mut build_input) = f.gateway.register(Some("build"));
-    let (review, _review_input) = f.gateway.register(Some("review"));
+    // Siblings recorded with different agents and runtimes: the viewer shows
+    // each terminal's own record, never its own runtime or a placeholder.
+    let (build, mut build_input) = f.gateway.register_as(
+        Some("build"),
+        "my-reviewer",
+        Some(crate::data::config::runtime::RuntimeKind::DockerSbxExperimental),
+    );
+    let (review, _review_input) = f.gateway.register_as(
+        Some("review"),
+        "codex",
+        Some(crate::data::config::runtime::RuntimeKind::BuiltinExperimental),
+    );
     build.push_output(b"build before attach\r\n");
     review.push_output(b"review before attach\r\n");
     wait(&mut app, "both parallel slots with replay", |app| {
@@ -478,6 +499,21 @@ async fn squad_dispatch_follows_one_run_through_handoff_detach_reconnect_and_rep
                     .contains("before attach")
             })
     });
+    let recorded_frames = |app: &mut App| {
+        for window in [
+            tabs::ContainerWindowState::Maximized,
+            tabs::ContainerWindowState::Minimized,
+        ] {
+            app.active_tab_mut().container_window_state = window;
+            let screen = draw_rows(app, 160, 40);
+            assert!(screen.contains("🔒 my-reviewer (sandboxed)"), "{screen}");
+            assert!(screen.contains("🔒 codex (microvm)"), "{screen}");
+            assert!(!screen.contains("(containerized)"), "{screen}");
+            assert!(!screen.contains("attached agent"), "{screen}");
+        }
+        app.active_tab_mut().container_window_state = tabs::ContainerWindowState::Maximized;
+    };
+    recorded_frames(&mut app);
     assert!(f.daemon.ops.control_holder(build.id()).is_some());
     assert!(f.daemon.ops.control_holder(review.id()).is_some());
     let old_feeds = app.active_tab().shared.clone();
@@ -514,9 +550,16 @@ async fn squad_dispatch_follows_one_run_through_handoff_detach_reconnect_and_rep
         crate::data::terminal::TerminalState::Open
     );
     old_feeds.container.push(ContainerSlotEvent::Launched {
-        step_name: "late".into(),
-        agent: "fixture".into(),
-        model: None,
+        launch: crate::data::launch_metadata::LaunchMetadata::new(
+            crate::data::launch_metadata::LaunchId::new(),
+            crate::data::launch_metadata::LaunchFacts {
+                subject: crate::data::launch_metadata::LaunchSubject::recorded_agent(
+                    "fixture", None,
+                ),
+                step: Some("late".into()),
+                ..Default::default()
+            },
+        ),
         io: None,
     });
     old_feeds
@@ -548,6 +591,8 @@ async fn squad_dispatch_follows_one_run_through_handoff_detach_reconnect_and_rep
                     .contains("while detached")
             })
     });
+    // The reattached windows are new launches described by the same records.
+    recorded_frames(&mut app);
     // Lose both metadata and the socket. The last overview and screens stay.
     f.gateway.state.lock().unwrap().failed = true;
     f.daemon.streams.lock().unwrap().cancel();
@@ -756,9 +801,16 @@ async fn squad_detach_while_waiting_never_opens_a_late_terminal() {
     });
     old.container.push(
         crate::command::instance::feeds::ContainerSlotEvent::Launched {
-            step_name: "late".into(),
-            agent: "fixture".into(),
-            model: None,
+            launch: crate::data::launch_metadata::LaunchMetadata::new(
+                crate::data::launch_metadata::LaunchId::new(),
+                crate::data::launch_metadata::LaunchFacts {
+                    subject: crate::data::launch_metadata::LaunchSubject::recorded_agent(
+                        "fixture", None,
+                    ),
+                    step: Some("late".into()),
+                    ..Default::default()
+                },
+            ),
             io: None,
         },
     );

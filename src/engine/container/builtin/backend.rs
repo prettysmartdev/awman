@@ -532,6 +532,9 @@ impl ContainerBackend for BuiltinBackend {
         }
         Ok(images)
     }
+    fn kind(&self) -> crate::data::config::runtime::RuntimeKind {
+        crate::data::config::runtime::RuntimeKind::BuiltinExperimental
+    }
     fn name(&self) -> &'static str {
         crate::engine::container::runtime::BUILTIN_RUNTIME_NAME
     }

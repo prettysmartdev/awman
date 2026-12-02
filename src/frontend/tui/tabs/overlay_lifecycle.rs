@@ -47,7 +47,10 @@ impl Tab {
     pub(super) fn close_container_overlay(&mut self, exit_code: i32) {
         self.surface_unseen_container_output();
         if self.container_window_state != ContainerWindowState::Hidden {
-            if let Some(info) = self.focused_slot().and_then(|s| s.container_info.as_ref()) {
+            let focused = self
+                .focused_slot()
+                .and_then(|s| Some((s.container_info.as_ref()?, &s.launch.facts.subject)));
+            if let Some((info, subject)) = focused {
                 let elapsed = info.start_time.elapsed().as_secs();
                 let (avg_cpu, avg_memory) = if info.stats_history.is_empty() {
                     ("n/a".to_string(), "n/a".to_string())
@@ -60,7 +63,12 @@ impl Tab {
                     (format!("{:.1}%", cpu_avg), format!("{:.0}MiB", mem_avg))
                 };
                 self.last_container_summary = Some(LastContainerSummary {
-                    agent_display_name: info.display_name().to_string(),
+                    // The finished launch's own subject, worded as its live
+                    // frame worded it.
+                    agent_display_name: crate::frontend::tui::frame_presenter::subject_label(
+                        subject,
+                    )
+                    .to_string(),
                     container_name: info.container_name.clone(),
                     avg_cpu,
                     avg_memory,

@@ -87,6 +87,7 @@ impl Foreground {
         let (stdin, _input) = input_channel();
         let terminal = hub.register(
             TerminalRegistration {
+                runtime: None,
                 automation: None,
                 owner: TerminalOwnerInfo {
                     owner: TerminalOwner::Command(job.clone()),

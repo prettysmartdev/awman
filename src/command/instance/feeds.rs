@@ -17,6 +17,7 @@ use std::time::Instant;
 use crate::command::dispatch::CommandOutcome;
 use crate::command::error::CommandError;
 use crate::data::dialog::{DialogRequest, DialogResponse};
+use crate::data::launch_metadata::{LaunchId, LaunchMetadata};
 use crate::data::message::{UserMessage, UserMessageSink};
 use crate::data::program_status::EffectiveStatus;
 use crate::data::workflow_state::WorkflowState;
@@ -445,68 +446,105 @@ pub struct ContainerSlotIo {
     pub resize_tx: tokio::sync::mpsc::UnboundedSender<(u16, u16)>,
 }
 
-/// Lifecycle event published by the workflow frontend (engine thread) and
-/// drained by the TUI event loop to maintain `Tab::container_slots`
-/// (WI-0096 §12). Kept in a shared queue rather than mutating `Tab` directly
-/// because the frontend runs on the engine's tokio task while `Tab` lives on
-/// the TUI thread.
+/// Lifecycle event published by the command's frontend (engine thread) and
+/// drained by every consumer of the command's agent windows: the local TUI
+/// `Tab`, the daemon's `TabRelay`, and — re-emitted from the relay's deltas —
+/// a remote presenter (WI-0096 §12). Kept in a shared queue rather than
+/// mutating `Tab` directly because the frontend runs on the engine's tokio
+/// task while `Tab` lives on the TUI thread.
+///
+/// This queue is the authoritative launch/status projection (WI 0113): every
+/// launch event carries the complete [`LaunchMetadata`] its command resolved,
+/// and every per-launch follow-up quotes the [`LaunchId`] it belongs to. A
+/// consumer applies them in order and drops an update whose launch is not
+/// the slot's current one; it never fills a missing fact from an earlier
+/// launch, its own configuration or a default.
 pub enum ContainerSlotEvent {
-    /// Replace the sequential backbone's identity and all of its I/O at once.
+    /// Replace the sequential backbone's identity, metadata and all of its
+    /// I/O at once.
     SequentialLaunched {
-        launch_id: uuid::Uuid,
-        title: Option<String>,
+        launch: LaunchMetadata,
         io: ContainerSlotIo,
     },
+    /// The facts of a launch whose I/O is already bound: the command's first
+    /// (submit-time) slot, described once the command resolved what it runs.
+    /// Apply only to the slot whose launch is `launch.launch_id`.
+    LaunchDescribed {
+        launch: LaunchMetadata,
+    },
     SequentialRunning {
-        launch_id: uuid::Uuid,
+        launch_id: LaunchId,
         container_name: String,
     },
     SequentialExited {
-        launch_id: uuid::Uuid,
+        launch_id: LaunchId,
         exit_code: i32,
     },
+    /// The command will run nothing more in the backbone window showing
+    /// `launch_id` (an attach or run follower hands the tab to the target
+    /// terminals it binds). Every consumer removes that window, with no
+    /// summary; a backbone showing another launch is left alone.
+    SequentialRetired {
+        launch_id: LaunchId,
+    },
     EngineAttached {
-        launch_id: uuid::Uuid,
+        launch_id: LaunchId,
         requests:
             Option<tokio::sync::mpsc::UnboundedSender<crate::engine::workflow::EngineRequest>>,
         stuck: Option<tokio::sync::broadcast::Receiver<StuckEvent>>,
     },
-    /// An asynchronous attach waiter may finish after the same step was reattached.
+    /// An asynchronous attach waiter may finish after the same step was
+    /// reattached; `launch_id` names the attach it belongs to.
     AttachedExited {
-        container_name: String,
         step_name: String,
+        launch_id: LaunchId,
     },
     /// A parallel group is starting: the sequential "backbone" slot (the
     /// command-level container plumbing that sequential steps reuse) goes
     /// dormant while the group's per-step slots take over the display.
     GroupStarted,
-    /// A container in the group started running (initial launch or dequeued).
+    /// A step's own slot opened (parallel launch, dequeued step, retry,
+    /// attach). The slot is keyed by `launch.facts.step`, which producers
+    /// always set.
     Launched {
-        step_name: String,
-        agent: String,
-        model: Option<String>,
+        launch: LaunchMetadata,
         io: Option<ContainerSlotIo>,
     },
     /// The engine learned the step's actual container name (published right
     /// after launch). Drives per-slot stats polling and the stats title.
     ContainerName {
         step_name: String,
+        launch_id: LaunchId,
         container_name: String,
     },
     /// A container exited — evict its slot with no grey summary bar.
-    Exited { step_name: String },
+    /// `launch_id: None` is the command removing the step's slot whatever
+    /// launch it shows (a re-attach, a run follower dropping a terminal);
+    /// `Some` evicts only that launch.
+    Exited {
+        step_name: String,
+        launch_id: Option<LaunchId>,
+    },
     /// A parallel agent's reported status for its own container strip.
     Reported {
         step_name: String,
+        launch_id: LaunchId,
         status: Option<crate::data::program_status::EffectiveStatus>,
     },
     /// A container's stuck timer fired (yolo off).
-    Stuck { step_name: String },
+    Stuck {
+        step_name: String,
+        launch_id: LaunchId,
+    },
     /// A stuck container recovered.
-    Unstuck { step_name: String },
+    Unstuck {
+        step_name: String,
+        launch_id: LaunchId,
+    },
     /// Why a parallel slot's countdown runs (drives the dialog wording).
     CountdownKind {
         step_name: String,
+        launch_id: LaunchId,
         kind: crate::engine::workflow::actions::CountdownKind,
     },
     /// A container's yolo countdown started. `cancel_flag` is the same
@@ -515,6 +553,7 @@ pub enum ContainerSlotEvent {
     /// countdown modal) without a lookup back into the engine thread.
     YoloStarted {
         step_name: String,
+        launch_id: LaunchId,
         cancel_flag: SharedYoloCancelFlag,
     },
     /// A per-second countdown update for a slot's yolo timer, mirroring the
@@ -522,13 +561,44 @@ pub enum ContainerSlotEvent {
     /// countdown text and the per-slot modal shown when the slot is focused.
     YoloTick {
         step_name: String,
+        launch_id: LaunchId,
         remaining_secs: u64,
     },
     /// A container's yolo countdown ended (cancelled, expired, or advanced).
-    YoloFinished { step_name: String },
+    YoloFinished {
+        step_name: String,
+        launch_id: LaunchId,
+    },
     /// The whole group drained; clear any remaining group slots and restore
     /// the dormant sequential backbone.
     GroupFinished,
+}
+
+impl ContainerSlotEvent {
+    /// The launch a per-launch event belongs to; `None` for the group-wide
+    /// events. Consumers compare it with the slot's current launch.
+    pub fn launch_id(&self) -> Option<LaunchId> {
+        match self {
+            Self::SequentialLaunched { launch, .. }
+            | Self::LaunchDescribed { launch }
+            | Self::Launched { launch, .. } => Some(launch.launch_id),
+            Self::SequentialRunning { launch_id, .. }
+            | Self::SequentialExited { launch_id, .. }
+            | Self::SequentialRetired { launch_id }
+            | Self::EngineAttached { launch_id, .. }
+            | Self::AttachedExited { launch_id, .. }
+            | Self::ContainerName { launch_id, .. }
+            | Self::Reported { launch_id, .. }
+            | Self::Stuck { launch_id, .. }
+            | Self::Unstuck { launch_id, .. }
+            | Self::CountdownKind { launch_id, .. }
+            | Self::YoloStarted { launch_id, .. }
+            | Self::YoloTick { launch_id, .. }
+            | Self::YoloFinished { launch_id, .. } => Some(*launch_id),
+            Self::Exited { launch_id, .. } => *launch_id,
+            Self::GroupStarted | Self::GroupFinished => None,
+        }
+    }
 }
 
 /// Shared queue of [`ContainerSlotEvent`]s. Mirrors the other `SharedXxx`
@@ -540,20 +610,21 @@ pub type SharedContainerSlotEvents = Arc<Mutex<std::collections::VecDeque<Contai
 #[derive(Clone)]
 pub struct ContainerLifecycle {
     pub events: SharedContainerSlotEvents,
-    launch_id: uuid::Uuid,
+    launch_id: LaunchId,
 }
 
 impl Default for ContainerLifecycle {
     fn default() -> Self {
         Self {
             events: Arc::new(Mutex::new(std::collections::VecDeque::new())),
-            launch_id: uuid::Uuid::new_v4(),
+            launch_id: LaunchId::new(),
         }
     }
 }
 
 impl ContainerLifecycle {
-    pub fn launch_id(&self) -> uuid::Uuid {
+    /// The sequential launch now bound to the backbone.
+    pub fn launch_id(&self) -> LaunchId {
         self.launch_id
     }
 
@@ -563,13 +634,25 @@ impl ContainerLifecycle {
         }
     }
 
-    pub fn launch(&mut self, title: Option<String>, io: ContainerSlotIo) {
-        self.launch_id = uuid::Uuid::new_v4();
-        self.push(ContainerSlotEvent::SequentialLaunched {
-            launch_id: self.launch_id,
-            title,
-            io,
-        });
+    /// Replace the backbone with `launch`: its identity, metadata and I/O in
+    /// one event, so no consumer ever pairs new I/O with old metadata.
+    pub fn launch(&mut self, launch: LaunchMetadata, io: ContainerSlotIo) {
+        self.launch_id = launch.launch_id;
+        self.push(ContainerSlotEvent::SequentialLaunched { launch, io });
+    }
+
+    /// Describe the backbone's current launch, whose I/O is already bound.
+    /// Facts for any other launch are ignored.
+    pub fn describe(&self, launch: LaunchMetadata) {
+        if launch.launch_id == self.launch_id {
+            self.push(ContainerSlotEvent::LaunchDescribed { launch });
+        }
+    }
+
+    /// Adopt the daemon's identity for the already-bound first slot.
+    pub(crate) fn bind_launch(&mut self, launch: LaunchMetadata) {
+        self.launch_id = launch.launch_id;
+        self.describe(launch);
     }
 
     pub fn running(&self, container_name: String) {
@@ -583,6 +666,15 @@ impl ContainerLifecycle {
         self.push(ContainerSlotEvent::SequentialExited {
             launch_id: self.launch_id,
             exit_code,
+        });
+    }
+
+    /// Retire the backbone's current launch: its window is removed by every
+    /// consumer. Used when a command hands the tab to other windows instead
+    /// of running anything in the slot it was submitted with.
+    pub fn retire(&self) {
+        self.push(ContainerSlotEvent::SequentialRetired {
+            launch_id: self.launch_id,
         });
     }
 

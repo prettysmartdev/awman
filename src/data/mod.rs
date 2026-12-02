@@ -93,6 +93,7 @@ pub mod annotations;
 pub mod dialog;
 pub mod frontend_protocol;
 pub mod instance_snapshot;
+pub mod launch_metadata;
 pub mod secret;
 
 pub mod git_transport;

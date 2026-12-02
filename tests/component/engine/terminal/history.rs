@@ -70,6 +70,7 @@ impl Daemon {
         std::mem::forget(input);
         self.api.api.terminals.hub().register(
             TerminalRegistration {
+                runtime: None,
                 automation: None,
                 owner: TerminalOwnerInfo {
                     owner,

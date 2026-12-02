@@ -289,10 +289,6 @@ pub enum BuiltCommand {
 /// not recompute them from flag names.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LaunchDisplay {
-    /// The agent this invocation will run, resolved with the same precedence
-    /// the command uses (`--agent`, then the session default, then `claude`).
-    /// Empty only when the command path does not resolve at all.
-    pub agent_display_name: String,
     /// Whether the run is unattended — see [`ResolvedFlags::unattended`].
     pub unattended: bool,
 }
@@ -301,10 +297,7 @@ impl LaunchDisplay {
     /// The display for an invocation Layer 2 cannot resolve. The frontend
     /// still has to draw something; `run_command` reports the real error.
     pub fn unknown() -> Self {
-        Self {
-            agent_display_name: String::new(),
-            unattended: false,
-        }
+        Self { unattended: false }
     }
 }
 
@@ -711,19 +704,16 @@ impl<F: CommandFrontend> Dispatch<F> {
         Ok(Some(summary))
     }
 
-    /// What a frontend should display while this invocation runs.
+    /// What a frontend should display while this invocation runs: whether
+    /// it is unattended, from the same [`ResolvedFlags`] the command will be
+    /// built from (not read off a `BuiltCommand`, which a squad command only
+    /// has after the async [`Dispatch::admit`]).
     ///
-    /// Both facts used to be recomputed in `App::spawn_command` from the raw
-    /// parsed input — the agent name by reading the `"agent"` flag key and
-    /// re-running the engine's precedence rules, the unattended indicator as
-    /// `yolo || auto`. Both are Layer 2 decisions, and both drifted from what
-    /// the command itself would resolve as soon as a default moved.
-    ///
-    /// Answered from the same [`ResolvedFlags`] and [`Session`] the command
-    /// will be built from. It is *not* read off a `BuiltCommand`: a squad
-    /// command cannot be built until [`Dispatch::admit`] has resolved its
-    /// gateway, which is async, and the overlay title is needed before the
-    /// command is spawned.
+    /// It previews no agent. What a command launches — its agent (a
+    /// `--leader`/`defaultLeader` override, a workflow step's own agent) and
+    /// runtime — is published by the command when it resolves it
+    /// (`HasAgentFrontend::report_launch`); a preview of `--agent` was wrong
+    /// for every launch but the simplest.
     ///
     /// An unknown path or an unresolvable flag yields
     /// [`LaunchDisplay::unknown`]; reporting the error is
@@ -736,24 +726,7 @@ impl<F: CommandFrontend> Dispatch<F> {
         let Ok(flags) = ResolvedFlags::resolve(&self.frontend, &canonical, spec) else {
             return LaunchDisplay::unknown();
         };
-        let Ok(session) = self.session.try_read() else {
-            return LaunchDisplay::unknown();
-        };
-        // The TUI draws this before the command future starts. Use the same
-        // fresh files and per-command overrides that run_command will use.
-        let mut preview = session.clone();
-        if self.refresh_session_config(&mut preview).is_err()
-            || self.apply_set_overrides(&canonical, &mut preview).is_err()
-        {
-            return LaunchDisplay::unknown();
-        }
-        let agent_flag = spec.find_flag("agent").and_then(|_| flags.string("agent"));
-        let agent_display_name = crate::command::commands::LaunchPolicy::for_session(&preview)
-            .resolve_agent(&agent_flag)
-            .map(|name| name.into_string())
-            .unwrap_or_else(|_| agent_flag.unwrap_or_default());
         LaunchDisplay {
-            agent_display_name,
             unattended: flags.unattended(),
         }
     }

@@ -631,7 +631,9 @@ impl SnapshotAssembler {
 /// Frontend/daemon capability: project projection, frames and tabs.
 pub const PROJECTS_CAPABILITY: &str = "projects";
 /// Capabilities an engine host advertises in `Welcome`.
-pub const ENGINE_FRONTEND_CAPABILITIES: &[&str] = &[PROJECTS_CAPABILITY];
+pub const LAUNCH_METADATA_CAPABILITY: &str = "launch_metadata";
+pub const ENGINE_FRONTEND_CAPABILITIES: &[&str] =
+    &[PROJECTS_CAPABILITY, LAUNCH_METADATA_CAPABILITY];
 
 /// `OpenTabOptions.project`: open the tab inside a named project. The host
 /// derives the directory from the binding; `OpenTab.dir` is ignored.
