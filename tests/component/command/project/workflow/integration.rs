@@ -107,11 +107,19 @@ async fn setup_source_workflow_fallback_preserves_invoking_directory_precedence_
     let (result, output, runtime) = run(&s, &f, flags(missing, false)).await;
     assert!(result.is_err());
     assert!(
-        output.contains(&f.session.working_dir().join(missing).display().to_string()),
+        output.contains(
+            serde_json::to_string(&f.session.working_dir().join(missing).display().to_string())
+                .unwrap()
+                .trim_matches('"')
+        ),
         "{output}"
     );
     assert!(
-        output.contains(&f.pin.setup_root.path().join(missing).display().to_string()),
+        output.contains(
+            serde_json::to_string(&f.pin.setup_root.path().join(missing).display().to_string())
+                .unwrap()
+                .trim_matches('"')
+        ),
         "{output}"
     );
     assert!(runtime.launches.lock().unwrap().is_empty());

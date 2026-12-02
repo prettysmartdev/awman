@@ -851,7 +851,11 @@ async fn repository_menu_stages_scope_without_writing_until_save() {
     bare(&mut app, KeyCode::Esc);
     open_section(&mut app, "Review and save");
     settled(&mut app);
-    assert!(app.projects.editor.as_ref().unwrap().save_offered());
+    assert!(
+        app.projects.editor.as_ref().unwrap().save_offered(),
+        "{:?}",
+        app.projects.editor.as_ref().unwrap().issues
+    );
     bare(&mut app, KeyCode::Enter);
     settled(&mut app);
     assert!(app.projects.editor.is_none());

@@ -769,7 +769,10 @@ fn dir_overlays_never_mount_awman_state_or_credential_stores() {
         )
         .unwrap();
     assert_eq!(ssh_mounts.len(), 1);
-    assert_eq!(ssh_mounts[0].host_path, home.join(".ssh"));
+    assert_eq!(
+        ssh_mounts[0].host_path,
+        home.join(".ssh").canonicalize().unwrap()
+    );
     assert_eq!(ssh_mounts[0].permission, OverlayPermission::ReadOnly);
     let forged = OverlayEngine::new(&named)
         .unwrap()

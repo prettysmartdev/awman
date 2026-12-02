@@ -62,7 +62,10 @@ fn three(s: &TestSandbox) -> Fixture {
 /// The invocation plan with `docs` substituted by a linked worktree, as a
 /// `--worktree` run has it: its Git common directory is then a separate
 /// mount that an omitting view must drop too.
-fn docs_worktree_plan(s: &TestSandbox, f: &Fixture) -> Arc<ResolvedProjectWorkspace> {
+fn docs_worktree_plan(
+    s: &TestSandbox,
+    f: &Fixture,
+) -> Result<Arc<ResolvedProjectWorkspace>, CommandError> {
     let docs = f.pin.bindings[2].clone();
     // In its own parent, so that parent contains no other repository.
     let path = s.work().join("docs-only").join("docs-run");
@@ -94,8 +97,7 @@ fn docs_worktree_plan(s: &TestSandbox, f: &Fixture) -> Arc<ResolvedProjectWorksp
             checkouts: &[checkout],
         },
     )
-    .unwrap()
-    .unwrap()
+    .map(|plan| plan.expect("named project"))
 }
 
 fn slugs() -> Vec<String> {
@@ -381,6 +383,14 @@ fn subset_step_mounts_only_selected_repos_and_their_git_dirs() {
     let s = sandbox("subset_step_mounts_only_selected_repos_and_their_git_dirs");
     let f = three(&s);
     let p = docs_worktree_plan(&s, &f);
+    if cfg!(windows) {
+        let error = p.unwrap_err();
+        assert_eq!(error.code(), "project_workspace_invalid");
+        assert!(error.to_string().contains("unsupported on Windows"));
+        s.finish();
+        return;
+    }
+    let p = p.unwrap();
     let docs = p.repo_by_slug("docs").unwrap().clone();
     let api = p.repo_by_slug("api").unwrap().clone();
     assert!(
@@ -614,6 +624,14 @@ fn overlay_alias_into_an_omitted_checkout_is_refused() {
     let s = sandbox("overlay_alias_into_an_omitted_checkout_is_refused");
     let f = three(&s);
     let p = docs_worktree_plan(&s, &f);
+    if cfg!(windows) {
+        let error = p.unwrap_err();
+        assert_eq!(error.code(), "project_workspace_invalid");
+        assert!(error.to_string().contains("unsupported on Windows"));
+        s.finish();
+        return;
+    }
+    let p = p.unwrap();
     let docs = p.repo_by_slug("docs").unwrap().clone();
     let (narrow, _) = view(&p, None, Some(&["api", "web"]), WorkspaceAccess::ReadWrite);
     let child = docs.host_path.join("sub");
@@ -923,8 +941,8 @@ async fn selection_errors_surface_before_prerequisites_or_worktrees() {
         ),
         (
             &format!(
-                "[[step]]\nname = \"s\"\nprompt = \"p\"\nrepos = [\"api\"]\noverlays = [\"dir({}:/mnt/docs:ro)\"]\n",
-                docs.display()
+                "[[step]]\nname = \"s\"\nprompt = \"p\"\nrepos = [\"api\"]\noverlays = [{}]\n",
+                serde_json::to_string(&format!("dir({}:/mnt/docs:ro)", docs.display())).unwrap()
             ),
             "exposes project repository `docs`, which this entry does not mount",
         ),

@@ -228,7 +228,10 @@ fn phase_scripts_clone_and_branch_commands_stay_in_the_selected_checkout() {
         )
         .unwrap();
     }
-    let wf = workflow(&format!("[[setup]]\ntype='run_script'\npath='script.sh'\nrepo='web'\n[[setup]]\ntype='clone_repo'\nurl={:?}\ninto='vendor/nested'\nrepo='web'\n[[setup]]\ntype='checkout_create_branch'\nbranch='selected-branch'\nrepo='web'\n", c[0].original_root.display().to_string()));
+    // Git's URL parser must not interpret a canonical Windows path as an
+    // SSH host; use an explicit local transport on every platform.
+    let clone_url = reqwest::Url::from_file_path(&c[0].original_root).unwrap();
+    let wf = workflow(&format!("[[setup]]\ntype='run_script'\npath='script.sh'\nrepo='web'\n[[setup]]\ntype='clone_repo'\nurl={:?}\ninto='vendor/nested'\nrepo='web'\n[[setup]]\ntype='checkout_create_branch'\nbranch='selected-branch'\nrepo='web'\n", clone_url.as_str()));
     let primary_branch = git.current_branch(&c[0].run_checkout).unwrap();
     let shell = Shell {
         sandbox: s.clone(),
@@ -1194,7 +1197,14 @@ fn commit_changes_cwd_follows_the_entry_selector_and_defaults_to_the_primary() {
         &mut sink,
     )
     .unwrap();
-    let plan = super::plan_for(&f, &checkouts);
+    let plan = super::try_plan_for(&f, &checkouts);
+    if cfg!(windows) {
+        let error = plan.unwrap_err();
+        assert_eq!(error.code(), "project_workspace_invalid");
+        assert!(error.to_string().contains("unsupported on Windows"));
+        return;
+    }
+    let plan = plan.unwrap();
     for c in &checkouts {
         std::fs::write(c.run_checkout.join("dirty.txt"), "agent work").unwrap();
         for (key, value) in [("user.name", "Run"), ("user.email", "run@example.test")] {

@@ -175,7 +175,23 @@ fn open_confined(
                 return Err(LocalWorkItemFileError::OutsideCheckout { path: path.into() });
             }
         }
-        std::fs::File::open(&current).map_err(|e| io_error(path, e))
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            // CreateFile needs BACKUP_SEMANTICS to open a directory. Keep
+            // the final component unfollowed, just like the Unix reader.
+            const BACKUP_SEMANTICS: u32 = 0x0200_0000;
+            const OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+            options.custom_flags(BACKUP_SEMANTICS | OPEN_REPARSE_POINT);
+        }
+        let file = options.open(&current).map_err(|e| io_error(path, e))?;
+        let metadata = file.metadata().map_err(|e| io_error(path, e))?;
+        if metadata.file_type().is_symlink() || (directory && !metadata.is_dir()) {
+            return Err(LocalWorkItemFileError::OutsideCheckout { path: path.into() });
+        }
+        Ok(file)
     }
 }
 
