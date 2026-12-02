@@ -109,6 +109,7 @@ pub(crate) struct BridgeConfig {
     pub output_redaction: crate::engine::auth::redaction::RedactionSet,
     pub terminal: Option<crate::engine::agent_runtime::execution::TerminalLaunch>,
     pub program_status: ProgramStatusBridgeConfig,
+    pub recovery: Option<crate::engine::agent_runtime::execution::RecoveryObserver>,
     pub grace_timeout: Duration,
     pub stuck_timeout: Duration,
     /// Window after container launch during which the detector ignores
@@ -413,6 +414,10 @@ pub(crate) fn bridge_pty(
             ..config.program_status
         },
     );
+    let status_stream = match &config.recovery {
+        Some(tap) => tap.install(status_stream),
+        None => status_stream,
+    };
     let mut status_stream = status_stream.with_redaction(config.output_redaction.clone());
     let query_stdin = io.stdin_tx.clone();
     std::thread::spawn(move || {
@@ -421,7 +426,11 @@ pub(crate) fn bridge_pty(
         let mut sink_open = true;
         loop {
             match reader.read(&mut buf) {
-                Ok(0) | Err(_) => break,
+                Ok(0) => break,
+                Err(_) => {
+                    status_stream.disconnect();
+                    break;
+                }
                 Ok(n) => {
                     act.touch();
                     let bytes = status_stream.feed(&buf[..n], |reply| {
@@ -541,6 +550,12 @@ pub(crate) fn bridge_piped(
 ) -> BridgeResult {
     let output = OutputActivity::new();
     let program_status = ProgramStatusTracker::shared();
+    program_status
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .set_reader_count(
+            usize::from(child.stdout.is_some()) + usize::from(child.stderr.is_some()),
+        );
     // A short-lived stdout reader may finish before stderr is registered.
     // Keep capture open until both registrations are complete.
     let _capture_registration = config.output_tail.writer();
@@ -568,6 +583,10 @@ pub(crate) fn bridge_piped(
                 ..config.program_status
             },
         );
+        let status_stream = match &config.recovery {
+            Some(tap) => tap.install(status_stream),
+            None => status_stream,
+        };
         let mut status_stream = status_stream.with_redaction(config.output_redaction.clone());
         std::thread::spawn(move || {
             use std::io::Read;
@@ -576,7 +595,11 @@ pub(crate) fn bridge_piped(
             let mut sink_open = true;
             loop {
                 match reader.read(&mut buf) {
-                    Ok(0) | Err(_) => break,
+                    Ok(0) => break,
+                    Err(_) => {
+                        status_stream.disconnect();
+                        break;
+                    }
                     Ok(n) => {
                         act.touch();
                         let bytes = status_stream.feed(&buf[..n], |_| {});
@@ -633,6 +656,10 @@ pub(crate) fn bridge_piped(
                 ..config.program_status
             },
         );
+        let status_stream = match &config.recovery {
+            Some(tap) => tap.install(status_stream),
+            None => status_stream,
+        };
         let mut status_stream = status_stream.with_redaction(config.output_redaction.clone());
         std::thread::spawn(move || {
             use std::io::Read;
@@ -641,7 +668,11 @@ pub(crate) fn bridge_piped(
             let mut sink_open = true;
             loop {
                 match reader.read(&mut buf) {
-                    Ok(0) | Err(_) => break,
+                    Ok(0) => break,
+                    Err(_) => {
+                        status_stream.disconnect();
+                        break;
+                    }
                     Ok(n) => {
                         act.touch();
                         let bytes = status_stream.feed(&buf[..n], |_| {});

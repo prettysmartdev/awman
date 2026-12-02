@@ -2385,6 +2385,7 @@ fn spawn_tracing_subscriber(
                     // WI 0141 status and terminal events are for clients, not the
                     // daemon log (terminals-api owns any logging it wants here).
                     EventPayload::ProgramStatus { .. }
+                    | EventPayload::AuthRecovery { .. }
                     | EventPayload::TerminalOpened { .. }
                     | EventPayload::TerminalClosed { .. }
                     | EventPayload::TerminalControl { .. }
@@ -2427,6 +2428,41 @@ impl Drop for ContextFinishGuard {
     fn drop(&mut self) {
         self.finish();
     }
+}
+
+/// Run before stale-command requeue, after terminal sidecars and accepted
+/// cancellations. Even a leader with no workflow state yet cannot be replayed
+/// after the owner durably published an auth episode.
+pub(crate) fn recover_auth_episodes(
+    store: &SqliteSessionStore,
+    paths: &ApiPaths,
+) -> Result<Vec<String>, crate::data::error::DataError> {
+    let mut finalized = Vec::new();
+    let commands = store.list_commands_filtered(&crate::data::fs::api_db::CommandListFilter {
+        status: Some(CommandStatus::Running),
+        limit: i64::MAX,
+        ..Default::default()
+    })?;
+    for command in commands {
+        if command.worker_id.as_deref() == Some("pull")
+            || !CommandLogWriter::had_auth_episode(paths, &command)?
+        {
+            continue;
+        }
+        let result = CommandResult { outcome: Some(CommandStatusKind::Error), exit_code: Some(1), error: Some("awman stopped during an authentication episode; automatic replay is disabled; rerun explicitly at the execution owner".into()), ..Default::default() };
+        let completion = CommandCompletion {
+            attempt: command.attempt,
+            status: CommandStatus::Error,
+            exit_code: 1,
+            result_json: serde_json::to_string(&result).expect("typed result"),
+            finished_at: chrono::Utc::now().to_rfc3339(),
+        };
+        if store.finalize_running_command(&command.id, &completion)? {
+            finalize_unowned_command(store, paths, &command.id)?;
+            finalized.push(command.id);
+        }
+    }
+    Ok(finalized)
 }
 
 #[cfg(test)]
@@ -2811,5 +2847,86 @@ mod automation_completion_tests {
             drop(db);
             s.finish();
         }
+    }
+}
+
+#[cfg(test)]
+mod auth_replay_tests {
+    use super::*;
+    use crate::data::{auth_recovery::*, ids::*, message::UserMessageSink};
+    #[test]
+    fn a_durable_owner_episode_prevents_daemon_requeue_before_any_workflow_state_exists() {
+        let sandbox = awman_test_support::TestSandbox::for_test(awman_test_support::TestCase::component("command::commands::api_server::queue_worker::auth_replay_tests::a_durable_owner_episode_prevents_daemon_requeue_before_any_workflow_state_exists"));
+        let paths = ApiPaths::from_root(sandbox.work().join("api"));
+        let store = SqliteSessionStore::open_from_paths(&paths).unwrap();
+        let sid = WorkerSessionId::new();
+        let cid = CommandId::new();
+        store
+            .insert_session(
+                sid.as_str(),
+                sandbox.work().to_str().unwrap(),
+                &chrono::Utc::now().to_rfc3339(),
+            )
+            .unwrap();
+        store
+            .enqueue_command(
+                cid.as_str(),
+                sid.as_str(),
+                "exec workflow",
+                "[\"--dynamic\"]",
+                "unused",
+            )
+            .unwrap();
+        let command = store.claim_next_command("owner").unwrap().unwrap();
+        let bus = EventBus::for_attempt(16, command.attempt);
+        bus.set_log_writer(Ok(Box::new(
+            crate::data::fs::api_command_log::OrderedCommandLog::open(
+                &paths,
+                sid.as_str(),
+                cid.as_str(),
+            )
+            .unwrap(),
+        )));
+        let mut frontend = crate::frontend::api::command_frontend::ApiDispatchFrontend::new(
+            "exec workflow",
+            &[],
+            bus.sender(),
+        );
+        let snapshot = AuthRecoverySnapshot::new(
+            RecoveryEpisodeId {
+                episode_id: uuid::Uuid::new_v4(),
+                execution_id: ExecutionId::new(),
+                stream_generation: 1,
+                authority_id: CredentialAuthorityId(uuid::Uuid::new_v4()),
+                workflow_step: None,
+            },
+            3,
+            AuthRecoveryProgress {
+                state: AuthRecoveryState::Checking,
+                attempt_count: 0,
+                reason: None,
+                next_action: AuthRecoveryNextAction::Wait,
+                outcome: None,
+            },
+        )
+        .unwrap();
+        frontend.report_auth_recovery(&snapshot);
+        // No writer drop, terminal sidecar, scheduler report, or workflow state
+        // is needed: publication acknowledged the durable barrier.
+        assert!(CommandLogWriter::had_auth_episode(&paths, &command).unwrap());
+        assert_eq!(
+            recover_auth_episodes(&store, &paths).unwrap(),
+            [cid.as_str()]
+        );
+        assert!(store.recover_stale_commands(0).unwrap().is_empty());
+        assert_eq!(
+            store.get_command(cid.as_str()).unwrap().unwrap().status,
+            CommandStatus::Error
+        );
+        assert!(store.claim_next_command("replacement").unwrap().is_none());
+        drop(frontend);
+        drop(bus);
+        drop(store);
+        sandbox.finish();
     }
 }

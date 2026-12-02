@@ -155,7 +155,8 @@ impl WorkflowEngine {
     /// with the failure attached and drive the recovery themselves. Unattended
     /// frontends (squad daemon, API server, `--headless`) get one yolo
     /// countdown and one automatic retry; a second failure of the same step
-    /// fails the workflow (WI-0115 §1, §3).
+    /// fails the workflow (WI-0115 §1, §3). A classified auth failure gets no
+    /// automatic retry at all (WI 0077).
     pub(super) async fn handle_step_failure(
         &mut self,
         step_name: &str,
@@ -256,6 +257,33 @@ impl WorkflowEngine {
         exit_code: i32,
     ) -> Result<IterationOutcome, EngineError> {
         let exit_detail = failure_exit_detail(exit_code);
+        // WI 0077: a classified auth failure is never replayed by the
+        // generic retry. The step keeps its failed outcome (and its reported
+        // reason); completed work stays, dependents do not run.
+        if self.is_auth_failure(step_name) {
+            self.msg_error(format!(
+                "Step '{step_name}' failed on an authentication problem ({exit_detail}); \
+                 authentication failures are never retried automatically; failing workflow",
+            ));
+            for s in &self.workflow.steps {
+                if s.name != step_name
+                    && !self.state.completed_steps.contains(&s.name)
+                    && !matches!(
+                        self.state.status_of(&s.name),
+                        Some(StepState::Failed { .. })
+                    )
+                {
+                    self.state.set_status(&s.name, StepState::Cancelled);
+                }
+            }
+            self.persist()?;
+            let failed = WorkflowOutcome::Failed {
+                last_step: step_name.to_string(),
+                exit_code,
+            };
+            self.frontend.report_workflow_completed(&failed);
+            return Ok(IterationOutcome::Ended(failed));
+        }
         if self.auto_retried_steps.contains(step_name) {
             self.msg_error(format!(
                 "Step '{step_name}' failed again after its automatic retry ({exit_detail}); \

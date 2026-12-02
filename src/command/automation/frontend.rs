@@ -2,9 +2,8 @@
 //!
 //! It is the one place an automation execution meets its runtime I/O:
 //!
-//! * stdout is decoded by the existing OSC 7501 scanner in receive order and
-//!   folded into the OSC lifecycle reducer (rendered bytes are forwarded
-//!   unchanged and never interpreted otherwise);
+//! * the execution owner forwards the runtime scanner's raw OSC lifecycle
+//!   observations directly to admission, independently of recovery work;
 //! * direct (CLI/TUI) raw input passes the controller's manual-input gate;
 //!   a lone Ctrl-C while input is gated cancels through the owned command;
 //! * the controller's guarded writer is bound to the engine stdin channel;
@@ -14,17 +13,14 @@
 use std::sync::{Arc, Mutex};
 
 use crate::data::automation::StartupTiming;
-use crate::engine::agent::automation::osc7501::OscLifecycle;
 use crate::engine::agent_runtime::execution::TerminalAutomationBinding;
 use crate::engine::agent_runtime::frontend::{AgentFrontend, AgentIo, AgentProgress, AgentStatus};
-use crate::engine::agent_runtime::program_status::Osc7501Scanner;
 
 use super::controller::OwnedExecution;
 
 pub struct AutomationFrontend {
     inner: Box<dyn AgentFrontend>,
     owned: OwnedExecution,
-    osc_enabled: bool,
     running_reported: Arc<Mutex<bool>>,
 }
 
@@ -32,18 +28,23 @@ impl AutomationFrontend {
     pub fn wrap(
         inner: Box<dyn AgentFrontend>,
         owned: OwnedExecution,
-        osc_enabled: bool,
+        _osc_enabled: bool,
     ) -> Box<dyn AgentFrontend> {
         Box::new(Self {
             inner,
             owned,
-            osc_enabled,
             running_reported: Arc::new(Mutex::new(false)),
         })
     }
 }
 
 impl crate::data::message::UserMessageSink for AutomationFrontend {
+    fn report_auth_recovery(
+        &mut self,
+        snapshot: &crate::data::auth_recovery::AuthRecoverySnapshot,
+    ) {
+        self.inner.report_auth_recovery(snapshot);
+    }
     fn write_message(&mut self, message: crate::data::message::UserMessage) {
         self.inner.write_message(message);
     }
@@ -65,6 +66,21 @@ impl AgentFrontend for AutomationFrontend {
     }
     fn terminal_source(&self) -> Option<crate::data::execution_event::EventSource> {
         self.inner.terminal_source()
+    }
+    fn recovery_observer(
+        &self,
+    ) -> Option<crate::engine::agent_runtime::execution::RecoveryObserver> {
+        self.inner.recovery_observer()
+    }
+    fn recovery_observation(
+        &mut self,
+        observation: crate::data::automation_observation::Observation,
+    ) {
+        self.owned.observe(vec![observation.clone()]);
+        self.inner.recovery_observation(observation);
+    }
+    fn recovery_execution_id(&self) -> Option<crate::data::ids::ExecutionId> {
+        Some(self.owned.execution_id().clone())
     }
     fn program_status_config(
         &self,
@@ -89,34 +105,8 @@ impl AgentFrontend for AutomationFrontend {
     }
     fn take_io(&mut self) -> AgentIo {
         let inner = self.inner.take_io();
-        let (stdout_tx, mut stdout_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
         let (stdin_tx, stdin_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
         self.owned.bind_writer(stdin_tx.clone());
-
-        // stdout: decode OSC 7501 in receive order, forward bytes unchanged.
-        let forward = inner.stdout.clone();
-        let owned = self.owned.clone();
-        let mut lifecycle = OscLifecycle::new(owned.execution_id().clone(), self.osc_enabled);
-        let register = self.owned.clone();
-        let consumer = tokio::spawn(async move {
-            let mut scanner = Osc7501Scanner::new();
-            while let Some(bytes) = stdout_rx.recv().await {
-                let observations: Vec<_> = scanner
-                    .feed(&bytes)
-                    .events
-                    .iter()
-                    .flat_map(|event| lifecycle.on_scan_event(event))
-                    .collect();
-                if !observations.is_empty() {
-                    owned.observe(observations);
-                }
-                let _ = forward.send(bytes);
-            }
-            owned.observe(lifecycle.on_stream_end());
-        });
-        // The owner joins this consumer before freezing the result, so the
-        // final working/done/error reports are never lost to a race.
-        register.register_drain(consumer);
 
         // Direct raw input: the manual-input gate.
         let mut keystrokes = inner.stdin_rx;
@@ -157,7 +147,7 @@ impl AgentFrontend for AutomationFrontend {
         });
 
         AgentIo {
-            stdout: stdout_tx,
+            stdout: inner.stdout,
             stderr: inner.stderr,
             stdin_tx: engine_tx,
             stdin_rx,
@@ -202,6 +192,12 @@ struct LifecycleDeadlineFrontend {
 }
 
 impl crate::data::message::UserMessageSink for LifecycleDeadlineFrontend {
+    fn report_auth_recovery(
+        &mut self,
+        snapshot: &crate::data::auth_recovery::AuthRecoverySnapshot,
+    ) {
+        self.frontend.report_auth_recovery(snapshot);
+    }
     fn write_message(&mut self, message: crate::data::message::UserMessage) {
         self.frontend.write_message(message);
     }
@@ -226,6 +222,20 @@ impl AgentFrontend for LifecycleDeadlineFrontend {
     }
     fn terminal_source(&self) -> Option<crate::data::execution_event::EventSource> {
         self.frontend.terminal_source()
+    }
+    fn recovery_observer(
+        &self,
+    ) -> Option<crate::engine::agent_runtime::execution::RecoveryObserver> {
+        self.frontend.recovery_observer()
+    }
+    fn recovery_observation(
+        &mut self,
+        observation: crate::data::automation_observation::Observation,
+    ) {
+        self.frontend.recovery_observation(observation);
+    }
+    fn recovery_execution_id(&self) -> Option<crate::data::ids::ExecutionId> {
+        self.frontend.recovery_execution_id()
     }
     fn program_status_config(
         &self,

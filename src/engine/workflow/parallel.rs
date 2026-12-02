@@ -111,6 +111,7 @@ impl WorkflowEngine {
                     }
                 }
             }
+            let mut report_board: Option<String> = None;
             tokio::select! {
                 biased;
                 Some((name, launch_id, result)) = waits.next() => {
@@ -135,7 +136,7 @@ impl WorkflowEngine {
                     // slot (which owns the tail + container name) is removed.
                     self.maybe_dump_step_failure(&name, exit.exit_code);
                     // A failure that raced a cancel belongs to the cancelled
-                    // run: no auth relaunch, no abort policy (which would
+                    // run: no abort policy (which would
                     // suppress teardown). The slot is still active, so the
                     // group cancel stops and removes it with the others.
                     if exit.exit_code != 0 && self.cancel_requested() {
@@ -143,15 +144,15 @@ impl WorkflowEngine {
                     }
                     // WI 0141: the agent's reported problem outranks the exit
                     // code (an awman kill after the countdown, or a self-exit
-                    // even with 0). It is a real failure, never an auth retry.
+                    // even with 0). It is a real failure. An auth failure is
+                    // only classified (WI 0077): never relaunched or retried.
                     // A report still queued or debounced at exit counts: settle
                     // from the execution's tracker first.
                     self.settle_reported_status(&name, None);
                     let problem = self.reported_problem_of(&name);
-                    let auth_recovered = exit.error_message.is_none()
-                        && problem.is_none()
-                        && exit.exit_code != 0
-                        && self.recover_auth_failure(&name)?;
+                    if exit.error_message.is_some() || problem.is_some() || exit.exit_code != 0 {
+                        self.classify_step_auth_failure(&name, exit.exit_code);
+                    }
                     self.remove_active_step(&name);
                     review_ready.remove(&name);
                     self.last_exit_info = exit.info;
@@ -171,8 +172,6 @@ impl WorkflowEngine {
                         )
                     } else if exit.exit_code == 0 {
                         (WorkflowStepStatus::Succeeded, StepState::Succeeded)
-                    } else if auth_recovered {
-                        (WorkflowStepStatus::Running, StepState::Pending)
                     } else {
                         (
                             WorkflowStepStatus::Failed { exit_code: exit.exit_code },
@@ -192,18 +191,7 @@ impl WorkflowEngine {
                         return Ok(GroupOutcome::Ended(self.cancel_parallel_group()?));
                     }
 
-                    if auth_recovered {
-                        final_review_shown = false;
-                        // Put the same step back at the head of this parallel
-                        // batch. `auth_retries_used` ensures this automatic
-                        // relaunch can happen only once.
-                        queue.push_front(step);
-                        if self.active_steps.len() < slot_cap {
-                            if let Some(next) = queue.pop_front() {
-                                self.launch_parallel_step(next, &mut waits, &stuck_tx, true)?;
-                            }
-                        }
-                    } else if let WorkflowStepStatus::Failed { exit_code } = status {
+                    if let WorkflowStepStatus::Failed { exit_code } = status {
                         if step.abort_on_failure {
                             self.msg_warning(format!(
                                 "Step '{}' failed (abort_on_failure); aborting parallel group",
@@ -284,31 +272,7 @@ impl WorkflowEngine {
                     // board for that step at once; its report rides along in
                     // `AvailableActions::reported_status`.
                     if self.handle_parallel_stuck_event(&name, event) {
-                        let retryable = failed.first().map(|(name, _)| name.clone());
-                        match self.handle_parallel_engine_request(
-                            EngineRequest::OpenControlBoard { step_name: name },
-                            &group_names,
-                            retryable.as_deref(),
-                            final_review_group && failed.is_empty() && queue.is_empty()
-                                && self.all_active_final_steps_ready(&review_ready),
-                            true,
-                        )? {
-                            ParallelRequestOutcome::Continue => {}
-                            ParallelRequestOutcome::Ended(wo) => return Ok(GroupOutcome::Ended(wo)),
-                            ParallelRequestOutcome::Rewound => return Ok(GroupOutcome::Rewound),
-                            ParallelRequestOutcome::RestartStep(name) => {
-                                failed.retain(|(n, _)| *n != name);
-                                review_ready.remove(&name);
-                                final_review_shown = false;
-                                self.restart_parallel_step(
-                                    &name,
-                                    &mut waits,
-                                    &mut queue,
-                                    slot_cap,
-                                    &stuck_tx,
-                                )?;
-                            }
-                        }
+                        report_board = Some(name);
                     }
                 }
                 Some(req) = Self::recv_engine(&mut self.engine_rx) => {
@@ -347,6 +311,10 @@ impl WorkflowEngine {
                     }
                 }
                 _ = tokio::time::sleep(Duration::from_millis(100)) => {
+                    // WI 0077: auth recovery became pending (suspend this
+                    // slot's countdowns) or stopped being pending (generic
+                    // policy, possibly a board) for a root auth block.
+                    report_board = self.reevaluate_parallel_auth();
                     let launch_queued = failed.is_empty();
                     let final_batch = final_review_group && queue.is_empty();
                     self.tick_parallel_yolo(
@@ -359,6 +327,34 @@ impl WorkflowEngine {
                         final_batch,
                         &mut review_ready,
                     )?;
+                }
+            }
+            // A report that calls for the board (`done`, `blocked`, `error`
+            // with a user present) opens it for that step now; its report
+            // rides along in `AvailableActions::reported_status`.
+            if let Some(name) = report_board {
+                let retryable = failed.first().map(|(name, _)| name.clone());
+                match self.handle_parallel_engine_request(
+                    EngineRequest::OpenControlBoard { step_name: name },
+                    &group_names,
+                    retryable.as_deref(),
+                    final_review_group
+                        && failed.is_empty()
+                        && queue.is_empty()
+                        && self.all_active_final_steps_ready(&review_ready),
+                    true,
+                )? {
+                    ParallelRequestOutcome::Continue => {}
+                    ParallelRequestOutcome::Ended(wo) => return Ok(GroupOutcome::Ended(wo)),
+                    ParallelRequestOutcome::Rewound => return Ok(GroupOutcome::Rewound),
+                    ParallelRequestOutcome::RestartStep(name) => {
+                        failed.retain(|(n, _)| *n != name);
+                        review_ready.remove(&name);
+                        final_review_shown = false;
+                        self.restart_parallel_step(
+                            &name, &mut waits, &mut queue, slot_cap, &stuck_tx,
+                        )?;
+                    }
                 }
             }
         }
@@ -433,6 +429,11 @@ impl WorkflowEngine {
         let handle = execution.handle().clone();
         let output_tail = execution.output_tail();
         let program_status = execution.program_status_tracker();
+        let auth = auth_recovery::AuthBlockPolicy::new(
+            self.agent_factory
+                .auth_recovery_watch(&execution)
+                .or_else(|| auth_recovery::AuthRecoveryWatch::from_execution(&execution)),
+        );
 
         // Publish the per-step stuck sender so the frontend can subscribe for
         // this specific container's status bar.
@@ -503,6 +504,7 @@ impl WorkflowEngine {
             reported_problem: None,
             program_status,
             agent: resolved_agent,
+            auth,
             model: resolved_model,
             launch_id,
         });
@@ -511,45 +513,6 @@ impl WorkflowEngine {
 
     pub(super) fn remove_active_step(&mut self, name: &str) {
         self.active_steps.retain(|s| s.step_name != name);
-    }
-
-    /// Delegate auth-failure recognition and refresh to the command-layer
-    /// factory. Generic workflow code never knows an agent's signatures.
-    ///
-    /// The guard is recorded before the recovery attempt: even if the host
-    /// refresh cannot advance, a matching failed step may be relaunched at most
-    /// once during this workflow invocation.
-    pub(super) fn recover_auth_failure(&mut self, step_name: &str) -> Result<bool, EngineError> {
-        if self.auth_retries_used.contains(step_name) {
-            return Ok(false);
-        }
-        let Some((agent, output_tail)) = self
-            .active_steps
-            .iter()
-            .find(|s| s.step_name == step_name)
-            .map(|s| {
-                (
-                    s.agent.clone(),
-                    s.output_tail
-                        .as_ref()
-                        .map(|tail| tail.snapshot_text())
-                        .unwrap_or_default(),
-                )
-            })
-        else {
-            return Ok(false);
-        };
-        if !self
-            .agent_factory
-            .recover_auth_failure(&agent, &output_tail)?
-        {
-            return Ok(false);
-        }
-        self.auth_retries_used.insert(step_name.to_string());
-        self.msg_warning(format!(
-            "Step '{step_name}' failed authentication; retrying once after a credential refresh attempt"
-        ));
-        Ok(true)
     }
 
     /// Handle a per-step stuck/unstuck transition or OSC 7501 report inside a
@@ -564,6 +527,8 @@ impl WorkflowEngine {
     pub(super) fn handle_parallel_stuck_event(&mut self, name: &str, event: StuckEvent) -> bool {
         match event {
             StuckEvent::Reported(status) => return self.handle_parallel_report(name, status),
+            // WI 0077: silence while auth recovery is pending is expected.
+            StuckEvent::Stuck if self.auth_suspends_stuck(name) => {}
             StuckEvent::Stuck => {
                 if self.yolo {
                     let start_countdown = {
@@ -642,7 +607,7 @@ impl WorkflowEngine {
             return false;
         }
         self.note_reported_status(name, status.as_ref());
-        let response = self.reported_response(status.as_ref());
+        let response = self.reported_response(name, status.as_ref());
         if let Some(s) = &status {
             self.narrate_report(name, s, response);
         }
@@ -653,6 +618,16 @@ impl WorkflowEngine {
             | ReportedResponse::AwaitRepair
             | ReportedResponse::NeedsYou => {
                 self.cancel_parallel_countdown(name);
+                false
+            }
+            // WI 0077: a root auth block while recovery is pending suspends
+            // this slot's blocked and stuck countdowns only. Siblings keep
+            // running; the slot stays pending its outcome.
+            ReportedResponse::AwaitAuthRecovery => {
+                self.cancel_parallel_countdown(name);
+                if let Some(s) = self.active_steps.iter_mut().find(|s| s.step_name == name) {
+                    s.stuck = false;
+                }
                 false
             }
             ReportedResponse::ConfirmAdvance | ReportedResponse::ProblemBoard => {
@@ -685,6 +660,42 @@ impl WorkflowEngine {
                 false
             }
         }
+    }
+
+    /// Re-apply the report table to every slot whose root auth block changed
+    /// routing since it was last applied (WI 0077), and pause a silence
+    /// countdown on a slot whose recovery is pending. Per slot only: a sibling
+    /// is never suspended or failed by another slot's recovery. Returns a slot
+    /// whose re-applied report calls for the board.
+    fn reevaluate_parallel_auth(&mut self) -> Option<String> {
+        let names: Vec<String> = self
+            .active_steps
+            .iter()
+            .map(|s| s.step_name.clone())
+            .collect();
+        let mut board = None;
+        for name in names {
+            if let Some((last, routing)) = self.auth_routing_changed(&name) {
+                if routing == program_status::AuthBlockRouting::Generic {
+                    self.msg_warning(format!(
+                        "Step '{name}': authentication recovery is no longer pending; the \
+                         generic blocked policy applies"
+                    ));
+                }
+                if self.handle_parallel_report(&name, last) && board.is_none() {
+                    board = Some(name.clone());
+                }
+            }
+            let silence_countdown = self.active_steps.iter().any(|s| {
+                s.step_name == name
+                    && s.yolo_deadline.is_some()
+                    && s.countdown_kind == CountdownKind::StuckStep
+            });
+            if silence_countdown && self.auth_suspends_stuck(&name) {
+                self.cancel_parallel_countdown(&name);
+            }
+        }
+        board
     }
 
     /// Stop `name`'s per-step countdown, whatever it is for.

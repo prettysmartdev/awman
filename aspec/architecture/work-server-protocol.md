@@ -172,3 +172,14 @@ A relay reconstruction preserves the literal-tail marker for prompt arguments bu
 never forwards the three owner-local flags. The raw relay input path is subject to
 the same input gate as direct terminal input, so a relayed writer cannot bypass an
 owned execution's guarded-turn admission.
+
+Auth recovery is an owner-issued sanitized lease event (`auth_recovery`). The
+v1 lease terminal channel does not negotiate recovery frames: workers omit that
+projection there so older terminal relays remain usable. Viewers consume lease
+events without gaining credential, refresh, retry or input authority. Daemon
+terminal subscriptions publish the optional recovery projection after automation
+and credential state; consumers ignore unknown recovery codes.
+
+On the local daemon terminal API the optional `auth_recovery` frame requires
+`?auth_recovery=true` on the upgrade. Peers that do not opt in receive the
+original v1 stream; this flag grants no mutation or input permission.

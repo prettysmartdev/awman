@@ -167,6 +167,15 @@ impl AgentFrontend for AgentFrontendProxy {
 }
 
 impl UserMessageSink for AgentFrontendProxy {
+    fn report_auth_recovery(
+        &mut self,
+        snapshot: &crate::data::auth_recovery::AuthRecoverySnapshot,
+    ) {
+        self.with_attributed(|frontend| frontend.report_auth_recovery(snapshot));
+    }
+    fn report_image_stale(&mut self, warning: &crate::data::execution_event::ImageStaleWarning) {
+        self.with_attributed(|frontend| frontend.report_image_stale(warning));
+    }
     fn write_message(&mut self, msg: UserMessage) {
         self.with_attributed(|frontend| frontend.write_message(msg));
     }
@@ -722,7 +731,31 @@ impl CommandLayerFactory {
             }
             frontend.report_agent_policy(policy, Some(&step.name));
         }
-        let instance = self.engines.runtime.build(resolved)?;
+        let definition =
+            crate::engine::agent::AgentRegistry::resolve_for_session(session, &runtime.step_agent)?;
+        let mut recovery =
+            crate::command::automation::auth_recovery::owner::OwnerRecoveryOptions::resolve(
+                session,
+                &definition,
+                &run_opts,
+                &credentials,
+                &resolved,
+                &self.engines,
+            );
+        recovery.workflow_step = runtime
+            .source
+            .step_index
+            .zip(runtime.source.step_attempt)
+            .map(
+                |(step_index, step_attempt)| crate::data::auth_recovery::RecoveryWorkflowStep {
+                    step_index,
+                    step_attempt,
+                },
+            );
+        let instance = crate::command::automation::auth_recovery::owner::with_owner_recovery(
+            self.engines.runtime.build(resolved)?,
+            recovery,
+        );
         if workspace_access.is_read_only() {
             let mut frontend = self.shared.lock().unwrap();
             frontend.write_message(
@@ -840,35 +873,16 @@ impl AgentExecutionFactory for CommandLayerFactory {
         }
     }
 
-    fn recover_auth_failure(
+    /// Classification only (WI 0077): the agent descriptor's signature marks
+    /// an exited step as an authentication failure so no automatic retry
+    /// replays it. It never refreshes credentials, relaunches or authorizes a
+    /// host ping; live recovery belongs to the execution owner.
+    fn classify_auth_failure(
         &self,
         agent: &crate::data::session::AgentName,
         output_tail: &str,
-    ) -> Result<bool, EngineError> {
-        let Some(spec) = refreshable_spec_for(agent) else {
-            return Ok(false);
-        };
-        if !(spec.is_auth_failure)(output_tail) {
-            return Ok(false);
-        }
-        let Some(monitor) = self.engines.credential_monitor.clone() else {
-            return Ok(false);
-        };
-        let outcome = refresh_credential_blocking(
-            monitor,
-            agent.clone(),
-            self.ping_excluded_roots(None, vec![self.image_git_root.clone()]),
-        );
-        if let Some(warning) = refresh_warning(&outcome) {
-            self.shared.lock().unwrap().write_message(UserMessage {
-                level: MessageLevel::Warning,
-                text: format!("workflow authentication recovery: {warning}"),
-            });
-        }
-        // A matching descriptor signature authorises one relaunch even when
-        // the host cannot rotate. The monitor keeps the last-known-good file;
-        // the workflow engine owns the exactly-once guard.
-        Ok(true)
+    ) -> bool {
+        refreshable_spec_for(agent).is_some_and(|spec| (spec.is_auth_failure)(output_tail))
     }
 
     fn stop_agent(&self, handle: &crate::data::session::AgentHandle) -> Result<(), EngineError> {

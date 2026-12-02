@@ -2740,6 +2740,12 @@ async fn subscribe_terminal(
                     Ok(Some(TerminalFrame::Error { code, error })) => {
                         tracing::debug!(terminal = %terminal_id, code, "slot terminal refused an operation: {error}");
                     }
+                    Ok(Some(TerminalFrame::AuthRecovery { snapshot })) => {
+                        use crate::data::message::{MessageLevel, UserMessage, UserMessageSink};
+                        crate::command::instance::feeds::StatusLogSink::new(status_log.clone()).write_message(UserMessage {
+                            level: MessageLevel::Info, text: crate::data::auth_recovery::recovery_status_text(&snapshot),
+                        });
+                    }
                     Ok(Some(TerminalFrame::ExecutionReplaced { .. })) => {}
                     Ok(Some(TerminalFrame::Resize { .. } | TerminalFrame::AutomationState { .. } | TerminalFrame::TurnAccepted { .. } | TerminalFrame::TurnResult { .. } | TerminalFrame::ExecutionClosed { .. } | TerminalFrame::CredentialUpdateState { .. } | TerminalFrame::OperationError { .. })) => {}
                     Ok(None) | Err(_) => break,

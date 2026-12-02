@@ -576,6 +576,7 @@ pub(super) fn attach_bridge_config(
         acp_gates: None,
         terminal: None,
         program_status: Default::default(),
+        recovery: None,
     }
 }
 
@@ -689,6 +690,7 @@ impl AgentInstance for AttachInstance {
         let io = frontend.take_io();
         let mut bridge_cfg = attach_bridge_config(grace_timeout, stuck_timeout);
         bridge_cfg.startup_timing = startup_timing;
+        bridge_cfg.recovery = frontend.recovery_observer();
         bridge_cfg.program_status = frontend.program_status_config();
         bridge_cfg.output_redaction = frontend.output_redaction();
 

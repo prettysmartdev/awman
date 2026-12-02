@@ -32,6 +32,7 @@
 //! stderr <text>       written to stderr
 //! exit <code>         default 0
 //! read-stdin          read stdin to end of file and record it
+//! stdout-before-hold  flush configured stdout before holding
 //! hold                block until `.fake/<persona>/release` exists
 //! touch <path>        create this file (and its parents)
 //! spawn-child         start a child that sleeps forever (process-tree tests)
@@ -68,6 +69,7 @@ struct Rule {
     exit: i32,
     read_stdin: bool,
     hold: bool,
+    stdout_before_hold: bool,
     touch: Vec<String>,
     spawn_child: bool,
 }
@@ -121,6 +123,7 @@ fn parse_rules(text: &str) -> Result<Vec<Rule>, String> {
             }
             ("read-stdin", Some(r)) => r.read_stdin = true,
             ("hold", Some(r)) => r.hold = true,
+            ("stdout-before-hold", Some(r)) => r.stdout_before_hold = true,
             ("touch", Some(r)) => r.touch.push(value),
             ("spawn-child", Some(r)) => r.spawn_child = true,
             ("", _) => {}
@@ -318,6 +321,11 @@ fn main() {
             Err(e) => fail(&format!("fake {persona}: spawn-child: {e}")),
         }
     }
+    if rule.stdout_before_hold {
+        let mut stdout = std::io::stdout();
+        let _ = stdout.write_all(rule.stdout.as_bytes());
+        let _ = stdout.flush();
+    }
     if rule.hold {
         let _ = std::fs::write(call.join("held"), b"");
         while !dir.join("release").exists() {
@@ -327,7 +335,9 @@ fn main() {
     let stored = docker_store(&dir, &args, &call, rule.exit);
     let effective_exit = if stored.is_some() { 0 } else { rule.exit };
     let mut stdout = std::io::stdout();
-    let _ = stdout.write_all(stored.as_deref().unwrap_or(&rule.stdout).as_bytes());
+    if !rule.stdout_before_hold || stored.is_some() {
+        let _ = stdout.write_all(stored.as_deref().unwrap_or(&rule.stdout).as_bytes());
+    }
     let _ = stdout.flush();
     let mut stderr = std::io::stderr();
     let _ = stderr.write_all(rule.stderr.as_bytes());

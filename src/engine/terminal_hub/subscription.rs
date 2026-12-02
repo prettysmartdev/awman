@@ -86,6 +86,11 @@ impl TerminalSubscription {
                 snapshot: Box::new(credentials.public_state()),
             });
         }
+        if let Some(snapshot) = &entry.record.auth_recovery {
+            pending.push_back(TerminalFrame::AuthRecovery {
+                snapshot: Box::new(snapshot.clone()),
+            });
+        }
         // A close result published before finalization stays recoverable.
         if entry.output.is_some() {
             if let Some(frame) = &entry.close_result {
@@ -173,6 +178,11 @@ impl TerminalSubscription {
                         snapshot: Box::new(snapshot.clone()),
                     });
                 }
+                if let Some(snapshot) = &entry.record.auth_recovery {
+                    self.pending.push_back(TerminalFrame::AuthRecovery {
+                        snapshot: Box::new(snapshot.clone()),
+                    });
+                }
                 if entry.output.is_some() {
                     if let Some(frame) = &entry.close_result {
                         self.pending.push_back((**frame).clone());
@@ -202,9 +212,15 @@ impl TerminalSubscription {
                     code,
                     snapshot,
                     automation,
+                    auth_recovery,
                     close_result,
                 }) => {
                     self.pending.push_back(snapshot_frame((*snapshot).clone()));
+                    if let Some(snapshot) = auth_recovery {
+                        self.pending.push_back(TerminalFrame::AuthRecovery {
+                            snapshot: Box::new((*snapshot).clone()),
+                        });
+                    }
                     if let Some(snapshot) = automation {
                         self.pending.push_back(TerminalFrame::AutomationState {
                             snapshot: Box::new((*snapshot).clone()),
@@ -234,6 +250,46 @@ mod history_tests {
         input_channel, SubscribeOptions, TerminalHandle, TerminalHub, TerminalHubConfig,
         TerminalInput, TerminalRegistration, MAX_OUTPUT_FRAME_BYTES,
     };
+
+    #[test]
+    fn recovery_follows_execution_state_on_initial_and_lag_sync() {
+        let (hub, terminal) = hub(Default::default());
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../web/test/lib/fixtures/terminal-frames.json"
+        ))
+        .unwrap();
+        let TerminalFrame::AutomationState { snapshot } =
+            serde_json::from_value(fixture["automation_examples"]["best_effort"].clone()).unwrap()
+        else {
+            panic!("automation fixture");
+        };
+        let recovery = serde_json::from_value(fixture["recovery_example"].clone()).unwrap();
+        {
+            let mut state = hub.state.lock().unwrap();
+            let entry = state.entry_mut(terminal.id()).unwrap();
+            entry.record.automation = Some(*snapshot);
+            entry.record.auth_recovery = Some(recovery);
+        }
+        let mut sub = hub.subscribe(terminal.id()).unwrap();
+        for sync in 0..2 {
+            if sync == 1 {
+                assert!(sub.recover());
+            }
+            let frames = queued(&mut sub);
+            let automation = frames
+                .iter()
+                .position(|f| matches!(f, TerminalFrame::AutomationState { .. }))
+                .unwrap();
+            let recovery = frames
+                .iter()
+                .position(|f| matches!(f, TerminalFrame::AuthRecovery { .. }))
+                .unwrap();
+            assert!(
+                automation < recovery,
+                "execution invalidation must precede its recovery view"
+            );
+        }
+    }
 
     const HISTORY: SubscribeOptions = SubscribeOptions { history: true };
 

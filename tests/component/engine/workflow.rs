@@ -226,7 +226,9 @@ fn poll_ci_outside_a_repository_fails_after_the_attempt_banner() {
 fn reported_error_waits_for_repair_while_blocked_and_done_keep_their_policies() {
     use awman::data::program_status::{EffectiveStatus, ProgramState};
     use awman::data::workflow_state::CountdownKind;
-    use awman::engine::workflow::program_status::{respond_to_report, ReportedResponse};
+    use awman::engine::workflow::program_status::{
+        respond_to_report, AuthBlockRouting::Generic, ReportedResponse,
+    };
     let mut status = EffectiveStatus {
         state: ProgramState::Error,
         kind: None,
@@ -237,32 +239,80 @@ fn reported_error_waits_for_repair_while_blocked_and_done_keep_their_policies() 
     };
     for (yolo, attended) in [(true, true), (true, false), (false, false)] {
         assert_eq!(
-            respond_to_report(Some(&status), yolo, attended),
+            respond_to_report(Some(&status), yolo, attended, Generic),
             ReportedResponse::AwaitRepair
         );
     }
     assert_eq!(
-        respond_to_report(Some(&status), false, true),
+        respond_to_report(Some(&status), false, true, Generic),
         ReportedResponse::ProblemBoard
     );
     status.state = ProgramState::Blocked;
     assert_eq!(
-        respond_to_report(Some(&status), true, true),
+        respond_to_report(Some(&status), true, true, Generic),
         ReportedResponse::NeedsYou
     );
     assert_eq!(
-        respond_to_report(Some(&status), true, false),
+        respond_to_report(Some(&status), true, false, Generic),
         ReportedResponse::Countdown(CountdownKind::AgentBlocked)
     );
     status.state = ProgramState::Done;
     assert_eq!(
-        respond_to_report(Some(&status), true, false),
+        respond_to_report(Some(&status), true, false, Generic),
         ReportedResponse::Countdown(CountdownKind::AgentDone)
     );
     status.state = ProgramState::Working;
     assert_eq!(
-        respond_to_report(Some(&status), true, false),
+        respond_to_report(Some(&status), true, false, Generic),
         ReportedResponse::Resume
+    );
+}
+
+/// WI 0077: while recovery is pending, a root auth block waits for it in
+/// every mode instead of the generic blocked row. Permission/question blocks,
+/// descendant reports and other states keep their policy.
+#[test]
+fn pending_recovery_routes_only_root_auth_blocks_away_from_generic_policy() {
+    use awman::data::program_status::{BlockedKind, EffectiveStatus, ProgramState};
+    use awman::engine::workflow::program_status::{
+        respond_to_report, AuthBlockRouting::Recovery, ReportedResponse,
+    };
+    let blocked = |kind, id: Option<&str>| EffectiveStatus {
+        state: ProgramState::Blocked,
+        kind: Some(kind),
+        progress: None,
+        msg: None,
+        app: None,
+        id: id.map(str::to_string),
+    };
+    for (yolo, attended) in [(true, true), (true, false), (false, false), (false, true)] {
+        assert_eq!(
+            respond_to_report(
+                Some(&blocked(BlockedKind::Auth, None)),
+                yolo,
+                attended,
+                Recovery
+            ),
+            ReportedResponse::AwaitAuthRecovery,
+            "yolo={yolo} attended={attended}"
+        );
+        for other in [
+            blocked(BlockedKind::Permission, None),
+            blocked(BlockedKind::Question, None),
+            blocked(BlockedKind::Auth, Some("sub/agent")),
+        ] {
+            assert_ne!(
+                respond_to_report(Some(&other), yolo, attended, Recovery),
+                ReportedResponse::AwaitAuthRecovery
+            );
+        }
+    }
+    let mut done = blocked(BlockedKind::Auth, None);
+    done.state = ProgramState::Done;
+    done.kind = None;
+    assert_ne!(
+        respond_to_report(Some(&done), true, false, Recovery),
+        ReportedResponse::AwaitAuthRecovery
     );
 }
 

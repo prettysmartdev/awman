@@ -22,6 +22,7 @@ pub(super) enum HubMessage {
         code: i32,
         snapshot: Arc<TerminalSnapshot>,
         automation: Option<Arc<crate::data::automation_records::AutomationSnapshot>>,
+        auth_recovery: Option<Arc<crate::data::auth_recovery::AuthRecoverySnapshot>>,
         close_result: Option<Arc<TerminalFrame>>,
     },
 }
@@ -119,6 +120,7 @@ impl HubState {
                     code,
                     snapshot: Arc::new(entry.mirror.snapshot()),
                     automation: entry.record.automation.clone().map(Arc::new),
+                    auth_recovery: entry.record.auth_recovery.clone().map(Arc::new),
                     close_result: entry.close_result.clone(),
                 });
             }

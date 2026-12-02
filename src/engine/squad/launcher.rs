@@ -31,6 +31,9 @@ use crate::engine::container::naming::{generate_squad_container_name, validate_t
 use crate::engine::container::options::ContainerName;
 use crate::engine::error::EngineError;
 use crate::engine::workflow::actions::CountdownKind;
+use crate::engine::workflow::auth_recovery::{
+    is_root_auth_block, AuthBlockPolicy, AuthBlockRouting, AuthRecoveryWatch,
+};
 use crate::engine::workflow::program_status::{
     describe_status, drain_pending_reports, final_tracker_status, respond_to_report,
     ReportedResponse,
@@ -127,7 +130,13 @@ pub struct LeaderRunSpec {
 }
 
 /// Runs a task's leader agent in a container.
+pub type LeaderInstanceWrapper =
+    Box<dyn FnOnce(Box<dyn AgentInstance>) -> Box<dyn AgentInstance> + Send>;
+pub type LeaderRecoveryOwner = dyn Fn(&LeaderRunSpec, &ResolvedAgentOptions) -> Result<LeaderInstanceWrapper, EngineError>
+    + Send
+    + Sync;
 pub struct SquadAgentLauncher {
+    recovery_owner: Option<Arc<LeaderRecoveryOwner>>,
     agent_engine: Arc<AgentEngine>,
     runtime: Arc<dyn AgentRuntimeEngine>,
 }
@@ -135,9 +144,15 @@ pub struct SquadAgentLauncher {
 impl SquadAgentLauncher {
     pub fn new(agent_engine: Arc<AgentEngine>, runtime: Arc<dyn AgentRuntimeEngine>) -> Self {
         Self {
+            recovery_owner: None,
             agent_engine,
             runtime,
         }
+    }
+
+    pub fn with_recovery_owner(mut self, owner: Arc<LeaderRecoveryOwner>) -> Self {
+        self.recovery_owner = Some(owner);
+        self
     }
 
     /// Scaffold a plain-directory task root so agent images can be resolved from
@@ -273,7 +288,30 @@ impl SquadAgentLauncher {
         task: &str,
         label: &str,
     ) -> Result<UnattendedExit, EngineError> {
-        drive_unattended_agent_with(execution, task, label, CountdownDurations::current()).await
+        Self::drive_unattended_agent_with_recovery(execution, task, label, None).await
+    }
+
+    /// [`Self::drive_unattended_agent`] for an execution whose owner runs a
+    /// live auth recovery coordinator (WI 0077). While recovery or an
+    /// evidenced user login is pending for a root auth block, the
+    /// `AgentBlocked` and silence countdowns are suspended; the agent is never
+    /// relaunched or replayed. Exhausted, unsupported, failed or cancelled
+    /// recovery restores the generic countdown. The caller's own deadlines and
+    /// cancellation still apply.
+    pub async fn drive_unattended_agent_with_recovery(
+        execution: AgentExecution,
+        task: &str,
+        label: &str,
+        recovery: Option<AuthRecoveryWatch>,
+    ) -> Result<UnattendedExit, EngineError> {
+        drive_unattended_agent_with(
+            execution,
+            task,
+            label,
+            CountdownDurations::current(),
+            recovery,
+        )
+        .await
     }
 
     /// Seed, launch, and await the leader agent, returning its exit, the
@@ -313,7 +351,16 @@ impl SquadAgentLauncher {
             SquadContainerIdentity::new(spec.task_name.clone(), spec.session.id().to_string());
         let resolved = identity.stamp(resolved)?;
 
+        let wrapper = self
+            .recovery_owner
+            .as_ref()
+            .map(|owner| owner(&spec, &resolved))
+            .transpose()?;
         let instance: Box<dyn AgentInstance> = self.runtime.build(resolved)?;
+        let instance = match wrapper {
+            Some(wrap) => wrap(instance),
+            None => instance,
+        };
         let execution = instance.run_with_frontend(frontend)?;
         let container_name = execution.handle().name.clone();
         // The leader runs interactively (PTY) under yolo, so its agent TUI
@@ -377,19 +424,35 @@ pub struct UnattendedExit {
     /// The agent's last reported problem (`blocked`/`error`) when the run
     /// ended on one; `None` otherwise. Its `msg` is untrusted agent text.
     pub reported_problem: Option<EffectiveStatus>,
+    /// WI 0077: the run ended on a classified authentication failure (a
+    /// final root auth report, or an auth recovery episode still open at
+    /// exit). Classification only: the agent is never relaunched, retried or
+    /// replayed because of it, and the exit keeps its terminal outcome.
+    pub auth_failure: bool,
 }
 
 impl UnattendedExit {
     /// An exit the container produced on its own. A pending reported
     /// problem makes it a failure even with code 0.
-    fn own_exit(mut exit: AgentExitInfo, reported_problem: Option<EffectiveStatus>) -> Self {
+    fn own_exit(
+        mut exit: AgentExitInfo,
+        reported_problem: Option<EffectiveStatus>,
+        auth: &mut AuthBlockPolicy,
+    ) -> Self {
         if reported_problem.is_some() && exit.exit_code == 0 {
             exit.exit_code = 1;
         }
+        let auth_failure = exit.exit_code != 0
+            && crate::engine::workflow::auth_recovery::classify_terminal_auth_failure(
+                reported_problem.as_ref(),
+                Some(auth),
+                false,
+            );
         Self {
             exit,
             killed_by_countdown: false,
             reported_problem,
+            auth_failure,
         }
     }
 }
@@ -437,7 +500,12 @@ async fn drive_unattended_agent_with(
     task: &str,
     label: &str,
     durations: CountdownDurations,
+    recovery: Option<AuthRecoveryWatch>,
 ) -> Result<UnattendedExit, EngineError> {
+    // WI 0077: an explicit watch, else the projection the execution owner
+    // attached to this execution.
+    let mut auth =
+        AuthBlockPolicy::new(recovery.or_else(|| AuthRecoveryWatch::from_execution(&execution)));
     let cancel = execution.cancel_handle();
     let mut stuck_rx = execution.subscribe_stuck();
     let tracker = execution.program_status_tracker();
@@ -455,7 +523,7 @@ async fn drive_unattended_agent_with(
 
     loop {
         let kind = if let Some(status) = pending.take() {
-            match unattended_response(status.as_ref(), &mut problem) {
+            match unattended_response(task, label, status.as_ref(), &mut problem, &mut auth) {
                 Some(kind) => kind,
                 None => continue,
             }
@@ -467,12 +535,15 @@ async fn drive_unattended_agent_with(
                     settle_problem(&mut problem, &mut stuck_rx, tracker.as_ref());
                     return result
                         .map_err(|_| EngineError::Other("agent wait task dropped unexpectedly".into()))?
-                        .map(|exit| UnattendedExit::own_exit(exit, problem));
+                        .map(|exit| UnattendedExit::own_exit(exit, problem, &mut auth));
                 }
                 ev = stuck_rx.recv() => match ev {
+                    // WI 0077: silence while auth recovery is pending is
+                    // expected; no stuck countdown runs.
+                    Ok(StuckEvent::Stuck) if auth.suspends_stuck() => continue,
                     Ok(StuckEvent::Stuck) => CountdownKind::StuckStep,
                     Ok(StuckEvent::Reported(status)) => {
-                        match unattended_response(status.as_ref(), &mut problem) {
+                        match unattended_response(task, label, status.as_ref(), &mut problem, &mut auth) {
                             Some(kind) => kind,
                             None => continue,
                         }
@@ -496,8 +567,16 @@ async fn drive_unattended_agent_with(
                         settle_problem(&mut problem, &mut stuck_rx, tracker.as_ref());
                         return result
                             .map_err(|_| EngineError::Other("agent wait task dropped unexpectedly".into()))?
-                            .map(|exit| UnattendedExit::own_exit(exit, problem));
+                            .map(|exit| UnattendedExit::own_exit(exit, problem, &mut auth));
                     }
+                },
+                // WI 0077: recovery started or stopped being pending for
+                // the standing root auth block: decide it afresh.
+                _ = auth.next_change(), if auth.observed() => {
+                    if auth.changed_routing(problem.as_ref()).is_some() {
+                        pending = Some(problem.clone());
+                    }
+                    continue;
                 }
             }
         };
@@ -512,12 +591,13 @@ async fn drive_unattended_agent_with(
             &mut wait_rx,
             &mut stuck_rx,
             &mut problem,
+            &mut auth,
         )
         .await
         {
             CountdownOutcome::Exited(result) => {
                 settle_problem(&mut problem, &mut stuck_rx, tracker.as_ref());
-                return result.map(|exit| UnattendedExit::own_exit(exit, problem));
+                return result.map(|exit| UnattendedExit::own_exit(exit, problem, &mut auth));
             }
             // Output cancels an `AgentError` countdown only: the error stays
             // recorded until a new report, so an exit without one fails.
@@ -562,12 +642,13 @@ async fn drive_unattended_agent_with(
                         });
                 return Ok(if fails {
                     settle_problem(&mut problem, &mut stuck_rx, tracker.as_ref());
-                    UnattendedExit::own_exit(exit, problem)
+                    UnattendedExit::own_exit(exit, problem, &mut auth)
                 } else {
                     UnattendedExit {
                         exit,
                         killed_by_countdown: true,
                         reported_problem: None,
+                        auth_failure: false,
                     }
                 });
             }
@@ -595,17 +676,44 @@ fn settle_problem(
 }
 
 /// The unattended ("no user") response to a report: the countdown to start,
-/// or `None` to keep waiting. Records or clears `problem` as it goes.
+/// or `None` to keep waiting. Records or clears `problem` as it goes. A root
+/// auth block waits for pending recovery instead of counting down (WI 0077).
 fn unattended_response(
+    task: &str,
+    label: &str,
     status: Option<&EffectiveStatus>,
     problem: &mut Option<EffectiveStatus>,
+    auth: &mut AuthBlockPolicy,
 ) -> Option<CountdownKind> {
     *problem = status.filter(|s| s.state.is_problem()).cloned();
-    match respond_to_report(status, true, false) {
+    match unattended_decision(status, auth) {
         ReportedResponse::Countdown(kind) => Some(kind),
+        ReportedResponse::AwaitAuthRecovery => {
+            tracing::warn!(
+                task,
+                agent = label,
+                "squad agent reported an authentication block for task {task:?} ({label}); \
+                 waiting for authentication recovery, countdowns paused",
+            );
+            None
+        }
         // Unattended never yields a board or a needs-you pause.
         _ => None,
     }
+}
+
+/// The "no user" row of the report table for `status`, routing a root auth
+/// block through `auth` and remembering the routing applied.
+fn unattended_decision(
+    status: Option<&EffectiveStatus>,
+    auth: &mut AuthBlockPolicy,
+) -> ReportedResponse {
+    auth.note_report(status);
+    let routing = auth.routing(status);
+    if is_root_auth_block(status) {
+        auth.mark_applied(routing);
+    }
+    respond_to_report(status, true, false, routing)
 }
 
 fn log_countdown_started(
@@ -657,6 +765,7 @@ enum CountdownOutcome {
 /// same-instant expiry (`biased` puts the wait branch first), matching the
 /// dynamic leader countdown's ordering. Output (`Unstuck`) recovers a silence
 /// or `AgentError` countdown; `done`/`blocked` ones end only on a report.
+#[allow(clippy::too_many_arguments)] // The drive loop hands its channels and recovery policy over together.
 async fn run_unattended_countdown(
     task: &str,
     label: &str,
@@ -665,9 +774,21 @@ async fn run_unattended_countdown(
     wait_rx: &mut tokio::sync::oneshot::Receiver<Result<AgentExitInfo, EngineError>>,
     stuck_rx: &mut tokio::sync::broadcast::Receiver<StuckEvent>,
     problem: &mut Option<EffectiveStatus>,
+    auth: &mut AuthBlockPolicy,
 ) -> CountdownOutcome {
     let deadline = tokio::time::Instant::now() + duration;
     loop {
+        // WI 0077: auth recovery became pending. A silence countdown is
+        // suspended; a blocked countdown for the root auth block is handed
+        // back so the block waits for recovery instead.
+        if kind == CountdownKind::StuckStep && auth.suspends_stuck() {
+            return CountdownOutcome::Recovered;
+        }
+        if kind == CountdownKind::AgentBlocked
+            && auth.changed_routing(problem.as_ref()) == Some(AuthBlockRouting::Recovery)
+        {
+            return CountdownOutcome::Superseded(problem.clone());
+        }
         tokio::select! {
             biased;
             result = &mut *wait_rx => {
@@ -677,7 +798,7 @@ async fn run_unattended_countdown(
             }
             ev = stuck_rx.recv() => match ev {
                 Ok(StuckEvent::Reported(status)) => {
-                    if respond_to_report(status.as_ref(), true, false)
+                    if unattended_decision(status.as_ref(), auth)
                         == ReportedResponse::Countdown(kind)
                     {
                         // Same countdown, deadline kept; the new kind or
@@ -709,6 +830,7 @@ async fn run_unattended_countdown(
                     return CountdownOutcome::Expired;
                 }
             },
+            _ = auth.next_change(), if auth.observed() => {}
             _ = tokio::time::sleep_until(deadline) => return CountdownOutcome::Expired,
         }
     }

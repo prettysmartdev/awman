@@ -740,6 +740,7 @@ fn spawn_pty_bridged(
         io,
         pair,
         frontend.program_status_config(),
+        frontend.recovery_observer(),
         frontend.terminal_launch(),
     )?;
 
@@ -821,7 +822,12 @@ fn spawn_piped(
         }
     })?;
 
-    let bridge = io_bridge::bridge_piped(io, &mut child, frontend.program_status_config());
+    let bridge = io_bridge::bridge_piped(
+        io,
+        &mut child,
+        frontend.program_status_config(),
+        frontend.recovery_observer(),
+    );
     // The prompt travels in argv; drop the injector so the writer task
     // closes the child's stdin once the frontend's own sender is gone.
     drop(bridge.stdin_injector);

@@ -411,3 +411,108 @@ async fn sealing_bridge_input_keeps_the_output_drain_live() {
     hub.finish_automation(bridge.handle.id(), 29).unwrap();
     assert_eq!(sub.next().await, Some(TerminalFrame::Exit { code: 29 }));
 }
+
+#[tokio::test]
+async fn recovery_projection_is_retained_for_reconnect_and_cannot_be_a_client_command() {
+    use awman::data::auth_recovery::*;
+    use awman::data::ids::ExecutionId;
+    use awman::data::terminal::TerminalClientFrame;
+    use awman::engine::terminal_hub::{input_channel, TerminalInput};
+    let sandbox = crate::support::sandbox("engine::terminal::recovery_projection_is_retained_for_reconnect_and_cannot_be_a_client_command");
+    let hub = Arc::new(TerminalHub::new(TerminalHubConfig::default()));
+    let (stdin, mut writes) = input_channel();
+    let terminal = hub.register(
+        TerminalRegistration {
+            automation: None,
+            owner: TerminalOwnerInfo {
+                owner: TerminalOwner::Tab(TabId::new()),
+                feature: FeatureName::Engine,
+                source: None,
+                attempt: 1,
+                allow_remote_input: false,
+            },
+            agent: "fixture".into(),
+            model: None,
+            cols: 80,
+            rows: 24,
+        },
+        TerminalInput {
+            stdin,
+            resize: None,
+        },
+    );
+    let mut original = hub.subscribe(terminal.id()).unwrap();
+    original.next().await.unwrap();
+    let mut snapshot = AuthRecoverySnapshot::new(
+        RecoveryEpisodeId {
+            episode_id: uuid::Uuid::new_v4(),
+            execution_id: ExecutionId::new(),
+            stream_generation: 1,
+            authority_id: CredentialAuthorityId(uuid::Uuid::new_v4()),
+            workflow_step: None,
+        },
+        3,
+        AuthRecoveryProgress {
+            state: AuthRecoveryState::AwaitingUserAuth,
+            attempt_count: 1,
+            reason: Some(AuthRecoveryReason::LoginNeeded),
+            next_action: AuthRecoveryNextAction::AuthenticateOnOwnerHost,
+            outcome: Some(AuthRecoveryOutcome::ManualAuthRequired),
+        },
+    )
+    .unwrap();
+    hub.update_auth_recovery(terminal.id(), snapshot.clone())
+        .unwrap();
+    let Some(TerminalFrame::AuthRecovery { snapshot: observed }) = original.next().await else {
+        panic!("live state")
+    };
+    assert_eq!(*observed, snapshot);
+    drop(original);
+    for _ in 0..3 {
+        let mut viewer = hub.subscribe(terminal.id()).unwrap();
+        assert!(matches!(
+            viewer.next().await,
+            Some(TerminalFrame::Snapshot { .. })
+        ));
+        let Some(TerminalFrame::AuthRecovery { snapshot: observed }) = viewer.next().await else {
+            panic!("retained state")
+        };
+        assert_eq!(*observed, snapshot);
+        let value =
+            serde_json::to_value(TerminalFrame::AuthRecovery { snapshot: observed }).unwrap();
+        assert!(serde_json::from_value::<TerminalClientFrame>(value.clone()).is_err());
+        let wire = awman::engine::worker::terminal_relay::wire_frame(TerminalFrame::AuthRecovery {
+            snapshot: Box::new(snapshot.clone()),
+        });
+        assert!(
+            wire.is_none(),
+            "WSP v1 carries recovery on lease events, never an unnegotiated frame"
+        );
+        let input = serde_json::json!({"terminal_id": terminal.id().as_str(), "type":"auth_recovery", "snapshot": value["snapshot"]});
+        assert!(awman_wsp::terminal::LeaseTerminalFrame::decode_input(&input.to_string()).is_err());
+    }
+    assert!(writes.try_recv().is_err());
+    snapshot
+        .advance(AuthRecoveryProgress {
+            state: AuthRecoveryState::Cancelled,
+            attempt_count: 1,
+            reason: Some(AuthRecoveryReason::ExecutionExited),
+            next_action: AuthRecoveryNextAction::None,
+            outcome: None,
+        })
+        .unwrap();
+    hub.update_auth_recovery(terminal.id(), snapshot.clone())
+        .unwrap();
+    terminal.exit(1);
+    let mut viewer = hub.subscribe(terminal.id()).unwrap();
+    viewer.next().await.unwrap();
+    assert!(
+        matches!(viewer.next().await, Some(TerminalFrame::AuthRecovery { snapshot: observed }) if *observed == snapshot)
+    );
+    assert!(matches!(
+        viewer.next().await,
+        Some(TerminalFrame::Exit { code: 1 })
+    ));
+    assert!(viewer.next().await.is_none());
+    sandbox.finish();
+}

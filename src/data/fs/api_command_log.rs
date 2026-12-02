@@ -272,6 +272,42 @@ pub struct CommandLogWriter {
 }
 
 impl CommandLogWriter {
+    /// An auth episode is a durable replay barrier, even if the scheduler had
+    /// not yet consumed the debounced report. A normal terminal completion
+    /// outranks this barrier; an interrupted command requires an owner rerun.
+    pub fn had_auth_episode(
+        paths: &ApiPaths,
+        command: &crate::data::fs::api_db::CommandRecord,
+    ) -> Result<bool, DataError> {
+        use std::io::BufRead;
+        let path = paths.command_events_log_path(&command.session_id, &command.id);
+        let file = match std::fs::File::open(&path) {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(DataError::io(&path, e)),
+        };
+        for line in std::io::BufReader::new(file).lines() {
+            let line = line.map_err(|e| DataError::io(&path, e))?;
+            if line.trim().is_empty() {
+                continue;
+            }
+            let event: ExecutionEvent = serde_json::from_str(&line).map_err(|_| {
+                DataError::Other(
+                    "interrupted command log is incomplete; refusing automatic replay".into(),
+                )
+            })?;
+            if event.attempt == command.attempt
+                && matches!(
+                    event.payload,
+                    crate::data::execution_event::EventPayload::AuthRecovery { .. }
+                )
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// Terminal pair for commands that never had an owning worker. Reconciliation
     /// may call this again after a restart; completed attempts are left alone.
     /// The caller must ensure no worker is concurrently writing these logs.

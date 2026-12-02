@@ -423,6 +423,7 @@ Any setup or teardown step can include an optional `on_failure` block that autom
 2. If the step has an `on_failure` block, awman launches a container with the configured agent and model
 3. The agent runs the remediation prompt and has full access to the same workdir as the failed step
 4. After the agent completes (regardless of success), the original step is retried
+   - A step whose agent failed because its login was rejected is not remediated or retried; it keeps its authentication failure. See [When a step's agent login is rejected](#when-a-steps-agent-login-is-rejected).
    - Under `--yolo` (and `--dynamic`, which implies it), a remediation agent that goes quiet gets the same 60-second yolo countdown as any other agent in the workflow. When the countdown expires, the agent is stopped and the step is retried. Esc, Ctrl-W, or fresh output from the agent cancels the countdown and leaves the agent running.
 5. If the retry succeeds, the workflow continues; if the retry still fails and `max_attempts` is exhausted, the step is marked failed and the phase continues (or stops, if the step sets `abort_on_failure`)
 
@@ -1443,6 +1444,18 @@ Agents that report status can say `working`, `done`, `idle`, `blocked`, or `erro
 `blocked` and `error` do not skip a step. An attended run opens the control board or leaves the agent available for repair. In an unattended run, `blocked` fails after a 60-second countdown if it stays unresolved. A step that exits while still reporting `blocked` or `error` fails even with exit code 0. Each agent in a parallel group has its own status.
 
 If an agent stays at `working` but hangs, silence detection cannot tell that it is stuck; the TUI may show `working · silent …` as a hint. Agents without status reports use the silence rule below.
+
+## When a step's agent login is rejected
+
+If the agent running a step reports that its login was rejected, awman treats it as an authentication block rather than an ordinary failure or silence. The recovery rules in [When an agent's login is rejected](03-agent-sessions.md#when-an-agents-login-is-rejected) apply, with these workflow-specific guarantees:
+
+- **The step is never replayed.** awman does not restart the step's agent, rerun the step, resume its native conversation or send its prompt again, whether the run is attended, `--headless`, `--yolo`, a squad, API or worker run. A step that really ends with an authentication error is failed with that outcome; `on_failure` remediation and dynamic-workflow repair do not replace or rerun it.
+- **Completed steps are kept.** Steps that already finished stay finished and are not rerun. The workflow state file records the step as it was, so resuming later does not repeat earlier work.
+- **Only that step waits.** While awman is checking the credential or waiting for your login, that step's stuck countdown, `blocked` countdown and yolo auto-advance are held. Independent steps in a [parallel group](#parallel-workflows) keep running and finishing, and each keeps its own status.
+- **You can still cancel.** Cancelling the workflow, a deadline, or a lost lease ends the step with its real cause, not as an auth failure.
+- **Releasing the hold.** If recovery cannot proceed (unsupported credential, attempts used up, failure), the step goes back to the ordinary stuck and blocked rules for that agent. That never reruns the step.
+- **Continuing.** After you log in, continue in the same step's agent. awman does not type a continuation prompt for you in this release, so nothing resumes by itself.
+- **Daemon restarts.** If the daemon restarts while a step has an unresolved authentication block, awman finalizes that interrupted step without replaying it, and an unattended resume of the workflow will not start it again by default. After you authenticate, rerun the workflow yourself and choose to resume from the step.
 
 ## Auto-advance when stuck (yolo mode)
 

@@ -448,6 +448,17 @@ select `interactive` or `headless` mode through their respective
 run can request a different mode; the default is `true`. Configuration
 accepts the pull-worker interaction setting, but no pull worker runs currently.
 
+Automatic auth recovery uses a default budget of **3 attempts per unchanged
+episode**. Duplicate reports, display changes, a clear followed by a new block,
+reconnects and new stream generations do not reset it; a credential change from
+outside awman's own refresh or an explicit owner-local user retry can start a
+fresh budget. Remote viewers and agents cannot reset it.
+`agents.auth.refresh.enabled=false` disables automatic auth recovery and refresh;
+this remains a process-bound setting. `agents.programStatus.enabled=false`
+disables status-driven recovery without silently re-enabling OSC parsing.
+`tui.programStatus.emit=false` only changes terminal presentation. These settings
+do not change the `ready --prepare-only` exclusion or add host-ping triggers.
+
 ## Projects
 
 **Revised after adversarial review.** Named-project `--plan` makes all repository, auxiliary Git,
@@ -784,11 +795,39 @@ overrides instead of loading an installed runtime.
 - **Timeouts** are config keys, not flags: `agents.automation.startupTimeout`
   (120s), `cancelTimeout` (10s) and `outputDrainTimeout` (5s, at most the cancel
   timeout), each 1s–1h, snapshotted at launch. `agents.stuckTimeout` stays advisory.
-- **Credential updates.** Each agent's credential has one refresh owner; awman
-  never starts a second refresher. Live replacement and restart-based rotation are
-  discoverable per agent through the capability declarations and are advertised
-  only when implemented and evidenced; currently neither is advertised and a
-  restart request is refused before the agent is stopped.
+- **Credential updates and live auth recovery.** Each agent's credential has one
+  refresh owner; awman never starts a second refresher. Recovery repairs the same
+  live task and never restarts, relaunches or replays it, including generic
+  unattended retry after a classified auth failure. A restart request is refused
+  before the agent is stopped. API keys and provider-owned refresh sources cannot
+  invoke awman's automatic OAuth rotation. A same-task continuation cannot take a
+  human input grant or launch a new agent. Recovery capabilities are **advertised
+  only with qualification evidence** for the actual provider/source/runtime route;
+  no native recovery is advertised as working by this specification, and missing
+  qualification does not impose an exact-version task launch restriction.
+- **Recovery status.** CLI, TUI, API/web, remote and worker views render one shared,
+  sanitized projection: `checking`, `credential_delivered`,
+  `continuation_delivered`, `awaiting_user_auth`, `automatic_exhausted`,
+  `unsupported`, `resumed`, `failed` or `cancelled`, with attempt count, reason and
+  next action. Delivery does not mean consumption or resumption. Only newer
+  correlated evidence that auth is unblocked and work resumed/completed permits
+  `resumed`; clearing a report or a successful host ping does not. Outcomes are
+  `resumed_automatically`, `manual_auth_required` and `resumed_after_user_auth`;
+  user-assisted recovery never becomes automatic success. Offline, rate-limit or
+  lock-contention failures and exhausted attempts alone do not imply login is
+  required. Raw reports, credentials, account identifiers, host paths, login URLs,
+  device codes and task text are absent from this projection. The complete state
+  meanings and L0 types/config, L1 mechanisms and L2 recovery/admission/workflow
+  policy ownership are in [Live auth recovery](../architecture/design.md#live-auth-recovery).
+  Frontends only render this policy; remote observation grants no new authority.
+- **Waiting for auth.** The affected task remains pending while recovery or user
+  login is pending; generic blocked/stuck countdowns are suspended, including for
+  unattended runs. Independent workflow siblings may continue. Permission and
+  question blocks keep their existing behavior. Explicit cancellation, overall
+  deadlines and worker lease expiry still apply. Auth recovery cannot mark a step
+  complete or replay an exited task; exhaustion retains low-cost observation
+  without repeated host pings.
+
 ### Named private agent settings and native resume
 
 `chat` and `exec prompt` accept `--settings-profile NAME` and `--agent-session ID`.

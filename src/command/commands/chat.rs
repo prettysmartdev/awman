@@ -651,6 +651,8 @@ impl Command for ChatCommand {
             if guarded && self.cancel.is_cancelled() {
                 return Err(CommandError::Aborted);
             }
+            let recovery_options = crate::command::automation::auth_recovery::owner::OwnerRecoveryOptions::resolve(
+                &session, &definition, &run_opts, &credentials, &resolved, &self.engines);
             let instance = match self.engines.runtime.build(resolved) {
                 Ok(i) => i,
                 Err(e) => {
@@ -661,6 +663,8 @@ impl Command for ChatCommand {
                     return Err(CommandError::from(e));
                 }
             };
+
+            let instance = crate::command::automation::auth_recovery::owner::with_owner_recovery(instance, recovery_options);
 
             if let Some(profile)=profile.as_mut() {
                 let redaction = instance.output_redaction();

@@ -1,3 +1,4 @@
+import type { AuthRecoverySnapshot } from '@/lib/client/authRecovery';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { DaemonClientDeps } from '@/lib/client/daemonClient';
 import { clearGrant, setGrant, takeAuthorizationEnd, type Grant } from '@/lib/client/grant';
@@ -39,7 +40,7 @@ async function setup(opts: { readOnly?: boolean } = {}) {
 describe('TerminalConnection', () => {
   it('opens a ticketed awman.terminal.v1 socket', async () => {
     const { hub, connection } = await setup();
-    expect(hub.last.url).toBe('ws://127.0.0.1:9877/v1/terminals/term_42');
+    expect(hub.last.url).toBe('ws://127.0.0.1:9877/v1/terminals/term_42?auth_recovery=true');
     expect(hub.last.protocols).toEqual(['awman.terminal.v1', `awman.ticket.${TICKET}`]);
     hub.last.open('awman.terminal.v1');
     expect(connection.state.get()).toBe('open');
@@ -280,4 +281,54 @@ describe('terminal automation v1 contract', () => {
       expect(connection.state.get()).not.toBe('open'); connection.close();
     }
   });
+});
+
+describe('Auth recovery observer state', () => {
+  const snapshot = fixture<{ recovery_example: AuthRecoverySnapshot }>('terminal-frames.json').recovery_example;
+  it('retains revisioned recovery state without sending control or continuation on reconnect', async () => {
+    const { hub, timers, connection } = await setup({ readOnly: true });
+    hub.last.open('awman.terminal.v1');
+    hub.last.receive(JSON.stringify({ type: 'auth_recovery', snapshot }));
+    expect(connection.authRecovery.get()).toEqual(snapshot);
+    const newer = { ...snapshot, revision: 2, state: 'cancelled', reason: 'execution_exited', next_action: 'none', outcome: undefined };
+    hub.last.receive(JSON.stringify({ type: 'auth_recovery', snapshot: newer }));
+    hub.last.receive(JSON.stringify({ type: 'auth_recovery', snapshot }));
+    expect(connection.authRecovery.get()?.revision).toBe(2);
+    expect(hub.last.sent).toEqual([]);
+    hub.last.serverClose(1006);
+    await timers.runAll();
+    hub.last.open('awman.terminal.v1');
+    hub.last.receive(JSON.stringify({ type: 'auth_recovery', snapshot: newer }));
+    expect(connection.authRecovery.get()?.reason).toBe('execution_exited');
+    expect(hub.last.sent).toEqual([]);
+    connection.close();
+  });
+});
+
+describe('Recovery protocol synchronization', () => {
+  it('retains recovery after the real automation and credential sync order, and ignores future codes', async () => {
+    const { hub, connection } = await setup(); hub.last.open('awman.terminal.v1');
+    const automation = fixture<{ server: TerminalFrame[] }>('terminal-frames.json');
+    const snapshot = fixture<{ recovery_example: AuthRecoverySnapshot }>('terminal-frames.json').recovery_example;
+    for (const frame of automation.server.filter(f => f.type === 'automation_state' || f.type === 'credential_update_state')) hub.last.receive(frame);
+    hub.last.receive({ type: 'auth_recovery', snapshot });
+    expect(connection.authRecovery.get()).toEqual(snapshot);
+    hub.last.receive({ type: 'auth_recovery', snapshot: { ...snapshot, revision: snapshot.revision + 1, reason: 'future_reason' } });
+    expect(connection.authRecovery.get()).toEqual(snapshot);
+    expect(connection.state.get()).toBe('open');
+    connection.close();
+  });
+});
+
+it('compares recovery revisions within the complete episode identity', async () => {
+  const { hub, connection } = await setup(); hub.last.open('awman.terminal.v1');
+  const first = fixture<{ recovery_example: AuthRecoverySnapshot }>('terminal-frames.json').recovery_example;
+  const next = { ...first, episode: { ...first.episode, stream_generation: first.episode.stream_generation + 1 } };
+  hub.last.receive({ type: 'auth_recovery', snapshot: first });
+  hub.last.receive({ type: 'auth_recovery', snapshot: next });
+  hub.last.receive({ type: 'auth_recovery', snapshot: { ...next, revision: next.revision + 1 } });
+  expect(connection.authRecovery.get()?.revision).toBe(next.revision + 1);
+  hub.last.receive({ type: 'auth_recovery', snapshot: first });
+  expect(connection.authRecovery.get()?.episode).toEqual(next.episode);
+  connection.close();
 });

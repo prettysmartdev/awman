@@ -343,6 +343,11 @@ command = ["pi", "-p"]
 
 Leave `[ping]` out unless you want the check.
 
+This `[ping]` is only the optional full-ready check run by `awman ready`. It is
+not used for live auth recovery when a running execution becomes blocked, and
+its configuration does not grant that execution a host credential refresh
+route.
+
 ---
 
 ## Using a custom agent

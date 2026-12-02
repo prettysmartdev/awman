@@ -753,7 +753,28 @@ impl LocalTaskEvaluator {
         // missing `env()` names do, so it does not design a step that will fail.
         let prompt = with_prerequisite_summary(prompt, &self.engines, &session, task);
 
-        let launcher = SquadAgentLauncher::new(launch_engine, Arc::clone(&self.engines.runtime));
+        let recovery_engines = self.engines.clone();
+        let launcher = SquadAgentLauncher::new(launch_engine, Arc::clone(&self.engines.runtime))
+            .with_recovery_owner(Arc::new(move |spec, resolved| {
+                let definition = crate::engine::agent::AgentRegistry::resolve_for_session(
+                    &spec.session,
+                    &spec.agent,
+                )?;
+                let options =
+                    crate::command::automation::auth_recovery::owner::OwnerRecoveryOptions::resolve(
+                        &spec.session,
+                        &definition,
+                        &spec.run_options,
+                        &spec.credentials,
+                        resolved,
+                        &recovery_engines,
+                    );
+                Ok(Box::new(move |instance| {
+                    crate::command::automation::auth_recovery::owner::with_owner_recovery(
+                        instance, options,
+                    )
+                }))
+            }));
         let resolved_credentials = self
             .engines
             .auth_engine

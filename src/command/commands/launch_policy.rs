@@ -340,10 +340,18 @@ impl<'a> LaunchPolicy<'a> {
         agent: &AgentName,
         run: &crate::engine::agent::AgentRunOptions,
     ) -> Vec<UserMessage> {
-        let Some(def) = first_party(agent.as_str()) else {
-            return Vec::new();
-        };
         let mut notes = Vec::new();
+        if run.launch_mode == crate::data::config::agents::LaunchMode::Acp {
+            notes.push(UserMessage {
+                level: MessageLevel::Info,
+                text:
+                    "Auth recovery: unsupported; ACP has no qualified authentication status signal"
+                        .into(),
+            });
+        }
+        let Some(def) = first_party(agent.as_str()) else {
+            return notes;
+        };
         if let Some(text) = &def.launch_note {
             notes.push(UserMessage {
                 level: MessageLevel::Info,

@@ -28,6 +28,7 @@ impl ProcessBinding {
         "agents.auth.refresh.enabled",
         "agents.auth.refresh.threshold",
         "agents.auth.refresh.tick",
+        "agents.auth.refresh.attemptBudget",
     ];
     pub fn from_config(config: &EffectiveConfig) -> Result<Self, DataError> {
         let runtime_kind = config
@@ -137,6 +138,13 @@ impl ProcessBinding {
                 "agents.auth.refresh.tick",
                 duration(self.auth_refresh.tick),
                 duration(requested.auth_refresh.tick),
+            );
+        }
+        if self.auth_refresh.attempt_budget != requested.auth_refresh.attempt_budget {
+            return difference(
+                "agents.auth.refresh.attemptBudget",
+                self.auth_refresh.attempt_budget.to_string(),
+                requested.auth_refresh.attempt_budget.to_string(),
             );
         }
         None

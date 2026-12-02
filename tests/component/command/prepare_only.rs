@@ -449,22 +449,41 @@ async fn prepare_only_never_registers_refresh_even_with_an_available_monitor() {
     drop(monitor);
 }
 
-/// Exercise the actual workflow factory at both authorized synchronous
-/// triggers. Agent execution is an owned fake Docker CLI, never a host agent.
+/// Exercise the actual workflow factory: the pre-step trigger keeps its
+/// sanctioned ping, and a step that exits on an authentication failure keeps
+/// its failed outcome — no post-exit refresh, relaunch or generic retry
+/// (WI 0077). Agent execution is an owned fake Docker CLI, never a host agent.
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread")]
-async fn workflow_pre_step_and_post_exit_recovery_keep_the_sanctioned_ping() {
+async fn workflow_pre_step_ping_and_an_exited_auth_failure_is_never_relaunched() {
+    auth_failure_replay_case(false).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn dynamic_leader_auth_failure_never_launches_a_repair_agent() {
+    auth_failure_replay_case(true).await;
+}
+
+#[cfg(target_os = "linux")]
+async fn auth_failure_replay_case(dynamic: bool) {
     use awman::command::dispatch::Dispatch;
     use awman::engine::{
         auth::credential::CredentialBinding,
         credential_refresh::{CredentialRefreshMonitor, MonitorConfig},
     };
     use std::time::Duration;
-    let s = support::sandbox(
-        "command::prepare_only::workflow_pre_step_and_post_exit_recovery_keep_the_sanctioned_ping",
-    );
+    let s = support::sandbox(if dynamic {
+        "command::prepare_only::dynamic_leader_auth_failure_never_launches_a_repair_agent"
+    } else {
+        "command::prepare_only::workflow_pre_step_ping_and_an_exited_auth_failure_is_never_relaunched"
+    });
     let repo = RepoBuilder::new(&s, "workflow-ping")
         .file("Dockerfile.dev", "FROM scratch\n")
+        .file(
+            "aspec/work-items/0077-test.md",
+            "# fixture\n\nDesign a fixture workflow.\n",
+        )
         .file(".awman/Dockerfile.claude", "FROM scratch\n")
         .file(
             "workflow.toml",
@@ -472,7 +491,7 @@ async fn workflow_pre_step_and_post_exit_recovery_keep_the_sanctioned_ping() {
         )
         .init();
     ConfigTree::new()
-        .global(json!({"runtime":{"kind":"docker"},"agents":{"auth":{"mode":"keychain","refresh":{"enabled":true}}}}))
+        .global(json!({"runtime":{"kind":"docker"},"agents":{"auth":{"mode":"keychain","refresh":{"enabled":true}}},"workItems":{"source":"local"},"workflows":{"dynamic":{"agentsToModels":{"claude":["model"]}}}}))
         .write(&s, Some(repo.path()));
     let source = s.home().join(".claude/.credentials.json");
     std::fs::create_dir_all(source.parent().unwrap()).unwrap();
@@ -498,7 +517,15 @@ async fn workflow_pre_step_and_post_exit_recovery_keep_the_sanctioned_ping() {
             "{{range .Config.Env}}{{println .}}{{end}}",
         ])
         .stdout("HOME=/home/awman\n");
-    docker.on(&["run"]).stderr("401 Unauthorized\n").exit(1);
+    docker
+        .on(&["run"])
+        .stdout(if dynamic {
+            ""
+        } else {
+            "\x1b]7501;state=blocked:kind=auth\x07"
+        })
+        .stderr("API Error: 401 Unauthorized\n")
+        .exit(1);
     let mut entries = s.env().clone();
     // General CLI isolation recognizes owned fakes beneath its private temp
     // root. Include bin as well as tmp without opting into a real daemon.
@@ -540,14 +567,18 @@ async fn workflow_pre_step_and_post_exit_recovery_keep_the_sanctioned_ping() {
         engines.overlay_engine.clone(),
         engines.runtime.clone(),
     ));
-    let args = vec![
+    let mut args = vec![
         "--headless".into(),
         "--auto".into(),
-        "--yolo=false".into(),
         "--agent".into(),
         "claude".into(),
-        repo.path().join("workflow.toml").display().to_string(),
     ];
+    if dynamic {
+        args.extend(["--dynamic".into(), "--work-item".into(), "77".into()]);
+    } else {
+        args.push("--yolo=false".into());
+        args.push(repo.path().join("workflow.toml").display().to_string());
+    }
     let bus = EventBus::new(1024);
     let mut events = bus.subscribe_log();
     let cancel = tokio_util::sync::CancellationToken::new();
@@ -558,32 +589,27 @@ async fn workflow_pre_step_and_post_exit_recovery_keep_the_sanctioned_ping() {
         engines,
     )
     .with_cancellation(cancel.clone());
-    // After the auth retry also fails, the API starts its ordinary failure
-    // countdown. Observe that boundary to prove the auth retry guard stopped
-    // another immediate recovery, then cancel instead of waiting for an
-    // unrelated automatic workflow retry.
-    let observe = async {
-        awman_test_support::wait::wait_for_async(
-            "ordinary failure countdown after the single auth recovery",
-            Duration::from_secs(8),
-            || {
-                std::future::ready({
-                    std::iter::from_fn(|| events.try_recv().ok()).any(|event| matches!(
-                    event.payload,
-                    awman::data::execution_event::EventPayload::StatusMessage { phase, message }
-                        if phase == "yolo_countdown" && message.contains("retrying after failure")
-                )).then_some(())
-                })
-            },
-        )
-        .await;
-        cancel.cancel();
-    };
-    // Keep the production command's large debug future off the test stack
-    // before combining it with the independent event observer.
+    // The step exits with the descriptor's auth signature. That only
+    // classifies the failure: the unattended run ends without a post-exit
+    // refresh, a relaunch or the generic failure retry.
+    // Keep the production command's large debug future off the test stack.
     let run = Box::pin(dispatch.run_command(&["exec", "workflow"]));
-    let (result, ()) = tokio::join!(tokio::time::timeout(Duration::from_secs(12), run), observe,);
-    let result = result.expect("workflow cancellation must finish inside the component deadline");
+    let result = tokio::time::timeout(Duration::from_secs(12), run)
+        .await
+        .expect("the failed workflow must finish inside the component deadline");
+    cancel.cancel();
+    let received: Vec<_> = std::iter::from_fn(|| events.try_recv().ok()).collect();
+    if !dynamic {
+        assert!(received.iter().any(|event| matches!(&event.payload, awman::data::execution_event::EventPayload::AuthRecovery { snapshot } if snapshot.episode.workflow_step.is_some())), "the production factory must attach and publish its recovery owner");
+    }
+    let retried = received.into_iter().any(|event| {
+        matches!(
+            event.payload,
+            awman::data::execution_event::EventPayload::StatusMessage { phase, message }
+                if phase == "yolo_countdown" && message.contains("retrying after failure")
+        )
+    });
+    assert!(!retried, "an auth failure never enters the generic retry");
     let runs: Vec<_> = docker
         .calls()
         .into_iter()
@@ -591,13 +617,13 @@ async fn workflow_pre_step_and_post_exit_recovery_keep_the_sanctioned_ping() {
         .collect();
     assert_eq!(
         runs.len(),
-        2,
-        "one initial run and one auth retry; result={result:?}"
+        1,
+        "one run and no auth relaunch; result={result:?}"
     );
     assert_eq!(
         ping.calls().len(),
-        3,
-        "pre-step, post-exit recovery, retry pre-step; result={result:?}"
+        if dynamic { 0 } else { 1 },
+        "no auth-driven post-exit ping; result={result:?}"
     );
     assert_eq!(monitor.live_lease_count(), 0);
     for call in ping.calls() {

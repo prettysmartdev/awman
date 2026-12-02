@@ -320,6 +320,17 @@ pub const CONFIG_KEYS: &[ConfigKey] = &[
         false,
         "Collect program status from agents.",
     ),
+    row(
+        "agents.auth.refresh.attemptBudget",
+        ValueKind::Int {
+            min: Some(1),
+            max: Some(u32::MAX as i64),
+        },
+        "3",
+        Repo,
+        false,
+        "Maximum automatic auth recovery attempts per execution and credential authority.",
+    ),
     // Snapshotted at launch (`live: false`): an active execution keeps the
     // budgets it started with. `1s..1h`; drain must not exceed cancel.
     row(

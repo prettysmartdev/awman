@@ -123,6 +123,7 @@ pub(super) fn bridge_pty(
     io: AgentIo,
     pair: portable_pty::PtyPair,
     config: ProgramStatusBridgeConfig,
+    recovery: Option<crate::engine::agent_runtime::execution::RecoveryObserver>,
     launch: Option<crate::engine::agent_runtime::execution::TerminalLaunch>,
 ) -> Result<(PtyMaster, SandboxBridge), EngineError> {
     let mut reader = pair
@@ -154,13 +155,17 @@ pub(super) fn bridge_pty(
     // so the VM is never backpressured by a dead frontend.
     let stdout_tx = io.stdout;
     let capture = Arc::clone(&output);
-    let mut status_stream = ProgramStatusStream::new(
+    let status_stream = ProgramStatusStream::new(
         program_status.clone(),
         ProgramStatusBridgeConfig {
             answer_queries: true,
             ..config
         },
     );
+    let mut status_stream = match &recovery {
+        Some(tap) => tap.install(status_stream),
+        None => status_stream,
+    };
     let query_stdin = io.stdin_tx.clone();
     std::thread::spawn(move || {
         use std::io::Read;
@@ -168,7 +173,11 @@ pub(super) fn bridge_pty(
         let mut sink_open = true;
         loop {
             match reader.read(&mut buf) {
-                Ok(0) | Err(_) => break,
+                Ok(0) => break,
+                Err(_) => {
+                    status_stream.disconnect();
+                    break;
+                }
                 Ok(n) => {
                     let bytes = status_stream.feed(&buf[..n], |reply| {
                         let _ = query_stdin.send(reply.to_vec());
@@ -252,20 +261,31 @@ pub(super) fn bridge_piped(
     io: AgentIo,
     child: &mut std::process::Child,
     config: ProgramStatusBridgeConfig,
+    recovery: Option<crate::engine::agent_runtime::execution::RecoveryObserver>,
 ) -> SandboxBridge {
     let output: Arc<Mutex<OutputCapture>> = Arc::default();
     let program_status = ProgramStatusTracker::shared();
+    program_status
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .set_reader_count(
+            usize::from(child.stdout.is_some()) + usize::from(child.stderr.is_some()),
+        );
 
     if let Some(child_stdout) = child.stdout.take() {
         let stdout_tx = io.stdout;
         let capture = Arc::clone(&output);
-        let mut status_stream = ProgramStatusStream::new(
+        let status_stream = ProgramStatusStream::new(
             program_status.clone(),
             ProgramStatusBridgeConfig {
                 answer_queries: false,
                 ..config
             },
         );
+        let mut status_stream = match &recovery {
+            Some(tap) => tap.install(status_stream),
+            None => status_stream,
+        };
         std::thread::spawn(move || {
             use std::io::Read;
             let mut reader = child_stdout;
@@ -273,7 +293,11 @@ pub(super) fn bridge_piped(
             let mut sink_open = true;
             loop {
                 match reader.read(&mut buf) {
-                    Ok(0) | Err(_) => break,
+                    Ok(0) => break,
+                    Err(_) => {
+                        status_stream.disconnect();
+                        break;
+                    }
                     Ok(n) => {
                         let bytes = status_stream.feed(&buf[..n], |_| {});
                         if let Ok(mut cap) = capture.lock() {
@@ -298,13 +322,17 @@ pub(super) fn bridge_piped(
     if let Some(child_stderr) = child.stderr.take() {
         let stderr_tx = io.stderr;
         let capture = Arc::clone(&output);
-        let mut status_stream = ProgramStatusStream::new(
+        let status_stream = ProgramStatusStream::new(
             program_status.clone(),
             ProgramStatusBridgeConfig {
                 answer_queries: false,
                 ..config
             },
         );
+        let mut status_stream = match &recovery {
+            Some(tap) => tap.install(status_stream),
+            None => status_stream,
+        };
         std::thread::spawn(move || {
             use std::io::Read;
             let mut reader = child_stderr;
@@ -312,7 +340,11 @@ pub(super) fn bridge_piped(
             let mut sink_open = true;
             loop {
                 match reader.read(&mut buf) {
-                    Ok(0) | Err(_) => break,
+                    Ok(0) => break,
+                    Err(_) => {
+                        status_stream.disconnect();
+                        break;
+                    }
                     Ok(n) => {
                         let bytes = status_stream.feed(&buf[..n], |_| {});
                         if let Ok(mut cap) = capture.lock() {

@@ -136,6 +136,113 @@ pub enum HostRefreshOutcome {
 
 const HOST_REFRESH_REMEDIATION: &str = "run `claude` on the host / check login";
 
+/// The credential-refresh bound on a sanctioned ping (security.md).
+const REFRESH_PING_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// A sanctioned ping's result, or proof that it was cancelled. A cancelled
+/// ping's child has already been killed and reaped when this is returned.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum PingRun {
+    Completed(LocalAgentPingResult),
+    Cancelled,
+}
+
+enum ChildRun {
+    Exited { success: bool, stdout: Vec<u8> },
+    TimedOut,
+    Cancelled,
+    NotFound,
+    CouldNotRun,
+}
+
+/// Spawn `command` (argv only, no stdin, stderr discarded) and wait for it
+/// under `timeout` and an optional cancellation token. On timeout or
+/// cancellation the child is killed AND reaped before this returns, so a
+/// caller holding a source lock never releases it with a host child still
+/// running. Stdout collection shares the same deadline: a grandchild holding
+/// the pipe cannot extend the bound.
+async fn run_reaped(
+    mut command: tokio::process::Command,
+    timeout: std::time::Duration,
+    cancel: Option<&tokio_util::sync::CancellationToken>,
+) -> ChildRun {
+    use std::process::Stdio;
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    #[cfg(unix)]
+    command.process_group(0);
+    let deadline = tokio::time::Instant::now() + timeout;
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return ChildRun::NotFound,
+        Err(_) => return ChildRun::CouldNotRun,
+    };
+    // Include descendants, even if the parent exits while a child holds stdout.
+    #[cfg(unix)]
+    struct PingGroup(nix::unistd::Pid);
+    #[cfg(unix)]
+    impl Drop for PingGroup {
+        fn drop(&mut self) {
+            let _ = nix::sys::signal::killpg(self.0, nix::sys::signal::Signal::SIGKILL);
+        }
+    }
+    #[cfg(unix)]
+    let group = PingGroup(nix::unistd::Pid::from_raw(child.id().unwrap() as i32));
+    let stdout = child.stdout.take();
+    // Bound retained output and avoid a detached reader on future drop.
+    let reader = async move {
+        use tokio::io::AsyncReadExt;
+        let mut reply = Vec::new();
+        if let Some(mut out) = stdout {
+            let mut chunk = [0; 4096];
+            loop {
+                match out.read(&mut chunk).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        let keep = n.min(8192_usize.saturating_sub(reply.len()));
+                        reply.extend_from_slice(&chunk[..keep]);
+                    }
+                }
+            }
+        }
+        reply
+    };
+    let cancelled = async {
+        match cancel {
+            Some(token) => token.cancelled().await,
+            None => std::future::pending::<()>().await,
+        }
+    };
+    let result = {
+        let completed = async {
+            let (status, stdout) = tokio::join!(child.wait(), reader);
+            match status {
+                Ok(status) => ChildRun::Exited {
+                    success: status.success(),
+                    stdout,
+                },
+                Err(_) => ChildRun::CouldNotRun,
+            }
+        };
+        tokio::select! {
+            biased;
+            _ = cancelled => ChildRun::Cancelled,
+            result = completed => result,
+            _ = tokio::time::sleep_until(deadline) => ChildRun::TimedOut,
+        }
+    };
+    #[cfg(unix)]
+    drop(group);
+    if !matches!(result, ChildRun::Exited { .. }) {
+        let _ = child.start_kill();
+        let _ = child.wait().await;
+    }
+    result
+}
+
 /// The one type permitted to execute an agent binary on the host.
 ///
 /// The environment and checkout exclusions travel with this named capability.
@@ -202,30 +309,42 @@ impl HostAgentPinger {
     /// relative lookup (INV-8, BLOCKING-2). Both `awman ready` and the
     /// credential refresh monitor reach the host through this method.
     pub async fn ping(&self, def: &ResolvedAgent) -> LocalAgentPingResult {
-        self.ping_with_timeout(def, std::time::Duration::from_secs(60))
-            .await
+        match self.run_ping(def, REFRESH_PING_TIMEOUT, None).await {
+            PingRun::Completed(result) => result,
+            // Unreachable without a token; never reported as authenticated.
+            PingRun::Cancelled => LocalAgentPingResult::CouldNotRun,
+        }
     }
 
-    async fn ping_with_timeout(
+    async fn run_ping(
         &self,
         def: &ResolvedAgent,
         timeout: std::time::Duration,
-    ) -> LocalAgentPingResult {
+        cancel: Option<&tokio_util::sync::CancellationToken>,
+    ) -> PingRun {
         let greeting = select_random_greeting();
         // A definition without a host ping spawns nothing; callers check
         // `def.ping_argv.is_none()` first and report the step `Skipped`.
         let Some((cmd, args)) = Self::ping_command(def, greeting) else {
-            return LocalAgentPingResult::CouldNotRun;
+            return PingRun::Completed(LocalAgentPingResult::CouldNotRun);
         };
 
+        let snapshot = self
+            .env
+            .clone()
+            .unwrap_or_else(crate::engine::host_cli::process_env);
         // Run in a fresh empty 0700 directory so the host agent inherits no
         // repository as its working directory. A dedicated TempDir is
         // required: a shared system temp directory is not empty or private.
+        let scratch_root = snapshot
+            .get("TMPDIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
         let Ok(scratch) = tempfile::Builder::new()
             .prefix("awman-ready-ping-")
-            .tempdir()
+            .tempdir_in(scratch_root)
         else {
-            return LocalAgentPingResult::CouldNotRun;
+            return PingRun::Completed(LocalAgentPingResult::CouldNotRun);
         };
         #[cfg(unix)]
         {
@@ -233,34 +352,48 @@ impl HostAgentPinger {
             if std::fs::set_permissions(scratch.path(), std::fs::Permissions::from_mode(0o700))
                 .is_err()
             {
-                return LocalAgentPingResult::CouldNotRun;
+                return PingRun::Completed(LocalAgentPingResult::CouldNotRun);
             }
         }
 
-        let snapshot = self
-            .env
-            .clone()
-            .unwrap_or_else(crate::engine::host_cli::process_env);
+        // TMPDIR can itself be checkout-controlled. Privacy/emptiness does
+        // not make a directory outside the checkout or its linked worktrees.
+        let Ok(excluded) =
+            super::installed_program::exclusions(snapshot.cwd(), &self.checkout_roots)
+        else {
+            return PingRun::Completed(LocalAgentPingResult::CouldNotRun);
+        };
+        let Ok(scratch_path) = scratch.path().canonicalize() else {
+            return PingRun::Completed(LocalAgentPingResult::CouldNotRun);
+        };
+        if excluded.iter().any(|root| scratch_path.starts_with(root)) {
+            return PingRun::Completed(LocalAgentPingResult::RefusedInsideCheckout);
+        }
         let program = if def.is_custom() {
             // Custom approval is separate from installed first-party selection.
             // The registry pins the approved canonical path.
             let Some(program) = def.approved_ping_program() else {
-                return LocalAgentPingResult::NotInstalled;
+                return PingRun::Completed(LocalAgentPingResult::NotInstalled);
             };
             program.to_path_buf()
         } else {
             use super::installed_program::{resolve, ResolveError};
+            let failed = |result| PingRun::Completed(result);
             match resolve(&snapshot, &cmd, &self.checkout_roots) {
                 Ok(program) => program,
-                Err(ResolveError::NotInstalled) => return LocalAgentPingResult::NotInstalled,
-                Err(ResolveError::InsideCheckout) => {
-                    return LocalAgentPingResult::RefusedInsideCheckout;
+                Err(ResolveError::NotInstalled) => {
+                    return failed(LocalAgentPingResult::NotInstalled);
                 }
-                Err(ResolveError::CouldNotValidate) => return LocalAgentPingResult::CouldNotRun,
+                Err(ResolveError::InsideCheckout) => {
+                    return failed(LocalAgentPingResult::RefusedInsideCheckout);
+                }
+                Err(ResolveError::CouldNotValidate) => {
+                    return failed(LocalAgentPingResult::CouldNotRun);
+                }
             }
         };
         let Ok(path) = super::installed_program::child_path(&snapshot, &self.checkout_roots) else {
-            return LocalAgentPingResult::CouldNotRun;
+            return PingRun::Completed(LocalAgentPingResult::CouldNotRun);
         };
         let mut command = tokio::process::Command::new(program);
         command
@@ -271,27 +404,111 @@ impl HostAgentPinger {
             .args(&args)
             .current_dir(scratch.path())
             .kill_on_drop(true);
-        match tokio::time::timeout(timeout, command.output()).await {
-            Err(_) => LocalAgentPingResult::TimedOut,
-            Ok(result) => match result {
-                Ok(output) if output.status.success() => {
-                    let response = String::from_utf8_lossy(&output.stdout)
-                        .lines()
-                        .next()
-                        .unwrap_or("")
-                        .to_string();
-                    LocalAgentPingResult::Ok {
-                        greeting: greeting.to_string(),
-                        response,
-                    }
-                }
-                Ok(_) => LocalAgentPingResult::Error,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    LocalAgentPingResult::NotInstalled
-                }
-                Err(_) => LocalAgentPingResult::CouldNotRun,
-            },
+        // The scratch directory outlives the child: `run_reaped` returns only
+        // after the child has exited or been killed and reaped.
+        match run_reaped(command, timeout, cancel).await {
+            ChildRun::Exited {
+                success: true,
+                stdout,
+            } => {
+                let response = String::from_utf8_lossy(&stdout)
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .to_string();
+                PingRun::Completed(LocalAgentPingResult::Ok {
+                    greeting: greeting.to_string(),
+                    response,
+                })
+            }
+            ChildRun::Exited { success: false, .. } => {
+                PingRun::Completed(LocalAgentPingResult::Error)
+            }
+            ChildRun::TimedOut => PingRun::Completed(LocalAgentPingResult::TimedOut),
+            ChildRun::NotFound => PingRun::Completed(LocalAgentPingResult::NotInstalled),
+            ChildRun::CouldNotRun => PingRun::Completed(LocalAgentPingResult::CouldNotRun),
+            ChildRun::Cancelled => PingRun::Cancelled,
         }
+    }
+
+    /// The home directory host pings run with. The rejection check uses it to
+    /// decide whether the bound source is the store a host agent itself
+    /// maintains (and could therefore repair). Never a credential path.
+    pub(crate) fn home_dir(&self) -> Option<std::path::PathBuf> {
+        self.env
+            .clone()
+            .unwrap_or_else(crate::engine::host_cli::process_env)
+            .home_dir()
+    }
+
+    /// A fixed native-store ping cannot safely honor credential/provider or
+    /// profile overrides inherited from the host. An owner proving the task's
+    /// auth mode does not prove the ping's separate environment uses it too.
+    pub(crate) fn uses_native_oauth_source(&self) -> bool {
+        let snapshot = self
+            .env
+            .clone()
+            .unwrap_or_else(crate::engine::host_cli::process_env);
+        let uses_native = snapshot.spawn_env().all(|(name, value)| {
+            let name = name.to_string_lossy();
+            let name = if cfg!(windows) {
+                name.to_ascii_uppercase()
+            } else {
+                name.into_owned()
+            };
+            value.is_empty()
+                || !(name.starts_with("ANTHROPIC_")
+                    || name.starts_with("CLAUDE_CODE_USE_")
+                    || matches!(
+                        name.as_str(),
+                        "CLAUDE_CODE_OAUTH_TOKEN" | "CLAUDE_CONFIG_DIR"
+                    ))
+        });
+        uses_native
+    }
+
+    /// Trigger (d) of `security.md`: the bounded host check for a current root
+    /// auth block on a live owned execution. It runs the SAME fixed ping as the
+    /// other triggers (hardcoded greeting, validated installed first-party
+    /// executable, argv only, private empty cwd, 60 s bound) and kills and
+    /// reaps the child on timeout or cancellation before returning.
+    ///
+    /// This method performs no credential read and decides nothing: the
+    /// caller (the refresh monitor) holds the source lock, establishes
+    /// eligibility (first-party OAuth, awman refresh owner, no-tools
+    /// qualification, backoff) and verifies the result by a post-read. A
+    /// custom definition is refused even if it declares `[ping]`.
+    pub(crate) async fn rejection_check(
+        &self,
+        spec: &RefreshableCredentialSpec,
+        cancel: &tokio_util::sync::CancellationToken,
+    ) -> PingRun {
+        let HostRefreshAction::ReadyCheckPing { agent } = (spec.host_refresh)();
+        if !crate::engine::agent::first_party::is_first_party(agent) {
+            return PingRun::Completed(LocalAgentPingResult::CouldNotRun);
+        }
+        let Ok(name) = crate::data::session::AgentName::new(agent) else {
+            return PingRun::Completed(LocalAgentPingResult::CouldNotRun);
+        };
+        let Ok(def) = crate::engine::agent::AgentRegistry::resolve(
+            &self
+                .env
+                .clone()
+                .unwrap_or_else(crate::engine::host_cli::process_env),
+            &name,
+            None,
+        ) else {
+            return PingRun::Completed(LocalAgentPingResult::CouldNotRun);
+        };
+        // Custom `[ping]` stays full-ready-only (trigger (a)).
+        if def.is_custom() {
+            return PingRun::Completed(LocalAgentPingResult::CouldNotRun);
+        }
+        if cancel.is_cancelled() {
+            return PingRun::Cancelled;
+        }
+        self.run_ping(&def, REFRESH_PING_TIMEOUT, Some(cancel))
+            .await
     }
 
     /// Run a descriptor's host refresh action and verify that its

@@ -308,6 +308,15 @@ struct RecordedFrontend {
     recorder: ForegroundRecorder,
 }
 impl crate::data::message::UserMessageSink for RecordedFrontend {
+    fn report_auth_recovery(
+        &mut self,
+        snapshot: &crate::data::auth_recovery::AuthRecoverySnapshot,
+    ) {
+        self.recorder.events.emit(EventPayload::AuthRecovery {
+            snapshot: Box::new(snapshot.clone()),
+        });
+        self.inner.report_auth_recovery(snapshot);
+    }
     fn write_message(&mut self, message: crate::data::message::UserMessage) {
         self.inner.write_message(message);
     }
@@ -316,6 +325,17 @@ impl crate::data::message::UserMessageSink for RecordedFrontend {
     }
 }
 impl crate::engine::agent_runtime::frontend::AgentFrontend for RecordedFrontend {
+    fn recovery_observer(
+        &self,
+    ) -> Option<crate::engine::agent_runtime::execution::RecoveryObserver> {
+        self.inner.recovery_observer()
+    }
+    fn recovery_execution_id(&self) -> Option<crate::data::ids::ExecutionId> {
+        self.inner.recovery_execution_id()
+    }
+    fn recovery_observation(&mut self, o: crate::data::automation_observation::Observation) {
+        self.inner.recovery_observation(o);
+    }
     fn terminal_launch(&self) -> Option<crate::engine::agent_runtime::execution::TerminalLaunch> {
         self.inner.terminal_launch()
     }

@@ -121,3 +121,20 @@ fn the_protocol_version_is_checked() {
         awman_test_support::fakes::FAKE_PROTOCOL.to_string()
     );
 }
+
+#[test]
+fn live_stdout_is_flushed_before_hold_and_is_not_repeated_after_release() {
+    let sandbox =
+        sandbox("fake_cli::live_stdout_is_flushed_before_hold_and_is_not_repeated_after_release");
+    let fake = sandbox.install_fake(fake_cli_exe(), "live");
+    fake.on(&[])
+        .stdout_before_hold("state while live\n")
+        .hold_until_released();
+    let mut child = sandbox.command("live").spawn();
+    fake.wait_until_held(Duration::from_secs(5));
+    child.wait_for_stdout("state while live", Duration::from_secs(5));
+    assert!(child.try_exit().is_none());
+    fake.release();
+    assert_eq!(child.wait(Duration::from_secs(5)), Exit::Code(0));
+    assert_eq!(child.stdout_so_far(), "state while live\n");
+}

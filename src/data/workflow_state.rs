@@ -146,6 +146,9 @@ pub struct WorkflowState {
     #[serde(default)]
     pub work_item_content_hash: Option<String>,
     pub step_states: HashMap<String, StepState>,
+    /// Open or terminal auth failures are never reset by unattended resume.
+    #[serde(default)]
+    pub auth_failed_steps: HashSet<String>,
     pub completed_steps: HashSet<String>,
     pub current_step_index: Option<usize>,
     pub started_at: DateTime<Utc>,
@@ -285,6 +288,7 @@ impl WorkflowState {
             work_item_source_id: None,
             work_item_content_hash: None,
             step_states,
+            auth_failed_steps: HashSet::new(),
             completed_steps: HashSet::new(),
             current_step_index: None,
             started_at: now,
@@ -507,6 +511,7 @@ impl WorkflowState {
         for name in &dropped {
             self.step_states.remove(name);
             self.completed_steps.remove(name);
+            self.auth_failed_steps.remove(name);
             self.step_attempts.remove(name);
             self.step_containers.remove(name);
         }

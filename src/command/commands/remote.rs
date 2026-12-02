@@ -701,7 +701,9 @@ async fn run_remote_exec(
                             text: program_status_line(state, kind, msg.as_deref()),
                         });
                     }
+                    EventPayload::AuthRecovery { snapshot } => self.sink.report_auth_recovery(&snapshot),
                     EventPayload::TerminalOpened { .. }
+
                     | EventPayload::TerminalClosed { .. }
                     | EventPayload::TerminalControl { .. }
                     | EventPayload::TerminalViewerDetached { .. }

@@ -12,6 +12,17 @@
 //! | `done`, `idle` | [`CountdownKind::AgentDone`] → kill + advance | lightweight step confirm | as yolo |
 //! | `blocked` | pause, "needs you" alert, no countdown | control board | [`CountdownKind::AgentBlocked`] → kill + fail |
 //! | `error` | keep running for repair | control board | keep running for repair |
+//! | root `blocked` (`auth`), recovery pending | wait for recovery | wait for recovery | wait for recovery |
+//!
+//! Live auth recovery (WI 0077, [`super::auth_recovery`]): while the execution
+//! owner's recovery or an evidenced user login is pending for a **root** auth
+//! block, [`ReportedResponse::AwaitAuthRecovery`] replaces the generic blocked
+//! row in every mode — no `AgentBlocked` countdown, no stuck countdown, no
+//! board or needs-you pause, and the step never advances. Once recovery is
+//! exhausted, unsupported, failed or cancelled the generic row applies again.
+//! Permission/question blocks always keep the generic row. Recovery never
+//! relaunches: a step that exits on an auth failure is classified and keeps
+//! its terminal outcome, and no automatic retry replays it.
 //!
 //! Interactive final steps are an exception to automatic completion: they
 //! open the WCB and remain alive until Finish. Final parallel groups hold each
@@ -21,7 +32,8 @@
 //! that exits after a problem report is finalised as Failed whatever its exit
 //! code ([`super::single_step`]'s
 //! `finalize_step`), so the ordinary failure paths (`on_failure`, the
-//! unattended one-retry `FailureRetry` countdown, the recovery board) apply.
+//! unattended one-retry `FailureRetry` countdown, the recovery board) apply —
+//! except that a classified auth failure is never automatically retried.
 //!
 //! [`respond_to_report`] is pure and shared with the squad launcher and the
 //! dynamic-workflow leader, so all three apply the same table.
@@ -33,6 +45,8 @@ use std::time::{Duration, Instant};
 
 use super::*;
 use crate::data::program_status::{EffectiveStatus, ProgramState};
+use crate::engine::workflow::auth_recovery::is_root_auth_block;
+pub use crate::engine::workflow::auth_recovery::AuthBlockRouting;
 
 /// What the engine does with one reported status.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -56,16 +70,28 @@ pub enum ReportedResponse {
     /// Yolo with a user, agent `blocked`: pause — no countdown, no advance —
     /// and alert the user that the agent needs them.
     NeedsYou,
+    /// A root auth block while the execution owner's recovery (or an
+    /// evidenced user login) is pending: generic blocked and stuck policy is
+    /// suspended, in every mode. The step keeps running and never advances
+    /// on recovery alone; cancellation and deadlines still apply.
+    AwaitAuthRecovery,
 }
 
 /// The state table above. `status == None` means the agent cleared every
 /// record. `yolo` is `--yolo`; `attended` is
 /// [`WorkflowFrontend::supports_interactive_recovery`] (a human can answer).
+/// `auth` is where a root auth block goes now
+/// ([`super::auth_recovery::AuthBlockPolicy::routing`]); it is ignored for
+/// every other report.
 pub fn respond_to_report(
     status: Option<&EffectiveStatus>,
     yolo: bool,
     attended: bool,
+    auth: AuthBlockRouting,
 ) -> ReportedResponse {
+    if auth == AuthBlockRouting::Recovery && is_root_auth_block(status) {
+        return ReportedResponse::AwaitAuthRecovery;
+    }
     let Some(status) = status else {
         return ReportedResponse::Resume;
     };
@@ -238,14 +264,193 @@ pub(super) enum AgentCountdownEnd<T> {
     Superseded(Option<EffectiveStatus>),
 }
 
+/// How an auth-recovery wait ([`WorkflowEngine::drive_auth_recovery_wait`])
+/// ended. Recovery alone never completes or advances the step.
+pub(super) enum AuthWaitEnd<T> {
+    /// The container exited; its wait result, untouched. The exit keeps its
+    /// own terminal outcome.
+    Exited(T),
+    /// An external cancel arrived; the caller's own select stops the step.
+    Cancelled,
+    /// The user pressed Ctrl-W.
+    ShowControlBoard,
+    /// A report other than the root auth block arrived.
+    Superseded(Option<EffectiveStatus>),
+    /// Recovery is no longer pending (exhausted, unsupported, failed or
+    /// cancelled) while the root auth block stands: generic policy applies.
+    Released,
+}
+
 impl WorkflowEngine {
-    /// The response this engine gives to `status`.
-    pub(super) fn reported_response(&self, status: Option<&EffectiveStatus>) -> ReportedResponse {
+    /// The response this engine gives to `status` from `step_name`'s agent.
+    /// A root auth block is routed by the slot's recovery policy; the routing
+    /// applied is remembered so a later change can re-evaluate it.
+    pub(super) fn reported_response(
+        &mut self,
+        step_name: &str,
+        status: Option<&EffectiveStatus>,
+    ) -> ReportedResponse {
+        let auth = match self
+            .active_steps
+            .iter_mut()
+            .find(|s| s.step_name == step_name)
+        {
+            Some(slot) => {
+                let routing = slot.auth.routing(status);
+                if is_root_auth_block(status) {
+                    slot.auth.mark_applied(routing);
+                }
+                routing
+            }
+            None => AuthBlockRouting::Generic,
+        };
         respond_to_report(
             status,
             self.yolo,
             !self.non_interactive && self.frontend.supports_interactive_recovery(),
+            auth,
         )
+    }
+
+    /// Whether `step_name`'s silence (stuck) countdowns are suspended because
+    /// auth recovery or an evidenced user login is pending.
+    pub(super) fn auth_suspends_stuck(&mut self, step_name: &str) -> bool {
+        self.active_steps
+            .iter_mut()
+            .find(|s| s.step_name == step_name)
+            .is_some_and(|s| s.auth.suspends_stuck())
+    }
+
+    /// When the routing of `step_name`'s current root auth block changed since
+    /// it was last applied, that report (for re-evaluation) and its new
+    /// routing.
+    pub(super) fn auth_routing_changed(
+        &mut self,
+        step_name: &str,
+    ) -> Option<(Option<EffectiveStatus>, AuthBlockRouting)> {
+        let slot = self
+            .active_steps
+            .iter_mut()
+            .find(|s| s.step_name == step_name)?;
+        let last = slot.last_report.clone();
+        let routing = slot.auth.changed_routing(last.as_ref())?;
+        Some((last, routing))
+    }
+
+    /// Classify `step_name`'s failed exit (WI 0077). Evidence: its final root
+    /// auth report, a recovery episode still unresolved at exit, or the agent
+    /// descriptor's output signature on a real non-zero exit. A classified
+    /// step keeps its terminal outcome and is never retried or relaunched
+    /// automatically. Returns whether it was classified.
+    pub(super) fn classify_step_auth_failure(&mut self, step_name: &str, exit_code: i32) -> bool {
+        let factory = Arc::clone(&self.agent_factory);
+        let Some(slot) = self
+            .active_steps
+            .iter_mut()
+            .find(|s| s.step_name == step_name)
+        else {
+            return false;
+        };
+        let descriptor = exit_code != 0
+            && exit_code != -1
+            && factory.classify_auth_failure(
+                &slot.agent,
+                &slot
+                    .output_tail
+                    .as_ref()
+                    .map(|tail| tail.snapshot_text())
+                    .unwrap_or_default(),
+            );
+        let classified = super::auth_recovery::classify_terminal_auth_failure(
+            slot.reported_problem.as_ref(),
+            Some(&mut slot.auth),
+            descriptor,
+        );
+        if classified {
+            self.auth_failed_steps.insert(step_name.to_string());
+            self.state.auth_failed_steps.insert(step_name.to_string());
+            self.msg_warning(format!(
+                "Step '{step_name}' ended on an authentication failure. It keeps its failed \
+                 outcome; awman never retries or relaunches it automatically"
+            ));
+        } else {
+            self.auth_failed_steps.remove(step_name);
+            self.state.auth_failed_steps.remove(step_name);
+        }
+        classified
+    }
+
+    /// Whether `step_name`'s latest failure is a classified auth failure.
+    pub(super) fn is_auth_failure(&self, step_name: &str) -> bool {
+        self.auth_failed_steps.contains(step_name)
+    }
+
+    /// Wait while auth recovery (or an evidenced user login) is pending for
+    /// `step_name`'s root auth block. Generic blocked and stuck countdowns do
+    /// not run; silence is ignored. Ends on exit, cancel, Ctrl-W, a different
+    /// report, or recovery no longer pending.
+    pub(super) async fn drive_auth_recovery_wait<T>(
+        &mut self,
+        step_name: &str,
+        wait_rx: &mut tokio::sync::oneshot::Receiver<T>,
+        stuck_rx: &mut Option<tokio::sync::broadcast::Receiver<StuckEvent>>,
+    ) -> Result<AuthWaitEnd<T>, EngineError> {
+        use tokio::sync::broadcast::error::TryRecvError;
+        loop {
+            if self.cancel_requested() {
+                return Ok(AuthWaitEnd::Cancelled);
+            }
+            if let Some(rx) = stuck_rx.as_mut() {
+                loop {
+                    match rx.try_recv() {
+                        Ok(event) => {
+                            if let Some(end) = self.auth_wait_event(step_name, event) {
+                                return Ok(end);
+                            }
+                        }
+                        Err(TryRecvError::Lagged(_)) => continue,
+                        Err(TryRecvError::Empty) | Err(TryRecvError::Closed) => break,
+                    }
+                }
+            }
+            if let Some((_, AuthBlockRouting::Generic)) = self.auth_routing_changed(step_name) {
+                return Ok(AuthWaitEnd::Released);
+            }
+            tokio::select! {
+                biased;
+                result = &mut *wait_rx => {
+                    let result = result.map_err(|_| {
+                        EngineError::Other("step wait task dropped unexpectedly".into())
+                    })?;
+                    return Ok(AuthWaitEnd::Exited(result));
+                }
+                Some(event) = Self::recv_stuck(stuck_rx) => {
+                    if let Some(end) = self.auth_wait_event(step_name, event) {
+                        return Ok(end);
+                    }
+                }
+                Some(req) = Self::recv_engine(&mut self.engine_rx) => {
+                    if let EngineRequest::OpenControlBoard { .. } = req {
+                        return Ok(AuthWaitEnd::ShowControlBoard);
+                    }
+                    // StepStuck / StepUnstuck: silence policy is suspended.
+                }
+                _ = tokio::time::sleep(Duration::from_millis(100)) => {}
+            }
+        }
+    }
+
+    fn auth_wait_event<T>(&mut self, step_name: &str, event: StuckEvent) -> Option<AuthWaitEnd<T>> {
+        match event {
+            StuckEvent::Reported(status) if is_root_auth_block(status.as_ref()) => {
+                // Same block (a new message or a duplicate): display only.
+                self.note_if_changed(step_name, status);
+                None
+            }
+            StuckEvent::Reported(status) => Some(AuthWaitEnd::Superseded(status)),
+            // Silence is suspended; a startup-grace kill surfaces as the exit.
+            StuckEvent::Stuck | StuckEvent::Unstuck | StuckEvent::StartupGraceExpired => None,
+        }
     }
 
     /// Record a report on the step's slot and tell the frontend. A problem is
@@ -263,6 +468,23 @@ impl WorkflowEngine {
         {
             slot.last_report = status.cloned();
             slot.reported_problem = status.filter(|s| s.state.is_problem()).cloned();
+            slot.auth.note_report(status);
+        }
+        let root_work = status.is_some_and(|s| {
+            s.id.is_none() && s.state == crate::data::program_status::ProgramState::Working
+        });
+        let changed = if super::auth_recovery::is_root_auth_block(status) {
+            self.state.auth_failed_steps.insert(step_name.to_string())
+        } else if root_work {
+            self.state.auth_failed_steps.remove(step_name)
+        } else {
+            false
+        };
+        if changed {
+            if let Err(error) = self.persist() {
+                tracing::error!(%error, "could not persist auth replay barrier");
+                self.cancel.cancel();
+            }
         }
         self.frontend.report_agent_status(step_name, status);
     }
@@ -336,6 +558,10 @@ impl WorkflowEngine {
                 }
                 self.msg_warning(text);
             }
+            ReportedResponse::AwaitAuthRecovery => self.msg_warning(format!(
+                "Step '{step_name}': agent reported {what}; waiting for authentication recovery. \
+                 Blocked and stuck countdowns are paused; the step stays pending"
+            )),
             ReportedResponse::ConfirmAdvance => {
                 self.msg_info(format!("Step '{step_name}': agent reported {what}"));
             }
@@ -425,7 +651,7 @@ impl WorkflowEngine {
             {
                 ReportedResponse::ConfirmAdvance
             } else {
-                self.reported_response(status.as_ref())
+                self.reported_response(step_name, status.as_ref())
             };
             if let Some(s) = &status {
                 self.narrate_report(step_name, s, response);
@@ -434,6 +660,37 @@ impl WorkflowEngine {
                 ReportedResponse::Resume
                 | ReportedResponse::AwaitRepair
                 | ReportedResponse::NeedsYou => return Ok(None),
+                ReportedResponse::AwaitAuthRecovery => {
+                    match self
+                        .drive_auth_recovery_wait(step_name, wait_rx, stuck_rx)
+                        .await?
+                    {
+                        AuthWaitEnd::Exited((exec_back, exit_result)) => {
+                            self.settle_reported_status(step_name, stuck_rx.as_mut());
+                            self.set_focused_execution(exec_back);
+                            return Ok(Some(InterruptibleStepResult::StepCompleted(
+                                self.finalize_step(step_name, exit_result)?,
+                            )));
+                        }
+                        // The step loop's own select observes the token.
+                        AuthWaitEnd::Cancelled => return Ok(None),
+                        AuthWaitEnd::ShowControlBoard => {
+                            let mid = self.handle_mid_step_control_board(
+                                step_name,
+                                cancel_handle,
+                                wait_rx,
+                            )?;
+                            return Ok(mid_step_result(mid));
+                        }
+                        AuthWaitEnd::Superseded(next) => status = next,
+                        AuthWaitEnd::Released => {
+                            self.msg_warning(format!(
+                                "Step '{step_name}': authentication recovery is no longer \
+                                 pending; the generic blocked policy applies"
+                            ));
+                        }
+                    }
+                }
                 ReportedResponse::ConfirmAdvance | ReportedResponse::ProblemBoard => {
                     let available =
                         self.reported_board_actions(step_name, status.as_ref(), response)?;
@@ -590,6 +847,15 @@ impl WorkflowEngine {
             if let Some(end) = self.drain_countdown_events(step_name, kind, stuck_rx) {
                 break end;
             }
+            // Recovery became pending for the root auth block this countdown
+            // is for: the countdown is suspended, the caller re-decides.
+            if kind == CountdownKind::AgentBlocked {
+                if let Some((last, AuthBlockRouting::Recovery)) =
+                    self.auth_routing_changed(step_name)
+                {
+                    break AgentCountdownEnd::Superseded(last);
+                }
+            }
             if output.as_mut().is_some_and(OutputWatch::produced_output) {
                 break AgentCountdownEnd::Resumed;
             }
@@ -702,7 +968,9 @@ impl WorkflowEngine {
     ) -> Option<AgentCountdownEnd<T>> {
         match event {
             StuckEvent::Reported(status) => {
-                if self.reported_response(status.as_ref()) == ReportedResponse::Countdown(kind) {
+                if self.reported_response(step_name, status.as_ref())
+                    == ReportedResponse::Countdown(kind)
+                {
                     self.note_if_changed(step_name, status);
                     None
                 } else {

@@ -1,4 +1,5 @@
 'use client';
+import { authRecoveryText } from '../lib/client/authRecovery';
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import type { DaemonClient } from '@/lib/client/daemonClient';
 import { TerminalConnection, type TerminalControl } from '@/lib/client/terminalSocket';
@@ -38,6 +39,7 @@ function ConnectedTerminal({ connection, title, focused, onMounted, working = fa
   // Frontend-socket state only gates input; the terminal connection survives it.
   const control = useMemo<TerminalControl>(() => inputBlocked ? { ...liveControl, inputAllowed: false } : liveControl, [liveControl, inputBlocked]);
   const state = useObservable(connection.state);
+  const recovery = useObservable(connection.authRecovery);
   const touch = useCoarsePointer();
   const [links, setLinks] = useState<DetectedLink[]>([]);
   const [error, setError] = useState('');
@@ -58,8 +60,9 @@ function ConnectedTerminal({ connection, title, focused, onMounted, working = fa
     ...windowActions,
   ];
   const silent = working && now - lastOutput >= 30_000;
-  const statusLines = (overlay || silent || error || showLinks) ? <>
+  const statusLines = (overlay || silent || error || showLinks || recovery) ? <>
     {overlay}
+    {recovery && <p className="terminal-line" role="status">{authRecoveryText(recovery)}</p>}
     {silent && <p className="terminal-line" role="status">Working silently · last output {Math.floor((now - lastOutput) / 1000)}s ago</p>}
     {error && <div className="terminal-line terminal-error" role="alert"><span>{error}</span><button type="button" className="secondary" onClick={() => setError('')}>Dismiss</button></div>}
     {showLinks && <section className="terminal-links" aria-label="Links detected"><header><h3>Links detected</h3><button type="button" className="secondary" onClick={() => setShowLinks(false)}>Close links</button></header>{!links.length && <p>No links detected.</p>}{links.filter(link => /^https?:\/\//i.test(link.url)).map((link, i) => <p key={i}><a href={link.url} target="_blank" rel="noopener noreferrer">{link.text}</a></p>)}</section>}

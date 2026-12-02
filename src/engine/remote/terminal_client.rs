@@ -199,7 +199,7 @@ pub(super) async fn connect_local_stream(
 /// without it is byte-identical to the pre-history client.
 fn terminal_uri(id: &TerminalId, options: &TerminalClientOptions) -> String {
     let mut uri = format!(
-        "ws://localhost/v1/terminals/{id}?read_only={}",
+        "ws://localhost/v1/terminals/{id}?auth_recovery=true&read_only={}",
         options.read_only
     );
     if options.history {

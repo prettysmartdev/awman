@@ -109,6 +109,8 @@ When you run `exec workflow --dynamic`, awman follows these steps:
 8. **Validate the workflow** — checks that `workflow.toml` is valid TOML, references only agents that exist in the project, and has all required fields; if validation fails, a repair agent is launched (see [Repair loop](#repair-loop))
 9. **Execute the workflow** — runs the generated workflow exactly as if you had written it yourself and passed it to `exec workflow --yolo --work-item 42`
 
+If the leader's or a step's agent login is rejected, the same [authentication-block rules](05-workflows.md#when-a-steps-agent-login-is-rejected) apply: the agent is not restarted and the work is not replayed, a leader that ended with an authentication error is not sent to the repair loop as if its file were invalid, and a waiting agent is not counted as stuck for the yolo countdown.
+
 The leader may write in the context directory and, for API runs on runtimes with host directory mounts, `/awman/output`. The checkout is mounted read-only when the runtime supports it. A guard compares HEAD and source-file contents before and after the leader runs, including already dirty and untracked files; a change aborts the dynamic run before the generated workflow executes.
 
 When a dynamic workflow runs through the API server, the leader and generated

@@ -769,6 +769,8 @@ impl Command for ExecPromptCommand {
             if guarded && self.cancel.is_cancelled() {
                 return Err(CommandError::Aborted);
             }
+            let recovery_options = crate::command::automation::auth_recovery::owner::OwnerRecoveryOptions::resolve(
+                &session, &definition, &run_opts, &credentials, &resolved, &self.engines);
             let instance = match self.engines.runtime.build(resolved) {
                 Ok(i) => i,
                 Err(e) => {
@@ -779,6 +781,8 @@ impl Command for ExecPromptCommand {
                     return Err(CommandError::from(e));
                 }
             };
+
+            let instance = crate::command::automation::auth_recovery::owner::with_owner_recovery(instance, recovery_options);
             if workspace_access.is_read_only() {
                 frontend.write_message(super::workspace_access::read_only_message(None));
                 frontend.report_workspace_access(workspace_access, None);

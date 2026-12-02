@@ -577,6 +577,23 @@ request cancellation. A worker must stop if a heartbeat requests cancellation
 or a lease request reports loss. Events can be retried; deduplicate by
 `(attempt, sequence)`. Store them once even when the worker resends a batch.
 
+An `auth_recovery` lease event may report the execution owner's sanitized
+recovery snapshot. Its `data.snapshot` contains `episode`, `revision`,
+`attempt_budget`, `state`, `attempt_count`, optional `reason`, `next_action`,
+and optional `outcome`. The possible states are `checking`,
+`credential_delivered`, `continuation_delivered`, `awaiting_user_auth`,
+`automatic_exhausted`, `unsupported`, `resumed`, `failed` and `cancelled`.
+Outcomes, when present, are `resumed_automatically`, `manual_auth_required` or
+`resumed_after_user_auth`. They describe the recovery episode, not the lease's
+command result. Credential or continuation delivery does not prove consumption
+or resumption, and no native recovery route is currently qualified to report a
+resumed outcome. The worker coordinates recovery at the execution owner using
+the authority bound to that execution; a work server or viewer cannot request
+credential refresh, authorize continuation or grant terminal input. Replayed
+or reconnected event delivery only restores status; it does not start recovery
+or reset its attempt budget. WSP v1 terminal WebSockets omit recovery frames,
+so this status is available through lease events, not the terminal relay.
+
 The optional terminal endpoint is a WebSocket using subprotocol
 `awman.terminal.v1`. The handshake uses bearer authorization, version, and
 epoch headers. Text frames are JSON objects with a `terminal_id` and tagged

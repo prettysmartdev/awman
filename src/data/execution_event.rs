@@ -395,6 +395,11 @@ impl std::fmt::Display for PhaseStatusKind {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", content = "data")]
 pub enum EventPayload {
+    /// Owner-issued sanitized status; receiving it never triggers recovery.
+    #[serde(alias = "auth_recovery")]
+    AuthRecovery {
+        snapshot: Box<crate::data::auth_recovery::AuthRecoverySnapshot>,
+    },
     #[serde(alias = "agent_credentials_changed")]
     AgentCredentialsChanged {
         request_id: uuid::Uuid,
@@ -618,6 +623,7 @@ impl EventPayload {
     pub fn sse_event_type(&self) -> &'static str {
         match self {
             EventPayload::AgentCredentialsChanged { .. } => "agent_credentials_changed",
+            EventPayload::AuthRecovery { .. } => "auth_recovery",
             EventPayload::AgentExecutionReplaced { .. } => "agent_execution_replaced",
             EventPayload::AgentState { .. } => "agent_state",
             EventPayload::AgentIdentity { .. } => "agent_identity",
@@ -716,6 +722,7 @@ impl EventPayload {
             // Status and terminal lifecycle are structured signals, not agent
             // output: `output.log` stays the agent's own lines (WI 0141).
             EventPayload::ProgramStatus { .. }
+            | EventPayload::AuthRecovery { .. }
             | EventPayload::TerminalOpened { .. }
             | EventPayload::TerminalClosed { .. }
             | EventPayload::TerminalControl { .. }

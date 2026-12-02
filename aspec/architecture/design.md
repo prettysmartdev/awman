@@ -25,6 +25,119 @@ Strict unidirectional dependencies between layers prevent cross-cutting concerns
 
 Users select agent binary versions through agent Dockerfiles and installation templates. Agent definitions, readiness checks and launch admission must never require an exact binary version or reject an upgrade for differing from a bundled default. The sole version distinction is OpenCode 1.x versus 2.x, whose breaking interfaces have separate adapters; those adapters check only the major inside the image. Other agents have no version admission policy. Bundled artifact choices are installation defaults, not compatibility requirements.
 
+## Live auth recovery
+
+Auth recovery belongs to the execution owner and repairs the already authorized
+task in place. The security contract in
+[`security.md`](./security.md#live-auth-block-recovery) governs observation,
+credential authority, the sole host ping and single-writer continuation. Recovery
+never restarts, relaunches or replays a task. Classified auth failures, including
+ones observed at process exit, never enter generic unattended retry. Dynamic
+leaders, generated steps, squad and final-step review follow the same rule.
+
+### Ownership and episode lifecycle
+
+| Layer | Responsibility |
+|---|---|
+| L0 data | Typed episode identity, revisioned sanitized states, reason codes, next action, attempt count, outcome classes and configuration; no credentials in the status model. |
+| L1 engine | Bound raw lifecycle observations, source locking and refresh/check mechanisms, credential delivery and consumption evidence, runtime/native reload and guarded transport primitives; no recovery or workflow policy. |
+| L2 command | Execution-owned recovery coordination, authority and eligibility decisions, attempt budget and method ordering, single-writer admission, cancellation, outcome classification and workflow no-replay policy. Engine mechanisms receive typed decisions; they do not choose policy. |
+| L3 frontends | Render the shared sanitized projection and forward already supported authorized user actions. CLI, TUI, API/web, remote and worker views do not implement a second recovery loop or gain credential/input privileges. |
+
+An episode binds an execution ID, stream generation, non-secret credential
+authority identity and, when applicable, workflow step/attempt identity. Current
+root auth observations reach the owner before display debounce; descendant or
+unbound observations never open episodes. Root clear, reset, disconnect or stream
+end cancels the episode and invalidates its binding, without claiming recovery.
+
+The owner tries the qualified methods for the pinned provider/source in order:
+reread the source, perform an authorized refresh/check when needed, deliver the
+usable credential, then use an evidenced in-process reload or same-task
+continuation if needed. A reload keeps the same agent process and conversation;
+terminating, re-executing or natively resuming the agent is a relaunch and is
+forbidden. Missing descriptors or host executables make that method
+unavailable without suppressing other qualified methods. Frozen environment
+delivery requires a native reload/helper route; otherwise it is unsupported.
+Credential acquisition, delivery, consumption and task resumption remain separate
+facts. File replacement is not consumption, and successful delivery is not
+resumption. The fixed continuation follows the security admission contract and
+is never retried after an uncertain write.
+
+The default budget is **3 attempts per unchanged episode**. Duplicate reports,
+display-text changes and transient errors do not reset it, and neither do a root
+clear followed by a new block, a reset, a reconnect or a new stream generation:
+the budget is keyed by execution and credential authority. Credential change from
+outside the episode (not awman's own refresh or delivery) or an explicit
+owner-local user retry can start a fresh budget; they cannot
+reset a consumed or uncertain continuation write for the same recovered episode.
+After exhaustion, retain low-cost observation without repeatedly launching host
+pings. Offline, rate-limit and lock-contention results have distinct reason codes
+and bounded backoff/rechecks; none alone proves that user login is needed.
+`agents.auth.refresh.enabled=false` disables automatic auth recovery and refresh.
+`agents.programStatus.enabled=false` disables status-driven recovery; no caller
+may re-enable OSC parsing to bypass it. The first remains process-bound under
+`ProcessBinding`; the status setting uses the execution's effective configuration.
+Disabling `tui.programStatus.emit` only disables host-terminal presentation.
+
+While recovery or evidenced user login is pending, suspend generic `AgentBlocked` and stuck
+countdowns for the affected execution, including unattended/yolo runs. Explicit
+cancellation, overall run deadlines and worker lease expiry still apply and keep
+their real cause. Permission/question blocks retain their own policy and cannot
+receive a recovery continuation. The affected workflow step stays pending with
+completed work intact and dependencies blocked; independent parallel siblings may
+continue. Recovery alone never completes a step or advances a workflow.
+`automatic_exhausted`, `unsupported`, `failed` and `cancelled` are not pending
+recovery: the generic blocked/stuck policy applies again, without any replay.
+
+### Sanitized status and outcomes
+
+All frontends share these states; they are not a mandatory linear sequence:
+
+| State | Meaning |
+|---|---|
+| `checking` | Validating the bound source or attempting an eligible recovery method. |
+| `credential_delivered` | Delivery through the authorized route succeeded; native consumption and resumption are not implied. |
+| `continuation_delivered` | The single admitted same-task continuation was delivered; resumption is not implied. |
+| `awaiting_user_auth` | Evidence shows user authentication is required; include a sanitized next action. |
+| `automatic_exhausted` | The episode's automatic attempt budget is spent; observation may continue without repeated host pings. |
+| `unsupported` | No qualified automatic route exists for this execution; include a specific reason. |
+| `resumed` | Newer correlated evidence in the same valid generation proves authentication is unblocked and work resumed or completed. |
+| `failed` | A recovery operation failed; include its sanitized reason, without converting uncertain delivery into success. |
+| `cancelled` | Recovery was cancelled or its binding invalidated; preserve the actual cause and execution outcome. |
+
+The projection carries only opaque non-secret correlation IDs, a monotonic
+revision, state, bounded attempt count, typed reason/next action and an optional
+outcome. It contains no credentials, account identifiers, host paths, login URLs
+or device codes, raw OSC/report text, prompts or transcripts. Reasons distinguish
+login-needed from offline, rate-limit, lock-contention, configuration, unsupported
+and uncertain-delivery conditions. A clear report, silence, process exit, file
+mtime, ping success or continuation write alone cannot produce `resumed`.
+
+Outcome classes describe the auth episode, not task success:
+
+- `resumed_automatically`: qualified resumption occurred without user auth.
+- `manual_auth_required`: evidence establishes that user authentication is needed;
+  this is not automatic recovery success.
+- `resumed_after_user_auth`: qualified resumption occurred after user auth; retain
+  that intervention in the outcome rather than relabeling it automatic.
+
+Pending, unsupported, failed, cancelled and exhausted states do not manufacture
+an outcome when its evidence is absent. In particular, exhaustion or a network
+failure alone cannot imply `manual_auth_required`.
+
+Recovery capabilities are **advertised only with qualification evidence** for the
+actual provider, auth source, runtime and input/reload route. Source inspection,
+fake-agent tests and OSC reports alone do not qualify native credential
+consumption or recovery. Until qualified, expose a specific unavailable reason;
+this contract does not advertise any native recovery route as working. Evidence
+requirements do not impose exact-version launch restrictions: users retain agent
+version ownership as defined above, and an unqualified recovery method does not
+refuse ordinary task launch. Qualification records observed provider versions
+and image identities as diagnostics; a method is never disabled or refused solely
+because the installed version differs from a qualified one (that only warns), and
+each recovery still requires its own runtime evidence before `resumed`. The
+OpenCode major distinction is unchanged.
+
 ## Four-Layer Architecture
 
 ```

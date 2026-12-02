@@ -1,3 +1,4 @@
+import { validateAuthRecovery, type AuthRecoverySnapshot } from './authRecovery';
 // awman.terminal.v1 over a ticketed WebSocket (design §2.7, §5.4, 0141).
 //
 // The terminal view never opens sockets; it renders what this connection
@@ -79,6 +80,9 @@ export class TerminalConnection {
   private readonly controlSubject: Subject<TerminalControl>;
   readonly control: Observable<TerminalControl>;
   private readonly snapshots = new Emitter<TerminalSnapshot>();
+  private readonly recoverySubject = new Subject<AuthRecoverySnapshot | null>(null);
+  readonly authRecovery: Observable<AuthRecoverySnapshot | null> = this.recoverySubject;
+  private readonly retiredRecovery = new Set<string>();
   private readonly automationSubject = new Subject<AutomationSnapshot | null>(null);
   readonly automation: Observable<AutomationSnapshot | null> = this.automationSubject;
   private readonly automationEvents = new Emitter<TerminalAutomationFrame>();
@@ -219,7 +223,7 @@ export class TerminalConnection {
     if (this.done) return;
     let socket: WebSocketLike;
     try {
-      socket = this.socketFactory(`${DAEMON_WS}/v1/terminals/${encodeURIComponent(this.terminalId)}${this.opts.readOnly ? '?read_only=true' : ''}`, ticketSubprotocols('terminal', ticket));
+      socket = this.socketFactory(`${DAEMON_WS}/v1/terminals/${encodeURIComponent(this.terminalId)}?auth_recovery=true${this.opts.readOnly ? '&read_only=true' : ''}`, ticketSubprotocols('terminal', ticket));
     } catch {
       return this.scheduleReconnect();
     }
@@ -267,6 +271,20 @@ export class TerminalConnection {
 
   private dispatch(frame: TerminalFrame): void {
     switch (frame.type) {
+      case 'auth_recovery': {
+        try { validateAuthRecovery(frame.snapshot); } catch { return; }
+        const current = this.recoverySubject.get();
+        const next = frame.snapshot;
+        const key = (s: AuthRecoverySnapshot) => [s.episode.execution_id, s.episode.stream_generation, s.episode.authority_id, s.episode.episode_id, s.episode.workflow_step?.step_index, s.episode.workflow_step?.step_attempt].join('/');
+        if (this.retiredRecovery.has(key(next))) return;
+        if (current && key(current) === key(next) && current.revision >= next.revision) return;
+        if (current && key(current) !== key(next)) {
+          this.retiredRecovery.add(key(current));
+          if (this.retiredRecovery.size > 64) { const oldest = this.retiredRecovery.values().next().value; if (oldest !== undefined) this.retiredRecovery.delete(oldest); }
+        }
+        this.recoverySubject.set(next);
+        return;
+      }
       case 'automation_state':
         if (this.automationSubject.get()?.execution_id !== frame.execution_id) this.invalidateExecution();
         this.automationSubject.set(frame);
@@ -306,6 +324,8 @@ export class TerminalConnection {
   }
 
   private invalidateExecution(): void {
+    this.recoverySubject.set(null);
+    this.retiredRecovery.clear();
     this.cancelResize();
     const waiter = this.controlWaiter;
     if (waiter) { this.clearTimer(waiter.timer); waiter.reject(new Error('Execution changed.')); this.controlWaiter = null; }

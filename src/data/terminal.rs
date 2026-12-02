@@ -126,6 +126,8 @@ pub struct TerminalOwnerInfo {
 /// The record `GET /v1/terminals` returns and the hub keeps.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TerminalRecord {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_recovery: Option<crate::data::auth_recovery::AuthRecoverySnapshot>,
     #[serde(default)]
     pub credential_updates: Option<crate::data::credential_update::EffectiveCredentialUpdates>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -220,6 +222,9 @@ pub enum TerminalFrame {
     },
     /// This viewer missed output; a `Snapshot` follows.
     Lagged,
+    AuthRecovery {
+        snapshot: Box<crate::data::auth_recovery::AuthRecoverySnapshot>,
+    },
     AutomationState {
         #[serde(flatten)]
         snapshot: Box<AutomationSnapshot>,

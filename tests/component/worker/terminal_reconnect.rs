@@ -16,6 +16,12 @@ use serde_json::json;
 use std::time::Duration;
 
 async fn running(id: &'static str) -> (Host, LeaseResource, TerminalHandle) {
+    running_output(id, "agent running\n").await
+}
+async fn running_output(
+    id: &'static str,
+    output: &'static str,
+) -> (Host, LeaseResource, TerminalHandle) {
     let host = Host::start(
         id,
         Options {
@@ -25,10 +31,14 @@ async fn running(id: &'static str) -> (Host, LeaseResource, TerminalHandle) {
         },
         |_| {},
         |docker| {
-            docker
-                .on(&["run"])
-                .stdout("agent running\n")
-                .hold_until_released();
+            if output.contains("7501") {
+                docker
+                    .on(&["run"])
+                    .stdout_before_hold(output)
+                    .hold_until_released();
+            } else {
+                docker.on(&["run"]).stdout(output).hold_until_released();
+            }
         },
     )
     .await;
@@ -271,4 +281,83 @@ async fn daemon_terminal_409_fences_and_discards_the_result() {
     terminal.exit(0);
     host.docker.release();
     host.finish(|_, _| {}).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn auth_recovery_runs_at_worker_and_reconnect_only_republishes_state() {
+    let (host, lease, terminal) = running_output(
+        "worker::terminal_reconnect::auth_recovery_runs_at_worker_and_reconnect_only_republishes_state",
+        "\x1b]7501;state=blocked:kind=auth\x07\n",
+    ).await;
+    let snapshot = awman_test_support::wait::wait_for_async_with(
+        "worker recovery projection",
+        Duration::from_secs(5),
+        || async {
+            host.wsp
+                .server()
+                .events_for(&lease.server_lease_id)
+                .into_iter()
+                .find_map(|event| {
+                    let payload = &event["payload"];
+                    (payload["type"] == "auth_recovery"
+                        && payload["data"]["snapshot"]["state"] == "unsupported")
+                        .then(|| payload["data"]["snapshot"].clone())
+                })
+        },
+        || {
+            let events: Vec<_> = host.wsp.server().events_for(&lease.server_lease_id).into_iter().map(|e| (
+                e["payload"]["type"].clone(), e["payload"]["data"]["snapshot"]["state"].clone(), e["payload"]["data"]["snapshot"]["reason"].clone())).collect();
+            let terminals: Vec<_> = host.api().api.runtime.core().terminal_hub().list(None).into_iter().map(|t| (t.state, t.auth_recovery.map(|r| r.progress))).collect();
+            let calls: Vec<_> = host.docker.calls().into_iter().map(|c| (c.argv.into_iter().take(4).collect::<Vec<_>>(), c.held)).collect();
+            format!("event states: {events:?}; terminal states: {terminals:?}; runtime calls: {calls:?}")
+        },
+    )
+    .await;
+    let state: awman::data::auth_recovery::AuthRecoverySnapshot =
+        serde_json::from_value(snapshot.clone()).unwrap();
+    assert_eq!(
+        state.progress.state,
+        awman::data::auth_recovery::AuthRecoveryState::Unsupported
+    );
+    // WSP v1 has no recovery-frame negotiation. The real owner event above
+    // is retained on the lease event stream; terminal reconnect must not send
+    // an unknown frame or run recovery again.
+    assert!(!host
+        .wsp
+        .server()
+        .terminal_frames(&lease.server_lease_id)
+        .iter()
+        .any(|frame| serde_json::to_value(&frame.frame).unwrap()["type"] == "auth_recovery"));
+    let launches = host
+        .docker
+        .calls()
+        .iter()
+        .filter(|call| call.argv.first().is_some_and(|arg| arg == "run"))
+        .count();
+    host.wsp
+        .server()
+        .drop_terminal(&lease.server_lease_id)
+        .unwrap();
+    reconnected(&host, &lease).await;
+    assert!(host
+        .wsp
+        .server()
+        .events_for(&lease.server_lease_id)
+        .iter()
+        .any(|event| event["payload"]["data"]["snapshot"] == snapshot));
+    assert!(!host
+        .wsp
+        .server()
+        .terminal_frames(&lease.server_lease_id)
+        .iter()
+        .any(|frame| serde_json::to_value(&frame.frame).unwrap()["type"] == "auth_recovery"));
+    assert_eq!(
+        host.docker
+            .calls()
+            .iter()
+            .filter(|call| call.argv.first().is_some_and(|arg| arg == "run"))
+            .count(),
+        launches
+    );
+    finish(host, lease, terminal).await;
 }

@@ -278,6 +278,7 @@ async fn retry_connections(
 /// Map a hub frame to its wire form.
 pub fn wire_frame(frame: TerminalFrame) -> Option<WireFrame> {
     Some(match frame {
+        TerminalFrame::AuthRecovery { .. } => return None,
         TerminalFrame::Error { code, error } => WireFrame::Error { code, error },
         TerminalFrame::Snapshot {
             has_output,

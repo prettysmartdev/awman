@@ -9,6 +9,7 @@
 
 pub mod lease;
 pub mod monitor;
+pub mod rejection;
 
 pub use lease::{CredentialLease, LeaseGeneration, LeaseRegistry, LeaseSnapshot};
 pub use monitor::{CredentialRefreshMonitor, MonitorConfig, RefreshOutcome, RefreshStatus};
