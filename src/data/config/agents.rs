@@ -173,6 +173,9 @@ pub struct AuthRefreshConfig {
     pub threshold: Option<DurationStr>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tick: Option<DurationStr>,
+    /// Maximum automatic attempts for an execution/authority budget (default 3).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt_budget: Option<u32>,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -222,6 +225,11 @@ impl AgentsConfig {
             validate_agent_flag_values(&format!("agents.flags.{agent}"), values)?;
         }
         let refresh = self.auth.as_ref().and_then(|a| a.refresh.as_ref());
+        if refresh.and_then(|r| r.attempt_budget) == Some(0) {
+            return Err(DataError::Other(
+                "agents.auth.refresh.attemptBudget must be greater than zero".into(),
+            ));
+        }
         for (name, value) in [
             ("threshold", refresh.and_then(|r| r.threshold.as_ref())),
             ("tick", refresh.and_then(|r| r.tick.as_ref())),

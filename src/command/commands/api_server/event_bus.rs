@@ -364,7 +364,9 @@ impl EventBusSender {
             let saved = log.append(&event).and_then(|()| {
                 if matches!(
                     event.payload,
-                    EventPayload::CommandStatus { .. } | EventPayload::Done
+                    EventPayload::CommandStatus { .. }
+                        | EventPayload::Done
+                        | EventPayload::AuthRecovery { .. }
                 ) {
                     log.flush()
                 } else {

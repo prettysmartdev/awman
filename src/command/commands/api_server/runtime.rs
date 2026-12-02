@@ -422,6 +422,8 @@ impl WorkerServices {
         // is unequivocally stale — the worker that owned it died with the
         // previous server process. Use a zero-second threshold so we recover all
         // of them immediately rather than leaving recently-started ones stuck.
+        let auth_ended = super::queue_worker::recover_auth_episodes(&store, &paths)
+            .map_err(CommandError::Data)?;
         let recovered = match store.recover_stale_commands(0) {
             Ok(recovered) => {
                 if !recovered.is_empty() {
@@ -449,6 +451,7 @@ impl WorkerServices {
             .iter()
             .map(|id| id.as_str())
             .chain(recovered.iter().map(String::as_str))
+            .chain(auth_ended.iter().map(String::as_str))
         {
             match stop_command_containers(engines.runtime.as_ref(), command_id) {
                 Ok(0) => {}

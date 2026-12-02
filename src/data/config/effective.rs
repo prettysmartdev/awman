@@ -378,6 +378,7 @@ pub struct AuthRefreshSettings {
     pub enabled: bool,
     pub threshold: Duration,
     pub tick: Duration,
+    pub attempt_budget: u32,
 }
 
 impl AuthRefreshSettings {
@@ -395,6 +396,9 @@ impl AuthRefreshSettings {
             tick: refresh
                 .and_then(|r| r.tick.as_ref())
                 .map_or(Duration::from_secs(60), |d| d.to_duration()),
+            attempt_budget: refresh
+                .and_then(|r| r.attempt_budget)
+                .unwrap_or(crate::data::auth_recovery::DEFAULT_ATTEMPT_BUDGET),
         }
     }
 }
@@ -815,6 +819,11 @@ impl EffectiveConfig {
     /// credential delivery.
     pub fn auth_refresh(&self) -> AuthRefreshSettings {
         AuthRefreshSettings::from_config(&self.merged)
+    }
+
+    /// Both opt-outs apply. Terminal status emission is presentation only.
+    pub fn auth_recovery_enabled(&self) -> bool {
+        self.auth_refresh().enabled && self.program_status_enabled()
     }
 
     /// `--remote-session` > `AWMAN_REMOTE_SESSION`.

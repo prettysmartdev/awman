@@ -953,3 +953,559 @@ where
         .unwrap_or_else(|_| panic!("the test body kept the sandbox"))
         .finish();
 }
+
+// ── WI 0077: live auth-recovery routes and delivery ──────────────────────
+
+mod auth_recovery_routes {
+    use awman::command::automation::controller::*;
+    use awman::data::auth_recovery::{
+        AuthFailureReason, AuthRecoveryNextAction, AuthRecoveryReason, CredentialAuthorityId,
+        RecoveryEpisodeId,
+    };
+    use awman::data::config::agents::AgentAuthMode;
+    use awman::data::ids::ExecutionId;
+    use awman::engine::agent_runtime::auth_recovery::RecoveryDeliveryRequest;
+    use awman::engine::credential_refresh::rejection::{
+        AuthRejectionRefresh, CheckedCredential, CredentialAuthMode, CredentialRefreshOwner,
+        HostCheckResult, HostPingQualification, PostReadVerification, RecoveryDeliveryResult,
+        RejectionCheckMode, RejectionCheckRequest,
+    };
+    use std::path::Path;
+    use std::sync::Arc;
+    use tokio_util::sync::CancellationToken;
+
+    fn episode(execution: &ExecutionId, authority: CredentialAuthorityId) -> RecoveryEpisodeId {
+        RecoveryEpisodeId {
+            episode_id: uuid::Uuid::new_v4(),
+            execution_id: execution.clone(),
+            stream_generation: 1,
+            authority_id: authority,
+            workflow_step: None,
+        }
+    }
+
+    fn request(episode: &RecoveryEpisodeId, mode: RejectionCheckMode) -> RejectionCheckRequest {
+        RejectionCheckRequest {
+            episode: episode.clone(),
+            reason: AuthFailureReason::RootAuthBlocked,
+            mode,
+        }
+    }
+
+    fn write(path: &Path, content: &str) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, content).unwrap();
+    }
+
+    const PROVIDER_OWNED: HostCheckResult =
+        HostCheckResult::NotChecked(AuthRecoveryReason::ProviderOwned);
+
+    #[test]
+    fn route_classification_follows_the_capability_matrix() {
+        use AuthRecoveryReason as R;
+        use RecoveryAgent as G;
+        use SelectedCredential as S;
+        let classify = |agent, credential| {
+            classify_recovery_route(&RecoveryRouteFacts {
+                agent,
+                credential,
+                auth_mode: AgentAuthMode::Keychain,
+                refresh_enabled: true,
+                program_status_enabled: true,
+            })
+        };
+        // Claude C1 is the only awman-owned monitor route.
+        let c1 = classify(G::Claude, S::StagedHostOauthFile);
+        assert_eq!(c1.method, RecoveryMethod::MonitorLeases);
+        assert_eq!(
+            c1.login_action,
+            AuthRecoveryNextAction::AuthenticateOnOwnerHost
+        );
+        let eligibility = c1.rejection_eligibility(true).unwrap();
+        assert_eq!(eligibility.refresh_owner, CredentialRefreshOwner::Awman);
+        assert_eq!(eligibility.auth_mode, CredentialAuthMode::OAuth);
+        assert_eq!(eligibility.host_ping, HostPingQualification::Unproven);
+        // Live-mounted provider stores are observed only.
+        for agent in [G::Codex, G::OpenCode, G::Cline] {
+            let d = classify(agent, S::LiveProviderStore);
+            assert_eq!(d.method, RecoveryMethod::ProviderStoreWatch, "{agent:?}");
+            assert_eq!(d.refresh_owner, CredentialRefreshOwner::Provider);
+            assert!(
+                d.rejection_eligibility(true).is_none(),
+                "never a host check"
+            );
+        }
+        let unsupported = [
+            (G::Claude, S::HostOauthEnv, R::FrozenEnvironment),
+            (G::Claude, S::CallerEnv, R::CallerOwned),
+            (G::Claude, S::CallerHelper, R::CallerOwned),
+            (G::Claude, S::PrivateProviderStore, R::ProviderOwned),
+            (G::Codex, S::CallerEnv, R::CallerOwned),
+            (G::Codex, S::CallerHelper, R::CallerOwned),
+            (G::Codex, S::PrivateProviderStore, R::ProviderOwned),
+            (G::OpenCodeV2, S::CallerEnv, R::CallerOwned),
+            (G::OpenCodeV2, S::PrivateProviderStore, R::ProviderOwned),
+            (G::Cursor, S::CallerEnv, R::CallerOwned),
+            (G::Cursor, S::PrivateProviderStore, R::ProviderOwned),
+            (G::Copilot, S::CallerEnv, R::CallerOwned),
+            (G::Copilot, S::LiveProviderStore, R::MethodUnqualified),
+            (G::Antigravity, S::OneShotHostFile, R::MethodUnqualified),
+            (G::Antigravity, S::StagedHostOauthFile, R::MethodUnqualified),
+            (G::Custom, S::CallerEnv, R::CallerOwned),
+            (G::Custom, S::StagedHostOauthFile, R::MethodUnqualified),
+            (G::Custom, S::LiveProviderStore, R::MethodUnqualified),
+            (G::Custom, S::NoneSelected, R::MethodUnqualified),
+        ];
+        for (agent, credential, reason) in unsupported {
+            let d = classify(agent, credential);
+            assert_eq!(d.method, RecoveryMethod::None, "{agent:?} {credential:?}");
+            assert_eq!(d.unsupported, Some(reason), "{agent:?} {credential:?}");
+            assert!(d.rejection_eligibility(true).is_none());
+        }
+        // A caller key never becomes a subscription refresh.
+        let key = classify(G::Claude, S::CallerEnv);
+        assert_eq!(key.auth_mode, CredentialAuthMode::ApiKey);
+        assert_eq!(
+            key.login_action,
+            AuthRecoveryNextAction::UpdateCallerCredential
+        );
+        // Opt-outs win, and passthrough/none never stage host material.
+        for (refresh, status, reason) in [
+            (false, true, R::RefreshDisabled),
+            (true, false, R::ProgramStatusDisabled),
+        ] {
+            let d = classify_recovery_route(&RecoveryRouteFacts {
+                agent: G::Claude,
+                credential: S::StagedHostOauthFile,
+                auth_mode: AgentAuthMode::Keychain,
+                refresh_enabled: refresh,
+                program_status_enabled: status,
+            });
+            assert_eq!(d.unsupported, Some(reason));
+        }
+        for mode in [AgentAuthMode::Passthrough, AgentAuthMode::None] {
+            let d = classify_recovery_route(&RecoveryRouteFacts {
+                agent: G::Claude,
+                credential: S::StagedHostOauthFile,
+                auth_mode: mode,
+                refresh_enabled: true,
+                program_status_enabled: true,
+            });
+            assert_eq!(d.method, RecoveryMethod::None);
+        }
+        assert_eq!(RecoveryAgent::from_definition("claude", false), G::Custom);
+        assert_eq!(
+            RecoveryAgent::from_definition("opencode-v2", true),
+            G::OpenCodeV2
+        );
+    }
+
+    #[tokio::test]
+    async fn provider_store_watch_isolates_accounts_and_keeps_last_known_good() {
+        let sandbox = crate::support::sandbox(
+            "command::credential_rotation::auth_recovery_routes::provider_store_watch_isolates_accounts_and_keeps_last_known_good",
+        );
+        let home_a = sandbox.root().join("account-a");
+        let home_b = sandbox.root().join("account-b");
+        let files_a = ProviderStoreWatch::store_files(RecoveryAgent::Codex, &home_a).unwrap();
+        let files_b = ProviderStoreWatch::store_files(RecoveryAgent::Codex, &home_b).unwrap();
+        assert!(ProviderStoreWatch::store_files(RecoveryAgent::Claude, &home_a).is_none());
+        write(&files_a[0], "{\"tokens\":\"a-1\"}");
+        write(&files_b[0], "{\"tokens\":\"b-1\"}");
+        let (a, b) = (
+            CredentialAuthorityId(uuid::Uuid::new_v4()),
+            CredentialAuthorityId(uuid::Uuid::new_v4()),
+        );
+        let watch_a = ProviderStoreWatch::open(a, files_a.clone()).unwrap();
+        let watch_b = ProviderStoreWatch::open(b, files_b.clone()).unwrap();
+        let execution = ExecutionId::new();
+        let (ep_a, ep_b) = (episode(&execution, a), episode(&execution, b));
+        let cancel = CancellationToken::new();
+        // Unchanged: never a host check for a provider-owned source.
+        for mode in [
+            RejectionCheckMode::RereadOnly,
+            RejectionCheckMode::RefreshIfNeeded,
+        ] {
+            let r = watch_a
+                .check_for_rejection(request(&ep_a, mode), &cancel)
+                .await;
+            assert_eq!(r.verification, PostReadVerification::Unchanged);
+            assert_eq!(r.host_check, PROVIDER_OWNED);
+        }
+        // The host provider logs in again on account A only.
+        write(&files_a[0], "{\"tokens\":\"a-2\"}");
+        let r = watch_b
+            .check_for_rejection(request(&ep_b, RejectionCheckMode::RereadOnly), &cancel)
+            .await;
+        assert_eq!(
+            r.verification,
+            PostReadVerification::Unchanged,
+            "B never sees A"
+        );
+        let r = watch_a
+            .check_for_rejection(request(&ep_a, RejectionCheckMode::RereadOnly), &cancel)
+            .await;
+        let PostReadVerification::Changed(handle) = r.verification else {
+            panic!("A's change is observed: {r:?}");
+        };
+        assert_eq!(
+            r.delivery,
+            RecoveryDeliveryResult::Delivered,
+            "the live mount carries it"
+        );
+        assert_eq!(r.host_check, HostCheckResult::SourceChangedExternally);
+        assert!(watch_a.resolve(&handle));
+        assert!(!watch_a.usable(&handle), "a change is never usability");
+        assert!(!watch_b.resolve(&handle), "a foreign handle never resolves");
+        // A foreign episode is refused before any read.
+        let r = watch_a
+            .check_for_rejection(request(&ep_b, RejectionCheckMode::RereadOnly), &cancel)
+            .await;
+        assert_eq!(
+            r.verification,
+            PostReadVerification::Unavailable(AuthRecoveryReason::BindingInvalidated)
+        );
+        // The store disappears (logout): a login is needed; the baseline is
+        // kept, so restoring the same login is not a change.
+        std::fs::remove_file(&files_a[0]).unwrap();
+        let r = watch_a
+            .check_for_rejection(request(&ep_a, RejectionCheckMode::RereadOnly), &cancel)
+            .await;
+        assert_eq!(
+            r.verification,
+            PostReadVerification::Unavailable(AuthRecoveryReason::LoginNeeded)
+        );
+        assert_eq!(r.delivery, RecoveryDeliveryResult::NotAttempted);
+        // Unreadable (a directory in its place) is not a login signal.
+        std::fs::create_dir_all(&files_a[0]).unwrap();
+        let r = watch_a
+            .check_for_rejection(request(&ep_a, RejectionCheckMode::RereadOnly), &cancel)
+            .await;
+        assert_eq!(
+            r.verification,
+            PostReadVerification::Unavailable(AuthRecoveryReason::SourceUnreadable)
+        );
+        std::fs::remove_dir(&files_a[0]).unwrap();
+        write(&files_a[0], "{\"tokens\":\"a-2\"}");
+        let r = watch_a
+            .check_for_rejection(request(&ep_a, RejectionCheckMode::RereadOnly), &cancel)
+            .await;
+        assert_eq!(r.verification, PostReadVerification::Unchanged);
+        assert!(
+            watch_a.resolve(&handle),
+            "last verified version still current"
+        );
+        // A newer change supersedes the old handle.
+        write(&files_a[0], "{\"tokens\":\"a-3\"}");
+        let r = watch_a
+            .check_for_rejection(request(&ep_a, RejectionCheckMode::RereadOnly), &cancel)
+            .await;
+        assert!(
+            matches!(r.verification, PostReadVerification::Changed(h) if h.revision > handle.revision)
+        );
+        assert!(!watch_a.resolve(&handle));
+        // Cancellation and withdrawal refuse everything.
+        let cancelled = CancellationToken::new();
+        cancelled.cancel();
+        let r = watch_a
+            .check_for_rejection(request(&ep_a, RejectionCheckMode::RereadOnly), &cancelled)
+            .await;
+        assert_eq!(r.delivery, RecoveryDeliveryResult::NotAttempted);
+        watch_a.withdraw();
+        write(&files_a[0], "{\"tokens\":\"a-4\"}");
+        let r = watch_a
+            .check_for_rejection(request(&ep_a, RejectionCheckMode::RereadOnly), &cancel)
+            .await;
+        assert_eq!(
+            r.verification,
+            PostReadVerification::Unavailable(AuthRecoveryReason::BindingInvalidated)
+        );
+        // A known missing launch store becoming present is an outside change.
+        let fresh = sandbox.root().join("account-c");
+        let files_c = ProviderStoreWatch::store_files(RecoveryAgent::Cline, &fresh).unwrap();
+        let c = CredentialAuthorityId(uuid::Uuid::new_v4());
+        let watch_c = ProviderStoreWatch::open(c, files_c.clone()).unwrap();
+        write(&files_c[0], "{}");
+        let r = watch_c
+            .check_for_rejection(
+                request(&episode(&execution, c), RejectionCheckMode::RereadOnly),
+                &cancel,
+            )
+            .await;
+        assert!(matches!(r.verification, PostReadVerification::Changed(_)));
+        assert_eq!(r.host_check, HostCheckResult::SourceChangedExternally);
+        assert!(
+            ProviderStoreWatch::open(CredentialAuthorityId(uuid::Uuid::nil()), files_c).is_err()
+        );
+        assert!(ProviderStoreWatch::open(c, vec!["relative/auth.json".into()]).is_err());
+    }
+
+    #[tokio::test]
+    async fn acquisition_delivery_and_consumption_are_separate_facts() {
+        let sandbox = crate::support::sandbox(
+            "command::credential_rotation::auth_recovery_routes::acquisition_delivery_and_consumption_are_separate_facts",
+        );
+        let files =
+            ProviderStoreWatch::store_files(RecoveryAgent::OpenCode, sandbox.root()).unwrap();
+        write(&files[0], "{\"anthropic\":\"one\"}");
+        let authority = CredentialAuthorityId(uuid::Uuid::new_v4());
+        let watch = ProviderStoreWatch::open(authority, files.clone()).unwrap();
+        let controller = Arc::new(ExecutionController::default());
+        let execution = ExecutionId::new();
+        let enrollment = controller
+            .enroll_auth_recovery(AuthRecoveryEnrollmentRequest {
+                execution_id: execution.clone(),
+                authority_id: authority,
+                route: watch.clone(),
+                continuation: ContinuationQualification::Unproven,
+                writers: WriterBoundary::AllWritersGated,
+            })
+            .unwrap();
+        let checker = enrollment.recording_checker(watch.clone());
+        let ep = episode(&execution, authority);
+        let cancel = CancellationToken::new();
+        let r = checker
+            .check_for_rejection(request(&ep, RejectionCheckMode::RereadOnly), &cancel)
+            .await;
+        assert_eq!(r.verification, PostReadVerification::Unchanged);
+        assert_eq!(enrollment.facts(&ep), None, "nothing acquired yet");
+        write(&files[0], "{\"anthropic\":\"two\"}");
+        let r = checker
+            .check_for_rejection(request(&ep, RejectionCheckMode::RereadOnly), &cancel)
+            .await;
+        let PostReadVerification::Changed(handle) = r.verification else {
+            panic!("changed: {r:?}");
+        };
+        let facts = enrollment.facts(&ep).unwrap();
+        assert_eq!(facts.acquired, Some(handle.revision));
+        assert_eq!(facts.delivered, Some(handle.revision));
+        assert_eq!(
+            facts.consumed, None,
+            "a file replacement is not consumption"
+        );
+        assert_eq!(facts.continuation, ContinuationFact::NotWritten);
+        // Consumption needs generation-bound native evidence after delivery.
+        let stale = RecoveryConsumption::TokenInstalled {
+            stream_generation: 2,
+        };
+        assert!(enrollment.record_consumption(&ep, handle, stale).is_err());
+        let early = RecoveryConsumption::RequestAuthenticated {
+            stream_generation: 1,
+            request_sequence: 1,
+        };
+        assert!(enrollment.record_consumption(&ep, handle, early).is_err());
+        let foreign = CheckedCredential {
+            authority_id: CredentialAuthorityId(uuid::Uuid::new_v4()),
+            revision: handle.revision,
+        };
+        let installed = RecoveryConsumption::TokenInstalled {
+            stream_generation: 1,
+        };
+        assert!(enrollment
+            .record_consumption(&ep, foreign, installed)
+            .is_err());
+        assert!(enrollment
+            .record_consumption(&ep, handle, installed)
+            .is_ok());
+        assert_eq!(
+            enrollment.facts(&ep).unwrap().consumed,
+            Some(handle.revision)
+        );
+        // The adapter's delivery port: a stale handle or foreign episode is
+        // refused and nothing is written.
+        let adapter = enrollment.adapter();
+        let stale_handle = CheckedCredential {
+            authority_id: authority,
+            revision: handle.revision + 1,
+        };
+        assert_eq!(
+            adapter
+                .deliver(
+                    RecoveryDeliveryRequest {
+                        episode: ep.clone(),
+                        credential: stale_handle,
+                    },
+                    &cancel,
+                )
+                .await,
+            RecoveryDeliveryResult::Unavailable(AuthRecoveryReason::BindingInvalidated)
+        );
+        assert_eq!(
+            adapter
+                .deliver(
+                    RecoveryDeliveryRequest {
+                        episode: ep.clone(),
+                        credential: handle,
+                    },
+                    &cancel,
+                )
+                .await,
+            RecoveryDeliveryResult::Delivered
+        );
+        drop(enrollment);
+        assert_eq!(
+            adapter
+                .deliver(
+                    RecoveryDeliveryRequest {
+                        episode: ep,
+                        credential: handle,
+                    },
+                    &cancel,
+                )
+                .await,
+            RecoveryDeliveryResult::Unavailable(AuthRecoveryReason::BindingInvalidated)
+        );
+    }
+
+    #[tokio::test]
+    async fn unsupported_routes_fail_delivery_without_touching_material() {
+        let sandbox = crate::support::sandbox(
+            "command::credential_rotation::auth_recovery_routes::unsupported_routes_fail_delivery_without_touching_material",
+        );
+        let controller = Arc::new(ExecutionController::default());
+        let execution = ExecutionId::new();
+        let authority = CredentialAuthorityId(uuid::Uuid::new_v4());
+        let enrollment = controller
+            .enroll_auth_recovery(AuthRecoveryEnrollmentRequest {
+                execution_id: execution.clone(),
+                authority_id: authority,
+                route: Arc::new(UnsupportedRoute(AuthRecoveryReason::FrozenEnvironment)),
+                continuation: ContinuationQualification::Unproven,
+                writers: WriterBoundary::AllWritersGated,
+            })
+            .unwrap();
+        // A frozen env route never resolves a handle: nothing is delivered.
+        let handle = CheckedCredential {
+            authority_id: authority,
+            revision: 1,
+        };
+        let r = enrollment
+            .adapter()
+            .deliver(
+                RecoveryDeliveryRequest {
+                    episode: episode(&execution, authority),
+                    credential: handle,
+                },
+                &CancellationToken::new(),
+            )
+            .await;
+        assert_eq!(
+            r,
+            RecoveryDeliveryResult::Unavailable(AuthRecoveryReason::BindingInvalidated)
+        );
+        // A provider store whose last-known-good is kept on failure.
+        let files = ProviderStoreWatch::store_files(RecoveryAgent::Codex, sandbox.root()).unwrap();
+        write(&files[0], "{\"tokens\":\"keep\"}");
+        let watch = ProviderStoreWatch::open(authority, files.clone()).unwrap();
+        std::fs::remove_file(&files[0]).unwrap();
+        std::fs::create_dir_all(&files[0]).unwrap();
+        let r = watch
+            .check_for_rejection(
+                request(
+                    &episode(&execution, authority),
+                    RejectionCheckMode::RefreshIfNeeded,
+                ),
+                &CancellationToken::new(),
+            )
+            .await;
+        assert_eq!(r.delivery, RecoveryDeliveryResult::NotAttempted);
+        std::fs::remove_dir(&files[0]).unwrap();
+        write(&files[0], "{\"tokens\":\"keep\"}");
+        let r = watch
+            .check_for_rejection(
+                request(
+                    &episode(&execution, authority),
+                    RejectionCheckMode::RereadOnly,
+                ),
+                &CancellationToken::new(),
+            )
+            .await;
+        assert_eq!(r.verification, PostReadVerification::Unchanged);
+        // Nil authorities and duplicate enrollments are refused.
+        assert!(controller
+            .enroll_auth_recovery(AuthRecoveryEnrollmentRequest {
+                execution_id: ExecutionId::new(),
+                authority_id: CredentialAuthorityId(uuid::Uuid::nil()),
+                route: Arc::new(UnsupportedRoute(AuthRecoveryReason::Unsupported)),
+                continuation: ContinuationQualification::Unproven,
+                writers: WriterBoundary::AllWritersGated,
+            })
+            .is_err());
+        assert!(controller
+            .enroll_auth_recovery(AuthRecoveryEnrollmentRequest {
+                execution_id: execution,
+                authority_id: authority,
+                route: Arc::new(UnsupportedRoute(AuthRecoveryReason::Unsupported)),
+                continuation: ContinuationQualification::Unproven,
+                writers: WriterBoundary::AllWritersGated,
+            })
+            .is_err());
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn recovery_store_refuses_links_and_fifos_and_pins_the_launch_directory() {
+    use awman::command::automation::controller::{ProviderStoreWatch, RecoveryAgent};
+    use awman::data::auth_recovery::{
+        AuthFailureReason, AuthRecoveryReason, CredentialAuthorityId, RecoveryEpisodeId,
+    };
+    use awman::data::ids::ExecutionId;
+    use awman::engine::credential_refresh::rejection::*;
+    use tokio_util::sync::CancellationToken;
+    let sandbox = crate::support::sandbox("command::credential_rotation::recovery_store_refuses_links_and_fifos_and_pins_the_launch_directory");
+    let base = sandbox.root().join("store");
+    std::fs::create_dir_all(base.join(".codex")).unwrap();
+    let files = ProviderStoreWatch::store_files(RecoveryAgent::Codex, &base).unwrap();
+    std::fs::write(&files[0], "old fixture").unwrap();
+    let authority = CredentialAuthorityId(uuid::Uuid::new_v4());
+    let watch = ProviderStoreWatch::open(authority, files.clone()).unwrap();
+    let request = || RejectionCheckRequest {
+        episode: RecoveryEpisodeId {
+            episode_id: uuid::Uuid::new_v4(),
+            execution_id: ExecutionId::new(),
+            stream_generation: 1,
+            authority_id: authority,
+            workflow_step: None,
+        },
+        reason: AuthFailureReason::RootAuthBlocked,
+        mode: RejectionCheckMode::RereadOnly,
+    };
+    let outside = sandbox.root().join("outside");
+    std::fs::write(&outside, "outside fixture").unwrap();
+    std::fs::remove_file(&files[0]).unwrap();
+    std::os::unix::fs::symlink(&outside, &files[0]).unwrap();
+    let linked = watch
+        .check_for_rejection(request(), &CancellationToken::new())
+        .await;
+    assert_eq!(
+        linked.verification,
+        PostReadVerification::Unavailable(AuthRecoveryReason::SourceUnreadable)
+    );
+    std::fs::remove_file(&files[0]).unwrap();
+    nix::unistd::mkfifo(
+        &files[0],
+        nix::sys::stat::Mode::S_IRUSR | nix::sys::stat::Mode::S_IWUSR,
+    )
+    .unwrap();
+    let fifo = tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        watch.check_for_rejection(request(), &CancellationToken::new()),
+    )
+    .await
+    .expect("a FIFO must never block the reader");
+    assert_eq!(
+        fifo.verification,
+        PostReadVerification::Unavailable(AuthRecoveryReason::SourceUnreadable)
+    );
+    std::fs::remove_file(&files[0]).unwrap();
+    std::fs::write(&files[0], "old fixture").unwrap();
+    std::fs::rename(base.join(".codex"), base.join("pinned")).unwrap();
+    std::os::unix::fs::symlink(sandbox.root(), base.join(".codex")).unwrap();
+    let pinned = watch
+        .check_for_rejection(request(), &CancellationToken::new())
+        .await;
+    assert_eq!(pinned.verification, PostReadVerification::Unchanged);
+    drop(watch);
+    sandbox.finish();
+}

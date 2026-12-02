@@ -7,6 +7,7 @@
 
 pub mod agent_output_format;
 pub mod api_lifecycle_store;
+pub mod auth_recovery;
 pub mod browser_auth;
 pub mod builtin_runtime;
 #[cfg(unix)]

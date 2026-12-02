@@ -106,6 +106,12 @@ struct ObservedFrontend {
     stream: NativeStream,
 }
 impl crate::data::message::UserMessageSink for ObservedFrontend {
+    fn report_auth_recovery(
+        &mut self,
+        snapshot: &crate::data::auth_recovery::AuthRecoverySnapshot,
+    ) {
+        self.frontend.report_auth_recovery(snapshot);
+    }
     fn write_message(&mut self, m: crate::data::message::UserMessage) {
         self.frontend.lock().unwrap().write_message(m)
     }
@@ -115,6 +121,17 @@ impl crate::data::message::UserMessageSink for ObservedFrontend {
 }
 #[async_trait::async_trait]
 impl AgentFrontend for ObservedFrontend {
+    fn recovery_observer(
+        &self,
+    ) -> Option<crate::engine::agent_runtime::execution::RecoveryObserver> {
+        self.frontend.recovery_observer()
+    }
+    fn recovery_execution_id(&self) -> Option<crate::data::ids::ExecutionId> {
+        self.frontend.recovery_execution_id()
+    }
+    fn recovery_observation(&mut self, o: crate::data::automation_observation::Observation) {
+        self.frontend.recovery_observation(o);
+    }
     fn output_redaction(&self) -> crate::engine::auth::redaction::RedactionSet {
         self.frontend.lock().unwrap().output_redaction()
     }

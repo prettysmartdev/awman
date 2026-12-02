@@ -92,7 +92,22 @@ struct AgentState {
     consecutive_failures: u32,
     /// Tick-loop backoff gate. `None` = attempt now.
     retry_after: Option<Instant>,
+    /// Access-token-only change detector of the material every live lease
+    /// last fully reflected — the baseline a rejection is judged against.
+    /// Expiry and file metadata are deliberately excluded.
+    delivered_secret: Option<CredentialFingerprint>,
+    /// Host-check activity revision, advanced at dispatch and completion. A
+    /// waiter arriving DURING a check must observe a different revision too.
+    host_check_revision: u64,
 }
+
+/// Owner-local verified post-read, resolved by `CheckedCredential` handles.
+struct CheckedEntry {
+    revision: u64,
+    snapshot: Option<Arc<crate::engine::auth::credential::CredentialSnapshot>>,
+}
+
+mod rejection_check;
 
 /// Owns the lease registry and the tick loop.
 ///
@@ -117,6 +132,12 @@ pub struct CredentialRefreshMonitor {
     /// `security.md`.
     host_agent: HostAgentPinger,
     checkout_roots: Mutex<Vec<std::path::PathBuf>>,
+    /// Owner-supplied eligibility for trigger (d) / rereads, by authority.
+    rejection: Mutex<HashMap<uuid::Uuid, super::rejection::RejectionEligibility>>,
+    /// Latest verified rejection post-read per authority.
+    checked: Mutex<HashMap<uuid::Uuid, CheckedEntry>>,
+    rejection_baselines:
+        Mutex<HashMap<crate::data::auth_recovery::RecoveryEpisodeId, (CredentialFingerprint, u64)>>,
 }
 
 impl CredentialRefreshMonitor {
@@ -185,6 +206,9 @@ impl CredentialRefreshMonitor {
             thread_started: std::sync::Once::new(),
             host_agent: HostAgentPinger::with_env(env.clone()),
             checkout_roots: Mutex::new(Vec::new()),
+            rejection: Mutex::new(HashMap::new()),
+            checked: Mutex::new(HashMap::new()),
+            rejection_baselines: Mutex::new(HashMap::new()),
         })
     }
 
@@ -286,6 +310,36 @@ impl CredentialRefreshMonitor {
         if st.last_materialized.is_none() {
             st.last_materialized = Some(delivery.initial_fingerprint);
         }
+        // A new lease's launch material is not known to match; the next full
+        // reconciliation re-establishes the rejection baseline.
+        st.delivered_secret = None;
+    }
+
+    fn set_delivered_secret(&self, authority: uuid::Uuid, fingerprint: CredentialFingerprint) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.entry(authority).or_default().delivered_secret = Some(fingerprint);
+    }
+
+    fn delivered_secret(&self, authority: uuid::Uuid) -> Option<CredentialFingerprint> {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&authority)
+            .and_then(|s| s.delivered_secret)
+    }
+
+    fn note_host_check_activity(&self, authority: uuid::Uuid) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let st = state.entry(authority).or_default();
+        st.host_check_revision = st.host_check_revision.wrapping_add(1);
+    }
+
+    fn host_check_revision(&self, authority: uuid::Uuid) -> u64 {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&authority)
+            .map_or(0, |s| s.host_check_revision)
     }
 
     fn ensure_thread(self: &Arc<Self>) {
@@ -357,7 +411,21 @@ impl CredentialRefreshMonitor {
         // Serialize host-refresh so parallel containers never race the
         // single-use refresh token, and the tick loop never collides with a
         // concurrent `refresh_now`.
+        let activity_seen = self.host_check_revision(authority);
         let _gate = self.refresh_gate.lock().await;
+        // All triggers share the same retry gate. A queued pre-step/tick must
+        // not immediately repeat a failed (or just completed) live check.
+        if self.in_backoff(authority) || self.host_check_revision(authority) != activity_seen {
+            return self
+                .state
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(&authority)
+                .and_then(|state| state.last_outcome.clone())
+                .unwrap_or_else(|| RefreshOutcome::Stale {
+                    remediation: REMEDIATION.to_string(),
+                });
+        }
 
         let Some(spec) = refreshable_spec_for(agent) else {
             return RefreshOutcome::Unavailable {
@@ -449,11 +517,15 @@ impl CredentialRefreshMonitor {
                     result: crate::engine::ready::LocalAgentPingResult::CouldNotRun,
                 }
             } else {
-                self.host_agent
+                self.note_host_check_activity(authority);
+                let outcome = self
+                    .host_agent
                     .clone()
                     .with_checkout_roots(roots)
                     .refresh_credential(spec, binding)
-                    .await
+                    .await;
+                self.note_host_check_activity(authority);
+                outcome
             };
             match outcome {
                 HostRefreshOutcome::Advanced { .. } => match (spec.read)(&source) {
@@ -504,7 +576,7 @@ impl CredentialRefreshMonitor {
         let expiry_now = (spec.expiry)(&snapshot);
         let file = (spec.materialize)(&snapshot);
         let (leases_written, write_failures) =
-            self.rewrite_live_leases(authority, agent, &file, &snapshot);
+            self.rewrite_live_leases(authority, agent, &file, &snapshot, None);
         if leases_written > 0 {
             tracing::info!(
                 agent = %agent,
@@ -517,6 +589,7 @@ impl CredentialRefreshMonitor {
         // not permanently masked by a matching host fingerprint (HIGH-4).
         if write_failures == 0 {
             self.set_last_materialized(authority, fingerprint);
+            self.set_delivered_secret(authority, secret_fingerprint(&snapshot));
         }
 
         // A stale host is a failure (drives backoff) but never fatal.
@@ -570,11 +643,22 @@ impl CredentialRefreshMonitor {
         agent: &AgentName,
         file: &CredentialFile,
         snapshot: &crate::engine::auth::credential::CredentialSnapshot,
+        cancel: Option<&tokio_util::sync::CancellationToken>,
     ) -> (usize, usize) {
         let mut written = 0;
         let mut failures = 0;
         for lease in self.registry.snapshot() {
             if &lease.agent != agent || lease.authority != authority {
+                continue;
+            }
+            // A cancelled rejection check stops before the next irreversible
+            // write; an unwritten lease counts as a failure, never as current.
+            if cancel.is_some_and(|c| c.is_cancelled()) {
+                failures += 1;
+                continue;
+            }
+            if cancel.is_some() && !self.rejection_binding_valid(authority) {
+                failures += 1;
                 continue;
             }
             // Generation re-check immediately before the write: a lease dropped
@@ -612,6 +696,11 @@ impl CredentialRefreshMonitor {
             match std::fs::read(&lease.staged_path) {
                 Ok(existing) if existing == file.contents => continue,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    // A live rejection check cannot claim delivery to a gone
+                    // file. Legacy periodic cleanup still skips retired paths.
+                    if cancel.is_some() {
+                        failures += 1;
+                    }
                     tracing::debug!(
                         container = %lease.container,
                         "credential refresh: staged file gone; skipping (dropped-lease race)"
@@ -632,6 +721,9 @@ impl CredentialRefreshMonitor {
             match crate::engine::overlay::write_credential_file_atomic(&lease.staged_root, file) {
                 Ok(true) => written += 1,
                 Ok(false) => {
+                    if cancel.is_some() {
+                        failures += 1;
+                    }
                     tracing::debug!(
                         container = %lease.container,
                         "credential refresh: staged path gone; skipping (dropped-lease race)"
@@ -665,7 +757,11 @@ impl CredentialRefreshMonitor {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let st = state.entry(authority).or_default();
         st.expires_at = expires_at;
+        let no_op = matches!(outcome, RefreshOutcome::NotNeeded { .. });
         st.last_outcome = Some(outcome);
+        if no_op {
+            return;
+        } // Observation is not a successful refresh.
         if failed {
             st.consecutive_failures = st.consecutive_failures.saturating_add(1);
             let shift = st.consecutive_failures.min(MAX_BACKOFF_SHIFT);
@@ -694,6 +790,18 @@ impl CredentialRefreshMonitor {
             .get(&authority)
             .and_then(|s| s.expires_at)
     }
+}
+
+/// Keyed, in-process detector over the access token alone. A changed expiry,
+/// scope list or file layout with the same token is NOT a changed credential.
+fn secret_fingerprint(
+    snapshot: &crate::engine::auth::credential::CredentialSnapshot,
+) -> CredentialFingerprint {
+    CredentialFingerprint::of(&crate::engine::auth::credential::CredentialSnapshot {
+        secret: snapshot.secret.clone(),
+        expires_at: None,
+        extra: Default::default(),
+    })
 }
 
 impl Drop for CredentialRefreshMonitor {
@@ -821,11 +929,23 @@ impl CredentialRefreshMonitor {
         timeout: Duration,
     ) -> RefreshOutcome {
         let authority = self.ensure_authority(agent, binding.clone());
-        tokio::time::timeout(timeout, self.refresh_authority(authority, agent, &binding))
+        match tokio::time::timeout(timeout, self.refresh_authority(authority, agent, &binding))
             .await
-            .unwrap_or_else(|_| RefreshOutcome::Stale {
-                remediation: REMEDIATION.into(),
-            })
+        {
+            Ok(outcome) => outcome,
+            Err(_) => {
+                let outcome = RefreshOutcome::Stale {
+                    remediation: REMEDIATION.into(),
+                };
+                self.record_status(
+                    authority,
+                    self.recorded_expiry(authority),
+                    outcome.clone(),
+                    true,
+                );
+                outcome
+            }
+        }
     }
 }
 
@@ -845,5 +965,28 @@ impl CredentialRefreshMonitor {
                 .register_protected(delivery, container, authority, None, Some(redaction));
         self.ensure_thread();
         lease
+    }
+}
+
+impl CredentialRefreshMonitor {
+    /// Resolve a launch's existing lease, never an authority suggested by a
+    /// viewer or selected by agent name alone. Ambiguous leases fail closed.
+    pub(crate) fn recovery_authority(
+        &self,
+        agent: &AgentName,
+        container: &str,
+    ) -> Option<crate::data::auth_recovery::CredentialAuthorityId> {
+        let authorities: std::collections::HashSet<_> = self
+            .registry
+            .snapshot()
+            .into_iter()
+            .filter(|l| &l.agent == agent && l.container == container)
+            .map(|l| l.authority)
+            .collect();
+        (authorities.len() == 1).then(|| {
+            crate::data::auth_recovery::CredentialAuthorityId(
+                *authorities.iter().next().expect("one authority"),
+            )
+        })
     }
 }

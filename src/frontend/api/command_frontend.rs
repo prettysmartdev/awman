@@ -374,6 +374,14 @@ impl Drop for ApiDispatchFrontend {
 impl crate::engine::git::GitFrontend for ApiDispatchFrontend {}
 
 impl UserMessageSink for ApiDispatchFrontend {
+    fn report_auth_recovery(
+        &mut self,
+        snapshot: &crate::data::auth_recovery::AuthRecoverySnapshot,
+    ) {
+        self.container_sender().emit(EventPayload::AuthRecovery {
+            snapshot: Box::new(snapshot.clone()),
+        });
+    }
     fn write_message(&mut self, msg: UserMessage) {
         if let Some(messages) = &mut self.prerequisite_messages {
             messages.push(msg);
@@ -911,6 +919,14 @@ impl ApiContainerSink {
 }
 
 impl UserMessageSink for ApiContainerSink {
+    fn report_auth_recovery(
+        &mut self,
+        snapshot: &crate::data::auth_recovery::AuthRecoverySnapshot,
+    ) {
+        self.event_bus.emit(EventPayload::AuthRecovery {
+            snapshot: Box::new(snapshot.clone()),
+        });
+    }
     fn write_message(&mut self, msg: UserMessage) {
         emit_user_message(&self.event_bus, msg);
     }

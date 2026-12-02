@@ -556,6 +556,7 @@ impl<F: ApiCommandFrontendFactory + 'static> PullController<F> {
             lease.expires_at,
         );
         let active = Arc::new(Active {
+            recovery_reason: Arc::new(Mutex::new(None)),
             foreground_seen: Default::default(),
             started: AtomicBool::new(true),
             _owner: owner,
@@ -590,9 +591,10 @@ impl<F: ApiCommandFrontendFactory + 'static> PullController<F> {
             let timeout_done = active.done.clone();
             let timeout_control = active.control.clone();
             let timeout_ms = lease.item.exec.timeout_ms;
+            let timeout_recovery_reason = active.recovery_reason.clone();
             let timeout_task = tokio::spawn(async move {
                 if let Some(ms) = timeout_ms {
-                    tokio::select! { _ = timeout_done.cancelled() => {}, _ = tokio::time::sleep(Duration::from_millis(ms)) => timeout_control.cancelled().cancel() }
+                    tokio::select! { _ = timeout_done.cancelled() => {}, _ = tokio::time::sleep(Duration::from_millis(ms)) => { *timeout_recovery_reason.lock().unwrap_or_else(|p| p.into_inner()) = Some(crate::data::auth_recovery::AuthRecoveryReason::RunDeadline); timeout_control.cancelled().cancel(); } }
                 }
             });
             let started = std::time::Instant::now();
@@ -928,6 +930,7 @@ impl<F: ApiCommandFrontendFactory + 'static> PullController<F> {
         self.leases.update(record).map_err(invalid)?;
         active.control.set_state(HeartbeatState::Running);
         let mut engines = self.shared.engines.clone();
+        engines.set_auth_recovery_context(active.recovery_context());
         engines.git_engine = git;
         engines.lease_workflow_review = plan.workflow_review.clone();
         engines.agent_engine = Arc::new(
@@ -1441,6 +1444,7 @@ mod context_contract_tests {
             lease.expires_at,
         );
         let active = Arc::new(Active {
+            recovery_reason: Arc::new(Mutex::new(None)),
             foreground_seen: Default::default(),
             started: AtomicBool::new(true),
             _owner: crate::data::fs::private_files::create_private_file_new(

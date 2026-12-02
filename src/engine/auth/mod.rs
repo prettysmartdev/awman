@@ -50,13 +50,17 @@ pub fn service_for_credential(key: &str) -> Option<&'static str> {
         // the sbx driver skips the OAuth token for a separate reason: sbx has no
         // OAuth support yet, tracked at docker/sbx-releases#11).  Both vars
         // authenticate the same provider so both map to the same service here.
-        "ANTHROPIC_API_KEY" | "CLAUDE_CODE_OAUTH_TOKEN" => Some("anthropic"),
+        "ANTHROPIC_API_KEY" | "ANTHROPIC_AUTH_TOKEN" | "CLAUDE_CODE_OAUTH_TOKEN"
+        // These selectors replace the native Anthropic authority too. Never
+        // stage a subscription beside a caller-selected endpoint/cloud route.
+        | "ANTHROPIC_BASE_URL" | "CLAUDE_CODE_USE_BEDROCK" | "CLAUDE_CODE_USE_VERTEX" => Some("anthropic"),
         "OPENAI_API_KEY" => Some("openai"),
         "COPILOT_GITHUB_TOKEN" | "GH_TOKEN" | "GITHUB_TOKEN" => Some("github"),
         "GEMINI_API_KEY" | "GOOGLE_API_KEY" => Some("google"),
         "AWS_ACCESS_KEY_ID" | "AWS_SECRET_ACCESS_KEY" => Some("aws"),
         "GROQ_API_KEY" => Some("groq"),
         "MISTRAL_API_KEY" => Some("mistral"),
+        "OPENROUTER_API_KEY" => Some("openrouter"),
         _ => None,
     }
 }

@@ -13,6 +13,7 @@
 //! * [`capabilities`] — capability snapshots and turn pages for routes.
 
 pub mod admission;
+pub mod auth_recovery;
 pub mod capabilities;
 pub mod controller;
 pub mod frontend;

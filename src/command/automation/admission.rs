@@ -139,6 +139,7 @@ struct OscTrack {
     descendant_veto: bool,
     generation: u64,
     last_sequence: u64,
+    invalidated_at: u64,
 }
 
 /// A turn's delivery phase (mirrors `DeliveryPhase` before `Terminal`).
@@ -188,6 +189,33 @@ pub struct AdmissionCell {
     /// (acceptance, manual input, control change, update). Observations
     /// received before it cannot establish readiness.
     readiness_watermark: u64,
+    /// The host receive stamp of the last admitted raw manual input. An
+    /// internal auth-recovery continuation never writes past it.
+    last_manual_input: u64,
+    /// The host receive stamp of the last root work evidence (OSC
+    /// working/done, native working/accepted/continuation): the agent
+    /// resumed by itself after it, so a continuation is suppressed.
+    last_work: u64,
+}
+
+/// Why the internal auth-recovery continuation may not be written now.
+/// Closed codes only: the controller maps them onto the recovery port.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecoveryIngressRefusal {
+    /// Root work was observed after the block: the agent resumed itself.
+    AlreadyResumed,
+    /// The input boundary is closed (stopping, ended, closing).
+    InputUnavailable,
+    /// Manual input was admitted after the block was observed.
+    ManualInputSinceBlock,
+    /// The agent is not in the root auth block the episode is bound to
+    /// (permission/question prompt, descendant work, pending delivery,
+    /// credential update), or the status source is gone.
+    PromptNotReady,
+    /// No established task delivery on this route.
+    NoAdmissionBoundary,
+    /// The OSC stream generation or block boundary is not the episode's.
+    StaleGeneration,
 }
 
 impl AdmissionCell {
@@ -222,6 +250,8 @@ impl AdmissionCell {
             grant_epoch: None,
             established: StatusSupport::None,
             readiness_watermark: 0,
+            last_manual_input: 0,
+            last_work: 0,
         };
         cell.snapshot.status_reason = Some(cell.tier_reason());
         cell
@@ -635,6 +665,7 @@ impl AdmissionCell {
                 });
                 // Accepted work (guarded or manual) latches a native veto
                 // that survives source loss.
+                self.last_work = self.last_work.max(observation.binding.sequence);
                 self.native.veto = Some(Veto::Working);
                 self.native.ready = false;
                 if correlated {
@@ -650,6 +681,7 @@ impl AdmissionCell {
             }
             ObservationKind::Working => {
                 // Real activity: latch (or replace a blocked) veto.
+                self.last_work = self.last_work.max(observation.binding.sequence);
                 self.native.veto = Some(Veto::Working);
                 self.native.ready = false;
             }
@@ -658,6 +690,7 @@ impl AdmissionCell {
                 self.native.ready = false;
             }
             ObservationKind::Continuation => {
+                self.last_work = self.last_work.max(observation.binding.sequence);
                 self.native.veto = Some(Veto::Continuation);
                 self.native.ready = false;
             }
@@ -764,6 +797,7 @@ impl AdmissionCell {
                 self.osc.seen = true;
                 self.osc.idle = false;
                 self.osc.blocked = None;
+                self.last_work = self.last_work.max(observation.binding.sequence);
                 let inferable = self.tier_after_seen() == StatusSupport::BestEffort;
                 let sequence = observation.binding.sequence;
                 if let Some(turn) = &mut self.turn {
@@ -789,6 +823,7 @@ impl AdmissionCell {
             ObservationKind::OscDone => {
                 self.osc.seen = true;
                 self.osc.idle = false;
+                self.last_work = self.last_work.max(observation.binding.sequence);
                 // Settlement needs a clean lifecycle: no native activity,
                 // no unresolved root blocked/error and no descendant veto.
                 let settles = authoritative
@@ -844,7 +879,15 @@ impl AdmissionCell {
                     self.osc.idle = false;
                 }
             }
+            ObservationKind::SourceLost { .. } | ObservationKind::ProtocolFailure { .. } => {
+                self.osc.invalidated_at = observation.binding.sequence;
+                self.osc.idle = false;
+                self.osc.seen = false;
+                self.osc.working_after_delivery = false;
+                self.osc.error = true;
+            }
             ObservationKind::OscInvalidated { reason } => {
+                self.osc.invalidated_at = observation.binding.sequence;
                 // Unresolved root blocked/error evidence survives a reset:
                 // only a later root idle (or working, for blocked) clears it.
                 self.osc.idle = false;
@@ -1149,6 +1192,7 @@ impl AdmissionCell {
             | AutomationState::Unknown => {
                 let before = self.snapshot.clone();
                 self.invalidate_readiness();
+                self.last_manual_input = self.readiness_watermark;
                 let mut effects = Vec::new();
                 self.commit(before, false, &mut effects);
                 Ok(effects)
@@ -1315,6 +1359,76 @@ impl AdmissionCell {
         effects
     }
 
+    // ── Internal auth-recovery continuation (WI 0077) ───────────────────
+
+    /// The OSC stream generation the cell last applied.
+    pub fn osc_generation(&self) -> u64 {
+        self.osc.generation
+    }
+
+    /// Whether the single fixed recovery continuation may be written now for
+    /// a root auth block received at `blocked_sequence` on OSC `generation`.
+    /// This is not a turn and takes no input grant: the controller checks
+    /// grant holders, cancellation, authority and credential usability under
+    /// the same cell lock immediately before the writer ingress. Order: a
+    /// closed boundary, a stale binding, self-resumption, a human's input,
+    /// then readiness of the blocked prompt itself.
+    fn before_recovery_boundary(&self, blocked_sequence: u64) -> bool {
+        blocked_sequence <= self.osc.invalidated_at
+    }
+
+    pub fn check_recovery_continuation(
+        &self,
+        generation: u64,
+        blocked_sequence: u64,
+    ) -> Result<(), RecoveryIngressRefusal> {
+        use RecoveryIngressRefusal as R;
+        if self.stopping || self.ended || self.close_pending || self.protocol_failed {
+            return Err(R::InputUnavailable);
+        }
+        if !self.config.delivery {
+            return Err(R::NoAdmissionBoundary);
+        }
+        if blocked_sequence == 0
+            || generation != self.osc.generation
+            || self.before_recovery_boundary(blocked_sequence)
+        {
+            return Err(R::StaleGeneration);
+        }
+        if self.last_work > blocked_sequence {
+            return Err(R::AlreadyResumed);
+        }
+        if self.last_manual_input > blocked_sequence {
+            return Err(R::ManualInputSinceBlock);
+        }
+        // A guarded turn still being delivered is a writer in flight; an
+        // acknowledged one is the very task the continuation resumes.
+        let delivery_pending = self
+            .turn
+            .as_ref()
+            .is_some_and(|t| t.phase != TurnPhase::Acknowledged);
+        if self.snapshot.state != AutomationState::BlockedAuth
+            || self.known_blocked() != Some(BlockedReason::Auth)
+            || self.snapshot.status_support == StatusSupport::None
+            || self.osc.descendant_veto
+            || self.update.is_some()
+            || delivery_pending
+        {
+            return Err(R::PromptNotReady);
+        }
+        Ok(())
+    }
+
+    /// The continuation passed ingress and is being written: like any write
+    /// into the agent it consumes readiness. It creates no turn.
+    pub fn recovery_continuation_written(&mut self) -> Vec<Effect> {
+        let before = self.snapshot.clone();
+        self.invalidate_readiness();
+        let mut effects = Vec::new();
+        self.commit(before, false, &mut effects);
+        effects
+    }
+
     // ── Credential-update seam (B8) ─────────────────────────────────────
 
     /// Reserve `credential_updating` or `restarting`. The underlying
@@ -1409,7 +1523,7 @@ mod tests {
         }
     }
 
-    fn cell(mode: AutomationMode, native: bool, osc: bool) -> AdmissionCell {
+    pub(super) fn cell(mode: AutomationMode, native: bool, osc: bool) -> AdmissionCell {
         AdmissionCell::new(
             snapshot(mode),
             AdmissionConfig {
@@ -2094,5 +2208,167 @@ mod tests {
         // A fresh report after the boundary is readiness again.
         c.observe(&stamp(ObservationKind::OscIdle, 3));
         assert_eq!(c.snapshot().state, AutomationState::Ready);
+    }
+
+    /// The root auth block and its receive stamp, as the coordinator saw it.
+    fn auth_block(c: &mut AdmissionCell, f: &mut Feed) -> u64 {
+        f.osc(c, ObservationKind::OscIdle);
+        f.osc(c, ObservationKind::Blocked(BlockedReason::Auth));
+        assert_eq!(c.snapshot().state, AutomationState::BlockedAuth);
+        crate::data::automation_observation::next_receive_sequence() - 1
+    }
+
+    #[test]
+    fn recovery_continuation_is_admitted_only_in_the_bound_root_auth_block() {
+        let mut c = cell(AutomationMode::Auto, false, true);
+        let mut f = Feed::new();
+        let blocked = auth_block(&mut c, &mut f);
+        assert_eq!(c.check_recovery_continuation(1, blocked), Ok(()));
+        // Another generation or no boundary: stale binding.
+        assert_eq!(
+            c.check_recovery_continuation(2, blocked),
+            Err(RecoveryIngressRefusal::StaleGeneration)
+        );
+        assert_eq!(
+            c.check_recovery_continuation(1, 0),
+            Err(RecoveryIngressRefusal::StaleGeneration)
+        );
+        // Writing consumes readiness but creates no turn.
+        let revision = c.revision();
+        c.recovery_continuation_written();
+        assert!(c.active_turn().is_none());
+        assert_eq!(c.snapshot().state, AutomationState::BlockedAuth);
+        assert!(c.revision() >= revision);
+        // A permission prompt is never a continuation target.
+        f.osc(&mut c, ObservationKind::Blocked(BlockedReason::Permission));
+        assert_eq!(
+            c.check_recovery_continuation(1, blocked),
+            Err(RecoveryIngressRefusal::PromptNotReady)
+        );
+    }
+
+    #[test]
+    fn recovery_continuation_yields_to_self_resumption_and_human_input() {
+        // Self-resumption after the block suppresses the write.
+        let mut c = cell(AutomationMode::Auto, false, true);
+        let mut f = Feed::new();
+        let blocked = auth_block(&mut c, &mut f);
+        f.osc(&mut c, ObservationKind::OscWorking);
+        f.osc(&mut c, ObservationKind::Blocked(BlockedReason::Auth));
+        assert_eq!(
+            c.check_recovery_continuation(1, blocked),
+            Err(RecoveryIngressRefusal::AlreadyResumed)
+        );
+        // Manual input after the block: the human owns it.
+        let mut c = cell(AutomationMode::Auto, false, true);
+        let mut f = Feed::new();
+        let blocked = auth_block(&mut c, &mut f);
+        c.manual_input().unwrap();
+        assert_eq!(
+            c.check_recovery_continuation(1, blocked),
+            Err(RecoveryIngressRefusal::ManualInputSinceBlock)
+        );
+        // Input before the block does not count against it.
+        let mut c = cell(AutomationMode::Auto, false, true);
+        let mut f = Feed::new();
+        f.osc(&mut c, ObservationKind::OscIdle);
+        c.manual_input().unwrap();
+        let blocked = auth_block(&mut c, &mut f);
+        assert_eq!(c.check_recovery_continuation(1, blocked), Ok(()));
+    }
+
+    #[test]
+    fn recovery_continuation_refuses_closed_input_descendants_and_pending_delivery() {
+        let mut c = cell(AutomationMode::Auto, false, true);
+        let mut f = Feed::new();
+        let blocked = auth_block(&mut c, &mut f);
+        f.osc(&mut c, ObservationKind::OscDescendantVeto(true));
+        assert_eq!(
+            c.check_recovery_continuation(1, blocked),
+            Err(RecoveryIngressRefusal::PromptNotReady)
+        );
+        f.osc(&mut c, ObservationKind::OscDescendantVeto(false));
+        assert_eq!(c.check_recovery_continuation(1, blocked), Ok(()));
+        c.begin_update(false).unwrap();
+        assert_eq!(
+            c.check_recovery_continuation(1, blocked),
+            Err(RecoveryIngressRefusal::PromptNotReady)
+        );
+        c.end_update();
+        c.cancel();
+        assert_eq!(
+            c.check_recovery_continuation(1, blocked),
+            Err(RecoveryIngressRefusal::InputUnavailable)
+        );
+        // A guarded task still in delivery is a writer in flight.
+        let mut c = cell(AutomationMode::Auto, false, true);
+        let mut f = Feed::new();
+        f.osc(&mut c, ObservationKind::OscIdle);
+        let id = c.execution_id().clone();
+        c.check_operation(&id, Some(1), c.revision(), false)
+            .unwrap();
+        c.accept_submit(TurnId::new(), "digest".into(), Some(1));
+        f.osc(&mut c, ObservationKind::Blocked(BlockedReason::Auth));
+        let blocked = crate::data::automation_observation::next_receive_sequence() - 1;
+        assert_eq!(
+            c.check_recovery_continuation(1, blocked),
+            Err(RecoveryIngressRefusal::PromptNotReady)
+        );
+        // Without an established delivery operation there is no boundary.
+        let mut c = AdmissionCell::new(
+            snapshot(AutomationMode::Auto),
+            AdmissionConfig {
+                minimum: AutomationMode::Auto.minimum_status_support(),
+                osc_enabled: true,
+                native_channel: false,
+                delivery: false,
+            },
+            None,
+        );
+        assert_eq!(
+            c.check_recovery_continuation(1, 1),
+            Err(RecoveryIngressRefusal::NoAdmissionBoundary)
+        );
+        c.end();
+    }
+
+    #[test]
+    fn osc_loss_and_clear_retire_readiness_and_a_previous_block_boundary() {
+        // Use the public reducer contract, with an instance-owned observation clock.
+        let mut cell =
+            super::tests::cell(crate::data::automation::AutomationMode::Auto, false, true);
+        let observe = |cell: &mut AdmissionCell, kind| {
+            let sequence = crate::data::automation_observation::next_receive_sequence();
+            cell.observe(&Observation {
+                binding: crate::data::automation_observation::ObservationBinding {
+                    execution_id: cell.execution_id().clone(),
+                    source: ObservationSource::Osc7501,
+                    generation: 1,
+                    sequence,
+                },
+                kind,
+            });
+            sequence
+        };
+        observe(&mut cell, ObservationKind::OscIdle);
+        assert_eq!(cell.snapshot().state, AutomationState::Ready);
+        observe(
+            &mut cell,
+            ObservationKind::SourceLost {
+                reason: "fixture overload".into(),
+            },
+        );
+        assert_ne!(cell.snapshot().state, AutomationState::Ready);
+        let blocked = observe(&mut cell, ObservationKind::Blocked(BlockedReason::Auth));
+        observe(
+            &mut cell,
+            ObservationKind::OscInvalidated {
+                reason: "root status cleared".into(),
+            },
+        );
+        assert_eq!(
+            cell.check_recovery_continuation(1, blocked),
+            Err(RecoveryIngressRefusal::StaleGeneration)
+        );
     }
 }

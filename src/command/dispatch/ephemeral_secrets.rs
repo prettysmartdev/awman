@@ -22,6 +22,9 @@ pub struct SessionGitCredential {
 
 #[derive(Clone, Default)]
 pub struct EphemeralSecrets {
+    /// Local invocation lifecycle; cloned into its execution, never serialized.
+    current_recovery:
+        Option<crate::command::automation::auth_recovery::owner::RecoveryOwnerContext>,
     commands: Arc<Mutex<HashMap<CommandId, Arc<CommandSecrets>>>>,
     /// Session id → credential. Inserted at admission, removed on close,
     /// on setup failure and on admission rollback.
@@ -39,6 +42,19 @@ pub struct EphemeralSecrets {
 }
 
 impl EphemeralSecrets {
+    pub fn recovery_context(
+        &self,
+    ) -> Option<crate::command::automation::auth_recovery::owner::RecoveryOwnerContext> {
+        self.current_recovery.clone()
+    }
+    pub fn with_recovery_context(
+        mut self,
+        context: crate::command::automation::auth_recovery::owner::RecoveryOwnerContext,
+    ) -> Self {
+        self.current_recovery = Some(context);
+        self
+    }
+
     pub fn for_execution(
         &self,
         id: &CommandId,

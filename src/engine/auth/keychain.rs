@@ -239,8 +239,18 @@ pub(crate) fn run_macos_keychain_lookup_in(
     service: &str,
     account: Option<&str>,
 ) -> Option<String> {
+    run_macos_keychain_lookup_result_in(snapshot, service, account)
+        .ok()
+        .flatten()
+}
+
+pub(crate) fn run_macos_keychain_lookup_result_in(
+    snapshot: &crate::data::config::env::EnvSnapshot,
+    service: &str,
+    account: Option<&str>,
+) -> Result<Option<String>, KeychainCallError> {
     if cfg!(test) || snapshot.test_isolation() {
-        return memory::lookup(service, account);
+        return Ok(memory::lookup(service, account));
     }
     let mut cmd = crate::engine::host_cli::command(snapshot, "security");
     cmd.arg("find-generic-password").arg("-s").arg(service);
@@ -248,16 +258,14 @@ pub(crate) fn run_macos_keychain_lookup_in(
         cmd.arg("-a").arg(a);
     }
     cmd.arg("-w");
-    let out = cmd.output().ok()?;
+    let out = run_capped(&mut cmd, None, std::time::Duration::from_secs(5))?;
+    if out.status.code() == Some(MACOS_ITEM_NOT_FOUND) {
+        return Ok(None);
+    }
     if !out.status.success() {
-        return None;
+        return Err(failed(&out));
     }
-    let raw = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if raw.is_empty() {
-        None
-    } else {
-        Some(raw)
-    }
+    Ok(non_empty(&out.stdout))
 }
 
 fn run_linux_secret_lookup_in(

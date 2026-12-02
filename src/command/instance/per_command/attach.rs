@@ -172,6 +172,10 @@ impl InstanceCommandFrontend {
                                 messages.write_message(UserMessage { level: MessageLevel::Warning, text: "terminal control unavailable; watching read-only".into() });
                             }
                         }
+                        Ok(Some(TerminalFrame::AuthRecovery { snapshot })) => {
+                            let mut messages = messages.clone();
+                            messages.report_auth_recovery(&snapshot);
+                        }
                         Ok(Some(TerminalFrame::AutomationState { snapshot })) => {
                             if snapshot.status_support == crate::data::automation::StatusSupport::BestEffort {
                                 let mut messages = messages.clone();

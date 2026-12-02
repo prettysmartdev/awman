@@ -74,7 +74,25 @@ pub fn build_instance(
         }
     }
     crate::engine::agent_runtime::ResolvedAgentOptions::container(options)
-        .and_then(|o| engines.runtime.build(o))
+        .and_then(|resolved| {
+            let definition =
+                crate::engine::agent::AgentRegistry::resolve_for_session(session, agent)?;
+            let fallback = AgentCredentials::default();
+            let recovery =
+                crate::command::automation::auth_recovery::owner::OwnerRecoveryOptions::resolve(
+                    session,
+                    &definition,
+                    run_opts,
+                    credentials.as_ref().unwrap_or(&fallback),
+                    &resolved,
+                    engines,
+                );
+            engines.runtime.build(resolved).map(|instance| {
+                crate::command::automation::auth_recovery::owner::with_owner_recovery(
+                    instance, recovery,
+                )
+            })
+        })
         .map_err(|e| {
             frontend.write_message(UserMessage {
                 level: MessageLevel::Error,

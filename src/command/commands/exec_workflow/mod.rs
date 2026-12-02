@@ -673,6 +673,8 @@ mod shared_frontend;
 pub(crate) use shared_frontend::SharedWorkflowFrontend;
 
 #[cfg(test)]
+mod auth_recovery_journeys;
+#[cfg(test)]
 mod contract_tests;
 #[cfg(test)]
 mod dockerfile_preflight_contracts;

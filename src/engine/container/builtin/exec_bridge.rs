@@ -267,6 +267,7 @@ impl ExecBridge {
                 .send(b"\n".to_vec())
                 .map_err(|_| failed("prompt input channel closed"))?;
         }
+        let recovery = frontend.recovery_observer();
         let status_config = ProgramStatusBridgeConfig {
             answer_queries: io.initial_size.is_some(),
             ..frontend.program_status_config()
@@ -344,6 +345,10 @@ impl ExecBridge {
         let resize_abort = resize_task.abort_handle();
         let output_activity = OutputActivity::new();
         let program_status = ProgramStatusTracker::shared();
+        program_status
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .set_reader_count(2);
         let cleanup_claimed = Arc::new(AtomicBool::new(false));
         let (stop_result, mut grace_stop) = tokio::sync::watch::channel(None);
         let stop_result = Arc::new(stop_result);
@@ -391,19 +396,25 @@ impl ExecBridge {
             .with_redaction(redaction.clone());
         let mut stderr_status = ProgramStatusStream::new(program_status.clone(), status_config)
             .with_redaction(redaction.clone());
+        if let Some(tap) = frontend.recovery_observer() {
+            stdout_status = tap.install(stdout_status);
+            stderr_status = tap.install(stderr_status);
+        }
+
         let query_control = control.clone();
         let event_task = tokio::spawn(async move {
             let mut events = session.events;
             let mut outcome = loop {
                 let event = tokio::select! {
-                    biased;
-                    _ = released.notified(), if sinks.is_some() => {
-                        sinks = None;
-                        output_tail.close_capture();
-                        continue;
-                    }
-                    event = events.recv() => event,
-                };
+                        biased;
+                        _ = released.notified(), if sinks.is_some() => {
+                            sinks = None;
+                            output_tail.close_capture();
+                if let Some(recovery) = &recovery { recovery.finish(crate::data::auth_recovery::AuthRecoveryReason::ExecutionExited).await; }
+                            continue;
+                        }
+                        event = events.recv() => event,
+                    };
                 match event {
                     Ok(ExecEvent::Stdout(bytes)) => {
                         output_activity.touch();

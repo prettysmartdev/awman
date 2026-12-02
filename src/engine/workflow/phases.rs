@@ -663,6 +663,14 @@ impl WorkflowEngine {
                 }),
             );
 
+            if self.remediation_auth_failed {
+                self.set_phase_step_failed(
+                    kind,
+                    idx,
+                    "authentication failure in remediation; no automatic replacement",
+                );
+                break;
+            }
             // The agent was stopped by a cancel: do not retry the step.
             if self.cancel_requested() {
                 self.set_phase_step_failed(kind, idx, "cancelled during on_failure remediation");
@@ -914,7 +922,7 @@ impl WorkflowEngine {
             .execution_for_rendered_step(&synthetic_step, session, &runtime)
             .map_err(RemediationAgentError::Launch)?;
 
-        self.wait_on_failure_agent(execution, &spec.label)
+        self.wait_on_failure_agent(execution, &spec.label, &spec.agent)
             .await
             .map_err(RemediationAgentError::Execution)
     }
@@ -945,27 +953,61 @@ impl WorkflowEngine {
     /// `cancel_requested()` and skips the retry.
     async fn wait_on_failure_agent(
         &mut self,
+        exec: AgentExecution,
+        label: &str,
+        agent: &AgentName,
+    ) -> Result<i32, EngineError> {
+        use super::auth_recovery::{
+            classify_terminal_auth_failure, AuthBlockPolicy, AuthRecoveryWatch,
+        };
+        self.remediation_auth_failed = false;
+        let mut auth = AuthBlockPolicy::new(AuthRecoveryWatch::from_execution(&exec));
+        let tracker = exec.program_status_tracker();
+        let tail = exec.output_tail();
+        let mut last = None;
+        let result = self
+            .drive_remediation(exec, label, &mut auth, &mut last)
+            .await;
+        if let Some(status) = tracker
+            .as_ref()
+            .and_then(super::program_status::final_tracker_status)
+        {
+            auth.note_report(status.as_ref());
+            last = status;
+        }
+        let descriptor = result.as_ref().is_ok_and(|code| *code != 0 && *code != -1)
+            && self.agent_factory.classify_auth_failure(
+                agent,
+                &tail.as_ref().map(|t| t.snapshot_text()).unwrap_or_default(),
+            );
+        self.remediation_auth_failed = !self.cancel_requested()
+            && classify_terminal_auth_failure(last.as_ref(), Some(&mut auth), descriptor);
+        if self.remediation_auth_failed {
+            return Err(EngineError::Other(
+                "authentication failure in remediation; no automatic replacement".into(),
+            ));
+        }
+        result
+    }
+
+    async fn drive_remediation(
+        &mut self,
         mut exec: AgentExecution,
         label: &str,
+        auth: &mut super::auth_recovery::AuthBlockPolicy,
+        last: &mut Option<crate::data::program_status::EffectiveStatus>,
     ) -> Result<i32, EngineError> {
         use crate::engine::agent_runtime::execution::KILLED_EXIT_CODE;
 
         let cancel_handle = exec.cancel_handle();
         let handle = exec.handle().clone();
         let cancel = self.cancel.clone();
-        // Stuck detection only matters under yolo; without it the receiver
-        // stays `None` and that branch never fires.
-        let mut stuck_rx = if self.yolo {
-            // Subscribe before exposing the sender to the frontend. It may
-            // send a stuck event as soon as attach_engine returns.
-            let rx = exec.subscribe_stuck();
-            // Same tab-colouring hookup a main step's container gets.
-            self.frontend
-                .attach_engine(EngineHandles::stuck(exec.stuck_sender()));
-            Some(rx)
-        } else {
-            None
-        };
+        // Reports are observed in every mode for terminal auth classification.
+        // The existing silence/report countdown policy remains yolo-only.
+        let rx = exec.subscribe_stuck();
+        self.frontend
+            .attach_engine(EngineHandles::stuck(exec.stuck_sender()));
+        let mut stuck_rx = Some(rx);
 
         let (wait_tx, mut wait_rx) =
             tokio::sync::oneshot::channel::<Result<AgentExitInfo, EngineError>>();
@@ -995,12 +1037,19 @@ impl WorkflowEngine {
                     self.frontend.report_container_exited(KILLED_EXIT_CODE);
                     return Ok(KILLED_EXIT_CODE);
                 }
+                _ = auth.next_change(), if self.yolo && auth.observed() => {
+                    if auth.changed_routing(last.as_ref()).is_some() {
+                        if let Some(code) = self.remediation_reported(label, last.clone(), &cancel_handle, &mut wait_rx, &mut stuck_rx, (auth, last)).await? { return Ok(code); }
+                    }
+                }
                 Some(event) = Self::recv_stuck(&mut stuck_rx) => {
                     match event {
+                        StuckEvent::Stuck if auth.suspends_stuck() || !self.yolo => continue,
                         StuckEvent::Stuck => {}
                         StuckEvent::Reported(status) => {
+                            if !self.yolo { auth.note_report(status.as_ref()); *last = status; continue; }
                             if let Some(code) = self
-                                .remediation_reported(label, status, &cancel_handle, &mut wait_rx, &mut stuck_rx)
+                                .remediation_reported(label, status, &cancel_handle, &mut wait_rx, &mut stuck_rx, (auth, last))
                                 .await?
                             {
                                 return Ok(code);
@@ -1030,7 +1079,7 @@ impl WorkflowEngine {
                         | MidStepYoloResult::Recovered => continue,
                         MidStepYoloResult::Reported(status) => {
                             if let Some(code) = self
-                                .remediation_reported(label, status, &cancel_handle, &mut wait_rx, &mut stuck_rx)
+                                .remediation_reported(label, status, &cancel_handle, &mut wait_rx, &mut stuck_rx, (auth, last))
                                 .await?
                             {
                                 return Ok(code);
@@ -1056,12 +1105,26 @@ impl WorkflowEngine {
         cancel_handle: &Option<CancelHandle>,
         wait_rx: &mut tokio::sync::oneshot::Receiver<Result<AgentExitInfo, EngineError>>,
         stuck_rx: &mut Option<tokio::sync::broadcast::Receiver<StuckEvent>>,
+        policy: (
+            &mut super::auth_recovery::AuthBlockPolicy,
+            &mut Option<crate::data::program_status::EffectiveStatus>,
+        ),
     ) -> Result<Option<i32>, EngineError> {
+        let (auth, last) = policy;
         use crate::engine::workflow::program_status::{AgentCountdownEnd, ReportedResponse};
         let mut status = status;
         loop {
             self.frontend.report_agent_status(label, status.as_ref());
-            let response = self.reported_response(status.as_ref());
+            auth.note_report(status.as_ref());
+            *last = status.clone();
+            let routing = auth.routing(status.as_ref());
+            auth.mark_applied(routing);
+            let response = super::program_status::respond_to_report(
+                status.as_ref(),
+                self.yolo,
+                self.frontend.supports_interactive_recovery(),
+                routing,
+            );
             if let Some(s) = &status {
                 self.narrate_report(label, s, response);
             }
@@ -1070,10 +1133,11 @@ impl WorkflowEngine {
                 // during setup/teardown, and this path only runs under yolo.)
                 return Ok(None);
             };
-            match self
-                .drive_agent_countdown(label, kind, wait_rx, stuck_rx, None)
-                .await?
-            {
+            let countdown = tokio::select! {
+                result = self.drive_agent_countdown(label, kind, wait_rx, stuck_rx, None) => result?,
+                _ = auth.next_change(), if auth.observed() => { continue; }
+            };
+            match countdown {
                 AgentCountdownEnd::Exited(result) => return result.map(|e| Some(e.exit_code)),
                 AgentCountdownEnd::Expired => {
                     self.msg_info(format!("Stopping '{label}' after its reported status"));

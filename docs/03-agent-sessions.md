@@ -1063,7 +1063,7 @@ awman mounts supported on-disk credentials or passes the host environment variab
 
 For Claude Code, awman reads your OAuth credential from the macOS Keychain (service: `Claude Code-credentials`) — or, on non-macOS hosts, from `~/.claude/.credentials.json` — and writes an awman-authored `.credentials.json` (access token, expiry, and scopes only) into the staged `~/.claude` directory that's mounted into the container. Your refresh token is never captured from the host credential and never mounted into a container.
 
-While the session is running, a background monitor tracks the token's expiry and, before it runs out, pings your host's local Claude Code installation — the same sanctioned check `awman ready` uses — so it rotates its own Keychain entry. awman then atomically rewrites the staged credential file for matching live sessions. This stages the new token; whether the running agent reloads it depends on its native credential cache. A file write alone does not prove that a request used the replacement. If the host can't refresh (asleep, logged out, offline), awman keeps the last-known-good token, warns you, and retries; a workflow step that fails on an auth error is retried once automatically after a fresh refresh. See [Control credential refresh](07-configuration.md#control-credential-refresh-agentsauthrefresh) to change the refresh threshold or turn this off.
+While the session is running, a background monitor tracks the token's expiry and, before it runs out, pings your host's local Claude Code installation — the same sanctioned check `awman ready` uses — so it rotates its own Keychain entry. awman then atomically rewrites the staged credential file for matching live sessions. This stages the new token; whether the running agent reloads it depends on its native credential cache. A file write alone does not prove that a request used the replacement. If the host can't refresh (asleep, logged out, offline), awman keeps the last-known-good token and warns you. A step or task that ends with an authentication error keeps that outcome; awman never reruns it automatically. If a running agent reports that its login was rejected, see [When an agent's login is rejected](#when-an-agents-login-is-rejected). See [Control credential refresh](07-configuration.md#control-credential-refresh-agentsauthrefresh) to change the refresh threshold or turn this off.
 
 Credential-update operations are not yet advertised in `/v1/status`: production launch enrollment and owned credential restarts are unavailable. A restart request is refused before stopping the current execution. Legacy refresh on Windows retains process-local serialization and logs that cross-process locking is unavailable.
 
@@ -1416,10 +1416,106 @@ keeps refreshing it while the agent runs; see
 [Configuration](07-configuration.md#control-credential-refresh-agentsauthrefresh). Replacing a credential
 in a running agent, and restarting an agent to pick up a new one, are **not currently
 offered**: the status endpoint does not advertise them and a request is refused without
-stopping the agent. When a run's credential can no longer be refreshed, start a new
-execution — with `--settings-profile` and `--agent-session` it can continue the same
-native conversation. Credential values never appear in profile snapshots, results, logs
-or events.
+stopping the agent. If a run's credential can no longer be refreshed and the agent has
+exited, start a new execution — with `--settings-profile` and `--agent-session` it can
+continue the same native conversation. A run whose agent is still alive and waiting for
+a login is handled in place; see the next section. Credential values never appear in
+profile snapshots, results, logs or events.
+
+### When an agent's login is rejected
+
+Sometimes a running agent finds that its login no longer works: the token expired, was
+revoked, or was never valid. A supported agent reports this as an authentication block.
+awman acts on that report only when it comes from the agent you launched for the task;
+reports from helper or sub-agents, text in the agent's output, and silence never start
+a recovery, and watching a run from a browser or another machine gives a viewer no extra
+control.
+
+**The agent is never restarted.** Recovery works on the live agent in its own container
+or microVM. awman does not relaunch it, resume its native conversation, or send your
+prompt again. A task that really ended with an authentication error keeps that
+outcome — it is not retried by generic retry, by a failed-step remediation
+(`on_failure`), by dynamic-workflow repair, or by an unattended or `--yolo` run.
+
+**What awman does automatically.** While the block is current, awman checks whether a
+usable credential is now available for the running agent:
+
+- For Claude, awman rereads the host credential it already stages and, if it
+  has changed, rewrites the staged file in the container. If you signed in again on the
+  host, this picks that up.
+- For Codex, OpenCode 1.x and Cline, whose host login store is mounted live, awman
+  notices when that store changes (for example after you run the agent's login on the
+  host) on Linux and macOS. It does not run the provider's CLI to refresh it.
+- awman only refreshes a credential it owns. A key or token you passed with `env()`, a
+  credential owned by a helper script you supply, and a provider-owned store are never
+  replaced with your host subscription. Those cases are reported to you as needing
+  your action.
+
+A changed or rewritten file does not prove the agent accepted it. awman never reports
+"recovered" just because a file changed, and whether a running agent rereads its
+credentials depends on the agent.
+
+**Attempts.** awman makes up to three automatic attempts per execution and credential
+(`agents.auth.refresh.attemptBudget`). Repeated reports, a terminal clearing its status,
+and reconnecting a viewer do not reset the count; a login change made outside awman
+does, and awman's own refresh does not. After the budget is used, awman keeps watching
+for your login but stops trying on its own. There is no "retry locally" button; to try
+again, sign in and continue (below), or run the command again yourself.
+
+**When you are asked to log in.** If awman cannot recover on its own, it tells you why
+in the run's status in the CLI, TUI, web UI or API, in plain categories: no login
+exists on the host, the credential is not one awman owns, the attempts are used up, the
+agent does not report enough to check, or a temporary condition such as a locked keychain
+or a rate limit (which is not treated as "you are logged out"). What you do depends on
+whose login it is:
+
+- **Host login** (Claude's Keychain or credentials file, a mounted Codex, OpenCode 1.x
+  or Cline store): sign in with the agent's own CLI on the host. awman notices the change.
+- **Login stored only inside the run** (OpenCode 2.x and Cursor sessions, or a settings
+  profile): sign in inside the existing agent session.
+- **Credentials you supplied** (`env()` keys, tokens, helper scripts): they are fixed for
+  the life of the process. Fix the credential, then run the command again.
+
+**While waiting.** The run stays alive and cancellable. Cancel, a deadline or an
+expired lease still end it with their true cause. In an attended run, the agent's
+terminal remains available so you can authenticate in place. In an unattended run
+(`--headless`, API, worker, `--yolo`), the run waits instead of failing; awman neither
+auto-advances it nor counts the silence as stuck, and does not replace the step. A
+wait that cannot be resolved (unsupported, attempts exhausted, failed) stops holding
+off the normal stuck and blocked policy; that policy then runs as it would for any
+agent, but a stuck-countdown advance never replays the task.
+
+**Continuing after you log in.** Continue by typing to the same agent. New input you
+send for the task ends the waiting state. awman does not send a continuation prompt
+itself: automatic same-task continuation is not available in this release, so
+nothing resumes by itself once the credential works. If the agent has exited, recovery
+cannot bring it back; run it again. Recovery that awman finishes on its own and a
+continuation after you log in are different things — awman only reports success it can
+observe, and today it does not claim either one as completed.
+
+**Per-agent limits.**
+
+| Agent | Recovery |
+|---|---|
+| Claude | Host login is reread and delivered; OAuth with awman as refresh owner only. An API key, `CLAUDE_CODE_OAUTH_TOKEN` in the environment, `apiKeyHelper`, Bedrock/Vertex credentials, an in-session `/login`, a sandbox (`sbx`) runtime, and `agents.auth.refresh.enabled=false` need you to supply or fix the credential. awman does not run Claude on the host to rotate a rejected login. |
+| Codex | A change to the live `~/.codex` store is observed. An `OPENAI_API_KEY` or settings-profile run needs you to log in or fix the key. |
+| OpenCode 1.x, Cline | A change to the live host store is observed on Linux and macOS. Key environment variables need you. |
+| OpenCode 2.x, Cursor | Login lives inside the run (or in an environment key); you log in inside the agent. |
+| Copilot | Tokens from the environment are yours to replace; whether `~/.copilot` can be observed is not established, so expect to log in. |
+| Antigravity | Its host login is copied once at launch; no automatic recovery. Log in again and run again. |
+| Custom agents | Only keys you pass; no automatic recovery. |
+| ACP launches | awman does not get an authentication status from ACP, and says so; sign-in is up to you. |
+
+On Windows, awman does not watch host credential stores for changes. Plain,
+non-recording sessions, workflow, squad, authoring and chat runs where awman cannot
+safely type into the agent, and runs with input closed also cannot receive any
+automated text; you can still type yourself where input is open.
+
+Two settings turn this off. `agents.auth.refresh.enabled=false` stops all automatic
+recovery (a rejected login is reported as needing you). `agents.programStatus.enabled=false`
+stops awman from reading the agent's status reports, so it cannot see a rejected login at
+all; a healthy launch is not warned about this. See
+[Control credential refresh](07-configuration.md#control-credential-refresh-agentsauthrefresh).
 
 ---
 

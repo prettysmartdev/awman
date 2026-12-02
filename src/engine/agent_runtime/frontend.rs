@@ -465,6 +465,22 @@ pub trait AgentFrontend: UserMessageSink + Send {
     fn terminal_source(&self) -> Option<crate::data::execution_event::EventSource> {
         None
     }
+    /// Private owner capability, installed before bridge readers start.
+    fn recovery_observer(
+        &self,
+    ) -> Option<crate::engine::agent_runtime::execution::RecoveryObserver> {
+        None
+    }
+    /// Apply raw evidence to admission outside the tracker lock.
+    fn recovery_observation(
+        &mut self,
+        _observation: crate::data::automation_observation::Observation,
+    ) {
+    }
+    fn recovery_execution_id(&self) -> Option<crate::data::ids::ExecutionId> {
+        None
+    }
+
     /// Engine launch configuration; wrappers may supply the resolved option
     /// for runtimes whose launch plans do not carry bridge configuration.
     fn program_status_config(
@@ -553,6 +569,20 @@ impl<F: AgentFrontend + ?Sized> AgentFrontend for std::sync::Arc<std::sync::Mute
     fn terminal_source(&self) -> Option<crate::data::execution_event::EventSource> {
         self.lock().unwrap().terminal_source()
     }
+    fn recovery_observer(
+        &self,
+    ) -> Option<crate::engine::agent_runtime::execution::RecoveryObserver> {
+        self.lock().unwrap().recovery_observer()
+    }
+    fn recovery_observation(
+        &mut self,
+        observation: crate::data::automation_observation::Observation,
+    ) {
+        self.lock().unwrap().recovery_observation(observation);
+    }
+    fn recovery_execution_id(&self) -> Option<crate::data::ids::ExecutionId> {
+        self.lock().unwrap().recovery_execution_id()
+    }
     fn program_status_config(
         &self,
     ) -> crate::engine::agent_runtime::program_status::ProgramStatusBridgeConfig {
@@ -609,6 +639,12 @@ struct InactivityFrontend {
     timeout: Duration,
 }
 impl UserMessageSink for InactivityFrontend {
+    fn report_auth_recovery(
+        &mut self,
+        snapshot: &crate::data::auth_recovery::AuthRecoverySnapshot,
+    ) {
+        self.frontend.report_auth_recovery(snapshot);
+    }
     fn write_message(&mut self, message: crate::data::message::UserMessage) {
         self.frontend.write_message(message);
     }
@@ -632,6 +668,20 @@ impl AgentFrontend for InactivityFrontend {
     }
     fn terminal_source(&self) -> Option<crate::data::execution_event::EventSource> {
         self.frontend.terminal_source()
+    }
+    fn recovery_observer(
+        &self,
+    ) -> Option<crate::engine::agent_runtime::execution::RecoveryObserver> {
+        self.frontend.recovery_observer()
+    }
+    fn recovery_observation(
+        &mut self,
+        observation: crate::data::automation_observation::Observation,
+    ) {
+        self.frontend.recovery_observation(observation);
+    }
+    fn recovery_execution_id(&self) -> Option<crate::data::ids::ExecutionId> {
+        self.frontend.recovery_execution_id()
     }
     fn program_status_config(
         &self,

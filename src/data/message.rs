@@ -34,6 +34,17 @@ pub trait UserMessageSink: Send + Sync {
     /// Drain queued messages (no-op for sinks that render live). Idempotent.
     fn replay_queued(&mut self);
 
+    /// Sanitized execution-owned recovery projection. Observer implementations only render.
+    fn report_auth_recovery(
+        &mut self,
+        snapshot: &crate::data::auth_recovery::AuthRecoverySnapshot,
+    ) {
+        self.write_message(UserMessage {
+            level: MessageLevel::Info,
+            text: crate::data::auth_recovery::recovery_status_text(snapshot),
+        });
+    }
+
     /// A stale image's rebuild failed and the session keeps its previous
     /// image (WI 0163). Event frontends override this to post the structured
     /// `image_stale` event; every other sink shows its text as a warning.
@@ -105,6 +116,12 @@ impl<S: UserMessageSink + ?Sized> UserMessageSink for std::sync::Arc<std::sync::
         self.lock().unwrap().replay_queued();
     }
 
+    fn report_auth_recovery(
+        &mut self,
+        snapshot: &crate::data::auth_recovery::AuthRecoverySnapshot,
+    ) {
+        self.lock().unwrap().report_auth_recovery(snapshot);
+    }
     fn report_image_stale(&mut self, warning: &crate::data::execution_event::ImageStaleWarning) {
         self.lock().unwrap().report_image_stale(warning);
     }

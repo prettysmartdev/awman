@@ -740,6 +740,7 @@ impl Host {
             view.cancels
                 .insert(picked.lease_id.clone(), run.active.control.cancelled());
             let mut engines = self.engines.clone();
+            engines.set_auth_recovery_context(run.active.recovery_context());
             engines.lease_workflow_review = run.plan.workflow_review.clone();
             view.terminal_input
                 .insert(picked.lease_id.clone(), run.lease.remote_input);
@@ -1182,6 +1183,7 @@ impl ManualRun {
             let leases = LeaseStore::open(store.clone()).map_err(|e| e.to_string())?;
             leases.insert(&record).map_err(|e| e.to_string())?;
             let active = Arc::new(Active {
+                recovery_reason: Arc::new(Mutex::new(None)),
                 foreground_seen: Default::default(),
                 started: AtomicBool::new(false),
                 _owner: owner,
@@ -1381,9 +1383,12 @@ impl ManualRun {
                 let timeout = tokio_util::task::AbortOnDropHandle::new(tokio::spawn({
                     let control = control.clone();
                     let timeout = lease.item.exec.timeout_ms;
+                    let recovery_reason = active.recovery_reason.clone();
                     async move {
                         if let Some(ms) = timeout {
                             tokio::time::sleep(Duration::from_millis(ms)).await;
+                            *recovery_reason.lock().unwrap_or_else(|p| p.into_inner()) =
+                                Some(crate::data::auth_recovery::AuthRecoveryReason::RunDeadline);
                             control.cancelled().cancel();
                         }
                     }
@@ -1853,6 +1858,20 @@ impl ProxyRun {
             argv: command.iter().chain(&args).cloned().collect(),
         };
         let mut engines = engines.clone();
+        let recovery_expiry = lease.expires_at;
+        engines.set_auth_recovery_context(
+            crate::command::automation::auth_recovery::owner::RecoveryOwnerContext {
+                cancelled: cancel.clone(),
+                awaiting_input: None,
+                reason: Arc::new(move || {
+                    if chrono::Utc::now() >= recovery_expiry {
+                        crate::data::auth_recovery::AuthRecoveryReason::LeaseExpired
+                    } else {
+                        crate::data::auth_recovery::AuthRecoveryReason::UserCancelled
+                    }
+                }),
+            },
+        );
         engines.lease_workflow_review = Some(Arc::new(policy::LeaseWorkflowReview::foreground()));
         let read_only = value["read_only"]
             .as_bool()

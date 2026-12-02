@@ -53,10 +53,26 @@ make release  # one-command release; see aspec/devops/release.md
 - **Never execute any agent/code assistant directly on the host machine**, with one
   accepted exception: the `HostAgentPinger` readiness/credential-refresh ping defined in
   `aspec/architecture/security.md`. It is the only type allowed to spawn an agent binary
-  on the host, only for its listed triggers, with a fixed greeting, no task or repository
-  content, an empty private working directory, and a first-party executable resolved from
-  an installed location outside the checkout. Do not add triggers, a second host-agent
-  mechanism, or a fallback to an unvalidated program name; do not remove the exception.
+  on the host, only for its four listed triggers. Trigger (d) is for a current root
+  auth block on a live owned execution, to rotate only that execution's verified
+  first-party OAuth authority with awman as refresh owner; never for API keys,
+  a provider-owned refresh source, or custom `[ping]`, and only within the bounded
+  recovery episode described in `aspec/architecture/security.md`. Custom `[ping]`
+  remains full-ready-only under trigger (a). Pings use a fixed greeting, no
+  task/repository/report content, argv-only execution, an empty private cwd,
+  bounded timeouts and child cleanup; first-party executables must resolve to
+  validated installed locations outside the checkout. For first-party pings,
+  effective arguments, inherited environment/settings, plugins and startup hooks
+  must be shown unable to run tools, else the ping method is unavailable. No
+  broader mounts are authorized. Do not add triggers, a second host-agent
+  mechanism, or a fallback to an unvalidated program name; do not remove the
+  exception. Auth recovery never restarts, relaunches, natively resumes or replays
+  tasks, including generic unattended retry or `on_failure` remediation of
+  classified auth failures. An internal same-task continuation uses existing
+  single-writer admission, cannot steal or write past a held human input grant,
+  cannot become a second task, and cannot use `try_inject_stdin` or its
+  fresh-agent fallback. Remote viewers, OSC reports and worker status messages
+  gain no privileges.
 - All agent work (tasks, prompts, repository access) runs inside containers or microVMs
   (images built from `Dockerfile.dev`); the ping above never carries any of it
 - Only mount the current directory or Git repo root to containers — never parent directories

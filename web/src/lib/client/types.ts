@@ -1,3 +1,4 @@
+import type { AuthRecoverySnapshot } from './authRecovery';
 /**
  * Hand-written TypeScript mirror of awman's Rust serde wire types.
  *
@@ -1147,6 +1148,7 @@ export type TerminalAutomationFrame =
 
 // Rust: data::terminal::TerminalFrame (tag = "type") — server → client, JSON text messages
 export type TerminalFrame =
+  | { type: 'auth_recovery'; snapshot: AuthRecoverySnapshot }
   | TerminalAutomationFrame
   /** A refused client frame (`input_not_allowed`, `control_held`, `input_backpressure`, `conflict`, `invalid_request`…); socket stays open. */
   | { type: 'error'; code: string; error: string }
@@ -1198,6 +1200,7 @@ export interface EventSource {
 
 // Rust: data::terminal::TerminalRecord — `GET /v1/terminals[?owner_id=]` items, `GET /v1/terminals/{id}`
 export interface TerminalRecord {
+  auth_recovery?: AuthRecoverySnapshot;
   credential_updates?: EffectiveCredentialUpdates | null;
   automation?: AutomationSnapshot;
   id: TerminalId;
@@ -1821,7 +1824,7 @@ export const DETACH_REASONS = [
   'protocol_error',
 ] as const;
 
-export const TERMINAL_FRAME_TYPES = ['error', 'snapshot', 'output', 'resize', 'exit', 'lagged', 'automation_state', 'turn_accepted', 'turn_result', 'execution_closed', 'execution_replaced', 'credential_update_state', 'operation_error'] as const;
+export const TERMINAL_FRAME_TYPES = ['error', 'snapshot', 'output', 'resize', 'exit', 'lagged', 'auth_recovery', 'automation_state', 'turn_accepted', 'turn_result', 'execution_closed', 'execution_replaced', 'credential_update_state', 'operation_error'] as const;
 export const TERMINAL_CLIENT_FRAME_TYPES = ['input', 'resize', 'take_control', 'detached', 'submit_turn', 'close_execution'] as const;
 
 /* Compile-time guarantees that the runtime lists match the unions exactly. */

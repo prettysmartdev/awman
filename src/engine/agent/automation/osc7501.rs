@@ -38,10 +38,15 @@ impl OscLifecycle {
     /// `enabled` is the resolved `agents.programStatus.enabled`; when false
     /// nothing is ever emitted (OSC fallback is disabled, not re-enabled).
     pub fn new(execution_id: ExecutionId, enabled: bool) -> Self {
+        Self::with_generation(execution_id, enabled, 1)
+    }
+
+    /// The execution owner preserves this clock when replacing its streams.
+    pub fn with_generation(execution_id: ExecutionId, enabled: bool, generation: u64) -> Self {
         Self {
             execution_id,
-            enabled,
-            generation: 1,
+            enabled: enabled && generation > 0,
+            generation,
             sequence: 0,
             vetoes: BTreeSet::new(),
             overflowed: false,
@@ -85,9 +90,11 @@ impl OscLifecycle {
             return Vec::new();
         }
         self.ended = true;
-        vec![self.emit(ObservationKind::OscInvalidated {
+        let observation = self.emit(ObservationKind::OscInvalidated {
             reason: "terminal stream ended".into(),
-        })]
+        });
+        self.generation = self.generation.saturating_add(1);
+        vec![observation]
     }
 
     fn reset(&mut self, reason: &str) -> Vec<Observation> {
@@ -99,7 +106,10 @@ impl OscLifecycle {
         })];
         // A new generation: no report of the old one can complete a turn
         // begun under the lost inference.
-        self.generation += 1;
+        match self.generation.checked_add(1) {
+            Some(generation) => self.generation = generation,
+            None => self.ended = true,
+        }
         if had_veto {
             out.push(self.emit(ObservationKind::OscDescendantVeto(false)));
         }
@@ -147,6 +157,9 @@ impl OscLifecycle {
         if vetoing {
             if !self.vetoes.contains(id) && self.vetoes.len() >= MAX_DESCENDANT_VETOES {
                 // Never evict a veto: invalidate until resynchronization.
+                if self.overflowed {
+                    return Vec::new();
+                }
                 self.overflowed = true;
                 return vec![self.emit(ObservationKind::OscInvalidated {
                     reason: "descendant status records overflowed".into(),

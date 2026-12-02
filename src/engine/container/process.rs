@@ -212,6 +212,7 @@ pub(super) fn bridge_config_for(
         acp_gates: None,
         terminal: None,
         program_status: Default::default(),
+        recovery: None,
     }
 }
 
@@ -311,6 +312,7 @@ impl AgentInstance for ContainerInstance {
 
         let mut bridge_cfg =
             bridge_config_for(cli.clone(), &self.name, grace_timeout, stuck_timeout);
+        bridge_cfg.recovery = frontend.recovery_observer();
         bridge_cfg.program_status = self.options.program_status;
         bridge_cfg.output_redaction = self.options.output_redaction.clone();
         bridge_cfg.terminal = frontend.terminal_launch();

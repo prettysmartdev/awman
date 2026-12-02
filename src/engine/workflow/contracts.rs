@@ -1261,3 +1261,66 @@ async fn unconfirmed_stop_and_unrelated_errors_do_not_offer_retry() {
         assert!(failures.lock().unwrap().is_empty());
     }
 }
+
+#[tokio::test]
+async fn unattended_resume_refuses_a_persisted_auth_failure_without_launching() {
+    struct NoHuman;
+    impl UserMessageSink for NoHuman {
+        fn write_message(&mut self, _: UserMessage) {}
+        fn replay_queued(&mut self) {}
+    }
+    impl WorkflowFrontend for NoHuman {
+        fn yolo_countdown_tick(
+            &mut self,
+            _: &str,
+            _: Duration,
+            _: Duration,
+        ) -> Result<YoloTickOutcome, EngineError> {
+            Ok(YoloTickOutcome::Cancel)
+        }
+        fn show_workflow_control_board(
+            &mut self,
+            _: &WorkflowState,
+            _: &AvailableActions,
+        ) -> Result<NextAction, EngineError> {
+            panic!("an unattended restart cannot authorize a rerun")
+        }
+        fn supports_interactive_recovery(&self) -> bool {
+            false
+        }
+        fn confirm_resume(&mut self, _: &ResumeMismatch) -> Result<bool, EngineError> {
+            Ok(true)
+        }
+        fn report_step_status(&mut self, _: &WorkflowStep, _: WorkflowStepStatus) {}
+        fn report_workflow_completed(&mut self, _: &WorkflowOutcome) {}
+    }
+    let sandbox = TestSandbox::for_test(TestCase::component("engine::workflow::contracts::unattended_resume_refuses_a_persisted_auth_failure_without_launching"));
+    let trace = Arc::new(Mutex::new(Trace::default()));
+    let (mut previous, _) = engine(&sandbox, trace.clone(), false, 0, false, false).await;
+    previous.state.auth_failed_steps.insert("build".into());
+    previous
+        .state
+        .set_status("build", StepState::Running { container_id: None });
+    previous.persist().unwrap();
+    let session = previous.session.clone();
+    drop(previous);
+    let (started, _) = tokio::sync::mpsc::unbounded_channel();
+    let result = WorkflowEngine::resume(
+        &session,
+        WorkflowSpec::new(definition(false)),
+        WorkflowEngineDeps {
+            frontend: Box::new(NoHuman),
+            agent_factory: Box::new(Runtime {
+                trace: trace.clone(),
+                hold: false,
+                started,
+            }),
+        },
+    )
+    .await;
+    assert!(
+        matches!(result, Err(EngineError::Other(ref reason)) if reason.contains("authentication"))
+    );
+    assert!(trace.lock().unwrap().launched.is_empty());
+    sandbox.finish();
+}

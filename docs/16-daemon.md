@@ -272,6 +272,20 @@ for the protocol.
   status but never replays turns, resubmits a task or takes control. The terminal
   ends when the agent exits, the command is cancelled or the owner closes the
   execution.
+- **Auth recovery status.** The daemon reports a sanitized `auth_recovery`
+  snapshot for the live execution. Recovery is coordinated by that execution's
+  owner using the credential authority bound to it. The snapshot can report
+  `checking`, `credential_delivered`, `continuation_delivered`,
+  `awaiting_user_auth`, `automatic_exhausted`, `unsupported`, `resumed`,
+  `failed` or `cancelled`. Its optional `outcome` is
+  `resumed_automatically`, `manual_auth_required` or
+  `resumed_after_user_auth`; these describe the recovery episode, not command
+  success. Credential or continuation delivery alone does not prove that the
+  agent consumed it or resumed. No native recovery route is currently qualified
+  to report a resumed outcome. The local terminal WebSocket sends this snapshot
+  only when the client opts in with `?auth_recovery=true`; reconnecting restores
+  the current view and does not start recovery or reset its attempt budget.
+  Viewers and status reports cannot refresh credentials or grant input authority.
 - **Restarts.** If the daemon stops while an execution is running, the execution is
   recorded as lost (`execution_lost`, or `delivery_unknown` when a task was reserved but
   never seen consumed) and is **not** re-queued or replayed. Its profile stays `closing`

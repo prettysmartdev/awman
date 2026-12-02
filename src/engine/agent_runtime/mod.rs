@@ -28,6 +28,7 @@ use crate::engine::error::EngineError;
 use crate::engine::sandbox::options::ResolvedSandboxOptions;
 use crate::engine::sandbox::SandboxRuntime;
 
+pub mod auth_recovery;
 pub mod background;
 pub mod capabilities;
 

@@ -123,6 +123,22 @@ pub struct Engines {
 }
 
 impl Engines {
+    pub fn auth_recovery_context(
+        &self,
+    ) -> Option<crate::command::automation::auth_recovery::owner::RecoveryOwnerContext> {
+        self.ephemeral_secrets.recovery_context()
+    }
+    pub fn set_auth_recovery_context(
+        &mut self,
+        context: crate::command::automation::auth_recovery::owner::RecoveryOwnerContext,
+    ) {
+        self.ephemeral_secrets = Arc::new(
+            (*self.ephemeral_secrets)
+                .clone()
+                .with_recovery_context(context),
+        );
+    }
+
     pub fn command_secrets(&self) -> Option<Arc<crate::data::secret::CommandSecrets>> {
         self.ephemeral_secrets.current()
     }

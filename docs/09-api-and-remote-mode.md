@@ -1748,6 +1748,39 @@ curl -sk https://localhost:9876/v1/worker/commands/<command-id>/events \
   are sent when the effective status changes; clearing a report produces no
   status event. The event's `source` identifies its workflow step when
   available. These events are also persisted with the command's event log.
+- Live auth recovery produces an `auth_recovery` SSE event. Its `data.snapshot`
+  is an owner-issued, sanitized status projection with `episode`, `revision`,
+  `attempt_budget`, `state`, `attempt_count`, optional `reason`, `next_action`,
+  and optional `outcome`. `state` is one of `checking`,
+  `credential_delivered`, `continuation_delivered`, `awaiting_user_auth`,
+  `automatic_exhausted`, `unsupported`, `resumed`, `failed`, or `cancelled`.
+  The `reason` and `next_action` fields use fixed enum codes; they do not carry
+  free-form login instructions. An `outcome`, when present, is
+  `resumed_automatically`, `manual_auth_required`, or
+  `resumed_after_user_auth`. These outcome classes describe the recovery
+  episode, not command success. Delivery of a credential or continuation does
+  not prove that the agent consumed it or resumed. No native recovery route is
+  currently qualified to report a resumed outcome.
+- Recovery runs at the execution owner against the credential authority bound
+  to that live execution. Remote viewers and status reports can observe the
+  projection, but cannot refresh credentials, request recovery, or grant input
+  authority. Reconnecting to an event stream replays status events from its
+  cursor; reconnecting to a terminal restores its current snapshot. Neither
+  action starts recovery, continues the task, nor resets its attempt budget.
+
+The state values describe the current recovery episode:
+
+| `state` | Meaning |
+|---|---|
+| `checking` | The owner is checking the bound source or an eligible recovery method. |
+| `credential_delivered` | Credential delivery through an authorized route succeeded; consumption is unconfirmed. |
+| `continuation_delivered` | The one admitted continuation was delivered; task resumption is unconfirmed. |
+| `awaiting_user_auth` | Evidence shows that user authentication is required; `next_action` gives a fixed, sanitized action. |
+| `automatic_exhausted` | The attempt budget is spent; low-cost observation may continue. |
+| `unsupported` | No qualified automatic route is available for this execution. |
+| `resumed` | Correlated evidence proves auth cleared and the live task resumed or completed; no native route is currently qualified to report this. |
+| `failed` | A recovery operation failed; inspect the fixed `reason` code. |
+| `cancelled` | Recovery ended because it was cancelled or its binding was invalidated. |
 - The informational waiting event uses `attempt: 0` and `sequence: 0`; it is not a persisted event or a resume position.
 - Normal completion drains buffered stdout/stderr before the final workflow completion notifications and `done`. If a backend leaves an output pipe open, the server waits up to five seconds, logs a warning, and completes; trailing output may be missing in that exceptional case.
 - API stdout/stderr are published as lines. Ordinary text and stderr lines retain at most a 64 KiB prefix; if a line is longer, the excess is skipped through the next newline and the emitted line ends with ` [line truncated]`. Invalid UTF-8 is decoded lossily, and a final nonempty line without a newline is still emitted. Structured stdout frames are accepted up to 8 MiB; an oversized frame produces only a bounded activity hint, not its raw contents.
@@ -2734,7 +2767,14 @@ above, the server may send:
 | `turn_result` | The turn finished: `request_id`, `execution_id`, `turn_id`, `result` |
 | `execution_closed` | A `close_execution` finished: `request_id`, `execution_id`, final command `result` |
 | `execution_replaced` | A new execution continues in the same terminal (reserved for credential-driven restarts, which are not currently offered) |
+| `auth_recovery` | Optional local daemon owner status snapshot; sent only when the WebSocket upgrade includes `?auth_recovery=true` |
 | `operation_error` | A correlated refusal: `request_id`, `code`, `error` |
+
+On the local daemon terminal API, the `auth_recovery` frame carries `snapshot` with `episode`, `revision`,
+`attempt_budget`, `state`, `attempt_count`, optional `reason`, `next_action`,
+and optional `outcome`. State and outcome values have the same meanings and
+qualification limits as the [`auth_recovery` SSE event](#stream-command-logs-live). This is a
+read-only status opt-in; it does not grant credential or input authority.
 
 The client sends `submit_turn` (`request_id`, `execution_id`, `expected_revision`,
 `prompt`) and `close_execution` (`request_id`, `execution_id`, `expected_revision`).

@@ -47,6 +47,7 @@ use crate::engine::workflow::step_commands::PhaseStepSpec;
 use crate::engine::workflow::step_commands::StepCommandOptions;
 
 pub mod actions;
+pub mod auth_recovery;
 pub mod context_files;
 pub mod factory;
 pub mod frontend;
@@ -254,6 +255,10 @@ struct ActiveParallelStep {
         Option<crate::engine::agent_runtime::program_status::SharedProgramStatusTracker>,
     agent: AgentName,
     model: Option<String>,
+    /// Live auth-block recovery policy for this execution (WI 0077): the
+    /// owner's published recovery projection, if any, and the current root
+    /// auth block's routing and exit classification.
+    auth: auth_recovery::AuthBlockPolicy,
     /// Which launch of this step the slot belongs to. The parallel path
     /// ignores a wait future whose id no longer matches (its container was
     /// killed and the step relaunched). Always `0` on the single-step path.
@@ -329,6 +334,7 @@ pub struct WorkflowEngineDeps {
 }
 
 pub struct WorkflowEngine {
+    remediation_auth_failed: bool,
     ci_token: Option<SecretString>,
     ci_destination: Option<String>,
     ci_refused_binaries: Vec<String>,
@@ -358,13 +364,14 @@ pub struct WorkflowEngine {
     non_interactive: bool,
     abort_on_failure_triggered: bool,
     last_exit_info: Option<AgentExitInfo>,
-    /// Automatic credential refresh/retry is permitted once per workflow step.
-    /// Kept independently of an individual container slot so a relaunch cannot
-    /// reset the guard.
-    auth_retries_used: HashSet<String>,
-    /// Steps the unattended failure path has already auto-retried once. Kept
-    /// separate from `auth_retries_used` so a credential refresh and a failure
-    /// retry cannot consume each other.
+    /// Steps whose latest attempt ended on a classified authentication
+    /// failure (WI 0077): a final root auth report, an auth recovery episode
+    /// still open at exit, or the agent descriptor's failure signature. The
+    /// classification never authorizes recovery or relaunch; it only takes
+    /// the failure out of every automatic retry. Cleared when the step is
+    /// launched again by an explicit user action.
+    auth_failed_steps: HashSet<String>,
+    /// Steps the unattended failure path has already auto-retried once.
     auto_retried_steps: HashSet<String>,
     /// Source of `ActiveParallelStep::launch_id` for parallel launches.
     next_launch_id: u64,
@@ -776,6 +783,13 @@ impl WorkflowEngine {
             });
         }
 
+        // A default/headless answer cannot authorize an auth-failed rerun.
+        if !frontend.supports_interactive_recovery() && !state.auth_failed_steps.is_empty() {
+            return Err(EngineError::Other(
+                "workflow stopped on authentication; an explicit attended owner rerun is required"
+                    .into(),
+            ));
+        }
         let interrupted = state.interrupted_running_steps();
         if !interrupted.is_empty() {
             frontend.write_message(crate::data::message::UserMessage {
@@ -863,6 +877,7 @@ impl WorkflowEngine {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         frontend.attach_engine(EngineHandles::requests(tx));
         Ok(Self {
+            remediation_auth_failed: false,
             session: session.clone(),
             ci_token: None,
             ci_destination: None,
@@ -871,7 +886,7 @@ impl WorkflowEngine {
             step_command_options: Vec::new(),
             workflow,
             dag,
-            state,
+            state: state.clone(),
             state_store,
             effective_config,
             frontend,
@@ -888,7 +903,7 @@ impl WorkflowEngine {
             non_interactive: false,
             abort_on_failure_triggered: false,
             last_exit_info: None,
-            auth_retries_used: HashSet::new(),
+            auth_failed_steps: state.auth_failed_steps.clone(),
             auto_retried_steps: HashSet::new(),
             next_launch_id: 0,
             parallel_group_prompts: None,
@@ -1368,3 +1383,6 @@ pub fn workflow_name_for(workflow: &Workflow) -> String {
 
 #[cfg(test)]
 mod contracts;
+
+#[cfg(test)]
+mod auth_recovery_contracts;

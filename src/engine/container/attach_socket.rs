@@ -275,7 +275,7 @@ mod unix_impl {
                         let (tag, bytes, exited) = match frame {
                             Some(TerminalFrame::Snapshot { screen, .. } | TerminalFrame::Output { bytes: screen }) => (Tag::Output, screen, false),
                             Some(TerminalFrame::Exit { code }) => (Tag::Exit, code.to_le_bytes().to_vec(), true),
-                            Some(TerminalFrame::Error { .. } | TerminalFrame::History { .. } | TerminalFrame::Resize { .. } | TerminalFrame::Lagged | TerminalFrame::AutomationState { .. } | TerminalFrame::TurnAccepted { .. } | TerminalFrame::TurnResult { .. } | TerminalFrame::ExecutionClosed { .. } | TerminalFrame::ExecutionReplaced { .. } | TerminalFrame::CredentialUpdateState { .. } | TerminalFrame::OperationError { .. }) => continue,
+                            Some(TerminalFrame::Error { .. } | TerminalFrame::History { .. } | TerminalFrame::Resize { .. } | TerminalFrame::Lagged | TerminalFrame::AuthRecovery { .. } | TerminalFrame::AutomationState { .. } | TerminalFrame::TurnAccepted { .. } | TerminalFrame::TurnResult { .. } | TerminalFrame::ExecutionClosed { .. } | TerminalFrame::ExecutionReplaced { .. } | TerminalFrame::CredentialUpdateState { .. } | TerminalFrame::OperationError { .. }) => continue,
                             None => return,
                         };
                         if write_frame_bounded(&mut writer, tag, &bytes, WRITE_TIMEOUT).await.is_err() || exited { return; }
@@ -469,7 +469,11 @@ mod unix_impl {
             let output_tail = Arc::new(OutputTail::with_default_capacity());
             let output_activity = OutputActivity::new();
             let program_status = ProgramStatusTracker::shared();
-            let mut status_stream = ProgramStatusStream::new(program_status.clone(), status_config);
+            let status_stream = ProgramStatusStream::new(program_status.clone(), status_config);
+            let mut status_stream = match frontend.recovery_observer() {
+                Some(tap) => tap.install(status_stream),
+                None => status_stream,
+            };
             let query_stdin = stdin_injector.clone();
             let (exit_tx, exit_rx) = std::sync::mpsc::channel::<Result<i32, EngineError>>();
             let cancelled = Arc::new(AtomicBool::new(false));

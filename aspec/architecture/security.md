@@ -66,6 +66,103 @@ Resolved env grants and secret overrides are registered before runtime output is
 published. Streaming redaction precedes terminal replay, status parsing, logs and
 failure tails, and protects secrets spanning byte chunks.
 
+## Live auth-block recovery
+
+Recovery acts only on the already authorized task in its still-live owned
+execution. This policy supersedes historical exited-step auth retry instructions,
+including completed WI 0107, section 5, and old post-exit recovery test/evidence
+references. Authentication recovery never restarts, relaunches or replays a task
+or starts a replacement agent. Classified terminal auth failures are ineligible
+for generic unattended retry and auth-driven remediation/review relaunches. This
+applies to sequential and parallel steps, dynamic leaders and generated steps,
+squad agents, final-step review, interactive and headless sessions, ACP, daemon
+and worker executions, regardless of yolo or unattended mode. An exited process
+retains its terminal outcome; its final report or error signature can classify a
+failure but cannot authorize recovery execution. "Never replay" covers every
+automatic mechanism, auth-specific or generic: step retry, `on_failure`
+remediation, review relaunch, dynamic regeneration, replacement agents, native
+session resume (`--agent-session` or a provider resume flag) and any "reload"
+that terminates or re-executes the agent process or its container. An execution
+that exits while an auth episode is open, awaiting user auth or exhausted is a
+classified auth failure for this rule. A human's explicit, owner-local rerun of
+a step or task is an ordinary user command, not recovery; no unattended, yolo or
+default answer may select it.
+
+- **Observation is not authority.** Only a current root auth report (no descendant
+  `id`) on a stream generation bound by the execution owner can open an episode.
+  Raw OSC lifecycle observations are evaluated before display aggregation or
+  debounce. Descendant, stale and unbound reports, report text, titles, app names,
+  silence and error prose cannot select credentials or authorize a host ping.
+  OSC reports, remote viewers and worker status messages confer no privileges;
+  the executing owner must independently validate its local execution binding,
+  credential authority and admission. Root clear, terminal reset, disconnect and
+  stream end invalidate that binding and cancel pending operations; a fresh
+  binding is required before another recovery. Clearing a report is not success.
+- **Credential authority stays pinned.** Trigger (d) requires the affected
+  execution's verified first-party OAuth source with awman as its single refresh
+  owner. Preserve the selected account/profile, effective provider, auth mode,
+  explicit environment credentials and precedence. Never substitute a host
+  subscription for an API key, refresh a provider-owned source or choose a source
+  from report content. Revalidate the live binding before refresh and delivery;
+  coalesce periodic, pre-step and live requests under the same source lock. A
+  rejected token may require a check despite a future or unknown expiry; a failed
+  pre-read permits a check only when it can safely repair the verified bound
+  source. Require a successful post-read and evidence that the selected credential
+  changed or is usable. Ping exit zero, expiry or file metadata alone is not
+  proof. Preserve last-known-good material on failure and register replacement
+  secrets for redaction before any output. Delivery uses only the existing
+  authorized credential route; no broader mounts or refresh-token delivery.
+  Every host ping caused by an auth observation is a trigger (d) ping, whatever
+  code path runs it: recovery must not force, accelerate or reschedule trigger
+  (b) or (c) to escape (d)'s scope, budget or backoff, and (d) pings share the
+  per-agent backoff and source lock of (b). Auth reports are untrusted agent
+  output that any process in the sandbox can forge, so they may prompt only a
+  bounded check, never credential authority or an unbounded ping rate.
+- **Continuation is an internal operation on the same task.** Layer 2 may admit
+  at most one fixed continuation per recovered episode through the existing
+  single-writer guarded input path: `Authentication has been refreshed. Continue the current task from where you stopped.`
+  It is not a second task, a new input grant, or permission to resend the original
+  prompt. It cannot take, revoke or bypass a human's `InputGrant`: nothing is
+  written while a human or remote client holds input control, or once manual
+  input has been admitted since the block was observed; the task stays paused
+  with a reason and the human may continue it. A new internal admission operation
+  is allowed only inside the existing admission lock and writer ingress, never as
+  another writer path. An execution without an owned single-writer admission
+  boundary, or whose terminal has an ungated writer (such as an attach socket
+  without the hub), cannot receive a continuation and reports `unsupported`. A
+  qualified ACP continuation is only a turn in the same session through its
+  protocol driver, never a new session. Under the existing admission lock, immediately before writing, recheck the execution,
+  generation, episode, credential authority, cancellation and input ownership.
+  Require a usable credential and evidence that the existing process accepts
+  task input; never write into login, device-code, permission, question or shell
+  prompts. Suppress continuation when the agent already resumed or self-resumes.
+  An unavailable grant or input route leaves the task paused with a reason. An
+  uncertain write is never retried, and after one no later episode in that
+  execution generation may write a continuation. Do not use `AgentExecution::try_inject_stdin`
+  or its fresh-agent fallback for recovery.
+- **Bounded and evidenced.** The default is three attempts per unchanged episode;
+  duplicate reports and display-text changes do not reset it. The budget is keyed
+  by execution and credential authority, not by report: a root clear followed by
+  a new block, a terminal reset, a reconnect or a new stream generation does not
+  grant a fresh budget. Only a meaningful credential change from outside the
+  episode (such as a host login), never awman's own refresh or delivery, or an
+  explicit user retry permits a fresh budget. That retry is an owner-local action
+  under the automation-ownership origin rules below; agents, OSC reports, remote
+  viewers, browser, relay and work-server origins and worker status messages
+  cannot issue it. Exhaustion allows low-cost observation, never repeated host pings. Disabling
+  `agents.auth.refresh.enabled` disables automatic auth recovery; disabling
+  `agents.programStatus.enabled` disables status-driven recovery and must not be
+  bypassed by re-enabling OSC parsing. Neither changes full-ready preparation
+  policy. Acquisition, delivery, native consumption and task resumption are
+  separate facts. A file replacement, continuation write, ping success or report
+  clear cannot establish resumption. Require newer, correlated same-generation
+  evidence that authentication is unblocked and work resumed or completed.
+  Methods lacking qualification are unavailable, not presumed working.
+
+The sanitized states, outcome classes and layer ownership are defined in
+[`design.md`, Live auth recovery](./design.md#live-auth-recovery); frontends render
+that shared projection and do not grant recovery authority.
+
 ## Guidance:
 
 - **Trusted work item providers** — `workItems.source` may be repository
@@ -89,10 +186,10 @@ failure tails, and protects secrets spanning byte chunks.
   bodies to 1 MiB. Do not include credentials in provider URLs.
 
 - Never directly execute any code assistant on the developer host machine. Every single code agent action should be executed by running a Docker image that has the agent tool installed and passing an entrypoing command to direct the agentic tool. The one exception below is a confirmed, permanent product decision (WI 0078, audit A02): it is to be preserved and hardened, not removed, and `AGENTS.md` states the same rule.
-  - **Sole exception — the `ready` local-agent check** (`HostAgentPinger::ping`
+  - **Sole exception — the readiness/credential-refresh ping** (`HostAgentPinger::ping`
     in `src/engine/ready/host_agent.rs`, originally the
     `ReadyPhase::CheckingLocalAgent` arm): the configured agent's binary IS
-    executed on the host only for this one ready-check ping, whose sole effect
+    executed on the host only for this fixed ping, whose sole effect
     is to cause the host agent to rotate its own credential (and, during
     `awman ready`, to verify it is installed and authenticated).
     **`HostAgentPinger` is the only type in awman permitted to spawn an agent
@@ -102,11 +199,27 @@ failure tails, and protects secrets spanning byte chunks.
     - (a) during `awman ready` under the default `PreparationPolicy::Full` (`ReadyPhase::CheckingLocalAgent`), once for the selected agent and each other repo agent discovered through `.awman/Dockerfile.<agent>`, after resolving its definition through the normal trust boundary; custom definitions without `[ping]` are skipped;
     - (b) periodically by the credential-refresh monitor's tick loop while credentialed agent sessions are live (`CredentialRefreshMonitor::tick`, which reaches the host through the `HostAgentPinger` it holds), bounded by the per-agent backoff and a per-tick timeout;
     - (c) once, synchronously and time-bounded, as the workflow pre-step guard when a step's file-delivered credential is within the refresh threshold of expiry (`refresh_credential_blocking` from `exec_workflow.rs`); and
-    - (d) at most once per workflow step, as auth-failure recovery after a step exits with an authentication error the descriptor recognizes (`recover_auth_failure`).
+    - (d) for a current root auth block on a live owned execution, to rotate only that execution's verified first-party OAuth authority with awman as refresh owner; never for API keys, a provider-owned refresh source, or custom `[ping]`, and only within the bounded recovery episode described in this document.
 
     **Preparation-only operations are excluded.** `awman ready --prepare-only` selects `PreparationPolicy::ImagesOnly`, which never reaches `CheckingLocalAgent`, never constructs a ping, never registers credential refresh and never runs an agent audit (`--refresh` is rejected with it). It keeps definition trust, image inspection/build/import and registry authentication, and its summary reports authentication as `not_checked`. Only an explicit `--prepare-only` selects it; ordinary `ready` and daemon session setup keep the full checks, and no code infers preparation-only intent.
 
-    Every trigger runs the identical, unchanged ping: the prompt is hardcoded (from the `GREETINGS` table), there is no user input, no repo content, the process runs in a dedicated empty directory outside the repository (never the repo working directory), and the cheapest available model is pinned. Triggers (c) and (d) route through the same monitor/ping path as (a) and (b) — a single type, `HostAgentPinger`, now handles all four; they widen *when* the ping runs, never *what* it does. No other code path may execute an agent on the host. Any new host-side agent invocation beyond this check is a security violation.
+    Every trigger runs the same fixed ping: the prompt is hardcoded (from the
+    `GREETINGS` table), there is no user input or task/repository/report content,
+    and the cheapest available model is pinned. Execution is argv-only, with a
+    fresh private empty cwd outside the checkout, bounded timeouts (10 seconds
+    for ready, 60 seconds for credential refresh), and child termination and
+    reaping on timeout, cancellation or drop. For first-party pings, effective
+    arguments, inherited environment/settings, plugins and startup hooks must be
+    shown unable to run tools; a fixed greeting or an empty cwd alone is
+    insufficient. If this cannot be established, the ping method is unavailable
+    and its result is not checked, never authenticated. A custom `[ping]` is an
+    operator-approved host command governed by the exact-hash and resolved-path
+    approval above; it is not qualified this way and is never used outside (a). It never broadens mounts or
+    exposes host credentials or refresh tokens to the task. Triggers (c) and (d)
+    use the same monitor/ping path as (b); all four use `HostAgentPinger`.
+    Custom `[ping]` remains full-ready-only under (a), never (b), (c) or (d).
+    No other code path may execute an agent on the host. A second runner or any
+    invocation beyond these four triggers is a security violation.
 
     **Executable selection (first-party pings).** A scratch working directory does not constrain which program runs, so first-party pings resolve their executable through a dedicated installed-program resolver, never the general host-CLI lookup:
     - PATH entries that are empty, relative, or not absolute after snapshot resolution are skipped; they are never resolved against the invoking checkout or cwd.
@@ -114,7 +227,7 @@ failure tails, and protects secrets spanning byte chunks.
     - The canonical path chosen by the resolver is the path that is spawned (argv-only, cleared environment plus the snapshot's spawn environment). There is no fallback to an unchecked name, relative path or `cwd`-joined path.
     - A missing program and a refused program are distinct, truthful results (`not installed` / `refused: resolves inside the checkout`); neither is reported as authenticated, and neither blocks container work.
     - Custom-definition `[ping]` commands keep their own trust rule (approval of the exact definition hash and resolved path, above). First-party lookup never inherits a custom approval, and the resolver does not widen or bypass custom trust.
-    - The fixed greeting, absence of task/repository content, empty private cwd, bounded timeouts, kill-on-drop cleanup, the four triggers and the `--prepare-only` exclusion are unchanged. Tests use owned fake executables and private environment snapshots; no test runs a real host provider agent.
+    - The fixed greeting, absence of task/repository/report content, empty private cwd, bounded timeouts, child cleanup, four-trigger limit and `--prepare-only` exclusion remain mandatory. Tests use owned fake executables and private environment snapshots; no test runs a real host provider agent.
 
     Do not conflate `HostAgentPinger` with `engine::daemon::DaemonSupervisor`,
     which is the only type permitted to spawn the *daemon* binary
@@ -124,7 +237,7 @@ failure tails, and protects secrets spanning byte chunks.
 - **Native plan mode is not a filesystem boundary** — `--plan` only selects the agent's own starting mode; the guarantee that files cannot change is `--read-only-workspace`, an independent runtime mount restriction. Neither option reads the other. awman refuses (`agent_mode_conflict`) contradictory provider mode selectors, drops `OPENCODE_PERMISSION` from a plan launch, and refuses an OpenCode config it cannot inspect (symlinked, relocated, oversized, or a mount replacing an inspected file) rather than assume plan mode will hold. A route that cannot carry the mode is refused before image setup, never launched with write access instead.
 - **Settings profiles** — Profile stores live under the private data home (directories `0700`, files `0600`, symlinked ancestors inside the store refused, never inside the mounted workspace). Imports and retained snapshots go through the descriptor-relative, no-follow, bounded copier; credentials, credential-bearing endpoints, executable hooks, plugins and permissive approval rules never enter a retained snapshot, and restrictive rules that cannot be kept cause refusal. Only the execution's private run tree is mounted. One OS-held lease per profile name serializes writers; liveness is decided from saved runtime resource identity, never from a free lock alone, and uncertainty leaves the profile `closing`. Profile selection and `agents profile *` are local-owner operations (UID/SID plus data-home binding), re-checked when a queued command starts; network, browser, forwarded and relay callers cannot select a profile, even through workflow steps. Listings never expose native IDs, transcripts or host paths.
 - **Automation ownership** — Automation executions, guarded turns and credential operations are authorized by the owner-local origin (default deny for unknown, network, browser, work-server and relay origins) and by actual possession of the terminal's `InputGrant`; neither a client-supplied argument nor a listener name grants authority. Each owned terminal accepts exactly one writer path for guarded bytes, authorization is re-evaluated at write ingress under the admission lock, and cancellation or revocation drops queued writes. The native lifecycle channel is a private `0700` directory mounted at `/awman/automation` with a per-execution 256-bit nonce; foreign nonces and non-regular or symlinked record files are protocol failures, not trusted input. Prompts, native records and results are redacted before persistence, events or transport, and task text is never logged.
-- **Credential material in transit** — Replacement credentials travel only as request-only secret carriers (`SecretString`/`CommandSecrets`) with a strict duplicate-rejecting decoder, bounded bodies, static error text, constant-time equality and zeroing; they are never stored, hashed for deduplication or echoed. Metadata persisted for idempotency is non-secret and canonical. Helper payloads are written atomically through held directory descriptors with no-follow opens and hard-link/symlink rejection; a rename never counts as the agent consuming a credential. Each agent credential has one refresh owner and awman never runs a second refresher. Credential live-update and restart capabilities are withheld until real native consumption is evidenced.
+- **Credential material in transit** — Replacement credentials travel only as request-only secret carriers (`SecretString`/`CommandSecrets`) with a strict duplicate-rejecting decoder, bounded bodies, static error text, constant-time equality and zeroing; they are never stored, hashed for deduplication or echoed. Metadata persisted for idempotency is non-secret and canonical. Helper payloads are written atomically through held directory descriptors with no-follow opens and hard-link/symlink rejection; a rename never counts as the agent consuming a credential. Each agent credential has one refresh owner and awman never runs a second refresher. Credential live-update capabilities are advertised only with qualification evidence of native consumption; auth recovery never authorizes restart-based rotation.
 - **Builtin microVM boundary** — The builtin runtime executes untrusted agent code inside a Linux microVM. Its worker is the same awman executable re-executed in a private internal mode; the kernel and guest-agent payloads are embedded build inputs with pinned provenance and verified hashes. Runtime execution must not extract or download a host executable, firmware DSO, or helper bundle. KVM on Linux or the required Hypervisor.framework entitlement on Apple Silicon is mandatory; missing access is a clear startup error, never a host-execution or weaker-backend fallback. Explicit `builtin.builder.enabled` is an image preparation exception, owned by the Layer 1 `AgentImagePreparer`: it may invoke only the local Docker or Apple Containers CLI selected by the resolved `docker-local` (Unix socket) or `apple-local` source, reached only through the `LocalImageBuilder` build handle, and the built image is imported from that same source. Only callers whose `BuildPolicy` permits it may build. With an enabled compatible local builder, `awman ready` (`Ready`), API session setup, the `chat`/`exec prompt` launch check, workflow prerequisite solves (including dynamic workflows and worker leases), and squad evaluation compare source input hashes and may build missing or stale images, even when an older copy is installed. This follows the image freshness contract in the architecture design and WI 0163. Installed images therefore still permit read-only source metadata inspection when that builder is enabled; a failed session preparation retains the previous image with a stale-image warning so the session can repair its build inputs. Explicit `ready --build` fails on a preparation error. `ImportOnly` and `CheckOnly` policies never build or probe a builder; launches with the builder disabled or without a buildable source retain check-only behavior for installed images. These CLIs do not execute agents or start/manage VMs, and agent execution never leaves the builtin runtime; other sources never cause a host build, and a disabled builder, an incompatible source or a missing builder fails closed to normal source import rather than to another source or runtime.
 - **Per-session builtin launch settings** — The builtin guest network policy, vCPU count and memory are resolved from each session's effective config at every launch (foreground and background alike), never fixed once per process, so a repo's narrowing of the global network policy applies wherever an agent for that repo runs. A repo block that would widen the global policy is a configuration error at launch. The builtin state directory is process-wide: a repo-level `builtin.stateDir` that resolves to a different directory than the process's is rejected, naming both paths, and is never silently ignored or followed.
 - **Tool restrictions fail closed** — An agent that lacks an allowed/disallowed-tools flag is a configuration error on every available runtime (Docker, Apple Containers and builtin); a tool restriction is never silently dropped. The configured `yoloDisallowedTools` list is one: `AgentEngine` adds it to every `--yolo` launch and refuses an agent that cannot deliver it. Docker Sandboxes is experimental on macOS arm64 and Linux x86_64; sandbox restrictions require a verified synchronous apply before agent startup. The engine retains the admitted mount authority and pinned source identity through SBX creation. Existing SBX sandboxes are refused until exclusion across policy apply and agent startup is qualified; an idle inspection and an awman-only lock are insufficient. Agent-home context files require a root-owned last-content digest before replacement or removal, and policy destinations must have no symlink ancestors.

@@ -20,6 +20,33 @@ use crate::engine::error::EngineError;
 
 pub use crate::data::session::AgentHandle;
 
+/// Owner-installed raw tap. A viewer never receives this capability.
+#[derive(Clone)]
+pub struct RecoveryObserver {
+    pub execution_id: crate::data::ids::ExecutionId,
+    pub sink: Arc<dyn crate::engine::agent_runtime::auth_recovery::RecoveryObservationSink>,
+    pub terminal: Arc<Mutex<Option<TerminalLaunch>>>,
+    pub stop: Arc<dyn Fn(crate::data::auth_recovery::AuthRecoveryReason) + Send + Sync>,
+    pub finished: tokio::sync::watch::Receiver<bool>,
+}
+impl RecoveryObserver {
+    pub async fn finish(&self, reason: crate::data::auth_recovery::AuthRecoveryReason) {
+        (self.stop)(reason);
+        let mut finished = self.finished.clone();
+        while !*finished.borrow_and_update() {
+            if finished.changed().await.is_err() {
+                break;
+            }
+        }
+    }
+    pub fn install(
+        &self,
+        stream: crate::engine::agent_runtime::program_status::ProgramStatusStream,
+    ) -> crate::engine::agent_runtime::program_status::ProgramStatusStream {
+        stream.with_recovery_observer(self.execution_id.clone(), self.sink.clone())
+    }
+}
+
 /// Registration metadata carried to the actual PTY bridge by a launch wrapper.
 #[derive(Clone)]
 pub struct TerminalLaunch {
@@ -323,6 +350,12 @@ struct ProgramStatusFrontend {
 }
 
 impl crate::data::message::UserMessageSink for ProgramStatusFrontend {
+    fn report_auth_recovery(
+        &mut self,
+        snapshot: &crate::data::auth_recovery::AuthRecoverySnapshot,
+    ) {
+        self.frontend.report_auth_recovery(snapshot);
+    }
     fn write_message(&mut self, message: crate::data::message::UserMessage) {
         self.frontend.write_message(message);
     }
@@ -355,6 +388,20 @@ impl AgentFrontend for ProgramStatusFrontend {
     }
     fn terminal_source(&self) -> Option<crate::data::execution_event::EventSource> {
         self.frontend.terminal_source()
+    }
+    fn recovery_observer(
+        &self,
+    ) -> Option<crate::engine::agent_runtime::execution::RecoveryObserver> {
+        self.frontend.recovery_observer()
+    }
+    fn recovery_observation(
+        &mut self,
+        observation: crate::data::automation_observation::Observation,
+    ) {
+        self.frontend.recovery_observation(observation);
+    }
+    fn recovery_execution_id(&self) -> Option<crate::data::ids::ExecutionId> {
+        self.frontend.recovery_execution_id()
     }
     fn program_status_config(
         &self,
@@ -421,6 +468,7 @@ pub struct AgentExecution {
     /// container exits unexpectedly.
     output_tail: Option<Arc<OutputTail>>,
     program_status: Option<SharedProgramStatusTracker>,
+    recovery: Option<ExecutionRecovery>,
 }
 
 enum ExecutionState {
@@ -517,7 +565,47 @@ impl Drop for FrontendWaitGuard {
     }
 }
 
+/// Cancellation and completion of execution-owned Layer 2 work. No policy here.
+pub struct ExecutionRecovery {
+    pub gate: Option<
+        tokio::sync::watch::Receiver<crate::engine::workflow::auth_recovery::AuthRecoveryGate>,
+    >,
+    pub stop: Arc<dyn Fn(crate::data::auth_recovery::AuthRecoveryReason) + Send + Sync>,
+    pub finished: Option<tokio::task::JoinHandle<()>>,
+    pub state:
+        tokio::sync::watch::Receiver<Option<crate::data::auth_recovery::AuthRecoverySnapshot>>,
+}
+impl Drop for ExecutionRecovery {
+    fn drop(&mut self) {
+        (self.stop)(crate::data::auth_recovery::AuthRecoveryReason::BindingInvalidated);
+    }
+}
+
 impl AgentExecution {
+    pub fn with_recovery(mut self, recovery: ExecutionRecovery) -> Self {
+        self.recovery = Some(recovery);
+        self
+    }
+    pub fn recovery_state(
+        &self,
+    ) -> Option<
+        tokio::sync::watch::Receiver<Option<crate::data::auth_recovery::AuthRecoverySnapshot>>,
+    > {
+        self.recovery.as_ref().map(|r| r.state.clone())
+    }
+    pub fn recovery_gate(
+        &self,
+    ) -> Option<
+        tokio::sync::watch::Receiver<crate::engine::workflow::auth_recovery::AuthRecoveryGate>,
+    > {
+        self.recovery.as_ref().and_then(|r| r.gate.clone())
+    }
+    fn end_recovery(&self, reason: crate::data::auth_recovery::AuthRecoveryReason) {
+        if let Some(recovery) = &self.recovery {
+            (recovery.stop)(reason);
+        }
+    }
+
     pub(crate) fn new(
         handle: AgentHandle,
         backend: Box<dyn ExecutionBackend>,
@@ -530,6 +618,7 @@ impl AgentExecution {
             stuck_tx,
             output_tail,
             program_status: None,
+            recovery: None,
             terminal: None,
         }
     }
@@ -573,7 +662,7 @@ impl AgentExecution {
     pub fn reset_program_status(&self) {
         if let Some(tracker) = &self.program_status {
             if let Ok(mut tracker) = tracker.lock() {
-                tracker.reset();
+                tracker.next_step();
             }
         }
     }
@@ -599,6 +688,7 @@ impl AgentExecution {
     /// its reattach-after-owner-exit behavior when no wait is active. Call
     /// [`Self::detach`] before handing off work that may outlive this owner.
     pub async fn wait(&mut self) -> Result<AgentExitInfo, EngineError> {
+        let _recovery_guard = RecoveryEndGuard(self.recovery.as_ref().map(|r| r.stop.clone()));
         let _status_guard = ProgramStatusEndGuard(self.program_status.clone());
         // Temporarily replace with Detached while we run the future so that the
         // execution is in a safe state if the task is dropped mid-await.
@@ -607,28 +697,39 @@ impl AgentExecution {
                 let _frontend_guard = backend.frontend_for_wait();
                 let mut cancellation = WaitCancellation(Some(backend.cancel_handle()));
                 let terminal = self.terminal.clone();
+                let drain_terminal = terminal.clone();
+                let drain_output = self.output_tail.clone();
                 let info = tokio::task::spawn_blocking(move || {
                     let info = backend.wait_blocking();
-                    if let Some(launch) = terminal {
+                    if let Some(output) = drain_output {
+                        output.wait_for_writers(std::time::Duration::from_secs(2));
+                    }
+                    if let Some(launch) = drain_terminal {
                         // The child can exit before its last PTY read. Preserve
                         // final output/status before closing the mirror.
                         launch
                             .drain
                             .wait_for_writers(std::time::Duration::from_secs(2));
-                        if let Some(terminal) = launch
-                            .handle
-                            .lock()
-                            .unwrap_or_else(|p| p.into_inner())
-                            .as_ref()
-                        {
-                            terminal.exit(info.as_ref().map_or(-1, |info| info.exit_code));
-                        }
                     }
                     info
                 })
                 .await
                 .map_err(|e| EngineError::Other(format!("execution join error: {e}")))?;
                 cancellation.0 = None;
+                self.end_recovery(crate::data::auth_recovery::AuthRecoveryReason::ExecutionExited);
+                if let Some(task) = self.recovery.as_mut().and_then(|r| r.finished.take()) {
+                    let _ = task.await;
+                }
+                if let Some(launch) = terminal {
+                    if let Some(terminal) = launch
+                        .handle
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .as_ref()
+                    {
+                        terminal.exit(info.as_ref().map_or(-1, |info| info.exit_code));
+                    }
+                }
                 let info = info?;
                 self.inner = ExecutionState::Finished(info.clone());
                 Ok(info)
@@ -646,6 +747,7 @@ impl AgentExecution {
     /// Best-effort cancel the running agent. No-op when already finished
     /// or detached.
     pub fn cancel(&self) -> Result<(), EngineError> {
+        self.end_recovery(crate::data::auth_recovery::AuthRecoveryReason::UserCancelled);
         match &self.inner {
             ExecutionState::Running(b) => b.cancel(),
             _ => Ok(()),
@@ -657,7 +759,16 @@ impl AgentExecution {
     /// execution is not in Running state.
     pub fn cancel_handle(&self) -> Option<CancelHandle> {
         match &self.inner {
-            ExecutionState::Running(b) => Some(b.cancel_handle()),
+            ExecutionState::Running(b) => {
+                let cancel = b.cancel_handle();
+                let stop = self.recovery.as_ref().map(|r| r.stop.clone());
+                Some(CancelHandle::new(move || {
+                    if let Some(stop) = &stop {
+                        stop(crate::data::auth_recovery::AuthRecoveryReason::UserCancelled);
+                    }
+                    cancel.cancel()
+                }))
+            }
             _ => None,
         }
     }
@@ -688,6 +799,7 @@ impl AgentExecution {
     /// The runtime keeps any mounted prompt files until the agent ends, because
     /// the backend owns them rather than this handle.
     pub fn detach(mut self) -> AgentHandle {
+        self.end_recovery(crate::data::auth_recovery::AuthRecoveryReason::BindingInvalidated);
         self.inner = ExecutionState::Detached;
         self.handle.clone()
     }
@@ -769,6 +881,7 @@ impl Drop for WaitCancellation {
 
 impl Drop for AgentExecution {
     fn drop(&mut self) {
+        self.end_recovery(crate::data::auth_recovery::AuthRecoveryReason::BindingInvalidated);
         drop(ProgramStatusEndGuard(self.program_status.clone()));
         if let ExecutionState::Running(backend) = &self.inner {
             if backend.cancel_on_execution_drop() {
@@ -826,6 +939,9 @@ impl AgentInstance for TerminalInstance {
             });
         source.container = Some(self.instance.handle_preview().name);
         launch.owner.source = Some(source);
+        if let Some(observer) = frontend.recovery_observer() {
+            *observer.terminal.lock().unwrap_or_else(|p| p.into_inner()) = Some(launch.clone());
+        }
         let retained_launch = launch.clone();
         let redaction = frontend.output_redaction();
         let mut execution = self
@@ -873,6 +989,59 @@ impl AgentInstance for RedactedInstance {
                 terminal: None,
                 redaction: self.redaction,
             }))
+    }
+}
+
+struct RecoveryEndGuard(
+    Option<Arc<dyn Fn(crate::data::auth_recovery::AuthRecoveryReason) + Send + Sync>>,
+);
+impl Drop for RecoveryEndGuard {
+    fn drop(&mut self) {
+        if let Some(stop) = &self.0 {
+            stop(crate::data::auth_recovery::AuthRecoveryReason::ExecutionExited);
+        }
+    }
+}
+
+impl crate::engine::agent_runtime::ResolvedAgentOptions {
+    /// Resolve a file through the launch's actual writable HOME mounts. This
+    /// exposes a source locator to its owner, never to status observers. A
+    /// missing/ambiguous mount or sandbox has no live host-file route.
+    pub(crate) fn bound_home_file(&self, relative: &std::path::Path) -> Option<std::path::PathBuf> {
+        use crate::data::config::overlays::OverlayPermission;
+        if relative.is_absolute()
+            || relative
+                .components()
+                .any(|c| !matches!(c, std::path::Component::Normal(_)))
+        {
+            return None;
+        }
+        let Self::Container(options) = self else {
+            return None;
+        };
+        let settings = options.agent_settings.as_ref()?;
+        let guest = std::path::Path::new(&settings.container_home).join(relative);
+        let mut candidates: Vec<_> = settings
+            .overlays
+            .iter()
+            .chain(&options.overlays)
+            .filter(|mount| guest.starts_with(&mount.container_path))
+            .collect();
+        candidates
+            .sort_by_key(|mount| std::cmp::Reverse(mount.container_path.components().count()));
+        let selected = candidates.first()?;
+        if selected.permission != OverlayPermission::ReadWrite
+            || candidates
+                .get(1)
+                .is_some_and(|other| other.container_path == selected.container_path)
+        {
+            return None;
+        }
+        Some(
+            selected
+                .host_path
+                .join(guest.strip_prefix(&selected.container_path).ok()?),
+        )
     }
 }
 

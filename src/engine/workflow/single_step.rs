@@ -65,6 +65,10 @@ impl WorkflowEngine {
             model = ?model,
             "workflow_engine resolved step parameters"
         );
+        // A new attempt starts unclassified; only an explicit user action
+        // relaunches a step whose last attempt was an auth failure.
+        self.auth_failed_steps.remove(&step.name);
+        self.state.auth_failed_steps.remove(&step.name);
         let attempt = self.state.record_step_launch(&step.name);
         let runtime = WorkflowRuntimeContext {
             step_agent: agent,
@@ -163,21 +167,16 @@ impl WorkflowEngine {
         };
 
         if let WorkflowStepStatus::Failed { exit_code } = outcome.status {
-            // A cancel that lands while the step was failing wins: no auth
-            // retry, no abort_on_failure, no unattended retry.
+            // A cancel that lands while the step was failing wins: no
+            // abort_on_failure, no unattended retry. Auth failures are never
+            // relaunched here (WI 0077); `handle_step_failure` refuses to
+            // retry a classified one automatically.
             if self.cancel_requested() {
                 return Ok(IterationOutcome::Ended(self.cancel_run()?));
             }
 
             let progress = self.workflow_progress_info();
             self.frontend.report_workflow_progress(&progress);
-
-            if exit_code != -1 && self.recover_auth_failure(&outcome.step_name)? {
-                self.state
-                    .set_status(&outcome.step_name, StepState::Pending);
-                self.persist()?;
-                return Ok(IterationOutcome::Continue);
-            }
 
             let step = self.find_step(&outcome.step_name)?;
 
@@ -321,6 +320,11 @@ impl WorkflowEngine {
         let handle = execution.handle().clone();
         let output_tail = execution.output_tail();
         let program_status = execution.program_status_tracker();
+        let auth = auth_recovery::AuthBlockPolicy::new(
+            self.agent_factory
+                .auth_recovery_watch(&execution)
+                .or_else(|| auth_recovery::AuthRecoveryWatch::from_execution(&execution)),
+        );
         self.active_steps = vec![ActiveParallelStep {
             step_name: step.name.clone(),
             execution: Some(execution),
@@ -337,6 +341,7 @@ impl WorkflowEngine {
             reported_problem: None,
             program_status,
             agent: resolved_agent.clone(),
+            auth,
             model: resolved_model.clone(),
             launch_id: 0,
         }];
@@ -400,6 +405,12 @@ impl WorkflowEngine {
                 },
             )
         };
+        // WI 0077: an auth failure keeps this terminal outcome. Its final
+        // report, open recovery episode or descriptor signature only
+        // classifies it, so no automatic retry replays it.
+        if let WorkflowStepStatus::Failed { exit_code } = status {
+            self.classify_step_auth_failure(step_name, exit_code);
+        }
         let step = self.find_step(step_name)?;
         self.state.set_status(step_name, step_state);
         self.frontend.report_step_status(&step, status.clone());
@@ -608,6 +619,11 @@ impl WorkflowEngine {
         )>,
         stuck_rx: &mut Option<tokio::sync::broadcast::Receiver<StuckEvent>>,
     ) -> Result<Option<InterruptibleStepResult>, EngineError> {
+        // WI 0077: silence while auth recovery or a user login is pending is
+        // expected; the stuck countdown and board are suspended.
+        if self.auth_suspends_stuck(step_name) {
+            return Ok(None);
+        }
         self.msg_warning(format!("Step '{}' appears stuck (no output)", step_name,));
         if self.yolo && !self.is_final_review_step(step_name) {
             let yolo_result = self
@@ -722,6 +738,15 @@ impl WorkflowEngine {
             // An external cancel ends the countdown; the caller's own select
             // then observes the token and stops the container.
             if self.cancel_requested() {
+                self.frontend.yolo_countdown_finished(step_name);
+                return Ok(MidStepYoloResult::Cancelled);
+            }
+            // WI 0077: auth recovery became pending; silence no longer
+            // decides, so the stuck countdown is suspended.
+            if self.auth_suspends_stuck(step_name) {
+                self.msg_info(format!(
+                    "Step '{step_name}': authentication recovery is pending; stuck countdown paused"
+                ));
                 self.frontend.yolo_countdown_finished(step_name);
                 return Ok(MidStepYoloResult::Cancelled);
             }

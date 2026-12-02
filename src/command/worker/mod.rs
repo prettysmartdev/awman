@@ -71,6 +71,7 @@ struct Finish {
     reporting: bool,
 }
 struct Active {
+    recovery_reason: Arc<Mutex<Option<crate::data::auth_recovery::AuthRecoveryReason>>>,
     foreground_seen: Mutex<Option<std::time::Instant>>,
     started: AtomicBool,
     _owner: std::fs::File,
@@ -1514,6 +1515,34 @@ impl<F: ApiCommandFrontendFactory + 'static> PullHandle for PullHandleAdapter<F>
     }
 }
 
+impl Active {
+    fn recovery_context(
+        &self,
+    ) -> crate::command::automation::auth_recovery::owner::RecoveryOwnerContext {
+        let control = self.control.clone();
+        let reason = self.recovery_reason.clone();
+        crate::command::automation::auth_recovery::owner::RecoveryOwnerContext {
+            cancelled: self.control.cancelled(),
+            awaiting_input: Some(self.control.awaiting_input()),
+            reason: Arc::new(move || {
+                reason
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .unwrap_or_else(|| {
+                        if control.fenced().is_cancelled()
+                            && control.expires_at() <= chrono::Utc::now()
+                        {
+                            crate::data::auth_recovery::AuthRecoveryReason::LeaseExpired
+                        } else if control.fenced().is_cancelled() {
+                            crate::data::auth_recovery::AuthRecoveryReason::BindingInvalidated
+                        } else {
+                            crate::data::auth_recovery::AuthRecoveryReason::UserCancelled
+                        }
+                    })
+            }),
+        }
+    }
+}
 impl Drop for Active {
     fn drop(&mut self) {
         if let Ok(stage) = self.context_stage.get_mut() {

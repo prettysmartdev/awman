@@ -127,10 +127,18 @@ impl FinishedExecution {
     }
 }
 
-/// One accepted guarded write, waiting for the writer pump. The pump
-/// authorizes it (fences rechecked, `WriteStarted` persisted) immediately
-/// before handing it to the engine writer, never at enqueue time.
-struct PendingWrite {
+/// One whole operation waiting for the writer pump. The pump authorizes it
+/// (every fence rechecked under the cell lock) immediately before handing it
+/// to the engine writer, never at enqueue time.
+enum PendingWrite {
+    /// An accepted guarded turn (`WriteStarted` persisted at ingress).
+    Turn(TurnWrite),
+    /// The internal auth-recovery continuation of the current task: no turn,
+    /// no grant, at most once per recovered episode (WI 0077).
+    Recovery(recovery::RecoveryWrite),
+}
+
+struct TurnWrite {
     turn_id: TurnId,
     bytes: Vec<u8>,
 }
@@ -198,6 +206,8 @@ pub struct ExecutionController {
     /// Leases of finished executions whose command result is not stored
     /// yet; released once it is ([`ExecutionController::command_finalized`]).
     leases: Mutex<HashMap<CommandId, Vec<ExecutionLease>>>,
+    /// Live auth-recovery enrollments, one per execution.
+    recovery: Mutex<HashMap<ExecutionId, Weak<recovery::Enrollment>>>,
 }
 
 impl std::fmt::Debug for ExecutionController {
@@ -941,10 +951,10 @@ fn submit_locked(
     }
     publish_state(state);
     // The pump authorizes the write at actual writer ingress.
-    permit.send(PendingWrite {
+    permit.send(PendingWrite::Turn(TurnWrite {
         turn_id,
         bytes: encoded.into_bytes(),
-    });
+    }));
     Ok(OperationReply::PendingPublication)
 }
 
@@ -962,12 +972,7 @@ fn current_epoch(state: &CellState, submitted: Option<u64>) -> Option<u64> {
 /// cell lock, immediately before the bytes reach the engine writer: every
 /// execution/source/grant/cancel/update fence is rechecked and
 /// `WriteStarted` must be durable. A refusal ends the turn with zero bytes.
-fn write_locked(
-    cell: &Arc<Cell>,
-    state: &mut CellState,
-    write: PendingWrite,
-    engine: &EngineInput,
-) {
+fn write_locked(cell: &Arc<Cell>, state: &mut CellState, write: TurnWrite, engine: &EngineInput) {
     if state.finished {
         return;
     }
@@ -1033,7 +1038,12 @@ fn spawn_writer_pump(
                 return;
             };
             let mut state = cell.state.lock().unwrap_or_else(|p| p.into_inner());
-            write_locked(&cell, &mut state, write, &engine);
+            match write {
+                PendingWrite::Turn(write) => write_locked(&cell, &mut state, write, &engine),
+                PendingWrite::Recovery(write) => {
+                    recovery::recovery_write_locked(&cell, &mut state, write, &engine)
+                }
+            }
         }
     });
 }
@@ -1960,8 +1970,16 @@ impl crate::engine::terminal_hub::RawInputGate for ExecutionController {
 }
 
 mod credentials;
+mod recovery;
 pub use credentials::{
     CredentialConsumption, CredentialDriver, CredentialExecution, StagedCredential, UpdateFence,
+};
+pub use recovery::{
+    classify_recovery_route, AuthRecoveryEnrollment, AuthRecoveryEnrollmentRequest,
+    ContinuationFact, ContinuationQualification, DeferredProviderStoreWatch, MonitorLeaseRoute,
+    ProviderStoreWatch, RecoveryAgent, RecoveryConsumption, RecoveryCredentialRoute, RecoveryFacts,
+    RecoveryMethod, RecoveryRouteDisposition, RecoveryRouteFacts, SelectedCredential,
+    UnsupportedRoute, WriterBoundary,
 };
 
 #[cfg(unix)]

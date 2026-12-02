@@ -142,7 +142,7 @@ A few settings choose machinery that a running awman process builds once, so the
 
 - `runtime.kind` (which runtime runs agents),
 - `runtime.builtin.stateDir` (only when the runtime is `builtin`; also `AWMAN_RUNTIME_BUILTIN_STATE_DIR`), and
-- `agents.auth.refresh.enabled`, `.threshold` and `.tick`.
+- `agents.auth.refresh.enabled`, `.threshold`, `.tick` and `.attemptBudget`.
 
 The TUI, the daemon and the squad daemon resolve these once at startup, from the global file, environment variables and any startup `--set`, with the normal precedence. Everything else in the reference table (builtin `network`, `vcpus`, `memory`, `rootDisk`, `mountQuota`, image sources and `builder.enabled`, agent choice, flags, workflow and automation settings) is resolved per session and keeps working per command.
 
@@ -736,7 +736,7 @@ globally or per repository. Disable it for one run with
 
 `agents.programStatus.enabled` (default `true`) controls whether awman accepts
 OSC 7501 status reports from agents. When disabled, reports are ignored and
-filtered from attached terminal output. TUI emission is a separate setting:
+filtered from attached terminal output. Agents report a rejected login through these same status reports, so with this setting off awman cannot detect an auth block: it gives no recovery or login guidance, and a rejected login looks like an ordinary failure or silence. TUI emission is a separate setting:
 `tui.programStatus.emit` controls whether the TUI reports its tab status to a
 supporting host terminal.
 
@@ -993,15 +993,18 @@ Under `keychain` auth mode, awman keeps Claude's containerized OAuth credential 
 
 ```json
 {
-  "agents": { "auth": { "refresh": { "enabled": true, "threshold": "20m", "tick": "60s" } } }
+  "agents": { "auth": { "refresh": { "enabled": true, "threshold": "20m", "tick": "60s", "attemptBudget": 3 } } }
 }
 ```
 
 | Key | Type | Default | Meaning |
 |---|---|---|---|
-| `agents.auth.refresh.enabled` | bool | `true` | `false` is the kill switch: it restores the legacy behavior of injecting Claude's OAuth token once as an env var at container start, with no live refresh |
+| `agents.auth.refresh.enabled` | bool | `true` | `false` is the kill switch: it restores the legacy behavior of injecting Claude's OAuth token once as an env var at container start, with no live refresh and no automatic recovery when the agent reports a rejected login |
 | `agents.auth.refresh.threshold` | duration | `20m` | Trigger a host-side refresh once the token has less than this left |
 | `agents.auth.refresh.tick` | duration | `60s` | How often the refresh monitor checks token expiry while a credentialed session is live |
+| `agents.auth.refresh.attemptBudget` | integer ≥ 1 | `3` | Maximum automatic recovery attempts per execution and credential after the agent reports that its login was rejected (see [When an agent's login is rejected](03-agent-sessions.md#when-an-agents-login-is-rejected)). Environment override: `AWMAN_AGENTS_AUTH_REFRESH_ATTEMPT_BUDGET` |
+
+**Recovery attempts.** When a running agent reports that its login was rejected, awman makes at most `attemptBudget` automatic recovery attempts for that execution and credential (three by default). Repeated reports, a terminal clearing its status and a viewer reconnecting do not give attempts back. A login change made outside awman (for example, you sign in again on the host) does; awman's own refresh does not. When the budget is used up, awman keeps watching for your login but stops trying on its own. With `agents.auth.refresh.enabled` set to `false`, no automatic recovery is attempted and a rejected login is reported as needing you. See [When an agent's login is rejected](03-agent-sessions.md#when-an-agents-login-is-rejected).
 
 Precedence is per key: a repository value overrides the matching global value, which overrides the built-in default. **The squad daemon reads these from the global config only.** It builds its refresh monitor once, when the daemon starts, before any request has named a repository — so a repository-level value does not apply to work the squad daemon runs. Set them in the global file if you want them to govern squad.
 
@@ -1149,6 +1152,7 @@ have the effective defaults above.
 | `agents.auth.refresh.threshold` | duration | `"20m"` | repo | no | no | `AWMAN_AGENTS_AUTH_REFRESH_THRESHOLD` | Refresh a credential when it expires sooner than this. |
 | `agents.auth.refresh.tick` | duration | `"60s"` | repo | no | no | `AWMAN_AGENTS_AUTH_REFRESH_TICK` | How often credential expiry is checked. |
 | `agents.programStatus.enabled` | bool | `true` | repo | no | no | `AWMAN_AGENTS_PROGRAM_STATUS_ENABLED` | Collect program status from agents. |
+| `agents.auth.refresh.attemptBudget` | int 1..4294967295 | `3` | repo | no | no | `AWMAN_AGENTS_AUTH_REFRESH_ATTEMPT_BUDGET` | Maximum automatic auth recovery attempts per execution and credential authority. |
 | `agents.automation.startupTimeout` | duration | `"120s"` | task | no | no | `AWMAN_AGENTS_AUTOMATION_STARTUP_TIMEOUT` | How long an automation launch may take to become ready for a task (1s to 1h). |
 | `agents.automation.cancelTimeout` | duration | `"10s"` | task | no | no | `AWMAN_AGENTS_AUTOMATION_CANCEL_TIMEOUT` | Total time to stop an owned agent after cancellation is accepted (1s to 1h). |
 | `agents.automation.outputDrainTimeout` | duration | `"5s"` | task | no | no | `AWMAN_AGENTS_AUTOMATION_OUTPUT_DRAIN_TIMEOUT` | How long to collect remaining output after an agent exits; at most the cancel timeout. |

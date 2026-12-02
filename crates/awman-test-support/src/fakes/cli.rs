@@ -48,6 +48,7 @@ struct RuleSpec {
     exit: i32,
     read_stdin: bool,
     hold: bool,
+    stdout_before_hold: bool,
     touch: Vec<String>,
     spawn_child: bool,
 }
@@ -67,6 +68,9 @@ impl RuleSpec {
         out.push_str(&format!("exit {}\n", self.exit));
         if self.read_stdin {
             out.push_str("read-stdin\n");
+        }
+        if self.stdout_before_hold {
+            out.push_str("stdout-before-hold\n");
         }
         if self.hold {
             out.push_str("hold\n");
@@ -228,6 +232,14 @@ impl Rule {
     /// Print this to stderr.
     pub fn stderr(mut self, text: &str) -> Self {
         self.spec.stderr.push_str(text);
+        self
+    }
+
+    /// Flush configured stdout before entering a hold, to model a live
+    /// process reporting a state while its execution remains open.
+    pub fn stdout_before_hold(mut self, text: &str) -> Self {
+        self.spec.stdout.push_str(text);
+        self.spec.stdout_before_hold = true;
         self
     }
 

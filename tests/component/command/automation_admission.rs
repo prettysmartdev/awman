@@ -68,6 +68,8 @@ struct Options {
     initial: Option<&'static str>,
     startup_secs: u64,
     terminal: bool,
+    /// Bind the guarded writer (false: a one-shot run whose input closed).
+    writer: bool,
 }
 impl Default for Options {
     fn default() -> Self {
@@ -78,6 +80,7 @@ impl Default for Options {
             initial: None,
             startup_secs: 20,
             terminal: true,
+            writer: true,
         }
     }
 }
@@ -162,7 +165,9 @@ impl Rig {
             })
             .unwrap();
         let (writer, writes) = tokio::sync::mpsc::unbounded_channel();
-        owned.bind_writer(writer);
+        if options.writer {
+            owned.bind_writer(writer);
+        }
         let hub = Arc::new(TerminalHub::new(Default::default()));
         let ops = Arc::new(TerminalOperations::new(
             hub.clone(),
@@ -1351,4 +1356,700 @@ async fn raw_input_is_refused_when_its_state_write_fails() {
     assert_eq!(finished.failure.unwrap().code, "storage_error");
     assert!(!finished.automation.completion_verified);
     assert!(!rig.store.lease_held(rig.owned.execution_id()).unwrap());
+}
+
+// ── WI 0077: internal auth-recovery continuation ─────────────────────────
+
+mod auth_recovery {
+    use super::*;
+    use awman::command::automation::auth_recovery::coordinator::{
+        RecoveryCoordinator, RecoveryOwnerBinding,
+    };
+    use awman::command::automation::auth_recovery::AuthRecoveryCoordinator;
+    use awman::command::automation::controller::{
+        AuthRecoveryEnrollment, AuthRecoveryEnrollmentRequest, ContinuationFact,
+        ContinuationQualification, RecoveryCredentialRoute, WriterBoundary,
+    };
+    use awman::data::auth_recovery::{
+        AuthRecoveryReason, AuthRecoveryState, CredentialAuthorityId, RecoveryEpisodeId,
+    };
+    use awman::data::automation_observation::{Observation, ObservationKind};
+    use awman::data::config::AuthRefreshSettings;
+    use awman::engine::agent_runtime::auth_recovery::{
+        AuthRecoveryAdapter, RecoveryContinuationRequest, RecoveryContinuationResult,
+        AUTH_RECOVERY_CONTINUATION,
+    };
+    use awman::engine::credential_refresh::rejection::{
+        AuthRejectionRefresh, CheckedCredential, HostCheckResult, PostReadVerification,
+        RecoveryDeliveryResult, RejectionCheckRequest, RejectionCheckResult,
+    };
+    use tokio_util::sync::CancellationToken;
+
+    /// A route whose current version is qualified usable: test-only proof,
+    /// never native evidence (production routes report `usable = false`).
+    struct QualifiedRoute {
+        current: Mutex<Option<CheckedCredential>>,
+        usable: bool,
+    }
+    #[async_trait::async_trait]
+    impl RecoveryCredentialRoute for QualifiedRoute {
+        fn resolve(&self, handle: &CheckedCredential) -> bool {
+            *self.current.lock().unwrap() == Some(*handle)
+        }
+        fn usable(&self, handle: &CheckedCredential) -> bool {
+            self.usable && self.resolve(handle)
+        }
+        async fn deliver(
+            &self,
+            handle: &CheckedCredential,
+            _cancel: &CancellationToken,
+        ) -> RecoveryDeliveryResult {
+            if self.resolve(handle) {
+                RecoveryDeliveryResult::Delivered
+            } else {
+                RecoveryDeliveryResult::Unavailable(AuthRecoveryReason::BindingInvalidated)
+            }
+        }
+    }
+
+    /// A checker that verified the handle usable and delivered it.
+    struct UsableChecker(CheckedCredential);
+    #[async_trait::async_trait]
+    impl AuthRejectionRefresh for UsableChecker {
+        async fn check_for_rejection(
+            &self,
+            _request: RejectionCheckRequest,
+            _cancel: &CancellationToken,
+        ) -> RejectionCheckResult {
+            RejectionCheckResult {
+                verification: PostReadVerification::Usable(self.0),
+                delivery: RecoveryDeliveryResult::Delivered,
+                host_check: HostCheckResult::NotChecked(AuthRecoveryReason::MethodUnqualified),
+            }
+        }
+    }
+
+    struct Recovery {
+        rig: Rig,
+        enrollment: Option<AuthRecoveryEnrollment>,
+        adapter: Arc<dyn AuthRecoveryAdapter>,
+        authority: CredentialAuthorityId,
+        handle: CheckedCredential,
+    }
+
+    fn options() -> Options {
+        Options {
+            native: false,
+            ..Options::default()
+        }
+    }
+
+    fn setup(name: &'static str, options: Options, qualified: bool, usable: bool) -> Recovery {
+        let rig = Rig::new(name, options);
+        let authority = CredentialAuthorityId(uuid::Uuid::new_v4());
+        let handle = CheckedCredential {
+            authority_id: authority,
+            revision: 1,
+        };
+        let enrollment = rig
+            .controller
+            .enroll_auth_recovery(AuthRecoveryEnrollmentRequest {
+                execution_id: rig.owned.execution_id().clone(),
+                authority_id: authority,
+                route: Arc::new(QualifiedRoute {
+                    current: Mutex::new(Some(handle)),
+                    usable,
+                }),
+                continuation: if qualified {
+                    ContinuationQualification::AuthBlockAcceptsTaskInput
+                } else {
+                    ContinuationQualification::Unproven
+                },
+                writers: WriterBoundary::AllWritersGated,
+            })
+            .unwrap();
+        let adapter = enrollment.adapter();
+        Recovery {
+            rig,
+            enrollment: Some(enrollment),
+            adapter,
+            authority,
+            handle,
+        }
+    }
+
+    impl Recovery {
+        /// One OSC report through the production scanner and lifecycle;
+        /// the observations also go to the controller.
+        fn report(&mut self, body: &str) -> Vec<Observation> {
+            let bytes = format!("\x1b]7501;{body}\x07");
+            let observations: Vec<_> = self
+                .rig
+                .scanner
+                .feed(bytes.as_bytes())
+                .events
+                .iter()
+                .flat_map(|e| self.rig.osc.on_scan_event(e))
+                .collect();
+            self.rig.owned.observe(observations.clone());
+            observations
+        }
+
+        /// The root auth block; returns its host receive stamp.
+        fn block(&mut self) -> u64 {
+            self.report("state=idle");
+            let observations = self.report("state=blocked:kind=auth");
+            assert_eq!(self.rig.state().state, AutomationState::BlockedAuth);
+            observations
+                .iter()
+                .find(|o| matches!(o.kind, ObservationKind::Blocked(_)))
+                .expect("root auth block")
+                .binding
+                .sequence
+        }
+
+        fn episode(&self, generation: u64) -> RecoveryEpisodeId {
+            RecoveryEpisodeId {
+                episode_id: uuid::Uuid::new_v4(),
+                execution_id: self.rig.owned.execution_id().clone(),
+                stream_generation: generation,
+                authority_id: self.authority,
+                workflow_step: None,
+            }
+        }
+
+        async fn resume(
+            &self,
+            episode: &RecoveryEpisodeId,
+            blocked_sequence: u64,
+            cancel: &CancellationToken,
+        ) -> RecoveryContinuationResult {
+            self.adapter
+                .continue_task(
+                    RecoveryContinuationRequest {
+                        episode: episode.clone(),
+                        credential: self.handle,
+                        blocked_sequence,
+                    },
+                    cancel,
+                )
+                .await
+        }
+
+        fn writes(&mut self) -> Vec<Vec<u8>> {
+            let mut out = Vec::new();
+            while let Ok(bytes) = self.rig.writes.try_recv() {
+                out.push(bytes);
+            }
+            out
+        }
+    }
+
+    fn unavailable(reason: AuthRecoveryReason) -> RecoveryContinuationResult {
+        RecoveryContinuationResult::Unavailable(reason)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_coordinator_writes_one_fixed_continuation_and_never_a_second() {
+        let mut r = setup(
+            "command::automation_admission::auth_recovery::the_coordinator_writes_one_fixed_continuation_and_never_a_second",
+            options(),
+            true,
+            true,
+        );
+        let enrollment = r.enrollment.as_ref().unwrap();
+        let checker = enrollment.recording_checker(Arc::new(UsableChecker(r.handle)));
+        let refresh = AuthRefreshSettings {
+            enabled: true,
+            threshold: Duration::from_secs(300),
+            tick: Duration::from_secs(5),
+            attempt_budget: 3,
+        };
+        let mut coordinator = RecoveryCoordinator::new(
+            RecoveryOwnerBinding {
+                execution_id: r.rig.owned.execution_id().clone(),
+                stream_generation: r.rig.osc.generation(),
+                authority_id: r.authority,
+                workflow_step: None,
+            },
+            refresh,
+            true,
+            checker,
+            r.adapter.clone(),
+        );
+        for o in r.report("state=idle") {
+            coordinator.on_observation(o);
+        }
+        for o in r.report("state=blocked:kind=auth") {
+            coordinator.on_observation(o);
+        }
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while coordinator.snapshot().map(|s| s.progress.state) != Some(AuthRecoveryState::Failed) {
+            tokio::time::timeout_at(deadline, coordinator.advance())
+                .await
+                .expect("the continuation is written within the deadline");
+        }
+        let episode = coordinator.episode().unwrap().clone();
+        let written = r.writes();
+        assert_eq!(
+            written,
+            vec![encoded(AUTH_RECOVERY_CONTINUATION)],
+            "exactly one fixed continuation through the guarded writer"
+        );
+        assert!(r.rig.turns().is_empty(), "a continuation is not a turn");
+        let facts = r.enrollment.as_ref().unwrap().facts(&episode).unwrap();
+        assert_eq!(facts.acquired, Some(1));
+        assert_eq!(facts.delivered, Some(1));
+        assert_eq!(facts.consumed, None, "a write is not consumption");
+        assert_eq!(facts.continuation, ContinuationFact::Uncertain);
+        assert!(r.enrollment.as_ref().unwrap().generation_uncertain(1));
+        // Duplicate root auth reports without root work: same episode,
+        // nothing further is scheduled or written.
+        for o in r.report("state=blocked:kind=auth") {
+            coordinator.on_observation(o);
+        }
+        let _ = tokio::time::timeout(Duration::from_millis(300), coordinator.advance()).await;
+        assert!(r.writes().is_empty());
+        // The port itself refuses a second write for the same episode.
+        let cancel = CancellationToken::new();
+        let blocked = r.block();
+        assert_eq!(
+            r.resume(&episode, blocked, &cancel).await,
+            unavailable(AuthRecoveryReason::UncertainDelivery)
+        );
+        assert!(r.writes().is_empty());
+        drop(coordinator);
+        r.rig.finish();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_held_grant_or_human_input_since_the_block_leaves_the_task_paused() {
+        let mut r = setup(
+            "command::automation_admission::auth_recovery::a_held_grant_or_human_input_since_the_block_leaves_the_task_paused",
+            options(),
+            true,
+            true,
+        );
+        let cancel = CancellationToken::new();
+        let blocked = r.block();
+        let episode = r.episode(1);
+        let mut session = r.rig.session();
+        session
+            .handle_client_frame(TerminalClientFrame::TakeControl)
+            .unwrap();
+        assert_eq!(
+            r.resume(&episode, blocked, &cancel).await,
+            unavailable(AuthRecoveryReason::InputControlHeld)
+        );
+        // The human answers the agent: the block now belongs to them.
+        session
+            .handle_client_frame(TerminalClientFrame::Input {
+                bytes: b"/login\r".to_vec(),
+            })
+            .unwrap();
+        drop(session); // releases the grant
+        assert_eq!(
+            r.resume(&episode, blocked, &cancel).await,
+            unavailable(AuthRecoveryReason::ManualInputSinceBlock)
+        );
+        assert!(r.writes().is_empty(), "nothing typed past the human");
+        // A later block after root work is a new boundary.
+        r.report("state=working");
+        let blocked = r.block();
+        assert_eq!(
+            r.resume(&r.episode(1), blocked, &cancel).await,
+            RecoveryContinuationResult::Uncertain
+        );
+        assert_eq!(r.writes(), vec![encoded(AUTH_RECOVERY_CONTINUATION)]);
+        r.rig.finish();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn human_control_racing_a_queued_continuation_wins_with_zero_bytes() {
+        let mut r = setup(
+            "command::automation_admission::auth_recovery::human_control_racing_a_queued_continuation_wins_with_zero_bytes",
+            options(),
+            true,
+            true,
+        );
+        let cancel = CancellationToken::new();
+        let blocked = r.block();
+        let episode = r.episode(1);
+        let request = RecoveryContinuationRequest {
+            episode: episode.clone(),
+            credential: r.handle,
+            blocked_sequence: blocked,
+        };
+        // Queued on this single runtime thread: the writer pump cannot decide
+        // before the human takes control below.
+        let mut pending = r.adapter.continue_task(request, &cancel);
+        assert!(futures_util::poll!(&mut pending).is_pending());
+        let mut session = r.rig.session();
+        session
+            .handle_client_frame(TerminalClientFrame::TakeControl)
+            .unwrap();
+        assert_eq!(
+            pending.await,
+            unavailable(AuthRecoveryReason::InputControlHeld),
+            "the pump rechecks input ownership at ingress"
+        );
+        assert!(r.writes().is_empty());
+        let facts = r.enrollment.as_ref().unwrap().facts(&episode);
+        assert!(facts.is_none_or(|f| f.continuation == ContinuationFact::NotWritten));
+        drop(session);
+        r.rig.finish();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_self_resumed_agent_gets_no_continuation() {
+        let mut r = setup(
+            "command::automation_admission::auth_recovery::a_self_resumed_agent_gets_no_continuation",
+            options(),
+            true,
+            true,
+        );
+        let cancel = CancellationToken::new();
+        let blocked = r.block();
+        r.report("state=working");
+        assert_eq!(
+            r.resume(&r.episode(1), blocked, &cancel).await,
+            RecoveryContinuationResult::AlreadyResumed
+        );
+        // Even if it blocks again, the old boundary stays resumed.
+        r.report("state=blocked:kind=auth");
+        assert_eq!(
+            r.resume(&r.episode(1), blocked, &cancel).await,
+            RecoveryContinuationResult::AlreadyResumed
+        );
+        assert!(r.writes().is_empty());
+        r.rig.finish();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stale_generation_foreign_authority_withdrawal_and_cancellation_are_refused() {
+        let mut r = setup(
+            "command::automation_admission::auth_recovery::stale_generation_foreign_authority_withdrawal_and_cancellation_are_refused",
+            options(),
+            true,
+            true,
+        );
+        let cancel = CancellationToken::new();
+        let blocked = r.block();
+        // Another stream generation.
+        assert_eq!(
+            r.resume(&r.episode(2), blocked, &cancel).await,
+            unavailable(AuthRecoveryReason::BindingInvalidated)
+        );
+        // A foreign authority or a stale version handle.
+        let mut foreign = r.episode(1);
+        foreign.authority_id = CredentialAuthorityId(uuid::Uuid::new_v4());
+        assert_eq!(
+            r.resume(&foreign, blocked, &cancel).await,
+            unavailable(AuthRecoveryReason::BindingInvalidated)
+        );
+        let stale = RecoveryContinuationRequest {
+            episode: r.episode(1),
+            credential: CheckedCredential {
+                authority_id: r.authority,
+                revision: 2,
+            },
+            blocked_sequence: blocked,
+        };
+        assert_eq!(
+            r.adapter.continue_task(stale, &cancel).await,
+            unavailable(AuthRecoveryReason::BindingInvalidated)
+        );
+        // Cancellation of the episode.
+        let cancelled = CancellationToken::new();
+        cancelled.cancel();
+        assert_eq!(
+            r.resume(&r.episode(1), blocked, &cancelled).await,
+            unavailable(AuthRecoveryReason::BindingInvalidated)
+        );
+        // A terminal reset retires the generation the block was bound to.
+        r.rig.pty(b"\x1bc");
+        r.report("state=blocked:kind=auth");
+        assert_eq!(
+            r.resume(&r.episode(1), blocked, &cancel).await,
+            unavailable(AuthRecoveryReason::BindingInvalidated)
+        );
+        // Withdrawn authority: every later request is refused.
+        let generation = r.rig.osc.generation();
+        let blocked = r.block();
+        drop(r.enrollment.take());
+        assert_eq!(
+            r.resume(&r.episode(generation), blocked, &cancel).await,
+            unavailable(AuthRecoveryReason::BindingInvalidated)
+        );
+        assert!(r.writes().is_empty());
+        r.rig.finish();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn closed_input_unqualified_routes_and_unowned_writers_report_their_reason() {
+        let name = "command::automation_admission::auth_recovery::closed_input_unqualified_routes_and_unowned_writers_report_their_reason";
+        let cancel = CancellationToken::new();
+        // A one-shot run whose input closed.
+        let mut r = setup(
+            name,
+            Options {
+                writer: false,
+                ..options()
+            },
+            true,
+            true,
+        );
+        let blocked = r.block();
+        assert_eq!(
+            r.resume(&r.episode(1), blocked, &cancel).await,
+            unavailable(AuthRecoveryReason::InputUnavailable)
+        );
+        r.rig.finish();
+        // The engine writer went away: nothing written, nothing fenced.
+        let mut r = setup(name, options(), true, true);
+        let blocked = r.block();
+        let (_, closed) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+        drop(std::mem::replace(&mut r.rig.writes, closed));
+        let episode = r.episode(1);
+        assert_eq!(
+            r.resume(&episode, blocked, &cancel).await,
+            unavailable(AuthRecoveryReason::InputUnavailable)
+        );
+        let enrollment = r.enrollment.as_ref().unwrap();
+        assert!(!enrollment.generation_uncertain(1));
+        r.rig.finish();
+        // Unqualified provider prompt, or a changed-but-unproven credential.
+        for (qualified, usable) in [(false, true), (true, false)] {
+            let mut r = setup(name, options(), qualified, usable);
+            let blocked = r.block();
+            assert_eq!(
+                r.resume(&r.episode(1), blocked, &cancel).await,
+                unavailable(AuthRecoveryReason::MethodUnqualified)
+            );
+            assert!(r.writes().is_empty());
+            r.rig.finish();
+        }
+        // An execution with an ungated writer, and a plain execution with no
+        // owned admission boundary at all.
+        let r = setup(name, options(), true, true);
+        let authority = CredentialAuthorityId(uuid::Uuid::new_v4());
+        let plain = ExecutionId::new();
+        let route = || -> Arc<dyn RecoveryCredentialRoute> {
+            Arc::new(QualifiedRoute {
+                current: Mutex::new(None),
+                usable: true,
+            })
+        };
+        let unowned = r
+            .rig
+            .controller
+            .enroll_auth_recovery(AuthRecoveryEnrollmentRequest {
+                execution_id: plain.clone(),
+                authority_id: authority,
+                route: route(),
+                continuation: ContinuationQualification::AuthBlockAcceptsTaskInput,
+                writers: WriterBoundary::AllWritersGated,
+            })
+            .unwrap();
+        let episode = RecoveryEpisodeId {
+            episode_id: uuid::Uuid::new_v4(),
+            execution_id: plain,
+            stream_generation: 1,
+            authority_id: authority,
+            workflow_step: None,
+        };
+        let result = unowned
+            .adapter()
+            .continue_task(
+                RecoveryContinuationRequest {
+                    episode,
+                    credential: CheckedCredential {
+                        authority_id: authority,
+                        revision: 1,
+                    },
+                    blocked_sequence: 1,
+                },
+                &cancel,
+            )
+            .await;
+        assert_eq!(result, unavailable(AuthRecoveryReason::NoAdmissionBoundary));
+        // One enrollment per execution.
+        assert!(r
+            .rig
+            .controller
+            .enroll_auth_recovery(AuthRecoveryEnrollmentRequest {
+                execution_id: r.rig.owned.execution_id().clone(),
+                authority_id: authority,
+                route: route(),
+                continuation: ContinuationQualification::AuthBlockAcceptsTaskInput,
+                writers: WriterBoundary::UngatedWriter,
+            })
+            .is_err());
+        let mut r = r;
+        drop(r.enrollment.take());
+        let ungated = r
+            .rig
+            .controller
+            .enroll_auth_recovery(AuthRecoveryEnrollmentRequest {
+                execution_id: r.rig.owned.execution_id().clone(),
+                authority_id: r.authority,
+                route: Arc::new(QualifiedRoute {
+                    current: Mutex::new(Some(r.handle)),
+                    usable: true,
+                }),
+                continuation: ContinuationQualification::AuthBlockAcceptsTaskInput,
+                writers: WriterBoundary::UngatedWriter,
+            })
+            .unwrap();
+        r.adapter = ungated.adapter();
+        let blocked = r.block();
+        assert_eq!(
+            r.resume(&r.episode(1), blocked, &cancel).await,
+            unavailable(AuthRecoveryReason::NoAdmissionBoundary)
+        );
+        assert!(r.writes().is_empty());
+        drop(ungated);
+        r.rig.finish();
+    }
+
+    /// Drive the coordinator until the episode settles as an uncertain write.
+    async fn settle_uncertain(coordinator: &mut RecoveryCoordinator) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while coordinator
+            .snapshot()
+            .map(|s| (s.progress.state, s.progress.reason))
+            != Some((
+                AuthRecoveryState::Failed,
+                Some(AuthRecoveryReason::UncertainDelivery),
+            ))
+        {
+            tokio::time::timeout_at(deadline, coordinator.advance())
+                .await
+                .expect("the episode settles within the deadline");
+        }
+    }
+
+    /// Fault injection: the real continuation is written, but its decision
+    /// is lost on the way back, so the coordinator only sees `Uncertain`.
+    struct LostDecision(Arc<dyn AuthRecoveryAdapter>);
+    #[async_trait::async_trait]
+    impl AuthRecoveryAdapter for LostDecision {
+        async fn deliver(
+            &self,
+            request: awman::engine::agent_runtime::auth_recovery::RecoveryDeliveryRequest,
+            cancel: &CancellationToken,
+        ) -> RecoveryDeliveryResult {
+            self.0.deliver(request, cancel).await
+        }
+        async fn continue_task(
+            &self,
+            request: RecoveryContinuationRequest,
+            cancel: &CancellationToken,
+        ) -> RecoveryContinuationResult {
+            let _ = self.0.continue_task(request, cancel).await;
+            RecoveryContinuationResult::Uncertain
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_uncertain_continuation_is_never_retried_in_its_generation() {
+        let mut r = setup(
+            "command::automation_admission::auth_recovery::an_uncertain_continuation_is_never_retried_in_its_generation",
+            options(),
+            true,
+            true,
+        );
+        let checker = r
+            .enrollment
+            .as_ref()
+            .unwrap()
+            .recording_checker(Arc::new(UsableChecker(r.handle)));
+        let mut coordinator = RecoveryCoordinator::new(
+            RecoveryOwnerBinding {
+                execution_id: r.rig.owned.execution_id().clone(),
+                stream_generation: r.rig.osc.generation(),
+                authority_id: r.authority,
+                workflow_step: None,
+            },
+            AuthRefreshSettings {
+                enabled: true,
+                threshold: Duration::from_secs(300),
+                tick: Duration::from_secs(5),
+                attempt_budget: 3,
+            },
+            true,
+            checker,
+            Arc::new(LostDecision(r.adapter.clone())),
+        );
+        for body in ["state=idle", "state=blocked:kind=auth"] {
+            for o in r.report(body) {
+                coordinator.on_observation(o);
+            }
+        }
+        settle_uncertain(&mut coordinator).await;
+        let first = coordinator.episode().unwrap().clone();
+        assert_eq!(r.writes(), vec![encoded(AUTH_RECOVERY_CONTINUATION)]);
+        // Root work, then a new block: a new episode in the same generation
+        // verifies and delivers again, but writes nothing.
+        for body in ["state=working", "state=blocked:kind=auth"] {
+            for o in r.report(body) {
+                coordinator.on_observation(o);
+            }
+        }
+        assert_ne!(coordinator.episode(), Some(&first));
+        settle_uncertain(&mut coordinator).await;
+        assert!(
+            r.writes().is_empty(),
+            "never retried after an uncertain write"
+        );
+        drop(coordinator);
+        r.rig.finish();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn automation_frontend_applies_the_runtime_recovery_feed_to_admission() {
+    use awman::engine::agent_runtime::frontend::{
+        AgentFrontend, AgentIo, AgentProgress, AgentStatus,
+    };
+    use awman::engine::agent_runtime::program_status::{
+        ProgramStatusStream, ProgramStatusTracker, RecoveryObservationQueue,
+    };
+    struct View;
+    impl awman::data::message::UserMessageSink for View {
+        fn write_message(&mut self, _: awman::data::message::UserMessage) {}
+        fn replay_queued(&mut self) {}
+    }
+    #[async_trait::async_trait]
+    impl AgentFrontend for View {
+        fn report_status(&mut self, _: AgentStatus) {}
+        fn report_progress(&mut self, _: AgentProgress) {}
+        fn take_io(&mut self) -> AgentIo {
+            panic!("this scenario exercises the raw observation boundary")
+        }
+    }
+    let mut rig = Rig::new("command::automation_admission::automation_frontend_applies_the_runtime_recovery_feed_to_admission", Options { native: false, ..Default::default() });
+    let mut view = awman::command::automation::frontend::AutomationFrontend::wrap(
+        Box::new(View),
+        rig.owned.clone(),
+        true,
+    );
+    assert_eq!(
+        view.recovery_execution_id().as_ref(),
+        Some(rig.owned.execution_id())
+    );
+    let (sink, mut inbox) =
+        RecoveryObservationQueue::bounded(rig.owned.execution_id().clone(), 1, 16);
+    let mut stream = ProgramStatusStream::new(ProgramStatusTracker::shared(), Default::default())
+        .with_recovery_observer(rig.owned.execution_id().clone(), sink);
+    for (report, expected) in [
+        ("state=idle", AutomationState::Ready),
+        ("state=blocked:kind=auth", AutomationState::BlockedAuth),
+    ] {
+        stream.feed(format!("\x1b]7501;{report}\x07").as_bytes(), |_| {});
+        view.recovery_observation(inbox.recv().await.unwrap());
+        assert_eq!(rig.state().state, expected);
+    }
+    assert!(rig.written().is_empty());
+    rig.finish();
 }

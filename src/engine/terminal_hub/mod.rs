@@ -446,6 +446,7 @@ impl TerminalHub {
             }
         }
         let record = TerminalRecord {
+            auth_recovery: None,
             credential_updates: None,
             automation: registration.automation,
             id: id.clone(),
@@ -806,6 +807,7 @@ impl TerminalHub {
             source.execution_id = Some(snapshot.execution_id.clone());
             source.turn_id = None;
         }
+        entry.record.auth_recovery = None;
         entry.record.credential_updates = None;
         entry.record.automation = Some(snapshot.clone());
         if let Some(output) = &entry.output {
@@ -952,6 +954,42 @@ impl TerminalHub {
         entry.record.credential_updates = Some(snapshot);
         if let Some(output) = &entry.output {
             let _ = output.send(HubMessage::Frame(Arc::new(frame)));
+        }
+        Ok(())
+    }
+}
+
+impl TerminalHub {
+    /// Owner publication only. Receiving a frame cannot invoke this method.
+    pub fn update_auth_recovery(
+        &self,
+        id: &TerminalId,
+        snapshot: crate::data::auth_recovery::AuthRecoverySnapshot,
+    ) -> Result<(), TerminalHubError> {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let entry = state.entry_mut(id)?;
+        if entry
+            .record
+            .automation
+            .as_ref()
+            .is_some_and(|a| a.execution_id != snapshot.episode.execution_id)
+        {
+            return Err(TerminalHubError::Closed);
+        }
+        if let Some(current) = &entry.record.auth_recovery {
+            if current.episode == snapshot.episode {
+                if current.revision >= snapshot.revision {
+                    return Ok(());
+                }
+            } else if current.episode.execution_id != snapshot.episode.execution_id {
+                return Err(TerminalHubError::Closed);
+            }
+        }
+        entry.record.auth_recovery = Some(snapshot.clone());
+        if let Some(output) = &entry.output {
+            let _ = output.send(HubMessage::Frame(Arc::new(TerminalFrame::AuthRecovery {
+                snapshot: Box::new(snapshot),
+            })));
         }
         Ok(())
     }

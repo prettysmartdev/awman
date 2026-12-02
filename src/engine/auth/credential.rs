@@ -333,8 +333,9 @@ pub(crate) fn read_claude_credential_in(
             if !cfg!(target_os = "macos") {
                 return Err(CredentialReadError::Unsupported);
             }
-            super::keychain::run_macos_keychain_lookup_in(snapshot, service, *account)
-                .ok_or(CredentialReadError::NotFound)?
+            keychain_material(super::keychain::run_macos_keychain_lookup_result_in(
+                snapshot, service, *account,
+            ))?
         }
         HostCredentialSource::HostFile { path } => match std::fs::read_to_string(path) {
             Ok(s) => s,
@@ -351,6 +352,9 @@ fn parse_claude_payload(raw: &str) -> Result<CredentialSnapshot, CredentialReadE
     let payload: ClaudeCredentialPayload =
         serde_json::from_str(raw).map_err(|_| CredentialReadError::Malformed)?;
     let oauth = payload.claude_ai_oauth;
+    if oauth.access_token.trim().is_empty() {
+        return Err(CredentialReadError::Malformed);
+    }
     Ok(CredentialSnapshot {
         secret: SecretString::new(oauth.access_token),
         expires_at: oauth.expires_at.and_then(ms_to_system_time),
@@ -390,10 +394,14 @@ fn claude_host_refresh() -> HostRefreshAction {
 }
 
 fn claude_is_auth_failure(tail: &str) -> bool {
-    let lower = tail.to_lowercase();
-    lower.contains("401")
-        || lower.contains("oauth access token")
-        || lower.contains("failed to authenticate")
+    tail.lines().rev().take(8).any(|line| {
+        let lower = line.trim().to_lowercase();
+        lower.starts_with("api error: 401")
+            || lower.starts_with("error: failed to authenticate")
+            || lower.starts_with("failed to authenticate")
+            || (lower.starts_with("api error:") && lower.contains("authentication_error"))
+            || lower.starts_with("oauth access token has expired")
+    })
 }
 
 // ── Wire shapes ─────────────────────────────────────────────────────────────
@@ -453,8 +461,67 @@ fn system_time_to_ms(t: SystemTime) -> Option<i64> {
         .and_then(|d| i64::try_from(d.as_millis()).ok())
 }
 
+fn keychain_material(
+    result: Result<Option<String>, super::keychain::KeychainCallError>,
+) -> Result<String, CredentialReadError> {
+    result
+        .map_err(|_| {
+            CredentialReadError::Unavailable("host keychain locked or unavailable".into())
+        })?
+        .ok_or(CredentialReadError::NotFound)
+}
+
 #[cfg(test)]
 mod protected_equality_tests {
+    #[test]
+    fn keychain_missing_is_distinct_from_a_locked_or_timed_out_reader() {
+        use super::*;
+        assert!(matches!(
+            keychain_material(Ok(None)),
+            Err(CredentialReadError::NotFound)
+        ));
+        for error in [
+            super::super::keychain::KeychainCallError::Timeout,
+            super::super::keychain::KeychainCallError::Failed {
+                status: Some(36),
+                stderr: "private diagnostic".into(),
+            },
+        ] {
+            let Err(CredentialReadError::Unavailable(reason)) = keychain_material(Err(error))
+            else {
+                panic!("an unavailable keychain is not a missing login");
+            };
+            assert_eq!(reason, "host keychain locked or unavailable");
+            assert!(!reason.contains("private diagnostic"));
+        }
+    }
+
+    #[test]
+    fn terminal_signature_requires_a_recent_auth_error_and_nonempty_material() {
+        use super::*;
+        for text in [
+            "1401 tests failed",
+            "line 401",
+            "HTTP 401 tests failed",
+            "abc401def",
+            "document oauth access token",
+            "assert failed to authenticate",
+        ] {
+            assert!(!claude_is_auth_failure(text), "{text}");
+        }
+        assert!(claude_is_auth_failure("API Error: 401 Unauthorized"));
+        assert!(claude_is_auth_failure("Error: failed to authenticate"));
+        let old = format!(
+            "API Error: 401 Unauthorized\n{}",
+            "normal output\n".repeat(10)
+        );
+        assert!(!claude_is_auth_failure(&old));
+        assert!(matches!(
+            parse_claude_payload(r#"{"claudeAiOauth":{"accessToken":""}}"#),
+            Err(CredentialReadError::Malformed)
+        ));
+    }
+
     #[test]
     fn change_detection_is_stable_in_process_and_not_an_unsalted_digest() {
         use super::*;

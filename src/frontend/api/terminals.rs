@@ -250,11 +250,13 @@ async fn handle_get(
     };
     let mut read_only = false;
     let mut history = false;
+    let mut auth_recovery = false;
     for (key, value) in pairs {
-        if key == "read_only" || key == "history" {
+        if key == "read_only" || key == "history" || key == "auth_recovery" {
             match flag(&key, &value) {
                 Ok(v) if key == "read_only" => read_only = v,
-                Ok(v) => history = v,
+                Ok(v) if key == "history" => history = v,
+                Ok(v) => auth_recovery = v,
                 Err(error) => return error.into_response(),
             }
         }
@@ -305,7 +307,9 @@ async fn handle_get(
         .protocols([TERMINAL_SUBPROTOCOL])
         .max_message_size(MAX_CLIENT_MESSAGE_BYTES)
         .max_frame_size(MAX_CLIENT_MESSAGE_BYTES)
-        .on_upgrade(move |socket| serve_terminal_socket(socket, session, shutdown, grant))
+        .on_upgrade(move |socket| {
+            serve_terminal_socket(socket, session, shutdown, grant, auth_recovery)
+        })
 }
 
 fn offers_subprotocol(headers: &HeaderMap) -> bool {
@@ -380,6 +384,7 @@ pub(super) async fn serve_terminal_socket(
     mut session: TerminalSession,
     shutdown: tokio_util::sync::CancellationToken,
     grant: Option<GrantWatch>,
+    auth_recovery: bool,
 ) {
     loop {
         // Biased: when a grant ending or shutdown is ready together with
@@ -405,6 +410,7 @@ pub(super) async fn serve_terminal_socket(
                     close(&mut socket, 1000, "terminal exited").await;
                     break;
                 };
+                if !auth_recovery && matches!(frame, TerminalFrame::AuthRecovery { .. }) { continue; }
                 if socket.send(frame_message(&frame)).with_subscriber(tracing::subscriber::NoSubscriber::default()).await.is_err() {
                     break;
                 }

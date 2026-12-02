@@ -17,6 +17,13 @@ use std::borrow::Cow;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use super::auth_recovery::RecoveryObservationSink;
+use crate::data::automation_observation::{
+    next_receive_sequence, Observation, ObservationKind, ObservationSource,
+};
+use crate::data::ids::ExecutionId;
+use crate::engine::agent::automation::osc7501::OscLifecycle;
+
 use crate::data::program_status::{
     EffectiveStatus, ParsedOsc7501, ProgramStatusSet, MAX_SEQUENCE_BYTES,
 };
@@ -87,6 +94,7 @@ pub struct Osc7501Scanner {
     /// Whether the current 7501 candidate has already been forwarded as
     /// ordinary output. Exact queries stay buffered until their terminator.
     sequence_forwarded: bool,
+    reports_enabled: bool,
 }
 
 impl Default for Osc7501Scanner {
@@ -101,6 +109,7 @@ impl Osc7501Scanner {
             state: ScanState::Ground,
             pending: Vec::new(),
             sequence_forwarded: false,
+            reports_enabled: true,
         }
     }
 
@@ -183,7 +192,9 @@ impl Osc7501Scanner {
                             output.extend_from_slice(&self.pending);
                             self.pending.clear();
                             self.state = ScanState::Ground;
-                            events.push(ScanEvent::Reset);
+                            if self.reports_enabled {
+                                events.push(ScanEvent::Reset);
+                            }
                         }
                         b']' => self.state = ScanState::OscPrefix,
                         _ => {
@@ -254,6 +265,7 @@ impl Osc7501Scanner {
                             &mut self.pending,
                             false,
                             self.sequence_forwarded,
+                            self.reports_enabled,
                             &mut output,
                             &mut events,
                         );
@@ -271,6 +283,7 @@ impl Osc7501Scanner {
                             &mut self.pending,
                             true,
                             self.sequence_forwarded,
+                            self.reports_enabled,
                             &mut output,
                             &mut events,
                         );
@@ -280,6 +293,7 @@ impl Osc7501Scanner {
                             &mut self.pending,
                             false,
                             self.sequence_forwarded,
+                            self.reports_enabled,
                             &mut output,
                             &mut events,
                         );
@@ -339,6 +353,22 @@ impl Osc7501Scanner {
     }
 }
 
+// Shared solely to serialize raw reduction across stdout and stderr.
+struct RecoveryFeed {
+    execution_id: ExecutionId,
+    lifecycle: OscLifecycle,
+    sink: Arc<dyn RecoveryObservationSink>,
+    sink_generation: u64,
+}
+
+impl std::fmt::Debug for RecoveryFeed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RecoveryFeed")
+            .field("lifecycle", &self.lifecycle)
+            .finish_non_exhaustive()
+    }
+}
+
 /// The accepted reports of one agent execution plus the `reporting` latch.
 ///
 /// Shared (`Arc<Mutex<_>>`) between the reader threads that feed it and the
@@ -348,6 +378,10 @@ impl Osc7501Scanner {
 #[derive(Debug, Default)]
 pub struct ProgramStatusTracker {
     generation: u64,
+    reader_generation: u64,
+    recovery: Option<RecoveryFeed>,
+    recovery_generation: u64,
+    readers_remaining: Option<usize>,
     ended: bool,
     set: ProgramStatusSet,
     /// Set by the first accepted report (any state, including `clear`) and
@@ -377,6 +411,11 @@ impl ProgramStatusTracker {
         if self.ended {
             return false;
         }
+        if let Some(feed) = &mut self.recovery {
+            for observation in feed.lifecycle.on_scan_event(event) {
+                feed.sink.observe(observation);
+            }
+        }
         match event {
             ScanEvent::Osc(ParsedOsc7501::Report(report)) => {
                 if report
@@ -404,13 +443,63 @@ impl ProgramStatusTracker {
 
     /// End an execution or start a new step, relearning support next time.
     pub fn reset(&mut self) {
+        self.invalidate_recovery();
+        let recovery_generation = self
+            .recovery
+            .as_ref()
+            .map_or(self.recovery_generation, |feed| feed.lifecycle.generation());
         let generation = self.generation.wrapping_add(1);
+        let reader_generation = self.reader_generation.wrapping_add(1);
         *self = Self::new();
         self.generation = generation;
+        self.reader_generation = reader_generation;
+        self.recovery_generation = recovery_generation;
+    }
+
+    /// Registered before any piped reader thread starts, so one early EOF
+    /// cannot retire the other reader's buffered final observations.
+    pub(crate) fn set_reader_count(&mut self, count: usize) {
+        self.readers_remaining = Some(count);
+    }
+
+    fn reader_finished(&mut self) {
+        let remaining = self.readers_remaining.get_or_insert(1);
+        *remaining = remaining.saturating_sub(1);
+        if *remaining == 0 {
+            self.invalidate_recovery();
+        }
+    }
+
+    pub(crate) fn next_step(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.set.reset();
+        self.reporting = false;
+        self.last_report_at = None;
+        self.ended_with = None;
+        if let Some(feed) = &mut self.recovery {
+            for observation in feed.lifecycle.on_scan_event(&ScanEvent::Reset) {
+                feed.sink.observe(observation);
+            }
+        }
+    }
+
+    /// Owner-local binding clock, shared across the execution's readers.
+    pub fn recovery_generation(&self) -> Option<u64> {
+        self.recovery
+            .as_ref()
+            .map(|feed| feed.lifecycle.generation())
     }
 
     pub(crate) fn generation(&self) -> u64 {
         self.generation
+    }
+
+    fn invalidate_recovery(&mut self) {
+        if let Some(feed) = &mut self.recovery {
+            for observation in feed.lifecycle.on_stream_end() {
+                feed.sink.observe(observation);
+            }
+        }
     }
 
     /// Release status at execution end and reject any late reader chunks.
@@ -519,20 +608,102 @@ pub struct ProgramStatusStream {
     scanner: Osc7501Scanner,
     redaction: Option<crate::engine::auth::redaction::RedactionStream>,
     tracker: SharedProgramStatusTracker,
+    tracker_generation: u64,
+    reader_generation: u64,
     config: ProgramStatusBridgeConfig,
+    reader_finished: bool,
 }
 
 impl ProgramStatusStream {
     pub fn finish(&mut self) -> Vec<u8> {
-        let mut bytes = self
+        self.sync_step_generation();
+        let tail = self
             .redaction
             .as_mut()
             .map(|r| r.finish())
             .unwrap_or_default();
-        let forward = self.scanner.feed(&bytes).forward.into_owned();
-        bytes = forward;
+        let result = self.scanner.feed(&tail);
+        self.apply_events(&result.events, |_| {});
+        let mut bytes = result.forward.into_owned();
         bytes.extend(self.scanner.finish());
+        if !self.reader_finished {
+            self.reader_finished = true;
+            if let Ok(mut tracker) = self.tracker.lock() {
+                if tracker.generation == self.tracker_generation {
+                    tracker.reader_finished();
+                }
+            }
+        }
         bytes
+    }
+
+    /// Loss of either reader invalidates execution-wide inference. The owner
+    /// must establish a fresh binding before another recovery.
+    pub fn disconnect(&mut self) {
+        self.sync_step_generation();
+        if self.config.enabled {
+            if let Ok(mut tracker) = self.tracker.lock() {
+                if tracker.generation == self.tracker_generation {
+                    tracker.invalidate_recovery();
+                }
+            }
+        }
+    }
+
+    /// Owned streams only; viewers must never install a sink. All readers of
+    /// this tracker reuse one lifecycle. Callbacks enqueue only: no async work
+    /// or tracker reentry while the event-ordering mutex is held.
+    pub fn with_recovery_observer(
+        self,
+        execution_id: ExecutionId,
+        sink: Arc<dyn RecoveryObservationSink>,
+    ) -> Self {
+        if self.config.enabled {
+            if let Ok(mut tracker) = self.tracker.lock() {
+                if tracker.generation == self.tracker_generation {
+                    match &tracker.recovery {
+                        Some(feed) if feed.execution_id == execution_id => {
+                            if feed.sink_generation != feed.lifecycle.generation() {
+                                let feed = tracker.recovery.as_mut().expect("registered lifecycle");
+                                feed.sink = sink;
+                                feed.sink_generation = feed.lifecycle.generation();
+                            }
+                        }
+                        Some(_) => tracker.invalidate_recovery(),
+                        None if !tracker.ended => {
+                            tracker.recovery = Some(RecoveryFeed {
+                                lifecycle: OscLifecycle::with_generation(
+                                    execution_id.clone(),
+                                    true,
+                                    tracker.recovery_generation.max(1),
+                                ),
+                                execution_id,
+                                sink,
+                                sink_generation: tracker.recovery_generation.max(1),
+                            });
+                        }
+                        None => {}
+                    }
+                }
+            }
+        }
+        self
+    }
+
+    fn apply_events(&self, events: &[ScanEvent], mut reply: impl FnMut(&[u8])) {
+        if !self.config.enabled {
+            return;
+        }
+        for event in events {
+            if matches!(event, ScanEvent::Osc(ParsedOsc7501::Query)) && self.config.answer_queries {
+                reply(OSC7501_QUERY_REPLY);
+            }
+            if let Ok(mut tracker) = self.tracker.lock() {
+                if tracker.generation == self.tracker_generation {
+                    tracker.apply(event, Instant::now());
+                }
+            }
+        }
     }
     pub fn with_redaction(mut self, set: crate::engine::auth::redaction::RedactionSet) -> Self {
         if !set.is_empty() {
@@ -541,29 +712,46 @@ impl ProgramStatusStream {
         self
     }
     pub fn new(tracker: SharedProgramStatusTracker, config: ProgramStatusBridgeConfig) -> Self {
+        let (tracker_generation, reader_generation) = tracker
+            .lock()
+            .map(|t| (t.generation, t.reader_generation))
+            .unwrap_or_default();
         Self {
-            scanner: Osc7501Scanner::new(),
+            scanner: Osc7501Scanner {
+                reports_enabled: config.enabled,
+                ..Osc7501Scanner::new()
+            },
             redaction: None,
             tracker,
+            tracker_generation,
+            reader_generation,
             config,
+            reader_finished: false,
+        }
+    }
+
+    /// Logical steps retain their readers. A real reader reset fences old
+    /// streams permanently, even if they produce another chunk or drop later.
+    fn sync_step_generation(&mut self) {
+        if let Ok(tracker) = self.tracker.lock() {
+            if !tracker.ended
+                && tracker.reader_generation == self.reader_generation
+                && tracker.generation != self.tracker_generation
+            {
+                self.tracker_generation = tracker.generation;
+                self.scanner = Osc7501Scanner {
+                    reports_enabled: self.config.enabled,
+                    ..Osc7501Scanner::new()
+                };
+            }
         }
     }
 
     pub fn feed<'a>(&mut self, chunk: &'a [u8], mut reply: impl FnMut(&[u8])) -> Cow<'a, [u8]> {
+        self.sync_step_generation();
         let redacted = self.redaction.as_mut().map(|r| r.feed(chunk));
         let result = self.scanner.feed(redacted.as_deref().unwrap_or(chunk));
-        if self.config.enabled {
-            for event in &result.events {
-                if matches!(event, ScanEvent::Osc(ParsedOsc7501::Query))
-                    && self.config.answer_queries
-                {
-                    reply(OSC7501_QUERY_REPLY);
-                }
-                if let Ok(mut tracker) = self.tracker.lock() {
-                    tracker.apply(event, Instant::now());
-                }
-            }
-        }
+        self.apply_events(&result.events, &mut reply);
         if redacted.is_some() {
             Cow::Owned(result.forward.into_owned())
         } else {
@@ -572,6 +760,12 @@ impl ProgramStatusStream {
                 Cow::Owned(b) => Cow::Owned(b),
             }
         }
+    }
+}
+
+impl Drop for ProgramStatusStream {
+    fn drop(&mut self) {
+        self.disconnect();
     }
 }
 
@@ -584,13 +778,21 @@ fn finish_osc(
     pending: &mut Vec<u8>,
     st: bool,
     already_forwarded: bool,
+    reports_enabled: bool,
     output: &mut Vec<u8>,
     events: &mut Vec<ScanEvent>,
 ) {
     let terminator_len = if st { 2 } else { 1 };
     let body_start = b"\x1b]7501;".len();
     let body_end = pending.len().saturating_sub(terminator_len);
-    let parsed = crate::data::program_status::parse_body(&pending[body_start..body_end]);
+    let body = &pending[body_start..body_end];
+    let parsed = if body == b"?" {
+        ParsedOsc7501::Query
+    } else if reports_enabled {
+        crate::data::program_status::parse_body(body)
+    } else {
+        ParsedOsc7501::Ignored
+    };
     if parsed != ParsedOsc7501::Query {
         if already_forwarded {
             output.extend_from_slice(&pending[pending.len() - terminator_len..]);
@@ -598,7 +800,9 @@ fn finish_osc(
             output.extend_from_slice(pending);
         }
     }
-    events.push(ScanEvent::Osc(parsed));
+    if reports_enabled || parsed == ParsedOsc7501::Query {
+        events.push(ScanEvent::Osc(parsed));
+    }
     pending.clear();
 }
 
@@ -620,6 +824,99 @@ impl Default for ProgramStatusBridgeConfig {
         Self {
             enabled: true,
             answer_queries: false,
+        }
+    }
+}
+
+/// Bounded raw inbox. Overflow replaces all queued evidence with an explicit
+/// loss record and latches the channel closed; install a new channel on rebind.
+/// This is a mechanism only: the execution owner decides what loss cancels.
+pub struct RecoveryObservationQueue {
+    state: Mutex<RecoveryQueueState>,
+    notify: tokio::sync::Notify,
+    capacity: usize,
+    execution_id: ExecutionId,
+    generation: u64,
+}
+
+struct RecoveryQueueState {
+    records: std::collections::VecDeque<Observation>,
+    lost: bool,
+}
+
+pub struct RecoveryObservationReceiver {
+    queue: Arc<RecoveryObservationQueue>,
+}
+
+impl RecoveryObservationQueue {
+    pub fn bounded(
+        execution_id: ExecutionId,
+        generation: u64,
+        capacity: usize,
+    ) -> (Arc<Self>, RecoveryObservationReceiver) {
+        assert!(
+            capacity > 0,
+            "raw observation queue must be bounded and nonempty"
+        );
+        let queue = Arc::new(Self {
+            state: Mutex::new(RecoveryQueueState {
+                records: Default::default(),
+                lost: false,
+            }),
+            notify: tokio::sync::Notify::new(),
+            capacity,
+            execution_id,
+            generation,
+        });
+        (queue.clone(), RecoveryObservationReceiver { queue })
+    }
+}
+
+impl RecoveryObservationSink for RecoveryObservationQueue {
+    fn observe(&self, mut observation: Observation) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.lost {
+            return;
+        }
+        if state.records.len() >= self.capacity
+            || observation.binding.execution_id != self.execution_id
+            || observation.binding.generation != self.generation
+            || observation.binding.source != ObservationSource::Osc7501
+        {
+            state.records.clear();
+            state.lost = true;
+            observation.binding.sequence = next_receive_sequence();
+            // Loss always names the owner's binding, even if a queued clear
+            // and the overflowing report straddle two source generations.
+            observation.binding.execution_id = self.execution_id.clone();
+            observation.binding.generation = self.generation;
+            observation.binding.source = ObservationSource::Osc7501;
+            observation.kind = ObservationKind::SourceLost {
+                reason: "raw observation queue lost its binding".into(),
+            };
+        }
+        state.records.push_back(observation);
+        drop(state);
+        self.notify.notify_one();
+    }
+}
+
+impl RecoveryObservationReceiver {
+    pub async fn recv(&mut self) -> Option<Observation> {
+        loop {
+            let notified = self.queue.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            {
+                let mut state = self.queue.state.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(record) = state.records.pop_front() {
+                    return Some(record);
+                }
+                if state.lost {
+                    return None;
+                }
+            }
+            notified.await;
         }
     }
 }
@@ -650,5 +947,63 @@ mod output_redaction_tests {
             String::from_utf8(output).unwrap(),
             "diagnostic ***\n{\"result\":\"***\"} partial ***"
         );
+    }
+}
+
+#[cfg(test)]
+mod step_transition_tests {
+    use super::*;
+    use crate::data::program_status::ProgramState;
+    #[test]
+    fn the_live_reader_relearns_status_after_next_step_and_stays_fenced_after_exit() {
+        let tracker = ProgramStatusTracker::shared();
+        let mut stream = ProgramStatusStream::new(tracker.clone(), Default::default());
+        stream.feed(b"\x1b]7501;state=blocked:kind=auth\x07", |_| {});
+        tracker.lock().unwrap().next_step();
+        stream.feed(b"\x1b]7501;state=working\x07", |_| {});
+        assert_eq!(
+            tracker.lock().unwrap().effective().unwrap().state,
+            ProgramState::Working
+        );
+        tracker.lock().unwrap().end_execution();
+        stream.feed(b"\x1b]7501;state=blocked:kind=auth\x07", |_| {});
+        assert_eq!(
+            tracker
+                .lock()
+                .unwrap()
+                .exit_status()
+                .unwrap()
+                .unwrap()
+                .state,
+            ProgramState::Working
+        );
+    }
+}
+
+#[cfg(test)]
+mod reader_completion_tests {
+    use super::*;
+    #[tokio::test]
+    async fn an_early_stderr_eof_does_not_drop_final_stdout_auth_evidence() {
+        let tracker = ProgramStatusTracker::shared();
+        tracker.lock().unwrap().set_reader_count(2);
+        let execution = ExecutionId::new();
+        let (queue, mut observations) = RecoveryObservationQueue::bounded(execution.clone(), 1, 8);
+        let sink = queue;
+        let mut stdout = ProgramStatusStream::new(tracker.clone(), Default::default())
+            .with_recovery_observer(execution.clone(), sink.clone());
+        let mut stderr = ProgramStatusStream::new(tracker, Default::default())
+            .with_recovery_observer(execution, sink);
+        stderr.finish();
+        stdout.feed(b"\x1b]7501;state=blocked:kind=auth\x07", |_| {});
+        assert!(matches!(
+            observations.recv().await.unwrap().kind,
+            ObservationKind::Blocked(crate::data::automation_observation::BlockedReason::Auth)
+        ));
+        stdout.finish();
+        assert!(matches!(
+            observations.recv().await.unwrap().kind,
+            ObservationKind::OscInvalidated { .. }
+        ));
     }
 }

@@ -8,6 +8,9 @@ use super::*;
 use crate::command::commands::worktree_lifecycle::PrimaryWorktree;
 use crate::command::project::worktree_guard::{LaunchMarker, PrelaunchWorktreeGuard};
 use crate::data::program_status::EffectiveStatus;
+use crate::engine::workflow::auth_recovery::{
+    is_root_auth_block, AuthBlockPolicy, AuthBlockRouting, AuthRecoveryWatch,
+};
 use crate::engine::workflow::program_status::{
     countdown_duration, describe_status, reported_failure_reason, respond_to_report,
     ReportedResponse,
@@ -1278,6 +1281,17 @@ impl ExecWorkflowCommand {
         }
     }
 
+    /// The live auth recovery projection for a dynamic leader/repair
+    /// execution (WI 0077): the projection its execution owner attached, if
+    /// any; without one the generic blocked/stuck policy applies. Never a
+    /// relaunch, replay or native resume of the leader.
+    fn leader_auth_recovery_watch(
+        &self,
+        execution: &crate::engine::agent_runtime::execution::AgentExecution,
+    ) -> Option<AuthRecoveryWatch> {
+        AuthRecoveryWatch::from_execution(execution)
+    }
+
     /// Launch a single leader/repair agent container and drive it through the
     /// same stuck → yolo countdown → auto-advance pipeline a workflow step
     /// uses. The container is killed when the countdown advances (WI-0092 §8).
@@ -1413,7 +1427,20 @@ impl ExecWorkflowCommand {
             Some(identity) => identity.stamp(resolved)?,
             None => resolved,
         };
-        let instance = self.engines.runtime.build(resolved)?;
+        let definition = crate::engine::agent::AgentRegistry::resolve_for_session(session, agent)?;
+        let recovery =
+            crate::command::automation::auth_recovery::owner::OwnerRecoveryOptions::resolve(
+                session,
+                &definition,
+                &run_opts,
+                &credentials,
+                &resolved,
+                &self.engines,
+            );
+        let instance = crate::command::automation::auth_recovery::owner::with_owner_recovery(
+            self.engines.runtime.build(resolved)?,
+            recovery,
+        );
 
         shared.lock().unwrap().write_message(UserMessage {
             level: MessageLevel::Info,
@@ -1440,6 +1467,14 @@ impl ExecWorkflowCommand {
         };
 
         launched.mark();
+        // WI 0077: the leader's live auth recovery projection, when its
+        // execution owner runs a coordinator. Read only to suspend blocked
+        // and stuck countdowns while recovery is pending; never a relaunch.
+        let mut auth = AuthBlockPolicy::new(self.leader_auth_recovery_watch(&execution));
+        let tracker = execution.program_status_tracker();
+        let output_tail = execution.output_tail();
+        let exit_code = std::sync::Arc::new(std::sync::atomic::AtomicI32::new(-1));
+        let exit_observed = exit_code.clone();
         let cancel = execution.cancel_handle();
         let mut stuck_rx = execution.subscribe_stuck();
         let handle = execution.handle().clone();
@@ -1450,6 +1485,7 @@ impl ExecWorkflowCommand {
                 .await
                 .map(|info| info.exit_code)
                 .unwrap_or(-1);
+            exit_observed.store(code, std::sync::atomic::Ordering::SeqCst);
             let _ = wait_tx.send(code);
         });
 
@@ -1493,7 +1529,7 @@ impl ExecWorkflowCommand {
                     .report_agent_status(label, status.as_ref());
                 reported_problem = status.as_ref().filter(|s| s.state.is_problem()).cloned();
                 let attended = shared.lock().unwrap().supports_interactive_recovery();
-                let response = respond_to_report(status.as_ref(), true, attended);
+                let response = leader_decision(status.as_ref(), attended, &mut auth);
                 if let Some(s) = &status {
                     narrate_leader_report(&shared, label, s, response);
                 }
@@ -1508,6 +1544,8 @@ impl ExecWorkflowCommand {
                     &self.cancel,
                     label,
                     kind,
+                    &mut auth,
+                    reported_problem.clone(),
                 )
                 .await;
                 if self.cancel.is_cancelled() {
@@ -1571,6 +1609,8 @@ impl ExecWorkflowCommand {
                 _ = self.cancel.cancelled() => break stop_for_cancel(),
                 ev = stuck_rx.recv() => {
                     match ev {
+                        // WI 0077: silence while auth recovery is pending.
+                        Ok(StuckEvent::Stuck) if auth.suspends_stuck() => continue,
                         Ok(StuckEvent::Stuck) => {
                             let countdown = run_leader_yolo_countdown(
                                 &shared,
@@ -1580,6 +1620,8 @@ impl ExecWorkflowCommand {
                                 &self.cancel,
                                 label,
                                 CountdownKind::StuckStep,
+                                &mut auth,
+                                None,
                             )
                             .await;
                             // A cancel during the countdown (or one racing its
@@ -1652,9 +1694,53 @@ impl ExecWorkflowCommand {
                         }
                     }
                 }
+                // WI 0077: recovery started or stopped being pending for the
+                // leader's standing root auth block: decide it afresh.
+                _ = auth.next_change(), if auth.observed() => {
+                    if auth.changed_routing(reported_problem.as_ref()).is_some() {
+                        pending_report = Some(reported_problem.clone());
+                    }
+                }
             }
         };
 
+        // Every exit/countdown arm converges here before repair can launch.
+        // Settle status even when exit won the biased select.
+        for status in crate::engine::workflow::program_status::drain_pending_reports(&mut stuck_rx)
+        {
+            auth.note_report(status.as_ref());
+            reported_problem = status.filter(|s| s.state.is_problem());
+        }
+        if let Some(status) = tracker
+            .as_ref()
+            .and_then(crate::engine::workflow::program_status::final_tracker_status)
+        {
+            auth.note_report(status.as_ref());
+            reported_problem = status.filter(|s| s.state.is_problem());
+        }
+        let code = exit_code.load(std::sync::atomic::Ordering::SeqCst);
+        let descriptor = code != 0
+            && code != -1
+            && crate::engine::auth::keychain::refreshable_spec_for(agent).is_some_and(|spec| {
+                (spec.is_auth_failure)(
+                    &output_tail
+                        .as_ref()
+                        .map(|tail| tail.snapshot_text())
+                        .unwrap_or_default(),
+                )
+            });
+        let outcome = if matches!(outcome, LeaderDriveOutcome::Advanced)
+            && crate::engine::workflow::auth_recovery::classify_terminal_auth_failure(
+                reported_problem.as_ref(),
+                Some(&mut auth),
+                descriptor,
+            ) {
+            LeaderDriveOutcome::Failed(
+                "Authentication failure; this leader will not be replaced automatically".into(),
+            )
+        } else {
+            outcome
+        };
         let mut g = shared.lock().unwrap();
         g.set_pty_active(false);
         g.replay_queued();
@@ -1755,6 +1841,21 @@ pub(crate) enum LeaderCountdownOutcome {
     Cancelled,
 }
 
+/// The leader's row of the report table (always yolo) for `status`, routing
+/// a root auth block through `auth` (WI 0077) and remembering the routing.
+fn leader_decision(
+    status: Option<&EffectiveStatus>,
+    attended: bool,
+    auth: &mut AuthBlockPolicy,
+) -> ReportedResponse {
+    auth.note_report(status);
+    let routing = auth.routing(status);
+    if is_root_auth_block(status) {
+        auth.mark_applied(routing);
+    }
+    respond_to_report(status, true, attended, routing)
+}
+
 /// Narrate a leader report the way the workflow engine narrates a step's.
 fn narrate_leader_report(
     shared: &SharedWorkflowFrontend,
@@ -1791,6 +1892,13 @@ fn narrate_leader_report(
                 "Leader '{label}': agent reported {what}; waiting for repair or a control-board action (Ctrl-W)"
             ),
         ),
+        ReportedResponse::AwaitAuthRecovery => (
+            MessageLevel::Warning,
+            format!(
+                "Leader '{label}': agent reported {what}; waiting for authentication recovery. \
+                 Blocked and stuck countdowns are paused"
+            ),
+        ),
         ReportedResponse::Resume
         | ReportedResponse::ConfirmAdvance
         | ReportedResponse::ProblemBoard => return,
@@ -1807,6 +1915,7 @@ fn narrate_leader_report(
 /// short `AgentDone` duration after a `done` report. The right-arrow /
 /// advance action carries the "Start dynamic workflow" label via
 /// [`AvailableActions::launch_next_label`].
+#[allow(clippy::too_many_arguments)] // The leader loop hands its channels and recovery policy over together.
 pub(crate) async fn run_leader_yolo_countdown(
     shared: &SharedWorkflowFrontend,
     wait_rx: &mut tokio::sync::oneshot::Receiver<i32>,
@@ -1817,6 +1926,8 @@ pub(crate) async fn run_leader_yolo_countdown(
     cancel: &tokio_util::sync::CancellationToken,
     step_name: &str,
     kind: CountdownKind,
+    auth: &mut AuthBlockPolicy,
+    problem: Option<EffectiveStatus>,
 ) -> LeaderCountdownOutcome {
     use crate::engine::agent_runtime::execution::StuckEvent;
     use crate::engine::workflow::actions::YoloTickOutcome;
@@ -1830,6 +1941,17 @@ pub(crate) async fn run_leader_yolo_countdown(
         .yolo_countdown_started(step_name, kind);
 
     let outcome = loop {
+        // WI 0077: auth recovery became pending. A silence countdown is
+        // suspended; a blocked countdown for the root auth block is handed
+        // back so the block waits for recovery instead.
+        if kind == CountdownKind::StuckStep && auth.suspends_stuck() {
+            break LeaderCountdownOutcome::Recovered;
+        }
+        if kind == CountdownKind::AgentBlocked
+            && auth.changed_routing(problem.as_ref()) == Some(AuthBlockRouting::Recovery)
+        {
+            break LeaderCountdownOutcome::Superseded(problem.clone());
+        }
         let tick_result = shared
             .lock()
             .unwrap()
@@ -1854,7 +1976,7 @@ pub(crate) async fn run_leader_yolo_countdown(
                 match ev {
                     Ok(StuckEvent::Reported(status)) => {
                         let attended = shared.lock().unwrap().supports_interactive_recovery();
-                        if respond_to_report(status.as_ref(), true, attended)
+                        if leader_decision(status.as_ref(), attended, auth)
                             != ReportedResponse::Countdown(kind)
                         {
                             break LeaderCountdownOutcome::Superseded(status);

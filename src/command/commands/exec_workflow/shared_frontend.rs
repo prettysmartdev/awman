@@ -117,6 +117,12 @@ impl SharedWorkflowFrontend {
 }
 
 impl UserMessageSink for SharedWorkflowFrontend {
+    fn report_auth_recovery(
+        &mut self,
+        snapshot: &crate::data::auth_recovery::AuthRecoverySnapshot,
+    ) {
+        self.with(|frontend| frontend.report_auth_recovery(snapshot));
+    }
     fn write_message(&mut self, message: UserMessage) {
         self.with(|frontend| frontend.write_message(message));
     }

@@ -10,6 +10,7 @@ use crate::data::workflow_definition::WorkflowStep;
 use crate::engine::agent_runtime::execution::AgentExecution;
 use crate::engine::context_prompt::WorkflowStepInfo;
 use crate::engine::error::EngineError;
+use crate::engine::workflow::auth_recovery::AuthRecoveryWatch;
 
 /// Resolved per-step runtime context (agent, model, working dir, session id).
 #[derive(Debug, Clone)]
@@ -75,16 +76,22 @@ pub trait AgentExecutionFactory: Send + Sync {
         prompt: &str,
     ) -> Result<Option<()>, EngineError>;
 
-    /// Give the command layer a chance to recover a descriptor-recognised
-    /// authentication failure. The default deliberately does nothing so the
-    /// workflow engine remains agent-agnostic and existing factories retain
-    /// their current behaviour.
-    fn recover_auth_failure(
-        &self,
-        _agent: &AgentName,
-        _output_tail: &str,
-    ) -> Result<bool, EngineError> {
-        Ok(false)
+    /// Whether an exited step's output tail carries the agent descriptor's
+    /// authentication-failure signature. **Classification only** (WI 0077):
+    /// a match takes the failure out of every automatic retry and never
+    /// refreshes, relaunches or replays anything. The default recognises
+    /// nothing so the workflow engine stays agent-agnostic.
+    fn classify_auth_failure(&self, _agent: &AgentName, _output_tail: &str) -> bool {
+        false
+    }
+
+    /// The execution owner's live auth-recovery projection for `execution`,
+    /// when it runs a recovery coordinator for it. The engine only reads it to
+    /// suspend generic blocked/stuck policy while recovery or an evidenced
+    /// user login is pending; it grants no authority. `None` (the default)
+    /// keeps the generic policy.
+    fn auth_recovery_watch(&self, _execution: &AgentExecution) -> Option<AuthRecoveryWatch> {
+        None
     }
 
     /// Stop and remove the agent behind `handle` through the runtime — the same

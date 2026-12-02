@@ -88,7 +88,8 @@ New engine component, e.g. `CredentialRefreshMonitor`, owning a lease registry. 
 ### 5. Workflow resilience (command layer)
 
 - Pre-step guard: before launching a workflow step with a file-delivered credential, if `expires_at − now < refresh_threshold`, trigger a refresh synchronously first (bounded wait), so short-lived steps don't start on the edge of expiry.
-- Auth-failure retry: when an agent step fails and the tail output matches the agent's auth-failure signature (for Claude: `401` / `OAuth access token` / `Failed to authenticate`), trigger a refresh and retry the step **once**. This converts the residual race (host asleep through expiry, refresh landed late) from a dead run into a self-healed step.
+- **Superseded (WI 0077):** the retry below is historical and no longer authorized. Current policy forbids restarting, relaunching or replaying a task after an auth failure; see `aspec/architecture/security.md`, Live auth-block recovery.
+- ~~Auth-failure retry~~ (historical): when an agent step fails and the tail output matches the agent's auth-failure signature (for Claude: `401` / `OAuth access token` / `Failed to authenticate`), trigger a refresh and retry the step **once**. This converts the residual race (host asleep through expiry, refresh landed late) from a dead run into a self-healed step.
 - `awman ready` prints credential health for each keychain-integrated agent: time-to-expiry, and a warning when the credential cannot be read or is already expired. Replace the current silent-empty-vec failure modes in `keychain.rs` (missing entry, malformed JSON) with logged warnings surfaced through ready/status.
 
 ### 6. Configuration
@@ -115,7 +116,7 @@ New engine component, e.g. `CredentialRefreshMonitor`, owning a lease registry. 
 - **Integration:** fake agent descriptor + temp staged dirs: monitor rewrites exactly the live leases and skips dropped ones; expiry threshold triggers the (stubbed) host-refresh action and verifies `expiresAt` advanced; failure path warns and retains last-known-good; the spawn choke-point assertion (credentialed container ⇒ lease held before spawn) across the PTY, piped, and ACP paths on both docker and apple backends.
 - **Existing security tests extended:** `tests/engine/credential_argv_docker.rs` gains the inverse assertion for file-delivered credentials — the secret appears in no argv, no logs, no status output; the staged file path (not contents) may appear in `-v` mounts only.
 - **E2E:** a scripted fake "agent" binary in a container that prints the credential file's fingerprint at intervals; drive the monitor to rotate the file (stubbed host source) and assert the running container observes the new fingerprint without restart; assert a second, already-exited container's staged file is not rewritten.
-- **Workflow retry:** simulated agent exit with a 401 signature triggers exactly one refresh-and-retry; non-auth failures do not.
+- **Workflow retry (superseded by WI 0077; historical, must not be reinstated):** simulated agent exit with a 401 signature triggers exactly one refresh-and-retry; non-auth failures do not.
 
 ## Codebase Integration:
 - follow established conventions, best practices, testing, and architecture patterns from the project's aspec.
