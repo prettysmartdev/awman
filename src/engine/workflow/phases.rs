@@ -300,12 +300,28 @@ impl WorkflowEngine {
                         )
                 })
             {
-                self.msg_warning(format!(
-                    "skipping {desc}: an earlier push_branch step failed; fix the push before creating a pull request"
-                ));
-                self.state.phase_step_states_mut(kind)[idx].status = PhaseStepStatus::Skipped;
+                let error = "an earlier push_branch step failed; fix the push before creating a pull request";
+                if self.session.project().is_none()
+                    && self.secondary_publication(kind, idx).is_none()
+                {
+                    self.msg_warning(format!("skipping {desc}: {error}"));
+                    self.state.phase_step_states_mut(kind)[idx].status = PhaseStepStatus::Skipped;
+                    self.persist()?;
+                    self.frontend.on_phase_step_skipped(kind, &desc);
+                    continue;
+                }
+                self.set_phase_step_failed(kind, idx, error);
                 self.persist()?;
-                self.frontend.on_phase_step_skipped(kind, &desc);
+                self.frontend.on_phase_step_failed(kind, &desc, 1, error);
+                if self.secondary_publication(kind, idx).is_some() {
+                    outcome.secondary_publication_failed = true;
+                    continue;
+                }
+                outcome.any_failed = true;
+                if abort {
+                    outcome.aborted = true;
+                    break;
+                }
                 continue;
             }
 
@@ -373,6 +389,10 @@ impl WorkflowEngine {
                     step_outcome.reported_exit_code(),
                     &error,
                 );
+                if self.secondary_publication(kind, idx).is_some() {
+                    outcome.secondary_publication_failed = true;
+                    continue;
+                }
                 outcome.any_failed = true;
                 if abort {
                     outcome.aborted = true;
@@ -654,6 +674,7 @@ impl WorkflowEngine {
 
             self.launch_on_failure_agent(
                 config,
+                Some((kind, idx)),
                 Some(PhaseFailureContext {
                     kind,
                     step_name: &desc,
@@ -771,6 +792,7 @@ impl WorkflowEngine {
     pub(super) fn launch_on_failure_agent(
         &mut self,
         config: &crate::data::workflow_definition::RemediationConfig,
+        entry: Option<(PhaseKind, usize)>,
         failure: Option<PhaseFailureContext<'_>>,
     ) {
         // Owned so it does not hold a borrow on `self.workflow` across the
@@ -824,12 +846,31 @@ impl WorkflowEngine {
             Some(f) => format!("on_failure: {}", f.step_name),
             None => "on_failure".to_string(),
         };
+        // The agent repairs one entry: it gets that entry's working directory
+        // and mounted repositories, never the full project set.
+        let (repo, repos) = match entry {
+            Some((PhaseKind::Setup, i)) => self
+                .workflow
+                .setup
+                .get(i)
+                .map(|e| (e.repo.clone(), e.repos.clone()))
+                .unwrap_or_default(),
+            Some((PhaseKind::Teardown, i)) => self
+                .workflow
+                .teardown
+                .get(i)
+                .map(|e| (e.repo.clone(), e.repos.clone()))
+                .unwrap_or_default(),
+            None => (None, None),
+        };
         let spec = RemediationAgentSpec {
             label,
             prompt,
             agent: agent_name,
             model,
             extra_overlays,
+            repo,
+            repos,
         };
         let session = self.session.clone();
         let handle = tokio::runtime::Handle::current();
@@ -872,7 +913,8 @@ impl WorkflowEngine {
             overlays: spec.extra_overlays,
             abort_on_failure: false,
             read_only_workspace: false,
-            repo: None,
+            repo: spec.repo,
+            repos: spec.repos,
         };
 
         let phase = match self.state.current_phase {

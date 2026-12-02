@@ -435,7 +435,7 @@ pub(super) const WORK_ITEM_HELP: &str =
      local:<N>, a path to a local .md file, github:<N> or #<N> (issue on origin), \
      owner/repo#<N>, a GitHub issue URL, linear:<TEAM>-<N>, linear:<issue-uuid>, \
      https://linear.app/<workspace>/issue/<TEAM>-<N>, http:<provider>:<id>, or a URL under a \
-     configured workItems.providers baseUrl.";
+     configured workItems.providers baseUrl. In a named-project workflow, unscoped values +     search all project sources; use repo:<slug>:<reference> or project:<reference> to select one source.";
 
 /// `--work-item` (WI 0147), the one flag that names a work item on every
 /// command that takes one. It replaced `--issue`, whose bare value meant a

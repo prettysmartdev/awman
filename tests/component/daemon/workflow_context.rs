@@ -136,6 +136,100 @@ fn assert_private(value: &Value, sandbox: &TestSandbox) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn status_mirrors_events_and_http_omit_private_resume_inputs() {
+    use awman::data::{
+        workflow_prompt_template::WorkItemContext, workflow_state::ProjectWorkflowRun,
+        workflow_state_store::WorkflowStateStore,
+    };
+    let sandbox = support::sandbox(
+        "daemon::workflow_context::status_mirrors_events_and_http_omit_private_resume_inputs",
+    );
+    let server = Api::with_config(&sandbox, worker_config()).await;
+    let key = key(&server, &sandbox);
+    let mut scratch = Scratch::create(&server, &sandbox, true);
+    let mut item = WorkItemContext::from_legacy(42, "PRIVATE-WORK-ITEM-BODY".into());
+    item.source_id = "local:aspec/work-items/0042.md".into();
+    scratch.state.work_item = item.number;
+    scratch.state.work_item_key = Some(item.key.clone());
+    scratch.state.work_item_source_id = Some(item.source_id.clone());
+    scratch.state.work_item_content_hash = Some(item.content_hash.clone());
+    scratch.state.work_item_snapshot = Some(item);
+    scratch.state.project_run = Some(ProjectWorkflowRun {
+        plan: "PRIVATE-CHECKOUT-MAP".into(),
+        repository_scopes: Default::default(),
+        contexts: Default::default(),
+        images: Default::default(),
+        setup_files: Default::default(),
+    });
+    // The authoritative private journal must retain both inputs for resume.
+    let store = WorkflowStateStore::at_git_root(sandbox.work().join("private-run"));
+    store.save(&scratch.state).unwrap();
+    assert_eq!(
+        store
+            .load_for_key(Some("0042"), "scratch-test")
+            .unwrap()
+            .unwrap(),
+        scratch.state
+    );
+    let paths = &server.api.worker.as_ref().unwrap().paths;
+    let writer = CommandStateWriter::new(
+        paths.clone(),
+        scratch.session.as_str(),
+        scratch.command.as_str(),
+    );
+    let private = serde_json::to_value(&scratch.state).unwrap();
+    // Old mirrors may already contain the private fields. HTTP must not return
+    // them, including on the malformed-state fallback path.
+    writer.write(&private).unwrap();
+    let url = format!("/v1/worker/commands/{}/workflow", scratch.command);
+    let (code, response) = server.get(&url, Some(&key)).await;
+    assert_eq!(code, 200, "{response}");
+    let assert_public = |value: &Value| {
+        let text = value.to_string();
+        for forbidden in [
+            "work_item_snapshot",
+            "project_run",
+            "PRIVATE-WORK-ITEM-BODY",
+            "PRIVATE-CHECKOUT-MAP",
+        ] {
+            assert!(!text.contains(forbidden), "{text}");
+        }
+    };
+    assert_public(&response);
+    assert_eq!(
+        response["work_item_source_id"],
+        scratch.state.work_item_source_id.as_deref().unwrap()
+    );
+    let malformed = awman::command::daemon_api::workflow_view::client_view(json!({
+        "schema_version": "invalid", "project_run": private["project_run"],
+        "work_item_snapshot": private["work_item_snapshot"]
+    }));
+    assert_public(&malformed);
+    let bus = EventBus::for_attempt(16, 1);
+    let mut events = bus.subscribe_log();
+    persist_workflow_snapshot(&writer, &bus.sender(), &scratch.state);
+    let mirror: Value = serde_json::from_slice(
+        &std::fs::read(
+            paths.command_workflow_state_path(scratch.session.as_str(), scratch.command.as_str()),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_public(&mirror);
+    assert_public(&serde_json::to_value(events.try_recv().expect("workflow state event")).unwrap());
+    // Publication never mutates or removes the engine's private copy.
+    assert_eq!(
+        store
+            .load_for_key(Some("0042"), "scratch-test")
+            .unwrap()
+            .unwrap(),
+        scratch.state
+    );
+    server.shutdown().await;
+    sandbox.finish();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn lists_and_downloads_inflight_complete_failed_and_cancelled_with_honest_metadata() {
     let sandbox = support::sandbox("daemon::workflow_context::lists_and_downloads_inflight_complete_failed_and_cancelled_with_honest_metadata");
     let server = Api::with_config(&sandbox, worker_config()).await;

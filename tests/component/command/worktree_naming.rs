@@ -184,3 +184,33 @@ async fn workflow_names_use_only_the_canonical_spelling_for_every_lifecycle_acti
     assert_eq!(preferred.worktree_path(), fresh);
     assert_eq!(preferred.branch(), fresh_branch);
 }
+
+#[test]
+fn scoped_local_item_gets_a_key_based_worktree_name() {
+    let local = |key: &str, slug: &str| ResolvedWorkItem {
+        origin: WorkItemOrigin::Local {
+            path: "aspec/work-items/0042-test.md".into(),
+        },
+        number: Some(42),
+        key: key.into(),
+        title: "Test".into(),
+        slug: Some(slug.into()),
+        content: String::new(),
+        issue: None,
+    };
+    let a = local("local-0123456789abcdef01234567", "api-wi-0042");
+    let b = local("local-fedcba9876543210fedcba98", "web-wi-0042");
+    let name =
+        |item: &ResolvedWorkItem| WorktreeLifecycle::name_for(Some(item), Path::new("run.toml"));
+    assert_eq!(
+        name(&a),
+        WorktreeName::Workflow("api-wi-0042-local-0123456789abcdef01234567".into())
+    );
+    assert_ne!(name(&a), name(&b));
+    // The effective local source and Default project keep their old name.
+    let effective = local(
+        &awman::command::work_item::local_work_item_key(42),
+        "wi-0042",
+    );
+    assert_eq!(name(&effective), WorktreeName::WorkItem(42));
+}

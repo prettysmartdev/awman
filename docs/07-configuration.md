@@ -220,7 +220,7 @@ The project creation preview checks every bound repository config before saving.
 Relative paths in settings:
 
 - **Project-owned setup:** `runtime.dockerfile`, `workItems.dir` and `workItems.template` resolve from the project folder, whichever file or override set them. The Dockerfile must be inside that folder.
-- **Primary-repository setup:** paths resolve from the primary repository, except that a path set in the project file resolves from the project folder. Set `runtime.dockerfile` in the repository file only: the Dockerfile must be inside the primary repository, so a value in the project file is rejected.
+- **Primary-repository setup:** paths resolve from the primary repository, except that a path set in the project file resolves from the project folder. Set `runtime.dockerfile` and `workItems.dir` in the repository file only: the Dockerfile must be inside the primary repository and work items live there, so either value in the project file is rejected when the settings are saved and when the project is opened.
 
 ### Choosing the setup source
 
@@ -429,6 +429,67 @@ matching number.
 With the `local` default, legacy labels such as `ENG-123` select local work item
 `0123` using their digits. Use `linear:ENG-123` to select the Linear issue
 regardless of the receiving process's default.
+
+In a named project's `exec workflow`, a reference such as `42` is searched in
+each bound repository's own `workItems.source` and `workItems.dir`. With
+project-owned setup, the project folder's source is searched as well. This
+multi-source lookup is specific to workflows in named projects; other commands
+and the Default project continue to resolve a bare reference using one
+effective source. If several sources contain a match, an interactive workflow
+asks you to choose and shows each candidate's source, kind, identity, title
+and selecting reference. Headless, JSON, API and prerequisite-check runs return
+`work_item_ambiguous` with those same candidate rows. Use an explicit
+reference to select one source, for example:
+
+```sh
+awman exec workflow workflow.toml --work-item repo:web:local:42
+awman exec workflow workflow.toml --work-item project:local:42
+awman exec workflow workflow.toml --work-item example/web#42
+```
+
+`repo:<slug>:<ref>` restricts lookup to one bound repository;
+`project:<ref>` restricts it to the project-owned source and requires
+project-owned setup. `<ref>` can be a local, GitHub, Linear, HTTP-provider,
+URL or path form supported by `--work-item`. `local:42` and `github:42` select
+the source kind but still search all applicable repositories. A missing item
+is reported as `work_item_not_found`; if any source cannot be checked, the
+whole lookup fails as `work_item_lookup_failed` rather than silently selecting
+another match. See [Workflows: selecting a work item](05-workflows.md#selecting-a-work-item)
+for candidate and error examples.
+
+The work-item settings in each repository's `.awman/config.json` control that
+repository's candidate lookup. In `primaryRepo` setup, the project-owned source
+is not included; in `project` setup it is included from the project folder.
+Only `workItems.source` and `workItems.dir` are consulted from sibling
+repository config files; other settings continue to come from the project's
+effective configuration described above.
+
+### A project's own GitHub issues repository
+
+With project-owned setup and `workItems.source = "github"` in the project
+settings, a bare number (and `#42` or `github:42` for the project source)
+resolves to the **primary repository's** GitHub `origin` by default. To keep the
+project's issues in a repository of its own, set it in the project settings:
+
+```json
+{ "workItems": { "source": "github", "github": { "repository": "acme/tracker" } } }
+```
+
+That repository then becomes the project's default issues origin: the project
+source's candidates, `project:#42`, and `awman new spec` use it. Bound
+repositories still contribute their own origins in a workflow's multi-source
+lookup, and exact references such as `owner/repo#42` or an issue URL resolve as
+given. `workItems.github.repository` must be `owner/repo`; it is accepted only in
+project settings of a project with project-owned setup (repository and global
+config files, and primary-repository setup, reject it). Linear and HTTP-provider
+sources never depend on a bound repository: Linear identifiers name their team,
+and HTTP providers are defined in global config.
+
+Workflow files can also limit which project repositories an individual step,
+setup entry or teardown entry can mount with `repos = ["api", "web"]` (TOML)
+or `repos: [api, web]` (YAML). Omit `repos` to mount all bound repositories.
+See [Workflows in a project](05-workflows.md#workflows-in-a-project) for
+selection rules and validation errors.
 
 ### Linear settings and access
 
@@ -1173,6 +1234,7 @@ have the effective defaults above.
 | `workItems.dir` | string | `"aspec/work-items"` | repo | no | yes | `AWMAN_WORK_ITEMS_DIR` | Work items directory, relative to the repo root. |
 | `workItems.template` | string | `null` | repo | no | no | `AWMAN_WORK_ITEMS_TEMPLATE` | Work item template (default <dir>/0000-template.md). |
 | `workItems.source` | string | `null` | repo | no | no | `AWMAN_WORK_ITEMS_SOURCE` | Default work item source: local, github, linear, or a trusted http provider. |
+| `workItems.github.repository` | string | `null` | repo | no | no | — | Project settings only, with project-owned setup: owner/repo whose GitHub issues a bare work item number resolves to (default: the primary repository's origin). |
 | `workItems.linear.teamId` | string | `null` | repo | no | no | `AWMAN_WORK_ITEMS_LINEAR_TEAM_ID` | Linear team UUID used when new spec creates an issue. |
 | `workItems.providers.*.baseUrl` | string | `null` | global | no | no | — | Base URL for a trusted HTTP work item provider. |
 | `workItems.providers.*.tokenEnv` | string | `null` | global | no | no | — | Environment variable containing the HTTP provider token. |

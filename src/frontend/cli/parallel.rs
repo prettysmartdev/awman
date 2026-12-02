@@ -807,6 +807,13 @@ impl crate::command::commands::workflow_prerequisites::WorkflowPrerequisiteFront
         self.inner.ask_prerequisite_tool(prompt)
     }
 
+    fn ask_prerequisite_work_item(
+        &mut self,
+        prompt: &crate::data::prompt::Prompt<usize>,
+    ) -> Result<usize, CommandError> {
+        self.inner.ask_prerequisite_work_item(prompt)
+    }
+
     fn ask_prerequisite_gap(
         &mut self,
         prompt: &crate::data::prompt::Prompt<

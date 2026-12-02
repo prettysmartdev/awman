@@ -21,6 +21,9 @@ use awman::{
 };
 use std::{path::Path, sync::Arc};
 
+mod integration;
+mod mount_subsets;
+
 const SELECTORS: &str = r#"
 [[setup]]
 type = "run_shell"

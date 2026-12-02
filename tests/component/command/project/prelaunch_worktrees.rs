@@ -786,14 +786,20 @@ async fn workflow_removes_a_new_secondary_but_keeps_the_preexisting_primary() {
     assert!(first.api.exists() && !first.web.exists());
 
     let runtime = Arc::new(FailingRuntime::new());
-    let (_, output) = run_workflow(&f, engines(&s, &f, runtime.clone()), flags).await;
+    let (result, output) = run_workflow(&f, engines(&s, &f, runtime.clone()), flags).await;
 
-    let seen = runtime.seen();
-    assert_eq!(seen.api, first.api);
-    assert!(seen.api.join("untracked.txt").is_file(), "{output}");
-    assert!(!seen.web.exists(), "{output}");
-    assert!(output.contains(&removed(&seen.web)), "{output}");
-    let report = line(&output, &kept(&seen.api));
+    // The previous secondary was removed. A newly allocated checkout has a
+    // different identity and cannot silently replace the saved resume map.
+    assert!(
+        result.unwrap_err().to_string().contains("checkout map"),
+        "{output}"
+    );
+    assert_eq!(runtime.builds.load(Ordering::SeqCst), 0);
+    assert!(runtime.seen.lock().unwrap().is_none());
+    assert!(first.api.join("untracked.txt").is_file(), "{output}");
+    assert!(!first.web.exists(), "{output}");
+    assert!(output.contains(&removed(&first.web)), "{output}");
+    let report = line(&output, &kept(&first.api));
     assert!(
         report.contains("existed before this launch") || report.contains("resumed run"),
         "{report}"
@@ -860,7 +866,9 @@ async fn a_dynamic_leader_that_never_starts_leaves_no_worktrees() {
     let runtime = Arc::new(FailingRuntime::new());
     let mut flags = workflow_flags(Path::new("unused"));
     flags.workflow = None;
-    flags.work_item = Some("1".into());
+    // Both sources deliberately contain the item; select the project source
+    // explicitly so this test reaches the leader's prelaunch cleanup path.
+    flags.work_item = Some("project:local:1".into());
     flags.worktree = false;
     flags.dynamic = true;
     flags.leader = Some("codex::gpt-5".into());

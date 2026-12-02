@@ -356,12 +356,16 @@ pub trait WorktreeLifecycleFrontend: GitFrontend + Send + Sync {
 
 #[derive(Clone)]
 pub struct WorktreeLifecycle {
+    finalization: Arc<std::sync::Mutex<Option<String>>>,
     git_engine: Arc<GitEngine>,
     git_root: PathBuf,
     worktree_path: PathBuf,
     branch: String,
     /// Set when the last preparation added the worktree (it did not reuse one).
     created: Option<CreatedWorktree>,
+    /// Other checkouts of the same project run (slug, path). Recreate is
+    /// refused while any exists, before the primary is touched.
+    recreate_blockers: Vec<(String, PathBuf)>,
 }
 
 /// Record that this launch uses a worktree it did not create, so the launch
@@ -416,7 +420,17 @@ impl WorktreeLifecycle {
         if let Some(item) = work_item {
             if item.is_local() {
                 return match item.number {
-                    Some(number) => WorktreeName::WorkItem(number),
+                    Some(number)
+                        if item.key == crate::command::work_item::local_work_item_key(number) =>
+                    {
+                        WorktreeName::WorkItem(number)
+                    }
+                    Some(_) => {
+                        WorktreeName::Workflow(crate::data::checkout_paths::remote_worktree_name(
+                            item.slug.as_deref(),
+                            &item.key,
+                        ))
+                    }
                     None => WorktreeName::Workflow(item.key.clone()),
                 };
             }
@@ -463,6 +477,8 @@ impl WorktreeLifecycle {
                     worktree_path: path,
                     branch: crate::data::checkout_paths::awman_branch_name(name),
                     created: None,
+                    recreate_blockers: Vec::new(),
+                    finalization: Default::default(),
                 })
             }
         }
@@ -483,6 +499,8 @@ impl WorktreeLifecycle {
             worktree_path,
             branch,
             created: None,
+            recreate_blockers: Vec::new(),
+            finalization: Default::default(),
         })
     }
 
@@ -501,7 +519,16 @@ impl WorktreeLifecycle {
             worktree_path,
             branch,
             created: None,
+            recreate_blockers: Vec::new(),
+            finalization: Default::default(),
         })
+    }
+
+    pub(crate) fn finalization_summary(&self) -> Option<String> {
+        self.finalization
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     pub fn worktree_path(&self) -> &Path {
@@ -622,6 +649,27 @@ impl WorktreeLifecycle {
                     return Ok(self.worktree_path.clone());
                 }
                 ExistingWorktreeDecision::Recreate => {
+                    // Recreating one repository of a project run would discard
+                    // its branch and then collide with the old run's other
+                    // checkouts. Refuse before anything is deleted.
+                    let blockers: Vec<String> = self
+                        .recreate_blockers
+                        .iter()
+                        .filter(|(_, path)| path.exists())
+                        .map(|(slug, path)| format!("'{slug}' at {}", path.display()))
+                        .collect();
+                    if !blockers.is_empty() {
+                        return Err(CommandError::ProjectUnavailable {
+                            name: self.worktree_path.display().to_string(),
+                            code: "project_worktree_recreate_blocked",
+                            reason: format!(
+                                "recreating this run would discard its primary worktree while the \
+                                 previous run's checkouts of other repositories still exist ({}); \
+                                 resume the run, or review and remove those checkouts first",
+                                blockers.join(", ")
+                            ),
+                        });
+                    }
                     self.git_engine
                         .validate_worktree_owner(&self.git_root, &self.worktree_path)?;
                     self.git_engine.delete_recreated_branch_logged(
@@ -660,19 +708,23 @@ impl WorktreeLifecycle {
                 PreWorktreeDecision::Abort => return Err(CommandError::Aborted),
             }
         }
-        let branch_preexisted = self.git_engine.branch_exists(&self.git_root, &self.branch);
+        let mut branch_created = false;
+        let mut creation_commit = None;
         add_unadopted_worktree(&self.git_engine, &self.worktree_path, || {
-            self.git_engine.create_worktree_logged(
+            let (created, base) = self.git_engine.create_worktree_tracked_logged(
                 &self.git_root,
                 &self.worktree_path,
                 &self.branch,
                 frontend,
-            )
+            )?;
+            branch_created = created;
+            creation_commit = Some(base);
+            Ok::<(), EngineError>(())
         })?;
         self.created = Some(CreatedWorktree {
             branch: self.branch.clone(),
-            commit: self.git_engine.head_sha(&self.worktree_path).ok(),
-            branch_created: !branch_preexisted,
+            commit: creation_commit,
+            branch_created,
         });
         frontend.report_worktree_created(&self.worktree_path, &self.branch);
         Ok(self.worktree_path.clone())
@@ -842,6 +894,8 @@ impl WorktreeLifecycle {
                 self.git_engine
                     .delete_branch_logged(&self.git_root, &self.branch, frontend)?;
                 frontend.report_worktree_discarded(&self.branch);
+                *self.finalization.lock().unwrap_or_else(|e| e.into_inner()) =
+                    Some("discarded branch and worktree".into());
             }
             PostWorkflowWorktreeAction::Keep => {
                 frontend.report_worktree_kept(&self.worktree_path, &self.branch);
@@ -856,6 +910,8 @@ impl WorktreeLifecycle {
         &self,
         frontend: &mut dyn WorktreeLifecycleFrontend,
     ) -> Result<(), CommandError> {
+        *self.finalization.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some("merged into the primary checkout".into());
         if frontend.confirm_worktree_cleanup(&self.branch, &self.worktree_path)? {
             self.git_engine.remove_worktree_logged(
                 &self.git_root,
@@ -1167,13 +1223,17 @@ pub struct RetainedCheckout {
     pub branch: String,
     pub dirty: bool,
     pub ahead: bool,
+    /// The checkout's HEAD when observed, to compare with what was published.
+    pub head: Option<String>,
 }
 
 /// Result of [`ProjectWorktreeSet::finalize_secondaries`]: the primary keeps
-/// its existing finalize path; secondaries are only ever reported.
+/// its existing finalize path; unused new secondaries are removed and the
+/// remaining checkouts are reported.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
 pub struct ProjectFinalizeOutcome {
     pub retained: Vec<RetainedCheckout>,
+    pub removed: Vec<crate::data::project::RepoBindingId>,
 }
 
 /// How the caller prepared the primary binding's checkout, for
@@ -1193,18 +1253,77 @@ pub struct PrimaryWorktree {
     pub resumed: bool,
 }
 
+/// Exclusive ownership of one project run's checkouts for a whole invocation.
+///
+/// Keyed by the primary worktree path, which names the run's whole checkout
+/// set. It is an OS file lock in awman's private data home (never in a
+/// mounted repository), so it is released when the process ends and a crash
+/// never leaves a run locked. A second invocation of the same run is refused
+/// before it prepares, resumes or adopts anything.
+#[derive(Debug)]
+pub struct ProjectRunLease {
+    _file: std::fs::File,
+}
+
+impl ProjectRunLease {
+    pub fn acquire(git: &GitEngine, primary_worktree: &Path) -> Result<Self, CommandError> {
+        let busy = || CommandError::ProjectUnavailable {
+            name: primary_worktree.display().to_string(),
+            code: "workflow_run_in_progress",
+            reason: format!(
+                "another awman invocation is using the worktrees at {}; wait for it to finish",
+                primary_worktree.display()
+            ),
+        };
+        let io = |e: std::io::Error| CommandError::Other(format!("workflow run lock: {e}"));
+        let dir = crate::data::fs::data_paths::data_home(git.env())
+            .map_err(|e| CommandError::Other(format!("workflow run lock: {e}")))?
+            .join("locks")
+            .join("project-runs");
+        let mut builder = std::fs::DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder.create(&dir).map_err(io)?;
+        let key = crate::data::fs::hash::sha256_hex(
+            crate::data::fs::path_guard::canonicalize_lenient(primary_worktree)
+                .to_string_lossy()
+                .as_bytes(),
+        );
+        let path = dir.join(format!("{}.lock", &key[..32]));
+        let mut options = std::fs::OpenOptions::new();
+        options.create(true).write(true).truncate(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let file = options.open(&path).map_err(io)?;
+        match file.try_lock() {
+            Ok(()) => Ok(Self { _file: file }),
+            Err(std::fs::TryLockError::WouldBlock) => Err(busy()),
+            Err(std::fs::TryLockError::Error(e)) => Err(io(e)),
+        }
+    }
+}
+
 /// Every writable Git binding of a named project gets its own isolated
 /// worktree, mounted at the binding's stable `/workspace/repos/<slug>` path.
 ///
 /// The primary binding keeps the existing [`WorktreeLifecycle`] (its
 /// prompts, resume choice and merge/push/PR finalization). Secondary bindings
-/// are prepared without prompts, are never merged, pushed or removed
-/// automatically, and are reported at the end of the run.
+/// are prepared without prompts and are never merged or pushed automatically.
+/// Unchanged attempt-owned secondaries may be removed; others are reported.
 pub struct ProjectWorktreeSet {
     git: Arc<GitEngine>,
     run_id: uuid::Uuid,
     entries: Vec<ProjectWorktreeEntry>,
     checkouts: Vec<crate::data::project::RepoCheckout>,
+    /// Held for the whole invocation; `None` for a read-only run.
+    _lease: Option<ProjectRunLease>,
 }
 
 impl ProjectWorktreeSet {
@@ -1241,11 +1360,28 @@ impl ProjectWorktreeSet {
                 });
             }
         }
+        let secondaries: Vec<(String, PathBuf)> = entries
+            .iter()
+            .filter(|e| !e.is_primary)
+            .map(|e| (e.slug.clone(), e.lifecycle.worktree_path().to_path_buf()))
+            .collect();
+        if let Some(primary) = entries.iter_mut().find(|e| e.is_primary) {
+            primary.lifecycle.recreate_blockers = secondaries;
+        }
+        // Own the run before anything is created, resumed or adopted.
+        let lease = match entries.iter().find(|e| e.is_primary) {
+            Some(primary) => Some(ProjectRunLease::acquire(
+                &git,
+                primary.lifecycle.worktree_path(),
+            )?),
+            None => None,
+        };
         Ok(Self {
             git,
             run_id,
             entries,
             checkouts: Vec::new(),
+            _lease: lease,
         })
     }
 
@@ -1284,12 +1420,23 @@ impl ProjectWorktreeSet {
         let Some(index) = self.entries.iter().position(|e| e.is_primary) else {
             return Ok(Vec::new());
         };
-        let existed = self.entries[index].lifecycle.worktree_path().exists();
         let path = self.entries[index]
             .lifecycle
             .prepare_with_existing(frontend, choice)
             .await?;
-        self.after_primary(path, !existed, frontend)
+        let created = self.entries[index].lifecycle.created_worktree().cloned();
+        let (checkouts, guard) = self.after_primary_guarded(
+            PrimaryWorktree {
+                path,
+                reused: created.is_none(),
+                branch: Some(self.entries[index].lifecycle.branch().to_string()),
+                created,
+                resumed: choice == ExistingWorktreeChoice::ResumeAccepted,
+            },
+            frontend,
+        )?;
+        guard.transfer();
+        Ok(checkouts)
     }
 
     /// Record a primary worktree that the caller prepared through its own
@@ -1352,11 +1499,22 @@ impl ProjectWorktreeSet {
 
     fn prepare_tracked(
         &mut self,
-        primary: PrimaryWorktree,
+        mut primary: PrimaryWorktree,
         guard: &mut PrelaunchWorktreeGuard,
         sink: &mut dyn GitFrontend,
     ) -> Result<Vec<crate::data::project::RepoCheckout>, CommandError> {
         self.checkouts.clear();
+        // A caller may have observed the old path before an explicit Recreate.
+        // Actual creation evidence wins: a recreated primary is fresh and
+        // must never adopt that old run's secondary checkouts.
+        if primary.created.is_some() {
+            primary.reused = false;
+        }
+        if let Some(created) = &primary.created {
+            if let Some(entry) = self.entries.iter_mut().find(|e| e.is_primary) {
+                entry.branch_preexisted = !created.branch_created;
+            }
+        }
         let entry = self
             .entries
             .iter()
@@ -1385,11 +1543,26 @@ impl ProjectWorktreeSet {
             created_at_commit: primary.created.as_ref().and_then(|c| c.commit.clone()),
             branch_created: primary.created.as_ref().is_some_and(|c| c.branch_created),
         });
-        let primary_checkout = self.checkout_for(&entry, &primary.path, !primary.reused, sink)?;
+        let mut primary_checkout =
+            self.checkout_for(&entry, &primary.path, primary.created.is_some(), sink)?;
+        if let Some(created) = &primary.created {
+            primary_checkout.base.clone_from(&created.commit);
+        }
         let mut prepared = vec![(entry.binding, primary_checkout)];
-        for entry in self.entries.iter().filter(|e| !e.is_primary).cloned() {
+        let secondaries: Vec<_> = self
+            .entries
+            .iter()
+            .filter(|e| !e.is_primary)
+            .cloned()
+            .collect();
+        for entry in secondaries {
             match self.prepare_secondary(&entry, primary.reused, sink) {
-                Ok(checkout) => {
+                Ok((checkout, branch_created)) => {
+                    if let Some(planned) =
+                        self.entries.iter_mut().find(|e| e.binding == entry.binding)
+                    {
+                        planned.branch_preexisted = !branch_created;
+                    }
                     let created = checkout.created_by_run;
                     guard.track(PrelaunchWorktree {
                         binding: Some(entry.binding),
@@ -1398,13 +1571,17 @@ impl ProjectWorktreeSet {
                         branch: checkout.branch.clone(),
                         origin: origin(created),
                         created_at_commit: checkout.base.clone().filter(|_| created),
-                        branch_created: created && !entry.branch_preexisted,
+                        branch_created: created && branch_created,
                     });
                     prepared.push((entry.binding, checkout));
                 }
                 Err(error) => {
                     return Err(match error {
                         CommandError::WorktreeExists { .. } => error,
+                        CommandError::ProjectUnavailable {
+                            code: "project_worktree_branch_mismatch",
+                            ..
+                        } => error,
                         other => CommandError::ProjectUnavailable {
                             name: entry.slug.clone(),
                             code: "project_worktree_failed",
@@ -1459,13 +1636,30 @@ impl ProjectWorktreeSet {
         entry: &ProjectWorktreeEntry,
         primary_reused: bool,
         sink: &mut dyn GitFrontend,
-    ) -> Result<crate::data::project::RepoCheckout, CommandError> {
+    ) -> Result<(crate::data::project::RepoCheckout, bool), CommandError> {
         let path = entry.lifecycle.worktree_path().to_path_buf();
         if path.exists() {
             if !primary_reused {
                 return Err(CommandError::WorktreeExists {
                     path,
                     branch: entry.lifecycle.branch().to_string(),
+                });
+            }
+            // Resume adopts only the run's own branch. A checkout switched to
+            // another branch would otherwise be treated (and later published)
+            // as this run's work.
+            let on = self.git.current_branch(&path);
+            if on.as_deref() != Some(entry.lifecycle.branch()) {
+                return Err(CommandError::ProjectUnavailable {
+                    name: entry.slug.clone(),
+                    code: "project_worktree_branch_mismatch",
+                    reason: format!(
+                        "the worktree for repository '{}' at {} is on {} instead of the run branch {}; switch it back or remove it before resuming",
+                        entry.slug,
+                        path.display(),
+                        on.as_deref().unwrap_or("a detached HEAD"),
+                        entry.lifecycle.branch()
+                    ),
                 });
             }
             sink.write_message(UserMessage {
@@ -1477,7 +1671,9 @@ impl ProjectWorktreeSet {
                 ),
             });
             adopt_existing_worktree(&self.git, &path)?;
-            return self.checkout_for(entry, &path, false, sink);
+            return self
+                .checkout_for(entry, &path, false, sink)
+                .map(|c| (c, false));
         }
         let dirty = self
             .git
@@ -1492,16 +1688,37 @@ impl ProjectWorktreeSet {
                 ),
             });
         }
+        if self
+            .git
+            .branch_exists(&entry.original_root, entry.lifecycle.branch())
+        {
+            sink.write_message(UserMessage {
+                level: MessageLevel::Warning,
+                text: format!(
+                    "repository '{}': branch {} already exists, so its worktree starts from that branch, not from the repository's HEAD; commits already on it are not reported as this run's",
+                    entry.slug,
+                    entry.lifecycle.branch()
+                ),
+            });
+        }
+        let mut branch_created = false;
+        let mut creation_commit = None;
         add_unadopted_worktree(&self.git, &path, || {
-            self.git.create_worktree_logged(
+            let (created, base) = self.git.create_worktree_tracked_logged(
                 &entry.original_root,
                 &path,
                 entry.lifecycle.branch(),
                 sink,
-            )
+            )?;
+            branch_created = created;
+            creation_commit = Some(base);
+            Ok::<(), EngineError>(())
         })?;
         match self.checkout_for(entry, &path, true, sink) {
-            Ok(checkout) => Ok(checkout),
+            Ok(mut checkout) => {
+                checkout.base = creation_commit;
+                Ok((checkout, branch_created))
+            }
             Err(error) => {
                 // Created but unverifiable: its ownership or creation commit
                 // cannot be proved, and another launch may already have
@@ -1534,7 +1751,14 @@ impl ProjectWorktreeSet {
             .unwrap_or(true);
         let head = self.git.head_commit_logged(&checkout.run_checkout, sink);
         let ahead = match (&checkout.base, head) {
-            (Some(base), Ok(head)) => &head != base,
+            (Some(base), Ok(head)) => {
+                &head != base
+                    // Reuse observes HEAD anew, but commits from the earlier
+                    // invocation still need reporting until integrated into
+                    // the source checkout. This never grants cleanup ownership.
+                    || (!checkout.created_by_run
+                        && !self.git.is_merged_into_head(&checkout.original_root, &head))
+            }
             _ => true,
         };
         (dirty, ahead)
@@ -1547,50 +1771,114 @@ impl ProjectWorktreeSet {
         checkouts: &[crate::data::project::RepoCheckout],
         sink: &mut dyn GitFrontend,
     ) -> Vec<RetainedCheckout> {
-        let mut kept = Vec::new();
-        for checkout in checkouts.iter().rev() {
+        self.rollback_outcome(checkouts, sink).retained
+    }
+
+    fn rollback_outcome(
+        &self,
+        checkouts: &[crate::data::project::RepoCheckout],
+        sink: &mut dyn GitFrontend,
+    ) -> ProjectFinalizeOutcome {
+        // Share prelaunch cleanup's ownership checks, adoption lock, non-force
+        // removal and expected-old-value branch deletion. A force-remove after
+        // inspection can discard an edit made by a concurrent writer.
+        let mut guard = PrelaunchWorktreeGuard::new(Arc::clone(&self.git), self.run_id);
+        for checkout in checkouts {
             let entry = self.entries.iter().find(|e| e.binding == checkout.binding);
-            let slug = entry.map(|e| e.slug.clone()).unwrap_or_default();
-            // Only a branch this run created may be deleted; a checkout with
-            // no matching entry is treated as pre-existing.
-            let branch_created = entry.is_some_and(|e| !e.branch_preexisted);
-            let (dirty, ahead) = self.inspect(checkout, sink);
-            if checkout.created_by_run && !dirty && !ahead {
-                let removed = self
-                    .git
-                    .remove_worktree_logged(&checkout.original_root, &checkout.run_checkout, sink)
-                    .and_then(|()| {
-                        if branch_created {
-                            self.git.delete_branch_logged(
-                                &checkout.original_root,
-                                &checkout.branch,
-                                sink,
-                            )
-                        } else {
-                            Ok(())
-                        }
-                    });
-                if removed.is_ok() {
-                    continue;
-                }
-            }
-            if checkout.run_checkout.exists() {
-                kept.push(RetainedCheckout {
-                    slug,
+            guard.track(PrelaunchWorktree {
+                binding: Some(checkout.binding),
+                repo_root: checkout.original_root.clone(),
+                path: checkout.run_checkout.clone(),
+                branch: checkout.branch.clone(),
+                origin: if checkout.created_by_run && entry.is_some() {
+                    WorktreeOrigin::CreatedByAttempt
+                } else {
+                    WorktreeOrigin::PreExisting
+                },
+                created_at_commit: checkout.base.clone(),
+                branch_created: entry.is_some_and(|e| !e.branch_preexisted),
+            });
+        }
+        let report = guard.cleanup(sink);
+        let mut outcome = ProjectFinalizeOutcome::default();
+        for checkout in checkouts {
+            if report.entries.iter().any(|entry| {
+                entry.path == checkout.run_checkout
+                    && entry.result
+                        == crate::data::project::worktree_guard::WorktreeCleanupResult::Removed
+            }) {
+                outcome.removed.push(checkout.binding);
+            } else if checkout.run_checkout.exists() {
+                let (dirty, ahead) = self.inspect(checkout, sink);
+                outcome.retained.push(RetainedCheckout {
+                    slug: self
+                        .entries
+                        .iter()
+                        .find(|e| e.binding == checkout.binding)
+                        .map(|e| e.slug.clone())
+                        .unwrap_or_default(),
                     path: checkout.run_checkout.clone(),
-                    branch: checkout.branch.clone(),
+                    branch: self
+                        .git
+                        .current_branch(&checkout.run_checkout)
+                        .unwrap_or_else(|| checkout.branch.clone()),
                     dirty,
                     ahead,
+                    head: self.git.head_sha(&checkout.run_checkout).ok(),
+                });
+            } else {
+                // The directory is gone but cleanup did not finish (for
+                // example its branch could not be deleted). Report it as
+                // removed, naming what was kept, never as "no publication".
+                outcome.removed.push(checkout.binding);
+                sink.write_message(UserMessage {
+                    level: MessageLevel::Warning,
+                    text: format!(
+                        "worktree {} was removed but its branch {} was kept; delete it with `git branch -d` after review",
+                        checkout.run_checkout.display(),
+                        checkout.branch
+                    ),
                 });
             }
         }
-        kept.reverse();
-        kept
+        outcome
+    }
+
+    /// Observe a primary that its ordinary finalization kept. Never remove it
+    /// or infer a publication result from a secondary repository.
+    pub(crate) fn retained_checkouts(
+        &self,
+        include_secondaries: bool,
+        sink: &mut dyn GitFrontend,
+    ) -> Vec<RetainedCheckout> {
+        self.checkouts
+            .iter()
+            .filter_map(|checkout| {
+                let entry = self.entries.iter().find(|e| {
+                    e.binding == checkout.binding && (e.is_primary || include_secondaries)
+                })?;
+                if !checkout.run_checkout.exists() {
+                    return None;
+                }
+                let (dirty, ahead) = self.inspect(checkout, sink);
+                Some(RetainedCheckout {
+                    slug: entry.slug.clone(),
+                    path: checkout.run_checkout.clone(),
+                    branch: self
+                        .git
+                        .current_branch(&checkout.run_checkout)
+                        .unwrap_or_else(|| checkout.branch.clone()),
+                    dirty,
+                    ahead,
+                    head: self.git.head_sha(&checkout.run_checkout).ok(),
+                })
+            })
+            .collect()
     }
 
     /// End-of-run report for secondary checkouts. Automatic merge/push/PR is
     /// the primary's [`WorktreeLifecycle::finalize`] only; secondaries are
-    /// never merged, pushed or removed here. An unused secondary created by
+    /// never merged or pushed here. An unused secondary created by
     /// this run (clean, no commits) is removed; every other one is reported
     /// with its location so its changes can be published explicitly.
     pub fn finalize_secondaries(&self, sink: &mut dyn GitFrontend) -> ProjectFinalizeOutcome {
@@ -1619,7 +1907,10 @@ impl ProjectWorktreeSet {
             .filter(|c| !requested.contains(&c.binding))
             .cloned()
             .collect();
-        let mut retained = self.rollback(&unused, sink);
+        let ProjectFinalizeOutcome {
+            mut retained,
+            removed,
+        } = self.rollback_outcome(&unused, sink);
         for checkout in secondaries
             .iter()
             .filter(|c| requested.contains(&c.binding))
@@ -1636,28 +1927,15 @@ impl ProjectWorktreeSet {
                     .map(|e| e.slug.clone())
                     .unwrap_or_default(),
                 path: checkout.run_checkout.clone(),
-                branch: checkout.branch.clone(),
+                branch: self
+                    .git
+                    .current_branch(&checkout.run_checkout)
+                    .unwrap_or_else(|| checkout.branch.clone()),
                 dirty,
                 ahead,
+                head: self.git.head_sha(&checkout.run_checkout).ok(),
             });
         }
-        for checkout in &retained {
-            sink.write_message(UserMessage {
-                level: MessageLevel::Info,
-                text: format!(
-                    "secondary repository '{}' changes are in worktree {} (branch {}{}); they were not merged, pushed or published automatically",
-                    checkout.slug,
-                    checkout.path.display(),
-                    checkout.branch,
-                    match (checkout.dirty, checkout.ahead) {
-                        (true, true) => ", new commits and uncommitted changes",
-                        (true, false) => ", uncommitted changes",
-                        (false, true) => ", new commits",
-                        (false, false) => "",
-                    }
-                ),
-            });
-        }
-        ProjectFinalizeOutcome { retained }
+        ProjectFinalizeOutcome { retained, removed }
     }
 }

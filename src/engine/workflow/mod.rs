@@ -267,6 +267,7 @@ struct ActiveParallelStep {
 /// six-parameter `new` / `resume` / `resume_with_state_root` constructors
 /// (F-34).
 pub struct WorkflowSpec {
+    pub project_run: Option<crate::data::workflow_state::ProjectWorkflowRun>,
     /// Invocation already allocated by a dynamic leader. Used only for a
     /// fresh run; a resumed run keeps its persisted invocation and scratch.
     pub invocation_id: Option<uuid::Uuid>,
@@ -289,11 +290,20 @@ impl WorkflowSpec {
     pub fn new(workflow: Workflow) -> Self {
         Self {
             invocation_id: None,
+            project_run: None,
             workflow,
             work_item_context: None,
             state_root: None,
             ci_token: None,
         }
+    }
+
+    pub fn with_project_run(
+        mut self,
+        run: Option<crate::data::workflow_state::ProjectWorkflowRun>,
+    ) -> Self {
+        self.project_run = run;
+        self
     }
 
     pub fn with_work_item_context(
@@ -512,6 +522,7 @@ impl WorkflowEngine {
         deps: WorkflowEngineDeps,
     ) -> Result<Self, EngineError> {
         let WorkflowSpec {
+            project_run,
             invocation_id,
             workflow,
             work_item_context,
@@ -527,6 +538,10 @@ impl WorkflowEngine {
             workflow_hash,
             work_item_number,
         );
+        state.project_run = project_run;
+        state.work_item_snapshot = work_item_context
+            .clone()
+            .filter(|_| state.project_run.is_some());
         if let Some(invocation_id) = invocation_id {
             state.invocation_id = invocation_id;
         }
@@ -664,6 +679,7 @@ impl WorkflowEngine {
         deps: WorkflowEngineDeps,
     ) -> Result<Self, EngineError> {
         let WorkflowSpec {
+            project_run,
             invocation_id,
             workflow,
             work_item_context,
@@ -687,8 +703,32 @@ impl WorkflowEngine {
         let fresh_work_item_design = saved.is_none();
         let mut state = match saved {
             Some(saved) => {
+                match (&project_run, &saved.project_run) {
+                    (Some(current), Some(previous)) => current.validate_saved(previous)?,
+                    (None, None) if session.project().is_none() => {}
+                    _ => return Err(EngineError::WorkflowResumeIncompatible(
+                        "saved project admission is missing or differs; start a fresh workflow run"
+                            .into(),
+                    )),
+                }
                 if let Some(context) = &work_item_context {
                     context.validate_saved_identity(&saved)?;
+                    // The design hash intentionally describes the item that
+                    // generated the workflow. An explicit review can admit a
+                    // newer execution snapshot without redesigning it. Retry
+                    // and cancellation recovery must compare that snapshot,
+                    // or they would reject the content already reviewed.
+                    let admitted_content_hash = saved
+                        .work_item_snapshot
+                        .as_ref()
+                        .map(|item| item.content_hash.as_str())
+                        .or(saved.work_item_content_hash.as_deref());
+                    if project_run.is_some()
+                        && admitted_content_hash != Some(context.content_hash.as_str())
+                        && !frontend.supports_interactive_recovery()
+                    {
+                        return Err(EngineError::WorkflowResumeIncompatible("work item content changed since the saved run; an interactive review or a fresh run is required".into()));
+                    }
                 } else if saved.work_item_source_id.is_some()
                     || saved.work_item_key.is_some()
                     || saved.work_item.is_some()
@@ -704,6 +744,9 @@ impl WorkflowEngine {
                     });
                 }
                 if saved.workflow_hash != workflow_hash {
+                    if project_run.is_some() && !frontend.supports_interactive_recovery() {
+                        return Err(EngineError::WorkflowResumeIncompatible("project workflow or repository mount selection changed; an interactive review or a fresh run is required".into()));
+                    }
                     let mismatch = ResumeMismatch {
                         workflow_name: workflow_name.clone(),
                         saved_hash: saved.workflow_hash.clone(),
@@ -725,6 +768,10 @@ impl WorkflowEngine {
                 work_item_number,
             ),
         };
+        state.project_run = project_run;
+        state.work_item_snapshot = work_item_context
+            .clone()
+            .filter(|_| state.project_run.is_some());
 
         if fresh_work_item_design {
             if let Some(invocation_id) = invocation_id {
@@ -1079,6 +1126,11 @@ pub struct PhaseOutcome {
     pub aborted: bool,
     /// At least one step failed, whether or not it aborted the phase.
     pub any_failed: bool,
+    /// A secondary repository's explicit publication failed or was declined.
+    /// Outcomes are per binding: it never counts as `any_failed`, never aborts
+    /// the phase and never changes the primary's finalization; the repository
+    /// summary reports it.
+    pub secondary_publication_failed: bool,
     /// An external cancel stopped the phase, or it ran in cancelled mode
     /// ([`WorkflowEngine::run_teardown_cancelled`]).
     pub cancelled: bool,
@@ -1126,6 +1178,12 @@ pub struct RemediationAgentSpec {
     pub model: Option<String>,
     /// Extra `host:container[:ro]` overlays for this run only.
     pub extra_overlays: Option<Vec<String>>,
+    /// Named projects: the working-directory repository of the entry being
+    /// repaired (`None` = the primary). An `on_failure` agent gets exactly the
+    /// scope of its entry, never more.
+    pub repo: Option<String>,
+    /// Named projects: the repositories mounted for that entry (`None` = all).
+    pub repos: Option<Vec<String>>,
 }
 
 /// Why [`WorkflowEngine::run_remediation_agent`] produced no exit code.

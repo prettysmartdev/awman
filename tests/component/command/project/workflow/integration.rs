@@ -1,0 +1,464 @@
+//! Production command journeys spanning resolution, mount views and resume.
+use super::super::{
+    chat_exec,
+    launch_plan::{fixture, Fixture},
+};
+use super::mount_subsets::flags;
+use awman::{
+    command::{
+        commands::{
+            api_server::event_bus::EventBus,
+            exec_workflow::{ExecWorkflowCommand, ExecWorkflowCommandFlags},
+            Command,
+        },
+        error::CommandError,
+    },
+    data::{
+        workflow_state::WorkflowState,
+        workflow_state_store::{project_state_root, WorkflowStateStore},
+    },
+    frontend::api::command_frontend::ApiDispatchFrontend,
+};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+
+const WORKFLOW: &str = "title = 'integration'\n[[step]]\nname = 'selected'\nprompt = 'read {{work_item_content}}'\nrepo = 'web'\nrepos = ['web']\n";
+fn write(root: &Path, relative: &str, body: &str) -> PathBuf {
+    let path = root.join(relative);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, body).unwrap();
+    path
+}
+fn project(s: &awman_test_support::TestSandbox) -> Fixture {
+    let mut f = fixture(s, true, false);
+    f.session
+        .add_overrides(awman::data::config::ConfigOverrides::new(vec![(
+            "agents.auth.refresh.enabled".into(),
+            serde_json::json!(false),
+        )]))
+        .unwrap();
+    f.session
+        .set_lease_images(awman::data::worker::lease_images::LeaseImageBinding {
+            project: format!("sha256:{}", "b".repeat(64)),
+            agents: [("codex".into(), format!("sha256:{}", "a".repeat(64)))].into(),
+        });
+    f
+}
+async fn run(
+    s: &awman_test_support::TestSandbox,
+    f: &Fixture,
+    flags: ExecWorkflowCommandFlags,
+) -> (
+    Result<awman::command::commands::exec_workflow::ExecWorkflowOutcome, CommandError>,
+    String,
+    Arc<chat_exec::Runtime>,
+) {
+    let runtime = Arc::new(chat_exec::Runtime::new());
+    let engines = chat_exec::engines(s, &f.session, runtime.clone());
+    let bus = EventBus::new(4096);
+    let mut log = bus.subscribe_log();
+    let frontend = ApiDispatchFrontend::new("exec workflow", &[], bus.sender());
+    let result = ExecWorkflowCommand::new(flags, engines, f.session.clone())
+        .run_with_frontend(Box::new(frontend))
+        .await;
+    let mut output = String::new();
+    while let Ok(event) = log.try_recv() {
+        output.push_str(&serde_json::to_string(&event).unwrap());
+        output.push('\n');
+    }
+    (result, output, runtime)
+}
+fn store(f: &Fixture) -> WorkflowStateStore {
+    WorkflowStateStore::at_git_root(
+        project_state_root(&f.env, &f.pin, f.session.working_dir()).unwrap(),
+    )
+}
+fn saved(f: &Fixture, key: Option<&str>) -> WorkflowState {
+    store(f).load_for_key(key, "integration").unwrap().unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn setup_source_workflow_fallback_preserves_invoking_directory_precedence_and_names_both_misses(
+) {
+    let s = crate::support::sandbox("command::project::workflow::integration::setup_source_workflow_fallback_preserves_invoking_directory_precedence_and_names_both_misses");
+    let f = project(&s);
+    let relative = Path::new(".awman/workflows/integration.toml");
+    write(
+        f.pin.setup_root.path(),
+        relative.to_str().unwrap(),
+        WORKFLOW,
+    );
+    let (_, output, runtime) = run(&s, &f, flags(relative, false)).await;
+    assert_eq!(runtime.launches.lock().unwrap().len(), 1, "{output}");
+    let (_, output, runtime) = run(&s, &f, flags(Path::new("integration.toml"), false)).await;
+    assert_eq!(runtime.launches.lock().unwrap().len(), 1, "{output}");
+    // An invoking-directory file wins, even when the setup source has one.
+    write(
+        f.session.working_dir(),
+        relative.to_str().unwrap(),
+        "invalid workflow",
+    );
+    let (result, _, runtime) = run(&s, &f, flags(relative, false)).await;
+    assert!(result.unwrap_err().to_string().contains("loading workflow"));
+    assert!(runtime.launches.lock().unwrap().is_empty());
+    let missing = Path::new("missing-workflow.toml");
+    let (result, output, runtime) = run(&s, &f, flags(missing, false)).await;
+    assert!(result.is_err());
+    assert!(
+        output.contains(&f.session.working_dir().join(missing).display().to_string()),
+        "{output}"
+    );
+    assert!(
+        output.contains(&f.pin.setup_root.path().join(missing).display().to_string()),
+        "{output}"
+    );
+    assert!(runtime.launches.lock().unwrap().is_empty());
+    s.finish();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn scoped_local_snapshot_reaches_a_step_that_omits_its_repository_and_is_saved_for_resume() {
+    let s = crate::support::sandbox("command::project::workflow::integration::scoped_local_snapshot_reaches_a_step_that_omits_its_repository_and_is_saved_for_resume");
+    let f = project(&s);
+    write(
+        &f.pin.bindings[0].host_root,
+        "aspec/work-items/0042-api.md",
+        "# Frozen API item\n",
+    );
+    write(
+        &f.pin.bindings[1].host_root,
+        "aspec/work-items/0042-web.md",
+        "# Other item\n",
+    );
+    let path = write(
+        f.pin.setup_root.path(),
+        ".awman/workflows/integration.toml",
+        WORKFLOW,
+    );
+    let mut options = flags(&path, false);
+    options.work_item = Some("repo:api:42".into());
+    let (_, output, runtime) = run(&s, &f, options.clone()).await;
+    {
+        let launches = runtime.launches.lock().unwrap();
+        let launch = launches.first().unwrap_or_else(|| panic!("{output}"));
+        assert!(launch
+            .overlays
+            .iter()
+            .any(|m| m.container_path.starts_with("/awman/work-items")
+                && !m.host_path.starts_with(&f.pin.bindings[0].host_root)));
+        assert!(!launch
+            .overlays
+            .iter()
+            .any(|m| m.container_path.starts_with("/workspace/repos/api")));
+    }
+    let state_dir = store(&f).dir();
+    let states: Vec<_> = std::fs::read_dir(state_dir)
+        .unwrap()
+        .map(|e| {
+            WorkflowStateStore::read_state_path(&e.unwrap().path())
+                .unwrap()
+                .unwrap()
+        })
+        .collect();
+    let state = &states[0];
+    assert!(state
+        .work_item_key
+        .as_deref()
+        .unwrap()
+        .starts_with("local-"));
+    assert_eq!(
+        state.work_item_source_id.as_deref(),
+        Some("local:@api/aspec/work-items/0042-api.md")
+    );
+    assert_eq!(
+        state.work_item_snapshot.as_ref().unwrap().content,
+        "# Frozen API item\n"
+    );
+    assert!(state.project_run.is_some());
+    let scopes = &state.project_run.as_ref().unwrap().repository_scopes;
+    assert_eq!(scopes["step:selected"].cwd, f.pin.bindings[1].id);
+    assert_eq!(scopes["step:selected"].mounted, vec![f.pin.bindings[1].id]);
+    let (_, output, resumed) = run(&s, &f, options).await;
+    assert_eq!(resumed.launches.lock().unwrap().len(), 1, "{output}");
+    assert!(
+        output.contains("local:@api/aspec/work-items/0042-api.md"),
+        "{output}"
+    );
+    s.finish();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn unattended_resume_refuses_setup_context_image_checkout_and_selection_drift() {
+    let s = crate::support::sandbox("command::project::workflow::integration::unattended_resume_refuses_setup_context_image_checkout_and_selection_drift");
+    let f = project(&s);
+    let path = write(
+        f.pin.setup_root.path(),
+        ".awman/workflows/integration.toml",
+        WORKFLOW,
+    );
+    let options = flags(&path, false);
+    let (_, output, runtime) = run(&s, &f, options.clone()).await;
+    assert_eq!(runtime.launches.lock().unwrap().len(), 1, "{output}");
+    let original = saved(&f, None);
+    for (kind, expected) in [
+        ("setup", "setup file"),
+        ("context", "repository context"),
+        ("image", "image"),
+        ("checkout", "checkout map"),
+        ("selection", "mount selection"),
+        ("saved selection", "mount selection"),
+    ] {
+        let mut previous = original.clone();
+        let identity = previous.project_run.as_mut().unwrap();
+        match kind {
+            "setup" => {
+                identity
+                    .setup_files
+                    .insert(".awman/changed.toml".into(), "old".into());
+            }
+            "context" => {
+                identity.contexts.clear();
+            }
+            "image" => {
+                *identity.images.values_mut().next().unwrap() = "sha256:previous".into();
+            }
+            "checkout" => {
+                let mut plan: serde_json::Value = serde_json::from_str(&identity.plan).unwrap();
+                plan["access"] = serde_json::json!("read_only");
+                identity.plan = serde_json::to_string(&plan).unwrap();
+            }
+            "selection" => {
+                previous.workflow_hash = "different mount selection".into();
+            }
+            "saved selection" => {
+                identity.repository_scopes.clear();
+            }
+            _ => unreachable!(),
+        }
+        store(&f).save(&previous).unwrap();
+        let (result, output, runtime) = run(&s, &f, options.clone()).await;
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains(expected), "{kind}: {error}\n{output}");
+        assert!(runtime.launches.lock().unwrap().is_empty(), "{kind}");
+    }
+    store(&f).save(&original).unwrap();
+    write(
+        f.pin.setup_root.path(),
+        ".awman/scripts/setup.sh",
+        "echo new setup\n",
+    );
+    let (result, _, runtime) = run(&s, &f, options).await;
+    assert!(result
+        .unwrap_err()
+        .to_string()
+        .contains("setup file changed"));
+    assert!(runtime.launches.lock().unwrap().is_empty());
+    s.finish();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn queued_style_ambiguity_fails_before_review_or_launch_with_exact_references() {
+    let s = crate::support::sandbox("command::project::workflow::integration::queued_style_ambiguity_fails_before_review_or_launch_with_exact_references");
+    let f = project(&s);
+    for b in &f.pin.bindings {
+        write(
+            &b.host_root,
+            "aspec/work-items/0042-task.md",
+            "# private body\n",
+        );
+    }
+    let mut options = flags(Path::new("does-not-exist.toml"), true);
+    options.work_item = Some("42".into());
+    let (result, output, runtime) = run(&s, &f, options).await;
+    let error = result.unwrap_err();
+    assert_eq!(error.code(), "work_item_ambiguous");
+    for expected in ["ambiguous", "repo:api:local:42", "repo:web:local:42"] {
+        assert!(output.contains(expected), "{output}");
+    }
+    assert!(runtime.launches.lock().unwrap().is_empty());
+    for b in &f.pin.bindings {
+        assert_eq!(f.git.list_worktrees(&b.host_root).unwrap().len(), 1);
+    }
+    s.finish();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn binding_revision_change_does_not_resume_old_progress_and_reports_why() {
+    use awman::{
+        command::project::{ops::ProjectOperations, session::BindingAuthorizer},
+        data::project::{ProjectStore, RepoSlug},
+    };
+    let s = crate::support::sandbox("command::project::workflow::integration::binding_revision_change_does_not_resume_old_progress_and_reports_why");
+    let mut f = project(&s);
+    let path = write(
+        f.pin.setup_root.path(),
+        ".awman/workflows/integration.toml",
+        WORKFLOW,
+    );
+    let options = flags(&path, false);
+    let (_, output, runtime) = run(&s, &f, options.clone()).await;
+    assert_eq!(runtime.launches.lock().unwrap().len(), 1, "{output}");
+    let old_root = store(&f).dir();
+    let store = ProjectStore::from_env(&f.env).unwrap();
+    let record = store.find(f.pin.project_id).unwrap();
+    let mut settings = record.settings.clone();
+    settings.project.as_mut().unwrap().repos[1].slug = RepoSlug::parse("site").unwrap();
+    std::fs::write(
+        &record.config_path,
+        serde_json::to_string_pretty(&settings).unwrap(),
+    )
+    .unwrap();
+    let changed = store.find(f.pin.project_id).unwrap();
+    let approved = ProjectOperations::new(&store, &f.git, &f.env, BindingAuthorizer::LocalOwner)
+        .approve(f.pin.project_id, &changed.revision)
+        .unwrap()
+        .record;
+    f.pin.bindings[1].slug = RepoSlug::parse("site").unwrap();
+    f.pin.config_revision = approved.revision.clone();
+    f.pin.metadata_digest = approved.metadata.digest();
+    f.session.pin_project(f.pin.clone(), &approved).unwrap();
+    write(
+        f.pin.setup_root.path(),
+        ".awman/workflows/integration.toml",
+        &WORKFLOW.replace("web", "site"),
+    );
+    let (_, output, runtime) = run(&s, &f, options).await;
+    assert!(
+        output.contains("was not resumed because the project's settings or repositories changed"),
+        "{output}"
+    );
+    assert!(!old_root.exists());
+    assert_eq!(runtime.launches.lock().unwrap().len(), 1, "{output}");
+    s.finish();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn changed_source_content_and_repository_context_refuse_unattended_resume() {
+    let s = crate::support::sandbox("command::project::workflow::integration::changed_source_content_and_repository_context_refuse_unattended_resume");
+    let f = project(&s);
+    let item = write(
+        f.pin.setup_root.path(),
+        "aspec/work-items/0042-task.md",
+        "# First version\n",
+    );
+    let path = write(
+        f.pin.setup_root.path(),
+        ".awman/workflows/integration.toml",
+        WORKFLOW,
+    );
+    let mut options = flags(&path, false);
+    options.work_item = Some("project:42".into());
+    let (_, output, runtime) = run(&s, &f, options.clone()).await;
+    assert_eq!(runtime.launches.lock().unwrap().len(), 1, "{output}");
+    std::fs::write(&item, "# Changed version\n").unwrap();
+    let (result, _, runtime) = run(&s, &f, options.clone()).await;
+    assert!(result
+        .unwrap_err()
+        .to_string()
+        .contains("work item content changed"));
+    assert!(runtime.launches.lock().unwrap().is_empty());
+    std::fs::write(&item, "# First version\n").unwrap();
+    s.command("git")
+        .arg("-C")
+        .arg(&f.pin.bindings[1].host_root)
+        .args([
+            "remote",
+            "add",
+            "origin",
+            "https://example.invalid/changed/context.git",
+        ])
+        .run()
+        .assert_success();
+    let (result, _, runtime) = run(&s, &f, options).await;
+    assert!(result
+        .unwrap_err()
+        .to_string()
+        .contains("repository context changed"));
+    assert!(runtime.launches.lock().unwrap().is_empty());
+    s.finish();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cancellation_restores_a_local_snapshot_without_reading_its_original_source() {
+    use awman::command::work_item::{
+        prepare_frozen_work_item_input, restore_work_item_input, WorkItemDiscovery,
+        WorkItemResolver,
+    };
+    use awman::data::message::{UserMessage, UserMessageSink};
+    struct Sink;
+    impl UserMessageSink for Sink {
+        fn write_message(&mut self, _: UserMessage) {}
+        fn replay_queued(&mut self) {}
+    }
+    let s = crate::support::sandbox("command::project::workflow::integration::cancellation_restores_a_local_snapshot_without_reading_its_original_source");
+    let f = project(&s);
+    let path = write(
+        &f.pin.bindings[1].host_root,
+        "aspec/work-items/0042-task.md",
+        "# Original snapshot\n",
+    );
+    let resolver = WorkItemResolver::new(
+        f.session.clone(),
+        Arc::new(awman::engine::git::GitEngine::with_env(f.env.clone())),
+    );
+    let WorkItemDiscovery::Unique(candidate) = resolver
+        .discover(Some("repo:web:42"), &mut Sink)
+        .await
+        .unwrap()
+    else {
+        panic!("one explicitly scoped candidate")
+    };
+    let input = prepare_frozen_work_item_input(&candidate.freeze(1), &f.session).unwrap();
+    let context = input.context.clone();
+    let first_file = input.private_file.as_ref().unwrap().path().to_path_buf();
+    drop(input);
+    assert!(!first_file.exists());
+    std::fs::remove_file(path).unwrap();
+    let restored = restore_work_item_input(&context, &f.session).unwrap();
+    assert_eq!(restored.context, context);
+    assert_eq!(
+        std::fs::read_to_string(restored.private_file.as_ref().unwrap().path()).unwrap(),
+        context.content
+    );
+    assert!(!f.pin.bindings.iter().any(|b| restored
+        .private_file
+        .as_ref()
+        .unwrap()
+        .path()
+        .starts_with(&b.host_root)));
+    let mut corrupt = context;
+    corrupt.content.push_str("changed");
+    assert!(restore_work_item_input(&corrupt, &f.session).is_err());
+    drop(restored);
+    s.finish();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_already_reviewed_snapshot_resumes_even_when_the_original_design_content_differs() {
+    let s = crate::support::sandbox("command::project::workflow::integration::an_already_reviewed_snapshot_resumes_even_when_the_original_design_content_differs");
+    let f = project(&s);
+    write(
+        f.pin.setup_root.path(),
+        "aspec/work-items/0042-task.md",
+        "# Reviewed snapshot\n",
+    );
+    let path = write(
+        f.pin.setup_root.path(),
+        ".awman/workflows/integration.toml",
+        WORKFLOW,
+    );
+    let mut options = flags(&path, false);
+    options.work_item = Some("project:42".into());
+    let (_, output, runtime) = run(&s, &f, options.clone()).await;
+    assert_eq!(runtime.launches.lock().unwrap().len(), 1, "{output}");
+    let mut state = saved(&f, Some("0042"));
+    // A workflow keeps its original design hash after accepting changed
+    // content in an interactive review. Its execution snapshot is current.
+    state.work_item_content_hash = Some(awman::data::fs::hash::sha256_hex(b"original design"));
+    store(&f).save(&state).unwrap();
+    let (_, output, runtime) = run(&s, &f, options).await;
+    assert_eq!(runtime.launches.lock().unwrap().len(), 1, "{output}");
+    s.finish();
+}

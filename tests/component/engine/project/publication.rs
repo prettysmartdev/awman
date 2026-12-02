@@ -22,7 +22,12 @@ use awman::engine::{
     },
 };
 use awman_test_support::{capability::LocalGit, fixtures::RepoBuilder, TestSandbox};
-use std::{collections::HashMap, path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
 
 struct Shell {
     sandbox: Arc<TestSandbox>,
@@ -154,6 +159,16 @@ fn push_retry_checks_same_head_and_pr_retry_reuses_existing_request() {
         .run();
     untouched.assert_success();
     assert!(untouched.stdout.is_empty());
+    // The branch was pushed above; the PR's HTTPS destination resolves to it.
+    s.command("git")
+        .args([
+            "config",
+            &format!("url.{}.insteadOf", secondary.display()),
+            "https://secondary.test/team/web.git",
+        ])
+        .current_dir(source.path())
+        .run()
+        .assert_success();
     // An existing *open* PR prevents create on retry (only open PRs are
     // listed; see the next test for closed and merged ones).
     let gh = s.install_fake(crate::support::fake_cli_exe(), "gh");
@@ -214,6 +229,7 @@ async fn denied_resume_overwrites_saved_success_and_reports_retained_checkout() 
             slug: "web".into(),
             status: PublicationStatus::NotRequested,
             retained_checkout: Some(s.work().join("kept-web").display().to_string()),
+            last_published: None,
         },
     )];
     let steps: Vec<_> = workflow.teardown.iter().map(|e| e.step.clone()).collect();
@@ -258,7 +274,7 @@ async fn denied_resume_overwrites_saved_success_and_reports_retained_checkout() 
             ))
         })
         .unwrap();
-    assert!(result.any_failed);
+    assert!(!result.any_failed && result.secondary_publication_failed);
     assert!(resumed.state().needs_publication_retry());
     let mut cancelled = resumed.state().clone();
     cancelled.cancelled_at = Some(cancelled.updated_at);
@@ -274,6 +290,11 @@ async fn denied_resume_overwrites_saved_success_and_reports_retained_checkout() 
         .as_ref()
         .unwrap()
         .ends_with("kept-web"));
+    // The earlier successful push is kept beside the denial.
+    assert!(resumed.state().publications[0]
+        .last_published
+        .as_ref()
+        .is_some_and(|s| s.is_published()));
     for reason in [
         PublicationDenial::NoRemote,
         PublicationDenial::RemoteMismatch,
@@ -286,7 +307,7 @@ async fn denied_resume_overwrites_saved_success_and_reports_retained_checkout() 
                 Err(EngineError::Config(reason.code().into()))
             })
             .unwrap();
-        assert!(result.any_failed);
+        assert!(!result.any_failed && result.secondary_publication_failed);
         assert_eq!(
             resumed.state().publications[0].status,
             PublicationStatus::Denied { reason }
@@ -424,6 +445,12 @@ fn pr_creation_returns_a_recorded_url_and_lookup_failure_never_creates() {
         remote_url: Some("https://secondary.test/team/web.git".into()),
         ..Default::default()
     };
+    publish_branch_for(
+        &s,
+        source.path(),
+        "https://secondary.test/team/web.git",
+        &branch,
+    );
     let created = GitEngine::publish_in_container(&shell, &pr, &opts, &branch, &head).unwrap();
     assert!(matches!(
         created,
@@ -480,6 +507,12 @@ fn a_closed_or_merged_pr_is_not_reused_and_gh_targets_the_granted_repository() {
         remote_url: Some("https://secondary.test/team/web.git".into()),
         ..Default::default()
     };
+    publish_branch_for(
+        &s,
+        source.path(),
+        "https://secondary.test/team/web.git",
+        &branch,
+    );
     let created = GitEngine::publish_in_container(&shell, &pr, &opts, &branch, &head).unwrap();
     assert!(matches!(
         created,
@@ -517,6 +550,110 @@ fn a_closed_or_merged_pr_is_not_reused_and_gh_targets_the_granted_repository() {
     };
     assert!(GitEngine::publish_in_container(&shell, &pr, &local, &branch, &head).is_err());
     assert_eq!(gh.calls().len(), before);
+    drop(shell);
+    drop(source);
+    Arc::try_unwrap(s).unwrap().finish();
+}
+
+/// Make `url` resolve to a local bare repository holding `branch` at the
+/// checkout's HEAD, as if an earlier push_branch step had published it.
+fn publish_branch_for(s: &TestSandbox, checkout: &Path, url: &str, branch: &str) -> PathBuf {
+    let bare = s
+        .work()
+        .join(format!("remote-{}.git", uuid::Uuid::new_v4()));
+    s.command("git")
+        .args(["init", "-q", "--bare"])
+        .arg(&bare)
+        .run()
+        .assert_success();
+    s.command("git")
+        .args(["config", &format!("url.{}.insteadOf", bare.display()), url])
+        .current_dir(checkout)
+        .run()
+        .assert_success();
+    s.command("git")
+        .arg("push")
+        .arg("-q")
+        .arg(&bare)
+        .arg(format!("HEAD:refs/heads/{branch}"))
+        .current_dir(checkout)
+        .run()
+        .assert_success();
+    bare
+}
+
+#[test]
+fn a_pull_request_is_never_reported_for_an_unpushed_head() {
+    let s = Arc::new(crate::support::sandbox(
+        "engine::project::publication::a_pull_request_is_never_reported_for_an_unpushed_head",
+    ));
+    s.require::<LocalGit>();
+    let source = RepoBuilder::new(&s, "pr-source")
+        .file("file", "change")
+        .init();
+    let git = GitEngine::with_env(crate::support::env_snapshot(&s));
+    let branch = git.current_branch(source.path()).unwrap();
+    let shell = Shell {
+        sandbox: s.clone(),
+        cwd: source.path().to_owned(),
+    };
+    let gh = s.install_fake(crate::support::fake_cli_exe(), "gh");
+    gh.on(&["pr", "list"])
+        .stdout("https://secondary.test/team/web/pull/45\n");
+    let pr = TeardownStep::CreatePullRequest {
+        title: None,
+        body: None,
+        base: None,
+    };
+    let url = "https://secondary.test/team/web.git";
+    let opts = StepCommandOptions {
+        remote_url: Some(url.into()),
+        ..Default::default()
+    };
+    let bare = publish_branch_for(&s, source.path(), url, &branch);
+    // A commit after the push: the remote branch no longer has HEAD.
+    std::fs::write(source.path().join("file"), "later").unwrap();
+    for args in [
+        vec!["add", "-A"],
+        vec![
+            "-c",
+            "user.name=A",
+            "-c",
+            "user.email=a@example.test",
+            "commit",
+            "-q",
+            "-m",
+            "later",
+        ],
+    ] {
+        s.command("git")
+            .args(args)
+            .current_dir(source.path())
+            .run()
+            .assert_success();
+    }
+    let head = git.head_sha(source.path()).unwrap();
+    let error = GitEngine::publish_in_container(&shell, &pr, &opts, &branch, &head).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("secondary_publication_unpushed_head"),
+        "{error}"
+    );
+    assert!(gh.calls().is_empty(), "no pull request lookup or create");
+    // Once the new head is pushed, the existing pull request is reported.
+    s.command("git")
+        .arg("push")
+        .arg("-q")
+        .arg(&bare)
+        .arg(format!("HEAD:refs/heads/{branch}"))
+        .current_dir(source.path())
+        .run()
+        .assert_success();
+    assert!(matches!(
+        GitEngine::publish_in_container(&shell, &pr, &opts, &branch, &head).unwrap(),
+        PublicationStatus::PullRequest { created: false, .. }
+    ));
     drop(shell);
     drop(source);
     Arc::try_unwrap(s).unwrap().finish();

@@ -156,3 +156,125 @@ impl PublicationAdmission<'_> {
         })
     }
 }
+
+/// A user-facing result for one binding, in the project's binding order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RepoRunLine {
+    pub slug: String,
+    pub is_primary: bool,
+    pub text: String,
+    pub level: crate::data::message::MessageLevel,
+}
+
+/// Combine publication facts with observed finalization. Never print a raw
+/// publication error (it can contain credentials), or infer publication from
+/// commits in a different binding. The primary's merge result is reported by
+/// its existing lifecycle; callers may replace that binding's fallback line.
+pub fn repository_summary(
+    bindings: &[(RepoBindingId, String, bool)],
+    publications: &[crate::data::project::publication::RepoPublicationOutcome],
+    retained: &[crate::command::commands::worktree_lifecycle::RetainedCheckout],
+    removed: &[RepoBindingId],
+) -> Vec<RepoRunLine> {
+    use crate::data::message::MessageLevel::{Info, Warning};
+    use crate::data::project::publication::PublicationStatus;
+    let mut lines = Vec::with_capacity(bindings.len());
+    for (binding, slug, is_primary) in bindings {
+        let publication = publications.iter().find(|p| p.binding == *binding);
+        let checkout = retained.iter().find(|c| c.slug == *slug);
+        let path = checkout
+            .map(|c| c.path.display().to_string())
+            .or_else(|| publication.and_then(|p| p.retained_checkout.clone()));
+        let retained_note = path
+            .as_ref()
+            .map(|p| format!("; retained at {p}"))
+            .unwrap_or_default();
+        // Work the checkout gained after its publication is not on the remote.
+        let unpublished_note = |published: &str| match checkout {
+            Some(c) => {
+                let moved = c.head.as_deref().is_some_and(|h| h != published);
+                match (c.dirty, moved) {
+                    (true, true) => "; new commits and uncommitted changes since publication",
+                    (true, false) => "; uncommitted changes since publication",
+                    (false, true) => "; new commits since publication",
+                    (false, false) => "",
+                }
+            }
+            None => "",
+        };
+        let earlier_note = match publication.and_then(|p| p.last_published.as_ref()) {
+            Some(
+                PublicationStatus::Pushed { branch, head }
+                | PublicationStatus::PullRequest { branch, head, .. },
+            ) => format!(
+                "; branch {branch} was published earlier at {}",
+                head.chars().take(12).collect::<String>()
+            ),
+            _ => String::new(),
+        };
+        let (detail, level) = match publication.map(|p| &p.status) {
+            Some(PublicationStatus::Pushed { branch, head }) => (
+                format!(
+                    "published branch {branch} at {}{}{retained_note}",
+                    head.chars().take(12).collect::<String>(),
+                    unpublished_note(head)
+                ),
+                Info,
+            ),
+            Some(PublicationStatus::PullRequest {
+                branch, head, url, ..
+            }) => (
+                format!(
+                    "published branch {branch} at {}, pull request {url}{}{retained_note}",
+                    head.chars().take(12).collect::<String>(),
+                    unpublished_note(head)
+                ),
+                Info,
+            ),
+            Some(PublicationStatus::Denied { reason }) => (
+                format!(
+                    "publication denied ({}){earlier_note}{retained_note}",
+                    reason.code()
+                ),
+                Warning,
+            ),
+            Some(PublicationStatus::Failed { .. }) => (
+                format!("publication failed{earlier_note}{retained_note}"),
+                Warning,
+            ),
+            _ => match checkout {
+                Some(c) => {
+                    let state = match (c.dirty, c.ahead) {
+                        (true, true) => "new commits and uncommitted changes",
+                        (true, false) => "uncommitted changes",
+                        (false, true) => "new commits",
+                        (false, false) => "unchanged",
+                    };
+                    (
+                        format!(
+                            "retained at {} (branch {}; {state}); not merged, pushed or published",
+                            c.path.display(),
+                            c.branch
+                        ),
+                        Warning,
+                    )
+                }
+                None if removed.contains(binding) => ("unchanged; worktree removed".into(), Info),
+                None => match path.as_deref() {
+                    Some(path) => (
+                        format!("retained at {path}; not merged, pushed or published"),
+                        Warning,
+                    ),
+                    None => ("no publication requested".into(), Info),
+                },
+            },
+        };
+        lines.push(RepoRunLine {
+            slug: slug.clone(),
+            is_primary: *is_primary,
+            text: format!("Repository {slug}: {detail}"),
+            level,
+        });
+    }
+    lines
+}

@@ -148,8 +148,9 @@ All steps support the same fields:
 | `read_only_workspace` | bool | no | Mount the workspace read-only for this agent step. Independent of `--plan`; see [`--read-only-workspace`](03-agent-sessions.md#--read-only-workspace) |
 | `settings_profile` | string | no | Use this [settings profile](03-agent-sessions.md#settings-profiles) for the step instead of the command's `--settings-profile`. The same validated name rules apply |
 | `repo` | string | no | In a [named project](#workflows-in-a-project) only: the slug of the repository the step starts in. Defaults to the primary repository |
+| `repos` | array of strings | no | In a [named project](#workflows-in-a-project) only: repository slugs mounted for this step. Omit to mount all bound repositories. |
 
-Field names are **lowercase only** (`name`, `depends_on`, `agent`, `model`, `prompt`, `overlays`, `abort_on_failure`, `read_only_workspace`, `settings_profile`, `repo`). Uppercase variants are not accepted. Unknown fields (e.g. `dependson`, `Prompt`) are rejected as errors so that typos do not silently take effect.
+Field names are **lowercase only** (`name`, `depends_on`, `agent`, `model`, `prompt`, `overlays`, `abort_on_failure`, `read_only_workspace`, `settings_profile`, `repo`, `repos`). Uppercase variants are not accepted. Unknown fields (e.g. `dependson`, `Prompt`) are rejected as errors so that typos do not silently take effect.
 
 ### TOML (`.toml`)
 
@@ -1160,30 +1161,188 @@ change them.
 
 Run `exec workflow` in a tab of a named [project](01-concepts.md#projects) to give every step all of the project's repositories. Every agent step, setup step and teardown step mounts them at `/workspace/repos/<slug>` (setup and teardown containers use these paths too), plus [`/awman/project`](07-configuration.md#editing-setup-with-an-agent) with project-owned setup.
 
+### Selecting a work item
+
+For a named-project workflow, an unqualified `--work-item` reference is checked
+against each bound repository's configured work-item source. With
+project-owned setup, the project folder's source is checked too. A matching
+GitHub issue shared by multiple sources appears only once, with all its source
+labels. An explicit reference selects one item directly. For example:
+
+```sh
+# Search each source for number 42; awman will ask if more than one matches
+awman exec workflow aspec/workflows/implement.toml --work-item 42
+
+# Select local item 42 in the web binding, regardless of that repo's default source
+awman exec workflow aspec/workflows/implement.toml --work-item repo:web:local:42
+
+# Select the project-owned local item 42 (requires project-owned setup)
+awman exec workflow aspec/workflows/implement.toml --work-item project:local:42
+
+# Select a GitHub issue by repository, including a secondary binding
+awman exec workflow aspec/workflows/implement.toml --work-item example/web#42
+```
+
+`42`, `#42`, `github:42` and `local:42` do not identify a repository; each
+applicable source can contribute a candidate. `github:` and `local:` select
+the kind of source to search, not a particular binding. Other exact forms,
+such as a GitHub issue URL, `linear:ENG-42`, `http:team:ABC-42` or a local path,
+select that item as written. Use `repo:<slug>:<ref>` to search only one bound
+repository, or `project:<ref>` to search only the project-owned source; `<ref>`
+can itself be a form such as `local:42` or `github:42`. The `project:` form is
+available only when the project uses project-owned setup. Scope prefixes are
+case-insensitive (`Repo:web:42` is the same as `repo:web:42`). In a project a
+bare reference must be a plain number such as `42` or `#42`; a value such as
+`web-42` is not read as `42`. An exact reference with a scope must belong to
+that repository: `repo:api:example/web#42` fails with exit code 2
+(`work_item_scope_mismatch`) instead of fetching another repository's issue.
+
+If several items match in an interactive run, awman lists numbered candidates
+with the source label, kind, identity, title and an explicit selecting
+reference, then asks you to choose one. Pressing Esc or Ctrl-C aborts before
+creating anything. For example:
+
+```text
+work item reference "42" is ambiguous in project "shop"; 2 candidates:
+  1. [api] local aspec/work-items/0042-login.md — Add login  (--work-item repo:api:local:42)
+  2. [web] local aspec/work-items/0042-navbar.md — Fix navbar  (--work-item repo:web:local:42)
+pass one of the references above to choose
+```
+
+Copy the `--work-item` reference from a row to make the same choice explicitly
+on a later run.
+The review offers up to nine candidates; with more, it asks you to pass an
+explicit reference and reports, for example:
+`10 candidates is more than the review can offer; pass an explicit reference`.
+
+Without an interactive choice (`--headless`, `--json`, API execution or
+`--check-prerequisites`), multiple matches fail with exit code 2 and code
+`work_item_ambiguous`. The error prints the same candidate rows and ends with
+`pass one of the references above to choose`; it does not create a worktree,
+image, setup step or agent. No match reports every source checked with exit
+code 4 (`work_item_not_found`). If any source could not be checked, the lookup
+fails with exit code 1 (`work_item_lookup_failed`), even if another source
+matched; the error names the failed source and suggests a scoped reference.
+A source whose `origin` remote cannot be read counts as a failed source. So does
+a tracker that answers "not found" when another source matched, because
+GitHub and most trackers give the same answer when you cannot see the
+repository; scope the reference (for example `repo:api:42`) to use the match.
+When several work-item files in one source share a number, each is a separate
+item with its own worktree and saved state.
+With project-owned setup, the project source's GitHub lookups use the project's
+`workItems.github.repository` when it is set, otherwise the primary repository's
+`origin`; see [A project's own GitHub issues repository](07-configuration.md#a-projects-own-github-issues-repository).
+Candidate titles and identities are shown without work-item text or URL
+credentials, queries or fragments.
+
 ### Choosing a repository for a step
 
-Steps run in the primary repository unless they name another with `repo`. Setup and teardown entries accept it too:
+Steps run in the primary repository unless they name another with `repo`.
+Every step, setup entry and teardown entry can also set `repos` to limit which
+bound repositories that entry can access. `repos` is an array of project
+repository slugs; when omitted, all bound repositories are mounted, preserving
+the usual behavior. The repository selected by `repo` must also be listed in
+`repos`; if `repo` is omitted, the primary repository must be listed because it
+is the working directory. For example:
 
 ```toml
 [[setup]]
 type = "run_shell"
 command = "npm ci"
 repo = "web"
+repos = ["web", "api"]
 
 [[step]]
 name = "api"
 prompt = "Add the new endpoint in this repository."
+repos = ["api"]
 
 [[step]]
 name = "client"
 repo = "web"
+repos = ["web", "api"]
 depends_on = ["api"]
 prompt = "Update the client to call the new endpoint in /workspace/repos/api."
+
+[[teardown]]
+type = "commit_changes"
+repo = "web"
+repos = ["web"]
+message = "Update client"
 ```
 
-`repo` sets where a step starts; the other repositories stay mounted. An unknown slug is an error, and so is any `repo` in a Default project run.
+YAML uses the same fields on each entry:
 
-Automatic project publication covers the **primary repository only**. Setup `pull_branch` and `poll_ci`, and teardown `push_branch`, `create_pull_request` and `poll_ci`, cannot name a secondary repository through the ordinary workflow steps. Other steps, such as `run_shell` and `commit_changes`, can name one.
+```yaml
+steps:
+  - name: client
+    repo: web
+    repos: [web, api]
+    prompt: Update the client to call the endpoint in /workspace/repos/api.
+```
+
+`repo` sets the working directory and the repository a Git action targets;
+`repos` controls visibility. A narrowed entry sees only its selected
+repositories under `/workspace/repos/`, in its project prompt, and under
+`/awman/context/repos/`. `read_only_workspace` and `--plan` make the selected
+repositories read-only. The dynamic leader still sees every repository, while
+the steps it generates may set `repos`.
+
+Invalid selections stop before prerequisite review, worktrees or containers.
+The error names the step or phase entry. In these examples, `step 'client':`
+is the location prefix; setup and teardown errors use `setup step <i>:` and
+`teardown step <i>:` instead.
+
+- `` step 'client': `repos` is only valid in a named project; this session has no bound repositories ``
+- `` step 'client': `repo = "web"` is only valid in a named project; this session has no bound repositories ``
+- `` step 'client': `repos` must name at least one project repository; omit it to mount all ``
+- `` step 'client': `repos` lists repository `api` more than once `` (duplicates are case-insensitive)
+- `` step 'client': unknown project repository `cli` in `repos` (bound: api, web) ``
+- `` step 'client': unknown project repository `cli` (bound: api, web) `` when `repo` names an unbound slug
+- `` step 'client': `repo = "web"` is not in `repos` (api); the working-directory repository must be mounted ``
+- `` step 'client': `repos` (web) omits the primary repository `api`, which is the working directory when `repo` is absent; add `repo` or include it ``
+- `` step 'client': `repos` needs `repo` because no primary repository is known `` when awman cannot determine a primary working directory
+- `` setup step 0: Git fetch/CI steps cannot select secondary repository `web`; workflow credential grants cover only the primary repository `` for secondary setup `pull_branch` or `poll_ci`
+- `` teardown step 0: publishing steps cannot select secondary repository `web`; workflow credential grants cover only the primary repository `` for secondary teardown `poll_ci`
+
+An overlay that exposes a repository omitted from an entry is refused too:
+```text
+workflow: step 'client': overlay /home/me/code/api exposes project repository `api`, which this entry does not mount
+```
+This applies to overlays from the workflow, the step, your configuration and
+`--overlay`, and relative paths are resolved from the session's working
+directory. The check runs before prerequisites, images or worktrees.
+
+Two repositories with the same `origin` (or the same directory name and no
+remote) share one repository context store. An entry that requests
+`context(repo)` and omits one of them is refused before prerequisites, because
+the other's mount would expose the omitted repository's knowledge:
+
+```text
+workflow: step 's': context(repo): repositories `api` and `docs` share one repository context store (same origin or directory name), and this entry omits `docs`; mount both with `repos`, or give the repositories distinct origins
+```
+
+Each entry's `repo` selects the checkout affected by its repository-specific
+actions. For example, `commit_changes` commits only in that repository;
+`run_shell` and `run_script` execute in that entry's selected working
+directory; `checkout_create_branch` and `clone_repo` use that checkout.
+`push_branch` and `create_pull_request` publish the selected repository only
+when a secondary has its own publication block and consent. `commit_changes`
+may target a secondary. `pull_branch`, setup `poll_ci` and teardown `poll_ci`
+remain primary-only; selecting a secondary for one is refused during preflight.
+Omitting `repo` selects the primary.
+
+Automatic final merge, push, pull-request creation and CI repair/polling apply
+to the **primary repository only**. A teardown entry that requests `push_branch`
+or `create_pull_request` for a secondary must specify its `repo` and a
+`[teardown.publication]` block. Without it, validation reports, for example:
+
+```text
+teardown step 0: push_branch for secondary repository `web` needs a [teardown.publication] block; `repo` alone never publishes
+```
+
+The publication block and this run's consent are also required for the actual secondary
+publication; see [Explicitly publishing a secondary repository](#explicitly-publishing-a-secondary-repository).
 
 ### Explicitly publishing a secondary repository
 
@@ -1207,22 +1366,29 @@ Use the same `repo` and `[teardown.publication]` fields on a
 The workflow entry is a request, not permission to use credentials. In an
 owner's interactive run, awman asks for consent for the named repository,
 destination host and remote, operation and token environment variable.
-Choose **Authorize this run** to grant it or **Leave unpublished** to deny
-it. Resuming asks again. Headless and non-owner runs do not grant secondary
+Choose **Authorize this operation for this run** to grant it or **Leave this
+repository unpublished** to deny it. Resuming asks again. Headless and non-owner runs do not grant secondary
 publication, and every publishing step needs its own `[teardown.publication]`
 block and this run's consent: a `repo` selector alone never publishes.
 
 `token_env` must name a variable you set aside for publication, ending in
 `_PUBLISH_TOKEN` (for example `WEB_PUBLISH_TOKEN`). awman refuses any other
 name, so a workflow cannot send an unrelated secret such as an API key to a
-Git host. A dynamic workflow written by a leader agent cannot request
+Git host. A publication block on the primary repository, or one whose
+`token_env` does not end in `_PUBLISH_TOKEN`, is refused when the workflow is
+validated, before any worktree is created. A dynamic workflow written by a leader agent cannot request
 secondary publication at all; publish its retained checkout yourself. A secondary
 publication does not inherit the primary repository's token or host `gh`
 login, and the configured token must be available for the granted operation.
 Secondary publication currently supports HTTPS with `token_env`; SSH and
 credential-acquire commands are refused. If a publish is denied or fails,
 the workflow reports the retained checkout path so you can review and publish
-it yourself.
+it yourself. Each repository's publication outcome is its own: a declined or
+failed secondary publication is reported for that repository with a warning,
+and does not fail the run or stop the primary's automatic merge or publishing.
+If a branch was pushed and a later step for the same repository fails, the
+summary still says the branch was published, and work added to a checkout after
+its publication (new commits or uncommitted changes) is reported as such.
 
 Secondary publication is never added to automatic publishing: primary push,
 pull-request and CI repair behavior cannot publish a secondary repository on
@@ -1230,13 +1396,16 @@ its own. The remote, binding and branch are checked when the requested action
 runs, and the remote must still be the URL the repository had before the
 first agent ran: if an agent changes it, the repository stays unpublished.
 A pull request is reused only while it is open; if the branch's earlier pull
-request was merged or closed, awman opens a new one.
+request was merged or closed, awman opens a new one. A pull request is reported
+only when the remote branch is at the checkout's current commit: push the
+branch first (for example with a `push_branch` step for the same repository),
+otherwise the step fails with `secondary_publication_unpushed_head`.
 
 ### Checks before the first step
 
-awman checks every `repo` value, every [`context()` overlay](08-overlays.md#contextproject-and-repository-context-in-a-project) and every agent against the project before it starts. All the agents must [work in a project](03-agent-sessions.md#which-agents-work-in-a-project). `--plan` mounts the whole project read-only, and a step with `read_only_workspace = true` mounts all its repositories read-only.
+awman checks every `repo` and `repos` value, every [`context()` overlay](08-overlays.md#contextproject-and-repository-context-in-a-project) and every agent against the project before it starts. All the agents must [work in a project](03-agent-sessions.md#which-agents-work-in-a-project). `--plan` and `read_only_workspace = true` make the repositories mounted for that entry read-only.
 
-[Dynamic workflows](06-dynamic-workflows.md) work too. The leader starts in the primary repository and can give its generated steps a `repo`. Because dynamic mode uses a worktree, every project repository must be a Git repository.
+[Dynamic workflows](06-dynamic-workflows.md) work too. The leader starts in the primary repository and sees all repositories; generated steps may set `repo` and `repos`. Because dynamic mode uses a worktree, every project repository must be a Git repository.
 
 ### Project worktrees
 
@@ -1245,9 +1414,16 @@ With `--worktree` (or the worktree implied by `--yolo`, `--auto` or `--dynamic`)
 - A writable run is refused, before anything is created, if the project includes a plain directory.
 - The primary repository's worktree behaves as described under [Worktrees](#worktrees), including the questions and [merge-back](#worktree-merge-back).
 - Worktree branches and directories of a project workflow include the project's folder name, so two projects that share a repository never use the same worktree. A branch that already existed before the run is never deleted, even when its unused worktree is removed.
-- Other repositories get a worktree named for the same run. It starts from the last commit, so uncommitted files are not in it. At the end, awman removes one that was not used, and keeps and lists any with changes: their path and branch. It does not automatically merge or publish them; use the [explicit secondary publication](#explicitly-publishing-a-secondary-repository) request when a named-project workflow should push or open a pull request for one.
-- Resuming reuses the worktrees. A fresh run stops if another repository still has a worktree of that name; resume the earlier run, or remove it with `git worktree remove`.
+- Every bound repository gets its own worktree for the run, even when a step's `repos` list omits that repository. Each worktree starts from that repository's last commit, so uncommitted files in the original checkout are not copied into it. Repository-specific teardown actions operate on the selected repository's worktree; ordinary automatic final merge and publication still apply only to the primary. Awman removes an unused, unchanged secondary worktree, and keeps one that has changes, commits, or a safety reason that prevents removal. A kept checkout is reported for manual review with its repository, path, branch and whether it has uncommitted changes or new commits; the final status also calls out retained secondary checkouts. Use the [explicit secondary publication](#explicitly-publishing-a-secondary-repository) request when the workflow should push or open a pull request for one. A published checkout is also retained and its location is reported.
+- Resuming reuses the worktrees, provided each is still on the run's branch; a worktree switched to another branch stops the resume (`project_worktree_branch_mismatch`). A fresh run stops if another repository still has a worktree of that name; resume the earlier run, or remove it with `git worktree remove`. If a repository already has a branch with the run's name, awman warns that its worktree starts from that branch instead of `HEAD`.
+- Only one invocation at a time can use a run's worktrees. A second `exec workflow` for the same run while the first is still running stops before preparing anything (`workflow_run_in_progress`). The claim ends with the process, so a crashed run never blocks a later resume.
+- Recreating (`--on-existing-worktree recreate` or the Recreate answer) is refused while the earlier run's worktrees of other repositories still exist (`project_worktree_recreate_blocked`), before anything is deleted; resume the run, or review and remove those worktrees first.
 - If a merge fails, no merge-fix agent runs in a project, even if you or `--on-merge-failure agent` ask for one; awman says so and keeps the worktree for you to resolve.
+
+Cancellation never publishes any repository. Awman lists the checkouts it kept
+(including when it finishes an interrupted cancellation later) so you can
+inspect them manually. A worktree that was removed while its branch had to be
+kept is reported with that branch.
 
 ### State and resuming
 

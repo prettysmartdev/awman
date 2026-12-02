@@ -74,6 +74,7 @@ pub(crate) fn targets(
                     slug: repo.slug.to_string(),
                     status: PublicationStatus::NotRequested,
                     retained_checkout: Some(repo.host_path.display().to_string()),
+                    last_published: None,
                 },
             ))
         })

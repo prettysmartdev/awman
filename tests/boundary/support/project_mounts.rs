@@ -413,4 +413,113 @@ done
             "the worktree run wrote the original checkout"
         );
     }
+    prove_omitted_repository_in_world(proof, &world).await;
+}
+
+/// WI 0119: a per-entry `repos` view that omits a binding. The launch is the
+/// production chain again (pinned plan with linked worktrees, the validated
+/// `step_view`, the runtime's own `build`); from inside the container the
+/// omitted repository, its run checkout and its Git metadata do not exist,
+/// while the selected worktree's Git metadata is usable.
+pub fn prove_omitted_repository(proof: &Proof<'_>) {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(prove_omitted_repository_async(proof));
+}
+
+/// [`prove_omitted_repository`] for callers already inside a Tokio runtime.
+pub async fn prove_omitted_repository_async(proof: &Proof<'_>) {
+    let world = world(proof);
+    prove_omitted_repository_in_world(proof, &world).await;
+}
+
+async fn prove_omitted_repository_in_world(proof: &Proof<'_>, world: &World) {
+    let pin = world.session.project().unwrap().clone();
+    let checkouts: Vec<RepoCheckout> = pin
+        .bindings
+        .iter()
+        .zip(proof.worktrees)
+        .map(|(binding, worktree)| {
+            let run_checkout = worktree.canonicalize().unwrap();
+            RepoCheckout {
+                binding: binding.id,
+                original_root: binding.host_root.clone(),
+                git_common_dir: world
+                    .git
+                    .validate_worktree_owner(&binding.host_root, &run_checkout)
+                    .unwrap(),
+                run_checkout,
+                branch: "HEAD".into(),
+                base: None,
+                created_by_run: true,
+            }
+        })
+        .collect();
+    let plan = resolve_launch_plan(
+        &world.session,
+        proof.runtime.as_ref(),
+        &world.git,
+        LaunchPlanRequest {
+            access: WorkspaceAccess::ReadWrite,
+            agent: None,
+            other_guest_paths: vec![],
+            checkouts: &checkouts,
+        },
+    )
+    .unwrap_or_else(|e| panic!("the runtime refused the project plan: {e}"))
+    .expect("a named session resolves a plan");
+    let (narrow, cwd) = plan
+        .step_view(
+            Some("web"),
+            Some(&["web".to_string()]),
+            WorkspaceAccess::ReadWrite,
+        )
+        .unwrap();
+    let cwd = cwd.expect("the selected repository is the working directory");
+    let api = &checkouts[0];
+    assert_eq!(narrow.omitted().len(), 1, "the view omits the primary");
+    let view = ProjectLaunchView::new(Arc::new(narrow), "codex", &cwd, WorkspaceAccess::ReadWrite)
+        .unwrap();
+    let script = format!(
+        r#"
+[ "$(pwd)" = /workspace/repos/web ] || exit 130
+[ "$(ls -A /workspace/repos | tr '\n' ' ')" = "web " ] || exit 131
+test ! -e '{api_root}' || exit 132
+test ! -e '{api_checkout}' || exit 132
+test ! -e '{api_git}' || exit 133
+if grep -rqs api-marker /workspace /awman; then exit 133; fi
+gitdir=$(sed -n 's/^gitdir: //p' /workspace/repos/web/.git)
+test -f "$gitdir/HEAD" || exit 134
+echo web > /workspace/repos/web/in-subset || exit 134
+"#,
+        api_root = api.original_root.display(),
+        api_checkout = api.run_checkout.display(),
+        api_git = api.git_common_dir.display(),
+    );
+    let mut list = vec![
+        ContainerOption::Image(ImageRef::new(proof.image)),
+        ContainerOption::Entrypoint(Entrypoint::new(["/bin/sh", "-c", &script])),
+        ContainerOption::Interactive(false),
+    ];
+    list.extend(project_workspace_options(&view));
+    let mut options = ResolvedContainerOptions::resolve_in(list, &proof.env).unwrap();
+    if proof.builtin {
+        options.builtin_launch = Some(Box::new(
+            awman::data::config::builtin_launch::BuiltinLaunchSettings::default(),
+        ));
+    }
+    let code = run(proof, options).await;
+    let why = match code {
+        130 => "the step did not start in the selected repository",
+        131 | 132 => "an omitted repository is visible under /workspace or at its host path",
+        133 => "the omitted repository's Git metadata or content is reachable",
+        134 => "the selected worktree is not usable",
+        _ => reason(code),
+    };
+    assert_eq!(code, 0, "narrowed launch: {why} ({code})");
+    assert!(proof.worktrees[1].join("in-subset").is_file());
+    assert!(!proof.worktrees[0].join("in-subset").exists());
 }
