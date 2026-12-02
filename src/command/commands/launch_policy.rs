@@ -89,6 +89,9 @@ pub struct LaunchPolicy<'a> {
     git: Option<&'a GitEngine>,
     workspace_access: Option<WorkspaceAccess>,
     context_identities: Option<RepoContextIdentities>,
+    /// Named projects: the bindings this launch mounts (a per-step `repos`
+    /// view). `None` = every binding.
+    mounted_bindings: Option<Vec<RepoBindingId>>,
 }
 
 impl<'a> LaunchPolicy<'a> {
@@ -98,6 +101,7 @@ impl<'a> LaunchPolicy<'a> {
             git: None,
             workspace_access: None,
             context_identities: None,
+            mounted_bindings: None,
         }
     }
 
@@ -130,6 +134,21 @@ impl<'a> LaunchPolicy<'a> {
     pub fn with_context_identities(mut self, identities: RepoContextIdentities) -> Self {
         self.context_identities = Some(identities);
         self
+    }
+
+    /// Limit `context(repo)` to the bindings this launch mounts: an omitted
+    /// secondary gets no `/awman/context/repos/<slug>` and an omitted primary
+    /// no `/awman/context/repo`. `context(project)` and `context(global)` are
+    /// unaffected.
+    pub fn with_mounted_bindings(mut self, bindings: Vec<RepoBindingId>) -> Self {
+        self.mounted_bindings = Some(bindings);
+        self
+    }
+
+    fn binding_mounted(&self, binding: RepoBindingId) -> bool {
+        self.mounted_bindings
+            .as_ref()
+            .is_none_or(|mounted| mounted.contains(&binding))
     }
 
     /// Refuse context scopes this session cannot provide. Touches nothing on
@@ -502,7 +521,13 @@ impl<'a> LaunchPolicy<'a> {
                 }
             };
 
-            if prepare_context_dir(&resolver, &host_path, sink)? {
+            // A step view that omits the primary mounts no primary store.
+            let omitted_primary = spec.scope == ContextScope::Repo
+                && project.is_some_and(|pin| !self.binding_mounted(pin.primary));
+            if omitted_primary {
+                saw_repo_fallback = None;
+            }
+            if !omitted_primary && prepare_context_dir(&resolver, &host_path, sink)? {
                 overlays.push(ContextOverlay {
                     scope: spec.scope,
                     host_path,
@@ -538,7 +563,11 @@ impl<'a> LaunchPolicy<'a> {
             if matches!(self.session.repo_context(), RepoContextBinding::Staged(_)) {
                 continue;
             }
-            for binding in pin.bindings.iter().filter(|b| b.id != pin.primary) {
+            for binding in pin
+                .bindings
+                .iter()
+                .filter(|b| b.id != pin.primary && self.binding_mounted(b.id))
+            {
                 let host_path = match &self.context_identities {
                     Some(frozen) => self.frozen_repo_dir(&resolver, frozen, binding.id)?,
                     None => {
@@ -554,6 +583,45 @@ impl<'a> LaunchPolicy<'a> {
                         permission,
                     });
                     secondary_repos.push((binding.slug.clone(), permission));
+                }
+            }
+            // Two bindings with the same origin (or the same directory name
+            // without one) share one repository context store. A step that
+            // omits one of them must not reach its knowledge through the
+            // other's mount, so the shared store is refused, naming both.
+            let same = |a: &std::path::Path, b: &std::path::Path| {
+                crate::data::fs::path_guard::canonicalize_lenient(a)
+                    == crate::data::fs::path_guard::canonicalize_lenient(b)
+            };
+            for omitted in pin.bindings.iter().filter(|b| !self.binding_mounted(b.id)) {
+                let store = match &self.context_identities {
+                    Some(frozen) => self.frozen_repo_dir(&resolver, frozen, omitted.id)?,
+                    None => {
+                        let remote = self.remote_url(&omitted.host_root);
+                        resolver.repo_dir(remote.as_deref(), &omitted.host_root)
+                    }
+                };
+                if let Some(shared) = overlays
+                    .iter()
+                    .filter(|o| o.scope == ContextScope::Repo)
+                    .find(|o| same(&o.host_path, &store))
+                {
+                    let holder =
+                        if shared.container_path == std::path::Path::new("/awman/context/repo") {
+                            pin.primary_binding().slug.to_string()
+                        } else {
+                            shared
+                                .container_path
+                                .file_name()
+                                .map(|n| n.to_string_lossy().into_owned())
+                                .unwrap_or_default()
+                        };
+                    return Err(CommandError::Other(format!(
+                        "context(repo): repositories `{holder}` and `{}` share one repository \
+                         context store (same origin or directory name), and this step omits \
+                         `{}`; mount both with `repos`, or give the repositories distinct origins",
+                        omitted.slug, omitted.slug
+                    )));
                 }
             }
         }

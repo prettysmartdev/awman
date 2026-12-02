@@ -459,9 +459,9 @@ pub(crate) async fn execute_prepared_with_outputs(
     } else {
         worktree_git_mount
     };
-    let setup_repos: Vec<Option<String>> = workflow.setup.iter().map(|e| e.repo.clone()).collect();
-    let teardown_repos: Vec<Option<String>> =
-        workflow.teardown.iter().map(|e| e.repo.clone()).collect();
+    // Each entry's `repo`/`repos` scope, for its container and its view.
+    let setup_scopes = super::phase_container::PhaseRepoScope::setup(&workflow);
+    let teardown_scopes = super::phase_container::PhaseRepoScope::teardown(&workflow);
     let phase_cli_typed = cli_typed.clone();
     let phase_command_mounts: Vec<_> = work_item_overlay
         .as_ref()
@@ -531,6 +531,28 @@ pub(crate) async fn execute_prepared_with_outputs(
                 exit_code: None,
                 worktree_used: worktree_path.is_some(),
             });
+        }
+    }
+
+    // A recreated checkout is not the one recorded by a saved run, even if
+    // the filesystem immediately reuses its inode. Check creation ownership
+    // after the resume decision (Fresh deletes state), before any runtime work.
+    if invocation_id.is_none()
+        && project_plan.is_some()
+        && prelaunch.as_ref().is_some_and(|guard| guard.has_created())
+    {
+        let root = workflow_state_root.ok_or(CommandError::ProjectPlanMissing)?;
+        let store = crate::data::workflow_state_store::WorkflowStateStore::at_git_root(root);
+        if store
+            .load_for_key(
+                work_item_context.as_ref().map(|item| item.key.as_str()),
+                &crate::engine::workflow::workflow_name_for(&workflow),
+            )?
+            .is_some()
+        {
+            return Err(CommandError::Other(
+                "project checkout map changed: a worktree was recreated; refusing to resume; start a fresh workflow run after reviewing the current prerequisites".into(),
+            ));
         }
     }
 
@@ -635,6 +657,22 @@ pub(crate) async fn execute_prepared_with_outputs(
     // The engine outlives this block: a merge-fix agent after the worktree
     // finalize runs through its agent launch path.
     let (engine_result, step_counts, mut engine) = {
+        let project_identity = match (&project_plan, &project_contexts) {
+            (Some(plan), Some(contexts)) => Some(super::resume_project::project_run_identity(
+                plan,
+                contexts,
+                &prerequisites,
+                engines,
+                plan.pin().setup_root.path(),
+                resolve_phase_image(
+                    &session,
+                    plan.pin().setup_root.path(),
+                    engines.runtime.capabilities().image_acquisition,
+                ),
+                &workflow,
+            )?),
+            _ => None,
+        };
         let proxy = shared.clone();
         let factory = CommandLayerFactory {
             settings_profile: settings_profile.cloned(),
@@ -673,6 +711,7 @@ pub(crate) async fn execute_prepared_with_outputs(
         let cleanup_workflow = workflow.clone();
         let cleanup_work_item_context = engine_work_item_context.clone();
         let spec = crate::engine::workflow::WorkflowSpec::new(workflow)
+            .with_project_run(project_identity)
             .with_invocation_id(invocation_id)
             .with_work_item_context(engine_work_item_context)
             .with_state_root(workflow_state_root.map(Path::to_path_buf))
@@ -718,6 +757,7 @@ pub(crate) async fn execute_prepared_with_outputs(
                             status:
                                 crate::data::project::publication::PublicationStatus::NotRequested,
                             retained_checkout: Some(r.host_path.display().to_string()),
+                            last_published: None,
                         },
                     )
                     .collect::<Vec<_>>(),
@@ -885,9 +925,9 @@ pub(crate) async fn execute_prepared_with_outputs(
                             project: project_plan.as_ref().map(|plan| {
                                 super::phase_container::PhaseProject {
                                     plan,
-                                    repos: match step.kind {
-                                        PhaseKind::Setup => &setup_repos,
-                                        PhaseKind::Teardown => &teardown_repos,
+                                    scopes: match step.kind {
+                                        PhaseKind::Setup => &setup_scopes,
+                                        PhaseKind::Teardown => &teardown_scopes,
                                     },
                                     read_only: workspace_access.is_read_only() || flags.plan,
                                 }
@@ -1115,9 +1155,9 @@ pub(crate) async fn execute_prepared_with_outputs(
                             project: project_plan.as_ref().map(|plan| {
                                 super::phase_container::PhaseProject {
                                     plan,
-                                    repos: match step.kind {
-                                        PhaseKind::Setup => &setup_repos,
-                                        PhaseKind::Teardown => &teardown_repos,
+                                    scopes: match step.kind {
+                                        PhaseKind::Setup => &setup_scopes,
+                                        PhaseKind::Teardown => &teardown_scopes,
                                     },
                                     read_only: workspace_access.is_read_only() || flags.plan,
                                 }
@@ -1181,6 +1221,16 @@ pub(crate) async fn execute_prepared_with_outputs(
         } else {
             result
         };
+        // Secondary publication outcomes are per repository: they are reported
+        // in the repository summary and never change the primary's result.
+        if teardown_outcome.secondary_publication_failed && !cancelled_late {
+            shared.lock().unwrap().write_message(UserMessage {
+                level: MessageLevel::Warning,
+                text: "one or more secondary repositories were not published; \
+                       see the repository summary"
+                    .into(),
+            });
+        }
 
         // If teardown didn't run (no teardown steps, or skipped on failure)
         // the engine's current_phase still reads Main — promote it to Done
@@ -1275,7 +1325,13 @@ pub(crate) async fn execute_prepared_with_outputs(
 
     // 12. Worktree finalize. Automatic merge/push/PR is the primary
     // repository's only. Explicit publication keeps the checkout for retry.
-    if let Some(set) = project_worktrees.as_ref().filter(|_| !cleaned_up) {
+    let mut repository_finalization =
+        crate::command::commands::worktree_lifecycle::ProjectFinalizeOutcome::default();
+    let paused = matches!(engine_result, Ok(WorkflowOutcome::Paused));
+    if let Some(set) = project_worktrees
+        .as_ref()
+        .filter(|_| !cleaned_up && !paused)
+    {
         let retained = frontend.with(|frontend| {
             set.finalize_secondaries_retaining(
                 &engine
@@ -1294,28 +1350,14 @@ pub(crate) async fn execute_prepared_with_outputs(
                 .map(|c| c.path.display().to_string())
                 .collect::<Vec<_>>(),
         )?;
+        repository_finalization = retained;
     }
-    for outcome in &engine.state().publications {
-        frontend.write_message(UserMessage {
-            level: if outcome.status.is_published() {
-                MessageLevel::Info
-            } else {
-                MessageLevel::Warning
-            },
-            text: format!(
-                "Repository {}: {:?}; retained checkout: {}",
-                outcome.slug,
-                outcome.status,
-                outcome
-                    .retained_checkout
-                    .as_deref()
-                    .unwrap_or("unavailable")
-            ),
-        });
-    }
-    if let Some(lifecycle) = worktree_lifecycle.filter(|_| !cleaned_up) {
+    if let Some(lifecycle) = worktree_lifecycle
+        .as_ref()
+        .filter(|_| !cleaned_up && !paused)
+    {
         let result = match frontend
-            .finalize_worktree(&lifecycle, had_error, finalize_policy)
+            .finalize_worktree(lifecycle, had_error, finalize_policy)
             .await
         {
             Ok(FinalizeOutcome::Done) => Ok(()),
@@ -1349,7 +1391,7 @@ pub(crate) async fn execute_prepared_with_outputs(
                     )
                     .await;
                 frontend
-                    .complete_merge_after_fix(&lifecycle, &failure, agent_ran)
+                    .complete_merge_after_fix(lifecycle, &failure, agent_ran)
                     .await
             }
             Err(e) => Err(e),
@@ -1364,6 +1406,68 @@ pub(crate) async fn execute_prepared_with_outputs(
             return Err(e);
         }
         frontend.replay_queued();
+    }
+
+    if let Some(plan) = &project_plan {
+        // Observe the primary after its own lifecycle, including a kept merge
+        // conflict. Each secondary's result remains independent.
+        if let Some(set) = &project_worktrees {
+            repository_finalization
+                .retained
+                .extend(frontend.with(|f| set.retained_checkouts(paused || cleaned_up, f)));
+        }
+        let bindings: Vec<_> = plan
+            .pin()
+            .bindings
+            .iter()
+            .map(|b| (b.id, b.slug.to_string(), b.id == plan.pin().primary))
+            .collect();
+        let kept = repository_finalization
+            .retained
+            .iter()
+            .filter(|c| c.slug != plan.pin().primary_binding().slug.as_str())
+            .count();
+        for mut line in crate::command::project::publication::repository_summary(
+            &bindings,
+            &engine.state().publications,
+            &repository_finalization.retained,
+            &repository_finalization.removed,
+        ) {
+            if line.is_primary {
+                if let Some(result) = worktree_lifecycle
+                    .as_ref()
+                    .and_then(|l| l.finalization_summary())
+                {
+                    let location = worktree_path
+                        .as_ref()
+                        .filter(|p| p.exists())
+                        .map(|p| format!("; retained at {}", p.display()))
+                        .unwrap_or_default();
+                    line.text = format!("Repository {}: {result}{location}", line.slug);
+                }
+            }
+            frontend.write_message(UserMessage {
+                level: line.level,
+                text: line.text,
+            });
+        }
+        let origin = engine
+            .state()
+            .work_item_source_id
+            .as_ref()
+            .map(|id| format!("; work item {id}"))
+            .unwrap_or_default();
+        frontend.write_message(UserMessage {
+            level: MessageLevel::Info,
+            text: format!(
+                "exec workflow: {}; kept {kept} secondary checkout(s){origin}",
+                match exit_code {
+                    None => "paused",
+                    Some(0) => "completed",
+                    _ => "failed",
+                }
+            ),
+        });
     }
 
     // 13. Surface engine errors after lifecycle cleanup.
@@ -1540,6 +1644,9 @@ async fn run_merge_fix_agent(
         agent,
         model,
         extra_overlays: None,
+        // Merge-fix runs only outside named projects (the primary checkout).
+        repo: None,
+        repos: None,
     };
     // Same PTY bracketing as the engine run: messages queue while the
     // agent owns the terminal and replay once it exits.
@@ -1964,21 +2071,11 @@ pub(crate) async fn finish_cancelled_cleanup(
     let recovery_input = cleanup
         .work_item_context
         .as_ref()
-        .filter(|context| context.key.starts_with("remote-"))
+        .filter(|context| {
+            original_session.project().is_some() || context.key.starts_with("remote-")
+        })
         .map(|context| {
-            let item = crate::command::work_item::ResolvedWorkItem {
-                origin: crate::command::work_item::WorkItemOrigin::Remote {
-                    source_id: context.source_id.clone(),
-                    provider: "recovery".into(),
-                },
-                number: context.number,
-                key: context.key.clone(),
-                title: context.title.clone(),
-                slug: None,
-                content: context.content.clone(),
-                issue: None,
-            };
-            crate::command::work_item::prepare_work_item_input(&item, original_session)
+            crate::command::work_item::restore_work_item_input(context, original_session)
         })
         .transpose()?;
     // Older cleanup records saved the private input alongside user overlays.
@@ -2028,12 +2125,8 @@ pub(crate) async fn finish_cancelled_cleanup(
         cleanup.workdir.clone(),
         original_session,
     )?;
-    let teardown_repos: Vec<Option<String>> = cleanup
-        .workflow
-        .teardown
-        .iter()
-        .map(|e| e.repo.clone())
-        .collect();
+    // Cleanup obeys each entry's saved `repo`/`repos` scope.
+    let teardown_scopes = super::phase_container::PhaseRepoScope::teardown(&cleanup.workflow);
     let steps: Vec<_> = cleanup
         .workflow
         .teardown
@@ -2052,9 +2145,39 @@ pub(crate) async fn finish_cancelled_cleanup(
         .iter()
         .map(|e| e.overlays.clone())
         .collect();
+    let project_identity = match &project_plan {
+        Some(plan) => {
+            let root = cleanup.state_root.as_deref().unwrap_or(&cleanup.workdir);
+            let saved = crate::data::workflow_state_store::WorkflowStateStore::at_git_root(root)
+                .load_for_key(
+                    cleanup.work_item_context.as_ref().map(|c| c.key.as_str()),
+                    &crate::engine::workflow::workflow_name_for(&cleanup.workflow),
+                )?
+                .and_then(|state| state.project_run)
+                .ok_or_else(|| {
+                    CommandError::Other(
+                        "saved project admission is missing; cannot resume cancellation cleanup"
+                            .into(),
+                    )
+                })?;
+            let contexts = ProjectRun::context_identities(original_session, engines)?;
+            let current = super::resume_project::snapshot(
+                plan,
+                &contexts,
+                engines,
+                plan.pin().setup_root.path(),
+                &saved.images.keys().cloned().collect::<Vec<_>>(),
+                &cleanup.workflow,
+            )?;
+            current.validate_saved(&saved)?;
+            Some(current)
+        }
+        None => None,
+    };
     let mut engine = WorkflowEngine::resume(
         &session,
         crate::engine::workflow::WorkflowSpec::new(cleanup.workflow)
+            .with_project_run(project_identity)
             .with_work_item_context(cleanup.work_item_context.or_else(|| {
                 cleanup
                     .work_item
@@ -2109,7 +2232,7 @@ pub(crate) async fn finish_cancelled_cleanup(
                     project: project_plan.as_ref().map(|plan| {
                         super::phase_container::PhaseProject {
                             plan,
-                            repos: &teardown_repos,
+                            scopes: &teardown_scopes,
                             read_only: false,
                         }
                     }),
@@ -2121,7 +2244,49 @@ pub(crate) async fn finish_cancelled_cleanup(
         })?;
     }
     engine.mark_done()?;
+    if let Some(plan) = &project_plan {
+        report_cancelled_checkouts(engines, plan, &frontend);
+    }
     Ok(())
+}
+
+/// Cancellation never publishes or removes a repository's checkout; list
+/// every run checkout it kept so the work can be found and reviewed.
+fn report_cancelled_checkouts(
+    engines: &Engines,
+    plan: &crate::data::project::ResolvedProjectWorkspace,
+    frontend: &SharedWorkflowFrontend,
+) {
+    let mut kept = 0usize;
+    for repo in plan.repos().iter().chain(plan.omitted()) {
+        if repo.host_path == repo.original_root || !repo.host_path.exists() {
+            continue;
+        }
+        kept += 1;
+        let git = &engines.git_engine;
+        let branch = git
+            .current_branch(&repo.host_path)
+            .unwrap_or_else(|| "detached HEAD".into());
+        let state = match git.is_clean(&repo.host_path) {
+            Ok(true) => "no uncommitted changes",
+            Ok(false) => "uncommitted changes",
+            Err(_) => "state unknown",
+        };
+        frontend.lock().unwrap().write_message(UserMessage {
+            level: MessageLevel::Warning,
+            text: format!(
+                "Repository {}: cancelled; retained at {} (branch {branch}; {state}); not merged, pushed or published",
+                repo.slug,
+                repo.host_path.display()
+            ),
+        });
+    }
+    if kept > 0 {
+        frontend.lock().unwrap().write_message(UserMessage {
+            level: MessageLevel::Info,
+            text: format!("cancellation kept {kept} checkout(s); review them before removing"),
+        });
+    }
 }
 
 struct CleanupOnlyFactory;

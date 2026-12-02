@@ -55,6 +55,8 @@ impl ExecutionBackend for Running {
 #[derive(Default)]
 struct Trace {
     launched: Vec<String>,
+    /// Every step the factory was asked to launch, as given.
+    steps: Vec<WorkflowStep>,
     contexts: Vec<WorkflowRuntimeContext>,
     stopped: Vec<String>,
     exits: VecDeque<i32>,
@@ -78,6 +80,7 @@ impl AgentExecutionFactory for Runtime {
         let (tx, rx) = mpsc::channel();
         let mut t = self.trace.lock().unwrap();
         t.launched.push(step.name.clone());
+        t.steps.push(step.clone());
         t.contexts.push(runtime.clone());
         if self.hold {
             t.held.push(tx.clone());
@@ -210,6 +213,7 @@ fn definition(parallel: bool) -> Workflow {
             abort_on_failure: false,
             read_only_workspace: false,
             repo: None,
+            repos: None,
         })
         .collect(),
     }
@@ -409,6 +413,8 @@ async fn remediation_inherits_workflow_progress_and_invocation() {
                     agent: AgentName::new("claude").unwrap(),
                     model: None,
                     extra_overlays: None,
+                    repo: None,
+                    repos: None,
                 },
             )
             .await
@@ -1421,5 +1427,78 @@ async fn a_retried_parallel_step_ignores_its_previous_attempts_reports() {
         .await
         .unwrap()
         .unwrap();
+    s.finish();
+}
+
+/// WI 0119: an `on_failure` agent repairs one setup/teardown entry and gets
+/// exactly that entry's working directory and mounted repositories.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn on_failure_agent_inherits_the_entry_repository_scope() {
+    let s = TestSandbox::for_test(TestCase::component(
+        "engine::workflow::contracts::on_failure_agent_inherits_the_entry_repository_scope",
+    ));
+    let trace = Arc::new(Mutex::new(Trace::default()));
+    let (mut workflow, _) = engine(&s, trace.clone(), false, 0, false, false).await;
+    let scoped = Workflow::parse(
+        r#"
+[[setup]]
+type = "run_shell"
+command = "npm ci"
+repo = "web"
+repos = ["web", "docs"]
+
+[[setup]]
+type = "run_shell"
+command = "make"
+
+[[step]]
+name = "s"
+prompt = "p"
+
+[[teardown]]
+type = "run_shell"
+command = "npm test"
+repo = "web"
+repos = ["web"]
+"#,
+        crate::data::workflow_definition::WorkflowFormat::Toml,
+    )
+    .unwrap();
+    workflow.workflow.setup = scoped.setup;
+    workflow.workflow.teardown = scoped.teardown;
+    let config = crate::data::workflow_definition::RemediationConfig {
+        prompt: "fix it".into(),
+        agent: Some("claude".into()),
+        model: None,
+        max_attempts: 1,
+    };
+    tokio::task::block_in_place(|| {
+        workflow.launch_on_failure_agent(&config, Some((PhaseKind::Setup, 0)), None);
+        workflow.launch_on_failure_agent(&config, Some((PhaseKind::Setup, 1)), None);
+        workflow.launch_on_failure_agent(&config, Some((PhaseKind::Teardown, 0)), None);
+        workflow.launch_on_failure_agent(&config, None, None);
+    });
+    let trace = trace.lock().unwrap();
+    let scopes: Vec<_> = trace
+        .steps
+        .iter()
+        .map(|step| {
+            assert_eq!(step.name, "__on_failure__");
+            (step.repo.as_deref(), step.repos.clone())
+        })
+        .collect();
+    assert_eq!(
+        scopes,
+        [
+            (
+                Some("web"),
+                Some(vec!["web".to_string(), "docs".to_string()])
+            ),
+            (None, None),
+            (Some("web"), Some(vec!["web".to_string()])),
+            (None, None),
+        ]
+    );
+    drop(trace);
     s.finish();
 }

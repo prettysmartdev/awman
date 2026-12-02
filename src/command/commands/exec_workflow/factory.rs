@@ -240,16 +240,38 @@ pub(crate) struct CommandLayerFactory {
     pub(crate) launched: crate::command::project::worktree_guard::LaunchMarker,
 }
 
-/// The plan and working directory one workflow agent launches with.
-///
-/// A read-only step (or a named `--plan` run) narrows every repository and the
-/// setup mount to read-only; the mounts themselves never change. `repo` must
-/// name a bound slug; in a Default session any `repo` is refused. Static and
-/// generated steps, retries, `on_failure` agents and the dynamic leader (no
-/// `repo`, so the primary cwd) all go through this one selection.
+/// The plan and working directory one workflow agent launches with, mounting
+/// every bound repository. Equivalent to [`step_project_view`] without `repos`;
+/// kept for callers that have no entry scope (the dynamic leader).
 pub fn step_project_launch(
     plan: Option<&Arc<crate::data::project::ResolvedProjectWorkspace>>,
     repo: Option<&str>,
+    access: crate::data::workspace::WorkspaceAccess,
+) -> Result<
+    (
+        Option<Arc<crate::data::project::ResolvedProjectWorkspace>>,
+        Option<PathBuf>,
+    ),
+    EngineError,
+> {
+    step_project_view(plan, repo, None, access)
+}
+
+/// The one per-entry selection: the plan and working directory a workflow
+/// agent launches with.
+///
+/// A read-only step (or a named `--plan` run) narrows every mounted
+/// repository and the setup mount to read-only. `repo` must name a bound
+/// slug and selects the working directory; `repos` keeps only the listed
+/// bindings mounted (absent: all). In a Default session either field is
+/// refused. Static and generated steps, retries, `on_failure` agents and the
+/// dynamic leader (no `repo`/`repos`: the primary cwd and every repository)
+/// all go through this one selection, and its view is the exact mount set the
+/// engine checks before runtime create.
+pub fn step_project_view(
+    plan: Option<&Arc<crate::data::project::ResolvedProjectWorkspace>>,
+    repo: Option<&str>,
+    repos: Option<&[String]>,
     access: crate::data::workspace::WorkspaceAccess,
 ) -> Result<
     (
@@ -264,28 +286,23 @@ pub fn step_project_launch(
                 "workflow step selects repository '{repo}' but this session is not in a named project"
             )));
         }
+        if repos.is_some() {
+            return Err(EngineError::Config(
+                "workflow step selects repositories but this session is not in a named project"
+                    .into(),
+            ));
+        }
         return Ok((None, None));
     };
-    let plan = if access.is_read_only() && !plan.access().is_read_only() {
-        Arc::new(plan.restricted_to(crate::data::workspace::WorkspaceAccess::ReadOnly))
-    } else {
-        Arc::clone(plan)
-    };
-    let cwd = match repo {
-        None => None,
-        Some(slug) => Some(
-            plan.repos()
-                .iter()
-                .find(|r| r.slug.as_str().eq_ignore_ascii_case(slug))
-                .map(|r| r.guest_path.clone())
-                .ok_or_else(|| {
-                    EngineError::Config(format!(
-                        "workflow step selects unknown project repository '{slug}'"
-                    ))
-                })?,
-        ),
-    };
-    Ok((Some(plan), cwd))
+    if repo.is_none() && repos.is_none() && (!access.is_read_only() || plan.access().is_read_only())
+    {
+        // The unchanged invocation plan, shared rather than cloned.
+        return Ok((Some(Arc::clone(plan)), None));
+    }
+    let (view, cwd) = plan
+        .step_view(repo, repos, access)
+        .map_err(|e| EngineError::Config(format!("workflow step: {e}")))?;
+    Ok((Some(Arc::new(view)), cwd))
 }
 
 /// The `agentFlags` resolver for every agent a workflow run launches.
@@ -388,9 +405,10 @@ impl CommandLayerFactory {
         if self.project_plan.is_some() && self.flags.plan {
             workspace_access = crate::data::workspace::WorkspaceAccess::ReadOnly;
         }
-        let (step_plan, step_cwd) = step_project_launch(
+        let (step_plan, step_cwd) = step_project_view(
             self.project_plan.as_ref(),
             step.repo.as_deref(),
+            step.repos.as_deref(),
             workspace_access,
         )?;
         let launch_engine = crate::command::commands::workspace_access::agent_engine_for(
@@ -412,7 +430,10 @@ impl CommandLayerFactory {
             let mut guard = self.shared.lock().unwrap();
             let policy = LaunchPolicy::for_session(session).with_git(&self.engines.git_engine);
             let policy = match &step_plan {
-                Some(plan) => policy.with_workspace_access(plan.access()),
+                // Repository contexts follow the step's mounted set.
+                Some(plan) => policy
+                    .with_workspace_access(plan.access())
+                    .with_mounted_bindings(plan.repos().iter().map(|r| r.binding).collect()),
                 None => policy,
             };
             let policy = match &self.project_contexts {

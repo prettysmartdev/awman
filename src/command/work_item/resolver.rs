@@ -32,6 +32,13 @@ use crate::data::work_item_ref::{
 use crate::engine::git::GitEngine;
 use crate::engine::issue::{IssueSource, IssueSourceRouter};
 
+#[path = "candidates.rs"]
+mod candidates;
+pub use candidates::{
+    review_discovered_work_item, CandidateRow, FrozenWorkItem, SourceOutcome, WorkItemCandidate,
+    WorkItemDiscovery, WorkItemSourceDesc,
+};
+
 /// Provider key recorded for inline (request-supplied) work items.
 pub const INLINE_PROVIDER: &str = "inline";
 
@@ -73,7 +80,7 @@ pub struct ResolvedWorkItem {
 impl std::fmt::Debug for ResolvedWorkItem {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ResolvedWorkItem")
-            .field("origin", &self.origin)
+            .field("source", &self.source_label())
             .field("number", &self.number)
             .field("key", &self.key)
             .field("title", &self.title)
@@ -112,7 +119,7 @@ impl ResolvedWorkItem {
     /// fragment or credentials), `inline`, or the local path.
     pub fn source_label(&self) -> String {
         if let Some(meta) = self.issue.as_ref().and_then(|issue| issue.linear.as_ref()) {
-            return meta.url.clone();
+            return redact_url(&meta.url);
         }
         match &self.origin {
             WorkItemOrigin::Local { path } => path.display().to_string(),
@@ -168,6 +175,35 @@ impl std::fmt::Debug for WorkItemCreationTarget {
 pub enum WorkItemError {
     /// A command that needs a work item got none.
     MissingInput,
+    AmbiguousProjectWorkItem {
+        reference: String,
+        project: String,
+        rows: Vec<CandidateRow>,
+    },
+    NoCandidates {
+        reference: String,
+        project: String,
+        consulted: Vec<(String, String, String)>,
+    },
+    LookupFailed {
+        reference: String,
+        failed: Vec<(String, String)>,
+        matched: Vec<String>,
+        /// How to consult one source; never repeats a scope already given.
+        hint: String,
+    },
+    UnknownScopeRepo {
+        slug: String,
+        bound: String,
+    },
+    NoProjectSource,
+    /// A scoped exact remote reference that does not belong to that source.
+    ScopeMismatch {
+        reference: String,
+    },
+    SelectionUnavailable {
+        count: usize,
+    },
     Reference(WorkItemRefError),
     Config(WorkItemConfigError),
     Provider(IssueSourceError),
@@ -205,6 +241,26 @@ pub enum WorkItemError {
 impl std::fmt::Display for WorkItemError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::AmbiguousProjectWorkItem { reference, project, rows } => {
+                write!(f, "work item reference {reference:?} is ambiguous in project {project:?}; {} candidates:", rows.len())?;
+                for row in rows { write!(f, "\n{row}")?; }
+                write!(f, "\npass one of the references above to choose")
+            }
+            Self::NoCandidates { reference, project, consulted } => {
+                write!(f, "work item {reference:?} was not found in project {project:?}; checked:")?;
+                for (label, kind, outcome) in consulted { write!(f, "\n  {label} ({kind}): {outcome}")?; }
+                Ok(())
+            }
+            Self::LookupFailed { reference, failed, matched, hint } => {
+                write!(f, "work item {reference:?} could not be resolved: {} source(s) could not be checked:", failed.len())?;
+                for (label, reason) in failed { write!(f, "\n  {label}: {reason}")?; }
+                if !matched.is_empty() { write!(f, "\nmatches in {} were not used because the lookup is incomplete", matched.join(", "))?; }
+                write!(f, "\n{hint}")
+            }
+            Self::UnknownScopeRepo { slug, bound } => write!(f, "unknown project repository {slug:?} in work item reference (bound: {bound})"),
+            Self::ScopeMismatch { reference } => write!(f, "work item reference {reference:?} names an exact item that does not belong to the scoped source; drop the repo:/project: scope or scope it to the repository whose origin it is"),
+            Self::NoProjectSource => write!(f, "project: work item references need project-owned setup; this project uses its primary repository's setup"),
+            Self::SelectionUnavailable { count } => write!(f, "{count} candidates is more than the review can offer; pass an explicit reference"),
             Self::MissingInput => write!(f, "a work item is required; pass --work-item <ref>"),
             Self::Reference(e) => write!(f, "invalid work item reference: {e}"),
             Self::Config(e) => write!(f, "work item configuration: {e}"),
@@ -309,10 +365,16 @@ impl WorkItemError {
     /// configuration or ambiguity, 1 for transport and IO failures.
     pub fn exit_code(&self) -> u8 {
         match self {
-            Self::LocalNotFound { .. }
+            Self::NoCandidates { .. }
+            | Self::LocalNotFound { .. }
             | Self::Files(LocalWorkItemFileError::NotFound { .. })
             | Self::Provider(IssueSourceError::NotFound { .. }) => 4,
-            Self::MissingInput
+            Self::AmbiguousProjectWorkItem { .. }
+            | Self::UnknownScopeRepo { .. }
+            | Self::NoProjectSource
+            | Self::ScopeMismatch { .. }
+            | Self::SelectionUnavailable { .. }
+            | Self::MissingInput
             | Self::Reference(_)
             | Self::Config(_)
             | Self::InvalidLocalNumber { .. }
@@ -336,13 +398,25 @@ impl WorkItemError {
                 | IssueSourceError::UnsafeUrl { .. }
                 | IssueSourceError::NoRemoteDetected { .. },
             ) => 2,
-            Self::Files(LocalWorkItemFileError::Io { .. }) | Self::Provider(_) | Self::Data(_) => 1,
+            Self::LookupFailed { .. }
+            | Self::Files(LocalWorkItemFileError::Io { .. })
+            | Self::Provider(_)
+            | Self::Data(_) => 1,
         }
     }
 
     /// Stable snake_case failure code for API results.
     pub fn code(&self) -> &'static str {
         match self {
+            Self::AmbiguousProjectWorkItem { .. } | Self::SelectionUnavailable { .. } => {
+                "work_item_ambiguous"
+            }
+            Self::NoCandidates { .. } => "work_item_not_found",
+            Self::LookupFailed { .. } => "work_item_lookup_failed",
+            Self::UnknownScopeRepo { .. } => "work_item_scope_unknown_repo",
+            Self::NoProjectSource => "work_item_scope_no_project_source",
+            Self::ScopeMismatch { .. } => "work_item_scope_mismatch",
+            Self::Reference(WorkItemRefError::ScopeNotSupported) => "work_item_scope_unsupported",
             Self::MissingInput => "work_item_required",
             Self::Reference(_) => "invalid_work_item_reference",
             Self::Config(_) => "invalid_work_item_source",
@@ -578,13 +652,17 @@ impl WorkItemResolver {
     ) -> Result<ResolvedWorkItem, WorkItemError> {
         let router = self.router()?;
         let git_root = self.session.git_root().to_path_buf();
+        let project_repository = self.session.effective_config().project_github_repository();
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<UserMessage>();
         let task = tokio::task::spawn_blocking(move || {
             let mut progress = ChannelSink(tx);
             let reference = match request {
                 RemoteRequest::Explicit(reference) => reference,
                 RemoteRequest::ConfiguredGithub { number } => {
-                    let repository = configured_github_repository(&router, &git_root)?;
+                    let repository = match project_repository {
+                        Some(repository) => repository,
+                        None => configured_github_repository(&router, &git_root)?,
+                    };
                     WorkItemRef::Github {
                         repository: Some(repository),
                         number,
@@ -616,7 +694,10 @@ impl WorkItemResolver {
             }),
             WorkItemSource::Github => {
                 let router = self.router()?;
-                let repository = configured_github_repository(&router, git_root)?;
+                let repository = match config.project_github_repository() {
+                    Some(repository) => repository,
+                    None => configured_github_repository(&router, git_root)?,
+                };
                 Ok(WorkItemCreationTarget::Remote {
                     provider: "github".into(),
                     scope: github_scope(&repository),

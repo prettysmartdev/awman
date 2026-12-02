@@ -162,6 +162,13 @@ impl WorkflowPrerequisiteFrontend for InstanceCommandFrontend {
         self.ask_prerequisite_prompt(prompt)
     }
 
+    fn ask_prerequisite_work_item(
+        &mut self,
+        prompt: &crate::data::prompt::Prompt<usize>,
+    ) -> Result<usize, CommandError> {
+        self.ask_prerequisite_prompt(prompt)
+    }
+
     fn ask_prerequisite_gap(
         &mut self,
         prompt: &Prompt<GapChoice>,

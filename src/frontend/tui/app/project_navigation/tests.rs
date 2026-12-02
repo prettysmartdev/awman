@@ -9,6 +9,11 @@ use awman_test_support::{TestCase, TestSandbox};
 use ratatui::{backend::TestBackend, Terminal};
 
 fn fixture(s: &TestSandbox) -> (App, Arc<LocalInstanceBackend>) {
+    // Match the binary's native Git containment setup before the backend
+    // discovers repository roots. Without it Windows correctly refuses the
+    // discovery probe, making a real Git root look like a plain directory.
+    #[cfg(windows)]
+    crate::engine::git::transport::install_windows_spawn(awman_host_shims::spawn_git);
     let env = EnvSnapshot::from_full_env(
         s.env()
             .iter()

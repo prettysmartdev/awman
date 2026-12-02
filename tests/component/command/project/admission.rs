@@ -541,3 +541,38 @@ async fn a_live_only_narrowing_after_dequeue_refuses_the_launch() {
     assert!(run.recheck_launch(&live, &codex).is_err());
     assert!(runtime.launches.lock().unwrap().is_empty());
 }
+
+#[cfg(not(windows))]
+#[tokio::test]
+async fn a_sealed_prompt_job_cannot_be_reinterpreted_as_a_queued_workflow() {
+    let s = crate::support::sandbox("command::project::admission::a_sealed_prompt_job_cannot_be_reinterpreted_as_a_queued_workflow");
+    let (api, seed, policy, runtime) = fixture(&s);
+    let project = seed.project().unwrap().project_id;
+    let response = service().issue(&api, project, request()).await.unwrap();
+    let job = service()
+        .enqueue(&api, project, enqueue(response.admission_token))
+        .await
+        .unwrap();
+    let mut command = api
+        .store
+        .get_command(job["id"].as_str().unwrap())
+        .unwrap()
+        .unwrap();
+    let admitted = dequeue(&seed, &api.engines, &policy, &command)
+        .unwrap()
+        .unwrap();
+    command.subcommand = "exec workflow".into();
+    let error = awman::command::project::admission::queue::build(
+        admitted,
+        &command,
+        api.engines.clone(),
+        Default::default(),
+        s.work().join("outputs"),
+    )
+    .err()
+    .expect("a prompt-only admission cannot authorize a workflow");
+    assert_eq!(error.code(), "project_admission_unsupported");
+    assert!(runtime.launches.lock().unwrap().is_empty());
+    drop(api);
+    s.finish();
+}

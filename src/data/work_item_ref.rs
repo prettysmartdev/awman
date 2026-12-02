@@ -173,6 +173,8 @@ pub enum WorkItemRef {
 #[derive(Clone, PartialEq, Eq)]
 pub enum WorkItemRefError {
     Empty,
+    InvalidScope { input: String },
+    ScopeNotSupported,
     InvalidGithubReference { input: String },
     InvalidNumber { input: String },
     InvalidProviderName { name: String },
@@ -186,6 +188,8 @@ pub enum WorkItemRefError {
 impl fmt::Display for WorkItemRefError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::InvalidScope { input } => write!(f, "invalid work item scope {:?}; use repo:<slug>:<reference> or project:<reference>", redact_input(input)),
+            Self::ScopeNotSupported => write!(f, "repository-scoped work item references (repo:<slug>:…, project:…) are only available for exec workflow in a named project"),
             Self::Empty => write!(f, "work item reference is empty"),
             Self::InvalidGithubReference { input } => write!(
                 f,
@@ -267,9 +271,52 @@ fn redact_input(input: &str) -> String {
     format!("{scheme}{rest}")
 }
 
+/// A named-project workflow may restrict lookup to one authorized source.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WorkItemScope {
+    Repo(String),
+    Project,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScopedWorkItemRef {
+    pub scope: Option<WorkItemScope>,
+    pub reference: WorkItemRef,
+}
+
+impl ScopedWorkItemRef {
+    pub fn parse(input: &str) -> Result<Self, WorkItemRefError> {
+        let input = input.trim();
+        let invalid = || WorkItemRefError::InvalidScope {
+            input: input.into(),
+        };
+        let (scope, rest) = if let Some(rest) = strip_prefix_ci(input, "repo:") {
+            let (slug, rest) = rest.split_once(':').ok_or_else(invalid)?;
+            if slug.is_empty() || slug.chars().any(|c| c.is_control() || c.is_whitespace()) {
+                return Err(invalid());
+            }
+            (Some(WorkItemScope::Repo(slug.into())), rest)
+        } else if let Some(rest) = strip_prefix_ci(input, "project:") {
+            (Some(WorkItemScope::Project), rest)
+        } else {
+            (None, input)
+        };
+        if scope.is_some() && (rest.trim().is_empty() || has_scope_prefix(rest)) {
+            return Err(invalid());
+        }
+        Ok(Self {
+            scope,
+            reference: WorkItemRef::parse(rest)?,
+        })
+    }
+}
+
 impl WorkItemRef {
     /// Parse `input`; see the module docs for the grammar.
     pub fn parse(input: &str) -> Result<Self, WorkItemRefError> {
+        if has_scope_prefix(input) {
+            return Err(WorkItemRefError::ScopeNotSupported);
+        }
         let text = input.trim();
         if text.is_empty() {
             return Err(WorkItemRefError::Empty);
@@ -537,6 +584,13 @@ fn parse_digits(text: &str) -> Option<u32> {
 
 fn parse_positive(text: &str) -> Option<u32> {
     parse_digits(text).filter(|n| *n > 0)
+}
+
+/// Scope prefixes match case-insensitively like every other prefix, so a
+/// mistyped `Repo:web:42` is refused instead of read as a bare value.
+fn has_scope_prefix(text: &str) -> bool {
+    let text = text.trim();
+    strip_prefix_ci(text, "repo:").is_some() || strip_prefix_ci(text, "project:").is_some()
 }
 
 fn strip_prefix_ci<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {

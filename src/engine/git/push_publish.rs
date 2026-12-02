@@ -539,11 +539,15 @@ impl crate::engine::git::GitEngine {
                             .into(),
                     )
                 })?;
+                // A pull request proposes what is on the remote branch. Refuse
+                // to report one for a local HEAD that was never pushed.
+                let pushed = format!("set -eu; actual=$({git} ls-remote --heads -- {} {}); if [ \"$actual\" != {} ]; then printf '%s\\n' 'secondary_publication_unpushed_head' >&2; exit 3; fi; ",
+                    quote(remote), quote(&format!("refs/heads/{branch}")), quote(&format!("{head}\trefs/heads/{branch}")));
                 // A failed lookup must not be mistaken for an empty result.
                 // If create's response is lost, the next run finds this PR.
                 // Only an *open* PR is reused: a merged or closed one never
                 // proposes the new commits, so a new PR is created.
-                format!("set -eu; export GH_REPO={}; existing=$(gh pr list --repo {} --state open --head {}{base} --json url --jq '.[0].url // empty'); if [ -n \"$existing\" ]; then printf 'awman_existing_pr\\n%s\\n' \"$existing\"; else {command}; fi", quote(&repository), quote(&repository), quote(branch))
+                format!("{pushed}export GH_REPO={}; existing=$(gh pr list --repo {} --state open --head {}{base} --json url --jq '.[0].url // empty'); if [ -n \"$existing\" ]; then printf 'awman_existing_pr\\n%s\\n' \"$existing\"; else {command}; fi", quote(&repository), quote(&repository), quote(branch))
             }
             _ => return Err(EngineError::Git("not a publication step".into())),
         };
@@ -556,6 +560,16 @@ impl crate::engine::git::GitEngine {
             {
                 return Err(EngineError::Config(
                     "secondary_publication_dirty_checkout".into(),
+                ));
+            }
+            if result
+                .stderr
+                .contains("secondary_publication_unpushed_head")
+            {
+                return Err(EngineError::Git(
+                    "secondary_publication_unpushed_head: the remote branch is not at the checkout's \
+                     HEAD; push the branch before creating a pull request"
+                        .into(),
                 ));
             }
             // Credentialed transport output is not a user-facing error.

@@ -988,3 +988,38 @@ pub fn frontend_prompt(kind: &str) -> Option<Prompt<String>> {
     };
     Some(Prompt::new(title, body, choices, Some("dismiss".into())))
 }
+
+/// The first stage of workflow prerequisite review. Dismissal aborts, and
+/// every choice selects an already-fetched snapshot rather than resolving again.
+pub fn prerequisite_work_item(
+    reference: &str,
+    project: &str,
+    rows: &[crate::command::work_item::CandidateRow],
+) -> Prompt<usize> {
+    Prompt::new(
+        format!("Choose the work item for {reference:?}"),
+        format!(
+            "Project {project:?}\n{}",
+            rows.iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("\n")
+        ),
+        rows.iter()
+            .map(|row| {
+                Choice::new(
+                    char::from(b'1' + row.index as u8),
+                    format!(
+                        "[{}] {} {} — {}",
+                        row.labels.join(", "),
+                        row.kind,
+                        row.identity,
+                        row.title
+                    ),
+                    row.index,
+                )
+            })
+            .collect(),
+        None,
+    )
+}

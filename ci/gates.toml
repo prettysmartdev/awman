@@ -385,13 +385,16 @@ filter = "test(/^engine::/)"
 # Includes command::{misplaced_flags,wait_failures,agent_version_policy}; the
 # reserved unit-awman paths cover the pure argument and wait-outcome contracts.
 [suites.component-command]
+# Project children setup/work_items, workflow/{integration,mount_subsets} and
+# worktrees/teardown_effects are registered here by the command:: filter.
+# The admission child also covers refusal to reinterpret a queued prompt as a workflow.
 tier = "component"
 kind = "nextest"
 package = "awman-cli"
 target = "test:component"
 contracts = ["component-command"]
 requires = []
-paths = ["tests/component/command/**", "src/command/**", "src/data/credential_update.rs", "src/data/automation_store/credentials*", "src/engine/credential_refresh/**", "src/engine/agent/credential_routes.rs", "src/data/project/**", "src/data/session.rs", "src/data/workflow_definition.rs", "src/data/workflow_cleanup.rs", "src/data/config/**", "src/engine/init/**", "src/engine/remote/**", "src/engine/context_prompt.rs", "src/engine/container/**", "src/engine/agent/**", "src/engine/image_prep/**", "src/assets/dynamic/workflow-usage.md", "src/data/templates/audit_prompts.rs"]
+paths = ["tests/component/command/**", "src/command/**", "src/data/credential_update.rs", "src/data/automation_store/credentials*", "src/engine/credential_refresh/**", "src/engine/agent/credential_routes.rs", "src/data/project/**", "src/data/session.rs", "src/data/workflow_definition.rs", "src/data/workflow_cleanup.rs", "src/data/workflow_state.rs", "src/data/workflow_prompt_template.rs", "src/data/config/**", "src/engine/init/**", "src/engine/remote/**", "src/engine/context_prompt.rs", "src/engine/container/**", "src/engine/agent/**", "src/engine/image_prep/**", "src/assets/dynamic/workflow-usage.md", "src/data/templates/audit_prompts.rs"]
 filter = "test(/^command::/) - test(/^command::settings_profiles::/) - test(/^command::native_resume::/) - test(/^command::builtin::/) - test(/^command::daemon::/) - test(/^command::differential::/) - test(/^command::models::/) - test(/^command::edit_artifacts::/)"
 
 [suites.component-command-edit-artifacts]
@@ -450,13 +453,14 @@ paths = ["tests/component/frontend/**", "src/frontend/**"]
 filter = "test(/^frontend::/)"
 
 [suites.component-daemon]
+# Includes workflow_context's private resume-input projection boundary.
 tier = "component"
 kind = "nextest"
 package = "awman-cli"
 target = "test:component"
 contracts = ["component-daemon"]
 requires = []
-paths = ["tests/component/daemon/**", "src/engine/daemon/**", "src/command/daemon/**", "src/frontend/daemon/**", "src/command/context/**", "src/command/daemon_api/**", "src/frontend/api/**", "src/data/context/**", "src/engine/workflow/context_files.rs", "src/command/project/**", "src/data/project/**", "src/data/worker/**", "src/command/worker/project.rs"]
+paths = ["tests/component/daemon/**", "src/engine/daemon/**", "src/command/daemon/**", "src/frontend/daemon/**", "src/command/context/**", "src/command/daemon_api/**", "src/frontend/api/**", "src/data/context/**", "src/engine/workflow/context_files.rs", "src/command/project/**", "src/data/project/**", "src/data/worker/**", "src/command/worker/project.rs", "src/command/worker/events.rs"]
 filter = "test(/^daemon::/)"
 
 [suites.component-squad]

@@ -33,6 +33,20 @@ pub(super) struct Fixture {
     pub git: GitEngine,
 }
 pub(super) fn fixture(s: &TestSandbox, owned: bool, subdir: bool) -> Fixture {
+    fixture_with(s, owned, subdir, &[])
+}
+/// `fixture` with further Git bindings after `api` (primary) and `web`.
+pub(super) fn fixture_with(s: &TestSandbox, owned: bool, subdir: bool, extra: &[&str]) -> Fixture {
+    fixture_settings(s, owned, subdir, extra, None)
+}
+/// `fixture_with`, with a project `workItems` settings block.
+pub(super) fn fixture_settings(
+    s: &TestSandbox,
+    owned: bool,
+    subdir: bool,
+    extra: &[&str],
+    work_items: Option<serde_json::Value>,
+) -> Fixture {
     let api = RepoBuilder::new(s, "api")
         .file("Dockerfile.dev", "FROM scratch\n")
         .file("src/lib.rs", "// api\n")
@@ -41,11 +55,25 @@ pub(super) fn fixture(s: &TestSandbox, owned: bool, subdir: bool) -> Fixture {
         .file("Dockerfile.dev", "FROM scratch\n")
         .file("package.json", "{}\n")
         .init();
+    let extra_repos: Vec<_> = extra
+        .iter()
+        .map(|slug| {
+            RepoBuilder::new(s, slug)
+                .file("README.md", "extra\n")
+                .init()
+        })
+        .collect();
     let env = crate::support::env_snapshot(s);
     let git = GitEngine::with_env(env.clone());
     let store = ProjectStore::from_env(&env).unwrap();
     let bindings: Vec<_> = [("api", api.path()), ("web", web.path())]
         .into_iter()
+        .chain(
+            extra
+                .iter()
+                .copied()
+                .zip(extra_repos.iter().map(|r| r.path())),
+        )
         .map(|(slug, path)| RepoBinding {
             id: RepoBindingId::new(),
             slug: RepoSlug::parse(slug).unwrap(),
@@ -69,6 +97,15 @@ pub(super) fn fixture(s: &TestSandbox, owned: bool, subdir: bool) -> Fixture {
             default_agent: None,
         })
         .unwrap();
+    let r = match work_items {
+        Some(settings) => store
+            .update_settings(r.metadata.id, &r.revision, &mut |doc| {
+                doc["workItems"] = settings.clone();
+                Ok(())
+            })
+            .unwrap(),
+        None => r,
+    };
     if owned {
         std::fs::create_dir_all(r.dir.join(".awman")).unwrap();
         std::fs::write(r.dir.join("Dockerfile.dev"), "FROM scratch\n").unwrap();

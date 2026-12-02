@@ -626,7 +626,13 @@ mod work_item_execution {
                     output.contains("Work item:") && output.contains(title),
                     "{output}"
                 );
-                assert_eq!(output.matches("Work item:").count(), 1, "{output}");
+                // The prerequisite report also carries the origin as a note.
+                // There is still only one launch status message for the item.
+                assert_eq!(
+                    output.matches("\"message\":\"Work item:").count(),
+                    1,
+                    "{output}"
+                );
                 assert!(runtime.prompts.lock().unwrap().is_empty());
             }
             let (outcome, output) = run_prompt(&session, &engines, reference).await;

@@ -69,10 +69,23 @@ fn add_phase_states(view: &mut Value, key: &str, names: Vec<&'static str>) {
     }
 }
 
+/// Private resume inputs belong only to the authoritative engine state, never
+/// the command's status mirror, event stream or HTTP projection. Strip these
+/// even from an old or malformed mirror before attempting to parse it.
+pub(crate) fn without_private_run_inputs(mut state: Value) -> Value {
+    if let Some(fields) = state.as_object_mut() {
+        fields.remove("project_run");
+        fields.remove("work_item_snapshot");
+    }
+    state
+}
+
 /// Add the computed, client-ready fields to a serialised `WorkflowState`.
 ///
-/// A value that is not a `WorkflowState` is returned unchanged.
+/// A value that is not a `WorkflowState` gets no computed fields, but still has
+/// private resume inputs removed.
 pub fn client_view(state: Value) -> Value {
+    let state = without_private_run_inputs(state);
     let Ok(parsed) = serde_json::from_value::<WorkflowState>(state.clone()) else {
         return state;
     };

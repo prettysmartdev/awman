@@ -25,6 +25,7 @@ fn recover(codes: &[u8]) {
             abort_on_failure: false,
             read_only_workspace: false,
             repo: None,
+            repos: None,
         })
         .collect();
     let dag = WorkflowDag::build(&steps).unwrap();
@@ -140,6 +141,7 @@ fn resume_rewind_follows_dependencies_in_any_definition_order() {
         abort_on_failure: false,
         read_only_workspace: false,
         repo: None,
+        repos: None,
     })
     .collect();
     for reverse in [false, true] {

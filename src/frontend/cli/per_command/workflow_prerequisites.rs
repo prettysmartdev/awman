@@ -136,6 +136,13 @@ impl WorkflowPrerequisiteFrontend for CliFrontend {
         self.pick_from_prompt(prompt)
     }
 
+    fn ask_prerequisite_work_item(
+        &mut self,
+        prompt: &crate::data::prompt::Prompt<usize>,
+    ) -> Result<usize, CommandError> {
+        self.pick_from_prompt(prompt)
+    }
+
     fn ask_prerequisite_gap(
         &mut self,
         prompt: &Prompt<GapChoice>,

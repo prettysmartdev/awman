@@ -34,3 +34,6 @@ pub mod reconcile;
 pub mod worktree_guard;
 pub use binding_diff::*;
 pub use editor::*;
+
+#[cfg(test)]
+mod store_contracts;

@@ -41,6 +41,10 @@ pub struct ResolvedProjectWorkspace {
     /// Image identities recorded by the first container of this invocation
     /// that used each image reference; shared by every clone of the plan.
     image_pins: ImagePins,
+    /// Bindings a per-step view (`step_view`) does not mount, with their
+    /// invocation paths. Empty for the invocation plan. Never persisted: they
+    /// stay authorized and identity-checked, and no mount may re-enter them.
+    omitted: Vec<MountedRepo>,
 }
 
 /// The image revision each image reference resolved to when an invocation
@@ -110,6 +114,9 @@ pub enum ProjectWorkspaceError {
         "image {image} changed while this invocation was running; rerun it to use the new image"
     )]
     ImageChanged { image: String },
+    /// A per-entry repository selection that cannot form a launch view.
+    #[error("{0}")]
+    RepoScope(String),
 }
 impl ResolvedProjectWorkspace {
     pub fn build(input: ProjectWorkspaceInput<'_>) -> Result<Self, ProjectWorkspaceError> {
@@ -187,6 +194,7 @@ impl ResolvedProjectWorkspace {
             cwd,
             sources: Vec::new(),
             image_pins: ImagePins::default(),
+            omitted: Vec::new(),
         };
         plan.validate_layout(input.other_guest_paths)?;
         plan.capture_sources()?;
@@ -268,8 +276,16 @@ impl ResolvedProjectWorkspace {
                 return Err(invalid("project source identity changed"));
             }
         }
-        if let Some(subdir) = &self.pin.subdir {
-            let root = &self.primary().host_path;
+        // A narrowed view keeps every binding authorized and identity-checked
+        // even though it does not mount it.
+        for r in &self.omitted {
+            r.authority.check_workspace(&r.host_path).map_err(invalid)?;
+            for g in &r.git_dirs {
+                r.authority.check_git_mount(g, g).map_err(invalid)?;
+            }
+        }
+        if let (Some(subdir), Some(primary)) = (&self.pin.subdir, self.mounted_primary()) {
+            let root = &primary.host_path;
             let actual = std::fs::canonicalize(root.join(subdir)).map_err(invalid)?;
             if !actual.starts_with(root) || !actual.is_dir() {
                 return Err(ProjectWorkspaceError::SubdirOutsideBinding {
@@ -280,14 +296,19 @@ impl ResolvedProjectWorkspace {
         Ok(())
     }
 
+    /// The create-time guard: every binding's authority, mounted or omitted
+    /// by this view, plus the setup folder and every captured source identity.
     pub fn mount_guard(&self) -> crate::data::mount_authority::MountSourceGuard {
+        let mut authorities = self
+            .mounted_primary()
+            .into_iter()
+            .chain(self.repos.iter().filter(|r| !r.is_primary))
+            .chain(self.omitted.iter())
+            .map(|r| r.authority.clone());
+        let authority = authorities.next().expect("validated plan has a repository");
         crate::data::mount_authority::MountSourceGuard {
-            authority: self.primary().authority.clone(),
-            additional: self
-                .repos
-                .iter()
-                .filter(|r| !r.is_primary)
-                .map(|r| r.authority.clone())
+            authority,
+            additional: authorities
                 .chain(self.setup.iter().map(|s| s.authority.clone()))
                 .collect(),
             sources: self.sources.clone(),
@@ -359,6 +380,157 @@ impl ResolvedProjectWorkspace {
             .iter()
             .find(|r| r.is_primary)
             .expect("validated plan primary")
+    }
+    /// The primary repository when this plan mounts it (always for the
+    /// invocation plan; not for a step view that omits it).
+    pub fn mounted_primary(&self) -> Option<&MountedRepo> {
+        self.repos.iter().find(|r| r.is_primary)
+    }
+    /// The primary binding's slug, whether or not this view mounts it.
+    pub fn primary_slug(&self) -> &RepoSlug {
+        &self.pin.primary_binding().slug
+    }
+    /// The primary's stable guest path, whether or not this view mounts it.
+    pub fn primary_guest_path(&self) -> PathBuf {
+        super::paths::repo_guest_path(self.primary_slug())
+    }
+    /// Bindings this view does not mount. Empty for the invocation plan.
+    pub fn omitted(&self) -> &[MountedRepo] {
+        &self.omitted
+    }
+    /// The identity of the mounted set: the binding digest for a full plan,
+    /// otherwise a digest of it and the mounted binding ids, in order.
+    pub fn mount_set_digest(&self) -> String {
+        if self.omitted.is_empty() {
+            return self.digest.clone();
+        }
+        crate::data::fs::hash::sha256_hex(
+            serde_json::to_vec(&(
+                &self.digest,
+                self.repos.iter().map(|r| r.binding).collect::<Vec<_>>(),
+            ))
+            .expect("digest input serializes"),
+        )
+    }
+
+    /// The plan one workflow entry launches with, and its working directory.
+    ///
+    /// `access` read-only narrows every mounted repository and the setup
+    /// mount. `repo` selects the working directory (absent: the primary's,
+    /// including a pinned subdirectory). `repos` keeps only the listed
+    /// bindings, in binding order; the others move to [`Self::omitted`] and
+    /// stay authorized. The pin, digest, sources, setup and image pins are
+    /// unchanged. The returned working directory is `None` only when it is
+    /// the plan's primary working directory, exactly as before `repos`.
+    ///
+    /// The selection rules repeat `Workflow::validate_repo_selectors` so an
+    /// invalid view can never be built, whoever calls this.
+    pub fn step_view(
+        &self,
+        repo: Option<&str>,
+        repos: Option<&[String]>,
+        access: WorkspaceAccess,
+    ) -> Result<(Self, Option<PathBuf>), ProjectWorkspaceError> {
+        let scope = |message: String| ProjectWorkspaceError::RepoScope(message);
+        if !self.omitted.is_empty() {
+            return Err(scope("a step view cannot be narrowed again".into()));
+        }
+        let mut next = if access.is_read_only() && !self.access.is_read_only() {
+            self.restricted_to(WorkspaceAccess::ReadOnly)
+        } else {
+            self.clone()
+        };
+        let find = |slug: &str| {
+            next.repos
+                .iter()
+                .find(|r| r.slug.as_str().eq_ignore_ascii_case(slug))
+        };
+        let bound = next
+            .repos
+            .iter()
+            .map(|r| r.slug.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let cwd_repo = match repo {
+            None => None,
+            Some(slug) => Some(
+                find(slug)
+                    .ok_or_else(|| {
+                        scope(format!(
+                            "unknown project repository `{slug}` (bound: {bound})"
+                        ))
+                    })?
+                    .binding,
+            ),
+        };
+        let Some(repos) = repos else {
+            let cwd = cwd_repo.map(|binding| {
+                next.repos
+                    .iter()
+                    .find(|r| r.binding == binding)
+                    .expect("found above")
+                    .guest_path
+                    .clone()
+            });
+            return Ok((next, cwd));
+        };
+        if repos.is_empty() {
+            return Err(scope(
+                "`repos` must name at least one project repository; omit it to mount all".into(),
+            ));
+        }
+        let list = repos.join(", ");
+        let mut selected = Vec::with_capacity(repos.len());
+        for (i, slug) in repos.iter().enumerate() {
+            if repos[..i].iter().any(|s| s.eq_ignore_ascii_case(slug)) {
+                return Err(scope(format!(
+                    "`repos` lists repository `{slug}` more than once"
+                )));
+            }
+            selected.push(
+                find(slug)
+                    .ok_or_else(|| {
+                        scope(format!(
+                            "unknown project repository `{slug}` in `repos` (bound: {bound})"
+                        ))
+                    })?
+                    .binding,
+            );
+        }
+        match cwd_repo {
+            Some(binding) if !selected.contains(&binding) => {
+                return Err(scope(format!(
+                    "`repo = \"{}\"` is not in `repos` ({list}); the working-directory repository must be mounted",
+                    repo.unwrap_or_default()
+                )));
+            }
+            None if !selected.contains(&self.pin.primary) => {
+                return Err(scope(format!(
+                    "`repos` ({list}) omits the primary repository `{}`, which is the working directory when `repo` is absent; add `repo` or include it",
+                    self.primary_slug()
+                )));
+            }
+            _ => {}
+        }
+        let (kept, omitted): (Vec<_>, Vec<_>) = std::mem::take(&mut next.repos)
+            .into_iter()
+            .partition(|r| selected.contains(&r.binding));
+        next.repos = kept;
+        next.omitted = omitted;
+        let cwd = cwd_repo.map(|binding| {
+            next.repos
+                .iter()
+                .find(|r| r.binding == binding)
+                .expect("selected above")
+                .guest_path
+                .clone()
+        });
+        // The plan's own working directory must lie inside the view; without
+        // the primary it is the selected repository's root.
+        if next.mounted_primary().is_none() {
+            next.cwd = cwd.clone().expect("cwd repository is selected");
+        }
+        Ok((next, cwd))
     }
     pub fn repo_by_slug(&self, slug: &str) -> Option<&MountedRepo> {
         self.repos.iter().find(|r| r.slug.as_str() == slug)
@@ -470,7 +642,7 @@ impl ResolvedProjectWorkspace {
     /// any of them (security review M2).
     pub fn host_roots(&self) -> Vec<PathBuf> {
         let mut roots = Vec::new();
-        for repo in &self.repos {
+        for repo in self.repos.iter().chain(&self.omitted) {
             roots.push(repo.host_path.clone());
             roots.push(repo.original_root.clone());
             roots.extend(repo.git_dirs.iter().cloned());
@@ -507,6 +679,11 @@ impl ResolvedProjectWorkspace {
         next
     }
     pub fn to_persisted(&self) -> String {
+        // Only the full invocation plan is persisted; a step view is derived.
+        debug_assert!(
+            self.omitted.is_empty(),
+            "a narrowed step view is not persisted"
+        );
         serde_json::to_string(&PersistedWorkspace {
             version: 1,
             pin: self.pin.to_persisted(),

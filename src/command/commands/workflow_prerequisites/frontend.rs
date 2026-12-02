@@ -117,6 +117,13 @@ fn unavailable(prompt: &str) -> CommandError {
 /// choices are, or what runs: the command layer builds the prompts and hands
 /// [`with_terminal_released`](Self::with_terminal_released) the closure to run.
 pub trait WorkflowPrerequisiteFrontend: UserMessageSink {
+    fn ask_prerequisite_work_item(
+        &mut self,
+        prompt: &Prompt<usize>,
+    ) -> Result<usize, CommandError> {
+        Err(unavailable(&prompt.title))
+    }
+
     /// Prepare a missing image, or abort. Headless callers prepare without
     /// calling this method; enabling the builder is the build opt-in.
     fn ask_prerequisite_image(&mut self, prompt: &Prompt<bool>) -> Result<bool, CommandError> {

@@ -80,8 +80,8 @@ use projects with workers and remote daemons.
   Definition and Dockerfile trust checks are preserved. `new workflow|skill|agent` must not write a
   seed file before an admission that then fails.
 - **Secondary publishing (F17).** Per-binding credential grants for explicit secondary push/PR
-  actions (`data/workflow_definition.rs` currently refuses them). Automatic publishing stays
-  primary-only.
+  actions: implemented by WI 0118; WI 0119 refuses a secondary push/PR without a publication block
+  at preflight. Automatic publishing stays primary-only.
 - **Prelaunch cleanup (F15/L15).** `prepare_project_worktrees` returns creation ownership and a
   guard. Chat and exec remove only newly created, unused worktrees on any prelaunch error, and run
   agent preflight before allocating worktrees.

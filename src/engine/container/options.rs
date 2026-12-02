@@ -1039,6 +1039,7 @@ impl ResolvedContainerOptions {
         {
             return Err(bad("read-only project requires writable /tmp tmpfs"));
         }
+        reject_omitted_repository_mounts(view.plan(), &mounts)?;
         reject_runtime_control_mounts(
             &mounts,
             self.host_env.as_ref(),
@@ -1367,6 +1368,43 @@ impl From<ResolveError> for crate::engine::error::EngineError {
     }
 }
 
+/// No re-entry (WI 0119): a step view that omits a repository may not reach
+/// it through any other mount. Each mount's canonical host path must neither
+/// equal, contain nor lie inside an omitted binding's run checkout, source
+/// root or Git directory. Covers `dir()` and CLI overlays, context, output,
+/// agent-settings and system-prompt mounts and a second workspace mount.
+pub fn reject_omitted_repository_mounts(
+    plan: &crate::data::project::ResolvedProjectWorkspace,
+    mounts: &[OverlaySpec],
+) -> Result<(), crate::engine::error::EngineError> {
+    if plan.omitted().is_empty() {
+        return Ok(());
+    }
+    let canonical = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    for repo in plan.omitted() {
+        let protected: Vec<PathBuf> = std::iter::once(&repo.host_path)
+            .chain(std::iter::once(&repo.original_root))
+            .chain(repo.git_dirs.iter())
+            .flat_map(|p| [p.clone(), canonical(p)])
+            .collect();
+        for mount in mounts {
+            let hosts = [mount.host_path.clone(), canonical(&mount.host_path)];
+            if hosts.iter().any(|host| {
+                protected
+                    .iter()
+                    .any(|p| host.starts_with(p) || p.starts_with(host))
+            }) {
+                return Err(crate::engine::error::EngineError::Config(format!(
+                    "mount {} exposes project repository '{}', which this step does not mount",
+                    mount.container_path.display(),
+                    repo.slug
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Exact individual sources: the namespace's common parent is never mounted.
 pub fn project_mounts(plan: &crate::data::project::ResolvedProjectWorkspace) -> Vec<OverlaySpec> {
     let permission = |a: crate::data::workspace::WorkspaceAccess| {
@@ -1429,6 +1467,14 @@ pub fn project_workspace_options(
         options.push(ContainerOption::Label {
             key: key.into(),
             value,
+        });
+    }
+    // A narrowed step view names its mounted set, so a container (or a
+    // reused sandbox) is never mistaken for one with a different set.
+    if !plan.omitted().is_empty() {
+        options.push(ContainerOption::Label {
+            key: "awman.project.mounts".into(),
+            value: plan.mount_set_digest(),
         });
     }
     options

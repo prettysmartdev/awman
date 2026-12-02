@@ -1724,6 +1724,10 @@ mod linear_execution {
             .load_for_key(Some(&first.key), "Linear fixture")
             .unwrap()
             .unwrap();
+        assert!(
+            saved.work_item_snapshot.is_none(),
+            "Default state must not persist the work-item body"
+        );
         let first_tree = WorktreeLifecycle::open(
             git.clone(),
             first_session.git_root().into(),
@@ -1891,6 +1895,10 @@ mod linear_execution {
                 .load_for_key(Some(&item.key), "Linear fixture")
                 .unwrap()
                 .unwrap();
+            assert!(
+                saved.work_item_snapshot.is_none(),
+                "Default resume must not persist the work-item body"
+            );
             assert_eq!(
                 store
                     .state_path_for_key(Some(&item.key), "Linear fixture")
@@ -1930,5 +1938,28 @@ mod linear_execution {
         drop(prepared);
         drop(server);
         s.finish();
+    }
+}
+
+#[tokio::test]
+async fn linear_source_labels_and_debug_redact_metadata_url_credentials_and_query() {
+    let s = support::sandbox("command::work_item_source::linear_source_labels_and_debug_redact_metadata_url_credentials_and_query");
+    let w = world(&s, Some("linear"), false);
+    let mut item = w
+        .resolver()
+        .resolve(Some("linear:ENG-123"), &mut Sink::default())
+        .await
+        .unwrap()
+        .unwrap();
+    item.issue.as_mut().unwrap().linear.as_mut().unwrap().url =
+        "https://user:password@linear.app/acme/issue/ENG-123?token=SECRET#fragment".into();
+    for shown in [
+        item.source_label(),
+        item.launch_notice(),
+        format!("{item:?}"),
+    ] {
+        for secret in ["user:", "password", "SECRET", "fragment"] {
+            assert!(!shown.contains(secret), "{shown}");
+        }
     }
 }

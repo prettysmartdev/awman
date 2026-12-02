@@ -42,10 +42,22 @@ impl ProjectContextHome {
 }
 
 /// Add a named project's context mounts to its other overlays.
+///
+/// A general mount may alias a repository context store only inside a store
+/// this launch already mounts through `context(repo)`. Any other source in or
+/// above `repo_context_root` would reach a store the step does not mount (an
+/// omitted repository's knowledge) or bypass the typed context permission.
 pub(super) fn combine(
     others: Vec<OverlaySpec>,
     contexts: Vec<OverlaySpec>,
+    repo_context_root: &Path,
 ) -> Result<Vec<OverlaySpec>, EngineError> {
+    let repo_root = OverlayPathResolver::canonicalize_lossy(repo_context_root);
+    let typed: Vec<PathBuf> = contexts
+        .iter()
+        .map(|c| OverlayPathResolver::canonicalize_lossy(&c.host_path))
+        .filter(|source| source.starts_with(&repo_root))
+        .collect();
     for other in &others {
         let guest = guest_path(&other.container_path);
         if [
@@ -61,6 +73,7 @@ pub(super) fn combine(
             )));
         }
     }
+    let general = others.len();
     let mut out = others;
     for context in contexts {
         let guest = guest_path(&context.container_path);
@@ -88,6 +101,21 @@ pub(super) fn combine(
         }
         if !duplicate {
             out.push(context);
+        }
+    }
+    for other in &out[..general] {
+        let lexical = OverlayPathResolver::normalize_lexically(&other.host_path);
+        for source in [
+            OverlayPathResolver::canonicalize_lossy(&other.host_path),
+            lexical,
+        ] {
+            if overlaps(&source, &repo_root) && !typed.iter().any(|t| source.starts_with(t)) {
+                return Err(EngineError::Config(format!(
+                    "overlay '{}' reaches repository context that this launch does not mount; \
+                     use context(repo)",
+                    other.container_path.display()
+                )));
+            }
         }
     }
     Ok(out)

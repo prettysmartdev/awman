@@ -86,7 +86,7 @@ async fn main() {
             automation: None,
             owner: TerminalOwnerInfo { owner: TerminalOwner::Tab(tab.clone()), feature: FeatureName::Engine,
                 source: None, attempt:1, allow_remote_input:false },
-            agent:format!("geometry-{index}"), model:None, cols:80, rows:24,
+            agent:format!("geometry-{index}"), model:None, runtime:None, cols:80, rows:24,
         }, TerminalInput { stdin, resize:Some(Arc::new(move |cols, rows| {
             resize_master.lock().unwrap().resize(PtySize { cols, rows, pixel_width:0, pixel_height:0 }).unwrap();
         })) });

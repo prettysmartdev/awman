@@ -734,7 +734,15 @@ impl OverlayEngine {
             permission: ctx.permission,
         });
         let mut out: Vec<OverlaySpec> = if session.project_membership().is_some() {
-            project_contexts::combine(by_key.into_values().collect(), contexts.collect())?
+            project_contexts::combine(
+                by_key.into_values().collect(),
+                contexts.collect(),
+                &crate::data::fs::context_dirs::ContextDirResolver::from_env(session.env())
+                    .map_err(EngineError::Data)?
+                    .awman_home()
+                    .join("context")
+                    .join("repo"),
+            )?
         } else {
             for spec in contexts {
                 let key = OverlayPathResolver::conflict_key(&spec.host_path);

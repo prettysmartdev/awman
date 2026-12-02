@@ -105,6 +105,61 @@ pub fn prepare_work_item_input(
     }
 }
 
+/// Named-project workflows always deliver the selected snapshot independently
+/// of worktree HEAD and the entry's repository mount selection.
+pub fn prepare_frozen_work_item_input(
+    frozen: &super::FrozenWorkItem,
+    session: &Session,
+) -> Result<PreparedWorkItemInput, WorkItemError> {
+    if session.project().is_none() {
+        return prepare_work_item_input(&frozen.item, session);
+    }
+    // Reuse the bounded private staging path for local snapshots as well.
+    let mut staged = frozen.item.clone();
+    staged.origin = WorkItemOrigin::Remote {
+        source_id: frozen.source_id.clone(),
+        provider: "frozen".into(),
+    };
+    let mut input = prepare_work_item_input(&staged, session)?;
+    input.context.source_id = frozen.source_id.clone();
+    Ok(input)
+}
+
+/// Recreate a cancellation input after its invocation's private file expired.
+/// Uses only the saved snapshot, never the original source or a new lookup.
+pub fn restore_work_item_input(
+    context: &WorkItemContext,
+    session: &Session,
+) -> Result<PreparedWorkItemInput, WorkItemError> {
+    if crate::data::fs::hash::sha256_hex(context.content.as_bytes()) != context.content_hash {
+        return Err(DataError::Other(
+            "saved work item snapshot has a different content hash".into(),
+        )
+        .into());
+    }
+    let frozen = super::FrozenWorkItem {
+        item: ResolvedWorkItem {
+            origin: WorkItemOrigin::Remote {
+                source_id: context.source_id.clone(),
+                provider: "recovery".into(),
+            },
+            number: context.number,
+            key: context.key.clone(),
+            title: context.title.clone(),
+            slug: None,
+            content: context.content.clone(),
+            issue: None,
+        },
+        source_id: context.source_id.clone(),
+        origin_note: context.source_id.clone(),
+        chosen_from: 1,
+        select_ref: String::new(),
+    };
+    let mut input = prepare_frozen_work_item_input(&frozen, session)?;
+    input.context = context.clone();
+    Ok(input)
+}
+
 /// The owner-only parent for staged work item files:
 /// `<awman data home>/tmp/work-items`. Each staged file gets its own
 /// unpredictable subdirectory below it.

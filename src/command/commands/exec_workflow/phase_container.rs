@@ -41,14 +41,47 @@ use crate::engine::workflow::PhaseStepRef;
 /// ends at the process's EOF; this only bounds a reader that never does.
 const TRANSCRIPT_FLUSH_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// A named-project phase container's workspace: the invocation's one plan
-/// (every repository and the setup mount), with the entry's `repo` choosing
-/// only the working directory.
+/// One setup/teardown entry's repository scope: `repo` (working directory)
+/// and `repos` (mounted set), copied from the workflow definition.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct PhaseRepoScope {
+    pub repo: Option<String>,
+    pub repos: Option<Vec<String>>,
+}
+
+impl PhaseRepoScope {
+    /// The scopes of a phase's entries, by entry index.
+    pub(crate) fn setup(workflow: &crate::data::workflow_definition::Workflow) -> Vec<Self> {
+        workflow
+            .setup
+            .iter()
+            .map(|e| Self {
+                repo: e.repo.clone(),
+                repos: e.repos.clone(),
+            })
+            .collect()
+    }
+    pub(crate) fn teardown(workflow: &crate::data::workflow_definition::Workflow) -> Vec<Self> {
+        workflow
+            .teardown
+            .iter()
+            .map(|e| Self {
+                repo: e.repo.clone(),
+                repos: e.repos.clone(),
+            })
+            .collect()
+    }
+}
+
+/// A named-project phase container's workspace: the invocation's one plan,
+/// narrowed per entry by the same selection agent steps use
+/// (`ResolvedProjectWorkspace::step_view`): `repo` chooses the working
+/// directory and `repos` the mounted repositories.
 #[derive(Clone, Copy)]
 pub(crate) struct PhaseProject<'a> {
     pub plan: &'a Arc<crate::data::project::ResolvedProjectWorkspace>,
-    /// One `repo` selector per entry of this phase, by entry index.
-    pub repos: &'a [Option<String>],
+    /// One scope per entry of this phase, by entry index.
+    pub scopes: &'a [PhaseRepoScope],
     /// Narrow every project mount to read-only for this container.
     pub read_only: bool,
 }
@@ -68,22 +101,14 @@ impl PhaseProject<'_> {
         } else {
             self.plan.access()
         };
-        let cwd = match self.repos.get(index).cloned().flatten() {
-            None => self.plan.primary_cwd().to_path_buf(),
-            Some(slug) => self
-                .plan
-                .repos()
-                .iter()
-                .find(|r| r.slug.as_str().eq_ignore_ascii_case(&slug))
-                .map(|r| r.guest_path.clone())
-                .ok_or_else(|| {
-                    EngineError::Config(format!(
-                        "setup/teardown step selects unknown project repository '{slug}'"
-                    ))
-                })?,
-        };
+        let scope = self.scopes.get(index).cloned().unwrap_or_default();
+        let (plan, cwd) = self
+            .plan
+            .step_view(scope.repo.as_deref(), scope.repos.as_deref(), access)
+            .map_err(|e| EngineError::Config(format!("setup/teardown step: {e}")))?;
+        let cwd = cwd.unwrap_or_else(|| plan.primary_cwd().to_path_buf());
         let view = crate::data::project::ProjectLaunchView::new(
-            Arc::clone(self.plan),
+            Arc::new(plan),
             PHASE_VIEW_AGENT,
             &cwd,
             access,
