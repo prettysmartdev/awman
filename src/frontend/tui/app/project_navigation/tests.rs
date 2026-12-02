@@ -345,7 +345,7 @@ async fn sidebar_highlight_cancel_confirm_and_plus_do_not_move_existing_tabs() {
     let plus_label: String = (1..15)
         .map(|x| expanded.backend().buffer()[(x, 28)].symbol())
         .collect();
-    assert!(plus_label.contains("+ New Project"));
+    assert!(plus_label.contains("+ new project"));
     assert_eq!(
         expanded.backend().buffer()[(expanded_width - 2, 27)].symbol(),
         "╮"

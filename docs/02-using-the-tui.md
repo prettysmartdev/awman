@@ -667,7 +667,7 @@ Once a named project exists, a narrow strip appears on the left. Its top centers
 - Cyan marks the active project.
 - `!` means a tab in that project is stuck or waiting for an answer, or the project itself cannot be used right now.
 
-Press **Ctrl+P** to select. The strip expands to show full project names. The yellow highlight starts on the active project, and a full-width **+ New Project** row appears at the bottom. The status line names the highlighted project, with any problem it has. Choosing a project or pressing **Esc** returns the strip to squares.
+Press **Ctrl+P** to select. The strip expands to show full project names, with **default** in lowercase. The yellow highlight starts on the active project, and a full-width **+ new project** row appears at the bottom. The status line names the highlighted project, with any problem it has. Choosing a project or pressing **Esc** returns the strip to squares.
 
 | Key (while selecting) | Action |
 |---|---|

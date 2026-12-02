@@ -68,7 +68,11 @@ pub(super) fn render_strip(app: &App, area: Rect, frame: &mut Frame) {
         };
         let attention = entry.attention > 0 || !matches!(entry.status, ProjectEntryStatus::Ready);
         let label = if selecting {
-            entry.name.as_str()
+            if entry.id.is_none() {
+                "default"
+            } else {
+                entry.name.as_str()
+            }
         } else {
             entry.abbreviation.as_str()
         };
@@ -119,9 +123,9 @@ pub(super) fn render_strip(app: &App, area: Rect, frame: &mut Frame) {
             stride,
         );
         let plus = Paragraph::new(if stride == 1 && area.width >= 3 {
-            "[+] New Project"
+            "[+] new project"
         } else {
-            "+ New Project"
+            "+ new project"
         })
         .centered()
         .style(style);

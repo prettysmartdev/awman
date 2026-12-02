@@ -503,7 +503,9 @@ unsupported-attachment error; named sessions are never relabeled Default.
   expanding it to show full project names and highlighting the active project.
   Project rows sit directly together. The active square is cyan, the selection
   is yellow, and neither uses a dot or a filled background. The `awman`
-  wordmark is muted grey. The expanded `+ New Project` row matches the
+  wordmark is muted grey. The expanded strip uses lowercase `default` and
+  `+ new project` labels; collapsed abbreviations remain uppercase.
+  The expanded `+ new project` row matches the
   project rows in width.
   Up/Down move the highlight
   through Default, the projects and a boxed `+` that is shown only during
