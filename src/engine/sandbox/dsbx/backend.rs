@@ -96,6 +96,10 @@ impl SandboxBackend for DSbxBackend {
         })
     }
 
+    fn kind(&self) -> crate::data::config::runtime::RuntimeKind {
+        crate::data::config::runtime::RuntimeKind::DockerSbxExperimental
+    }
+
     fn name(&self) -> &'static str {
         "docker-sbx-experimental"
     }

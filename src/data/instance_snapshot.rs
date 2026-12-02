@@ -2,9 +2,11 @@
 use crate::data::{
     acp_protocol::{PermissionRequest, SessionUpdate},
     annotations::Annotations,
+    config::RuntimeIsolation,
     dialog::DialogRequest,
     frontend_protocol::{FrontendKindWire, FrontendRole, TabKindWire, ViewScope},
     ids::*,
+    launch_metadata::{LaunchFacts, LaunchId, LaunchMetadata, LaunchSubject},
     message::MessageLevel,
     program_status::EffectiveStatus,
     session::{AgentHandle, InvocationStatus, SessionId, SessionState, SessionType},
@@ -284,11 +286,31 @@ pub struct AcpSlotWire {
     pub history: Vec<SessionUpdate>,
     pub pending_permission: Option<PermissionRequest>,
 }
+/// The lifecycle role, independent of whether a workflow group is visible.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SlotPlacement {
+    Sequential,
+    Step,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SlotSnapshot {
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::data::launch_metadata::known_or_default"
+    )]
+    pub placement: Option<SlotPlacement>,
     pub slot_id: SlotId,
+    /// The workflow step a parallel slot runs (its key); for a sequential
+    /// setup/teardown slot, its title. Written from `launch`; compatibility
+    /// output for older peers, which key and title slots by it.
     pub step_name: String,
+    /// Compatibility output derived from `launch`; never read for
+    /// presentation (use [`SlotSnapshot::launch_metadata`]).
     pub agent_display_name: String,
+    /// Compatibility output derived from `launch`.
     pub model: Option<String>,
     pub container_name: String,
     pub terminal_id: Option<TerminalId>,
@@ -299,9 +321,83 @@ pub struct SlotSnapshot {
     pub stuck: bool,
     pub countdown_kind: CountdownKind,
     pub yolo: Option<YoloState>,
+    /// Compatibility output derived from `launch` (older viewers require
+    /// it). Never read: `false` cannot tell Docker, Apple and builtin apart.
+    #[serde(default)]
     pub sandboxed: bool,
+    /// Compatibility output derived from `launch`.
     pub phase_step_title: Option<String>,
     pub dormant: bool,
+    /// What runs in the slot, as the launching command published it. Absent
+    /// from an older daemon; read through [`SlotSnapshot::launch_metadata`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launch: Option<LaunchMetadata>,
+}
+
+impl SlotSnapshot {
+    /// A newly opened slot for `launch`. The legacy identity fields are
+    /// derived here, in one place, for peers that predate `launch`.
+    pub fn for_launch(
+        slot_id: SlotId,
+        launch: LaunchMetadata,
+        terminal_id: Option<TerminalId>,
+        dormant: bool,
+    ) -> Self {
+        let facts = &launch.facts;
+        let phase_step_title = match &facts.subject {
+            LaunchSubject::Phase { title } => Some(title.clone()),
+            LaunchSubject::Unknown | LaunchSubject::Agent(_) => None,
+        };
+        let agent = facts.subject.agent();
+        Self {
+            placement: None,
+            slot_id,
+            step_name: phase_step_title
+                .clone()
+                .or_else(|| facts.step.clone())
+                .unwrap_or_default(),
+            agent_display_name: facts.subject.label().unwrap_or_default().to_string(),
+            model: agent.and_then(|agent| agent.model.clone()),
+            container_name: String::new(),
+            terminal_id,
+            acp: None,
+            started_at: Utc::now(),
+            stats: None,
+            program_status: None,
+            stuck: false,
+            countdown_kind: CountdownKind::default(),
+            yolo: None,
+            sandboxed: facts.isolation() == Some(RuntimeIsolation::Sandboxed),
+            phase_step_title,
+            dormant,
+            launch: Some(launch),
+        }
+    }
+
+    /// The slot's launch. From an older daemon that did not send one, only
+    /// this slot's own recorded name or phase title is used; the runtime and
+    /// transport stay unknown (the legacy `sandboxed` flag is not evidence
+    /// of a backend).
+    pub fn launch_metadata(&self) -> LaunchMetadata {
+        if let Some(launch) = &self.launch {
+            return launch.clone();
+        }
+        let subject = match &self.phase_step_title {
+            Some(title) => LaunchSubject::Phase {
+                title: title.clone(),
+            },
+            None => LaunchSubject::recorded_agent(&self.agent_display_name, self.model.clone()),
+        };
+        LaunchMetadata::new(
+            LaunchId(self.slot_id.0),
+            LaunchFacts {
+                subject,
+                step: (self.phase_step_title.is_none() && !self.step_name.is_empty())
+                    .then(|| self.step_name.clone()),
+                ..LaunchFacts::default()
+            },
+        )
+    }
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TabSnapshot {
@@ -572,6 +668,11 @@ pub enum InstanceDelta {
         tab_id: TabId,
         slot: SlotSnapshot,
     },
+    SlotLaunchDescribed {
+        tab_id: TabId,
+        slot_id: SlotId,
+        launch: crate::data::launch_metadata::LaunchMetadata,
+    },
     SlotContainerName {
         tab_id: TabId,
         slot_id: SlotId,
@@ -589,6 +690,11 @@ pub enum InstanceDelta {
             with = "optional_base64_bytes"
         )]
         final_screen: Option<Vec<u8>>,
+        /// The command retired this (sequential) window without replacing
+        /// it: a viewer removes its backbone instead of waiting for the next
+        /// launch to take the window over. Absent from older peers.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        retired: bool,
     },
     SlotStuck {
         tab_id: TabId,
@@ -693,6 +799,7 @@ impl InstanceDelta {
             | Self::Phase { tab_id, .. }
             | Self::Workflow { tab_id, .. }
             | Self::SlotLaunched { tab_id, .. }
+            | Self::SlotLaunchDescribed { tab_id, .. }
             | Self::SlotContainerName { tab_id, .. }
             | Self::SlotExited { tab_id, .. }
             | Self::SlotStuck { tab_id, .. }

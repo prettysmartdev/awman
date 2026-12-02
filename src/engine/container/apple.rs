@@ -454,6 +454,10 @@ impl ContainerBackend for AppleBackend {
         Ok(parse_apple_list_output(&stdout, Some(prefix)))
     }
 
+    fn kind(&self) -> crate::data::config::runtime::RuntimeKind {
+        crate::data::config::runtime::RuntimeKind::AppleContainers
+    }
+
     fn name(&self) -> &'static str {
         "apple-containers"
     }

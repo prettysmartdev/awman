@@ -16,17 +16,15 @@ use crate::data::terminal::HostOutputPolicy;
 use crate::data::terminal::{DetachReason, TerminalClientFrame, TerminalFrame};
 use crate::engine::remote::terminal_client::TerminalStream;
 
-/// The slot key and container label of an ordinary `awman attach`.
 const ATTACH_STEP: &str = "attach";
-const ATTACH_CONTAINER: &str = "attached terminal";
 
 /// One container slot bound to one terminal stream (WI 0105 B.6). The
 /// squad follower launches one per terminal it shows; ordinary attach uses
-/// one with the labels above.
+/// one with the target record’s facts.
 pub(crate) struct TerminalBridge {
     /// Slot key (`ContainerSlotEvent` `step_name`).
     pub step_name: String,
-    pub agent_label: String,
+    pub launch: crate::data::launch_metadata::LaunchFacts,
     pub container_label: String,
     /// Never takes control and never sends input or resizes.
     pub read_only: bool,
@@ -94,25 +92,29 @@ impl InstanceCommandFrontend {
         };
         let TerminalBridge {
             step_name,
-            agent_label,
+            launch,
             container_label,
             read_only,
             policy,
             cancel,
             keep_on_hangup,
         } = bridge;
+        let launch = crate::data::launch_metadata::LaunchMetadata::new(
+            crate::data::launch_metadata::LaunchId::new(),
+            launch.for_step(step_name.clone()),
+        );
+        let launch_id = launch.launch_id;
         if let Ok(mut events) = self.container.events.lock() {
             events.push_back(
                 crate::command::instance::feeds::ContainerSlotEvent::Launched {
-                    step_name: step_name.clone(),
-                    agent: agent_label,
-                    model: None,
+                    launch,
                     io: Some(io),
                 },
             );
             events.push_back(
                 crate::command::instance::feeds::ContainerSlotEvent::ContainerName {
                     step_name: step_name.clone(),
+                    launch_id,
                     container_name: container_label.clone(),
                 },
             );
@@ -127,6 +129,9 @@ impl InstanceCommandFrontend {
             use crate::data::message::{MessageLevel, UserMessage, UserMessageSink};
             let mut writable = !read_only;
             let mut feed = ReplayFeed::new();
+            let mut status = crate::command::terminals::TerminalStatusFeed::new();
+            let mut status_tick = tokio::time::interval(std::time::Duration::from_millis(100));
+            status_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             // The slot renders at the presenter's size: a snapshot captured at
             // another size is fitted to it instead of scrolling it.
             feed.set_viewer_size(cols, rows);
@@ -138,6 +143,15 @@ impl InstanceCommandFrontend {
             loop {
                 tokio::select! {
                     _ = cancel.cancelled() => break,
+                    _ = status_tick.tick() => {
+                        if let Some(status) = status.poll(std::time::Instant::now()) {
+                            if let Ok(mut events) = events.lock() {
+                                events.push_back(crate::command::instance::feeds::ContainerSlotEvent::Reported {
+                                    step_name: step_name.clone(), launch_id, status,
+                                });
+                            }
+                        }
+                    },
                     Some(bytes) = stdin_rx.recv() => {
                         if writable { let _ = stream.send(TerminalClientFrame::Input { bytes }).await; }
                     }
@@ -151,6 +165,7 @@ impl InstanceCommandFrontend {
                     _ = stdout_tx.drained(), if stdout_tx.over_budget() => {}
                     frame = stream.next(), if !stdout_tx.over_budget() => match frame {
                         Ok(Some(frame @ (TerminalFrame::History { .. } | TerminalFrame::Snapshot { .. } | TerminalFrame::Output { .. } | TerminalFrame::Lagged))) => {
+                            status.observe(&frame, std::time::Instant::now());
                             let mut safe = Vec::new();
                             let notice = match feed.apply(&frame, &mut filter, &mut safe) {
                                 ReplayEffect::FirstLag => Some(LAGGED_MESSAGE),
@@ -173,12 +188,16 @@ impl InstanceCommandFrontend {
                             }
                         }
                         Ok(Some(TerminalFrame::AutomationState { snapshot })) => {
+                            status.observe(&TerminalFrame::AutomationState { snapshot: snapshot.clone() }, std::time::Instant::now());
                             if snapshot.status_support == crate::data::automation::StatusSupport::BestEffort {
                                 let mut messages = messages.clone();
                                 messages.write_message(UserMessage { level: MessageLevel::Warning, text: "Best-effort automation status".into() });
                             }
                         }
-                        Ok(Some(TerminalFrame::Resize { .. } | TerminalFrame::TurnAccepted { .. } | TerminalFrame::TurnResult { .. } | TerminalFrame::ExecutionClosed { .. } | TerminalFrame::ExecutionReplaced { .. } | TerminalFrame::CredentialUpdateState { .. } | TerminalFrame::OperationError { .. })) => {}
+                        Ok(Some(frame @ TerminalFrame::ExecutionReplaced { .. })) => {
+                            status.observe(&frame, std::time::Instant::now());
+                        }
+                        Ok(Some(TerminalFrame::Resize { .. } | TerminalFrame::TurnAccepted { .. } | TerminalFrame::TurnResult { .. } | TerminalFrame::ExecutionClosed { .. } | TerminalFrame::CredentialUpdateState { .. } | TerminalFrame::OperationError { .. })) => {}
                     }
                 }
             }
@@ -196,7 +215,7 @@ impl InstanceCommandFrontend {
                 events.push_back(
                     crate::command::instance::feeds::ContainerSlotEvent::AttachedExited {
                         step_name,
-                        container_name: container_label,
+                        launch_id,
                     },
                 );
             }
@@ -240,12 +259,13 @@ impl AttachCommandFrontend for InstanceCommandFrontend {
         self.container.push(
             crate::command::instance::feeds::ContainerSlotEvent::Exited {
                 step_name: slot.step_name.clone(),
+                launch_id: None,
             },
         );
         let bridge = self.spawn_terminal_bridge(
             TerminalBridge {
                 step_name: slot.step_name,
-                agent_label: slot.agent,
+                launch: slot.launch,
                 container_label: slot.container,
                 read_only,
                 policy,
@@ -264,20 +284,19 @@ impl AttachCommandFrontend for InstanceCommandFrontend {
         self.container.push(
             crate::command::instance::feeds::ContainerSlotEvent::Exited {
                 step_name: step_name.to_owned(),
+                launch_id: None,
             },
         );
     }
 
     fn begin_attach(&mut self, _terminal_id: &TerminalId) -> CancellationToken {
         self.attach_hangup = CancellationToken::new();
+        // The submit-time slot never shows the target: every consumer (the
+        // local TUI and the relay) removes the window bound to it by launch.
         if let Ok(mut events) = self.container.events.lock() {
             events.clear();
-            events.push_back(
-                crate::command::instance::feeds::ContainerSlotEvent::Exited {
-                    step_name: String::new(),
-                },
-            );
         }
+        self.container.retire();
         self.command_cancel.clone()
     }
 
@@ -300,6 +319,7 @@ impl AttachCommandFrontend for InstanceCommandFrontend {
 
     fn bind_terminal(
         &mut self,
+        slot: AttachSlot,
         stream: TerminalStream,
         read_only: bool,
         policy: HostOutputPolicy,
@@ -310,9 +330,9 @@ impl AttachCommandFrontend for InstanceCommandFrontend {
         exit_code.store(0, std::sync::atomic::Ordering::Relaxed);
         let bridge = self.spawn_terminal_bridge(
             TerminalBridge {
-                step_name: ATTACH_STEP.to_string(),
-                agent_label: "attached agent".to_string(),
-                container_label: ATTACH_CONTAINER.to_string(),
+                step_name: slot.step_name,
+                launch: slot.launch,
+                container_label: slot.container,
                 read_only,
                 policy,
                 cancel: cancel.clone(),
@@ -338,6 +358,7 @@ impl AttachCommandFrontend for InstanceCommandFrontend {
             events.push_back(
                 crate::command::instance::feeds::ContainerSlotEvent::Exited {
                     step_name: ATTACH_STEP.to_string(),
+                    launch_id: None,
                 },
             );
         }

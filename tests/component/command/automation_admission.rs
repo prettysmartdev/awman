@@ -176,6 +176,7 @@ impl Rig {
             std::mem::forget(_input);
             let handle = hub.register(
                 TerminalRegistration {
+                    runtime: None,
                     automation: Some(owned.snapshot()),
                     owner: TerminalOwnerInfo {
                         owner: TerminalOwner::Command(command.clone()),

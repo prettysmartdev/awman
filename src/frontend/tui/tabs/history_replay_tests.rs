@@ -110,6 +110,7 @@ fn terminal_sized(ring_bytes: usize, cols: u16, rows: u16) -> (Arc<TerminalHub>,
     std::mem::forget(input);
     let handle = hub.register(
         TerminalRegistration {
+            runtime: None,
             automation: None,
             owner: TerminalOwnerInfo {
                 owner: TerminalOwner::Tab(TabId::new()),

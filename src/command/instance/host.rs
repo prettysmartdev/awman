@@ -289,6 +289,7 @@ struct FrontendRecord {
     /// Acknowledged the `projects` capability (WI 0045). Until then the
     /// frontend sees a Default-only instance.
     projects: bool,
+    launch_metadata: bool,
 }
 
 #[derive(Default)]
@@ -359,14 +360,45 @@ impl InstanceState {
     /// and reports the disconnect.
     fn broadcast(&self, frame: &EngineFrame, except: Option<&FrontendId>) {
         let hidden = self.hidden_from_legacy(frame);
+        let launch_metadata = matches!(
+            frame,
+            EngineFrame::Delta(InstanceDelta::SlotLaunchDescribed { .. })
+        );
+        // A reader without the description delta (the web client, an older
+        // native viewer) gets the described slot again as an upsert it has
+        // always understood, so its title and agent fields follow the launch.
+        let mut refresh: Option<Option<EngineFrame>> = None;
         for record in &self.frontends {
             if Some(&record.summary.frontend_id) == except || (hidden && !record.projects) {
+                continue;
+            }
+            if launch_metadata && !record.launch_metadata {
+                let refresh = refresh.get_or_insert_with(|| self.described_slot_refresh(frame));
+                if let (Some(refresh), Some(outbound)) = (refresh.as_ref(), &record.outbound) {
+                    let _ = outbound.try_send(refresh.clone());
+                }
                 continue;
             }
             if let Some(outbound) = &record.outbound {
                 let _ = outbound.try_send(frame.clone());
             }
         }
+    }
+
+    /// `SlotLaunched` carrying the relay's current snapshot of the slot a
+    /// `SlotLaunchDescribed` names; `None` once that slot is gone.
+    fn described_slot_refresh(&self, frame: &EngineFrame) -> Option<EngineFrame> {
+        let EngineFrame::Delta(InstanceDelta::SlotLaunchDescribed {
+            tab_id, slot_id, ..
+        }) = frame
+        else {
+            return None;
+        };
+        let slot = self.tab(tab_id)?.slot_snapshot(slot_id)?;
+        Some(EngineFrame::Delta(InstanceDelta::SlotLaunched {
+            tab_id: tab_id.clone(),
+            slot,
+        }))
     }
 
     /// Whether a frame must not reach a frontend without project support:
@@ -1281,6 +1313,7 @@ impl EngineInstanceHost {
                 record.summary.reconnecting = false;
                 record.outbound = Some(outbound.clone());
                 record.term_size = hello.term_size;
+                record.launch_metadata = false;
             }
             None => {
                 state.broadcast(
@@ -1292,6 +1325,7 @@ impl EngineInstanceHost {
                     outbound: Some(outbound.clone()),
                     term_size: hello.term_size,
                     projects: false,
+                    launch_metadata: false,
                 });
             }
         }
@@ -2699,17 +2733,28 @@ impl FrontendSession {
                 if let Some(hosted) = host.find(id) {
                     let mut state = hosted.state();
                     let already = state.frontend_supports_projects(me);
+                    let already_launch = state.frontend(me).is_some_and(|r| r.launch_metadata);
+                    let wants_launch = capabilities
+                        .iter()
+                        .any(|c| c == crate::data::frontend_protocol::LAUNCH_METADATA_CAPABILITY);
                     if let Some(record) = state
                         .frontends
                         .iter_mut()
                         .find(|f| &f.summary.frontend_id == me)
                     {
                         record.projects = wants;
+                        record.launch_metadata = wants_launch;
                     }
-                    if wants && !already {
-                        // Replace the Default-only view wholesale: a full
-                        // snapshot (named tabs, their dialogs, projection).
-                        match chunk_snapshot(&EngineInstanceHost::snapshot_of(&hosted, &state)) {
+                    if (wants && !already) || (wants_launch && !already_launch) {
+                        // Catch up facts published between the initial snapshot
+                        // and capability acknowledgement. Preserve project visibility.
+                        let snapshot = EngineInstanceHost::snapshot_of(&hosted, &state);
+                        let snapshot = if wants {
+                            snapshot
+                        } else {
+                            EngineInstanceHost::legacy_snapshot(snapshot)
+                        };
+                        match chunk_snapshot(&snapshot) {
                             Ok(frames) => {
                                 for frame in frames {
                                     state.send_to(me, frame);
@@ -3166,7 +3211,9 @@ mod workflow_dialog_contracts {
         let (dialog_response_tx, response_rx) = std::sync::mpsc::channel();
         relay.bind(super::super::SubmittedCommand {
             display: crate::command::dispatch::LaunchDisplay::unknown(),
-            sandboxed: false,
+            launch: crate::data::launch_metadata::LaunchMetadata::unknown(
+                feeds.container.launch_id(),
+            ),
             feeds: TabFeeds {
                 command_result_rx,
                 dialog_request_rx,
@@ -3232,5 +3279,160 @@ mod workflow_dialog_contracts {
         .unwrap();
         assert_eq!(response_rx.try_recv().unwrap(), DialogResponse::Char('W'));
         assert!(!feeds.signals.take_report_dialog_dismiss());
+    }
+    #[test]
+    fn launch_description_deltas_require_explicit_capability_acknowledgement() {
+        use crate::data::instance_snapshot::SlotId;
+        use crate::data::launch_metadata::{LaunchId, LaunchMetadata};
+        let host = EngineInstanceHost::new(HostParts {
+            hub: Arc::new(TerminalHub::new(Default::default())),
+            catalogue: CommandCatalogue::get(),
+            registry: IntegrationRegistry::compiled_in(),
+            opener: StartupOpener::new(Arc::new(super::super::frontend::PlainPresentation)),
+            executor: None,
+            build: "test".into(),
+        });
+        let id = host.create_instance(Default::default()).unwrap();
+        let hosted = host.find(&id).unwrap();
+        let mut state = hosted.state();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        state.frontends.push(FrontendRecord {
+            summary: FrontendSummary {
+                frontend_id: FrontendId::new(),
+                kind: FrontendKindWire::Tui,
+                role: FrontendRole::Primary,
+                annotations: Default::default(),
+                connected_at: Utc::now(),
+                view: None,
+                reconnecting: false,
+            },
+            outbound: Some(tx),
+            term_size: TermSize { cols: 80, rows: 24 },
+            projects: false,
+            launch_metadata: false,
+        });
+        let frame = EngineFrame::Delta(InstanceDelta::SlotLaunchDescribed {
+            tab_id: TabId::new(),
+            slot_id: SlotId(uuid::Uuid::new_v4()),
+            launch: LaunchMetadata::unknown(LaunchId::new()),
+        });
+        state.broadcast(&frame, None);
+        assert!(
+            rx.try_recv().is_err(),
+            "legacy readers cannot decode this delta variant"
+        );
+        state.frontends[0].launch_metadata = true;
+        state.broadcast(&frame, None);
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            EngineFrame::Delta(InstanceDelta::SlotLaunchDescribed { .. })
+        ));
+    }
+
+    /// WI 0113 F4: a description published after a viewer connected reaches
+    /// a reader without the description delta (the web client, an older
+    /// native viewer) as an upsert of the described slot it already decodes.
+    #[test]
+    fn a_late_description_refreshes_readers_without_the_capability() {
+        use crate::data::launch_metadata::{LaunchFacts, LaunchMetadata};
+        use crate::data::session::AgentName;
+        let sandbox = TestSandbox::for_test(TestCase::component(
+            "command::instance::host::workflow_dialog_contracts::a_late_description_refreshes_readers_without_the_capability",
+        ));
+        let host = EngineInstanceHost::new(HostParts {
+            hub: Arc::new(TerminalHub::new(Default::default())),
+            catalogue: CommandCatalogue::get(),
+            registry: IntegrationRegistry::compiled_in(),
+            opener: StartupOpener::new(Arc::new(super::super::frontend::PlainPresentation)),
+            executor: None,
+            build: "test".into(),
+        });
+        let id = host.create_instance(Default::default()).unwrap();
+        let hosted = host.find(&id).unwrap();
+        let session = Session::open_at_directory_root(sandbox.work(), Default::default()).unwrap();
+        let feeds = TabCommandFeeds::new();
+        let mut relay = TabRelay::new(
+            TabId::new(),
+            &session,
+            TabKindWire::Normal,
+            feeds.clone(),
+            None,
+            (80, 24),
+        );
+        let (_result_tx, command_result_rx) = std::sync::mpsc::channel();
+        let (_request_tx, dialog_request_rx) = std::sync::mpsc::channel();
+        let (dialog_response_tx, _response_rx) = std::sync::mpsc::channel();
+        let bound = feeds.container.launch_id();
+        relay.bind(super::super::SubmittedCommand {
+            display: crate::command::dispatch::LaunchDisplay::unknown(),
+            launch: LaunchMetadata::unknown(bound),
+            feeds: TabFeeds {
+                command_result_rx,
+                dialog_request_rx,
+                dialog_response_tx,
+            },
+            slot_io: ContainerSlotIo {
+                stdout_rx: tokio::sync::mpsc::unbounded_channel().1.into(),
+                stdin_tx: tokio::sync::mpsc::unbounded_channel().0,
+                resize_tx: tokio::sync::mpsc::unbounded_channel().0,
+            },
+        });
+        let mut state = hosted.state();
+        state.tabs.push(relay);
+        // Both viewers are connected before the command resolves its leader.
+        let mut viewer = |launch_metadata: bool| {
+            let (tx, rx) = tokio::sync::mpsc::channel(8);
+            state.frontends.push(FrontendRecord {
+                summary: FrontendSummary {
+                    frontend_id: FrontendId::new(),
+                    kind: FrontendKindWire::Web,
+                    role: FrontendRole::Secondary,
+                    annotations: Default::default(),
+                    connected_at: Utc::now(),
+                    view: None,
+                    reconnecting: false,
+                },
+                outbound: Some(tx),
+                term_size: TermSize { cols: 80, rows: 24 },
+                projects: false,
+                launch_metadata,
+            });
+            rx
+        };
+        let mut web = viewer(false);
+        let mut native = viewer(true);
+        let described = LaunchMetadata::new(
+            bound,
+            LaunchFacts::agent(AgentName::new("codex").unwrap(), Some("gpt-5".into()))
+                .for_step("leader"),
+        );
+        feeds.container.describe(described.clone());
+        let events = state.tabs[0].pump(None);
+        host.apply_events(&hosted, &mut state, events, &mut Outbox::default());
+
+        let mut refreshed = None;
+        while let Ok(frame) = web.try_recv() {
+            assert!(!matches!(
+                frame,
+                EngineFrame::Delta(InstanceDelta::SlotLaunchDescribed { .. })
+            ));
+            if let EngineFrame::Delta(InstanceDelta::SlotLaunched { slot, .. }) = frame {
+                refreshed = Some(slot);
+            }
+        }
+        let slot = refreshed.expect("the described slot is sent again as an upsert");
+        assert_eq!(slot.slot_id.0, bound.0, "the same window, not a new one");
+        assert_eq!(slot.agent_display_name, "codex");
+        assert_eq!(slot.model.as_deref(), Some("gpt-5"));
+        assert_eq!(slot.launch_metadata(), described);
+        let mut saw_delta = false;
+        while let Ok(frame) = native.try_recv() {
+            saw_delta |= matches!(
+                frame,
+                EngineFrame::Delta(InstanceDelta::SlotLaunchDescribed { ref launch, .. })
+                    if launch == &described
+            );
+        }
+        assert!(saw_delta, "a capable viewer gets the description delta");
     }
 }

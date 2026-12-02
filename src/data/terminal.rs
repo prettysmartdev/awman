@@ -138,6 +138,20 @@ pub struct TerminalRecord {
     pub agent: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    /// The backend the terminal's agent runs in, when its producer knew.
+    /// Absent from an older daemon, and unrecognised kinds, read as unknown:
+    /// a viewer never substitutes its own runtime.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::data::launch_metadata::known_or_default"
+    )]
+    pub runtime: Option<crate::data::config::runtime::RuntimeKind>,
+    /// Everything the registering launch published (subject, runtime,
+    /// transport, step), when it published it. `agent`/`model`/`runtime`
+    /// remain for older readers; an older daemon's record lacks this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launch: Option<crate::data::launch_metadata::LaunchFacts>,
     pub attempt: u32,
     pub cols: u16,
     pub rows: u16,
@@ -146,6 +160,34 @@ pub struct TerminalRecord {
     pub exit_code: Option<i32>,
     pub created_at: DateTime<Utc>,
     pub allow_remote_input: bool,
+}
+
+impl TerminalRecord {
+    /// What this terminal's record says about the launch running in it: the
+    /// recorded agent (unknown when the record holds no agent name), its
+    /// model, the recorded runtime and the workflow step. A viewer attaching
+    /// to the terminal uses these, never its own configuration.
+    pub fn launch_facts(&self) -> crate::data::launch_metadata::LaunchFacts {
+        let step = || {
+            self.source
+                .as_ref()
+                .and_then(|source| source.step_name.clone())
+        };
+        if let Some(launch) = &self.launch {
+            let mut facts = launch.clone();
+            facts.step = facts.step.or_else(step);
+            return facts;
+        }
+        crate::data::launch_metadata::LaunchFacts {
+            subject: crate::data::launch_metadata::LaunchSubject::recorded_agent(
+                &self.agent,
+                self.model.clone(),
+            ),
+            runtime: self.runtime,
+            transport: None,
+            step: step(),
+        }
+    }
 }
 
 /// The screen as ANSI that redraws it, plus its size.

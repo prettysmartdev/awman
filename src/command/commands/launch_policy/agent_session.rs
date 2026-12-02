@@ -132,6 +132,16 @@ pub async fn run_agent_session(
         .require_container_runtime()
         .map_err(CommandError::from)
         .map_err(AgentSessionError::Launch)?;
+    // Every authoring/helper agent (new/edit workflow, skill, agent, spec)
+    // launches here: publish it as resolved, on the runtime it is built on.
+    frontend.report_launch(
+        crate::data::launch_metadata::LaunchFacts::agent(
+            request.agent.clone(),
+            request.run_opts.model.clone(),
+        )
+        .on_runtime(engines.runtime.runtime_kind())
+        .via(request.run_opts.launch_mode),
+    );
     let instance =
         build_instance(engines, session, &request, frontend).map_err(AgentSessionError::Launch)?;
     frontend.write_message(UserMessage {

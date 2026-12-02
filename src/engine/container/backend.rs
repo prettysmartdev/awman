@@ -58,6 +58,9 @@ pub(super) trait ContainerBackend: Send + Sync {
     ) -> Result<Vec<super::runtime::ImageMetadata>, EngineError>;
     // ─── Identity ───────────────────────────────────────────────────────────
 
+    /// Which backend this is. Its engine name is [`Self::name`].
+    fn kind(&self) -> crate::data::config::runtime::RuntimeKind;
+
     /// Static name used by `ContainerRuntime::runtime_name`.
     fn name(&self) -> &'static str;
 

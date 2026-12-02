@@ -124,6 +124,10 @@ impl AgentRuntimeEngine for SandboxRuntime {
         self.backend.name()
     }
 
+    fn runtime_kind(&self) -> Option<crate::data::config::runtime::RuntimeKind> {
+        Some(self.backend.kind())
+    }
+
     fn display_name(&self) -> &'static str {
         match self.backend.name() {
             "docker-sbx-experimental" => "Docker Sandboxes (experimental)",

@@ -643,6 +643,7 @@ fn ordinary_profile_terminal_requires_a_real_input_grant() {
             let (stdin, _input) = awman::engine::terminal_hub::input_channel();
             let handle = hub.register(
                 TerminalRegistration {
+                    runtime: None,
                     automation: None,
                     owner: TerminalOwnerInfo {
                         owner: TerminalOwner::Command(e.command_id.clone()),

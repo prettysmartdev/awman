@@ -82,6 +82,7 @@ use crate::data::instance_snapshot::{
     ExecutionPhase, InstanceDelta, InstanceSnapshot, SlotId, SlotSnapshot, SquadHealthWire,
     TabSnapshot,
 };
+use crate::data::launch_metadata::LaunchMetadata;
 use crate::data::message::MessageLevel;
 use crate::data::program_status::EffectiveStatus;
 use crate::data::session::{
@@ -536,7 +537,7 @@ struct PendingSubmit {
 
 struct SubmitAck {
     display: LaunchDisplay,
-    sandboxed: bool,
+    launch: LaunchMetadata,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -547,6 +548,7 @@ enum SlotKind {
 
 struct RemoteSlot {
     kind: SlotKind,
+    launch: LaunchMetadata,
     container_name: String,
     output: Arc<Mutex<SlotOutput>>,
     yolo_flag: Option<SharedYoloCancelFlag>,
@@ -993,7 +995,7 @@ impl InstanceBackend for RemoteInstanceBackend {
         let ack = self.wait(rx, "submit")?;
         Ok(SubmittedCommand {
             display: ack.display,
-            sandboxed: ack.sandboxed,
+            launch: ack.launch,
             feeds,
             slot_io,
         })
@@ -1020,6 +1022,7 @@ impl InstanceBackend for RemoteInstanceBackend {
 
     fn ui_request(&self, request: UiRequest) -> UiTicket {
         let ticket = UiTicket(self.shared.next_ticket.fetch_add(1, Ordering::Relaxed));
+        let request = wire_ui_request(&self.shared.lock(), request);
         if self.shared.lock().fatal.is_some() {
             self.shared.lock().events.push_back(BackendEvent::UiAck {
                 ticket,
@@ -1408,18 +1411,23 @@ async fn handshake(
                 ..
             } => {
                 frontend_id = Some(id);
-                if capabilities
+                let supported: Vec<String> = capabilities
+                    .into_iter()
+                    .filter(|c| {
+                        crate::data::frontend_protocol::ENGINE_FRONTEND_CAPABILITIES
+                            .contains(&c.as_str())
+                    })
+                    .collect();
+                let has_projects = supported
                     .iter()
-                    .any(|c| c == crate::data::frontend_protocol::PROJECTS_CAPABILITY)
-                {
+                    .any(|c| c == crate::data::frontend_protocol::PROJECTS_CAPABILITY);
+                if !supported.is_empty() {
                     sender
                         .send(&FrontendFrame::Capabilities {
-                            capabilities: vec![
-                                crate::data::frontend_protocol::PROJECTS_CAPABILITY.into()
-                            ],
+                            capabilities: supported,
                         })
                         .await?;
-                    projects = true;
+                    projects = has_projects;
                     skip_snapshot = true;
                 }
             }
@@ -2126,6 +2134,7 @@ fn delta_tab(delta: &InstanceDelta) -> Option<&TabId> {
         | InstanceDelta::Phase { tab_id, .. }
         | InstanceDelta::Workflow { tab_id, .. }
         | InstanceDelta::SlotLaunched { tab_id, .. }
+        | InstanceDelta::SlotLaunchDescribed { tab_id, .. }
         | InstanceDelta::SlotContainerName { tab_id, .. }
         | InstanceDelta::SlotExited { tab_id, .. }
         | InstanceDelta::SlotStuck { tab_id, .. }
@@ -2185,10 +2194,9 @@ fn apply_tab_delta(address: &Path, tab: &mut RemoteTab, delta: InstanceDelta) {
                 if let Some(pending) = tab.pending.take() {
                     let ack = SubmitAck {
                         display: LaunchDisplay {
-                            agent_display_name: slot.agent_display_name.clone(),
                             unattended: tab.yolo_mode,
                         },
-                        sandboxed: slot.sandboxed,
+                        launch: slot.launch_metadata(),
                     };
                     tab.run = Some(pending.run);
                     tab.status_lines = 0;
@@ -2199,6 +2207,27 @@ fn apply_tab_delta(address: &Path, tab: &mut RemoteTab, delta: InstanceDelta) {
             let in_group = tab.in_group;
             if let Some(run) = tab.run.as_mut() {
                 launch_slot(address, run, &slot, in_group);
+            }
+        }
+        InstanceDelta::SlotLaunchDescribed {
+            slot_id, launch, ..
+        } => {
+            let Some(run) = tab.run.as_mut() else {
+                return;
+            };
+            let Some(slot) = run.slots.get_mut(&slot_id) else {
+                return;
+            };
+            if slot.launch.launch_id != launch.launch_id {
+                return;
+            }
+            slot.launch = launch.clone();
+            match &slot.kind {
+                SlotKind::Sequential => run.feeds.container.describe(launch),
+                SlotKind::Step(_) => run
+                    .feeds
+                    .container
+                    .push(ContainerSlotEvent::LaunchDescribed { launch }),
             }
         }
         InstanceDelta::SlotContainerName {
@@ -2214,6 +2243,7 @@ fn apply_tab_delta(address: &Path, tab: &mut RemoteTab, delta: InstanceDelta) {
                 SlotKind::Step(step_name) => {
                     run.feeds.container.push(ContainerSlotEvent::ContainerName {
                         step_name,
+                        launch_id: run.slots[&slot_id].launch.launch_id,
                         container_name,
                     })
                 }
@@ -2223,6 +2253,7 @@ fn apply_tab_delta(address: &Path, tab: &mut RemoteTab, delta: InstanceDelta) {
             slot_id,
             exit_code,
             final_screen,
+            retired,
             ..
         } => {
             let Some(run) = tab.run.as_mut() else {
@@ -2249,31 +2280,44 @@ fn apply_tab_delta(address: &Path, tab: &mut RemoteTab, delta: InstanceDelta) {
                 // An exit without a code is the engine replacing or ending
                 // the slot, which the presenter does itself.
                 SlotKind::Sequential => {
-                    if let Some(code) = exit_code {
+                    let current = slot.launch.launch_id == run.feeds.container.launch_id();
+                    if let Some(code) = exit_code.filter(|_| current) {
                         run.feeds.container.exited(code);
+                    } else if retired && current {
+                        // Retired without a successor: the presenter removes
+                        // the window, exactly as for a local command.
+                        run.feeds.container.retire();
                     }
                 }
-                SlotKind::Step(step_name) => run
-                    .feeds
-                    .container
-                    .push(ContainerSlotEvent::Exited { step_name }),
+                SlotKind::Step(step_name) => run.feeds.container.push(ContainerSlotEvent::Exited {
+                    step_name,
+                    launch_id: Some(slot.launch.launch_id),
+                }),
             }
         }
         InstanceDelta::SlotStuck { slot_id, stuck, .. } => with_slot(tab, &slot_id, |run, kind| {
             if let SlotKind::Step(step_name) = kind {
                 run.feeds.container.push(if stuck {
-                    ContainerSlotEvent::Stuck { step_name }
+                    ContainerSlotEvent::Stuck {
+                        step_name,
+                        launch_id: run.slots[&slot_id].launch.launch_id,
+                    }
                 } else {
-                    ContainerSlotEvent::Unstuck { step_name }
+                    ContainerSlotEvent::Unstuck {
+                        step_name,
+                        launch_id: run.slots[&slot_id].launch.launch_id,
+                    }
                 });
             }
         }),
         InstanceDelta::SlotCountdownKind { slot_id, kind, .. } => {
             with_slot(tab, &slot_id, |run, slot_kind| {
                 if let SlotKind::Step(step_name) = slot_kind {
-                    run.feeds
-                        .container
-                        .push(ContainerSlotEvent::CountdownKind { step_name, kind });
+                    run.feeds.container.push(ContainerSlotEvent::CountdownKind {
+                        step_name,
+                        launch_id: run.slots[&slot_id].launch.launch_id,
+                        kind,
+                    });
                 }
             })
         }
@@ -2294,19 +2338,22 @@ fn apply_tab_delta(address: &Path, tab: &mut RemoteTab, delta: InstanceDelta) {
                         slot.yolo_flag = Some(flag.clone());
                         run.feeds.container.push(ContainerSlotEvent::YoloStarted {
                             step_name: step_name.clone(),
+                            launch_id: run.slots[&slot_id].launch.launch_id,
                             cancel_flag: flag,
                         });
                     }
                     run.feeds.container.push(ContainerSlotEvent::YoloTick {
                         step_name,
+                        launch_id: run.slots[&slot_id].launch.launch_id,
                         remaining_secs: yolo.remaining_secs,
                     });
                 }
                 None => {
                     slot.yolo_flag = None;
-                    run.feeds
-                        .container
-                        .push(ContainerSlotEvent::YoloFinished { step_name });
+                    run.feeds.container.push(ContainerSlotEvent::YoloFinished {
+                        step_name,
+                        launch_id: run.slots[&slot_id].launch.launch_id,
+                    });
                 }
             }
         }
@@ -2415,14 +2462,19 @@ fn apply_tab_delta(address: &Path, tab: &mut RemoteTab, delta: InstanceDelta) {
 fn report_program_status(tab: &mut RemoteTab, slot_id: &SlotId, status: Option<EffectiveStatus>) {
     with_slot(tab, slot_id, |run, kind| match kind {
         SlotKind::Sequential => {
+            if run.slots[slot_id].launch.launch_id != run.feeds.container.launch_id() {
+                return;
+            }
             if let Some(sender) = run.stuck.as_ref() {
                 let _ = sender.send(StuckEvent::Reported(status));
             }
         }
         SlotKind::Step(step_name) => {
-            run.feeds
-                .container
-                .push(ContainerSlotEvent::Reported { step_name, status });
+            run.feeds.container.push(ContainerSlotEvent::Reported {
+                step_name,
+                launch_id: run.slots[slot_id].launch.launch_id,
+                status,
+            });
         }
     });
 }
@@ -2454,6 +2506,11 @@ fn restore_presentation(address: &Path, tab: &mut RemoteTab, snapshot: &TabSnaps
         },
     ];
     for slot in &snapshot.slots {
+        deltas.push(InstanceDelta::SlotLaunchDescribed {
+            tab_id: tab_id.clone(),
+            slot_id: slot.slot_id,
+            launch: slot.launch_metadata(),
+        });
         deltas.push(InstanceDelta::SlotStuck {
             tab_id: tab_id.clone(),
             slot_id: slot.slot_id,
@@ -2476,6 +2533,39 @@ fn restore_presentation(address: &Path, tab: &mut RemoteTab, snapshot: &TabSnaps
     }
     for slot in &snapshot.slots {
         report_program_status(tab, &slot.slot_id, slot.program_status.clone());
+    }
+}
+
+/// The presenter names a window by the launch it shows; the engine names it
+/// by its wire slot id, which differs for every step window. Translate a
+/// window request's slot through this run's slot map before it is sent.
+/// A launch no live slot shows is sent unchanged (the host then finds no
+/// such window and leaves it unclaimed).
+fn wire_ui_request(state: &State, request: UiRequest) -> UiRequest {
+    let UiRequest::SetContainerWindow {
+        tab_id,
+        slot_id,
+        state: window,
+    } = request
+    else {
+        return request;
+    };
+    let wire = state
+        .tabs
+        .iter()
+        .find(|tab| tab.tab_id == tab_id)
+        .and_then(|tab| tab.run.as_ref())
+        .and_then(|run| {
+            run.slots
+                .iter()
+                .find(|(_, slot)| slot.launch.launch_id.0 == slot_id.0)
+                .map(|(wire, _)| *wire)
+        })
+        .unwrap_or(slot_id);
+    UiRequest::SetContainerWindow {
+        tab_id,
+        slot_id: wire,
+        state: window,
     }
 }
 
@@ -2510,19 +2600,27 @@ fn launch_slot(address: &Path, run: &mut RemoteRun, slot: &SlotSnapshot, in_grou
     if run.slots.contains_key(&slot.slot_id) {
         return;
     }
-    let kind = if in_group && !slot.dormant {
-        SlotKind::Step(slot.step_name.clone())
+    let launch = slot.launch_metadata();
+    let is_step = match slot.placement {
+        Some(crate::data::instance_snapshot::SlotPlacement::Step) => true,
+        Some(crate::data::instance_snapshot::SlotPlacement::Sequential) => false,
+        None => in_group && !slot.dormant, // Legacy peers lack the lifecycle role.
+    };
+    let kind = if is_step {
+        SlotKind::Step(launch.facts.step.clone().unwrap_or_default())
     } else {
         SlotKind::Sequential
     };
     let pipes = match &kind {
         SlotKind::Sequential => {
             let pipes = match run.first_slot.take() {
-                Some(pipes) => pipes,
+                Some(pipes) => {
+                    run.feeds.container.bind_launch(launch.clone());
+                    pipes
+                }
                 None => {
                     let (io, pipes) = slot_channels();
-                    let title = (!slot.step_name.is_empty()).then(|| slot.step_name.clone());
-                    run.feeds.container.launch(title, io);
+                    run.feeds.container.launch(launch.clone(), io);
                     pipes
                 }
             };
@@ -2541,10 +2639,9 @@ fn launch_slot(address: &Path, run: &mut RemoteRun, slot: &SlotSnapshot, in_grou
         }
         SlotKind::Step(step_name) => {
             let (io, pipes) = slot_channels();
+            debug_assert_eq!(launch.facts.step.as_ref(), Some(step_name));
             run.feeds.container.push(ContainerSlotEvent::Launched {
-                step_name: step_name.clone(),
-                agent: slot.agent_display_name.clone(),
-                model: slot.model.clone(),
+                launch: launch.clone(),
                 io: Some(io),
             });
             pipes
@@ -2556,6 +2653,7 @@ fn launch_slot(address: &Path, run: &mut RemoteRun, slot: &SlotSnapshot, in_grou
             SlotKind::Step(step_name) => {
                 run.feeds.container.push(ContainerSlotEvent::ContainerName {
                     step_name: step_name.clone(),
+                    launch_id: slot.launch_metadata().launch_id,
                     container_name: slot.container_name.clone(),
                 })
             }
@@ -2581,6 +2679,7 @@ fn launch_slot(address: &Path, run: &mut RemoteRun, slot: &SlotSnapshot, in_grou
         slot.slot_id,
         RemoteSlot {
             kind,
+            launch,
             container_name: slot.container_name.clone(),
             output,
             yolo_flag: None,
@@ -2866,8 +2965,33 @@ fn register_tab(
             // A run adopted from a snapshot may have been a Squad viewer; its
             // origin is unknown here, so it keeps the reattach barrier.
             run.squad_viewer = true;
-            // The backbone (first) slot is the bound one, dormant or not.
-            launch_slot(&shared.address, &mut run, first, false);
+            // The bound slot is the snapshot's sequential backbone, dormant
+            // or not. A legacy snapshot without placements binds its first
+            // slot, as before.
+            let backbone = snapshot.slots.iter().find(|slot| match slot.placement {
+                Some(crate::data::instance_snapshot::SlotPlacement::Sequential) => true,
+                Some(crate::data::instance_snapshot::SlotPlacement::Step) => false,
+                None => std::ptr::eq(*slot, first),
+            });
+            let launch = match backbone {
+                Some(backbone) => {
+                    launch_slot(&shared.address, &mut run, backbone, false);
+                    backbone.launch_metadata()
+                }
+                None => {
+                    // Only step windows are live (the sequential slot before
+                    // the group already exited). The provisional bound slot
+                    // has nothing to show: retire it and drop its pipes, so
+                    // a later sequential launch opens its own window.
+                    let launch = crate::data::launch_metadata::LaunchMetadata::unknown(
+                        crate::data::launch_metadata::LaunchId::new(),
+                    );
+                    run.first_slot = None;
+                    run.feeds.container.bind_launch(launch.clone());
+                    run.feeds.container.retire();
+                    launch
+                }
+            };
             if tab.in_group {
                 run.feeds.container.push(ContainerSlotEvent::GroupStarted);
             }
@@ -2875,14 +2999,12 @@ fn register_tab(
                 launch_slot(&shared.address, &mut run, slot, tab.in_group);
             }
             let display = LaunchDisplay {
-                agent_display_name: first.agent_display_name.clone(),
                 unattended: snapshot.yolo_mode,
             };
-            let sandboxed = first.sandboxed;
             tab.run = Some(run);
             StartupRun::Started(SubmittedCommand {
                 display,
-                sandboxed,
+                launch,
                 feeds: tab_feeds,
                 slot_io,
             })
@@ -3043,10 +3165,9 @@ fn catch_up(address: &Path, tab: &mut RemoteTab, snapshot: &TabSnapshot) {
         tab.in_group = false;
         let _ = pending.reply.send(Ok(SubmitAck {
             display: LaunchDisplay {
-                agent_display_name: first.agent_display_name.clone(),
                 unattended: snapshot.yolo_mode,
             },
-            sandboxed: first.sandboxed,
+            launch: first.launch_metadata(),
         }));
     } else if tab.pending.as_ref().is_some_and(|pending| {
         snapshot.execution_phase.command_name() == pending.expected_command
@@ -3107,9 +3228,10 @@ fn catch_up_run(address: &Path, tab: &mut RemoteTab, snapshot: &TabSnapshot) {
                 token.cancel();
             }
             if let SlotKind::Step(step_name) = slot.kind {
-                run.feeds
-                    .container
-                    .push(ContainerSlotEvent::Exited { step_name });
+                run.feeds.container.push(ContainerSlotEvent::Exited {
+                    step_name,
+                    launch_id: Some(slot.launch.launch_id),
+                });
             }
         }
     }
@@ -3132,6 +3254,7 @@ fn catch_up_run(address: &Path, tab: &mut RemoteTab, snapshot: &TabSnapshot) {
                     SlotKind::Step(step_name) => {
                         run.feeds.container.push(ContainerSlotEvent::ContainerName {
                             step_name: step_name.clone(),
+                            launch_id: slot.launch_metadata().launch_id,
                             container_name: slot.container_name.clone(),
                         })
                     }

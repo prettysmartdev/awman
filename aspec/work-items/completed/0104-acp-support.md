@@ -3,6 +3,11 @@
 Title: ACP support
 Issue: issuelink
 
+> **Superseded in part (WI 0113):** the fixed purple ACP window, tab and
+> execution-window colour (`ACP_BORDER_COLOR`) described below no longer exists.
+> ACP is an `[ACP]` title indicator; see "TUI live container windows" in
+> `aspec/uxui/cli.md`.
+
 ## Summary:
 - Allow any configured agent to be launched over **ACP (Agent Client Protocol)** instead of raw container stdio, with awman rendering a custom, portable, built-in UX to drive the agent's session (messages, tool calls, plans, diffs, permission prompts) rather than displaying the agent's raw terminal output.
 

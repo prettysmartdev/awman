@@ -587,17 +587,12 @@ impl App {
         // the parser starts at the computed overlay size so agents never lay
         // out against an 80x24 default.
         let display = submitted.display;
-        tab.start_container(
-            display.agent_display_name.clone(),
-            String::new(),
-            size.0,
-            size.1,
-        );
+        // The slot shows the submitted launch exactly as Layer 2 handed it
+        // over: usually unknown until the command describes it, never a
+        // previewed agent or the viewer's runtime.
+        tab.start_container(submitted.launch, String::new(), size.0, size.1);
         if let Some(slot) = tab.focused_slot_mut() {
             slot.bind_io(submitted.slot_io);
-            if let Some(info) = slot.container_info.as_mut() {
-                info.sandboxed = submitted.sandboxed;
-            }
         }
         tab.suppress_container_auto_open = false;
         tab.yolo_mode = display.unattended;
@@ -856,7 +851,7 @@ impl App {
             let info = tab
                 .container_slots
                 .iter_mut()
-                .find(|s| s.launch_id.to_string() == sample.step_name)
+                .find(|s| s.launch_id().to_string() == sample.step_name)
                 .and_then(|s| s.container_info.as_mut());
             if let Some(info) = info {
                 info.record_stats(sample.stats);
@@ -1304,30 +1299,24 @@ impl App {
 /// Every slot whose container name is known is polled — during a parallel
 /// group that means all N containers, not just the focused one.
 ///
-/// The "first running container" fallback covers the brief window before a
-/// plain `chat`/`exec` container reports its name. It is deliberately limited
-/// to a lone slot outside a parallel group: with several containers live,
-/// "the first running container" is an arbitrary sibling. Samples update only
-/// stats; lifecycle events own the container identity. A group slot with
-/// no name yet simply waits for its `ContainerSlotEvent::ContainerName`.
+/// A slot whose launch has not published its container name yet is not
+/// polled: it waits for `SequentialRunning`/`ContainerName`, exactly as the
+/// daemon relay does. No other running container stands in for it (another
+/// tab's, or the previous launch's). Samples update only stats; lifecycle
+/// events own the container identity.
 pub(crate) fn stats_poll_targets(tab: &Tab) -> Vec<(String, StatsTarget)> {
-    let in_parallel_group = !tab.dormant_slots.is_empty();
-    let sole_slot = tab.container_slots.len() == 1 && !in_parallel_group;
-    let mut targets = Vec::with_capacity(tab.container_slots.len());
-    for slot in &tab.container_slots {
-        let Some(info) = slot.container_info.as_ref() else {
-            continue;
-        };
-        if !info.container_name.is_empty() {
-            targets.push((
-                slot.launch_id.to_string(),
-                StatsTarget::Named(info.container_name.clone()),
-            ));
-        } else if sole_slot {
-            targets.push((slot.launch_id.to_string(), StatsTarget::FirstRunning));
-        }
-    }
-    targets
+    tab.container_slots
+        .iter()
+        .filter_map(|slot| {
+            let info = slot.container_info.as_ref()?;
+            (!info.container_name.is_empty()).then(|| {
+                (
+                    slot.launch_id().to_string(),
+                    StatsTarget::Named(info.container_name.clone()),
+                )
+            })
+        })
+        .collect()
 }
 
 /// The PTY grid a container should start with, derived from the terminal.

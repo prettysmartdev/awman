@@ -148,14 +148,23 @@ async fn ctrl_backslash_detaches_squad_instead_of_minimizing() {
         } else {
             vec!["leader"]
         } {
+            let launch_id = crate::data::launch_metadata::LaunchId::new();
             events.push(ContainerSlotEvent::Launched {
-                step_name: step.into(),
-                agent: "fixture".into(),
-                model: None,
+                launch: crate::data::launch_metadata::LaunchMetadata::new(
+                    launch_id,
+                    crate::data::launch_metadata::LaunchFacts {
+                        subject: crate::data::launch_metadata::LaunchSubject::recorded_agent(
+                            "fixture", None,
+                        ),
+                        step: Some(step.into()),
+                        ..Default::default()
+                    },
+                ),
                 io: None,
             });
             events.push(ContainerSlotEvent::ContainerName {
                 step_name: step.into(),
+                launch_id,
                 container_name: step.into(),
             });
         }
@@ -203,8 +212,14 @@ async fn ordinary_detach_still_minimizes_its_running_container() {
         "frontend::tui::contracts::squad_follow::ordinary_detach_still_minimizes_its_running_container",
     ));
     let mut app = app(&s);
-    app.active_tab_mut()
-        .start_container("fixture".into(), "owned".into(), 80, 24);
+    app.active_tab_mut().start_container(
+        crate::data::launch_metadata::LaunchMetadata::unknown(
+            crate::data::launch_metadata::LaunchId::new(),
+        ),
+        "owned".into(),
+        80,
+        24,
+    );
     app.active_tab_mut().container_window_state = tabs::ContainerWindowState::Maximized;
     app.active_tab_mut().execution_phase = tabs::ExecutionPhase::Running {
         command: "attach term_fixture".into(),

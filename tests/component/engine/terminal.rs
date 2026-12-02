@@ -16,6 +16,7 @@ async fn pending_output_is_flushed_before_terminal_exit() {
         crate::support::sandbox("engine::terminal::pending_output_is_flushed_before_terminal_exit");
     let hub = Arc::new(TerminalHub::new(TerminalHubConfig::default()));
     let registration = TerminalRegistration {
+        runtime: None,
         automation: None,
         owner: TerminalOwnerInfo {
             owner: TerminalOwner::Tab(TabId::new()),
@@ -62,6 +63,7 @@ fn automation_registration(
     snapshot: awman::data::automation_records::AutomationSnapshot,
 ) -> TerminalRegistration {
     TerminalRegistration {
+        runtime: None,
         automation: Some(snapshot),
         owner: TerminalOwnerInfo {
             owner: TerminalOwner::Tab(TabId::new()),

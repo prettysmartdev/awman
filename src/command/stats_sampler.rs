@@ -29,13 +29,9 @@ const POLL_INTERVAL: Duration = Duration::from_secs(3);
 /// Which container a request names.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StatsTarget {
-    /// The container's name is known — query it directly.
+    /// The container's published name. A caller that does not know the
+    /// name yet waits for it: no other container stands in for it.
     Named(String),
-    /// The name has not arrived yet; take the first running container.
-    ///
-    /// Only correct when the caller knows there is exactly one, which is why
-    /// it is the caller's choice and not a fallback the sampler applies.
-    FirstRunning,
 }
 
 /// One container the caller wants sampled this round.
@@ -142,17 +138,10 @@ impl ContainerStatsSampler {
             let tx = self.tx.clone();
             let in_flight = self.in_flight.clone();
             runtime_handle.spawn_blocking(move || {
+                // Sampling is best effort: a missing runtime or a transient
+                // failure simply yields no sample for this round.
                 let stats = match &request.target {
-                    // One runtime call, not the list-then-find-then-stats
-                    // three the fallback costs.
-                    // Sampling is best effort: a missing runtime or transient
-                    // listing failure simply yields no sample for this round.
                     StatsTarget::Named(name) => runtime.stats_by_name(name).ok(),
-                    StatsTarget::FirstRunning => runtime
-                        .list_running_all()
-                        .ok()
-                        .and_then(|handles| handles.first().cloned())
-                        .and_then(|handle| runtime.stats(&handle).ok()),
                 };
                 if let Some(stats) = stats {
                     let _ = tx.send(StatsSample {

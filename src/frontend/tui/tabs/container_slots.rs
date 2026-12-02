@@ -64,37 +64,41 @@ impl Tab {
 
     fn apply_container_slot_event(&mut self, event: ContainerSlotEvent) {
         match event {
-            ContainerSlotEvent::SequentialLaunched {
-                launch_id,
-                title,
-                io,
-            } => {
+            ContainerSlotEvent::SequentialLaunched { launch, io } => {
                 let scrollback = self.session.effective_config().scrollback_lines();
                 // The backbone can be dormant while a parallel group is visible.
                 let target = if self.dormant_slots.is_empty() {
-                    self.container_slots.first_mut()
+                    self.container_slots
+                        .first_mut()
+                        .filter(|slot| slot.step_name.is_empty())
                 } else {
                     self.dormant_slots.first_mut()
                 };
-                if let Some(slot) = target {
-                    let (rows, cols) = slot.vt100_parser.screen().size();
-                    let agent = slot
-                        .container_info
-                        .as_ref()
-                        .map(|info| info.agent_display_name.clone())
-                        .unwrap_or_default();
-                    let sandboxed = slot
-                        .container_info
-                        .as_ref()
-                        .is_some_and(|info| info.sandboxed);
-                    *slot = ContainerSlot::new(String::new(), agent, scrollback);
-                    slot.launch_id = launch_id;
-                    slot.vt100_parser.screen_mut().set_size(rows, cols);
-                    let _ = io.resize_tx.send((cols, rows));
-                    slot.bind_io(io);
-                    if let Some(info) = slot.container_info.as_mut() {
-                        info.phase_step_title = title;
-                        info.sandboxed = sandboxed;
+                match target {
+                    Some(slot) => {
+                        // The new launch replaces identity, metadata, status
+                        // and I/O as one unit; only the window's grid size
+                        // carries over. Nothing describing the previous
+                        // launch survives.
+                        let (rows, cols) = slot.vt100_parser.screen().size();
+                        *slot = ContainerSlot::new(String::new(), launch, scrollback);
+                        slot.vt100_parser.screen_mut().set_size(rows, cols);
+                        let _ = io.resize_tx.send((cols, rows));
+                        slot.bind_io(io);
+                    }
+                    None => {
+                        // No backbone window (it was retired, or a viewer
+                        // adopted a run without one): the launch opens its
+                        // own at the head of the tab.
+                        let mut slot = ContainerSlot::new(String::new(), launch, scrollback);
+                        if let Some(area) = self.container_inner_area {
+                            slot.vt100_parser
+                                .screen_mut()
+                                .set_size(area.height, area.width);
+                            let _ = io.resize_tx.send((area.width, area.height));
+                        }
+                        slot.bind_io(io);
+                        self.container_slots.insert(0, slot);
                     }
                 }
                 if self.dormant_slots.is_empty() {
@@ -123,12 +127,15 @@ impl Tab {
                     && self
                         .container_slots
                         .first()
-                        .is_some_and(|slot| slot.launch_id == launch_id)
+                        .is_some_and(|slot| slot.launch_id() == launch_id)
                 {
                     self.drain_slot_bytes();
                     self.close_container_overlay(exit_code);
                     self.suppress_container_auto_open = true;
                 }
+            }
+            ContainerSlotEvent::SequentialRetired { launch_id } => {
+                self.retire_backbone(launch_id);
             }
             ContainerSlotEvent::EngineAttached {
                 launch_id,
@@ -148,15 +155,27 @@ impl Tab {
                     }
                 }
             }
-            ContainerSlotEvent::AttachedExited {
-                container_name,
-                step_name,
-            } => {
-                if self
-                    .slot_mut(&step_name)
-                    .and_then(|slot| slot.container_info.as_ref())
-                    .is_some_and(|info| info.container_name == container_name)
+            ContainerSlotEvent::LaunchDescribed { launch } => {
+                // Facts for a launch whose window is already bound (the
+                // submit-time slot). Whichever slot shows that launch, live
+                // or dormant, takes them; a description of a launch no slot
+                // shows any more is dropped.
+                if let Some(slot) = self
+                    .container_slots
+                    .iter_mut()
+                    .chain(self.dormant_slots.iter_mut())
+                    .find(|slot| slot.launch_id() == launch.launch_id)
                 {
+                    slot.describe(launch);
+                }
+            }
+            ContainerSlotEvent::AttachedExited {
+                step_name,
+                launch_id,
+            } => {
+                // Only the attach that ended is evicted, never a re-attach
+                // that took over the same step name.
+                if self.step_slot_mut(&step_name, launch_id).is_some() {
                     self.evict_slot(&step_name);
                 }
             }
@@ -173,21 +192,20 @@ impl Tab {
                 self.last_container_summary = None;
                 self.suppress_container_auto_open = false;
             }
-            ContainerSlotEvent::Launched {
-                step_name,
-                agent,
-                io,
-                ..
-            } => {
-                if self
+            ContainerSlotEvent::Launched { launch, io } => {
+                // A step slot is keyed by the step its launch names.
+                let step_name = launch.facts.step.clone().unwrap_or_default();
+                let existing = self
                     .container_slots
                     .iter()
-                    .any(|s| s.step_name == step_name)
-                {
-                    return;
+                    .position(|s| s.step_name == step_name);
+                if let Some(pos) = existing {
+                    if self.container_slots[pos].launch_id() == launch.launch_id {
+                        return; // the same launch, announced again
+                    }
                 }
                 let scrollback = self.session.effective_config().scrollback_lines();
-                let mut slot = ContainerSlot::new(step_name, agent, scrollback);
+                let mut slot = ContainerSlot::new(step_name, launch, scrollback);
                 if let Some(io) = io {
                     slot.bind_io(io);
                 }
@@ -216,52 +234,86 @@ impl Tab {
                         let _ = tx.send((cols, rows));
                     }
                 }
-                self.container_slots.push(slot);
+                if let Some(pos) = existing {
+                    // A newer launch under the same step name (a retry or a
+                    // re-attach) takes the window over in place.
+                    self.container_slots[pos] = slot;
+                } else {
+                    self.container_slots.push(slot);
+                }
             }
             ContainerSlotEvent::ContainerName {
                 step_name,
+                launch_id,
                 container_name,
             } => {
-                if let Some(slot) = self.slot_mut(&step_name) {
+                if let Some(slot) = self.step_slot_mut(&step_name, launch_id) {
                     slot.set_runtime_name(container_name);
                     self.suppress_container_auto_open = false;
                 }
             }
-            ContainerSlotEvent::Exited { step_name } => self.evict_slot(&step_name),
-            ContainerSlotEvent::Reported { step_name, status } => {
-                if let Some(slot) = self.slot_mut(&step_name) {
+            ContainerSlotEvent::Exited {
+                step_name,
+                launch_id: None,
+            } => self.evict_slot(&step_name),
+            ContainerSlotEvent::Exited {
+                step_name,
+                launch_id: Some(launch_id),
+            } => {
+                if self.step_slot_mut(&step_name, launch_id).is_some() {
+                    self.evict_slot(&step_name);
+                }
+            }
+            ContainerSlotEvent::Reported {
+                step_name,
+                launch_id,
+                status,
+            } => {
+                if let Some(slot) = self.step_slot_mut(&step_name, launch_id) {
                     slot.set_program_status(status);
                 }
             }
-            ContainerSlotEvent::Stuck { step_name } => {
-                if let Some(slot) = self.slot_mut(&step_name) {
+            ContainerSlotEvent::Stuck {
+                step_name,
+                launch_id,
+            } => {
+                if let Some(slot) = self.step_slot_mut(&step_name, launch_id) {
                     slot.stuck = true;
                 }
             }
-            ContainerSlotEvent::Unstuck { step_name } => {
-                if let Some(slot) = self.slot_mut(&step_name) {
+            ContainerSlotEvent::Unstuck {
+                step_name,
+                launch_id,
+            } => {
+                if let Some(slot) = self.step_slot_mut(&step_name, launch_id) {
                     slot.stuck = false;
                 }
             }
-            ContainerSlotEvent::CountdownKind { step_name, kind } => {
-                if let Some(slot) = self.slot_mut(&step_name) {
+            ContainerSlotEvent::CountdownKind {
+                step_name,
+                launch_id,
+                kind,
+            } => {
+                if let Some(slot) = self.step_slot_mut(&step_name, launch_id) {
                     slot.countdown_kind = kind;
                 }
             }
             ContainerSlotEvent::YoloStarted {
                 step_name,
+                launch_id,
                 cancel_flag,
             } => {
-                if let Some(slot) = self.slot_mut(&step_name) {
+                if let Some(slot) = self.step_slot_mut(&step_name, launch_id) {
                     slot.yolo_mode = true;
                     slot.yolo_cancel_flag = cancel_flag;
                 }
             }
             ContainerSlotEvent::YoloTick {
                 step_name,
+                launch_id,
                 remaining_secs,
             } => {
-                if let Some(slot) = self.slot_mut(&step_name) {
+                if let Some(slot) = self.step_slot_mut(&step_name, launch_id) {
                     let kind = slot.countdown_kind;
                     if let Ok(mut guard) = slot.yolo_state.lock() {
                         *guard = Some(YoloState {
@@ -272,8 +324,11 @@ impl Tab {
                     }
                 }
             }
-            ContainerSlotEvent::YoloFinished { step_name } => {
-                if let Some(slot) = self.slot_mut(&step_name) {
+            ContainerSlotEvent::YoloFinished {
+                step_name,
+                launch_id,
+            } => {
+                if let Some(slot) = self.step_slot_mut(&step_name, launch_id) {
                     slot.yolo_mode = false;
                     if let Ok(mut guard) = slot.yolo_state.lock() {
                         *guard = None;
@@ -335,19 +390,30 @@ impl Tab {
         received_any
     }
 
-    fn slot_mut(&mut self, step_name: &str) -> Option<&mut ContainerSlot> {
+    /// The step slot named `step_name`, only while it still shows the launch
+    /// `launch_id`. Defensive identity check: Layer 2 stamps every
+    /// step-keyed update with its launch, so a late update from an earlier
+    /// launch under the same step name (a retry, a re-attach) finds nothing.
+    fn step_slot_mut(
+        &mut self,
+        step_name: &str,
+        launch_id: LaunchId,
+    ) -> Option<&mut ContainerSlot> {
         self.container_slots
             .iter_mut()
             .find(|s| s.step_name == step_name)
+            .filter(|s| s.launch_id() == launch_id)
     }
 
-    fn backbone_mut(&mut self, launch_id: uuid::Uuid) -> Option<&mut ContainerSlot> {
+    fn backbone_mut(&mut self, launch_id: LaunchId) -> Option<&mut ContainerSlot> {
         let slots = if self.dormant_slots.is_empty() {
             &mut self.container_slots
         } else {
             &mut self.dormant_slots
         };
-        slots.first_mut().filter(|slot| slot.launch_id == launch_id)
+        slots
+            .first_mut()
+            .filter(|slot| slot.launch_id() == launch_id)
     }
 
     /// Remove the slot for `step_name` with NO grey summary bar (WI-0096 §12)
@@ -356,13 +422,38 @@ impl Tab {
     /// to the next live slot (wrapping). When no slots remain, reset the index
     /// and let the container window go Hidden.
     fn evict_slot(&mut self, step_name: &str) {
-        let Some(pos) = self
+        if let Some(pos) = self
             .container_slots
             .iter()
             .position(|s| s.step_name == step_name)
-        else {
+        {
+            self.evict_slot_at(pos);
+        }
+    }
+
+    /// Remove the backbone window showing `launch_id`, live or dormant, with
+    /// no summary bar. A backbone showing another launch stays.
+    fn retire_backbone(&mut self, launch_id: LaunchId) {
+        if !self.dormant_slots.is_empty() {
+            if self
+                .dormant_slots
+                .first()
+                .is_some_and(|slot| slot.launch_id() == launch_id)
+            {
+                self.dormant_slots.remove(0);
+            }
             return;
-        };
+        }
+        if self
+            .container_slots
+            .first()
+            .is_some_and(|slot| slot.step_name.is_empty() && slot.launch_id() == launch_id)
+        {
+            self.evict_slot_at(0);
+        }
+    }
+
+    fn evict_slot_at(&mut self, pos: usize) {
         self.container_slots.remove(pos);
         let len = self.container_slots.len();
         if len == 0 {
@@ -400,15 +491,17 @@ impl Tab {
     }
 
     /// Install a fresh single container slot for a newly-spawned command,
-    /// replacing any previous slots. The slot's parser is sized to
-    /// `cols`x`rows` (the computed overlay inner size); I/O channels are
-    /// attached by the caller via [`focused_slot_mut`](Self::focused_slot_mut).
+    /// replacing any previous slots. The slot shows `launch` — the
+    /// submitted command's first launch, exactly as Layer 2 handed it over
+    /// (usually still unknown until the command describes it). The parser is
+    /// sized to `cols`x`rows` (the computed overlay inner size); I/O channels
+    /// are attached by the caller via [`focused_slot_mut`](Self::focused_slot_mut).
     ///
     /// This is the N==1 case of the unified slot model: a plain containerized
     /// command is simply a one-slot group.
     pub fn start_container(
         &mut self,
-        agent_display_name: String,
+        launch: LaunchMetadata,
         container_name: String,
         cols: u16,
         rows: u16,
@@ -418,9 +511,8 @@ impl Tab {
         self.last_container_summary = None;
         self.mouse_selection = None;
         let scrollback = self.session.effective_config().scrollback_lines();
-        let mut slot = ContainerSlot::new(String::new(), agent_display_name, scrollback);
+        let mut slot = ContainerSlot::new(String::new(), launch, scrollback);
         slot.vt100_parser.screen_mut().set_size(rows, cols);
-        slot.launch_id = self.shared.container.launch_id();
         slot.set_runtime_name(container_name);
         self.container_slots.clear();
         self.dormant_slots.clear();

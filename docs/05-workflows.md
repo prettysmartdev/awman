@@ -1481,7 +1481,10 @@ automatically when the agent resumes. Typing or scrolling on that board keeps
 it open. A board closed by the engine or another attached frontend cannot use
 a late answer to advance the next step's dialog.
 The container title and minimized bar show the agent's reported state beside
-the step name; container statistics give way when the window is narrow.
+the step name and take their colour from it; countdowns and container
+statistics give way when the window is narrow. Each step's window names the
+agent and runtime that step was launched with (see
+[Window titles and colours](02-using-the-tui.md#window-titles-and-colours)).
 
 ```
 ╭───── Workflow Control ──────╮
@@ -1852,7 +1855,7 @@ Every running container is tracked independently — one noisy or slow agent nev
 - **Stuck detection (yolo off):** if a non-reporting container produces no output for the configured timeout (30 seconds by default), that container alone is marked stuck. Its siblings keep running unaffected. The stuck container's slot stays occupied — no new step launches into it — until you switch to it and send Ctrl-C to kill it, at which point its slot frees up like any other completion. A reported `working` state suppresses this silence detection.
 - **Yolo mode:** each non-reporting container gets its own independent 60-second silence countdown. For reporting agents, `done`/`idle` starts a 10-second completion countdown; `blocked` starts a 60-second fail countdown in unattended runs, while `error` leaves the container running for repair. Neither problem status advances to a later step. In a non-final group, expiry kills that container, advances its step, and starts the next queued step if there is one. In an interactive final group, agents stay alive after either silence or completion countdowns expire, and the control board opens after all members have reached review readiness or exited naturally. The same final review applies without yolo, immediately after every member reports completion, becomes stuck, or exits. An interactive final group starts all its members together even when `maxConcurrentSteps` is lower than the group size, so each remains available for review.
 
-**Where the countdown appears in the TUI:** a yoloing container that is *not* the focused one shows its countdown in its minimized status bar (`Yolo in Ns`, flashing purple/yellow — see [Using the TUI: Parallel containers](02-using-the-tui.md#parallel-containers)). If it's the focused container, the countdown instead opens the same modal dialog a single container shows. Pressing **Ctrl-S** to rotate focus away closes that modal — the countdown itself keeps running in the background regardless — and rotating back onto a container still counting down reopens the modal automatically.
+**Where the countdown appears in the TUI:** a yoloing container that is *not* the focused one shows its countdown in its minimized status bar (`Yolo in Ns`, which does not change the bar's colour — see [Using the TUI: Parallel containers](02-using-the-tui.md#parallel-containers)). If it's the focused container, the countdown instead opens the same modal dialog a single container shows. Pressing **Ctrl-S** to rotate focus away closes that modal — the countdown itself keeps running in the background regardless — and rotating back onto a container still counting down reopens the modal automatically.
 
 See [Permission modes](03-agent-sessions.md#permission-modes) for the general countdown behavior this builds on.
 

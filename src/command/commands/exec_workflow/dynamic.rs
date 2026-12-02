@@ -1421,6 +1421,16 @@ impl ExecWorkflowCommand {
             Some(identity) => identity.stamp(resolved)?,
             None => resolved,
         };
+        // The leader (or repair) launch as `resolve_leader_model` selected it
+        // (`--leader`, configured `defaultLeader`, else the agent), on the
+        // runtime it is about to be built on. `label` names the role.
+        shared.lock().unwrap().report_launch(leader_launch_facts(
+            agent,
+            model,
+            self.engines.runtime.runtime_kind(),
+            run_opts.launch_mode,
+            label,
+        ));
         let instance = self.engines.runtime.build(resolved)?;
 
         shared.lock().unwrap().write_message(UserMessage {
@@ -1668,6 +1678,23 @@ impl ExecWorkflowCommand {
         g.replay_queued();
         Ok(outcome)
     }
+}
+
+/// The facts a dynamic leader (or leader repair) launch publishes: the agent
+/// and model `resolve_leader_model` selected (`--leader`, configured
+/// `defaultLeader`, else the agent), the runtime it is built on, its
+/// transport, and the role label it runs under.
+pub(crate) fn leader_launch_facts(
+    agent: &crate::data::session::AgentName,
+    model: Option<&str>,
+    runtime: Option<crate::data::config::runtime::RuntimeKind>,
+    launch_mode: crate::data::config::agents::LaunchMode,
+    label: &str,
+) -> crate::data::launch_metadata::LaunchFacts {
+    crate::data::launch_metadata::LaunchFacts::agent(agent.clone(), model.map(str::to_string))
+        .on_runtime(runtime)
+        .via(launch_mode)
+        .for_step(label)
 }
 
 /// Build a leader-scoped Workflow Control Board, present it, and map the user's

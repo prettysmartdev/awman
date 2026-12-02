@@ -79,6 +79,11 @@ impl Command for AgentsAttachCommand {
             .attach(&handle)
             .map_err(|e| map_action_error(runtime, &handle, e.into()))?;
 
+        // The attached container runs on this command's runtime; which agent
+        // it runs is not recorded on its handle, so it stays unknown.
+        frontend.report_launch(
+            crate::data::launch_metadata::LaunchFacts::default().on_runtime(runtime.runtime_kind()),
+        );
         let cancel = frontend.attach_cancel();
         frontend.set_pty_active(true);
         let container_frontend = frontend.container_frontend_for_pty();

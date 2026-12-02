@@ -72,6 +72,7 @@ microsandbox = { workspace = true, optional = true }
 sqlx = { workspace = true, optional = true }
 
 [dev-dependencies]
+unicode-width = { workspace = true }
 awman-wsp = { workspace = true, features = ["mock"] }
 awman = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }

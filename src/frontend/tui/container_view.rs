@@ -6,8 +6,8 @@
 //! - **Maximized overlay** (`render_container_maximized`): the focused slot
 //!   in a centered overlay covering ~95% of the parent area. Shows the agent
 //!   name and workflow step (left title), live container stats (right
-//!   title), an optional scrollback indicator (top center), and a copy hint
-//!   (bottom center) when the user has a selection. Cells are drawn into
+//!   title), and fitted scrollback/copy hints on the bottom border when
+//!   scrolling or selecting. Cells are drawn into
 //!   `frame.buffer_mut()` directly so cursor placement, wide chars,
 //!   italic/inverse modifiers, and selection highlight all work.
 //! - **Minimized bars** (`render_container_bars`): 3-row rounded strips
@@ -18,11 +18,11 @@
 //!   shown after the container exits, with averaged stats and the exit code.
 
 use ratatui::prelude::*;
-use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph};
-use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 
+use crate::frontend::tui::frame_presenter::{FrameHints, FrameIndicators, FrameStatus, LiveFrame};
 use crate::frontend::tui::tabs::{
-    format_duration, program_state_color, ContainerSlot, LastContainerSummary, Tab, TextSelection,
+    format_duration, ContainerSlot, LastContainerSummary, Tab, TextSelection,
 };
 
 /// Render the container overlay when Maximized.
@@ -41,25 +41,7 @@ pub fn render_container_maximized(
     workflow_overview_height: u16,
     frame: &mut Frame,
 ) {
-    // 95% of the execution window area (between tab bar and command box).
-    // Tab bar = 3 rows at top, status bar + command box + suggestion = 5 rows at bottom.
-    let top_reserved: u16 = 3;
-    let bottom_reserved: u16 = 5 + workflow_overview_height;
-    let exec_height = outer_area
-        .height
-        .saturating_sub(top_reserved + bottom_reserved);
-    let exec_width = outer_area.width;
-
-    let container_height = ((exec_height as u32 * 95 / 100) as u16).max(5);
-    let container_width = ((exec_width as u32 * 95 / 100) as u16).max(10);
-    let offset_x = (exec_width.saturating_sub(container_width)) / 2;
-    let offset_y = top_reserved + (exec_height.saturating_sub(container_height)) / 2;
-    let container_area = Rect {
-        x: outer_area.x + offset_x,
-        y: outer_area.y + offset_y,
-        width: container_width,
-        height: container_height,
-    };
+    let container_area = LiveFrame::maximized_area(outer_area, workflow_overview_height);
 
     // The focused slot owns the overlay; without one there is nothing to
     // render (the window state is Hidden whenever no slots exist).
@@ -69,52 +51,11 @@ pub fn render_container_maximized(
 
     frame.render_widget(Clear, container_area);
 
-    // Title strings.
-    let info = focused_slot.container_info.as_ref();
-    // A setup/teardown step's container is titled with the step itself.
-    let agent_name = info.map(|i| i.display_name()).unwrap_or("Agent");
-    let is_phase_step = info.is_some_and(|i| i.phase_step_title.is_some());
-    let runtime_label = if info.is_some_and(|i| i.sandboxed) {
-        "sandboxed"
-    } else {
-        "containerized"
-    };
-    // While a workflow runs, show the step this container is executing: the
-    // slot's own step (parallel group slots), otherwise the workflow's
-    // current step (sequential steps run in the backbone slot, whose
-    // step_name is empty). A setup/teardown step already names itself in
-    // place of the agent, so it gets no suffix.
-    let step_name: Option<String> = if is_phase_step {
-        None
-    } else {
-        Some(focused_slot.step_name.clone())
-            .filter(|s| !s.is_empty())
-            .or_else(|| {
-                tab.shared
-                    .workflow
-                    .snapshot()
-                    .view
-                    .and_then(|view| view.current_step)
-            })
-    };
-    let left_title = match step_name {
-        Some(step) => format!(
-            " \u{1F512} {} ({}) \u{2014} {} ",
-            agent_name, runtime_label, step
-        ),
-        None => format!(" \u{1F512} {} ({}) ", agent_name, runtime_label),
-    };
-    let right_title = info.map(build_stats_title_from_info).unwrap_or_default();
-    let (left_title, right_title) =
-        slot_titles_with_status(focused_slot, left_title, right_title, container_width);
-
-    let mut block = Block::default()
-        .title(Line::from(left_title).alignment(Alignment::Left))
-        .title(Line::from(right_title).alignment(Alignment::Right))
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(slot_border_color(focused_slot)));
-
+    let stats = focused_slot
+        .container_info
+        .as_ref()
+        .map(build_stats_title_from_info)
+        .unwrap_or_default();
     // Probe vt100 for the effective offset and total scrollback depth.
     // vt100-ctt 0.17's `set_scrollback` clamps to the buffer length; its
     // `visible_rows()` uses `saturating_sub` for the live-rows portion
@@ -136,31 +77,20 @@ pub fn render_container_maximized(
         (0, 0)
     };
 
-    if effective_scroll_offset > 0 {
-        let scroll_hint = format!(
-            " \u{2191} scrollback ({} / {} lines) ",
-            effective_scroll_offset, max_scrollback
-        );
-        block = block.title(
-            Line::from(Span::styled(
-                scroll_hint,
-                Style::default().fg(Color::Yellow),
-            ))
-            .alignment(Alignment::Center),
-        );
-    }
-
     let selection = tab.mouse_selection.clone();
-    if selection.is_some() {
-        block = block.title_bottom(
-            Line::from(Span::styled(
-                " CTRL-Y to copy/yank text ",
-                Style::default().fg(Color::Yellow),
-            ))
-            .alignment(Alignment::Center),
-        );
-    }
-
+    let presentation = slot_frame(&tab.container_slots[focused_idx], stats);
+    let block = presentation.maximized_block_with_hints(
+        container_area.width,
+        FrameHints {
+            scrollback: (effective_scroll_offset > 0).then(|| {
+                format!(
+                    "↑ scrollback ({} / {} lines)",
+                    effective_scroll_offset, max_scrollback
+                )
+            }),
+            interaction: selection.as_ref().map(|_| "CTRL-Y to copy/yank text"),
+        },
+    );
     let inner = block.inner(container_area);
     frame.render_widget(block, container_area);
 
@@ -230,7 +160,7 @@ pub fn render_container_summary(summary: &LastContainerSummary, area: Rect, fram
 
 /// Number of terminal rows one minimized container bar occupies (a 3-row
 /// rounded-border strip).
-pub const PARALLEL_BAR_HEIGHT: u16 = 3;
+pub const PARALLEL_BAR_HEIGHT: u16 = LiveFrame::BAR_HEIGHT;
 
 /// Render the stacked minimized container status bars: one 3-row
 /// rounded-border strip per slot, showing the agent, workflow step (when
@@ -239,8 +169,7 @@ pub const PARALLEL_BAR_HEIGHT: u16 = 3;
 /// `skip_focused` selects the display mode: `true` while the focused slot is
 /// shown maximized (it gets no bar — its info is in the overlay title);
 /// `false` when the whole group is minimized and every slot renders as a bar.
-/// Stuck slots get a `⚠` prefix and yellow color; slots in a yolo countdown
-/// flash purple/yellow on a per-second parity.
+/// Stuck warnings and countdowns are text indicators; reported status owns color.
 pub fn render_container_bars(tab: &Tab, area: Rect, frame: &mut Frame, skip_focused: bool) {
     let mut row: u16 = 0;
     for (idx, slot) in tab.container_slots.iter().enumerate() {
@@ -263,177 +192,41 @@ pub fn render_container_bars(tab: &Tab, area: Rect, frame: &mut Frame, skip_focu
     }
 }
 
-/// Border colour of a stdio container window or minimized bar outside the
-/// stuck / yolo indicators. A slot whose agent reports its status (OSC 7501)
-/// uses the standard state colours ([`program_state_color`]); a silent agent
-/// keeps the container identity green.
-fn slot_border_color(slot: &ContainerSlot) -> Color {
-    slot.program_status
-        .as_ref()
-        .map(|s| program_state_color(s.state))
-        .unwrap_or(Color::Green)
-}
-
 fn render_one_minimized_bar(slot: &ContainerSlot, area: Rect, frame: &mut Frame) {
-    let stuck = slot.stuck && slot.program_status.is_none();
-    let (color, prefix) = if stuck {
-        // Yellow + ⚠ prefix for stuck bars.
-        (Color::Yellow, "\u{26a0} ")
-    } else if slot.yolo_mode {
-        // Purple/yellow flash keyed off the same per-second parity the tab
-        // header uses.
-        let c = if slot.elapsed_secs().is_multiple_of(2) {
-            Color::Magenta
-        } else {
-            Color::Yellow
-        };
-        (c, "")
-    } else {
-        (slot_border_color(slot), "")
-    };
-
-    // While yoloing (and not shown maximized — see `render_container_bars`'
-    // `skip_focused`), show the same countdown the per-slot modal would, so
-    // the user can see time-to-auto-advance without switching focus to it.
-    let yolo_suffix = if slot.yolo_mode {
-        slot.yolo_state
-            .lock()
-            .ok()
-            .and_then(|g| g.clone())
-            .map(|s| format!(" | Yolo in {}s", s.remaining_secs))
-            .unwrap_or_default()
-    } else {
-        String::new()
-    };
-
-    // `🔒 {agent} [{step}] | {container} | {cpu} | {mem} | {dur}`, with the
-    // `[step]` segment omitted for slots that aren't a parallel workflow
-    // step (plain commands, sequential steps).
-    let stats_title = slot
+    let stats = slot
         .container_info
         .as_ref()
         .map(build_stats_title_from_info)
         .unwrap_or_default();
-    let step_segment = if slot.step_name.is_empty() {
-        String::new()
-    } else {
-        format!(" [{}]", slot.step_name)
-    };
-    let (left, right) = slot_titles_with_status(
-        slot,
-        format!("{}\u{1F512} {}{} ", prefix, slot.agent_name(), step_segment),
-        format!(" | {}{}", stats_title.trim(), yolo_suffix),
-        area.width.saturating_sub(1), // paragraph's leading space
-    );
-    let content = format!("{left}{right}");
-
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(color));
-
-    let para = Paragraph::new(Line::from(vec![Span::styled(
-        format!(" {}", content),
-        Style::default().fg(color),
-    )]))
-    .block(block);
-
-    frame.render_widget(para, area);
+    slot_frame(slot, stats).render_minimized(area, frame);
 }
 
-// ─── Internals ──────────────────────────────────────────────────────────
-
-/// The agent's reported status as one line for the window title and the
-/// minimized bar: `🔒 blocked: permission — allow rm?`, or, for a working
-/// agent that has been quiet a while, `working · silent 12m`. At most
-/// `max_chars` characters; the message is sanitised and truncated first.
-/// `None` when the agent does not report (or has cleared its status).
-pub(crate) fn slot_status_text(slot: &ContainerSlot, max_chars: usize) -> Option<String> {
-    use crate::frontend::program_status_text::{display_msg, short_label, tab_glyph};
-    let status = slot.program_status.as_ref()?;
-    let head = match slot.silent_note() {
-        Some(note) => note,
-        None => {
-            let glyph = tab_glyph(status);
-            if glyph.is_empty() {
-                short_label(status)
-            } else {
-                format!("{glyph} {}", short_label(status))
-            }
-        }
-    };
-    let head_len = head.chars().count();
-    let msg_room = max_chars.saturating_sub(head_len + 3);
-    // Not enough room for a useful slice of the message: show the state only.
-    if msg_room < 8 {
-        return Some(head);
-    }
-    match status.msg.as_deref().map(|m| display_msg(m, msg_room)) {
-        Some(msg) if !msg.is_empty() => Some(format!("{head} \u{2014} {msg}")),
-        _ => Some(head),
-    }
-}
-
-/// Put the step's reported state beside its name. Container stats use the
-/// remaining space; a narrow window drops them before hiding the state.
-pub(crate) fn slot_titles_with_status(
-    slot: &ContainerSlot,
-    left_title: String,
-    right_title: String,
-    window_width: u16,
-) -> (String, String) {
-    let Some(head) = slot_status_text(slot, 0) else {
-        return (left_title, right_title);
-    };
-    let inner_width = usize::from(window_width.saturating_sub(2));
-    // Allow for the em dash and spaces separating the name and state.
-    let min_status_width = UnicodeWidthStr::width(head.as_str()) + 3;
-    // Long agent/step names can fill the border even after dropping stats.
-    // Keep the end of the step name and reserve space for the reported state.
-    let name_budget = inner_width.saturating_sub(min_status_width);
-    let left_title = if UnicodeWidthStr::width(left_title.as_str()) > name_budget {
-        let mut width = 0;
-        let suffix: String = left_title
-            .chars()
-            .rev()
-            .take_while(|c| {
-                width += c.width().unwrap_or(0);
-                width <= name_budget.saturating_sub(2)
-            })
-            .collect::<Vec<_>>()
-            .into_iter()
-            .rev()
-            .collect();
-        format!(" …{suffix}")
+/// The one live-frame input for a slot, shared by stdio and ACP bodies in
+/// both sizes: the launch facts Layer 2 published for the launch the slot
+/// shows, plus that launch's own status and indicators. Nothing is inferred
+/// from the window body, the workflow view or the viewer's configuration.
+pub(crate) fn slot_frame(slot: &ContainerSlot, stats: String) -> LiveFrame<'_> {
+    let facts = slot.launch.facts.clone();
+    let countdown_secs = if slot.yolo_mode {
+        slot.yolo_state
+            .lock()
+            .ok()
+            .and_then(|state| state.as_ref().map(|state| state.remaining_secs))
     } else {
-        left_title
+        None
     };
-    let base_width = UnicodeWidthStr::width(left_title.as_str());
-    let right_width = UnicodeWidthStr::width(right_title.as_str());
-    let right_title = if base_width + min_status_width + right_width < inner_width {
-        right_title
-    } else {
-        String::new()
-    };
-    let budget =
-        inner_width.saturating_sub(base_width + UnicodeWidthStr::width(right_title.as_str()) + 3);
-    let status = slot_status_text(slot, budget).unwrap_or(head);
-    // Message limits are in characters; a wide-character message needs a
-    // final cell-width limit before being put on the terminal border.
-    let status = if UnicodeWidthStr::width(status.as_str()) > budget {
-        let mut width = 0;
-        let prefix: String = status
-            .chars()
-            .take_while(|c| {
-                width += c.width().unwrap_or(0);
-                width <= budget.saturating_sub(1)
-            })
-            .collect();
-        format!("{prefix}…")
-    } else {
-        status
-    };
-    (format!("{left_title}\u{2014} {status} "), right_title)
+    LiveFrame::new(
+        facts,
+        FrameStatus {
+            report: slot.program_status.as_ref(),
+            silent_note: slot.silent_note(),
+        },
+        FrameIndicators {
+            stuck_warning: slot.stuck,
+            countdown_secs,
+        },
+        stats,
+    )
 }
 
 /// Build the right-side stats title: `" {container} | {cpu} | {mem} | {dur} "`.

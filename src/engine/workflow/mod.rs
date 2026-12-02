@@ -126,7 +126,11 @@ type ParallelWaits = FuturesUnordered<
 
 /// Sender half of the unified stuck channel that fans every container's
 /// per-step stuck broadcast into a single fixed-arity `select!` branch.
-type StuckFanIn = tokio::sync::mpsc::UnboundedSender<(String, StuckEvent)>;
+/// Each event carries the step name and the engine attempt id
+/// (`ActiveParallelStep::launch_id`) of the execution that produced it, so a
+/// report still queued from a restarted attempt is never taken as its
+/// successor's.
+type StuckFanIn = tokio::sync::mpsc::UnboundedSender<(String, u64, StuckEvent)>;
 
 /// Result of `run_parallel_group`.
 enum GroupOutcome {

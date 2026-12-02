@@ -27,6 +27,8 @@ pub struct TerminalLaunch {
     pub owner: TerminalOwnerInfo,
     pub agent: String,
     pub model: Option<String>,
+    /// The backend the agent runs in (recorded on the terminal).
+    pub runtime: Option<crate::data::config::runtime::RuntimeKind>,
     pub(crate) handle: Arc<Mutex<Option<TerminalHandle>>>,
     pub(crate) drain: Arc<crate::engine::agent_runtime::output_tail::OutputTail>,
     /// Automation ownership for this terminal (WI 0070): the initial
@@ -52,6 +54,7 @@ impl std::fmt::Debug for TerminalLaunch {
             .field("owner", &self.owner)
             .field("agent", &self.agent)
             .field("model", &self.model)
+            .field("runtime", &self.runtime)
             .finish_non_exhaustive()
     }
 }
@@ -96,6 +99,7 @@ impl TerminalLaunch {
                 owner: self.owner.clone(),
                 agent: self.agent.clone(),
                 model: self.model.clone(),
+                runtime: self.runtime,
                 cols,
                 rows,
             },

@@ -27,8 +27,10 @@ use std::time::Duration;
 
 use super::SharedWorkflowFrontend;
 use crate::command::project::worktree_guard::LaunchMarker;
+use crate::data::launch_metadata::LaunchFacts;
 use crate::engine::agent_runtime::background::{AgentExec, ExecOutput};
 use crate::engine::agent_runtime::execution::AgentInstance;
+use crate::engine::agent_runtime::AgentRuntimeEngine as _;
 use crate::engine::container::options::OverlaySpec;
 use crate::engine::container::{ContainerRuntime, PhaseStepContainerSpec};
 use crate::engine::error::EngineError;
@@ -182,6 +184,12 @@ impl PhaseContainerFactory<'_> {
                     .with_launch_marker(self.launched.clone()),
                 )
             } else {
+                // A streamed step opens its window at its first output line,
+                // under this title and runtime.
+                self.frontend.lock().unwrap().report_launch(
+                    LaunchFacts::phase_step(step.kind, &step.description)
+                        .on_runtime(self.runtime.runtime_kind()),
+                );
                 let name = self
                     .name_prefix
                     .map(|prefix| format!("{prefix}phase-{}", uuid::Uuid::new_v4().simple()));
@@ -351,10 +359,12 @@ impl InteractivePhaseContainer {
         *self.failure_transcript.lock().unwrap() = None;
         let redaction = instance.output_redaction();
         redaction.absorb(&self.frontend.lock().unwrap().output_redaction());
-        self.frontend
-            .lock()
-            .unwrap()
-            .report_phase_step_interactive_launch(self.step.kind, &self.step.description);
+        // The step's window: its title and the backend it runs on. No agent
+        // runs, so none is named.
+        self.frontend.lock().unwrap().report_launch(
+            LaunchFacts::phase_step(self.step.kind, &self.step.description)
+                .on_runtime(self.runtime.runtime_kind()),
+        );
 
         let mut execution =
             match instance.run_with_frontend(self.frontend.clone().into_agent_frontend()) {

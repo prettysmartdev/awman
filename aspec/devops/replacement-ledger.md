@@ -93,6 +93,16 @@ interfaces in `src/command/worker/image_contracts.rs`. The reduction removes the
 duplicate full-daemon execution and the combined multi-lease/restart sequence;
 it does not add retries, extend deadlines or remove agent-isolation coverage.
 
+## Project store journey tier correction
+
+Four project tests combined persisted store, approval, configuration and session
+operations under the one-second unit deadline. CI run 46970318927 timed out all
+four on Linux x64 builtin. Their assertions now live unchanged in
+`data::project::store_contracts`, selected by `component-core-internals`
+and the builtin library suite. Pure project checks remain in `unit-awman`.
+The manifest filters remain disjoint and complete; no coverage, deadline or
+retry policy is removed or relaxed.
+
 ## Continuing policy
 
 - Add tests for a concrete risk and choose the lowest tier that proves it.

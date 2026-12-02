@@ -3,6 +3,10 @@
 Title: True Parallel Agents
 Issue: issuelink
 
+> **Superseded in part (WI 0113):** minimized bars no longer change colour when
+> stuck or counting down. Both are indicators and colour follows reported status;
+> see "TUI live container windows" in `aspec/uxui/cli.md`.
+
 ## Summary
 
 Add proper parallel agent execution to awman workflows. Currently, `WorkflowEngine` runs every ready step sequentially even when the DAG allows parallelism. This work item introduces a `maxConcurrentAgents` config knob, a parallel execution loop in the engine, multi-container UX for the TUI and CLI, per-container stuck/yolo tracking, Workflow Control Board scoping for parallel contexts, and a reworked workflow state strip that reflects actual concurrency.

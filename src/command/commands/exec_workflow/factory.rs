@@ -742,6 +742,21 @@ impl CommandLayerFactory {
                 frontend.write_message(message);
             }
             frontend.report_agent_policy(policy, Some(&step.name));
+            // The launch's facts, as resolved for it: the step's agent (a
+            // custom agent under its own name), the runtime it is built on
+            // and its transport. A main step names its workflow step; an
+            // `on_failure`/merge-fix agent has none (its source carries no
+            // step), so it never keys a parallel slot.
+            let facts = crate::data::launch_metadata::LaunchFacts::agent(
+                runtime.step_agent.clone(),
+                runtime.step_model.clone(),
+            )
+            .on_runtime(self.engines.runtime.runtime_kind())
+            .via(run_opts.launch_mode);
+            frontend.report_launch(match runtime.source.step_name.clone() {
+                Some(step_name) => facts.for_step(step_name),
+                None => facts,
+            });
         }
         let instance = self.engines.runtime.build(resolved)?;
         if workspace_access.is_read_only() {

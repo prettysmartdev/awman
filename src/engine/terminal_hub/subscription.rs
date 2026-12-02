@@ -243,6 +243,7 @@ mod history_tests {
         std::mem::forget(input);
         let handle = hub.register(
             TerminalRegistration {
+                runtime: None,
                 automation: None,
                 owner: TerminalOwnerInfo {
                     owner: TerminalOwner::Tab(TabId::new()),

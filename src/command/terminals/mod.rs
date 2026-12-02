@@ -11,6 +11,8 @@
 mod operations;
 mod policy;
 mod replay;
+mod status;
+pub use status::TerminalStatusFeed;
 
 pub use operations::{
     AutomationRefusal, ClientFrameResponse, OperationReply, OwnerEventLog, OwnerResolver,

@@ -175,6 +175,8 @@ impl Fixture {
         source.container = Some(container.into());
         let id = TerminalId::new();
         self.state.lock().unwrap().records.push(TerminalRecord {
+            runtime: None,
+            launch: None,
             credential_updates: None,
             automation: None,
             id: id.clone(),

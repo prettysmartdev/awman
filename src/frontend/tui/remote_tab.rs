@@ -66,6 +66,8 @@ struct TabMark {
     tab_id: Option<TabId>,
     dir: PathBuf,
     window: ContainerWindowState,
+    /// The focused window, by the launch it shows. The remote backend
+    /// translates it to the engine's wire slot id before a request is sent.
     slot: Option<SlotId>,
     overview: WorkflowOverviewState,
 }
@@ -77,7 +79,7 @@ impl TabMark {
             tab_id: app.backend.tab_id(&tab.session_id),
             dir: tab.session.working_dir().to_path_buf(),
             window: tab.container_window_state,
-            slot: tab.focused_slot().map(|slot| SlotId(slot.launch_id)),
+            slot: tab.focused_slot().map(|slot| SlotId(slot.launch_id().0)),
             overview: tab.workflow_overview_state,
         }
     }
@@ -179,7 +181,7 @@ impl RemoteTabView {
                         .container_slots
                         .iter_mut()
                         .find(|s| match &slot {
-                            PresenterSlot::Launch(id) => s.launch_id == *id,
+                            PresenterSlot::Launch(id) => s.launch_id() == *id,
                             PresenterSlot::Step(name) => &s.step_name == name,
                         })
                         .and_then(|s| s.container_info.as_mut());
@@ -208,7 +210,7 @@ impl RemoteTabView {
     /// The container window state the renderer draws for `tab`.
     pub fn rendered_window(&self, tab: &Tab) -> ContainerWindowState {
         let claimed = self.tab_ids.get(&tab.session_id).and_then(|tab_id| {
-            let slot = SlotId(tab.focused_slot()?.launch_id);
+            let slot = SlotId(tab.focused_slot()?.launch_id().0);
             self.window_state_for(tab_id, &slot)
         });
         match (tab.container_window_state, claimed) {

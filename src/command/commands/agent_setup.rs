@@ -48,6 +48,14 @@ pub trait HasAgentFrontend: UserMessageSink + Send {
     fn container_frontend_for_pty(&mut self) -> Box<dyn AgentFrontend> {
         self.container_frontend()
     }
+
+    /// The launch about to start, as the command resolved it (WI 0113): the
+    /// agent under its configured name (or a setup/teardown step's title),
+    /// the runtime backend it is about to run on, its transport and its
+    /// workflow step. Called once per launch, in Layer 2, before the agent
+    /// instance is built. A frontend with agent windows pairs the facts with
+    /// the launch's I/O; frontends without windows keep the no-op default.
+    fn report_launch(&mut self, _facts: crate::data::launch_metadata::LaunchFacts) {}
 }
 
 /// Adapter that wraps any per-command frontend implementing

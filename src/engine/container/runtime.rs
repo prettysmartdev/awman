@@ -597,6 +597,10 @@ impl AgentRuntimeEngine for ContainerRuntime {
         ContainerRuntime::runtime_name(self)
     }
 
+    fn runtime_kind(&self) -> Option<crate::data::config::runtime::RuntimeKind> {
+        Some(self.backend.kind())
+    }
+
     fn display_name(&self) -> &'static str {
         ContainerRuntime::display_name(self)
     }

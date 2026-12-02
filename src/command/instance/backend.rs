@@ -90,7 +90,7 @@ pub enum BackendEvent {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PresenterSlot {
     /// The sequential backbone, by the presenter's launch id.
-    Launch(uuid::Uuid),
+    Launch(crate::data::launch_metadata::LaunchId),
     /// A parallel group step, by step name.
     Step(String),
 }

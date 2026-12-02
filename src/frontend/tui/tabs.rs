@@ -16,6 +16,7 @@ use ratatui::layout::Rect;
 use crate::command::dispatch::CommandOutcome;
 use crate::command::error::CommandError;
 use crate::command::git_summary::GitSummaryPoller;
+use crate::data::launch_metadata::{LaunchId, LaunchMetadata};
 use crate::data::program_status::EffectiveStatus;
 use crate::data::session::{Session, SessionId};
 use crate::engine::agent_runtime::execution::{AgentStats, StuckEvent};
@@ -99,44 +100,31 @@ pub struct TextSelection {
     pub snapshot: Vec<Vec<String>>,
 }
 
-/// Live container metadata, populated while a containerized command runs.
+/// Live container observations, populated while a containerized command runs.
+///
+/// What the launch *is* (agent, runtime, transport, step) is not here: it is
+/// the Layer 2 published [`LaunchMetadata`] held on [`ContainerSlot::launch`].
 #[derive(Debug, Clone)]
 pub struct ContainerInfo {
-    pub agent_display_name: String,
     pub container_name: String,
     pub start_time: Instant,
     pub latest_stats: Option<AgentStats>,
     /// History of `(cpu_percent, memory_mb)` samples for averaging in the
     /// post-exit summary bar.
     pub stats_history: Vec<(f64, f64)>,
-    /// Whether the active runtime is sandbox-class (e.g.
-    /// `docker-sbx-experimental`) rather than container-class. Drives the
-    /// overlay title — "(sandboxed)" vs "(containerized)".
-    pub sandboxed: bool,
-    /// Set when this container runs a workflow setup/teardown step instead of
-    /// an agent: the step's title, shown in place of the agent name.
-    pub phase_step_title: Option<String>,
 }
 
 impl ContainerInfo {
-    /// Record one stats sample, unless it names a different container than
-    /// this slot's (a sample that raced a relaunch).
+    /// Record one stats sample of this slot's own container. A sample is
+    /// dropped while the launch has not published its container name, and
+    /// when it names another container (a sample that raced a relaunch).
     pub fn record_stats(&mut self, stats: AgentStats) {
-        if !self.container_name.is_empty() && self.container_name != stats.name {
+        if self.container_name.is_empty() || self.container_name != stats.name {
             return;
         }
         self.stats_history
             .push((stats.cpu_percent, stats.memory_mb));
         self.latest_stats = Some(stats);
-    }
-
-    /// What the container window, its minimized bar and the post-exit
-    /// summary call this container: the setup/teardown step it runs, or
-    /// else the agent's display name.
-    pub fn display_name(&self) -> &str {
-        self.phase_step_title
-            .as_deref()
-            .unwrap_or(&self.agent_display_name)
     }
 }
 
@@ -168,8 +156,12 @@ pub enum AgentWindowKind {
 /// selects whether it is driven by that stdio/PTY machinery or by a structured
 /// ACP update stream (in which case the vt100 fields stay inert).
 pub struct ContainerSlot {
-    /// Identity of this launch, independent of its reusable workflow step name.
-    pub launch_id: uuid::Uuid,
+    /// The launch this slot currently shows, exactly as Layer 2 published it
+    /// (`SequentialLaunched`, `Launched`, `LaunchDescribed`, or the submitted
+    /// command's first launch). Its `launch_id` is the identity every
+    /// launch-scoped update is checked against; its facts are what the frame
+    /// presenter formats. The TUI never fills a gap in it.
+    pub launch: LaunchMetadata,
     /// Whether this slot is a stdio (PTY/vt100) window or an ACP window.
     /// Stdio is the default; ACP slots carry their shared render state here.
     pub kind: AgentWindowKind,
@@ -179,9 +171,9 @@ pub struct ContainerSlot {
     /// only the producer's history), and never touches the vt100 scrollback
     /// path stdio slots use. Unused for stdio slots.
     pub acp_scroll_offset: usize,
-    /// Workflow step this container runs, or empty for non-workflow
-    /// commands and sequential workflow steps (whose step name comes from
-    /// the workflow view state instead).
+    /// Routing key for step-keyed updates: the parallel/attach step this slot
+    /// was opened for, or empty for the sequential backbone. Presentation of
+    /// the step comes from `launch.facts.step`, never from this key.
     pub step_name: String,
     pub vt100_parser: vt100::Parser,
     pub region_scroll: crate::frontend::tui::region_scroll::RegionScrollEmulator,
@@ -228,17 +220,23 @@ impl ContainerSlot {
     /// and never supply a container name for input or later polling.
     pub fn set_runtime_name(&mut self, container_name: String) {
         if let Some(info) = self.container_info.as_mut() {
+            if info.container_name != container_name {
+                // Observations of any other container never count toward
+                // this one's summary averages.
+                info.stats_history.clear();
+            }
             info.container_name = container_name;
             info.latest_stats = None;
         }
     }
 
-    /// Create a fresh slot for a newly-launched container. The PTY parser
+    /// Create a fresh slot for a newly-published launch. The PTY parser
     /// starts at 80x24 and is sized to the real overlay dimensions as soon
     /// as they are known; live I/O channels are attached by the caller.
-    pub fn new(step_name: String, agent_display_name: String, scrollback: usize) -> Self {
+    /// `step_name` is the routing key (empty for the sequential backbone).
+    pub fn new(step_name: String, launch: LaunchMetadata, scrollback: usize) -> Self {
         Self {
-            launch_id: uuid::Uuid::new_v4(),
+            launch,
             kind: AgentWindowKind::Stdio,
             acp_scroll_offset: 0,
             step_name,
@@ -246,13 +244,10 @@ impl ContainerSlot {
             region_scroll: crate::frontend::tui::region_scroll::RegionScrollEmulator::new(),
             alt_stripper: AltScreenStripper::default(),
             container_info: Some(ContainerInfo {
-                agent_display_name,
                 container_name: String::new(),
                 start_time: Instant::now(),
                 latest_stats: None,
                 stats_history: Vec::new(),
-                sandboxed: false,
-                phase_step_title: None,
             }),
             container_stdout_rx: None,
             container_stdin_tx: None,
@@ -274,8 +269,8 @@ impl ContainerSlot {
     /// (no PTY stream feeds them); the window renders from `state` instead.
     /// `state` is the same handle the ACP frontend appends updates to, so the
     /// caller shares one `Arc` between the slot and the frontend.
-    pub fn new_acp(step_name: String, agent_display_name: String, state: SharedAcpState) -> Self {
-        let mut slot = Self::new(step_name, agent_display_name, 0);
+    pub fn new_acp(step_name: String, launch: LaunchMetadata, state: SharedAcpState) -> Self {
+        let mut slot = Self::new(step_name, launch, 0);
         slot.kind = AgentWindowKind::Acp(state);
         slot
     }
@@ -293,12 +288,21 @@ impl ContainerSlot {
         }
     }
 
-    /// Agent display name for the minimized bar, falling back to "agent".
-    pub fn agent_name(&self) -> &str {
-        self.container_info
-            .as_ref()
-            .map(|i| i.display_name())
-            .unwrap_or("agent")
+    /// The launch this slot shows.
+    pub fn launch_id(&self) -> LaunchId {
+        self.launch.launch_id
+    }
+
+    /// Apply a later description of the launch this slot already shows
+    /// (`LaunchDescribed`). Defensive identity check only: a description of
+    /// any other launch is dropped and `false` returned. The new facts replace
+    /// the slot's facts as a whole; nothing from before is kept.
+    pub fn describe(&mut self, launch: LaunchMetadata) -> bool {
+        if launch.launch_id != self.launch.launch_id {
+            return false;
+        }
+        self.launch = launch;
+        true
     }
 
     /// Elapsed run time for the minimized bar.
@@ -710,15 +714,9 @@ pub fn tab_color(tab: &Tab) -> ratatui::style::Color {
         ExecutionPhase::Error { .. } => Color::Red,
         ExecutionPhase::Running { .. } => {
             if tab.container_window_state != ContainerWindowState::Hidden {
-                // The container-visible "running" color is the agent-window
-                // identity color: purple when the focused slot is an ACP
-                // window, green for a stdio one. The Blue/Red/DarkGray phase
-                // states below and above are unchanged.
-                if tab.focused_slot().is_some_and(|s| s.is_acp()) {
-                    crate::frontend::tui::acp_view::ACP_BORDER_COLOR
-                } else {
-                    Color::Green
-                }
+                // A visible agent window is green whatever its transport; a
+                // reported status already won above.
+                Color::Green
             } else {
                 Color::Blue
             }
@@ -727,17 +725,9 @@ pub fn tab_color(tab: &Tab) -> ratatui::style::Color {
     }
 }
 
-/// Execution window border color based on phase and focus.
-///
-/// `acp` is `true` when the focused agent slot is an ACP window: the only
-/// green state (focused + Done) then becomes the ACP identity color, matching
-/// [`tab_color`]. The Blue/Gray/Red/DarkGray phase states are unchanged — the
-/// stdio window's appearance is identical (callers pass `acp = false`).
-pub fn window_border_color(
-    phase: &ExecutionPhase,
-    focused: bool,
-    acp: bool,
-) -> ratatui::style::Color {
+/// Execution window border color based on phase and focus. The agent
+/// window's transport plays no part in it.
+pub fn window_border_color(phase: &ExecutionPhase, focused: bool) -> ratatui::style::Color {
     use ratatui::style::Color;
     match phase {
         ExecutionPhase::Error { .. } => Color::Red,
@@ -750,11 +740,7 @@ pub fn window_border_color(
         }
         ExecutionPhase::Done { .. } => {
             if focused {
-                if acp {
-                    crate::frontend::tui::acp_view::ACP_BORDER_COLOR
-                } else {
-                    Color::Green
-                }
+                Color::Green
             } else {
                 Color::Gray
             }

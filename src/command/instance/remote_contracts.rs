@@ -136,6 +136,7 @@ impl Unit {
 }
 fn slot(step_name: &str, terminal: Option<TerminalId>) -> SlotSnapshot {
     SlotSnapshot {
+        placement: None,
         slot_id: SlotId(uuid::Uuid::new_v4()),
         step_name: step_name.into(),
         agent_display_name: "claude".into(),
@@ -152,6 +153,8 @@ fn slot(step_name: &str, terminal: Option<TerminalId>) -> SlotSnapshot {
         sandboxed: false,
         phase_step_title: None,
         dormant: false,
+        // An older daemon's slot: identity only in the legacy fields.
+        launch: None,
     }
 }
 fn tab_snapshot(root: &Path, tab_id: TabId, slots: Vec<SlotSnapshot>) -> TabSnapshot {
@@ -253,6 +256,7 @@ async fn workflow_requests_survive_sequential_container_replacement() {
         slot_id: leader.slot_id,
         exit_code: None,
         final_screen: None,
+        retired: false,
     });
     unit.delta(InstanceDelta::SlotLaunched {
         tab_id: tab_id.clone(),
@@ -341,7 +345,7 @@ async fn attaching_mid_parallel_group_stashes_the_backbone_before_step_slots() {
         .iter()
         .position(|event| matches!(event, ContainerSlotEvent::GroupStarted))
         .expect("the snapshot must announce the parallel group");
-    let step = events . iter () . position (| event | matches ! (event , ContainerSlotEvent :: Launched { step_name , .. } if step_name == "build")) . expect ("the parallel step must launch") ;
+    let step = events . iter () . position (| event | matches ! (event , ContainerSlotEvent :: Launched { launch , .. } if launch.facts.step.as_deref() == Some("build"))) . expect ("the parallel step must launch") ;
     assert!(group < step, "the TUI must stash the backbone first");
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -388,19 +392,19 @@ async fn reconnect_reconciles_parallel_transitions_and_cleared_reports() {
         .iter()
         .position(|event| matches!(event, ContainerSlotEvent::GroupStarted))
         .unwrap();
-    let launched = queued . iter () . position (| event | matches ! (event , ContainerSlotEvent :: Launched { step_name , .. } if step_name == "build")) . unwrap () ;
+    let launched = queued . iter () . position (| event | matches ! (event , ContainerSlotEvent :: Launched { launch , .. } if launch.facts.step.as_deref() == Some("build"))) . unwrap () ;
     assert!(group_started < launched);
-    assert ! (queued . iter () . any (| event | matches ! (event , ContainerSlotEvent :: Reported { step_name , status : Some (_) } if step_name == "build")));
-    assert ! (queued . iter () . any (| event | matches ! (event , ContainerSlotEvent :: YoloTick { step_name , remaining_secs : 5 } if step_name == "build")));
+    assert ! (queued . iter () . any (| event | matches ! (event , ContainerSlotEvent :: Reported { step_name , status : Some (_), .. } if step_name == "build")));
+    assert ! (queued . iter () . any (| event | matches ! (event , ContainerSlotEvent :: YoloTick { step_name , remaining_secs : 5, .. } if step_name == "build")));
     let mut cleared = group;
     cleared.slots[1].program_status = None;
     cleared.slots[1].yolo = None;
     cleared.slots[1].container_name = "replacement-container".into();
     unit.welcome(instance_snapshot(vec![cleared]));
     let queued: Vec<_> = events.lock().unwrap().drain(..).collect();
-    assert ! (queued . iter () . any (| event | matches ! (event , ContainerSlotEvent :: Reported { step_name , status : None } if step_name == "build")));
-    assert ! (queued . iter () . any (| event | matches ! (event , ContainerSlotEvent :: YoloFinished { step_name } if step_name == "build")));
-    assert ! (queued . iter () . any (| event | matches ! (event , ContainerSlotEvent :: ContainerName { step_name , container_name } if step_name == "build" && container_name == "replacement-container")));
+    assert ! (queued . iter () . any (| event | matches ! (event , ContainerSlotEvent :: Reported { step_name , status : None, .. } if step_name == "build")));
+    assert ! (queued . iter () . any (| event | matches ! (event , ContainerSlotEvent :: YoloFinished { step_name, .. } if step_name == "build")));
+    assert ! (queued . iter () . any (| event | matches ! (event , ContainerSlotEvent :: ContainerName { step_name , container_name, .. } if step_name == "build" && container_name == "replacement-container")));
     let replacement = slot("review", None);
     unit.welcome(instance_snapshot(vec![tab_snapshot(
         &unit.root,
@@ -420,7 +424,7 @@ async fn reconnect_reconciles_parallel_transitions_and_cleared_reports() {
         group_finished < launched,
         "restore the backbone before replacing it"
     );
-    assert ! (queued . iter () . all (| event | ! matches ! (event , ContainerSlotEvent :: Launched { step_name , .. } if step_name == "review")) , "the next sequential step must not become a parallel slot");
+    assert ! (queued . iter () . all (| event | ! matches ! (event , ContainerSlotEvent :: Launched { launch , .. } if launch.facts.step.as_deref() == Some("review"))) , "the next sequential step must not become a parallel slot");
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_closed_dialogs_late_response_cannot_answer_the_next_dialog() {
@@ -527,7 +531,10 @@ async fn reconnect_acknowledges_a_submitted_workflow_from_its_snapshot_slot() {
         .try_recv()
         .expect("snapshot must accept the submit")
         .unwrap();
-    assert_eq!(ack.display.agent_display_name, "claude");
+    // An older daemon's slot: the agent comes from that slot's own
+    // recorded name; its runtime stays unknown (no `sandboxed` guess).
+    assert_eq!(ack.launch.facts.subject.label(), Some("claude"));
+    assert_eq!(ack.launch.facts.runtime, None);
     assert!(ack.display.unattended);
     assert!(unit.backend.shared.lock().tabs[0].run.is_some());
 }
@@ -562,6 +569,7 @@ async fn an_exit_frame_delivers_its_final_screen_before_closing_the_slot() {
         slot_id: backbone.slot_id,
         exit_code: Some(0),
         final_screen: Some(b"final grid".to_vec()),
+        retired: false,
     });
     assert_eq!(run.slot_io.stdout_rx.try_recv().unwrap(), b"final grid");
     assert!(output.lock().unwrap().send_live(b"late frame".to_vec()));
@@ -728,4 +736,299 @@ async fn squad_detach_barrier_keeps_late_deltas_and_completion_on_retired_feeds(
     assert!(presenter.container.events.lock().unwrap().is_empty());
     assert!(feeds.command_result_rx.try_recv().is_err());
     assert!(!presenter.command_cancel.is_cancelled());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn remote_preserves_launch_identity_metadata_and_reconnect_clear() {
+    use crate::data::{
+        config::runtime::RuntimeKind,
+        launch_metadata::{LaunchFacts, LaunchId},
+        program_status::ProgramState,
+        session::AgentName,
+    };
+    let unit = unit("command::instance::remote::contracts::remote_preserves_launch_identity_metadata_and_reconnect_clear");
+    let tab_id = TabId::new();
+    let make_launch = |name: &str, runtime| {
+        LaunchMetadata::new(
+            LaunchId::new(),
+            LaunchFacts::agent(AgentName::new(name).unwrap(), None)
+                .on_runtime(Some(runtime))
+                .for_step("review"),
+        )
+    };
+    let backbone = make_launch("custom-leader", RuntimeKind::BuiltinExperimental);
+    let leader =
+        SlotSnapshot::for_launch(SlotId(uuid::Uuid::new_v4()), backbone.clone(), None, false);
+    unit.welcome(instance_snapshot(vec![tab_snapshot(
+        &unit.root,
+        tab_id.clone(),
+        vec![leader.clone()],
+    )]));
+    let InitialTabOpened::Normal { tab } = unit.backend.open_initial(session_spec(&unit.root))
+    else {
+        panic!("missing tab")
+    };
+    let StartupRun::Started(submitted) = tab.startup else {
+        panic!("missing startup")
+    };
+    assert_eq!(submitted.launch, backbone);
+    let events = tab.feeds.container.events.clone();
+    events.lock().unwrap().clear();
+    let mut described = backbone.clone();
+    described.facts = LaunchFacts::agent(
+        AgentName::new("resolved-leader").unwrap(),
+        Some("actual".into()),
+    )
+    .on_runtime(Some(RuntimeKind::DockerSbxExperimental));
+    unit.delta(InstanceDelta::SlotLaunchDescribed {
+        tab_id: tab_id.clone(),
+        slot_id: leader.slot_id,
+        launch: described.clone(),
+    });
+    let unrelated = make_launch("obsolete", RuntimeKind::Docker);
+    unit.delta(InstanceDelta::SlotLaunchDescribed {
+        tab_id: tab_id.clone(),
+        slot_id: leader.slot_id,
+        launch: unrelated,
+    });
+    let queued: Vec<_> = events.lock().unwrap().drain(..).collect();
+    assert_eq!(
+        queued
+            .iter()
+            .filter(|e| matches!(e, ContainerSlotEvent::LaunchDescribed { .. }))
+            .count(),
+        1
+    );
+    assert!(queued.iter().any(
+        |e| matches!(e, ContainerSlotEvent::LaunchDescribed { launch } if launch == &described)
+    ));
+
+    let launch = make_launch("custom-reviewer", RuntimeKind::Docker);
+    let mut step =
+        SlotSnapshot::for_launch(SlotId(uuid::Uuid::new_v4()), launch.clone(), None, false);
+    step.placement = Some(crate::data::instance_snapshot::SlotPlacement::Step);
+    unit.delta(InstanceDelta::SlotLaunched {
+        tab_id: tab_id.clone(),
+        slot: step.clone(),
+    });
+    let status = Some(EffectiveStatus {
+        state: ProgramState::Blocked,
+        kind: None,
+        progress: None,
+        msg: None,
+        app: None,
+        id: None,
+    });
+    unit.frame(EngineFrame::ProgramStatus {
+        tab_id: tab_id.clone(),
+        slot_id: step.slot_id,
+        status: status.clone(),
+    });
+    let queued: Vec<_> = events.lock().unwrap().drain(..).collect();
+    assert!(queued.iter().any(
+        |e| matches!(e, ContainerSlotEvent::Launched { launch: actual, .. } if actual == &launch)
+    ));
+    assert!(queued.iter().any(|e| matches!(e, ContainerSlotEvent::Reported { launch_id, status: actual, .. } if launch_id == &launch.launch_id && actual == &status)));
+    // Reconnect to the same live slot: authoritative clear must reach that
+    // same launch, even though no new SlotLaunched delta arrives.
+    step.program_status = None;
+    unit.welcome(instance_snapshot(vec![tab_snapshot(
+        &unit.root,
+        tab_id,
+        vec![leader, step],
+    )]));
+    assert!(events.lock().unwrap().iter().any(|e| matches!(e, ContainerSlotEvent::Reported { launch_id, status: None, .. } if launch_id == &launch.launch_id)));
+}
+
+fn placed(
+    launch: LaunchMetadata,
+    placement: crate::data::instance_snapshot::SlotPlacement,
+) -> SlotSnapshot {
+    let mut slot = SlotSnapshot::for_launch(SlotId(uuid::Uuid::new_v4()), launch, None, false);
+    slot.placement = Some(placement);
+    slot
+}
+
+/// WI 0113 F2: the relay retires an attach's submit-time window without a
+/// successor; the viewer queues the same typed removal the local command
+/// queues, for its own bound launch, then the target window.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_retired_backbone_is_removed_by_launch_not_left_blank() {
+    use crate::data::instance_snapshot::SlotPlacement;
+    use crate::data::launch_metadata::{LaunchFacts, LaunchId};
+    let unit = unit(
+        "command::instance::remote::contracts::a_retired_backbone_is_removed_by_launch_not_left_blank",
+    );
+    let tab_id = TabId::new();
+    let submitted = placed(
+        LaunchMetadata::unknown(LaunchId::new()),
+        SlotPlacement::Sequential,
+    );
+    unit.welcome(instance_snapshot(vec![tab_snapshot(
+        &unit.root,
+        tab_id.clone(),
+        vec![submitted.clone()],
+    )]));
+    let InitialTabOpened::Normal { tab } = unit.backend.open_initial(session_spec(&unit.root))
+    else {
+        panic!("expected the daemon tab");
+    };
+    let StartupRun::Started(bound) = tab.startup else {
+        panic!("missing startup")
+    };
+    let events = tab.feeds.container.events.clone();
+    events.lock().unwrap().clear();
+    let target = placed(
+        LaunchMetadata::new(LaunchId::new(), LaunchFacts::default().for_step("attach")),
+        SlotPlacement::Step,
+    );
+    unit.delta(InstanceDelta::SlotExited {
+        tab_id: tab_id.clone(),
+        slot_id: submitted.slot_id,
+        exit_code: None,
+        final_screen: None,
+        retired: true,
+    });
+    unit.delta(InstanceDelta::SlotLaunched {
+        tab_id,
+        slot: target.clone(),
+    });
+    let queued: Vec<_> = events.lock().unwrap().drain(..).collect();
+    assert!(
+        matches!(&queued[..2], [
+            ContainerSlotEvent::SequentialRetired { launch_id },
+            ContainerSlotEvent::Launched { launch, .. },
+        ] if *launch_id == bound.launch.launch_id && launch.launch_id == target.launch_metadata().launch_id),
+        "{:?}",
+        queued
+            .iter()
+            .map(std::mem::discriminant)
+            .collect::<Vec<_>>()
+    );
+}
+
+/// WI 0113 F3: a snapshot whose only live windows are group steps (the
+/// sequential slot before the group already exited) binds no second window:
+/// the provisional bound one is retired, each step opens once, and after the
+/// group the next sequential slot is a launch of its own, not a description
+/// of the retired one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_step_only_snapshot_binds_no_backbone_and_later_launches_its_own() {
+    use crate::data::instance_snapshot::SlotPlacement;
+    use crate::data::launch_metadata::{LaunchFacts, LaunchId};
+    let unit = unit(
+        "command::instance::remote::contracts::a_step_only_snapshot_binds_no_backbone_and_later_launches_its_own",
+    );
+    let tab_id = TabId::new();
+    let review = placed(
+        LaunchMetadata::new(LaunchId::new(), LaunchFacts::default().for_step("review")),
+        SlotPlacement::Step,
+    );
+    let lint = placed(
+        LaunchMetadata::new(LaunchId::new(), LaunchFacts::default().for_step("lint")),
+        SlotPlacement::Step,
+    );
+    unit.welcome(instance_snapshot(vec![tab_snapshot(
+        &unit.root,
+        tab_id.clone(),
+        vec![review.clone(), lint.clone()],
+    )]));
+    let InitialTabOpened::Normal { tab } = unit.backend.open_initial(session_spec(&unit.root))
+    else {
+        panic!("expected the daemon tab");
+    };
+    let StartupRun::Started(bound) = tab.startup else {
+        panic!("missing startup")
+    };
+    assert_ne!(bound.launch.launch_id, review.launch_metadata().launch_id);
+    let events = tab.feeds.container.events.clone();
+    let queued: Vec<_> = events.lock().unwrap().drain(..).collect();
+    assert!(queued.iter().any(|e| matches!(e,
+        ContainerSlotEvent::SequentialRetired { launch_id } if *launch_id == bound.launch.launch_id)));
+    let launched: Vec<_> = queued
+        .iter()
+        .filter_map(|e| match e {
+            ContainerSlotEvent::Launched { launch, .. } => launch.facts.step.clone(),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(launched, ["review", "lint"]);
+    assert!(!queued
+        .iter()
+        .any(|e| matches!(e, ContainerSlotEvent::SequentialLaunched { .. })));
+
+    unit.delta(InstanceDelta::GroupFinished {
+        tab_id: tab_id.clone(),
+    });
+    let next = placed(
+        LaunchMetadata::new(LaunchId::new(), LaunchFacts::default().for_step("publish")),
+        SlotPlacement::Sequential,
+    );
+    unit.delta(InstanceDelta::SlotLaunched {
+        tab_id,
+        slot: next.clone(),
+    });
+    let queued: Vec<_> = events.lock().unwrap().drain(..).collect();
+    assert!(
+        queued.iter().any(|e| matches!(e,
+            ContainerSlotEvent::SequentialLaunched { launch, .. }
+                if launch.launch_id == next.launch_metadata().launch_id)),
+        "the next sequential slot gets its own window and I/O"
+    );
+    assert!(!queued
+        .iter()
+        .any(|e| matches!(e, ContainerSlotEvent::LaunchDescribed { .. })));
+}
+
+/// WI 0113 F6: the presenter names a window by its launch; a step window's
+/// wire slot id is a different id. A window request leaves this viewer with
+/// the engine's slot id, so the host can resolve and claim that window.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn window_requests_name_the_engine_slot_not_the_launch() {
+    use crate::data::frontend_protocol::ContainerWindowStateWire;
+    use crate::data::instance_snapshot::SlotPlacement;
+    use crate::data::launch_metadata::{LaunchFacts, LaunchId};
+    let mut unit = unit(
+        "command::instance::remote::contracts::window_requests_name_the_engine_slot_not_the_launch",
+    );
+    let tab_id = TabId::new();
+    let backbone = placed(
+        LaunchMetadata::unknown(LaunchId::new()),
+        SlotPlacement::Sequential,
+    );
+    let mut review = placed(
+        LaunchMetadata::new(LaunchId::new(), LaunchFacts::default().for_step("review")),
+        SlotPlacement::Step,
+    );
+    review.dormant = false;
+    let mut backbone_dormant = backbone.clone();
+    backbone_dormant.dormant = true;
+    assert_ne!(review.slot_id.0, review.launch_metadata().launch_id.0);
+    unit.welcome(instance_snapshot(vec![tab_snapshot(
+        &unit.root,
+        tab_id.clone(),
+        vec![backbone_dormant, review.clone()],
+    )]));
+    let InitialTabOpened::Normal { .. } = unit.backend.open_initial(session_spec(&unit.root))
+    else {
+        panic!("expected the daemon tab");
+    };
+    unit.sent();
+    for (launch, wire) in [
+        (review.launch_metadata().launch_id, review.slot_id),
+        (backbone.launch_metadata().launch_id, backbone.slot_id),
+    ] {
+        unit.backend.ui_request(UiRequest::SetContainerWindow {
+            tab_id: tab_id.clone(),
+            slot_id: SlotId(launch.0),
+            state: ContainerWindowStateWire::Maximized,
+        });
+        let sent = unit.sent();
+        assert!(
+            sent.iter().any(|frame| matches!(frame,
+                FrontendFrame::UiRequest(UiRequest::SetContainerWindow { slot_id, .. })
+                    if *slot_id == wire)),
+            "{sent:?}"
+        );
+    }
 }

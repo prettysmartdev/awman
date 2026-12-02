@@ -135,7 +135,16 @@
         "yolo": null,
         "sandboxed": false,
         "phase_step_title": null,
-        "dormant": false
+        "dormant": false,
+        "launch": {
+          "launch_id": "c3d4e5f6-a7b8-4c9d-9e0f-1a2b3c4d5e6f",
+          "subject": {
+            "kind": "agent",
+            "name": "Codex"
+          },
+          "runtime": "docker",
+          "transport": "stdio"
+        }
       }
     }
   },
@@ -458,8 +467,34 @@
       "sidebar_visible": true,
       "selected": null,
       "entries": [
-        { "id": null, "name": "Default", "abbreviation": "D", "status": { "state": "ready" }, "tabs": [], "last_tab": null, "attention": 0, "setup_source": null, "revision": null, "repos": [] },
-        { "id": "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee", "name": "Fixture project", "abbreviation": "FP", "status": { "state": "ready" }, "tabs": [], "last_tab": null, "attention": 1, "setup_source": "primaryRepo", "revision": "fixture-rev", "repos": [] }
+        {
+          "id": null,
+          "name": "Default",
+          "abbreviation": "D",
+          "status": {
+            "state": "ready"
+          },
+          "tabs": [],
+          "last_tab": null,
+          "attention": 0,
+          "setup_source": null,
+          "revision": null,
+          "repos": []
+        },
+        {
+          "id": "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+          "name": "Fixture project",
+          "abbreviation": "FP",
+          "status": {
+            "state": "ready"
+          },
+          "tabs": [],
+          "last_tab": null,
+          "attention": 1,
+          "setup_source": "primaryRepo",
+          "revision": "fixture-rev",
+          "repos": []
+        }
       ],
       "malformed": []
     }

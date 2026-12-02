@@ -605,6 +605,7 @@ export interface AcpSlotWire {
 
 // Rust: data::instance_snapshot::SlotSnapshot
 export interface SlotSnapshot {
+  placement?: 'sequential' | 'step';
   slot_id: SlotId;
   step_name: string;
   agent_display_name: string;
@@ -618,7 +619,8 @@ export interface SlotSnapshot {
   stuck: boolean;
   countdown_kind: CountdownKind;
   yolo: YoloState | null;
-  sandboxed: boolean;
+  sandboxed?: boolean;
+  launch?: { launch_id: string; subject?: { kind: string; name?: string; model?: string; title?: string }; runtime?: string; transport?: string; step?: string };
   phase_step_title: string | null;
   dormant: boolean;
 }

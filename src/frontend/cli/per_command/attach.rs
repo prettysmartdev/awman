@@ -144,6 +144,7 @@ impl AttachCommandFrontend for CliFrontend {
     }
     fn bind_terminal(
         &mut self,
+        _slot: crate::command::commands::attach::AttachSlot,
         mut stream: TerminalStream,
         read_only: bool,
         policy: HostOutputPolicy,

@@ -903,6 +903,12 @@ leader and continuing into the workflow that leader starts. It follows parallel
 workflow terminals as they appear and removes them when they exit. The follower
 is pinned to that run; it never switches to a later run of the same task.
 
+Each attached window is titled with the agent and runtime of the terminal it
+shows, such as `🔒 codex (microvm)`, and is coloured by that agent's reported
+status. Status comes from the replayed output and later reports, so a window can
+stay green until the agent next reports. See
+[Window titles and colours](02-using-the-tui.md#window-titles-and-colours).
+
 **Ctrl-\\** or **Ctrl-C** ends the local attachment, including while waiting.
 The next frame shows the same tab's task cards, with your selection retained.
 Task-list polling continues, and **a** starts a new follow of the still-running

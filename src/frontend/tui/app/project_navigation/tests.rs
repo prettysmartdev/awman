@@ -403,7 +403,14 @@ async fn background_output_and_attention_tick_without_switching_projects() {
     let (mut app, backend) = fixture(&s);
     let id = create(&mut app, draft(&s, "Payments", SetupSource::PrimaryRepo));
     let index = named_tab(&mut app, &backend, id);
-    app.tabs[index].start_container("agent".into(), "owned-test-slot".into(), 40, 10);
+    app.tabs[index].start_container(
+        crate::data::launch_metadata::LaunchMetadata::unknown(
+            crate::data::launch_metadata::LaunchId::new(),
+        ),
+        "owned-test-slot".into(),
+        40,
+        10,
+    );
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
     app.tabs[index].container_slots[0].container_stdout_rx = Some(rx.into());
     let session = app.tabs[index].session_id;
@@ -444,7 +451,14 @@ async fn shortcuts_precede_pty_and_modals_keep_project_keys() {
     let (mut app, backend) = fixture(&s);
     create(&mut app, draft(&s, "Payments", SetupSource::PrimaryRepo));
     select(&mut app, None);
-    app.tabs[0].start_container("agent".into(), "owned-test-slot".into(), 40, 10);
+    app.tabs[0].start_container(
+        crate::data::launch_metadata::LaunchMetadata::unknown(
+            crate::data::launch_metadata::LaunchId::new(),
+        ),
+        "owned-test-slot".into(),
+        40,
+        10,
+    );
     app.tabs[0].container_window_state = ContainerWindowState::Maximized;
     app.tabs[0].execution_phase = ExecutionPhase::Running {
         command: "chat".into(),
@@ -632,7 +646,14 @@ async fn empty_project_and_picker_never_forward_to_a_hidden_pty() {
     let s = crate::data::project::testing::sandbox(TestCase::component("frontend::tui::app::project_navigation::tests::empty_project_and_picker_never_forward_to_a_hidden_pty"));
     let (mut app, _) = fixture(&s);
     let id = create(&mut app, draft(&s, "Payments", SetupSource::PrimaryRepo));
-    app.tabs[0].start_container("agent".into(), "owned-test-slot".into(), 40, 10);
+    app.tabs[0].start_container(
+        crate::data::launch_metadata::LaunchMetadata::unknown(
+            crate::data::launch_metadata::LaunchId::new(),
+        ),
+        "owned-test-slot".into(),
+        40,
+        10,
+    );
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     app.tabs[0].container_slots[0].container_stdin_tx = Some(tx);
     app.tabs[0].container_window_state = ContainerWindowState::Maximized;

@@ -39,6 +39,9 @@ impl AgentFrontend for InstanceCommandFrontend {
         }
         if let AgentStatus::Running { ref container_name } = status {
             if !self.parallel_group_active {
+                // A prepared launch that was never described is announced
+                // (as unknown) before its container name is attached to it.
+                self.announce_pending_launch();
                 self.container.running(container_name.clone());
             }
         }
@@ -61,17 +64,12 @@ impl AgentFrontend for InstanceCommandFrontend {
                 None => io,
             };
         }
-        // The slot is normally refilled by `report_step_interactive_launch`
-        // before each container launch. Launch paths that skip that hook
-        // (e.g. a remediation agent) must not crash the whole command task —
-        // build fresh channels so the container still bridges into the TUI.
-        if self.container_io.is_none() {
-            self.recreate_container_io();
-        }
-        let io = self
-            .container_io
-            .take()
-            .expect("recreate_container_io always fills the slot");
+        // A launch normally announced its facts before its I/O is taken.
+        // One that did not (a pending phase step, a route that publishes
+        // nothing) is announced now — as unknown, never with the previous
+        // launch's metadata — and a launch whose I/O was already taken gets
+        // fresh channels so the container still bridges into the window.
+        let io = self.take_launch_io();
         match &self.worker_events {
             Some(recorder) => recorder.io(io),
             None => io,
