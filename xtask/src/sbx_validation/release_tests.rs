@@ -1089,7 +1089,9 @@ fn remote_reconciliation_stops_a_term_resistant_worker_before_removing_scratch()
         f.s.command("sh")
             .args(["-s", "--", "run", name])
             .stdin(Stdin::Bytes(
-                b"echo worker-ready\ntrap '' TERM\nwhile :; do sleep 1; done\n".to_vec(),
+                // Keep a child alive throughout reconciliation: short sleeps
+                // could exit before the leak check and hide a parent-only kill.
+                b"trap '' TERM\nsleep 60 &\necho worker-ready\nwait\n".to_vec(),
             ))
             .ready(Ready::StdoutLine("worker-ready".into()))
             .deadline(Duration::from_secs(30))
