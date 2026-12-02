@@ -202,12 +202,49 @@ pub struct WorkItemsConfig {
     pub providers: Option<BTreeMap<String, WorkItemProviderConfig>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub linear: Option<LinearWorkItemsConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub github: Option<GithubWorkItemsConfig>,
+}
+
+/// `workItems.github`: project settings only.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct GithubWorkItemsConfig {
+    /// `owner/repo` whose issues a bare number resolves to for a project with
+    /// project-owned setup, instead of the primary repository's origin.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repository: Option<String>,
+}
+
+/// Parse a `workItems.github.repository` value: exactly `owner/repo`.
+pub fn parse_github_repository_setting(
+    value: &str,
+) -> Result<crate::data::work_item_ref::GithubRepository, String> {
+    let invalid = || format!("{value:?} is not a GitHub repository of the form owner/repo");
+    if value.trim() != value || value.matches('/').count() != 1 || value.contains('#') {
+        return Err(invalid());
+    }
+    match crate::data::work_item_ref::WorkItemRef::parse(&format!("{value}#1")) {
+        Ok(crate::data::work_item_ref::WorkItemRef::Github {
+            repository: Some(repository),
+            ..
+        }) => Ok(repository),
+        _ => Err(invalid()),
+    }
 }
 
 impl WorkItemsConfig {
     pub fn validate_providers(&self) -> Result<(), WorkItemConfigError> {
         for (name, provider) in self.providers.iter().flatten() {
             provider.validate(name)?;
+        }
+        Ok(())
+    }
+
+    /// `github.repository`, when present, is `owner/repo`.
+    pub fn validate_github(&self) -> Result<(), String> {
+        if let Some(repository) = self.github.as_ref().and_then(|g| g.repository.as_deref()) {
+            parse_github_repository_setting(repository)?;
         }
         Ok(())
     }
@@ -219,6 +256,43 @@ impl WorkItemsConfig {
         }
         Ok(())
     }
+}
+
+/// Under primary-repository setup, work items live in the primary repository.
+/// A project-layer `workItems.dir` would silently read the project folder
+/// instead and hide the primary's own directory, so it is refused.
+pub fn refuse_project_work_item_settings(
+    project_file: &crate::data::config::ConfigFile,
+    setup_source: crate::data::project::SetupSource,
+) -> Result<(), String> {
+    if setup_source == crate::data::project::SetupSource::PrimaryRepo
+        && project_file
+            .work_items
+            .as_ref()
+            .is_some_and(|w| w.dir.is_some())
+    {
+        return Err(
+            "workItems.dir in project settings is not allowed when the project uses its \
+                    primary repository's setup; set it in the primary repository's \
+                    .awman/config.json, or switch the project to project-owned setup"
+                .into(),
+        );
+    }
+    if setup_source == crate::data::project::SetupSource::PrimaryRepo
+        && project_file
+            .work_items
+            .as_ref()
+            .and_then(|w| w.github.as_ref())
+            .is_some_and(|g| g.repository.is_some())
+    {
+        return Err(
+            "workItems.github.repository is only allowed for a project with project-owned \
+             setup; with primary-repository setup, GitHub issues come from the primary \
+             repository's origin"
+                .into(),
+        );
+    }
+    Ok(())
 }
 
 #[cfg(test)]

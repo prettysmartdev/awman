@@ -439,6 +439,8 @@ impl EffectiveConfig {
                     || path.starts_with("workItems.providers.")
                     || path == "project"
                     || path.starts_with("project.")
+                    || path == "workItems.github"
+                    || path.starts_with("workItems.github.")
             }) {
                 return Err(DataError::Other(format!(
                     "{path} cannot be supplied by environment variables or --set; use the appropriate configuration file or typed project operation"
@@ -539,6 +541,13 @@ impl EffectiveConfig {
         repo_root: &Path,
         setup_root: &Path,
     ) -> Result<(), DataError> {
+        if let Some(project) = &self.layers.project {
+            crate::data::config::work_items::refuse_project_work_item_settings(
+                &project.file,
+                project.setup_source,
+            )
+            .map_err(DataError::Other)?;
+        }
         let path = self.dockerfile_path(repo_root);
         if !path.starts_with(setup_root)
             || path
@@ -1052,6 +1061,38 @@ impl EffectiveConfig {
         resolve_under(self.path_base("workItems.dir", git_root), &dir)
     }
 
+    /// Only the sibling's work-item source and directory participate in workflow
+    /// candidate lookup. No environment, project, task or runtime settings merge.
+    pub fn sibling_work_items(
+        &self,
+        repo_file: &ConfigFile,
+    ) -> (Result<WorkItemSource, WorkItemConfigError>, PathBuf) {
+        let repo = repo_file.work_items.as_ref();
+        let global = self.layers.global.work_items.as_ref();
+        let source = repo
+            .and_then(|w| w.source.clone())
+            .or_else(|| global.and_then(|w| w.source.clone()))
+            .unwrap_or_default();
+        let source = match &source {
+            WorkItemSource::Invalid(value) => Err(WorkItemConfigError::UnknownSource {
+                value: value.clone(),
+            }),
+            WorkItemSource::Http { name } => self.work_item_providers().and_then(|p| {
+                if p.contains_key(name) {
+                    Ok(source.clone())
+                } else {
+                    Err(WorkItemConfigError::UnknownProvider { name: name.clone() })
+                }
+            }),
+            _ => Ok(source),
+        };
+        let dir = repo
+            .and_then(|w| w.dir.as_deref())
+            .or_else(|| global.and_then(|w| w.dir.as_deref()))
+            .unwrap_or(DEFAULT_WORK_ITEMS_DIR);
+        (source, PathBuf::from(dir))
+    }
+
     /// `workItems.template` resolved against `git_root`, else
     /// `<work items dir>/0000-template.md`.
     pub fn work_items_template(&self, git_root: &Path) -> PathBuf {
@@ -1068,6 +1109,27 @@ impl EffectiveConfig {
 
     /// Resolve the configured default work item source, validating that a
     /// selected HTTP provider exists in trusted global configuration.
+    /// The project's own GitHub issues repository (`workItems.github.repository`),
+    /// honoured only for a project with project-owned setup. `None` means bare
+    /// GitHub numbers use the primary repository's origin.
+    pub fn project_github_repository(
+        &self,
+    ) -> Option<crate::data::work_item_ref::GithubRepository> {
+        let project = self.layers.project.as_ref()?;
+        if project.setup_source != crate::data::project::SetupSource::Project {
+            return None;
+        }
+        let repository = project
+            .file
+            .work_items
+            .as_ref()?
+            .github
+            .as_ref()?
+            .repository
+            .as_deref()?;
+        super::work_items::parse_github_repository_setting(repository).ok()
+    }
+
     pub fn work_item_source(&self) -> Result<WorkItemSource, WorkItemConfigError> {
         let source = self
             .merged

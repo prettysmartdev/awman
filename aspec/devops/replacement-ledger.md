@@ -78,6 +78,21 @@ verified by rehearsal on real hosts and recorded in
 run or local fake-host tests do not stand in for them. Native breadth has no
 schedule.
 
+## Lease-image daemon coverage
+
+The former combined pull-runner image test repeated reuse, input invalidation,
+concurrent builds and eviction policy through five Git clones and a daemon
+restart. It intermittently exceeded the Windows component deadline. Under
+grand-architecture tenet 4, the daemon suite now retains only two wiring
+boundaries: a completed lease triggers image-budget cleanup, and startup
+cleanup remains owned until shutdown joins it. Each runs one mock-server lease.
+
+Reuse, invalidation, shared concurrent builds, active-image protection, ownership,
+budget selection and removal failures remain covered through production command
+interfaces in `src/command/worker/image_contracts.rs`. The reduction removes their
+duplicate full-daemon execution and the combined multi-lease/restart sequence;
+it does not add retries, extend deadlines or remove agent-isolation coverage.
+
 ## Continuing policy
 
 - Add tests for a concrete risk and choose the lowest tier that proves it.

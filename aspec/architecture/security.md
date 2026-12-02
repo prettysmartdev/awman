@@ -237,13 +237,17 @@ Project membership is organization, not authorization: it never grants filesyste
   repository, each auxiliary Git directory against the binding that owns it, and the setup folder)
   against its authority and pinned on-disk identity immediately before every runtime create —
   first launch, retry and recovery alike. One refused or missing mount refuses the whole launch;
-  awman never starts with a subset.
+  awman never starts with a subset on its own. The only reduced set is one a workflow entry
+  selects explicitly with `repos` (below), and it still requires every binding to pass these
+  checks.
 - A user overlay, context mount, output mount or agent-settings mount whose container path equals,
   contains or lies inside a project mount is refused, so nothing can hide or replace a repository
   or the setup folder. A read-only run mounts **every** repository and the setup folder read-only;
   a writable overlay overlapping any of them or their Git directories is refused.
-- A runtime that cannot mount the complete set refuses the launch before any agent starts with a
-  capability error (Docker Sandboxes, which accepts one workspace directory). Reuse keys and labels
+- A runtime that cannot mount the complete selected set refuses the launch before any agent starts
+  with a capability error (Docker Sandboxes, which accepts one workspace directory). A `repos`
+  selection of one repository does not turn a project launch into a single-workspace launch: the
+  capability requirement is unchanged. Reuse keys and labels
   of project launches include the project ID and a digest of its bindings, so a persistent sandbox
   or container can never be reused with a different workspace.
 - Remote and queued execution carries identifiers plus a target-owned admission/snapshot token (never client paths). The
@@ -460,6 +464,82 @@ A queued or remote named-project job runs only under an admission the executing 
   `GH_REPO` derived from the granted HTTPS remote). Only an *open* pull request for the branch
   counts as existing; a merged or closed one does not, and a new one is opened.
 - `WorkflowEngine` owns step state and `GitEngine` the Git mechanics; no frontend calls Git.
+- A secondary `push_branch` or `create_pull_request` entry without its own `publication` block is
+  refused when the workflow is validated, before prerequisites, worktrees or agents; the run-time
+  denial above remains as a second check. A `repos` selection never removes a publication target:
+  the entry's `repo` must be in its `repos`, so the publishing container mounts exactly the
+  repository it publishes (and whatever else the entry lists), and receives only that binding's
+  credential.
+- Outcomes are per binding and independent. A denied or failed publication changes no other
+  repository's outcome, is never retried with another credential, and leaves that checkout
+  retained and reported. Cancellation cleanup has no grants and publishes nothing.
+
+### Per-step repository mount scope (WI 0119)
+
+A workflow entry (agent step, setup or teardown entry) may list `repos`, the bound repositories
+mounted for its containers. It is a narrowing request from repository-trust content; it can only
+remove mounts.
+
+- **Authority is not narrowed.** Every binding is still canonicalized, authorized and
+  identity-checked when the project is pinned and immediately before every runtime create,
+  whether or not the entry mounts it. A binding that fails refuses the launch even when omitted.
+- **One narrowed view.** Layer 0 derives the entry's view from the invocation plan: the selected
+  repositories at their unchanged `/workspace/repos/<slug>` paths, their auxiliary Git
+  directories, the working directory, and access. Mount options, the prompt's project section,
+  additional-directory delivery and repository contexts are all computed from that view. The
+  engine's final mount check uses the view as the exact expected set, so a mount under
+  `/workspace/repos` that the view does not contain is refused.
+- **No re-entry.** For every binding the view omits, the final mount union may not contain a
+  mount whose canonical host path equals, contains or lies inside that binding's source root, its
+  run checkout or its Git directories. This covers `dir()` overlays from any layer, CLI overlays,
+  context and output mounts, agent-settings mounts and a second workspace mount. User overlays are
+  checked against source roots when the workflow is validated and the complete union is checked
+  again before each runtime create. An omitted repository's `/awman/context/repos/<slug>` (or the
+  primary's `/awman/context/repo`) is not mounted.
+- **Read-only is per view.** A read-only step or `--plan` clamps every repository the view mounts
+  and the setup mount; the writable-alias rule applies to the narrowed union.
+- **Selection errors fail closed** before prerequisites, worktrees and containers: empty,
+  duplicate or unknown slugs, `repos` outside a named project, and a working-directory repository
+  outside the set. The dynamic leader always has the full set; a generated workflow's `repos` is
+  validated like a hand-written one and returned to the leader on error.
+- **Stable across the run.** The selection is part of the hashed workflow definition and of the
+  cancellation-cleanup record. Retries, `on_failure` agents, resumed steps and cleanup containers
+  use the entry's own set; an `on_failure` agent never gets more than the entry it repairs.
+- **Not an isolation claim beyond mounts.** `repos` removes filesystem access to omitted
+  checkouts. It does not change network policy, credentials or what a mounted repository's own
+  content can reference.
+
+### Work-item candidate lookup in a named project (WI 0119)
+
+A named-project workflow resolves a repository-unspecified work-item reference by inspecting each
+bound repository's work-item source (and the project-owned source). This is host-side reading on
+behalf of the invoking user, before any container exists.
+
+- **Narrow configuration exception.** From a repository that is not the effective source awman
+  reads only `workItems.source` and `workItems.dir` of its repository config file, with
+  repository-level trust. It never merges that repository's agents, overlays, runtime, credential
+  or policy settings, and an HTTP provider or tracker credential can still come only from trusted
+  global configuration and the process environment. A sibling repository can therefore choose
+  *which of the already trusted sources* it points at, never define a new endpoint or receive a
+  credential it could not already be sent.
+- **Confinement.** Local candidates are read with the existing no-follow, regular-file, bounded
+  reader, confined to the owning binding's root (or the project folder). A `workItems.dir` that
+  resolves outside that root, a symlinked directory or file, and a path that changes identity
+  between listing and reading are errors for that source, not a fallback to another one.
+- **Only authorized bindings.** Lookup uses the invocation's pinned, authorized bindings. A
+  binding removed or renamed after the pin is not consulted and a `repo:<slug>:` reference to it
+  is an unknown-slug error.
+- **No leakage.** Candidate rows, ambiguity errors, logs and API results carry labels, kinds,
+  redacted identities and sanitized titles only. Work-item bodies, URL userinfo, queries and
+  fragments never appear. Provider errors are reported through the existing redacting error
+  types.
+- **Failures are not absence.** Only a definite "not found" removes a source from consideration.
+  Any other lookup failure fails the resolution, so an unreachable tracker cannot make another
+  repository's same-numbered item look like the unique match.
+- **No silent choice.** Several candidates are decided by a person in the prerequisite review or
+  fail the run. The choice is frozen: content and hash are captured once, delivered to containers
+  from a private read-only file, and the stored identity (key and source id, which distinguish
+  equal numbers from different bindings) is verified on resume.
 
 ### Crash-lease reconciliation (WI 0118)
 

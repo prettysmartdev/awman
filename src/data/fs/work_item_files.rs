@@ -101,6 +101,100 @@ fn confined(
     Ok((root, canonical))
 }
 
+/// Refuse links in every component, including links pointing back inside the
+/// source. On Unix retain an opened directory for every descriptor-relative
+/// step, so replacing an ancestor cannot redirect the read.
+fn open_confined(
+    root: &Path,
+    path: &Path,
+    directory: bool,
+) -> Result<std::fs::File, LocalWorkItemFileError> {
+    use crate::data::fs::repo_tree::RepoTree;
+    if std::fs::symlink_metadata(root)
+        .map_err(|e| io_error(root, e))?
+        .file_type()
+        .is_symlink()
+    {
+        return Err(LocalWorkItemFileError::OutsideCheckout { path: path.into() });
+    }
+    let tree = RepoTree::open(root)
+        .map_err(|_| LocalWorkItemFileError::OutsideCheckout { path: path.into() })?;
+    let relative = match tree.relative(path) {
+        Some(rel) => tree
+            .path_of(&rel)
+            .strip_prefix(tree.root())
+            .expect("tree-relative path")
+            .to_path_buf(),
+        None if directory && (path == root || path == tree.root()) => PathBuf::new(),
+        None => return Err(LocalWorkItemFileError::OutsideCheckout { path: path.into() }),
+    };
+    #[cfg(unix)]
+    {
+        use nix::fcntl::{openat, OFlag, AT_FDCWD};
+        use nix::sys::stat::Mode;
+        let mut current = openat(
+            AT_FDCWD,
+            tree.root(),
+            OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|e| io_error(root, e.into()))?;
+        let parts: Vec<_> = relative.components().collect();
+        for (index, part) in parts.iter().enumerate() {
+            let is_dir = index + 1 < parts.len() || directory;
+            let flags = OFlag::O_RDONLY
+                | OFlag::O_NOFOLLOW
+                | OFlag::O_NONBLOCK
+                | OFlag::O_CLOEXEC
+                | if is_dir {
+                    OFlag::O_DIRECTORY
+                } else {
+                    OFlag::empty()
+                };
+            current = openat(&current, Path::new(part.as_os_str()), flags, Mode::empty()).map_err(
+                |e| match e {
+                    nix::errno::Errno::ELOOP | nix::errno::Errno::ENOTDIR => {
+                        LocalWorkItemFileError::OutsideCheckout { path: path.into() }
+                    }
+                    _ => io_error(path, e.into()),
+                },
+            )?;
+        }
+        Ok(std::fs::File::from(current))
+    }
+    #[cfg(not(unix))]
+    {
+        let mut current = tree.root().to_path_buf();
+        for part in relative.components() {
+            current.push(part);
+            if std::fs::symlink_metadata(&current)
+                .map_err(|e| io_error(path, e))?
+                .file_type()
+                .is_symlink()
+            {
+                return Err(LocalWorkItemFileError::OutsideCheckout { path: path.into() });
+            }
+        }
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            // CreateFile needs BACKUP_SEMANTICS to open a directory. Keep
+            // the final component unfollowed, just like the Unix reader.
+            const BACKUP_SEMANTICS: u32 = 0x0200_0000;
+            const OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+            options.custom_flags(BACKUP_SEMANTICS | OPEN_REPARSE_POINT);
+        }
+        let file = options.open(&current).map_err(|e| io_error(path, e))?;
+        let metadata = file.metadata().map_err(|e| io_error(path, e))?;
+        if metadata.file_type().is_symlink() || (directory && !metadata.is_dir()) {
+            return Err(LocalWorkItemFileError::OutsideCheckout { path: path.into() });
+        }
+        Ok(file)
+    }
+}
+
 /// Every `format!("{number:04}-") + *.md` file directly in `directory`,
 /// sorted by path. A missing directory yields none; the directory must lie
 /// inside the checkout; other IO errors (including per-entry ones) propagate.
@@ -109,6 +203,66 @@ pub fn matching_work_item_files(
     directory: &Path,
     number: u32,
 ) -> Result<Vec<PathBuf>, LocalWorkItemFileError> {
+    // Ordinary commands retain the existing canonical-containment policy,
+    // including in-checkout links. Named workflows use the strict reader below.
+    let directory_root = match std::fs::canonicalize(directory) {
+        Ok(_) => confined(git_root, directory)?.1,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(io_error(directory, e)),
+    };
+    let prefix = format!("{number:04}-");
+    let mut paths = Vec::new();
+    for entry in std::fs::read_dir(directory_root).map_err(|e| io_error(directory, e))? {
+        let entry = entry.map_err(|e| io_error(directory, e))?;
+        let name = entry.file_name();
+        if name
+            .to_str()
+            .is_some_and(|name| name.starts_with(&prefix) && name.ends_with(".md"))
+        {
+            paths.push(directory.join(name));
+        }
+    }
+    paths.sort();
+    Ok(paths)
+}
+
+/// Read the files observed during lookup, refusing replacement of a listed
+/// inode before its bounded no-follow read. The returned contents are frozen.
+pub fn read_matching_work_item_files(
+    git_root: &Path,
+    directory: &Path,
+    number: u32,
+) -> Result<Vec<LocalWorkItemFile>, LocalWorkItemFileError> {
+    listed_work_item_files(git_root, directory, number)?
+        .into_iter()
+        .map(|(path, identity)| {
+            read_local_work_item_checked(git_root, git_root, &path, Some(&identity), true)
+        })
+        .collect()
+}
+
+fn listed_work_item_files(
+    git_root: &Path,
+    directory: &Path,
+    number: u32,
+) -> Result<Vec<(PathBuf, std::fs::Metadata)>, LocalWorkItemFileError> {
+    // Check lexical confinement before ENOENT: an escaped missing directory
+    // is invalid configuration, never evidence that the source is absent.
+    let tree = crate::data::fs::repo_tree::RepoTree::open(git_root).map_err(|_| {
+        LocalWorkItemFileError::OutsideCheckout {
+            path: directory.into(),
+        }
+    })?;
+    if tree.relative(directory).is_none() && directory != git_root {
+        return Err(LocalWorkItemFileError::OutsideCheckout {
+            path: directory.into(),
+        });
+    }
+    let _directory_guard = match open_confined(git_root, directory, true) {
+        Ok(file) => file,
+        Err(LocalWorkItemFileError::NotFound { .. }) => return Ok(Vec::new()),
+        Err(e) => return Err(e),
+    };
     let canonical_dir = match std::fs::canonicalize(directory) {
         Ok(_) => confined(git_root, directory)?.1,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -123,10 +277,26 @@ pub fn matching_work_item_files(
         let Some(name) = name.to_str() else { continue };
         if name.starts_with(&prefix) && name.ends_with(".md") {
             // Keep the configured spelling of the directory in the result.
-            matches.push(directory.join(name));
+            let identity = entry.metadata().map_err(|e| io_error(&entry.path(), e))?;
+            matches.push((directory.join(name), identity));
         }
     }
-    matches.sort();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let before = _directory_guard
+            .metadata()
+            .map_err(|e| io_error(directory, e))?;
+        let after = open_confined(git_root, directory, true)?
+            .metadata()
+            .map_err(|e| io_error(directory, e))?;
+        if before.dev() != after.dev() || before.ino() != after.ino() {
+            return Err(LocalWorkItemFileError::OutsideCheckout {
+                path: directory.into(),
+            });
+        }
+    }
+    matches.sort_by(|a, b| a.0.cmp(&b.0));
     Ok(matches)
 }
 
@@ -137,6 +307,25 @@ pub fn read_local_work_item(
     git_root: &Path,
     working_dir: &Path,
     path: &Path,
+) -> Result<LocalWorkItemFile, LocalWorkItemFileError> {
+    read_local_work_item_checked(git_root, working_dir, path, None, false)
+}
+
+/// A named-project workflow refuses every symlink in the selected path.
+pub fn read_project_work_item(
+    git_root: &Path,
+    working_dir: &Path,
+    path: &Path,
+) -> Result<LocalWorkItemFile, LocalWorkItemFileError> {
+    read_local_work_item_checked(git_root, working_dir, path, None, true)
+}
+
+fn read_local_work_item_checked(
+    git_root: &Path,
+    working_dir: &Path,
+    path: &Path,
+    expected: Option<&std::fs::Metadata>,
+    refuse_links: bool,
 ) -> Result<LocalWorkItemFile, LocalWorkItemFileError> {
     let joined = if path.is_absolute() {
         path.to_path_buf()
@@ -154,19 +343,39 @@ pub fn read_local_work_item(
         return Err(LocalWorkItemFileError::NotRegular { path: joined });
     }
 
-    let mut options = std::fs::OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        // The canonical path has no symlinks left; refuse one swapped in
-        // since, and never block on a FIFO.
-        options.custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK | nix::libc::O_CLOEXEC);
-    }
-    let file = options.open(&canonical).map_err(|e| io_error(&joined, e))?;
+    let file = if refuse_links {
+        open_confined(git_root, &joined, false)?
+    } else {
+        // Preserve ordinary resolution's canonical in-root links, while still
+        // refusing replacement of the final canonical component by a link.
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options
+                .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK | nix::libc::O_CLOEXEC);
+        }
+        options.open(&canonical).map_err(|e| io_error(&joined, e))?
+    };
     let meta = file.metadata().map_err(|e| io_error(&joined, e))?;
     if !meta.is_file() {
         return Err(LocalWorkItemFileError::NotRegular { path: joined });
+    }
+    if let Some(expected) = expected {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if expected.ino() != meta.ino() || expected.dev() != meta.dev() {
+                return Err(LocalWorkItemFileError::OutsideCheckout { path: joined });
+            }
+        }
+        if expected.file_type().is_symlink()
+            || expected.len() != meta.len()
+            || expected.modified().ok() != meta.modified().ok()
+        {
+            return Err(LocalWorkItemFileError::OutsideCheckout { path: joined });
+        }
     }
     // Re-check containment after the open: a directory swapped for a symlink
     // meanwhile would resolve elsewhere than the descriptor we hold.
@@ -291,4 +500,29 @@ pub fn write_new_local_work_item(
     file.write_all(body.as_bytes())
         .map_err(|e| DataError::io(&path, e))?;
     Ok(path)
+}
+
+#[cfg(all(test, unix))]
+mod lookup_identity_tests {
+    use super::*;
+    use awman_test_support::{TestCase, TestSandbox};
+
+    #[test]
+    fn replacing_a_listed_file_with_a_regular_file_or_symlink_is_refused() {
+        use std::os::unix::fs::symlink;
+        let s = TestSandbox::for_test(TestCase::component("data::fs::work_item_files::lookup_identity_tests::replacing_a_listed_file_with_a_regular_file_or_symlink_is_refused"));
+        let root = s.work();
+        let dir = root.join("items");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("0042-item.md");
+        std::fs::write(&path, "# original").unwrap();
+        let listed = listed_work_item_files(&root, &dir, 42).unwrap();
+        let (_, identity) = &listed[0];
+        std::fs::rename(&path, dir.join("original.md")).unwrap();
+        std::fs::write(&path, "# replaced").unwrap();
+        assert!(read_local_work_item_checked(&root, &root, &path, Some(identity), true).is_err());
+        std::fs::remove_file(&path).unwrap();
+        symlink(dir.join("original.md"), &path).unwrap();
+        assert!(read_local_work_item_checked(&root, &root, &path, Some(identity), true).is_err());
+    }
 }

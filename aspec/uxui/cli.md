@@ -158,9 +158,14 @@ The value is a single reference, not a comma-separated list. Its grammar is:
   Linear identifier is accepted when `workItems.source` is `linear`.
 - `http:<provider-name>:<id>` or a URL belonging to that provider's
   configured base URL.
+- `repo:<slug>:<ref>` or `project:<ref>`, where `<ref>` is any form above:
+  the same reference looked up only in that bound repository, or only in the
+  project-owned source. These scoped forms are accepted by the workflow
+  command in a named project and are an error everywhere else (they are never
+  read as a bare value or a path).
 
-Prefixed forms (`local:`, `github:`, `http:`) are read first, so an HTTP id may
-contain `:`, `/` and `#`. A value with exactly one `/` before a `#`
+Prefixed forms (`repo:`, `project:`, `local:`, `github:`, `http:`) are read
+first, so an HTTP id may contain `:`, `/` and `#`. A value with exactly one `/` before a `#`
 (`owner/repo#N`) is a GitHub reference: an invalid owner, repository or number
 is an error, never a local path. Errors that echo a URL omit its credentials,
 query and fragment.
@@ -177,6 +182,66 @@ identifier (for example `ENG-123`) because Linear issues do not have a global
 numeric work-item number. A bare value never triggers source probing: resolution uses exactly
 the configured source. Unknown sources, missing items and provider errors
 fail the command; they do not fall back to local files or another provider.
+The workflow command in a named project is the one exception, described next.
+
+### Work items for a workflow in a named project
+
+A project has several places a reference such as `42` or `#42` could mean:
+each bound repository's own work-item source and, with project-owned setup,
+the project folder. The workflow command (static and dynamic) therefore looks
+the reference up in every one of them instead of only the effective source.
+The normative table of forms, sources, containment and errors is in
+`aspec/architecture/design.md`, "Workflows in a named project".
+
+- A reference that names one exact item is used as given: `owner/repo#N`, an
+  issue URL, a provider form, a path, or a `repo:<slug>:`/`project:` scoped
+  form. `owner/repo#N` selects that issue even when the repository is a
+  secondary binding.
+- `42`, `#42`, `github:42` and `local:42` do not name a repository. Each
+  source that has a matching item contributes a candidate. `github:` and
+  `local:` fix the kind of source, not the repository.
+- One candidate is used, and its origin is shown before launch
+  (`Work item: [web] aspec/work-items/0042-navbar.md — Fix navbar`).
+- Several candidates are shown as the first stage of the workflow
+  prerequisite review, one numbered row each: source label (repository slug or
+  `project`), kind, identity, title, and the reference that selects it. A
+  person chooses one; Esc or Ctrl-C aborts the run with nothing created. The
+  same issue found through several repositories is one row naming all of them.
+- Without a person to ask (`--headless`, `--json`, API, queue,
+  `--check-prerequisites`) several candidates are an error with exit code 2
+  and API code `work_item_ambiguous`. The message lists the same rows and ends
+  with `pass one of the references above to choose`. Nothing has been created
+  at that point: no worktree, image, setup step or agent.
+- No candidate is exit code 4 (`work_item_not_found`) and names every source
+  that was consulted. A source that could not be checked (network,
+  authentication, rate limit, unreadable directory, invalid
+  `workItems.source`) is exit code 1 (`work_item_lookup_failed`) even if
+  another source matched; the message names the failed source and suggests a
+  scoped reference. A failed lookup is never treated as "no match".
+  A provider "not found" counts as a failed source when another source
+  matched (providers answer the same way without access), and an `origin`
+  that cannot be read is a failed source, not "no GitHub origin".
+- Scope prefixes are case-insensitive. A bare reference must be a plain
+  number (`42`, `#42`). A scoped exact reference that does not belong to the
+  scoped source fails with exit code 2 (`work_item_scope_mismatch`).
+- With project-owned setup, the project source's repository-less GitHub forms
+  (bare numbers under `workItems.source = "github"`, `#N`, `github:N`) use the
+  project settings' `workItems.github.repository` (`owner/repo`) when set,
+  otherwise the primary repository's `origin`. The key is valid only in
+  project settings of a project with project-owned setup. Under
+  primary-repository setup a project-layer `workItems.dir` is refused.
+- Rows and errors show titles and redacted identities only, never work-item
+  text, URL credentials, queries or fragments.
+- The chosen item is fixed for the run. Agents read it at
+  `/awman/work-items/<key>.md` (read-only) in every container. Resume checks
+  the saved identity and refuses a different item with the existing
+  "different work item" error; the same number from another repository is a
+  different item.
+- `--check-prerequisites` reports the work item's origin, or the candidates,
+  with the rest of the report and starts nothing.
+
+Default-project sessions and every other command keep the single-source rules
+above, including `#N` meaning the issue on `origin`.
 The `--issue` spelling is removed and frontends that still receive it give a
 migration hint to use `--work-item github:<N>`.
 
@@ -577,6 +642,61 @@ unsupported-attachment error; named sessions are never relabeled Default.
   guidance from the action projection and exposes no control or request for them.
 - **Read-only observers** see project state and cannot create, edit,
   approve, delete or select projects or open tabs.
+
+### Workflows in a named project
+
+Normative behaviour is in `aspec/architecture/design.md`, "Workflows in a named
+project"; this is its user-visible surface.
+
+- **Fields.** Agent steps, setup entries and teardown entries accept two
+  project fields, in TOML and YAML alike:
+  - `repo = "<slug>"`: the entry's working directory and the repository its
+    Git action targets. Absent, the primary.
+  - `repos = ["<slug>", …]`: the repositories mounted for that entry. Absent,
+    all bound repositories. `repo` (or the primary when `repo` is absent) must
+    be in the list.
+- **Errors before anything starts.** These fail with exit code 2 before the
+  prerequisite review, worktrees or any container, and name the entry
+  (`step '<name>'`, `setup step <i>`, `teardown step <i>`):
+  - `` `repos` is only valid in a named project; this session has no bound repositories ``
+  - `` `repos` must name at least one project repository; omit it to mount all ``
+  - `` `repos` lists repository `<slug>` more than once ``
+  - `` unknown project repository `<slug>` in `repos` (bound: <slugs>) ``
+  - `` `repo = "<slug>"` is not in `repos` (<slugs>); the working-directory repository must be mounted ``
+  - `` `repos` (<slugs>) omits the primary repository `<slug>`, which is the working directory when `repo` is absent; add `repo` or include it ``
+  - `` push_branch for secondary repository `<slug>` needs a [teardown.publication] block; `repo` alone never publishes `` (likewise `create_pull_request`)
+  - an overlay whose host directory overlaps a repository the entry does not
+    mount: `` overlay <host path> exposes project repository `<slug>`, which this entry does not mount ``
+- **What a narrowed entry sees.** Only the listed repositories appear under
+  `/workspace/repos/`, in the project section of the prompt and under
+  `/awman/context/repos/`. `read_only_workspace` and `--plan` make every
+  listed repository read-only. The dynamic leader always sees all
+  repositories; steps it generates may list `repos`.
+- **Worktrees are per run, not per step.** With a workflow worktree every
+  bound Git repository gets one, whatever the entries mount.
+- **Publishing.** Automatic merge, push, pull request and CI polling act on
+  the primary only. `commit_changes` commits in its `repo` only. A secondary
+  is pushed or gets a pull request only through its own entry with a
+  `publication` block and this run's consent.
+- **Run summary.** A project workflow ends with one line per repository, in
+  binding order, each beginning `Repository <slug>:` and stating one of:
+  `published branch <branch> at <short head>[, pull request <url>][; <new commits|uncommitted changes|new commits and uncommitted changes> since publication]; retained at <path>`,
+  `retained at <path> (branch <branch>; <uncommitted changes|new commits|new commits and uncommitted changes|unchanged>); not merged, pushed or published`,
+  `publication denied (<reason>)[; branch <branch> was published earlier at <short head>]; retained at <path>`,
+  `publication failed[; branch <branch> was published earlier at <short head>]; retained at <path>`,
+  `unchanged; worktree removed`, or `no publication requested`.
+  Secondary publication outcomes are per repository: a denied or failed one
+  is a warning and does not change the run's result or the primary's
+  finalization. A pull request is reported only for a pushed head.
+  The primary's line reports its usual merge/push/PR result. A run that kept
+  any secondary checkout says so in its final status line as well.
+- **Cancellation** never publishes any repository and lists the checkouts it
+  kept, including when an interrupted cancellation is finished later.
+- **One invocation per run.** A second invocation for a run whose worktrees
+  are in use fails with `workflow_run_in_progress` before preparing anything.
+  Recreate is refused (`project_worktree_recreate_blocked`) while the earlier
+  run's other worktrees exist; resume refuses a worktree on another branch
+  (`project_worktree_branch_mismatch`).
 
 ### Overlays and context scopes
 

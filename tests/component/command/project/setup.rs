@@ -53,6 +53,7 @@ pub(super) struct Recorder {
     pub builds: Mutex<Vec<BuildRequest>>,
     pub launches: Mutex<Vec<Launch>>,
     pub fail_builds: bool,
+    pub image_probes: std::sync::atomic::AtomicUsize,
 }
 
 impl Recorder {
@@ -69,6 +70,7 @@ impl Recorder {
             builds: Default::default(),
             launches: Default::default(),
             fail_builds,
+            image_probes: Default::default(),
         }
     }
 }
@@ -83,10 +85,26 @@ impl AgentRuntimeEngine for Recorder {
         Ok(())
     }
     fn image_exists(&self, _: &str) -> Result<bool, EngineError> {
+        self.image_probes
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Ok(true)
     }
     fn image_home_dir(&self, _: &str) -> Result<Option<String>, EngineError> {
         Ok(Some("/home/awman".into()))
+    }
+    fn inspect_image(
+        &self,
+        _: &str,
+    ) -> Result<Option<awman::engine::container::runtime::ImageMetadata>, EngineError> {
+        self.image_probes
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(Some(awman::engine::container::runtime::ImageMetadata {
+            id: format!("sha256:{}", "a".repeat(64)),
+            manifest_digest: None,
+            tags: vec![],
+            labels: Default::default(),
+            size_bytes: 0,
+        }))
     }
     fn build_image(
         &self,
@@ -643,3 +661,5 @@ async fn builds_use_the_project_folder_as_context_and_project_image_names() {
     }
     assert_eq!(outcome.summary.image_build, StepStatus::Done);
 }
+
+mod work_items;

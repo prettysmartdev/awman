@@ -176,6 +176,10 @@ overlays = ["skill(*)", "ssh()"]    # Optional. Merged with workflow-level overl
 
 abort_on_failure = false            # Optional. Default: false. When true, the entire
                                     # workflow aborts if this step fails.
+
+# Named projects only (see "Repositories in a named project"):
+# repo = "web"                      # Optional. Working-directory repository.
+# repos = ["web"]                   # Optional. Repositories mounted for this step.
 ```
 
 Steps with `depends_on` run after all named dependencies complete successfully. Steps with
@@ -293,6 +297,34 @@ command = "<the project's test command>"
 prompt = "Tests are failing. Fix them."
 max_attempts = 3
 ```
+
+---
+
+## Repositories in a named project (`repo`, `repos`)
+
+Only when the session is in a named project with several bound repositories. Mounted
+repositories appear at `/workspace/repos/<slug>`; the project section of your own prompt lists
+the slugs. In any other session both fields are an error.
+
+Every agent step, setup entry and teardown entry accepts:
+
+```toml
+repo = "web"              # Optional. Working directory and the repository a Git action
+                          # (commit_changes, checkout_create_branch, clone_repo) targets.
+                          # Default: the primary repository.
+repos = ["web", "api"]    # Optional. The repositories mounted for this entry (and its
+                          # on_failure agent). Default: all bound repositories.
+                          # Must include `repo` (or the primary when `repo` is omitted).
+```
+
+- Use `repos` to keep a step away from repositories it does not need. A repository left out is
+  not mounted at all for that entry; do not try to reach it through `dir()` overlays.
+- `repos` must not be empty, repeat a slug or name an unbound slug; such a workflow is rejected
+  and returned to you to fix.
+- Every bound repository still gets its own worktree for the run, whatever the entries mount.
+- `pull_branch` and `poll_ci` act on the primary only. `push_branch` and `create_pull_request`
+  for another repository need a human-approved `publication` block, which a generated workflow
+  cannot request: generate them for the primary only (omit `repo`).
 
 ---
 

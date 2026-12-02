@@ -426,8 +426,10 @@ every writable Git binding; only the primary branch/PR is chosen by that selecto
 entries support the same explicit bound-repo selector as agent steps, with per-repo grants; automatic
 publishing stays primary-only. Writable plain directories refuse isolated runs before allocation.
 
-The per-container view derives effective access, actual cwd (including step overrides), all required
-full repo directories and the selected agent's setup paths from that snapshot. Mounts, system prompt,
+The per-container view derives effective access, actual cwd (including step overrides), the mounted
+repository directories (all bindings, or the subset a workflow entry selects with `repos`; see
+[Workflows in a named project](#workflows-in-a-named-project-wi-0119)) and the selected agent's setup
+paths from that snapshot. Mounts, system prompt,
 ACP and phase containers consume that same view. Membership without a pin, or a mismatched project/run
 plan, is an error. Runtime support includes foreground/background phases and immutable image launch;
 arbitrary-mount capability alone is not evidence. SBX project launches and WSP project leases fail
@@ -509,6 +511,12 @@ skills, generated workflow files and the work-item source. There are no per-reso
 no other bound repository can be a source. A missing selected resource is repaired or the source is
 changed explicitly; awman never falls back to another repository or to the other source.
 
+The one exception is the work-item *candidate lookup* of a named-project workflow
+([Workflows in a named project](#workflows-in-a-named-project-wi-0119)): it may read another bound
+repository's `workItems.source` and `workItems.dir` to find the item a reference names. It reads
+nothing else from that repository's configuration and never becomes a fallback for any other
+resource.
+
 - `primaryRepo`: the setup root is the invocation's primary repository, with that repository's
   normal build behavior.
 - `project`: the setup root is the project folder, which is also the image build context.
@@ -563,6 +571,8 @@ Lowest to highest:
   shells, ACP sessions, workflow setup/teardown containers, static steps, dynamic leaders, generated
   and retried steps, resumed containers, queued jobs and squad runs. Workflows persist it with their
   state and re-verify it before reuse. Nothing reads the project selected in a UI at execution time.
+  A workflow entry that names `repos` launches with a *narrowed view* of that same plan: the same
+  checkouts, authorities and identities, fewer mounts. Narrowing never resolves a second plan.
 - The engine derives the mounts **and** a mandatory system-prompt project section from that one
   plan, so they cannot disagree. The section names the project, primary, current directory, every
   repository's container path and access mode, the setup source and, in project-owned mode, the
@@ -570,15 +580,173 @@ Lowest to highest:
   existing global, repo, workflow and custom sections. A named-project launch whose agent cannot
   receive it, or cannot reach every required directory, fails preflight.
 - A session in a named project that reaches the engine without a plan is refused. A runtime that
-  cannot mount the complete set (currently Docker Sandboxes) refuses the launch before any agent
-  starts; no repository is dropped and no common ancestor is mounted.
+  cannot mount the complete selected set (currently Docker Sandboxes) refuses the launch before any
+  agent starts; awman never drops a repository on its own and no common ancestor is mounted. Only
+  an explicit workflow `repos` selection reduces the set.
 - Worktree-isolated runs create one worktree per writable Git binding at the same slug path and
   refuse writable non-Git bindings before any step. Automatic merge, push and pull-request behavior
   stays scoped to the primary repository; retained secondary changes are reported with their
-  locations. No cross-repository transaction is implied.
+  locations. No cross-repository transaction is implied. The full lifecycle is in
+  [Workflows in a named project](#workflows-in-a-named-project-wi-0119).
 - Remote and queued execution carries a project reference plus a target-owned admission/snapshot token. The executing daemon resolves
   its own stored project with that ID under its own authorization; a client path is never a mount
   source. Pulled work-server leases do not carry projects yet and are refused explicitly.
+
+### Workflows in a named project (WI 0119)
+
+This section is normative for `exec workflow` (static and `--dynamic`) in a named project. Chat,
+`exec prompt`, `new`/`edit` and every Default-project command keep the single effective work-item
+source and the full mount set described above.
+
+#### Work-item resolution
+
+A **work-item source** is one place a reference can be looked up, with a label shown to the user:
+
+| Setup source | Sources, in display order |
+|---|---|
+| `primaryRepo` | the primary repository (label: its slug), using the session's effective configuration; then every other binding (label: its slug) |
+| `project` | the project-owned source (label: `project`), using the session's effective configuration with local files confined to the project folder; then **every** binding including the primary (label: its slug) |
+
+The first source of each row is the *effective source*: exactly what single-source resolution
+uses. A binding that is not the effective source contributes only its own repository file's
+`workItems.source` and `workItems.dir` over the global defaults (repository-level trust; HTTP
+providers and tracker credentials still come from trusted global configuration and the process
+environment). No other key of a sibling repository is read, merged or reported.
+
+| Reference | Sources consulted | Source config and trust | Root and containment | Origin shown | Missing / error |
+|---|---|---|---|---|---|
+| bare `42` | every source, each with **its own** configured kind (`local`, `github`, `http:<name>`); a `linear` source does not take a bare number and is not applicable | effective config for the effective source; `workItems.*` of the binding's repository file otherwise | local: files under that source's `workItems.dir`, confined to the binding root (or the project folder). GitHub: that binding's `origin`; the project source uses the primary's `origin` | source label, kind, identity, title | no candidate → not found (exit 4) naming every source consulted; a lookup failure → error, never "absent" |
+| `#42`, `github:42` | every Git binding with a GitHub `origin` (kind fixed, repository not fixed) | the binding's `origin` only; no repository config is read | none on disk; identity is the canonical issue URL | label(s), `owner/repo#42`, title | a binding without a GitHub `origin` is not applicable; none applicable → the existing no-GitHub-origin error |
+| `local:42` | every source, kind fixed to local | each source's `workItems.dir` | as bare local | label, relative path, title | as bare |
+| local path | exactly that file; a relative path resolves against the invoking working directory | none | the canonical file must lie inside the effective local root or inside one bound repository root; that root confines the read | owning label, relative path | outside every root, a symlink, a non-regular or oversized file → error (exit 2); missing → exit 4 |
+| `owner/repo#42`, GitHub issue URL | that exact issue, even when its repository is a secondary binding or not bound | provider only | none | canonical URL, plus the labels of bindings whose `origin` is that repository | not found or a provider error is final; no other source is tried |
+| `http:<name>:<id>`, provider URL, `linear:…` | that exact provider item | trusted global provider definition | provider base URL | redacted URL | as for single-source resolution |
+| `repo:<slug>:<ref>` | only that binding; `<ref>` is any form above | that binding's source | that binding's root | label, identity | unknown slug → error listing the bound slugs |
+| `project:<ref>` | only the project-owned source | effective config | the project folder | `project`, identity | error when the setup source is `primaryRepo` |
+| inline / API `work_item`, pulled lease body | none; the supplied content is the item | caller | private staged file | `inline work item` | cannot be combined with a reference |
+
+Rules:
+
+- **Candidates.** Each match is a candidate: source label(s), source kind, stable identity
+  (relative path, `owner/repo#N`, provider id) and sanitized single-line title, plus the explicit
+  reference that selects it again. Several local files with one number in one source are separate
+  candidates. Identical canonical remote items found through several sources are **one** candidate
+  that lists every label that found it. Candidate lists never contain work-item bodies, URL
+  credentials, queries or fragments.
+- **Explicit beats lookup.** A reference that names one exact item (repository-qualified GitHub
+  form, provider form, path, `repo:`/`project:` scope) is resolved directly; no other source is
+  inspected.
+- **One candidate** is selected automatically and its origin is shown before launch.
+- **Several candidates** are decided in the workflow prerequisite review, whose first stage is the
+  work item: an interactive owner sees the candidate list and chooses one; a non-interactive run
+  (headless, API, queue, `--check-prerequisites`) fails with an ambiguity error (exit 2) that
+  lists every candidate and its selecting reference. There is no first-repository winner and no
+  preference for the primary or the effective source.
+- **Lookup failures are not absence.** Only a local "no such file" and a provider "not found" mean
+  a source has no candidate. Any other failure of any consulted source (network, authentication,
+  rate limit, unreadable directory, invalid source configuration) fails the resolution and names
+  the source, even when another source matched. Scoping the reference to one source avoids
+  consulting the others.
+- **Before side effects.** Discovery and selection only read files and query providers. They
+  finish before the rest of the prerequisite review and before worktree planning, image
+  preparation, setup or any agent, in static and dynamic workflows alike.
+- **Freeze.** The chosen item (identity, title, content and content hash) is frozen at selection.
+  Template expansion, worktree naming, the dynamic leader and every step use the frozen item. In a
+  named-project workflow agents read it from a private read-only copy at
+  `/awman/work-items/<key>.md` in every container, independent of each step's mounts; the original
+  file stays wherever its repository is mounted.
+- **Identity.** An item from the effective source keeps the existing key and source id (`0042`,
+  `local:<relative path>`, `remote-<hash>`). A local item from another binding is keyed
+  `local-<hash of binding id and relative path>` with source id `local:@<slug>/<relative path>`, so
+  equal numbers in different repositories never share state, a worktree or a branch. Key and
+  source id are stored with workflow state and verified on resume; the origin label is shown at
+  launch, on resume and in the run summary.
+
+#### Per-entry repository effects
+
+`repo` on an agent, setup or teardown entry selects the entry's working directory **and** the Git
+repository its Git action targets. Absent, both are the primary. `repo` alone is not an access
+restriction: every mounted repository stays reachable; only `repos` (below) removes one.
+
+| Entry | Effect |
+|---|---|
+| agent step, `on_failure` agent | starts in the selected repository; may change any repository its view mounts read-write |
+| `run_shell`, `run_script` | run in the selected repository; a script path is relative to it |
+| `checkout_create_branch`, `clone_repo` | act in the selected repository's checkout |
+| `commit_changes` | stages and commits in the selected repository only (`add_all` stages that working directory's tree); nothing staged is success, so commits an agent already made still reach a later push |
+| setup `pull_branch`, `poll_ci`; teardown `poll_ci` | primary only; a secondary selector is refused at preflight |
+| `push_branch`, `create_pull_request` | primary: ordinary workflow grants. Secondary: admitted only with that entry's own `publication` block; without one the workflow is refused at preflight |
+
+- Automatic merge, push, pull-request and CI behaviour is primary-only, whatever the agents
+  changed. A run ends with one line per bound repository: published (branch, head, pull request),
+  retained (path, branch, uncommitted changes and/or new commits), or unchanged and removed.
+  Nothing in the output claims a cross-repository transaction.
+- Explicit secondary publication (see [`security.md`](./security.md)): one entry names one binding
+  and one HTTPS remote and receives one per-binding credential after the owner's consent for this
+  run. Entries run in teardown order and each records its own outcome (`not requested`, `pushed`,
+  `pull request`, `denied`, `failed`) in workflow state. A failed or denied entry stops later
+  entries only through its own `abort_on_failure`; a pull-request entry never pushes on its own
+  behalf, so one that follows a failed push fails and is reported as such. No entry pushes a
+  repository it does not name, and a published secondary keeps its checkout.
+- Cancellation cleanup receives no grants and runs no publishing entry for any repository.
+
+#### Worktree lifecycle per binding
+
+A writable isolated run (`--worktree`, or the worktree implied by `--yolo`, `--auto` or
+`--dynamic`) prepares one worktree for **every** bound Git repository and refuses a writable
+plain-directory binding before anything is created. Per-step `repos` selections do not change
+this: a binding no step mounts still gets its worktree, so the run's checkout map and resume
+identity do not depend on the workflow's steps.
+
+- **Naming.** Every binding uses the same run name: the work-item or workflow name of
+  [Repository checkout naming](#repository-checkout-naming), prefixed with the project's directory
+  name, under that binding's own repository key. A numbered local item from a non-effective source
+  uses its stable key in the name instead of the bare number.
+- **Order and base.** The plan is made for all bindings before any is created. The primary is
+  prepared first (with its existing questions), then the secondaries in binding order, each from
+  its own repository's `HEAD`. The base commit of every checkout is recorded.
+- **Dirty sources.** Uncommitted files in a source checkout are not carried into its worktree;
+  awman says so per repository and continues.
+- **Collisions.** A fresh run stops when a secondary's worktree path already exists (another run
+  may own it). A branch that existed before the run is used but never deleted.
+- **Reuse and resume.** Secondaries are reused only together with a reused primary; a resumed run
+  gets exactly the checkouts it had, re-verified against their recorded identity.
+- **Rollback.** If preparation fails part-way, or the launch fails or is cancelled before the
+  first container, awman removes only worktrees this attempt created that are clean, at their
+  creation commit and unused, deletes a branch only if this attempt created it and it has not
+  moved, and names everything it kept.
+- **Finalization.** The primary keeps its merge/push/PR finalization. A secondary this run created
+  and left unchanged is removed; any other is retained and reported with path, branch and state. A
+  secondary named by an explicit publication entry is always retained.
+- **One map.** Static steps, the dynamic leader and its generated steps, retries, `on_failure`
+  agents, setup/teardown containers and cancellation cleanup all use the one pinned checkout map
+  of the invocation. Concurrent runs of one workflow have distinct invocation IDs and never share
+  a writable checkout: a second fresh run is refused at the collision check.
+
+#### Per-step repository mounts (`repos`)
+
+Agent, setup and teardown entries accept `repos`, a list of bound slugs to mount for that entry
+(TOML and YAML). Omitted, the entry mounts **all** bound repositories, as before. The dynamic
+leader always uses the full set; a workflow it generates may use `repos`.
+
+- **Validation** runs with the `repo` checks, before prerequisites, worktrees or any container: an
+  empty list, a duplicate, an unknown slug, any `repos` in a Default session, and a working
+  directory outside the set (the `repo` value, or the primary when `repo` is absent) are errors.
+- **One view.** Layer 0 narrows the invocation plan to the selected bindings and the entry's
+  working directory. Mounts, auxiliary Git directories, the read-only policy, the prompt's
+  repository list, `context(repo)` mounts and the working directory all come from that one
+  narrowed view; nothing else may add a repository mount. A read-only step narrows every
+  repository it mounts. An omitted repository has no workspace mount, no Git metadata mount and no
+  `/awman/context/repos/<slug>` mount (for the primary, no `/awman/context/repo`), and any other
+  mount whose host path overlaps its checkout, source root or Git directory is refused.
+- **Unchanged by narrowing:** the pin, the authorization and identity checks of **every** binding
+  before each runtime create, the setup mount, project context, leases, the worktree lifecycle and
+  publication targets. A publishing entry's target is its working-directory repository and is
+  therefore always mounted.
+- **Persistence.** `repos` is part of the workflow definition that is hashed into workflow state
+  and stored in the cancellation-cleanup record, so retries, `on_failure` agents, resumed runs and
+  cleanup containers use the entry's set, and a definition whose sets changed is not resumed as
+  the same run.
 
 ### Project context
 

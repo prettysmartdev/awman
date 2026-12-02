@@ -60,18 +60,13 @@ impl Command for ExecWorkflowCommand {
             frontend.report_workspace_access(self.workspace_access, None);
         }
 
-        // Resolve against the invoking checkout before prerequisites, worktree
-        // preparation, setup, or any agent launch. Fail closed on every error.
-        let work_item = crate::command::work_item::WorkItemResolver::new(
-            self.session.clone(),
-            Arc::clone(&self.engines.git_engine),
-        )
-        .resolve(self.flags.work_item.as_deref(), &mut *frontend)
-        .await?;
+        // Selection is the first prerequisite-review stage, before all allocation.
+        let frozen_work_item = self.review_work_item(&mut *frontend).await?;
+        let work_item = frozen_work_item.as_ref().map(|f| f.item.clone());
 
         // Dynamic mode: a leader agent designs the workflow, then it executes.
         if self.flags.dynamic {
-            return self.run_dynamic(frontend, work_item).await;
+            return self.run_dynamic(frontend, frozen_work_item).await;
         }
         let mut frontend = SharedWorkflowFrontend::new(frontend);
 
@@ -92,11 +87,39 @@ impl Command for ExecWorkflowCommand {
         // Resolve the workflow path relative to the session's working
         // directory so that relative paths work regardless of where the
         // awman process was originally launched.
-        let workflow_path = if workflow_arg.is_absolute() {
+        let mut workflow_path = if workflow_arg.is_absolute() {
             workflow_arg.clone()
         } else {
             self.session.working_dir().join(&workflow_arg)
         };
+        let setup_path = self
+            .session
+            .project()
+            .filter(|_| !workflow_arg.is_absolute())
+            .map(|_| {
+                crate::command::commands::workflow_preflight::workflow_setup_root(&self.session)
+                    .join(&workflow_arg)
+            })
+            .filter(|path| path != &workflow_path);
+        let workflow_library_path = self
+            .session
+            .project()
+            .filter(|_| workflow_arg.components().count() == 1 && !workflow_arg.is_absolute())
+            .map(|pin| {
+                pin.setup_root
+                    .path()
+                    .join(".awman/workflows")
+                    .join(&workflow_arg)
+            });
+        if !workflow_path.exists() {
+            if let Some(path) = setup_path
+                .iter()
+                .chain(workflow_library_path.iter())
+                .find(|path| path.exists())
+            {
+                workflow_path = path.clone();
+            }
+        }
 
         // 1. Load the workflow file.
         if !workflow_path.exists() {
@@ -113,6 +136,15 @@ impl Command for ExecWorkflowCommand {
                     workflow_path.display()
                 ),
             });
+            for path in setup_path.iter().chain(workflow_library_path.iter()) {
+                frontend.write_message(UserMessage {
+                    level: MessageLevel::Error,
+                    text: format!(
+                        "exec workflow: also checked the setup source: {}",
+                        path.display()
+                    ),
+                });
+            }
             return Err(err);
         }
         let workflow = match Workflow::load(&workflow_path) {
@@ -148,11 +180,27 @@ impl Command for ExecWorkflowCommand {
             });
             return Err(e);
         }
-
         // Named projects (WI 0045): `repo` selectors and context scopes of
         // every overlay list are checked before prerequisites or a worktree.
+        // CLI overlays take part, so `--overlay` cannot reach a repository an
+        // entry omits before the final launch check (Default keeps parsing
+        // them where it always has).
         let named_project = self.session.project_membership().is_some();
-        if let Err(e) = preflight_project_workflow(&workflow, &self.session, &[]) {
+        let early_cli = if named_project {
+            match parse_cli_overlays(&self.session, &self.flags.overlay) {
+                Ok(cli) => cli,
+                Err(e) => {
+                    frontend.write_message(UserMessage {
+                        level: MessageLevel::Error,
+                        text: format!("exec workflow: invalid overlay spec: {e}"),
+                    });
+                    return Err(e);
+                }
+            }
+        } else {
+            Vec::new()
+        };
+        if let Err(e) = preflight_project_workflow(&workflow, &self.session, &early_cli) {
             frontend.write_message(UserMessage {
                 level: MessageLevel::Error,
                 text: format!("exec workflow: {e}"),
@@ -222,6 +270,7 @@ impl Command for ExecWorkflowCommand {
         let prerequisites = match self
             .start_prerequisites(
                 &preflight,
+                frozen_work_item.as_ref(),
                 crate::engine::workflow::workflow_name_for(&workflow),
                 &frontend,
             )
@@ -289,11 +338,13 @@ impl Command for ExecWorkflowCommand {
             }
         };
 
-        // Keep private remote input alive through steps, teardown and cancellation.
-        // Local input continues to use the file in the mounted checkout.
-        let prepared_input = work_item
+        // Keep the frozen input alive through steps, teardown and cancellation.
+        // Named projects stage local items too, independently of worktree HEAD.
+        let prepared_input = frozen_work_item
             .as_ref()
-            .map(|item| crate::command::work_item::prepare_work_item_input(item, &self.session))
+            .map(|item| {
+                crate::command::work_item::prepare_frozen_work_item_input(item, &self.session)
+            })
             .transpose()?;
         let work_item_context = prepared_input.as_ref().map(|input| input.context.clone());
         let work_item_overlay = prepared_input

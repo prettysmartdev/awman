@@ -117,6 +117,11 @@ impl WorkflowEngine {
             .iter_mut()
             .find(|o| o.binding == binding)
         {
+            if status.is_published() {
+                outcome.last_published = Some(status.clone());
+            } else if outcome.status.is_published() {
+                outcome.last_published = Some(outcome.status.clone());
+            }
             outcome.status = status;
             // Even a published secondary remains a retained checkout; no
             // automatic merge or removal is implied by explicit publication.

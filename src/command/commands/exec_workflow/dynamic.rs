@@ -297,7 +297,7 @@ impl ExecWorkflowCommand {
     pub(crate) async fn run_dynamic(
         self,
         frontend: Box<dyn ExecWorkflowCommandFrontend>,
-        work_item: Option<crate::command::work_item::ResolvedWorkItem>,
+        work_item: Option<crate::command::work_item::FrozenWorkItem>,
     ) -> Result<ExecWorkflowOutcome, CommandError> {
         let mut frontend = SharedWorkflowFrontend::new(frontend);
 
@@ -307,12 +307,13 @@ impl ExecWorkflowCommand {
         let mut effective_flags = self.flags.clone();
         apply_dynamic_implied_flags(&mut effective_flags);
 
-        let item = work_item.ok_or(crate::command::work_item::WorkItemError::MissingInput)?;
+        let frozen = work_item.ok_or(crate::command::work_item::WorkItemError::MissingInput)?;
+        let item = &frozen.item;
         let base_session = self.session.clone();
         let git_root_for_scope = base_session.git_root().to_path_buf();
         let cwd = base_session.working_dir().to_path_buf();
         let prepared_input =
-            crate::command::work_item::prepare_work_item_input(&item, &base_session)?;
+            crate::command::work_item::prepare_frozen_work_item_input(&frozen, &base_session)?;
         let work_item_context = prepared_input.context.clone();
         let wi_key = item.key.clone();
 
@@ -346,7 +347,7 @@ impl ExecWorkflowCommand {
                     Arc::clone(&self.engines.git_engine),
                     pin,
                     uuid::Uuid::new_v4(),
-                    &WorktreeLifecycle::name_for(Some(&item), Path::new("dynamic"))
+                    &WorktreeLifecycle::name_for(Some(item), Path::new("dynamic"))
                         .in_project(&pin.dir_name),
                     plan_access,
                 )?,
@@ -370,7 +371,7 @@ impl ExecWorkflowCommand {
             Some(WorktreeLifecycle::open(
                 Arc::clone(&self.engines.git_engine),
                 git_root,
-                &WorktreeLifecycle::name_for(Some(&item), Path::new("dynamic")),
+                &WorktreeLifecycle::name_for(Some(item), Path::new("dynamic")),
             )?)
         };
 
@@ -425,7 +426,11 @@ impl ExecWorkflowCommand {
         };
         let offered_agents: Vec<String>;
         let (preflight, leader_plan) = if let Some(plan) = &resume_plan {
-            preflight_project_workflow(&plan.workflow, &base_session, &[])?;
+            preflight_project_workflow(
+                &plan.workflow,
+                &base_session,
+                &parse_cli_overlays(&base_session, &effective_flags.overlay)?,
+            )?;
             offered_agents = workflow_launch_agents(
                 &plan.workflow,
                 &base_session,
@@ -511,7 +516,12 @@ impl ExecWorkflowCommand {
             )
         };
         let mut prerequisites = match self
-            .start_prerequisites(&preflight, format!("dynamic-{wi_key}"), &frontend)
+            .start_prerequisites(
+                &preflight,
+                Some(&frozen),
+                format!("dynamic-{wi_key}"),
+                &frontend,
+            )
             .await?
         {
             PrerequisiteStart::Run(prepared) => prepared,
@@ -716,15 +726,7 @@ impl ExecWorkflowCommand {
         let (dynamic, leader_agent, leader_model, agents_section) =
             leader_plan.expect("fresh dynamic run has a prepared leader");
 
-        // In a named project a local work item is read at its binding's
-        // stable slug path, not the Default `/workspace` mount.
-        let leader_work_item_path = &match (&project_plan, &item.origin) {
-            (Some(plan), crate::command::work_item::WorkItemOrigin::Local { path }) => {
-                project_guest_path(plan, path)
-                    .unwrap_or_else(|| prepared_input.container_path.clone())
-            }
-            _ => prepared_input.container_path.clone(),
-        };
+        let leader_work_item_path = &prepared_input.container_path;
 
         // ── Resolve the context(workflow) overlay for the leader. ───────────
         // Allocate the run identity before planning so the leader, repairs,
@@ -892,11 +894,13 @@ impl ExecWorkflowCommand {
                 LeaderDriveOutcome::Paused => {
                     // Clean stop at the leader step — no error, worktree left in
                     // place. Re-running the command starts a fresh leader.
-                    let retry = match self.flags.work_item.as_deref() {
-                        Some(reference) => format!(
-                            "Re-run `awman exec workflow --dynamic --work-item {reference}`"
-                        ),
-                        None => "Restart the submitted command".into(),
+                    let retry = if frozen.item.is_inline() {
+                        "Restart the submitted command".into()
+                    } else {
+                        format!(
+                            "Re-run `awman exec workflow --dynamic --work-item {}`",
+                            frozen.select_ref
+                        )
                     };
                     shared.lock().unwrap().write_message(UserMessage {
                         level: MessageLevel::Info,
@@ -1176,7 +1180,11 @@ impl ExecWorkflowCommand {
         } = exec;
         // Generated steps may only select bound repositories; context scopes
         // of every generated overlay list are checked before step one.
-        preflight_project_workflow(&workflow, &base_session, &[])?;
+        preflight_project_workflow(
+            &workflow,
+            &base_session,
+            &parse_cli_overlays(&base_session, &effective_flags.overlay)?,
+        )?;
 
         // Generation may only narrow the reviewed startup scope.
         let mut prerequisites = prerequisites;

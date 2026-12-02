@@ -175,6 +175,10 @@ pub struct RepoPublicationOutcome {
     /// (display path), so the user can find it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retained_checkout: Option<String>,
+    /// The last successful publication, kept when a later action for the
+    /// same binding is denied or fails, so a push is never reported as lost.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_published: Option<PublicationStatus>,
 }
 
 /// Owner-private decisions, never credential values. Re-read before every

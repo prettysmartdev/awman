@@ -86,7 +86,7 @@ pub fn substitute_prompt(template: &str, work_item: Option<&WorkItemContext>) ->
     }
 }
 
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct WorkItemContext {
     pub number: Option<u32>,
     /// Human identifier for providers without a global number (Linear:

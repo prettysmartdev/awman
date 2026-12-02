@@ -222,7 +222,7 @@ Most agents natively support system prompt injection. If your agent does not (a 
 - **One directory per project.** It follows the project, not its name or repositories: renaming it, changing the primary, using worktrees or running again all see the same notes. Another project gets another directory, even if it shares a repository. Deleting the project keeps the directory.
 - **`context(repo)` covers every repository.** The others get the same permission as the primary, and the agent is told where each is mounted. A key (`context(repo@<key>)`) names the primary repository's directory only.
 - **Read-only runs.** Under `--plan` or `--read-only-workspace`, the project and repository contexts are mounted read-only, whatever permission you asked for. Global and workflow contexts keep their own permission.
-- **Use the overlay, not `dir()`.** A `dir()` overlay cannot mount the project context storage.
+- **Use the overlay, not `dir()`.** A `dir()` overlay cannot mount the project context storage. In a named project it also cannot reach a repository context directory unless the same launch mounts that directory through `context(repo)`: an alias of another repository's context, of the parent `context/repo` folder, or of a repository a step leaves out with `repos` is refused.
 
 Squad tasks and work-server leases cannot use `context(project)`.
 

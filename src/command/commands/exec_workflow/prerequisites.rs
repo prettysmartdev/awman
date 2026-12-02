@@ -27,7 +27,30 @@ pub(crate) enum PrerequisiteStart {
     CheckOnly(ExecWorkflowOutcome),
 }
 
+pub(crate) use crate::command::work_item::FrozenWorkItem;
+
 impl ExecWorkflowCommand {
+    /// Read-only work-item stage of the existing prerequisite review. Complete
+    /// this before template expansion, worktree planning or image preparation.
+    pub(super) async fn review_work_item(
+        &self,
+        frontend: &mut dyn ExecWorkflowCommandFrontend,
+    ) -> Result<Option<FrozenWorkItem>, CommandError> {
+        use crate::command::work_item::{review_discovered_work_item, WorkItemResolver};
+        let resolver =
+            WorkItemResolver::new(self.session.clone(), Arc::clone(&self.engines.git_engine));
+        let discovery = resolver
+            .discover(self.flags.work_item.as_deref(), frontend)
+            .await?;
+        review_discovered_work_item(
+            discovery,
+            &resolver.project_name(),
+            self.flags.prerequisites.check_only,
+            self.session.project().is_some(),
+            frontend,
+        )
+    }
+
     /// The flow for this command, rooted at the session's git root.
     pub(super) fn prerequisite_flow(&self, origin: PrerequisiteOrigin) -> WorkflowPrerequisiteFlow {
         let phase_image = resolve_phase_image(
@@ -56,13 +79,19 @@ impl ExecWorkflowCommand {
     pub(super) async fn start_prerequisites(
         &self,
         plan: &WorkflowPreflightPlan,
+        work_item: Option<&FrozenWorkItem>,
         workflow_name: String,
         frontend: &SharedWorkflowFrontend,
     ) -> Result<PrerequisiteStart, CommandError> {
         let flow = self.prerequisite_flow(plan.needs.origin);
         let can_ask =
             !self.flags.prerequisites.check_only && frontend.with(|f| f.can_ask_prerequisites());
-        let report = frontend.with(|f| flow.preflight_with_messages(&plan.needs, can_ask, f));
+        let mut report = frontend.with(|f| flow.preflight_with_messages(&plan.needs, can_ask, f));
+        if self.session.project().is_some() {
+            if let Some(item) = work_item {
+                report.notes.push(item.origin_note.clone());
+            }
+        }
         if self.flags.prerequisites.check_only {
             frontend.with(|f| {
                 f.show_workflow_prerequisites(&report, PrerequisiteReportNext::CheckOnly)
@@ -104,6 +133,20 @@ impl ExecWorkflowCommand {
                 return Err(e);
             }
         };
+        if self.session.project().is_some() {
+            let identity_note = if prepared.grants.identity.is_some() {
+                "Project commits use this run's granted fixed Git identity in every repository."
+            } else {
+                "Project commits use each selected repository's own Git identity; a missing identity fails that commit with Git's message."
+            };
+            prepared.report.notes.push(identity_note.into());
+            frontend.with(|f| {
+                f.write_message(UserMessage {
+                    level: MessageLevel::Info,
+                    text: identity_note.into(),
+                })
+            });
+        }
         let image_result = plan
             .prepare_images(
                 &mut prepared.report,

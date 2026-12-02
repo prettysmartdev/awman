@@ -736,11 +736,13 @@ fn verify_plan_config_mounts(
     }
     // (guest file, host file the guard read or would have read).
     let mut protected: Vec<(std::path::PathBuf, std::path::PathBuf)> = Vec::new();
+    // The primary's stable path even when a step view omits it: an
+    // unmounted path is then simply absent from the guest.
     let workspace = run
         .workspace_plan
         .as_ref()
-        .map(|p| p.primary().guest_path.as_path())
-        .unwrap_or(Path::new(crate::data::workspace::WORKSPACE_GUEST_PATH));
+        .map(|p| p.primary_guest_path())
+        .unwrap_or_else(|| Path::new(crate::data::workspace::WORKSPACE_GUEST_PATH).to_path_buf());
     let git_root = comparable_host_path(session.git_root());
     for file in opencode_plan_guard::project_config_files() {
         protected.push((workspace.join(&file), git_root.join(&file)));

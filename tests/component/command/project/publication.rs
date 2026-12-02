@@ -259,3 +259,18 @@ fn only_a_dedicated_publish_token_variable_can_be_granted() {
     }
     assert!(is_publication_token_env("WEB_PUBLISH_TOKEN"));
 }
+
+#[test]
+fn explicit_secondary_push_and_pull_request_remain_valid_with_publication_requests() {
+    use awman::data::workflow_definition::{Workflow, WorkflowFormat};
+    for action in ["push_branch", "create_pull_request"] {
+        let definition = format!(
+            "[[step]]\nname='change'\nprompt='change'\n[[teardown]]\ntype='{action}'\nrepo='web'\n[teardown.publication]\nremote='https://secondary.test/team/web.git'\ntoken_env='WEB_PUBLISH_TOKEN'\n"
+        );
+        let workflow = Workflow::parse(&definition, WorkflowFormat::Toml).unwrap();
+        workflow
+            .validate_repo_selectors(Some(&["api".into(), "web".into()]), Some("api"))
+            .unwrap();
+        assert!(workflow.teardown[0].publication.is_some());
+    }
+}

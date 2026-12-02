@@ -127,3 +127,36 @@ fn project_base_and_agent_images_build_from_the_project_folder_only() {
     drop(repo);
     sandbox.finish();
 }
+
+/// WI 0119: a workflow entry with `repos = ["web"]` launches a real container
+/// in which the omitted primary (source root, run checkout and Git metadata)
+/// does not exist and the selected worktree's Git metadata works.
+#[test]
+fn a_step_that_omits_a_repository_cannot_see_it_or_its_git_metadata() {
+    let mut sandbox = support::sandbox(
+        "docker::project::a_step_that_omits_a_repository_cannot_see_it_or_its_git_metadata",
+    );
+    let engine = Engine::grant(&mut sandbox);
+    let image = engine.base_image();
+    let repo = |name: &str| {
+        RepoBuilder::new(engine.sandbox, name)
+            .file("marker.txt", format!("{name}-marker\n"))
+            .file("src/lib.rs", "// source\n")
+            .init()
+    };
+    let (api, web) = (repo("api"), repo("web"));
+    let api_worktree = api.worktree("api-run", "run-api");
+    let web_worktree = web.worktree("web-run", "run-web");
+    support::project_mounts::prove_omitted_repository(&support::project_mounts::Proof {
+        runtime: Arc::new(ContainerRuntime::docker_in(engine.snapshot())),
+        env: engine.snapshot(),
+        image: &image,
+        api: api.path(),
+        web: web.path(),
+        worktrees: [&api_worktree, &web_worktree],
+        git_in_image: false,
+        builtin: false,
+    });
+    drop((api, web));
+    sandbox.finish();
+}

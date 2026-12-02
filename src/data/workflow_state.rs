@@ -121,8 +121,58 @@ impl PhaseKind {
     }
 }
 
+/// Non-secret inputs that must agree before reusing a project's progress.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectWorkflowRepoScope {
+    pub cwd: crate::data::project::RepoBindingId,
+    pub mounted: Vec<crate::data::project::RepoBindingId>,
+}
+
+/// Admission facts, including the effective repository set of every entry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectWorkflowRun {
+    pub plan: String,
+    #[serde(default)]
+    pub repository_scopes: std::collections::BTreeMap<String, ProjectWorkflowRepoScope>,
+    pub contexts: std::collections::BTreeMap<String, String>,
+    pub images: std::collections::BTreeMap<String, String>,
+    pub setup_files: std::collections::BTreeMap<String, String>,
+}
+
+impl ProjectWorkflowRun {
+    pub fn validate_saved(&self, saved: &Self) -> Result<(), crate::data::error::DataError> {
+        use crate::data::error::DataError;
+        crate::data::project::ResolvedProjectWorkspace::from_persisted(&saved.plan).map_err(
+            |e| DataError::Other(format!("saved project checkout map is unavailable: {e}")),
+        )?;
+        let changed = if self.plan != saved.plan {
+            Some("project binding or checkout map")
+        } else if self.repository_scopes != saved.repository_scopes {
+            Some("repository mount selection")
+        } else if self.contexts != saved.contexts {
+            Some("repository context")
+        } else if self.images != saved.images {
+            Some("image")
+        } else if self.setup_files != saved.setup_files {
+            Some("setup file")
+        } else {
+            None
+        };
+        if let Some(changed) = changed {
+            return Err(DataError::Other(format!("{changed} changed since the saved run; refusing to resume; start a fresh workflow run after reviewing the current prerequisites")));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkflowState {
+    /// Named-project admission facts, outside the agent mount. Old project
+    /// states without these facts require a fresh run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_run: Option<ProjectWorkflowRun>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_item_snapshot: Option<crate::data::workflow_prompt_template::WorkItemContext>,
     #[serde(default = "default_schema_version")]
     pub schema_version: u32,
     /// Unique identifier for this workflow invocation. Persisted so resumed
@@ -274,6 +324,8 @@ impl WorkflowState {
             })
             .collect();
         Self {
+            project_run: None,
+            work_item_snapshot: None,
             schema_version: WORKFLOW_STATE_SCHEMA_VERSION,
             invocation_id: uuid::Uuid::new_v4(),
             publication_bindings: Default::default(),

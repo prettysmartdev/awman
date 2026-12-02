@@ -1520,6 +1520,28 @@ impl GitEngine {
     /// The stored URL of `remote` with any embedded credentials removed
     /// ([`strip_url_credentials`]); `None` when the remote is not configured.
     /// Use this, never [`Self::remote_url`], for anything a user may see.
+    /// `Ok(None)` only when the remote's URL key is absent (`git config` exit 1);
+    /// every other failure (dubious ownership, corrupt config, missing git) is
+    /// an error, so a broken checkout is never mistaken for "no remote".
+    pub fn remote_url_state(
+        &self,
+        repo: &Path,
+        remote: &str,
+    ) -> Result<Option<String>, EngineError> {
+        let key = format!("remote.{remote}.url");
+        let output = host_command::command(&self.env, repo)
+            .args(["config", "--get", &key])
+            .current_dir(repo)
+            .stderr(std::process::Stdio::null())
+            .output()
+            .map_err(|e| EngineError::Git(format!("invoke `git config --get {key}`: {e}")))?;
+        match output.status.code() {
+            Some(0) => Ok(config_output_value(&output)),
+            Some(1) => Ok(None),
+            _ => Err(EngineError::Git(format!("git config --get {key} failed"))),
+        }
+    }
+
     pub fn remote_url_redacted(
         &self,
         repo: &Path,
@@ -1683,15 +1705,47 @@ impl GitEngine {
         branch: &str,
         sink: &mut dyn GitFrontend,
     ) -> Result<(), EngineError> {
+        self.create_worktree_tracked_logged(git_root, worktree_path, branch, sink)
+            .map(|_| ())
+    }
+
+    /// Add a worktree and return branch creation ownership and the base commit.
+    /// If another writer creates the branch after our probe, `-b` fails;
+    /// never retry by adopting that branch and claiming creation ownership.
+    pub fn create_worktree_tracked_logged(
+        &self,
+        git_root: &Path,
+        worktree_path: &Path,
+        branch: &str,
+        sink: &mut dyn GitFrontend,
+    ) -> Result<(bool, String), EngineError> {
         std::fs::create_dir_all(worktree_path.parent().unwrap_or(worktree_path))
             .map_err(|e| EngineError::io(worktree_path, e))?;
         let wt_str = worktree_path
             .to_str()
             .ok_or_else(|| EngineError::Git("worktree path not UTF-8".into()))?;
-        let args: Vec<&str> = if self.branch_exists(git_root, branch) {
+        let branch_created = !self.branch_exists(git_root, branch);
+        let reference = if branch_created {
+            "HEAD".to_string()
+        } else {
+            format!("refs/heads/{branch}")
+        };
+        // Capture before allocation. A writer that commits immediately after
+        // the add must not have its commit mistaken for our creation base.
+        let base = run_git_logged(
+            &self.env,
+            &["rev-parse", "--verify", &reference],
+            git_root,
+            sink,
+        )?;
+        if !base.status.success() {
+            return Err(EngineError::Git("reading worktree base failed".into()));
+        }
+        let base = String::from_utf8_lossy(&base.stdout).trim().to_string();
+        let args: Vec<&str> = if !branch_created {
             vec!["worktree", "add", wt_str, branch]
         } else {
-            vec!["worktree", "add", wt_str, "-b", branch]
+            vec!["worktree", "add", wt_str, "-b", branch, &base]
         };
         let output = run_git_logged(&self.env, &args, git_root, sink)?;
         if !output.status.success() {
@@ -1701,7 +1755,7 @@ impl GitEngine {
                 stderr.trim()
             )));
         }
-        Ok(())
+        Ok((branch_created, base))
     }
 
     pub fn remove_worktree_logged(

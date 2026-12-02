@@ -20,7 +20,7 @@ pub fn persist_workflow_snapshot(
         tracing::warn!(%error, "failed to pin command workflow invocation");
     }
     let mut value = match serde_json::to_value(state) {
-        Ok(value) => value,
+        Ok(value) => crate::command::daemon_api::workflow_view::without_private_run_inputs(value),
         Err(error) => {
             tracing::warn!(%error, "failed to project command workflow state");
             return;

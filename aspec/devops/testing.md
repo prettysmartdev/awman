@@ -363,6 +363,23 @@ repository mounts plus the `/awman/project` setup mount, and the explicit refusa
 on a runtime without that capability) belongs to the existing `boundary` and
 `guest` directories and requests the matching capability; it adds no tier.
 
+Project workflow regression registration:
+
+| Contract | Existing suite / selection |
+|---|---|
+| Scoped discovery, frozen input and same-number identity | `component-command`: `command::project::setup::work_items::` |
+| Mount subsets, phase cwd, persisted entry binding sets, resume admission and staged-input journeys | `component-command`: `command::project::workflow::{mount_subsets,integration}::` |
+| Prompt-only queued admission refuses workflow reinterpretation | `component-command`: `command::project::admission::a_sealed_prompt_job_cannot_be_reinterpreted_as_a_queued_workflow` |
+| Private resume inputs stay out of status mirrors, events and HTTP responses | `component-daemon`: `daemon::workflow_context::status_mirrors_events_and_http_omit_private_resume_inputs` |
+| Worktree ownership, per-binding teardown and repository summaries | `component-command`: `command::project::worktrees::`, `command::project::publication::` |
+| Remediation scope and engine state | `component-core-internals`; engine publication also uses `component-engine` |
+| Real subset mounts and absent Git metadata | `boundary-docker`; the shared project proof also runs in `boundary-apple` and `guest-exec` |
+
+All children are included by the existing recursive domain path globs and
+module filters in `ci/gates.toml`. No additional suite or tier is introduced.
+Docker, Apple Containers, a hypervisor and pinned guest fixtures remain typed
+capabilities: missing infrastructure is **BLOCKED**, never a passing skip.
+
 Test function names describe the behaviour and its outcome
 (`sandbox_refusal_precedes_task_allocation_and_every_runtime_call`), not the
 function under test. A test that must pass for a release is registered by id in a

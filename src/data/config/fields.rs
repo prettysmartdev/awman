@@ -521,6 +521,14 @@ pub const CONFIG_KEYS: &[ConfigKey] = &[
         "Default work item source: local, github, linear, or a trusted http provider.",
     ),
     row(
+        "workItems.github.repository",
+        ValueKind::String,
+        "null",
+        Repo,
+        false,
+        "Project settings only, with project-owned setup: owner/repo whose GitHub issues a bare work item number resolves to (default: the primary repository's origin).",
+    ),
+    row(
         "workItems.linear.teamId",
         ValueKind::String,
         "null",
@@ -1744,6 +1752,15 @@ pub fn parse_input(key: &ConfigKey, raw: &str) -> Result<Value, KeyError> {
             reason: error.to_string(),
         })?;
     }
+    if key.path == "workItems.github.repository" {
+        let repository = value.as_str().unwrap_or_default();
+        super::work_items::parse_github_repository_setting(repository).map_err(|error| {
+            KeyError::Value {
+                path: key.path.to_string(),
+                reason: error.to_string(),
+            }
+        })?;
+    }
     if key.path == "workItems.linear.teamId" {
         let team_id = value.as_str().unwrap_or_default();
         super::work_items::parse_linear_team_id(team_id).map_err(|error| KeyError::Value {
@@ -2130,7 +2147,10 @@ pub fn render_docs_table() -> String {
         };
         // Provider definitions are refused from the environment (global config
         // file only), so no variable is advertised for them.
-        let env = if key.has_env() && !key.path.starts_with("workItems.providers.") {
+        let env = if key.has_env()
+            && !key.path.starts_with("workItems.providers.")
+            && !key.path.starts_with("workItems.github.")
+        {
             format!("`{}`", key.env_pattern().replace('*', "<NAME>"))
         } else {
             "—".into()

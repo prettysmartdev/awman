@@ -66,7 +66,13 @@ fn private_work_item_is_available_to_phase_as_command_mount_but_not_as_user_dire
     assert_eq!(resolved.len(), 1);
     assert_eq!(
         resolved[0].host_path.as_path(),
-        input.private_file.as_ref().unwrap().path()
+        input
+            .private_file
+            .as_ref()
+            .unwrap()
+            .path()
+            .canonicalize()
+            .unwrap()
     );
     assert_eq!(resolved[0].container_path, input.container_path);
     assert_eq!(
@@ -121,7 +127,7 @@ fn private_squad_run_directory_is_available_as_command_mount() {
         .unwrap()
         .0;
     assert_eq!(resolved.len(), 1);
-    assert_eq!(resolved[0].host_path, run_dir);
+    assert_eq!(resolved[0].host_path, run_dir.canonicalize().unwrap());
     assert_eq!(
         resolved[0].container_path,
         std::path::PathBuf::from(&mount.container)

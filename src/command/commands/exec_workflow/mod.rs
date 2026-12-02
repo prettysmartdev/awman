@@ -324,6 +324,8 @@ impl WorkflowResumePrompt {
 
     pub fn with_work_item_context(mut self, item: Option<&WorkItemContext>) -> Self {
         if let Some(item) = item {
+            self.body
+                .insert_str(0, &format!("Source: {}\n\n", item.source_id));
             if self.work_item.is_none() {
                 self.body
                     .insert_str(0, &format!("Work item: {}\n\n", item.display_label()));
@@ -669,6 +671,7 @@ mod prepare;
 mod prerequisites;
 pub(crate) mod project;
 mod publication;
+mod resume_project;
 mod shared_frontend;
 pub(crate) use shared_frontend::SharedWorkflowFrontend;
 
@@ -686,9 +689,9 @@ pub(super) use factory::*;
 pub(super) use prepare::*;
 pub(super) use prerequisites::*;
 pub(super) use project::*;
-// Named-project step launch selection (WI 0045 §12.1): one plan for every
-// container, with a step's `repo` choosing only its cwd.
-pub use factory::step_project_launch;
+// Named-project step launch selection (WI 0045 §12.1, WI 0119): one plan per
+// invocation, narrowed per entry; `repo` chooses the cwd, `repos` the mounts.
+pub use factory::{step_project_launch, step_project_view};
 pub use project::project_guest_path;
 
 // Q13: the preflight helpers live in `commands::workflow_preflight` so the

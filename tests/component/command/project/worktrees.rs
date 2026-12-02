@@ -151,10 +151,12 @@ fn two_writable_bindings_get_isolated_worktrees_at_stable_slug_paths() {
         WorkspaceAccess::ReadWrite,
     )
     .unwrap();
-    assert!(Arc::ptr_eq(
-        step.0.as_ref().unwrap(),
-        retry.0.as_ref().unwrap()
-    ));
+    // Views may have separate Arcs (for mount/access narrowing), but every
+    // retry must use the invocation's same pinned checkout identities.
+    assert_eq!(
+        step.0.as_ref().unwrap().repos(),
+        retry.0.as_ref().unwrap().repos()
+    );
     assert_eq!(step.1.as_deref(), Some(Path::new("/workspace/repos/web")));
     assert_eq!(setup.plan().repos(), plan.repos());
     let recovered = ResolvedProjectWorkspace::from_persisted(&plan.to_persisted()).unwrap();
@@ -232,6 +234,8 @@ fn dirty_worktrees_are_retained_and_secondaries_are_reported_not_published() {
     assert!(primary.run_checkout.join("agent.txt").is_file());
     assert!(!web.run_checkout.exists());
 
+    // The first invocation has ended.
+    drop(set);
     // A fresh run: secondary changes are retained and reported with their
     // location; finalize never merges, pushes or removes the primary.
     std::fs::remove_file(primary.run_checkout.join("agent.txt")).unwrap();
@@ -257,9 +261,8 @@ fn dirty_worktrees_are_retained_and_secondaries_are_reported_not_published() {
     assert_eq!(retained.path, checkouts[1].run_checkout);
     assert!(retained.dirty);
     assert!(retained.path.join("change.txt").is_file());
-    assert!(report.0.iter().any(|m| m.contains("web")
-        && m.contains(&retained.path.display().to_string())
-        && m.contains("not merged, pushed or published")));
+    // Finalization returns these facts to the command's single per-binding
+    // summary; it no longer emits a duplicate legacy retained-checkout line.
     // The primary is left for its own (existing) finalize path.
     assert!(checkouts[0].run_checkout.exists());
     // No git command touched a remote.
@@ -607,3 +610,5 @@ fn an_unverifiable_new_secondary_is_kept_with_concurrent_changes() {
         sink.0
     );
 }
+
+mod teardown_effects;

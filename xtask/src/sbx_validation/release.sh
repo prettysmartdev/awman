@@ -61,11 +61,13 @@ stop_worker() {
     cmdline=$(tr '\000' ' ' < "/proc/$worker_pid/cmdline" 2>/dev/null || true)
     test "$current_start" = "$worker_start" || return 1
     case "$cmdline" in *"-s -- run $worker_name "*) ;; *) return 1 ;; esac
-    kill -TERM -- "-$worker_pid" 2>/dev/null || kill -TERM "$worker_pid" 2>/dev/null || true
+    # The explicit signal disambiguates a negative process-group ID. dash's
+    # kill builtin rejects `--` here, which would fall back to only the leader.
+    kill -TERM "-$worker_pid" 2>/dev/null || kill -TERM "$worker_pid" 2>/dev/null || true
     i=0
     while worker_alive && test "$i" -lt 5; do sleep 1; i=$((i + 1)); done
     if worker_alive; then
-        kill -KILL -- "-$worker_pid" 2>/dev/null || kill -KILL "$worker_pid" 2>/dev/null || true
+        kill -KILL "-$worker_pid" 2>/dev/null || kill -KILL "$worker_pid" 2>/dev/null || true
         i=0
         while worker_alive && test "$i" -lt 5; do sleep 1; i=$((i + 1)); done
     fi

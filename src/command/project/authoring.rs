@@ -324,8 +324,31 @@ pub fn remove_unused_seed(files: &[(PathBuf, Vec<u8>)], created_dirs: &[PathBuf]
     // A directory that no longer resolves to itself was replaced (for example
     // by a link to another repository) after the seed was written; nothing
     // is removed through it.
-    let resolves_to_itself =
-        |dir: &Path| std::fs::canonicalize(dir).is_ok_and(|resolved| resolved == dir);
+    let resolves_to_itself = |dir: &Path| {
+        std::fs::canonicalize(dir).is_ok_and(|resolved| {
+            if resolved == dir {
+                return true;
+            }
+            #[cfg(windows)]
+            {
+                use std::path::{Component, Prefix};
+                // Canonicalization adds a verbatim drive prefix. Accept only
+                // that spelling change; resolving a link must still refuse
+                // cleanup even when it leads to identical seed contents.
+                let mut canonical = resolved.components();
+                let mut given = dir.components();
+                let same_drive = matches!(
+                    (canonical.next(), given.next()),
+                    (Some(Component::Prefix(a)), Some(Component::Prefix(b)))
+                        if matches!((a.kind(), b.kind()),
+                            (Prefix::VerbatimDisk(a), Prefix::Disk(b)) if a == b)
+                );
+                same_drive && canonical.eq(given)
+            }
+            #[cfg(not(windows))]
+            false
+        })
+    };
     for (path, written) in files {
         let unchanged = path.parent().is_some_and(resolves_to_itself)
             && std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file())
@@ -390,6 +413,40 @@ mod tests {
         assert_eq!(kept, vec![seed.clone()]);
         assert_eq!(std::fs::read_to_string(&seed).unwrap(), "edited\n");
         assert!(dir.exists(), "a non-empty directory is never removed");
+
+        #[cfg(windows)]
+        {
+            // Project-owned setup roots can retain their non-verbatim spelling.
+            let plain_dir = s.work().join("plain");
+            std::fs::create_dir_all(&plain_dir).unwrap();
+            let plain_seed = plain_dir.join("seed.toml");
+            std::fs::write(&plain_seed, "seed").unwrap();
+            assert!(remove_unused_seed(
+                &[(plain_seed.clone(), b"seed".to_vec())],
+                std::slice::from_ref(&plain_dir),
+            )
+            .is_empty());
+            assert!(!plain_seed.exists());
+            assert!(!plain_dir.exists());
+        }
+
+        #[cfg(unix)]
+        {
+            // Matching contents do not authorize deleting through a new link.
+            let foreign = root.join("foreign");
+            std::fs::create_dir(&foreign).unwrap();
+            std::fs::write(foreign.join("seed.toml"), "title = 'x'\n").unwrap();
+            std::fs::rename(&dir, root.join("original")).unwrap();
+            std::os::unix::fs::symlink(&foreign, &dir).unwrap();
+            assert_eq!(
+                remove_unused_seed(&[(seed.clone(), b"title = 'x'\n".to_vec())], &created),
+                vec![seed]
+            );
+            assert_eq!(
+                std::fs::read_to_string(foreign.join("seed.toml")).unwrap(),
+                "title = 'x'\n"
+            );
+        }
     }
 
     #[test]
