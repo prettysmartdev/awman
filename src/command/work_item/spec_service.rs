@@ -193,17 +193,10 @@ pub(crate) async fn create_new_spec(
     let git_root = session.git_root().to_path_buf();
     let config = session.effective_config();
     let template_path = config.work_items_template(&git_root);
-    // Local work items and their template resolve against the checkout, or
-    // against a named project's setup folder when that is where the setting
-    // (or a project-owned setup source) puts them.
-    let work_root = config.path_base("workItems.dir", &git_root).to_path_buf();
-    let template_root = if template_path.starts_with(&work_root) {
-        work_root.clone()
-    } else {
-        config
-            .path_base("workItems.template", &git_root)
-            .to_path_buf()
-    };
+    let work_root = config.work_items_root(&git_root);
+    // The default template follows the item directory. Confine that directory
+    // to the primary checkout or an explicitly selected project folder.
+    let template_root = config.work_item_path_root(&template_path, &git_root);
 
     if !template_path.exists() {
         frontend.write_message(UserMessage {
@@ -345,7 +338,7 @@ pub(crate) async fn create_new_spec(
             )?;
             if let Some(project) = &admission {
                 project
-                    .require_in_setup(&directory)
+                    .guest_path(&directory)
                     .map_err(|e| report_command(frontend, LABEL, e))?;
             }
             let policy = LaunchPolicy::for_session(&session).with_git(&engines.git_engine);

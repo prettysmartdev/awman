@@ -516,14 +516,17 @@ bound repository's work-item source (and the project-owned source). This is host
 behalf of the invoking user, before any container exists.
 
 - **Narrow configuration exception.** From a repository that is not the effective source awman
-  reads only `workItems.source` and `workItems.dir` of its repository config file, with
+  reads only `workItems.source`, `workItems.dir` and `workItems.github.repository` of its repository config file, with
   repository-level trust. It never merges that repository's agents, overlays, runtime, credential
   or policy settings, and an HTTP provider or tracker credential can still come only from trusted
   global configuration and the process environment. A sibling repository can therefore choose
   *which of the already trusted sources* it points at, never define a new endpoint or receive a
   credential it could not already be sent.
 - **Confinement.** Local candidates are read with the existing no-follow, regular-file, bounded
-  reader, confined to the owning binding's root (or the project folder). A `workItems.dir` that
+  reader, confined to the owning binding's root (or the project folder). The effective source's
+  local directory defaults to the primary root in either setup mode; an explicit absolute
+  project directory may select the project folder. A project override inside the primary root
+  is confined to that authorized root, regardless of which file supplied the setting. A `workItems.dir` that
   resolves outside that root, a symlinked directory or file, and a path that changes identity
   between listing and reading are errors for that source, not a fallback to another one.
 - **Only authorized bindings.** Lookup uses the invocation's pinned, authorized bindings. A
@@ -533,9 +536,10 @@ behalf of the invoking user, before any container exists.
   redacted identities and sanitized titles only. Work-item bodies, URL userinfo, queries and
   fragments never appear. Provider errors are reported through the existing redacting error
   types.
-- **Failures are not absence.** Only a definite "not found" removes a source from consideration.
-  Any other lookup failure fails the resolution, so an unreachable tracker cannot make another
-  repository's same-numbered item look like the unique match.
+- **Failures are not absence.** An unavailable source cannot make a partial match look unique.
+  Prerequisite review may explicitly select a verified candidate after showing the failed sources;
+  unattended/check-only runs must supply an exact scoped reference. With no verified candidate,
+  lookup fails. A provider's ambiguous not-found/no-access response follows the same rule.
 - **No silent choice.** Several candidates are decided by a person in the prerequisite review or
   fail the run. The choice is frozen: content and hash are captured once, delivered to containers
   from a private read-only file, and the stored identity (key and source id, which distinguish

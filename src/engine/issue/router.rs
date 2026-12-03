@@ -176,7 +176,11 @@ impl IssueSourceRouter {
                 })?;
                 Ok(RoutedIssueSource {
                     provider: format!("http:{provider}"),
-                    input: entry.validation.url_for_id(id)?.into(),
+                    input: if id.starts_with("https://") || id.starts_with("http://") {
+                        entry.validation.allowed_url(id)?.into()
+                    } else {
+                        entry.validation.url_for_id(id)?.into()
+                    },
                     source: entry.source.clone(),
                 })
             }

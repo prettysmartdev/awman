@@ -1,5 +1,5 @@
-//! Named-project workflow lookup. Only this entry point consults sibling sources.
-//! Discovery is read-only and fails closed if any consulted source is unverified.
+//! Shared named-project lookup. Discovery is read-only; incomplete results need
+//! explicit selection through workflow prerequisites or an exact reference.
 use super::*;
 use crate::data::config::file::repo_config_path;
 use crate::data::config::{ConfigFile, FileKind};
@@ -129,7 +129,65 @@ pub enum WorkItemDiscovery {
     Ambiguous {
         reference: String,
         candidates: Vec<WorkItemCandidate>,
+        /// Some sources could not be verified. Selecting a known candidate
+        /// is allowed only after the prerequisite frontend shows these gaps.
+        unavailable: Vec<(String, String)>,
     },
+}
+
+impl WorkItemDiscovery {
+    pub(super) fn require_unique(
+        self,
+        project: &str,
+    ) -> Result<Option<Box<WorkItemCandidate>>, WorkItemError> {
+        match self {
+            Self::None => Ok(None),
+            Self::Unique(candidate) => Ok(Some(candidate)),
+            Self::Ambiguous {
+                reference,
+                candidates,
+                unavailable,
+            } => Err(selection_error(
+                &reference,
+                project,
+                &candidates,
+                unavailable,
+            )),
+        }
+    }
+}
+
+fn selection_error(
+    reference: &str,
+    project: &str,
+    candidates: &[WorkItemCandidate],
+    unavailable: Vec<(String, String)>,
+) -> WorkItemError {
+    let rows = candidates
+        .iter()
+        .enumerate()
+        .map(|(i, c)| c.row(i))
+        .collect::<Vec<_>>();
+    if unavailable.is_empty() {
+        WorkItemError::AmbiguousProjectWorkItem {
+            reference: reference.into(),
+            project: project.into(),
+            rows,
+        }
+    } else {
+        WorkItemError::LookupFailed {
+            reference: reference.into(),
+            failed: unavailable,
+            matched: candidates.iter().flat_map(|c| c.labels.clone()).collect(),
+            hint: format!(
+                "Choose a verified item explicitly to continue:\n{}",
+                rows.iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            ),
+        }
+    }
 }
 
 /// Select only through the workflow prerequisite frontend. This function is
@@ -148,17 +206,14 @@ pub fn review_discovered_work_item(
         WorkItemDiscovery::Ambiguous {
             reference,
             mut candidates,
+            unavailable,
         } => {
             let rows = candidates
                 .iter()
                 .enumerate()
                 .map(|(i, c)| c.row(i))
                 .collect::<Vec<_>>();
-            let error = WorkItemError::AmbiguousProjectWorkItem {
-                reference: reference.clone(),
-                project: project.into(),
-                rows: rows.clone(),
-            };
+            let error = selection_error(&reference, project, &candidates, unavailable);
             if check_only || !frontend.can_ask_prerequisites() {
                 frontend.write_message(UserMessage {
                     level: MessageLevel::Error,
@@ -166,15 +221,24 @@ pub fn review_discovered_work_item(
                 });
                 return Err(error.into());
             }
-            if candidates.len() > 9 {
-                return Err(WorkItemError::SelectionUnavailable {
-                    count: candidates.len(),
-                }
-                .into());
-            }
             let count = candidates.len();
-            let selected = frontend.ask_prerequisite_work_item(
-                &crate::command::prompts::prerequisite_work_item(&reference, project, &rows),
+            let labels = rows
+                .iter()
+                .map(|row| {
+                    format!(
+                        "[{}] {} {} — {}",
+                        row.labels.join(", "),
+                        row.kind,
+                        row.identity,
+                        row.title
+                    )
+                })
+                .collect::<Vec<_>>();
+            let selected = crate::command::commands::workflow_prerequisites::select_prerequisite(
+                &format!("Choose the work item for {reference:?}"),
+                &error.to_string(),
+                &labels,
+                frontend,
             )?;
             if selected >= count {
                 return Err(CommandError::Aborted);
@@ -184,7 +248,7 @@ pub fn review_discovered_work_item(
     };
     let frozen = candidate.freeze(count);
     // The Default resolver already emitted its historical notice.
-    if named_project {
+    if named_project || count > 1 {
         frontend.write_message(UserMessage {
             level: MessageLevel::Info,
             text: if count == 1 {
@@ -276,6 +340,55 @@ fn safe_remote_error(error: WorkItemError) -> WorkItemError {
 }
 
 impl WorkItemResolver {
+    /// Resolve provider-routing ambiguity through the same read-only
+    /// prerequisite frontend used for candidate selection.
+    pub async fn discover_for_workflow(
+        &self,
+        reference: Option<&str>,
+        check_only: bool,
+        frontend: &mut dyn crate::command::commands::workflow_prerequisites::WorkflowPrerequisiteFrontend,
+    ) -> Result<WorkItemDiscovery, crate::command::error::CommandError> {
+        let result = self.discover(reference, frontend).await;
+        let Err(WorkItemError::Provider(IssueSourceError::AmbiguousProvider { providers })) =
+            &result
+        else {
+            return result.map_err(Into::into);
+        };
+        let input = reference.expect("URL routing requires a reference");
+        let scoped = ScopedWorkItemRef::parse(input).map_err(WorkItemError::from)?;
+        let WorkItemRef::HttpUrl(url) = scoped.reference else {
+            return result.map_err(Into::into);
+        };
+        let prefix = match scoped.scope {
+            Some(WorkItemScope::Repo(slug)) => format!("repo:{slug}:"),
+            Some(WorkItemScope::Project) => "project:".into(),
+            None => String::new(),
+        };
+        let refs: Vec<_> = providers
+            .iter()
+            .map(|provider| format!("{prefix}{provider}:{}", url.as_str()))
+            .collect();
+        if check_only || !frontend.can_ask_prerequisites() {
+            frontend.write_message(UserMessage {
+                level: MessageLevel::Error,
+                text: format!(
+                    "More than one HTTP provider owns this URL. Pass one of:\n{}",
+                    refs.iter()
+                        .map(|r| format!("  --work-item {}", safe_line(r)))
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                ),
+            });
+            return result.map_err(Into::into);
+        }
+        let selected = crate::command::commands::workflow_prerequisites::select_prerequisite(
+            "Choose the work item provider", "More than one configured provider owns this URL. Choose the provider to fetch it from.", providers, frontend,
+        )?;
+        self.discover(Some(&refs[selected]), frontend)
+            .await
+            .map_err(Into::into)
+    }
+
     pub fn sources(&self) -> Result<Vec<WorkItemSourceDesc>, WorkItemError> {
         self.project_sources(true, None)
     }
@@ -289,10 +402,12 @@ impl WorkItemResolver {
         let root = self.local_work_root();
         let pin = self.session.project();
         let effective_binding = pin
-            .filter(|p| p.setup_source == SetupSource::PrimaryRepo)
+            .filter(|p| {
+                p.setup_source == SetupSource::PrimaryRepo && root == p.primary_binding().host_root
+            })
             .map(|p| p.primary);
         let effective_label = match pin {
-            Some(p) if p.setup_source == SetupSource::Project => "project".into(),
+            Some(_) if effective_binding.is_none() => "project".into(),
             Some(p) => p.primary_binding().slug.as_str().into(),
             None => "repository".into(),
         };
@@ -301,13 +416,10 @@ impl WorkItemResolver {
             binding: effective_binding,
             is_effective: true,
             kind: Ok(WorkItemSource::Local),
-            local_dir: config.work_items_dir(&root),
+            local_dir: config.work_items_dir(self.session.git_root()),
             local_root: root,
             git_root: Some(self.session.git_root().into()),
-            github_repository: effective_binding
-                .is_none()
-                .then(|| config.project_github_repository())
-                .flatten(),
+            github_repository: config.github_repository(),
             lookup_error: None,
         }];
         if let Some(pin) = pin {
@@ -351,10 +463,10 @@ impl WorkItemResolver {
                     sources.retain(|s| s.binding.is_some() && s.label == *slug);
                 }
                 WorkItemScope::Project => {
-                    if !pin.is_some_and(|p| p.setup_source == SetupSource::Project) {
+                    if pin.is_none() {
                         return Err(WorkItemError::NoProjectSource);
                     }
-                    sources.retain(|s| s.binding.is_none());
+                    sources.retain(|s| s.is_effective);
                 }
             }
         }
@@ -365,14 +477,19 @@ impl WorkItemResolver {
                         Some("project source is no longer authorized at its pinned root".into());
                     continue;
                 }
-                if source.is_effective {
+                if source.is_effective
+                    || pin.is_some_and(|p| source.binding == Some(p.primary))
+                        && source.local_root == self.local_work_root()
+                {
                     source.kind = config.work_item_source();
+                    source.github_repository = config.github_repository();
                 } else {
                     match ConfigFile::load(&repo_config_path(&source.local_root), FileKind::Repo) {
                         Ok(file) => {
                             let (kind, dir) = config.sibling_work_items(&file);
                             source.kind = kind;
                             source.local_dir = source.local_root.join(dir);
+                            source.github_repository = config.sibling_github_repository(&file);
                         }
                         Err(_) => {
                             source.lookup_error = Some(
@@ -381,6 +498,17 @@ impl WorkItemResolver {
                         }
                     }
                 }
+            }
+        }
+        // Both labels refer to the primary's selected directory, including a
+        // project override. Apply this for explicit paths too, so their frozen
+        // identity matches a numeric selection in the same directory.
+        for source in &mut sources {
+            if pin.is_some_and(|p| source.binding == Some(p.primary))
+                && source.local_root == self.local_work_root()
+            {
+                source.local_dir = config.work_items_dir(self.session.git_root());
+                source.github_repository = config.github_repository();
             }
         }
         Ok(sources)
@@ -400,6 +528,20 @@ impl WorkItemResolver {
             } else {
                 self.resolve(reference, sink).await
             };
+            if let Err(WorkItemError::AmbiguousWorkItem { number, .. }) = &result {
+                let sources = self.project_sources(true, None)?;
+                let mut candidates = vec![];
+                if matches!(
+                    self.local_candidates(&sources[0], *number, &mut candidates),
+                    SourceOutcome::Found(_)
+                ) {
+                    return Ok(WorkItemDiscovery::Ambiguous {
+                        reference: reference.unwrap_or_default().into(),
+                        candidates,
+                        unavailable: vec![],
+                    });
+                }
+            }
             return Ok(match result? {
                 None => WorkItemDiscovery::None,
                 Some(item) => {
@@ -420,15 +562,43 @@ impl WorkItemResolver {
         );
         let config_needed = matches!(
             &scoped.reference,
-            WorkItemRef::Bare(_) | WorkItemRef::LocalNumber(_)
-        );
+            WorkItemRef::Bare(_) | WorkItemRef::LocalNumber(_) | WorkItemRef::Github { .. }
+        ) || scoped.scope.is_some()
+            && matches!(
+                &scoped.reference,
+                WorkItemRef::Http { .. } | WorkItemRef::HttpUrl(_) | WorkItemRef::Linear { .. }
+            );
         let sources = self.project_sources(config_needed, scoped.scope.as_ref())?;
         if direct {
             let candidate = match scoped.reference {
                 WorkItemRef::LocalPath(path) => {
                     self.project_local_path(&path, &sources, scoped.scope.is_some())?
                 }
-                remote => {
+                mut remote => {
+                    if scoped.scope.is_some() {
+                        if let Some(source) = sources.iter().find(|s| s.lookup_error.is_some()) {
+                            return Err(WorkItemError::LookupFailed {
+                                reference: safe_line(input),
+                                failed: vec![(source.label.clone(), source.lookup_error.clone().expect("checked"))],
+                                matched: vec![],
+                                hint: "Repair the scoped source's configuration or use an unscoped exact reference.".into(),
+                            });
+                        }
+                    }
+                    if let (Some(_), WorkItemRef::HttpUrl(url)) = (&scoped.scope, &remote) {
+                        if let Some(WorkItemSource::Http { name }) =
+                            sources.first().and_then(|s| s.kind.as_ref().ok())
+                        {
+                            remote = WorkItemRef::Http {
+                                provider: name.clone(),
+                                id: url.to_string(),
+                            };
+                        } else {
+                            return Err(WorkItemError::ScopeMismatch {
+                                reference: safe_line(input),
+                            });
+                        }
+                    }
                     let mut labels = Vec::new();
                     if let WorkItemRef::Github {
                         repository: Some(repo),
@@ -437,7 +607,7 @@ impl WorkItemResolver {
                     {
                         let router = self.router()?;
                         for source in &sources {
-                            if !self.source_authorized(source) {
+                            if !self.source_authorized(source) || source.lookup_error.is_some() {
                                 continue;
                             }
                             let found = match &source.github_repository {
@@ -449,6 +619,25 @@ impl WorkItemResolver {
                                 }),
                             };
                             if found {
+                                labels.push(source.label.clone());
+                            }
+                        }
+                    }
+                    if scoped.scope.is_some() && !matches!(&remote, WorkItemRef::Github { .. }) {
+                        let provider = self
+                            .router()?
+                            .route(&remote)
+                            .map_err(|e| safe_remote_error(WorkItemError::Provider(e)))?
+                            .provider;
+                        for source in &sources {
+                            if !self.source_authorized(source) || source.lookup_error.is_some() {
+                                return Err(WorkItemError::LookupFailed { reference: safe_line(input), failed: vec![(source.label.clone(), "cannot read the scoped work-item source; check its configuration and repository access".into())], matched: vec![], hint: "Repair the source or remove the scope to fetch the explicit provider reference.".into() });
+                            }
+                            if source
+                                .kind
+                                .as_ref()
+                                .is_ok_and(|kind| kind.as_config_value() == provider)
+                            {
                                 labels.push(source.label.clone());
                             }
                         }
@@ -512,6 +701,13 @@ impl WorkItemResolver {
             .collect();
         let reference = safe_line(input);
         if !failed.is_empty() {
+            if !candidates.is_empty() {
+                return Ok(WorkItemDiscovery::Ambiguous {
+                    reference,
+                    candidates,
+                    unavailable: failed,
+                });
+            }
             let unscoped = safe_line(rest_of_scope(input));
             let project_scope = self
                 .session
@@ -556,6 +752,7 @@ impl WorkItemResolver {
             Ok(WorkItemDiscovery::Ambiguous {
                 reference,
                 candidates,
+                unavailable: vec![],
             })
         }
     }
@@ -564,10 +761,20 @@ impl WorkItemResolver {
         self.session
             .project()
             .map(|p| safe_line(p.name.as_str()))
-            .unwrap_or_default()
+            .unwrap_or_else(|| "Default".into())
     }
 
     fn source_authorized(&self, source: &WorkItemSourceDesc) -> bool {
+        if let Some(binding) = self.session.project().and_then(|pin| {
+            pin.bindings
+                .iter()
+                .find(|b| b.host_root == source.local_root)
+        }) {
+            return binding
+                .authority
+                .check_workspace(&binding.host_root)
+                .is_ok();
+        }
         match (self.session.project(), source.binding) {
             (Some(pin), Some(id)) => pin
                 .binding(id)
@@ -739,7 +946,7 @@ impl WorkItemResolver {
         // Reject even a missing escaped directory, before treating ENOENT as absence.
         if !lexical_under(&source.local_root, &source.local_dir) {
             return SourceOutcome::Failed(
-                "workItems.dir leaves the repository or project folder".into(),
+                format!("workItems.dir ({}) leaves its authorized root ({}); set a directory inside that root", safe_line(&source.local_dir.display().to_string()), safe_line(&source.local_root.display().to_string())),
             );
         }
         let files = match crate::data::fs::work_item_files::read_matching_work_item_files(
@@ -749,11 +956,22 @@ impl WorkItemResolver {
         ) {
             Ok(files) => files,
             Err(_) => {
-                return SourceOutcome::Failed("cannot safely list or read local work items".into())
+                return SourceOutcome::Failed(format!("cannot safely list or read local work items in {}; check permissions, file sizes and symlinks", safe_line(&source.local_dir.display().to_string())))
             }
         };
         let count = files.len();
         for file in files {
+            // The effective project directory can inherit the primary's
+            // directory. Reading that same file through both sources must not
+            // turn a unique item into an ambiguous choice.
+            if let Some(candidate) = candidates.iter_mut().find(|c| {
+                matches!(&c.item.origin, WorkItemOrigin::Local { path, .. } if path == &file.path)
+            }) {
+                if !candidate.labels.contains(&source.label) {
+                    candidate.labels.push(source.label.clone());
+                }
+                continue;
+            }
             candidates.push(self.local_candidate(
                 source,
                 Some(number),
@@ -835,7 +1053,15 @@ impl WorkItemResolver {
     ) -> WorkItemCandidate {
         let relative = repo_relative_display(&source.local_root, &path);
         let mut item = local_item(&source.local_root, number, path.clone(), content);
-        let source_id = if !source.is_effective {
+        let inherited_primary = self.session.project().is_some_and(|pin| {
+            source.binding == Some(pin.primary)
+                && source.local_dir
+                    == self
+                        .session
+                        .effective_config()
+                        .work_items_dir(self.session.git_root())
+        });
+        let source_id = if !source.is_effective && !inherited_primary {
             let id = source.binding.expect("non-effective source is a binding");
             item.key = local_path_work_item_key(&format!("@{id}/{relative}"));
             item.slug = Some(slugify(
@@ -863,13 +1089,17 @@ impl WorkItemResolver {
             format!("local:{relative}")
         };
         item.title = safe_line(&item.title);
-        let prefix = if source.binding.is_none() {
+        let prefix = if self.session.project().is_none() {
+            String::new()
+        } else if source.binding.is_none() {
             "project:".to_owned()
         } else {
             format!("repo:{}:", source.label)
         };
         let select_ref = if unique_number {
             format!("{prefix}local:{}", number.expect("number lookup"))
+        } else if self.session.project().is_none() {
+            path.display().to_string()
         } else {
             // Force the path grammar even for a root-level extensionless file.
             format!("{prefix}./{relative}")
@@ -906,7 +1136,7 @@ impl WorkItemResolver {
         } else {
             crate::data::issue::display_url(&item.source_id(self.session.git_root()))
         };
-        let select_ref = if self.session.project().is_some() && kind.starts_with("http:") {
+        let select_ref = if kind.starts_with("http:") {
             item.issue
                 .as_ref()
                 .filter(|i| {
@@ -915,7 +1145,7 @@ impl WorkItemResolver {
                         && !i.id.chars().any(char::is_whitespace)
                 })
                 .map(|i| safe_line(&format!("{kind}:{}", i.id)))
-                .unwrap_or_else(|| safe_line(&seed_reference(&item)))
+                .unwrap_or_else(|| safe_line(&format!("{kind}:{}", seed_reference(&item))))
         } else {
             safe_line(&seed_reference(&item))
         };

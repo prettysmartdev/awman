@@ -507,13 +507,20 @@ design record.
 
 `project.setupSource` is `primaryRepo` (default) or `project`. It selects, together and only
 together: Dockerfiles, base and agent images, ordinary configuration, agent definitions, workflows,
-skills, generated workflow files and the work-item source. There are no per-resource selectors and
+skills and generated workflow files. Work-item configuration is independent of this choice:
+defaults → global → primary repository → project → task → environment → `--set`, per leaf.
+This applies to directory, template, source and provider selection (including GitHub repository
+and Linear team). HTTP endpoint/credential definitions remain trusted-global-only.
+Relative work-item directories and templates resolve from the primary root. An absolute path
+may select the primary root or project folder; creation/editing additionally require that
+the destination is writable in the admitted launch plan, independently of the setup root.
+There are no per-resource setup selectors and
 no other bound repository can be a source. A missing selected resource is repaired or the source is
 changed explicitly; awman never falls back to another repository or to the other source.
 
-The one exception is the work-item *candidate lookup* of a named-project workflow
+The one exception is the shared work-item lookup of named-project commands
 ([Workflows in a named project](#workflows-in-a-named-project-wi-0119)): it may read another bound
-repository's `workItems.source` and `workItems.dir` to find the item a reference names. It reads
+repository's `workItems.source`, `workItems.dir` and `workItems.github.repository` to find the item a reference names. It reads
 nothing else from that repository's configuration and never becomes a fallback for any other
 resource.
 
@@ -542,6 +549,7 @@ Lowest to highest:
 | Default project | built-in defaults → global → repo → task → environment → `--set` |
 | Named project, `primaryRepo` | built-in defaults → global → project → primary repo → task → environment → `--set` |
 | Named project, `project` | built-in defaults → global → project → task → environment → `--set` |
+| Work-item settings in either named-project setup | built-in defaults → global → primary repo → project → task → environment → `--set` |
 
 - Null/reset, whole-map replacement and additive overlay/guidance semantics are unchanged; the
   project file participates like any file layer and appears in provenance as `project`.
@@ -553,8 +561,10 @@ Lowest to highest:
   preflight instead of being bypassed by the choice of primary or setup source.
 - The `project` section is metadata, not an effective setting. It is accepted only in a project
   file and cannot come from a global, repo or task file, the environment or `--set`.
-- Path-valued settings resolve against the directory of the layer that supplied them, and
-  diagnostics name that layer.
+- Path-valued settings resolve against the directory of the layer that supplied them, except
+  `workItems` paths, whose relative paths always use the primary root. Work-item project settings
+  override the primary setting in both setup modes; task, environment and `--set` retain
+  their higher precedence. Diagnostics name the supplying layer.
 
 ### Pin, launch plan, mounts and prompt
 
@@ -604,14 +614,33 @@ A **work-item source** is one place a reference can be looked up, with a label s
 
 | Setup source | Sources, in display order |
 |---|---|
-| `primaryRepo` | the primary repository (label: its slug), using the session's effective configuration; then every other binding (label: its slug) |
-| `project` | the project-owned source (label: `project`), using the session's effective configuration with local files confined to the project folder; then **every** binding including the primary (label: its slug) |
+| `primaryRepo` | the effective source (label: primary slug when rooted there, otherwise `project`); then every other binding (label: its slug) |
+| `project` | the project source (label: `project`), using the session's effective configuration with local files confined to the primary root or an explicitly selected project folder; then **every** binding including the primary (label: its slug) |
 
 The first source of each row is the *effective source*: exactly what single-source resolution
-uses. A binding that is not the effective source contributes only its own repository file's
-`workItems.source` and `workItems.dir` over the global defaults (repository-level trust; HTTP
+uses. `project:` selects this effective source in either setup mode. A primary alias shares
+the effective settings when the local root is the primary. Other bindings contribute only
+their own work-item selection settings over global defaults (repository-level trust; HTTP
 providers and tracker credentials still come from trusted global configuration and the process
 environment). No other key of a sibling repository is read, merged or reported.
+
+When the project source selects a directory inside the primary, the primary source uses that
+same resolved directory (including the project override). The same local file found through
+both labels is one candidate, not an ambiguous choice. Other bindings keep their own directories.
+Repository-scoped paths always resolve relative to the named binding root, even when the
+effective directory selects the project folder. Scoped HTTP/Linear references validate the
+source's configured provider; scoped GitHub references validate its issue repository.
+All work-item commands share discovery, including scoped references; only workflows offer
+prerequisite choices. Other commands require an explicit reference when discovery is ambiguous.
+
+All workflow input ambiguity is handled by the prerequisite frontend before allocation:
+multiple local/remote items, incomplete source discovery, tied HTTP providers, or several matching workflow files.
+Incomplete discovery with known matches requires an explicit choice with the unavailable
+sources shown; it never silently selects a partial result. With no verified match, errors name
+the failed sources and how to repair or scope the request. A check-only or unattended run
+prints actionable exact choices and refuses unresolved input. Choice lists are paginated.
+Relative workflow names inspect both the invoking directory and selected setup/library;
+distinct matches require a choice. Absolute paths and explicit `./` paths select one file.
 
 | Reference | Sources consulted | Source config and trust | Root and containment | Origin shown | Missing / error |
 |---|---|---|---|---|---|
@@ -622,7 +651,7 @@ environment). No other key of a sibling repository is read, merged or reported.
 | `owner/repo#42`, GitHub issue URL | that exact issue, even when its repository is a secondary binding or not bound | provider only | none | canonical URL, plus the labels of bindings whose `origin` is that repository | not found or a provider error is final; no other source is tried |
 | `http:<name>:<id>`, provider URL, `linear:…` | that exact provider item | trusted global provider definition | provider base URL | redacted URL | as for single-source resolution |
 | `repo:<slug>:<ref>` | only that binding; `<ref>` is any form above | that binding's source | that binding's root | label, identity | unknown slug → error listing the bound slugs |
-| `project:<ref>` | only the project-owned source | effective config | the project folder | `project`, identity | error when the setup source is `primaryRepo` |
+| `project:<ref>` | only the effective project source, in either setup mode | effective config | primary root or explicitly selected project folder | source label, identity | requires a named project |
 | inline / API `work_item`, pulled lease body | none; the supplied content is the item | caller | private staged file | `inline work item` | cannot be combined with a reference |
 
 Rules:
@@ -636,17 +665,18 @@ Rules:
 - **Explicit beats lookup.** A reference that names one exact item (repository-qualified GitHub
   form, provider form, path, `repo:`/`project:` scope) is resolved directly; no other source is
   inspected.
-- **One candidate** is selected automatically and its origin is shown before launch.
+- **One candidate** is selected automatically only when every consulted source was verified; its origin is shown before launch.
 - **Several candidates** are decided in the workflow prerequisite review, whose first stage is the
   work item: an interactive owner sees the candidate list and chooses one; a non-interactive run
   (headless, API, queue, `--check-prerequisites`) fails with an ambiguity error (exit 2) that
   lists every candidate and its selecting reference. There is no first-repository winner and no
   preference for the primary or the effective source.
-- **Lookup failures are not absence.** Only a local "no such file" and a provider "not found" mean
-  a source has no candidate. Any other failure of any consulted source (network, authentication,
-  rate limit, unreadable directory, invalid source configuration) fails the resolution and names
-  the source, even when another source matched. Scoping the reference to one source avoids
-  consulting the others.
+- **Lookup failures are not absence.** A provider "not found" may also mean no access.
+  If any consulted source is unverified, show its failure and require explicit prerequisite
+  selection of a known match. Without a known match or an interactive choice, fail with
+  actionable source diagnostics. Scoping the reference avoids consulting unrelated sources.
+- **HTTP URL ties.** A workflow asks which trusted provider owns a tied URL before fetching.
+  `http:<name>:<URL>` explicitly selects that provider and retains its base-URL validation.
 - **Before side effects.** Discovery and selection only read files and query providers. They
   finish before the rest of the prerequisite review and before worktree planning, image
   preparation, setup or any agent, in static and dynamic workflows alike.

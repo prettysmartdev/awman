@@ -143,18 +143,6 @@ impl ConfigFile {
         fields::validate_document(&value, kind).map_err(|e| key_error(e, path))?;
         let file: Self =
             serde_json::from_value(value).map_err(|e| DataError::config_parse(path, e))?;
-        if kind != FileKind::Project
-            && file
-                .work_items
-                .as_ref()
-                .and_then(|w| w.github.as_ref())
-                .is_some_and(|g| g.repository.is_some())
-        {
-            return Err(DataError::Other(format!(
-                "{}: workItems.github.repository is only valid in project settings",
-                path.display()
-            )));
-        }
         if kind == FileKind::Project && file.project.is_none() {
             return Err(DataError::Other(format!(
                 "{}: missing project metadata",

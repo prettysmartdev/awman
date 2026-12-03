@@ -201,9 +201,6 @@ pub enum WorkItemError {
     ScopeMismatch {
         reference: String,
     },
-    SelectionUnavailable {
-        count: usize,
-    },
     Reference(WorkItemRefError),
     Config(WorkItemConfigError),
     Provider(IssueSourceError),
@@ -218,6 +215,7 @@ pub enum WorkItemError {
     },
     LocalNotFound {
         number: u32,
+        directory: PathBuf,
     },
     AmbiguousWorkItem {
         number: u32,
@@ -249,7 +247,7 @@ impl std::fmt::Display for WorkItemError {
             Self::NoCandidates { reference, project, consulted } => {
                 write!(f, "work item {reference:?} was not found in project {project:?}; checked:")?;
                 for (label, kind, outcome) in consulted { write!(f, "\n  {label} ({kind}): {outcome}")?; }
-                Ok(())
+                write!(f, "\nCheck workItems.source and workItems.dir in the named sources, or pass an exact path or provider reference.")
             }
             Self::LookupFailed { reference, failed, matched, hint } => {
                 write!(f, "work item {reference:?} could not be resolved: {} source(s) could not be checked:", failed.len())?;
@@ -258,9 +256,8 @@ impl std::fmt::Display for WorkItemError {
                 write!(f, "\n{hint}")
             }
             Self::UnknownScopeRepo { slug, bound } => write!(f, "unknown project repository {slug:?} in work item reference (bound: {bound})"),
-            Self::ScopeMismatch { reference } => write!(f, "work item reference {reference:?} names an exact item that does not belong to the scoped source; drop the repo:/project: scope or scope it to the repository whose origin it is"),
-            Self::NoProjectSource => write!(f, "project: work item references need project-owned setup; this project uses its primary repository's setup"),
-            Self::SelectionUnavailable { count } => write!(f, "{count} candidates is more than the review can offer; pass an explicit reference"),
+            Self::ScopeMismatch { reference } => write!(f, "work item reference {reference:?} does not match the scoped source's configured provider or GitHub repository; check workItems.source and workItems.github.repository, choose the matching repo:<slug>: scope, or remove the scope to fetch that exact item"),
+            Self::NoProjectSource => write!(f, "project: work item references require a named project; select a project or remove the project: prefix"),
             Self::MissingInput => write!(f, "a work item is required; pass --work-item <ref>"),
             Self::Reference(e) => write!(f, "invalid work item reference: {e}"),
             Self::Config(e) => write!(f, "work item configuration: {e}"),
@@ -278,10 +275,9 @@ impl std::fmt::Display for WorkItemError {
                 "workItems.source is \"linear\": {input:?} is not a Linear issue identifier; \
                  use a team-qualified identifier such as ENG-42"
             ),
-            Self::LocalNotFound { number } => write!(
+            Self::LocalNotFound { number, directory } => write!(
                 f,
-                "work item {number:04} not found in the work items directory \
-                 (workItems.dir); for GitHub issue #{number} use --work-item github:{number}"
+                "work item {number:04} not found in {} (workItems.dir); check that directory or pass an exact path; for GitHub issue #{number} use --work-item github:{number}", directory.display()
             ),
             Self::AmbiguousWorkItem { number, paths } => {
                 write!(
@@ -373,7 +369,6 @@ impl WorkItemError {
             | Self::UnknownScopeRepo { .. }
             | Self::NoProjectSource
             | Self::ScopeMismatch { .. }
-            | Self::SelectionUnavailable { .. }
             | Self::MissingInput
             | Self::Reference(_)
             | Self::Config(_)
@@ -408,9 +403,7 @@ impl WorkItemError {
     /// Stable snake_case failure code for API results.
     pub fn code(&self) -> &'static str {
         match self {
-            Self::AmbiguousProjectWorkItem { .. } | Self::SelectionUnavailable { .. } => {
-                "work_item_ambiguous"
-            }
+            Self::AmbiguousProjectWorkItem { .. } => "work_item_ambiguous",
             Self::NoCandidates { .. } => "work_item_not_found",
             Self::LookupFailed { .. } => "work_item_lookup_failed",
             Self::UnknownScopeRepo { .. } => "work_item_scope_unknown_repo",
@@ -517,6 +510,20 @@ impl WorkItemResolver {
         reference: Option<&str>,
         sink: &mut dyn UserMessageSink,
     ) -> Result<Option<ResolvedWorkItem>, WorkItemError> {
+        if self.staged_inline().is_none() && self.session.project().is_some() {
+            if let Some(reference) = reference {
+                let candidate = Box::pin(self.discover(Some(reference), sink))
+                    .await?
+                    .require_unique(&self.project_name())?;
+                if let Some(candidate) = &candidate {
+                    sink.write_message(UserMessage {
+                        level: MessageLevel::Info,
+                        text: candidate.item.launch_notice(),
+                    });
+                }
+                return Ok(candidate.map(|c| c.item));
+            }
+        }
         let resolved = match (self.staged_inline(), reference) {
             (Some(Staged::Typed(_)), Some(_)) => {
                 return Err(WorkItemError::InlineReferenceConflict)
@@ -600,16 +607,10 @@ impl WorkItemResolver {
         }
     }
 
-    /// Where local work items are confined: the checkout, or the named
-    /// project's setup folder when `workItems.dir` resolves there (a
-    /// project-owned setup source, or a project-layer setting). Default
-    /// sessions always get the checkout.
+    /// Confine items to the checkout or an explicitly selected project folder.
     fn local_work_root(&self) -> PathBuf {
         let git_root = self.session.git_root();
-        self.session
-            .effective_config()
-            .path_base("workItems.dir", git_root)
-            .to_path_buf()
+        self.session.effective_config().work_items_root(git_root)
     }
 
     fn resolve_local_number(&self, number: u32) -> Result<ResolvedWorkItem, WorkItemError> {
@@ -642,7 +643,29 @@ impl WorkItemResolver {
             .file_name()
             .and_then(|n| n.to_str())
             .and_then(leading_file_number);
-        Ok(local_item(&root, number, file.path, file.content))
+        let duplicate_number = number.is_some_and(|number| {
+            let directory = self
+                .session
+                .effective_config()
+                .work_items_dir(self.session.git_root());
+            matching_work_item_files(&root, &directory, number).is_ok_and(|paths| {
+                paths.len() > 1
+                    && paths
+                        .iter()
+                        .any(|p| p.canonicalize().is_ok_and(|p| p == file.path))
+            })
+        });
+        let relative = repo_relative_display(&root, &file.path);
+        let mut item = local_item(&root, number, file.path, file.content);
+        if duplicate_number {
+            item.key = local_path_work_item_key(&relative);
+            item.slug = Path::new(&relative)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .map(|stem| slugify(stem, MAX_SLUG_LEN))
+                .filter(|s| !s.is_empty());
+        }
+        Ok(item)
     }
 
     async fn resolve_remote(
@@ -652,11 +675,18 @@ impl WorkItemResolver {
     ) -> Result<ResolvedWorkItem, WorkItemError> {
         let router = self.router()?;
         let git_root = self.session.git_root().to_path_buf();
-        let project_repository = self.session.effective_config().project_github_repository();
+        let project_repository = self.session.effective_config().github_repository();
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<UserMessage>();
         let task = tokio::task::spawn_blocking(move || {
             let mut progress = ChannelSink(tx);
             let reference = match request {
+                RemoteRequest::Explicit(WorkItemRef::Github {
+                    repository: None,
+                    number,
+                }) => WorkItemRef::Github {
+                    repository: project_repository,
+                    number,
+                },
                 RemoteRequest::Explicit(reference) => reference,
                 RemoteRequest::ConfiguredGithub { number } => {
                     let repository = match project_repository {
@@ -694,7 +724,7 @@ impl WorkItemResolver {
             }),
             WorkItemSource::Github => {
                 let router = self.router()?;
-                let repository = match config.project_github_repository() {
+                let repository = match config.github_repository() {
                     Some(repository) => repository,
                     None => configured_github_repository(&router, git_root)?,
                 };
@@ -951,10 +981,12 @@ pub fn find_work_item_file(
 ) -> Result<PathBuf, WorkItemError> {
     // The session's own merged config, not a fresh load: the command was
     // built against it.
-    let directory = session.effective_config().work_items_dir(git_root);
+    let directory = session
+        .effective_config()
+        .work_items_dir(session.git_root());
     let mut paths = matching_work_item_files(git_root, &directory, number)?;
     match paths.len() {
-        0 => Err(WorkItemError::LocalNotFound { number }),
+        0 => Err(WorkItemError::LocalNotFound { number, directory }),
         1 => Ok(paths.remove(0)),
         _ => Err(WorkItemError::AmbiguousWorkItem { number, paths }),
     }

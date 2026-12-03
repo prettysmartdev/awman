@@ -84,69 +84,14 @@ impl Command for ExecWorkflowCommand {
             }
         };
 
-        // Resolve the workflow path relative to the session's working
-        // directory so that relative paths work regardless of where the
-        // awman process was originally launched.
-        let mut workflow_path = if workflow_arg.is_absolute() {
-            workflow_arg.clone()
-        } else {
-            self.session.working_dir().join(&workflow_arg)
-        };
-        let setup_path = self
-            .session
-            .project()
-            .filter(|_| !workflow_arg.is_absolute())
-            .map(|_| {
-                crate::command::commands::workflow_preflight::workflow_setup_root(&self.session)
-                    .join(&workflow_arg)
-            })
-            .filter(|path| path != &workflow_path);
-        let workflow_library_path = self
-            .session
-            .project()
-            .filter(|_| workflow_arg.components().count() == 1 && !workflow_arg.is_absolute())
-            .map(|pin| {
-                pin.setup_root
-                    .path()
-                    .join(".awman/workflows")
-                    .join(&workflow_arg)
-            });
-        if !workflow_path.exists() {
-            if let Some(path) = setup_path
-                .iter()
-                .chain(workflow_library_path.iter())
-                .find(|path| path.exists())
-            {
-                workflow_path = path.clone();
-            }
-        }
-
-        // 1. Load the workflow file.
-        if !workflow_path.exists() {
-            if let Some(agent) = self.flags.agent.as_deref() {
-                frontend.with(|frontend| emit_deprecation_warning(agent, frontend));
-            }
-            let err = CommandError::WorkflowFileNotFound {
-                path: workflow_path.clone(),
-            };
-            frontend.write_message(UserMessage {
-                level: MessageLevel::Error,
-                text: format!(
-                    "exec workflow: workflow file not found: {}",
-                    workflow_path.display()
-                ),
-            });
-            for path in setup_path.iter().chain(workflow_library_path.iter()) {
-                frontend.write_message(UserMessage {
-                    level: MessageLevel::Error,
-                    text: format!(
-                        "exec workflow: also checked the setup source: {}",
-                        path.display()
-                    ),
-                });
-            }
-            return Err(err);
-        }
+        let workflow_path = frontend.with(|frontend| {
+            crate::command::commands::workflow_prerequisites::resolve_workflow_file(
+                &self.session,
+                &workflow_arg,
+                self.flags.prerequisites.check_only || self.flags.non_interactive,
+                frontend,
+            )
+        })?;
         let workflow = match Workflow::load(&workflow_path) {
             Ok(w) => w,
             Err(e) => {

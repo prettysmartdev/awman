@@ -1161,79 +1161,65 @@ change them.
 
 Run `exec workflow` in a tab of a named [project](01-concepts.md#projects) to give every step all of the project's repositories. Every agent step, setup step and teardown step mounts them at `/workspace/repos/<slug>` (setup and teardown containers use these paths too), plus [`/awman/project`](07-configuration.md#editing-setup-with-an-agent) with project-owned setup.
 
+### Selecting workflow inputs
+
+A workflow name is checked in the invoking directory and the selected setup's
+workflow locations. If distinct files match, prerequisite review asks which to
+use. An absolute path or an explicit `./` path selects one file directly:
+`awman exec workflow ./release.toml` always uses the invoking directory's file.
+
 ### Selecting a work item
 
-For a named-project workflow, an unqualified `--work-item` reference is checked
-against each bound repository's configured work-item source. With
-project-owned setup, the project folder's source is checked too. A matching
-GitHub issue shared by multiple sources appears only once, with all its source
-labels. An explicit reference selects one item directly. For example:
+All work-item commands in a named project use the same lookup rules. Settings
+inherit from defaults, then global, then the primary repository, then project
+overrides. Relative `workItems.dir` and `workItems.template` paths start at the
+primary root. The default directory is `aspec/work-items`. See
+[work-item configuration](07-configuration.md#precedence-in-a-named-project).
+
+An unqualified number searches the effective project source and the bound
+repositories. Siblings use their own work-item settings. The same file or issue
+found through multiple sources appears once, with all its source labels.
 
 ```sh
-# Search each source for number 42; awman will ask if more than one matches
-awman exec workflow aspec/workflows/implement.toml --work-item 42
+# Search for number 42; prerequisite review asks if several items match
+awman exec workflow implement.toml --work-item 42
 
-# Select local item 42 in the web binding, regardless of that repo's default source
-awman exec workflow aspec/workflows/implement.toml --work-item repo:web:local:42
+# Select local item 42 in the web repository
+awman exec workflow implement.toml --work-item repo:web:local:42
 
-# Select the project-owned local item 42 (requires project-owned setup)
-awman exec workflow aspec/workflows/implement.toml --work-item project:local:42
-
-# Select a GitHub issue by repository, including a secondary binding
-awman exec workflow aspec/workflows/implement.toml --work-item example/web#42
+# Select the effective project source, in either setup mode
+awman exec workflow implement.toml --work-item project:42
 ```
 
-`42`, `#42`, `github:42` and `local:42` do not identify a repository; each
-applicable source can contribute a candidate. `github:` and `local:` select
-the kind of source to search, not a particular binding. Other exact forms,
-such as a GitHub issue URL, `linear:ENG-42`, `http:team:ABC-42` or a local path,
-select that item as written. Use `repo:<slug>:<ref>` to search only one bound
-repository, or `project:<ref>` to search only the project-owned source; `<ref>`
-can itself be a form such as `local:42` or `github:42`. The `project:` form is
-available only when the project uses project-owned setup. Scope prefixes are
-case-insensitive (`Repo:web:42` is the same as `repo:web:42`). In a project a
-bare reference must be a plain number such as `42` or `#42`; a value such as
-`web-42` is not read as `42`. An exact reference with a scope must belong to
-that repository: `repo:api:example/web#42` fails with exit code 2
-(`work_item_scope_mismatch`) instead of fetching another repository's issue.
+`local:42` searches local directories; `#42` and `github:42` search GitHub issue
+repositories. `repo:<slug>:<ref>` limits lookup to a bound repository, while
+`project:<ref>` uses the effective project settings. An exact reference such as
+`example/web#42`, `linear:ENG-42`, or `http:team:ABC-42` selects that item.
+A scoped exact reference must belong to that source's configured provider or
+GitHub repository. Scoped paths start at the named repository root; unscoped
+relative paths start at the invoking directory. Scopes are case-insensitive.
 
-If several items match in an interactive run, awman lists numbered candidates
-with the source label, kind, identity, title and an explicit selecting
-reference, then asks you to choose one. Pressing Esc or Ctrl-C aborts before
-creating anything. For example:
+Before a workflow allocates a worktree or starts an agent, prerequisite review
+resolves ambiguous inputs. It shows candidate titles, sources and exact
+`--work-item` references; long lists have more pages. If some sources could not
+be checked, it shows those failures and asks before using a verified match.
+A provider's “not found” may also mean “no access”, so it cannot silently make
+another match the winner. Esc or Ctrl-C cancels without starting the run.
 
-```text
-work item reference "42" is ambiguous in project "shop"; 2 candidates:
-  1. [api] local aspec/work-items/0042-login.md — Add login  (--work-item repo:api:local:42)
-  2. [web] local aspec/work-items/0042-navbar.md — Fix navbar  (--work-item repo:web:local:42)
-pass one of the references above to choose
-```
+If HTTP providers share the same URL prefix, review asks which provider to use.
+An explicit `http:<name>:<URL>` selects a provider; the URL must be inside that
+provider's configured base URL.
 
-Copy the `--work-item` reference from a row to make the same choice explicitly
-on a later run.
-The review offers up to nine candidates; with more, it asks you to pass an
-explicit reference and reports, for example:
-`10 candidates is more than the review can offer; pass an explicit reference`.
+Headless, JSON, API and `--check-prerequisites` runs require an exact choice.
+Ambiguous items fail with `work_item_ambiguous` (exit 2); ambiguous workflow
+files fail with `workflow_file_ambiguous` (exit 2). Missing items report the
+sources checked (`work_item_not_found`, exit 4). Incomplete lookups report the
+failed sources and available choices (`work_item_lookup_failed`, exit 1).
+Other work-item commands also print exact references when a choice is needed.
 
-Without an interactive choice (`--headless`, `--json`, API execution or
-`--check-prerequisites`), multiple matches fail with exit code 2 and code
-`work_item_ambiguous`. The error prints the same candidate rows and ends with
-`pass one of the references above to choose`; it does not create a worktree,
-image, setup step or agent. No match reports every source checked with exit
-code 4 (`work_item_not_found`). If any source could not be checked, the lookup
-fails with exit code 1 (`work_item_lookup_failed`), even if another source
-matched; the error names the failed source and suggests a scoped reference.
-A source whose `origin` remote cannot be read counts as a failed source. So does
-a tracker that answers "not found" when another source matched, because
-GitHub and most trackers give the same answer when you cannot see the
-repository; scope the reference (for example `repo:api:42`) to use the match.
-When several work-item files in one source share a number, each is a separate
-item with its own worktree and saved state.
-With project-owned setup, the project source's GitHub lookups use the project's
-`workItems.github.repository` when it is set, otherwise the primary repository's
-`origin`; see [A project's own GitHub issues repository](07-configuration.md#a-projects-own-github-issues-repository).
-Candidate titles and identities are shown without work-item text or URL
-credentials, queries or fragments.
+The selected item's content is fixed for the run. Separate files sharing a
+number keep separate worktrees and saved state. Candidate displays omit item
+bodies and URL credentials, queries and fragments.
 
 ### Choosing a repository for a step
 

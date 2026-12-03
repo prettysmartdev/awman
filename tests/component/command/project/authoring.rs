@@ -204,6 +204,21 @@ fn frontend(command: &str) -> Box<ApiDispatchFrontend> {
 
 /// A project-tab invocation: codex as the agent, images pinned, no refresh.
 fn project(s: &awman_test_support::TestSandbox, owned: bool) -> Fixture {
+    let mut f = project_default_items(s, owned);
+    if owned {
+        // These authoring cases explicitly choose project-owned work items;
+        // an unset directory now inherits the primary repository.
+        f.session
+            .add_overrides(ConfigOverrides::new(vec![(
+                "workItems.dir".into(),
+                serde_json::json!(f.pin.setup_root.path().join("aspec/work-items")),
+            )]))
+            .unwrap();
+    }
+    f
+}
+
+fn project_default_items(s: &awman_test_support::TestSandbox, owned: bool) -> Fixture {
     let mut f = fixture(s, owned, false);
     f.session
         .add_overrides(ConfigOverrides::new(vec![
@@ -338,6 +353,52 @@ fn write(path: &Path, body: &str) {
 }
 
 const TEMPLATE: &str = "# Work Item: {{kind}}\n\nTitle: x\n\n## Summary\n- summary\n";
+
+#[tokio::test]
+async fn project_owned_setup_creates_and_edits_default_primary_work_items() {
+    let s = crate::support::sandbox("command::project::authoring::project_owned_setup_creates_and_edits_default_primary_work_items");
+    let f = project_default_items(&s, true);
+    write(
+        &primary(&f).join("aspec/work-items/0000-template.md"),
+        TEMPLATE,
+    );
+    let destination = primary(&f).join("aspec/work-items/0001-release-notes.md");
+    let rt = Runtime::new(true);
+    rt.watch(destination.clone());
+    let error = NewCommand::new(
+        new_command("spec"),
+        engines(&s, &f.session, rt.clone()),
+        f.session.clone(),
+    )
+    .run_with_frontend(frontend("new"))
+    .await
+    .unwrap_err();
+    assert!(error.to_string().contains(CAPTURED), "{error}");
+    {
+        let launches = rt.launches.lock().unwrap();
+        let launch = launches.last().unwrap();
+        assert_eq!(launch.existed, [(destination.clone(), true)]);
+        assert!(launch_text(launch)
+            .contains("/workspace/repos/api/aspec/work-items/0001-release-notes.md"));
+    }
+    write(&destination, "# Existing item\n");
+    let error = EditCommand::new(
+        EditSubcommand::Spec(EditSpecFlags {
+            common: edit_flags("repo:api:local:1"),
+        }),
+        engines(&s, &f.session, rt.clone()),
+        f.session.clone(),
+    )
+    .run_with_frontend(frontend("edit"))
+    .await
+    .unwrap_err();
+    assert!(error.to_string().contains(CAPTURED), "{error}");
+    let launches = rt.launches.lock().unwrap();
+    assert_eq!(launches.len(), 2);
+    assert!(launch_text(&launches[1])
+        .contains("/workspace/repos/api/aspec/work-items/0001-release-notes.md"));
+    assert!(!setup_root(&f).join("aspec/work-items").exists());
+}
 
 fn launch_text(launch: &Launch) -> String {
     format!("{:?}", launch.options)

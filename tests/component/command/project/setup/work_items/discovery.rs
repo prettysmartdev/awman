@@ -4,7 +4,7 @@ use awman::command::commands::workflow_prerequisites::WorkflowPrerequisiteFronte
 use awman::command::error::CommandError;
 use awman::command::work_item::{
     prepare_frozen_work_item_input, review_discovered_work_item, WorkItemCandidate,
-    WorkItemDiscovery,
+    WorkItemDiscovery, WorkItemError,
 };
 use awman::data::issue::{Issue, IssueSourceError};
 use awman::data::prompt::Prompt;
@@ -59,11 +59,120 @@ async fn candidates(f: &Fixture, reference: &str) -> Vec<WorkItemCandidate> {
     }
 }
 
+pub(super) fn set_project_dir(f: &mut Fixture, directory: serde_json::Value) {
+    let store = ProjectStore::from_env(&f.env).unwrap();
+    let record = store.find(f.pin.project_id).unwrap();
+    let record = store
+        .update_settings(record.metadata.id, &record.revision, &mut |doc| {
+            doc["workItems"]["dir"] = directory.clone();
+            Ok(())
+        })
+        .unwrap();
+    f.pin.config_revision = record.revision.clone();
+    f.session.pin_project(f.pin.clone(), &record).unwrap();
+}
+
+#[tokio::test]
+async fn local_directory_inherits_primary_and_project_overrides_in_both_setup_modes() {
+    use awman::data::config::Layer;
+    for owned in [false, true] {
+        let s = support::sandbox("command::project::setup::work_items::discovery::local_directory_inherits_primary_and_project_overrides_in_both_setup_modes");
+        let mut f = fixture(&s, owned, true);
+        let primary = root(&f, "api");
+        let default = local(&primary, "default");
+        if owned {
+            local(f.pin.setup_root.path(), "not-the-default");
+        }
+        write(&primary, "requests/0042-primary.md", "# Primary setting");
+        write(&primary, "chosen/0042-project.md", "# Project setting");
+        for (repo_dir, project_dir, title, layer) in [
+            (None, json!(null), "default", Layer::Default),
+            (
+                Some("requests"),
+                json!(null),
+                "Primary setting",
+                Layer::Repo,
+            ),
+            (
+                Some("requests"),
+                json!("chosen"),
+                "Project setting",
+                Layer::Project,
+            ),
+            (
+                Some("requests"),
+                json!(primary.join("chosen")),
+                "Project setting",
+                Layer::Project,
+            ),
+            (Some("requests"), json!(""), "Primary setting", Layer::Repo),
+        ] {
+            write(
+                &primary,
+                ".awman/config.json",
+                &json!({"workItems":{"dir":repo_dir}}).to_string(),
+            );
+            set_project_dir(&mut f, project_dir);
+            assert_eq!(
+                f.session.effective_config().source_of("workItems.dir"),
+                layer
+            );
+            let r = resolver(&f);
+            for reference in ["42", "local:42"] {
+                let item = r
+                    .resolve(Some(reference), &mut Sink)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(item.title, title);
+                // Explicitly selecting the effective source uses the same
+                // directory as unqualified workflow discovery.
+                let scope = if owned { "project" } else { "repo:api" };
+                let found = candidates(&f, &format!("{scope}:{reference}")).await;
+                assert_eq!(found.len(), 1);
+                assert_eq!(found[0].item.title, title);
+            }
+            let found = candidates(&f, "42").await;
+            assert_eq!(
+                found.len(),
+                1,
+                "selected primary directory must not be duplicated"
+            );
+            assert_eq!(found[0].item.title, title);
+            let scoped = candidates(&f, "repo:api:42").await;
+            assert_eq!(found[0].item.key, scoped[0].item.key);
+            assert_eq!(found[0].source_id, scoped[0].source_id);
+            let awman::command::work_item::WorkItemOrigin::Local { path } = &found[0].item.origin
+            else {
+                panic!("expected local item");
+            };
+            let by_path = candidates(&f, &format!("repo:api:{}", path.display())).await;
+            assert_eq!(found[0].item.key, by_path[0].item.key);
+            assert_eq!(found[0].source_id, by_path[0].source_id);
+        }
+        assert!(resolver(&f)
+            .resolve(Some(default.to_str().unwrap()), &mut Sink)
+            .await
+            .is_ok());
+        let outside = s.work().join("unbound-items");
+        write(&outside, "0042-escape.md", "# Must not read");
+        for directory in [json!(outside), json!("../unbound-items")] {
+            set_project_dir(&mut f, directory);
+            assert!(resolver(&f).resolve(Some("42"), &mut Sink).await.is_err());
+            assert!(resolver(&f).discover(Some("42"), &mut Sink).await.is_err());
+        }
+    }
+}
+
 #[tokio::test]
 async fn equal_numbers_and_source_kind_prefixes_are_disambiguated_for_both_setup_sources() {
     for owned in [false, true] {
         let s = support::sandbox("command::project::setup::work_items::discovery::equal_numbers_and_source_kind_prefixes_are_disambiguated_for_both_setup_sources");
-        let f = fixture(&s, owned, false);
+        let mut f = fixture(&s, owned, false);
+        if owned {
+            let directory = f.pin.setup_root.path().join("aspec/work-items");
+            set_project_dir(&mut f, json!(directory));
+        }
         local(&root(&f, "api"), "api");
         local(&root(&f, "web"), "web");
         if owned {
@@ -153,7 +262,7 @@ async fn zero_candidates_and_unknown_scopes_are_explicit() {
     let s=support::sandbox("command::project::setup::work_items::discovery::zero_candidates_and_unknown_scopes_are_explicit");
     let f = fixture(&s, false, false);
     let error = resolver(&f)
-        .discover(Some("42"), &mut Sink)
+        .resolve(Some("42"), &mut Sink)
         .await
         .unwrap_err();
     assert_eq!(error.exit_code(), 4);
@@ -161,18 +270,18 @@ async fn zero_candidates_and_unknown_scopes_are_explicit() {
     assert!(error.to_string().contains("api (local): not found"));
     assert!(error.to_string().contains("web (local): not found"));
     let error = resolver(&f)
-        .discover(Some("repo:gone:42"), &mut Sink)
+        .resolve(Some("repo:gone:42"), &mut Sink)
         .await
         .unwrap_err();
     assert_eq!(error.code(), "work_item_scope_unknown_repo");
     assert!(error.to_string().contains("api, web"));
     assert_eq!(
         resolver(&f)
-            .discover(Some("project:42"), &mut Sink)
+            .resolve(Some("project:42"), &mut Sink)
             .await
             .unwrap_err()
             .code(),
-        "work_item_scope_no_project_source"
+        "work_item_not_found"
     );
     assert_eq!(
         resolver(&f)
@@ -180,7 +289,7 @@ async fn zero_candidates_and_unknown_scopes_are_explicit() {
             .await
             .unwrap_err()
             .code(),
-        "work_item_scope_unsupported"
+        "work_item_not_found"
     );
 }
 
@@ -203,7 +312,7 @@ impl WorkflowPrerequisiteFrontend for Review {
     fn ask_prerequisite_work_item(&mut self, p: &Prompt<usize>) -> Result<usize, CommandError> {
         self.asked += 1;
         assert!(p.default_on_dismiss.is_none());
-        assert_eq!(p.choices.len(), 2);
+        assert!(!p.choices.is_empty());
         Ok(self.answer.unwrap())
     }
 }
@@ -317,7 +426,7 @@ async fn mixed_local_remote_lookup_and_provider_failures_never_select_partial_re
     assert_eq!(candidates[1].kind, "github");
     assert_eq!(spy.calls.load(Ordering::SeqCst), 1);
     let (resolver, _) = remote_resolver(&f, true);
-    let e = resolver.discover(Some("42"), &mut Sink).await.unwrap_err();
+    let e = resolver.resolve(Some("42"), &mut Sink).await.unwrap_err();
     assert_eq!(e.exit_code(), 1);
     assert_eq!(e.code(), "work_item_lookup_failed");
     assert!(e.to_string().contains("matches in api were not used"));
@@ -383,7 +492,7 @@ async fn local_kind_override_invalid_configs_and_escaped_directories() {
     assert_eq!(candidates(&f, "local:42").await.len(), 1);
     config(&root(&f, "web"), "invalid-secret");
     let e = resolver(&f)
-        .discover(Some("42"), &mut Sink)
+        .resolve(Some("42"), &mut Sink)
         .await
         .unwrap_err();
     assert_eq!(e.code(), "work_item_lookup_failed");
@@ -395,17 +504,17 @@ async fn local_kind_override_invalid_configs_and_escaped_directories() {
     );
     assert_eq!(
         resolver(&f)
-            .discover(Some("42"), &mut Sink)
+            .resolve(Some("42"), &mut Sink)
             .await
             .unwrap_err()
             .code(),
         "work_item_lookup_failed"
     );
-    // GitHub-kind references do not load sibling configuration.
+    // GitHub-kind references use configured issue repositories or origins.
     let (remote, _) = remote_resolver(&f, false);
     assert_eq!(
         remote
-            .discover(Some("#42"), &mut Sink)
+            .resolve(Some("#42"), &mut Sink)
             .await
             .unwrap_err()
             .code(),
@@ -464,7 +573,9 @@ async fn noninteractive_static_and_dynamic_ambiguity_fail_before_any_allocation(
                 panic!("expected work-item error: {error}")
             };
             assert_eq!(error.code(), "work_item_ambiguous");
-            assert!(error.to_string().contains("[api]"));
+            assert!(error
+                .to_string()
+                .contains(if owned { "[project, api]" } else { "[api]" }));
             assert!(error.to_string().contains("[web]"));
             assert!(rt.builds.lock().unwrap().is_empty());
             assert!(rt.launches.lock().unwrap().is_empty());
@@ -516,7 +627,7 @@ async fn default_hash_reference_keeps_primary_origin_and_scopes_are_refused() {
     assert_eq!(spy.calls.load(Ordering::SeqCst), 1);
     assert_eq!(
         resolver
-            .discover(Some("repo:web:42"), &mut Sink)
+            .resolve(Some("repo:web:42"), &mut Sink)
             .await
             .unwrap_err()
             .code(),
@@ -536,7 +647,7 @@ async fn local_paths_are_confined_and_symlink_files_and_directories_are_refused(
     assert_eq!(found[0].labels, ["web"]);
     let outside = write(&s.work(), "outside.md", "# PRIVATE OUTSIDE BODY");
     let e = resolver(&f)
-        .discover(Some(outside.to_str().unwrap()), &mut Sink)
+        .resolve(Some(outside.to_str().unwrap()), &mut Sink)
         .await
         .unwrap_err();
     assert_eq!(e.code(), "work_item_outside_checkout");
@@ -545,7 +656,7 @@ async fn local_paths_are_confined_and_symlink_files_and_directories_are_refused(
     symlink(&path, &link).unwrap();
     assert_eq!(
         resolver(&f)
-            .discover(Some("local:42"), &mut Sink)
+            .resolve(Some("local:42"), &mut Sink)
             .await
             .unwrap_err()
             .code(),
@@ -556,7 +667,7 @@ async fn local_paths_are_confined_and_symlink_files_and_directories_are_refused(
     symlink(web.join("items"), web.join("aspec/work-items")).unwrap();
     assert_eq!(
         resolver(&f)
-            .discover(Some("local:42"), &mut Sink)
+            .resolve(Some("local:42"), &mut Sink)
             .await
             .unwrap_err()
             .code(),
@@ -614,6 +725,204 @@ impl IssueSource for HttpSpy {
         })
     }
 }
+
+#[tokio::test]
+async fn tied_http_providers_are_chosen_before_fetch_and_scopes_select_their_provider() {
+    use awman::data::config::work_items::WorkItemProviderConfig;
+    let s = support::sandbox("command::project::setup::work_items::discovery::tied_http_providers_are_chosen_before_fetch_and_scopes_select_their_provider");
+    let mut f = fixture(&s, false, false);
+    let definition = json!({"baseUrl":"https://tracker.example/items","tokenEnv":"TRACKER_TOKEN"});
+    ConfigTree::new()
+        .global(json!({"workItems":{"providers":{"other":definition,"tracker":definition}}}))
+        .write(&s, None);
+    f.session.reload_config().unwrap();
+    config(&root(&f, "web"), "http:tracker");
+    let provider: WorkItemProviderConfig = serde_json::from_value(definition).unwrap();
+    let git = Arc::new(GitEngine::with_env(f.env.clone()));
+    let router = IssueSourceRouter::with_sources(
+        git.clone(),
+        &f.env,
+        &[
+            ("other".into(), provider.clone()),
+            ("tracker".into(), provider),
+        ]
+        .into(),
+        Arc::new(Spy {
+            calls: AtomicUsize::new(0),
+            fail: false,
+        }),
+        [
+            ("other".into(), Arc::new(HttpSpy) as Arc<dyn IssueSource>),
+            ("tracker".into(), Arc::new(HttpSpy) as Arc<dyn IssueSource>),
+        ]
+        .into(),
+    )
+    .unwrap();
+    let r = WorkItemResolver::with_router(f.session.clone(), git, Arc::new(router));
+    for check in [true, false] {
+        let mut front = Review {
+            answer: Some(1),
+            ..Default::default()
+        };
+        let result = r
+            .discover_for_workflow(Some("https://tracker.example/items/42"), check, &mut front)
+            .await;
+        if check {
+            assert!(result
+                .unwrap_err()
+                .to_string()
+                .contains("ambiguous work item providers"));
+            assert_eq!(front.asked, 0);
+            assert!(front
+                .messages
+                .join("\n")
+                .contains("http:tracker:https://tracker.example/items/42"));
+        } else {
+            let WorkItemDiscovery::Unique(c) = result.unwrap() else {
+                panic!("selected provider");
+            };
+            assert_eq!(c.kind, "http:tracker");
+            assert_eq!(front.asked, 1);
+        }
+    }
+    let WorkItemDiscovery::Unique(c) = r
+        .discover(Some("repo:web:https://tracker.example/items/42"), &mut Sink)
+        .await
+        .unwrap()
+    else {
+        panic!("scope selects provider");
+    };
+    assert_eq!(c.labels, ["web"]);
+    assert!(r
+        .discover(Some("http:tracker:https://outside.example/42"), &mut Sink)
+        .await
+        .is_err());
+    let mut front = Review {
+        answer: Some(1),
+        ..Default::default()
+    };
+    let error = r
+        .discover_for_workflow(
+            Some("repo:api:https://tracker.example/items/42"),
+            false,
+            &mut front,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        error,
+        CommandError::WorkItem(WorkItemError::ScopeMismatch { .. })
+    ));
+    assert_eq!(
+        front.asked, 0,
+        "provider review cannot discard an incompatible repository scope"
+    );
+}
+
+#[tokio::test]
+async fn scoped_linear_references_follow_the_configured_source() {
+    struct Linear;
+    impl IssueSource for Linear {
+        fn provider_name(&self) -> &str {
+            "linear"
+        }
+        fn provider_prefix(&self) -> &str {
+            ""
+        }
+        fn issue_identifier(&self, i: &Issue) -> String {
+            i.id.clone()
+        }
+        fn fetch_issue(&self, _: &str, _: &Path) -> Result<Issue, IssueSourceError> {
+            let workspace = "1a2b3c4d-0000-4000-8000-abcdefabcdef";
+            let id = "9cfb482a-81e3-4154-b5b9-2c805e70a02d";
+            Ok(Issue {
+                source_id: awman::data::work_item_ref::linear_source_id(workspace, id),
+                id: id.into(),
+                number: None,
+                title: "Linear item".into(),
+                body: "body".into(),
+                provider: "linear".into(),
+                linear: Some(Box::new(awman::data::issue::LinearIssueMeta {
+                    issue_id: id.into(),
+                    identifier: "ENG-42".into(),
+                    workspace_id: workspace.into(),
+                    workspace_slug: "acme".into(),
+                    team_id: "5e1f0000-0000-4000-8000-000000000001".into(),
+                    team_key: "ENG".into(),
+                    url: "https://linear.app/acme/issue/ENG-42".into(),
+                })),
+            })
+        }
+    }
+    let s = support::sandbox("command::project::setup::work_items::discovery::scoped_linear_references_follow_the_configured_source");
+    let f = fixture(&s, true, false);
+    config(&root(&f, "web"), "linear");
+    let git = Arc::new(GitEngine::with_env(f.env.clone()));
+    let router = IssueSourceRouter::with_sources(
+        git.clone(),
+        &f.env,
+        &Default::default(),
+        Arc::new(Spy {
+            calls: AtomicUsize::new(0),
+            fail: false,
+        }),
+        Default::default(),
+    )
+    .unwrap()
+    .with_linear_source(Arc::new(Linear), None);
+    let r = WorkItemResolver::with_router(f.session.clone(), git, Arc::new(router));
+    for reference in [
+        "repo:web:linear:ENG-42",
+        "repo:web:https://linear.app/acme/issue/ENG-42",
+        "repo:web:ENG-42",
+    ] {
+        let item = r
+            .resolve(Some(reference), &mut Sink)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(item.title, "Linear item");
+    }
+    assert_eq!(
+        r.resolve(Some("repo:api:linear:ENG-42"), &mut Sink)
+            .await
+            .unwrap_err()
+            .code(),
+        "work_item_scope_mismatch"
+    );
+}
+
+#[test]
+fn workflow_file_collisions_use_prerequisite_review_and_exact_paths_bypass_it() {
+    use awman::command::commands::workflow_prerequisites::resolve_workflow_file;
+    let s = support::sandbox("command::project::setup::work_items::discovery::workflow_file_collisions_use_prerequisite_review_and_exact_paths_bypass_it");
+    let f = fixture(&s, true, false);
+    let cwd = write(f.session.working_dir(), "release.toml", "cwd");
+    let setup = write(
+        f.pin.setup_root.path(),
+        ".awman/workflows/release.toml",
+        "setup",
+    );
+    let mut front = Review {
+        answer: Some(1),
+        ..Default::default()
+    };
+    assert!(matches!(
+        resolve_workflow_file(&f.session, Path::new("release.toml"), true, &mut front),
+        Err(CommandError::AmbiguousWorkflowFile { .. })
+    ));
+    assert_eq!(front.asked, 0);
+    assert_eq!(
+        resolve_workflow_file(&f.session, Path::new("release.toml"), false, &mut front).unwrap(),
+        setup.canonicalize().unwrap()
+    );
+    assert_eq!(front.asked, 1);
+    assert_eq!(
+        resolve_workflow_file(&f.session, Path::new("./release.toml"), false, &mut front).unwrap(),
+        cwd.canonicalize().unwrap()
+    );
+    assert_eq!(front.asked, 1);
+}
 #[tokio::test]
 async fn configured_http_and_explicit_urls_use_trusted_provider_without_leaking_secrets() {
     use awman::data::config::work_items::WorkItemProviderConfig;
@@ -656,6 +965,9 @@ async fn configured_http_and_explicit_urls_use_trusted_provider_without_leaking_
     assert_eq!(candidates[1].kind, "http:tracker");
     for reference in [
         "http:tracker:42",
+        "repo:web:http:tracker:42",
+        "repo:web:https://tracker.example/items/42",
+        "http:tracker:https://tracker.example/items/42",
         "https://tracker.example/items/42?token=SECRET#fragment",
     ] {
         let WorkItemDiscovery::Unique(c) =
@@ -690,6 +1002,89 @@ async fn configured_http_and_explicit_urls_use_trusted_provider_without_leaking_
 }
 
 #[tokio::test]
+async fn incomplete_lookup_can_be_reviewed_but_never_implicitly_selected() {
+    let s = support::sandbox("command::project::setup::work_items::discovery::incomplete_lookup_can_be_reviewed_but_never_implicitly_selected");
+    let f = fixture(&s, true, false);
+    local(&root(&f, "api"), "verified");
+    config(&root(&f, "web"), "github");
+    origin(&s, &f, "web", "acme/web");
+    let (r, _) = remote_resolver(&f, true);
+    for check in [true, false] {
+        let mut front = Review {
+            answer: Some(0),
+            ..Default::default()
+        };
+        let discovery = r.discover(Some("42"), &mut Sink).await.unwrap();
+        let WorkItemDiscovery::Ambiguous { unavailable, .. } = &discovery else {
+            panic!("must review incomplete lookup");
+        };
+        assert_eq!(unavailable[0].0, "web");
+        let chosen = review_discovered_work_item(discovery, "shop", check, true, &mut front);
+        if check {
+            assert!(chosen.unwrap_err().to_string().contains("web"));
+            assert_eq!(front.asked, 0);
+        } else {
+            assert_eq!(chosen.unwrap().unwrap().item.title, "verified");
+            assert_eq!(front.asked, 1);
+        }
+    }
+}
+
+#[tokio::test]
+async fn repository_path_scope_stays_bound_when_project_directory_is_elsewhere() {
+    let s = support::sandbox("command::project::setup::work_items::discovery::repository_path_scope_stays_bound_when_project_directory_is_elsewhere");
+    let mut f = fixture(&s, false, false);
+    let project_dir = awman::data::project::ProjectStore::from_env(&f.env)
+        .unwrap()
+        .find(f.pin.project_id)
+        .unwrap()
+        .config_path
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    local(&root(&f, "api"), "primary");
+    local(&project_dir, "project");
+    set_project_dir(&mut f, json!(project_dir.join("aspec/work-items")));
+    assert_eq!(
+        candidates(&f, "repo:api:./aspec/work-items/0042-primary.md").await[0]
+            .item
+            .title,
+        "primary"
+    );
+    assert_eq!(candidates(&f, "project:42").await[0].item.title, "project");
+    assert_eq!(candidates(&f, "42").await.len(), 2);
+}
+
+#[test]
+fn prerequisite_choices_page_without_losing_candidates() {
+    use awman::command::commands::workflow_prerequisites::select_prerequisite;
+    struct Pages {
+        asked: usize,
+    }
+    impl UserMessageSink for Pages {
+        fn write_message(&mut self, _: UserMessage) {}
+        fn replay_queued(&mut self) {}
+    }
+    impl WorkflowPrerequisiteFrontend for Pages {
+        fn can_ask_prerequisites(&self) -> bool {
+            true
+        }
+        fn ask_prerequisite_work_item(&mut self, p: &Prompt<usize>) -> Result<usize, CommandError> {
+            self.asked += 1;
+            let key = if self.asked == 1 { 'n' } else { '3' };
+            Ok(p.choices.iter().find(|c| c.key == key).unwrap().value)
+        }
+    }
+    let labels = (0..12).map(|i| format!("item {i}")).collect::<Vec<_>>();
+    let mut frontend = Pages { asked: 0 };
+    assert_eq!(
+        select_prerequisite("Choose item", "", &labels, &mut frontend).unwrap(),
+        9
+    );
+    assert_eq!(frontend.asked, 2);
+}
+
+#[tokio::test]
 async fn inline_api_and_legacy_lease_inputs_bypass_project_lookup() {
     use awman::data::work_item::StagedInlineWorkItem;
     let s=support::sandbox("command::project::setup::work_items::discovery::inline_api_and_legacy_lease_inputs_bypass_project_lookup");
@@ -716,7 +1111,7 @@ async fn inline_api_and_legacy_lease_inputs_bypass_project_lookup() {
     assert!(input.overlay.is_some());
     assert_eq!(
         inline_resolver
-            .discover(Some("42"), &mut Sink)
+            .resolve(Some("42"), &mut Sink)
             .await
             .unwrap_err()
             .code(),
@@ -793,12 +1188,12 @@ async fn provider_not_found_never_makes_another_source_a_silent_unique_match() {
     .unwrap();
     let resolver = WorkItemResolver::with_router(f.session.clone(), git, Arc::new(router));
     // With no other match, "not found" is an ordinary miss.
-    let e = resolver.discover(Some("42"), &mut Sink).await.unwrap_err();
+    let e = resolver.resolve(Some("42"), &mut Sink).await.unwrap_err();
     assert_eq!(e.code(), "work_item_not_found");
     // A provider 404 also means "no access", so it cannot confirm that
     // api's local 0042 is the only candidate.
     local(&root(&f, "api"), "api");
-    let e = resolver.discover(Some("42"), &mut Sink).await.unwrap_err();
+    let e = resolver.resolve(Some("42"), &mut Sink).await.unwrap_err();
     assert_eq!(e.code(), "work_item_lookup_failed");
     assert_eq!(e.exit_code(), 1);
     assert!(
@@ -819,7 +1214,7 @@ async fn provider_not_found_never_makes_another_source_a_silent_unique_match() {
     assert_eq!(c.labels, ["api"]);
     assert_eq!(
         resolver
-            .discover(Some("acme/web#42"), &mut Sink)
+            .resolve(Some("acme/web#42"), &mut Sink)
             .await
             .unwrap_err()
             .exit_code(),
@@ -901,7 +1296,11 @@ async fn effective_source_files_sharing_a_number_get_distinct_keys_and_worktree_
     use awman::command::commands::worktree_lifecycle::WorktreeLifecycle;
     for owned in [false, true] {
         let s = support::sandbox("command::project::setup::work_items::discovery::effective_source_files_sharing_a_number_get_distinct_keys_and_worktree_names");
-        let f = fixture(&s, owned, false);
+        let mut f = fixture(&s, owned, false);
+        if owned {
+            let directory = f.pin.setup_root.path().join("aspec/work-items");
+            set_project_dir(&mut f, json!(directory));
+        }
         let effective = if owned {
             f.pin.setup_root.path().to_path_buf()
         } else {
@@ -951,7 +1350,7 @@ async fn unreadable_origin_is_a_failed_lookup_not_absence() {
     text.push_str("\n[[[ not a config line\n");
     std::fs::write(&git_config, text).unwrap();
     let (resolver, _) = remote_resolver(&f, false);
-    let e = resolver.discover(Some("#42"), &mut Sink).await.unwrap_err();
+    let e = resolver.resolve(Some("#42"), &mut Sink).await.unwrap_err();
     assert_eq!(e.code(), "work_item_lookup_failed");
     assert_eq!(e.exit_code(), 1);
     assert!(
@@ -993,14 +1392,14 @@ async fn mixed_case_scopes_and_non_numeric_bare_values_never_select_another_numb
     assert_eq!(c.labels, ["api"]);
     // `Repo:web:` is a scope, so web is consulted and api's 0042 is not used.
     let e = resolver(&f)
-        .discover(Some("Repo:web:42"), &mut Sink)
+        .resolve(Some("Repo:web:42"), &mut Sink)
         .await
         .unwrap_err();
     assert_eq!(e.code(), "work_item_not_found");
     assert!(!e.to_string().contains("api ("), "{e}");
     for reference in ["web-42", "web42"] {
         let e = resolver(&f)
-            .discover(Some(reference), &mut Sink)
+            .resolve(Some(reference), &mut Sink)
             .await
             .unwrap_err();
         assert_eq!(e.exit_code(), 4, "{reference}: {e}");
@@ -1016,7 +1415,7 @@ async fn scoped_exact_remote_references_must_belong_to_the_scope() {
     origin(&s, &f, "web", "acme/web");
     let (resolver, spy) = remote_resolver(&f, false);
     let e = resolver
-        .discover(Some("repo:api:acme/web#42"), &mut Sink)
+        .resolve(Some("repo:api:acme/web#42"), &mut Sink)
         .await
         .unwrap_err();
     assert_eq!(e.code(), "work_item_scope_mismatch");
@@ -1041,7 +1440,7 @@ async fn lookup_failure_hints_are_valid_references() {
     config(&root(&f, "web"), "github");
     origin(&s, &f, "web", "acme/web");
     let (resolver, _) = remote_resolver(&f, true);
-    let e = resolver.discover(Some("42"), &mut Sink).await.unwrap_err();
+    let e = resolver.resolve(Some("42"), &mut Sink).await.unwrap_err();
     let text = e.to_string();
     assert!(
         text.contains("use repo:<slug>:42 to consult one source"),
@@ -1049,7 +1448,7 @@ async fn lookup_failure_hints_are_valid_references() {
     );
     assert!(!text.contains("project:"), "{text}");
     let e = resolver
-        .discover(Some("repo:web:42"), &mut Sink)
+        .resolve(Some("repo:web:42"), &mut Sink)
         .await
         .unwrap_err();
     let text = e.to_string();
@@ -1091,18 +1490,16 @@ async fn project_github_repository_is_the_project_sources_default_issues_origin(
             "{reference}"
         );
     }
-    // Every bound repository still contributes its own origin to `#42`.
+    // The effective primary alias shares its configured issues repository.
     let WorkItemDiscovery::Ambiguous { candidates, .. } =
         resolver.discover(Some("#42"), &mut Sink).await.unwrap()
     else {
-        panic!("three sources")
+        panic!("tracker and sibling sources")
     };
     let mut ids: Vec<_> = candidates.iter().map(remote_id).collect();
     ids.sort();
     assert!(
-        ids[0].contains("acme/api/")
-            && ids[1].contains("acme/tracker/")
-            && ids[2].contains("acme/web/"),
+        ids.len() == 2 && ids[0].contains("acme/tracker/") && ids[1].contains("acme/web/"),
         "{ids:?}"
     );
     // Exact references resolve as given; the configured repository is labelled project.
@@ -1113,7 +1510,7 @@ async fn project_github_repository_is_the_project_sources_default_issues_origin(
     else {
         panic!("exact")
     };
-    assert_eq!(c.labels, ["project"]);
+    assert_eq!(c.labels, ["project", "api"]);
     // `new spec` creates issues in the configured repository too.
     match resolver.creation_target().await.unwrap() {
         awman::command::work_item::WorkItemCreationTarget::Remote { scope, .. } => {
@@ -1140,38 +1537,22 @@ async fn without_a_project_github_repository_the_project_source_uses_the_primary
 }
 
 #[test]
-fn project_work_item_settings_are_refused_where_they_would_mislead() {
+fn work_item_settings_are_allowed_in_all_layers_and_validate_repository_names() {
     use awman::data::config::{ConfigFile, FileKind};
     use awman::data::project::ProjectStore;
-    let s = support::sandbox("command::project::setup::work_items::discovery::project_work_item_settings_are_refused_where_they_would_mislead");
-    // Primary-repository setup: neither a project workItems.dir nor a project
-    // GitHub repository is accepted.
+    let s = support::sandbox("command::project::setup::work_items::discovery::work_item_settings_are_allowed_in_all_layers_and_validate_repository_names");
+    // All ordinary layers accept the same work-item settings in either setup mode.
     let f = fixture(&s, false, false);
     let store = ProjectStore::from_env(&f.env).unwrap();
-    for block in [
-        json!({"dir": "items"}),
-        json!({"github": {"repository": "acme/tracker"}}),
-    ] {
-        let error = store
-            .update_settings(f.pin.project_id, &f.pin.config_revision, &mut |doc| {
-                doc["workItems"] = block.clone();
-                Ok(())
-            })
-            .unwrap_err()
-            .to_string();
-        assert!(
-            error.contains("workItems.dir in project settings is not allowed")
-                || error.contains("workItems.github.repository is only allowed"),
-            "{error}"
-        );
-    }
-    // Repository and global config cannot set it at all, and it must be owner/repo.
+    store
+        .update_settings(f.pin.project_id, &f.pin.config_revision, &mut |doc| {
+            doc["workItems"] = json!({"github": {"repository": "acme/tracker"}});
+            Ok(())
+        })
+        .unwrap();
     let repo = json!({"workItems": {"github": {"repository": "acme/tracker"}}});
     for kind in [FileKind::Repo, FileKind::Global] {
-        let error = ConfigFile::from_value(repo.clone(), kind)
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("only valid in project settings"), "{error}");
+        ConfigFile::from_value(repo.clone(), kind).unwrap();
     }
     for bad in ["acme", "acme/tracker/x", "acme/tracker#1", " acme/tracker"] {
         assert!(

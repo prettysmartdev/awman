@@ -603,14 +603,6 @@ impl ProjectStore {
                 reason: e.to_string(),
             }
         })?;
-        crate::data::config::work_items::refuse_project_work_item_settings(
-            &file,
-            record.metadata.setup_source,
-        )
-        .map_err(|reason| ProjectStoreError::Malformed {
-            path: record.config_path.clone(),
-            reason,
-        })?;
         self.write(&record, &file)
     }
     /// Metadata edits invalidate approval. Layer 2 must authorize the complete result afterwards.

@@ -526,7 +526,7 @@ pub const CONFIG_KEYS: &[ConfigKey] = &[
         "null",
         Repo,
         false,
-        "Project settings only, with project-owned setup: owner/repo whose GitHub issues a bare work item number resolves to (default: the primary repository's origin).",
+        "GitHub owner/repo for work items (default: the repository's origin).",
     ),
     row(
         "workItems.linear.teamId",
@@ -2147,10 +2147,7 @@ pub fn render_docs_table() -> String {
         };
         // Provider definitions are refused from the environment (global config
         // file only), so no variable is advertised for them.
-        let env = if key.has_env()
-            && !key.path.starts_with("workItems.providers.")
-            && !key.path.starts_with("workItems.github.")
-        {
+        let env = if key.has_env() && !key.path.starts_with("workItems.providers.") {
             format!("`{}`", key.env_pattern().replace('*', "<NAME>"))
         } else {
             "—".into()

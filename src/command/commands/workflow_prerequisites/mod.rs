@@ -17,6 +17,8 @@ mod frontend;
 #[cfg(test)]
 mod images;
 mod scope;
+mod selection;
+pub use selection::{resolve_workflow_file, select_prerequisite};
 mod task_policy;
 mod widening;
 

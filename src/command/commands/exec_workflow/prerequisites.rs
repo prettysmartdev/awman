@@ -40,12 +40,16 @@ impl ExecWorkflowCommand {
         let resolver =
             WorkItemResolver::new(self.session.clone(), Arc::clone(&self.engines.git_engine));
         let discovery = resolver
-            .discover(self.flags.work_item.as_deref(), frontend)
+            .discover_for_workflow(
+                self.flags.work_item.as_deref(),
+                self.flags.prerequisites.check_only || self.flags.non_interactive,
+                frontend,
+            )
             .await?;
         review_discovered_work_item(
             discovery,
             &resolver.project_name(),
-            self.flags.prerequisites.check_only,
+            self.flags.prerequisites.check_only || self.flags.non_interactive,
             self.session.project().is_some(),
             frontend,
         )

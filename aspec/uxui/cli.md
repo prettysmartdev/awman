@@ -177,12 +177,12 @@ The value is a single reference, not a comma-separated list. Its grammar is:
 - `github:<N>`, `#<N>`, `owner/repo#<N>`, or a GitHub issue URL.
 - `linear:<TEAM>-<N>`, `linear:<issue-uuid>`, or a Linear issue URL. A bare
   Linear identifier is accepted when `workItems.source` is `linear`.
-- `http:<provider-name>:<id>` or a URL belonging to that provider's
+- `http:<provider-name>:<id>`, `http:<provider-name>:<URL>`, or a URL belonging to that provider's
   configured base URL.
 - `repo:<slug>:<ref>` or `project:<ref>`, where `<ref>` is any form above:
   the same reference looked up only in that bound repository, or only in the
-  project-owned source. These scoped forms are accepted by the workflow
-  command in a named project and are an error everywhere else (they are never
+  effective project source, in either setup mode. These scoped forms are accepted by all
+  work-item commands in a named project and are an error without a project (they are never
   read as a bare value or a path).
 
 Prefixed forms (`repo:`, `project:`, `local:`, `github:`, `http:`) are read
@@ -203,13 +203,13 @@ identifier (for example `ENG-123`) because Linear issues do not have a global
 numeric work-item number. A bare value never triggers source probing: resolution uses exactly
 the configured source. Unknown sources, missing items and provider errors
 fail the command; they do not fall back to local files or another provider.
-The workflow command in a named project is the one exception, described next.
+Named-project commands use shared multi-source lookup, described next.
 
 ### Work items for a workflow in a named project
 
 A project has several places a reference such as `42` or `#42` could mean:
 each bound repository's own work-item source and, with project-owned setup,
-the project folder. The workflow command (static and dynamic) therefore looks
+the effective project source. All work-item commands therefore look
 the reference up in every one of them instead of only the effective source.
 The normative table of forms, sources, containment and errors is in
 `aspec/architecture/design.md`, "Workflows in a named project".
@@ -236,21 +236,32 @@ The normative table of forms, sources, containment and errors is in
 - No candidate is exit code 4 (`work_item_not_found`) and names every source
   that was consulted. A source that could not be checked (network,
   authentication, rate limit, unreadable directory, invalid
-  `workItems.source`) is exit code 1 (`work_item_lookup_failed`) even if
-  another source matched; the message names the failed source and suggests a
-  scoped reference. A failed lookup is never treated as "no match".
+  `workItems.source`) requires prerequisite selection of a verified candidate.
+  Without a known candidate or interactive choice, it is exit code 1
+  (`work_item_lookup_failed`); the message names the failed source and gives
+  exact references when available. A failed lookup is never treated as "no match".
   A provider "not found" counts as a failed source when another source
   matched (providers answer the same way without access), and an `origin`
   that cannot be read is a failed source, not "no GitHub origin".
 - Scope prefixes are case-insensitive. A bare reference must be a plain
   number (`42`, `#42`). A scoped exact reference that does not belong to the
   scoped source fails with exit code 2 (`work_item_scope_mismatch`).
-- With project-owned setup, the project source's repository-less GitHub forms
+- In either setup mode, the effective source's repository-less GitHub forms
   (bare numbers under `workItems.source = "github"`, `#N`, `github:N`) use the
-  project settings' `workItems.github.repository` (`owner/repo`) when set,
-  otherwise the primary repository's `origin`. The key is valid only in
-  project settings of a project with project-owned setup. Under
-  primary-repository setup a project-layer `workItems.dir` is refused.
+  effective `workItems.github.repository` (`owner/repo`) when set,
+  otherwise the primary repository's `origin`.
+- Every work-item setting inherits defaults → global → primary → project,
+  then task/environment/command overrides, independently of setup source.
+  Relative directory and template paths use the primary root. Providers remain global-only.
+- `project:<ref>` selects the effective source in either setup mode. `repo:<slug>:`
+  paths always use the named binding's root. These scopes work in every work-item command.
+- Workflow prerequisite choices are paginated. They also resolve tied HTTP URL
+  providers and distinct workflow files matching a relative name, before allocation.
+  Absolute workflow paths and explicit `./` paths select one file directly.
+- Local directories use `aspec/work-items` by default, overridden by the primary repository's
+  `workItems.dir`, then by the project's `workItems.dir`, in either setup mode. Relative paths
+  use the primary root. Absolute paths inside the primary repository or project folder are
+  accepted; paths outside those roots are refused. An inherited primary file is listed once.
 - Rows and errors show titles and redacted identities only, never work-item
   text, URL credentials, queries or fragments.
 - The chosen item is fixed for the run. Agents read it at

@@ -12,6 +12,12 @@ impl UserMessageSink for Sink {
 async fn project_owned_local_item_resolves_by_number_local_prefix_and_path() {
     let w = World::new("command::project::setup::work_items::project_owned_local_item_resolves_by_number_local_prefix_and_path", SetupSource::Project);
     let path = w.project_dir().join("aspec/work-items/0042-project.md");
+    w.store()
+        .update_settings(w.record.metadata.id, &w.record.revision, &mut |doc| {
+            doc["workItems"] = serde_json::json!({"dir": path.parent().unwrap()});
+            Ok(())
+        })
+        .unwrap();
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     std::fs::write(&path, "# Project item\n\nFrozen content").unwrap();
     let resolver = WorkItemResolver::new(w.session(), w.engines().git_engine);
@@ -42,6 +48,8 @@ async fn project_owned_edit_target_uses_project_guest_mount() {
         "command::project::setup::work_items::project_owned_edit_target_uses_project_guest_mount",
     );
     let mut f = super::super::launch_plan::fixture(&s, true, false);
+    let directory = f.pin.setup_root.path().join("aspec/work-items");
+    discovery::set_project_dir(&mut f, serde_json::json!(directory));
     let path = f
         .pin
         .setup_root
@@ -140,6 +148,7 @@ async fn project_owned_creation_allocates_in_project_directory_and_uses_its_moun
     let s=support::sandbox("command::project::setup::work_items::project_owned_creation_allocates_in_project_directory_and_uses_its_mount");
     let mut f = super::super::launch_plan::fixture(&s, true, false);
     let project = f.pin.setup_root.path().to_path_buf();
+    discovery::set_project_dir(&mut f, serde_json::json!(project.join("aspec/work-items")));
     std::fs::create_dir_all(project.join("aspec/work-items")).unwrap();
     std::fs::write(
         project.join("aspec/work-items/0042-existing.md"),

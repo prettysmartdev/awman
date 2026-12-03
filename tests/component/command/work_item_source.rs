@@ -158,6 +158,85 @@ impl World {
     }
 }
 
+#[tokio::test]
+async fn github_repository_override_applies_to_every_number_form_and_creation() {
+    use awman::data::config::ConfigOverrides;
+    let s = support::sandbox("command::work_item_source::github_repository_override_applies_to_every_number_form_and_creation");
+    let mut w = world(&s, Some("github"), false);
+    w.session
+        .add_overrides(ConfigOverrides::new(vec![(
+            "workItems.github.repository".into(),
+            json!("acme/tracker"),
+        )]))
+        .unwrap();
+    for reference in ["42", "#42", "github:42"] {
+        let item = w.resolve(reference).await.unwrap();
+        assert_eq!(
+            item.source_id(&w.repo),
+            "https://github.com/acme/tracker/issues/42"
+        );
+    }
+    let WorkItemCreationTarget::Remote { scope, .. } =
+        w.resolver().creation_target().await.unwrap()
+    else {
+        panic!("remote target");
+    };
+    assert_eq!(scope, "github:acme/tracker");
+    assert!(w
+        .session
+        .add_overrides(ConfigOverrides::new(vec![(
+            "workItems.github.repository".into(),
+            json!("invalid")
+        )]))
+        .is_err());
+}
+
+#[tokio::test]
+async fn duplicate_local_numbers_in_default_session_offer_workflow_choices() {
+    use awman::command::{
+        commands::workflow_prerequisites::WorkflowPrerequisiteFrontend,
+        work_item::{review_discovered_work_item, WorkItemDiscovery},
+    };
+    use awman::data::prompt::Prompt;
+    let s = support::sandbox("command::work_item_source::duplicate_local_numbers_in_default_session_offer_workflow_choices");
+    let w = world(&s, None, false);
+    std::fs::write(
+        w.repo.join("aspec/work-items/0042-other.md"),
+        "# Another item",
+    )
+    .unwrap();
+    struct Choose;
+    impl UserMessageSink for Choose {
+        fn write_message(&mut self, _: UserMessage) {}
+        fn replay_queued(&mut self) {}
+    }
+    impl WorkflowPrerequisiteFrontend for Choose {
+        fn can_ask_prerequisites(&self) -> bool {
+            true
+        }
+        fn ask_prerequisite_work_item(
+            &mut self,
+            p: &Prompt<usize>,
+        ) -> Result<usize, awman::command::error::CommandError> {
+            assert_eq!(p.choices.len(), 2);
+            Ok(1)
+        }
+    }
+    let discovery = w
+        .resolver()
+        .discover(Some("42"), &mut Sink::default())
+        .await
+        .unwrap();
+    assert!(matches!(&discovery, WorkItemDiscovery::Ambiguous { .. }));
+    let frozen = review_discovered_work_item(discovery, "Default", false, false, &mut Choose)
+        .unwrap()
+        .unwrap();
+    let again = w.resolve(&frozen.select_ref).await.unwrap();
+    assert_eq!(again.content, frozen.item.content);
+    assert_eq!(again.key, frozen.item.key);
+    assert_eq!(again.slug, frozen.item.slug);
+}
+
 fn providers() -> BTreeMap<String, WorkItemProviderConfig> {
     BTreeMap::from([(
         "tracker".to_string(),
@@ -461,7 +540,7 @@ async fn a_missing_local_number_never_falls_back_and_suggests_github() {
     let w = world(&s, None, true);
     let err = w.resolve("99").await.unwrap_err();
     assert!(
-        matches!(err, WorkItemError::LocalNotFound { number: 99 }),
+        matches!(err, WorkItemError::LocalNotFound { number: 99, .. }),
         "{err}"
     );
     assert!(err.to_string().contains("--work-item github:99"), "{err}");

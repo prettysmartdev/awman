@@ -206,12 +206,11 @@ pub struct WorkItemsConfig {
     pub github: Option<GithubWorkItemsConfig>,
 }
 
-/// `workItems.github`: project settings only.
+/// Optional GitHub issue repository, independent of setup source.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct GithubWorkItemsConfig {
-    /// `owner/repo` whose issues a bare number resolves to for a project with
-    /// project-owned setup, instead of the primary repository's origin.
+    /// `owner/repo` whose issues a bare number resolves to instead of origin.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repository: Option<String>,
 }
@@ -256,43 +255,6 @@ impl WorkItemsConfig {
         }
         Ok(())
     }
-}
-
-/// Under primary-repository setup, work items live in the primary repository.
-/// A project-layer `workItems.dir` would silently read the project folder
-/// instead and hide the primary's own directory, so it is refused.
-pub fn refuse_project_work_item_settings(
-    project_file: &crate::data::config::ConfigFile,
-    setup_source: crate::data::project::SetupSource,
-) -> Result<(), String> {
-    if setup_source == crate::data::project::SetupSource::PrimaryRepo
-        && project_file
-            .work_items
-            .as_ref()
-            .is_some_and(|w| w.dir.is_some())
-    {
-        return Err(
-            "workItems.dir in project settings is not allowed when the project uses its \
-                    primary repository's setup; set it in the primary repository's \
-                    .awman/config.json, or switch the project to project-owned setup"
-                .into(),
-        );
-    }
-    if setup_source == crate::data::project::SetupSource::PrimaryRepo
-        && project_file
-            .work_items
-            .as_ref()
-            .and_then(|w| w.github.as_ref())
-            .is_some_and(|g| g.repository.is_some())
-    {
-        return Err(
-            "workItems.github.repository is only allowed for a project with project-owned \
-             setup; with primary-repository setup, GitHub issues come from the primary \
-             repository's origin"
-                .into(),
-        );
-    }
-    Ok(())
 }
 
 #[cfg(test)]

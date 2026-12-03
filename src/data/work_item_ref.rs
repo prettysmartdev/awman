@@ -189,7 +189,7 @@ impl fmt::Display for WorkItemRefError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::InvalidScope { input } => write!(f, "invalid work item scope {:?}; use repo:<slug>:<reference> or project:<reference>", redact_input(input)),
-            Self::ScopeNotSupported => write!(f, "repository-scoped work item references (repo:<slug>:…, project:…) are only available for exec workflow in a named project"),
+            Self::ScopeNotSupported => write!(f, "repository-scoped work item references (repo:<slug>:…, project:…) require a named project; select a project or use an unscoped reference"),
             Self::Empty => write!(f, "work item reference is empty"),
             Self::InvalidGithubReference { input } => write!(
                 f,

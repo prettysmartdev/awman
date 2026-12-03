@@ -209,7 +209,7 @@ impl fmt::Display for IssueSourceError {
                 "{provider}: create outcome unknown; check the tracker before retrying: {detail}"
             ),
             Self::AmbiguousProvider { providers } => {
-                write!(f, "ambiguous work item providers: {}", providers.join(", "))
+                write!(f, "ambiguous work item providers: {}; choose one in workflow prerequisite review or pass http:<name>:<URL>", providers.join(", "))
             }
             Self::UnsafeUrl { provider, reason } => write!(f, "{provider}: unsafe URL: {reason}"),
             Self::ResponseTooLarge { provider, limit } => {

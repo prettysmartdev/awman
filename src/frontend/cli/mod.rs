@@ -287,12 +287,7 @@ pub(crate) fn format_error(err: &CommandError) -> String {
         CommandError::WorkItemNotFound { number } => {
             format!("work item {number} not found in aspec/work-items/")
         }
-        CommandError::SpecTemplateMissing { path } => {
-            format!(
-                "spec template missing at {}; run `awman init --aspec` to create it",
-                path.display()
-            )
-        }
+        CommandError::SpecTemplateMissing { .. } => err.to_string(),
         CommandError::InvalidOverlaySpec { spec, reason } => {
             format!("invalid overlay spec '{spec}': {reason}")
         }
@@ -302,6 +297,7 @@ pub(crate) fn format_error(err: &CommandError) -> String {
         CommandError::InteractiveInputUnavailable { prompt } => {
             format!("stdin is not a TTY; provide --{prompt} on the command line")
         }
+        CommandError::AmbiguousWorkflowFile { .. } => err.to_string(),
         CommandError::WorkflowFileNotFound { path } => {
             format!("workflow file not found: {}", path.display())
         }

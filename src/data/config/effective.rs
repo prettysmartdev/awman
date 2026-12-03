@@ -167,10 +167,20 @@ impl ConfigLayers {
                     Some(text) => ConfigFile::parse(&text, FileKind::Repo, &path)?,
                     None => ConfigFile::default(),
                 };
-                if record.metadata.setup_source == crate::data::project::SetupSource::PrimaryRepo
-                    && git_root == Some(root.as_path())
-                {
-                    result.repo = file.clone();
+                if git_root == Some(root.as_path()) {
+                    result.repo = if record.metadata.setup_source
+                        == crate::data::project::SetupSource::Project
+                    {
+                        // Work items inherit the primary even with project-owned
+                        // setup. Keep other primary settings out of this layer:
+                        // consumers also inspect it directly for launch intent.
+                        ConfigFile {
+                            work_items: file.work_items.clone(),
+                            ..Default::default()
+                        }
+                    } else {
+                        file.clone()
+                    };
                 }
                 result.mounted_repos.push(MountedRepoPolicy {
                     binding: *binding,
@@ -439,8 +449,6 @@ impl EffectiveConfig {
                     || path.starts_with("workItems.providers.")
                     || path == "project"
                     || path.starts_with("project.")
-                    || path == "workItems.github"
-                    || path.starts_with("workItems.github.")
             }) {
                 return Err(DataError::Other(format!(
                     "{path} cannot be supplied by environment variables or --set; use the appropriate configuration file or typed project operation"
@@ -527,6 +535,11 @@ impl EffectiveConfig {
         self.layers.project.as_ref().map(|p| &p.revision)
     }
     pub fn path_base<'a>(&'a self, key: &str, repo_root: &'a Path) -> &'a Path {
+        // Local item directories follow the primary repository independently
+        // of the source used to build images and load workflows.
+        if key == "workItems.dir" || key == "workItems.template" {
+            return repo_root;
+        }
         if let Some(project) = &self.layers.project {
             if self.source_of(key) == Layer::Project
                 || project.setup_source == crate::data::project::SetupSource::Project
@@ -541,13 +554,6 @@ impl EffectiveConfig {
         repo_root: &Path,
         setup_root: &Path,
     ) -> Result<(), DataError> {
-        if let Some(project) = &self.layers.project {
-            crate::data::config::work_items::refuse_project_work_item_settings(
-                &project.file,
-                project.setup_source,
-            )
-            .map_err(DataError::Other)?;
-        }
         let path = self.dockerfile_path(repo_root);
         if !path.starts_with(setup_root)
             || path
@@ -1061,6 +1067,24 @@ impl EffectiveConfig {
         resolve_under(self.path_base("workItems.dir", git_root), &dir)
     }
 
+    /// The authorized root that confines local item reads and creation. An
+    /// absolute project override may select the project folder explicitly;
+    /// every other directory remains confined to the primary checkout.
+    pub fn work_items_root(&self, git_root: &Path) -> PathBuf {
+        self.work_item_path_root(&self.work_items_dir(git_root), git_root)
+    }
+
+    /// Confine each work-item path independently (templates can live outside
+    /// the item directory, but still need an authorized root).
+    pub fn work_item_path_root(&self, path: &Path, git_root: &Path) -> PathBuf {
+        if let Some(project) = &self.layers.project {
+            if path.starts_with(&project.root) {
+                return project.root.clone();
+            }
+        }
+        git_root.to_path_buf()
+    }
+
     /// Only the sibling's work-item source and directory participate in workflow
     /// candidate lookup. No environment, project, task or runtime settings merge.
     pub fn sibling_work_items(
@@ -1088,9 +1112,29 @@ impl EffectiveConfig {
         };
         let dir = repo
             .and_then(|w| w.dir.as_deref())
-            .or_else(|| global.and_then(|w| w.dir.as_deref()))
+            .filter(|dir| !dir.is_empty())
+            .or_else(|| {
+                global
+                    .and_then(|w| w.dir.as_deref())
+                    .filter(|dir| !dir.is_empty())
+            })
             .unwrap_or(DEFAULT_WORK_ITEMS_DIR);
         (source, PathBuf::from(dir))
+    }
+
+    pub fn sibling_github_repository(
+        &self,
+        repo_file: &ConfigFile,
+    ) -> Option<crate::data::work_item_ref::GithubRepository> {
+        let repository = |file: &ConfigFile| {
+            file.work_items
+                .as_ref()
+                .and_then(|w| w.github.as_ref())
+                .and_then(|g| g.repository.clone())
+        };
+        repository(repo_file)
+            .or_else(|| repository(&self.layers.global))
+            .and_then(|s| super::work_items::parse_github_repository_setting(&s).ok())
     }
 
     /// `workItems.template` resolved against `git_root`, else
@@ -1107,20 +1151,11 @@ impl EffectiveConfig {
         }
     }
 
-    /// Resolve the configured default work item source, validating that a
-    /// selected HTTP provider exists in trusted global configuration.
-    /// The project's own GitHub issues repository (`workItems.github.repository`),
-    /// honoured only for a project with project-owned setup. `None` means bare
+    /// The effective GitHub issues repository. `None` means bare
     /// GitHub numbers use the primary repository's origin.
-    pub fn project_github_repository(
-        &self,
-    ) -> Option<crate::data::work_item_ref::GithubRepository> {
-        let project = self.layers.project.as_ref()?;
-        if project.setup_source != crate::data::project::SetupSource::Project {
-            return None;
-        }
-        let repository = project
-            .file
+    pub fn github_repository(&self) -> Option<crate::data::work_item_ref::GithubRepository> {
+        let repository = self
+            .merged
             .work_items
             .as_ref()?
             .github
@@ -1702,6 +1737,36 @@ fn merge(layers: &ConfigLayers) -> Result<(Value, BTreeMap<String, Layer>), Data
             merge_file(&mut doc, &file.to_value(), "", "", layer, &mut provenance);
         }
     }
+    if let Some(project) = &layers.project {
+        // Work-item selection is independent of the image/workflow setup source.
+        // Rebuild the whole block so every leaf has the same precedence and
+        // provenance; provider definitions retain their global-only validation.
+        doc["workItems"] = default_document()["workItems"].clone();
+        provenance.retain(|path, _| !path.starts_with("workItems."));
+        for (layer, file) in [
+            (Layer::Global, Some(&layers.global)),
+            (Layer::Repo, Some(&layers.repo)),
+            (Layer::Project, Some(&project.file)),
+            (Layer::Task, layers.task.as_ref()),
+        ] {
+            if let Some(items) = file.and_then(|f| f.work_items.as_ref()) {
+                let mut value = serde_json::to_value(items).expect("work item settings serialize");
+                for key in ["dir", "template"] {
+                    if value[key].as_str() == Some("") {
+                        value.as_object_mut().expect("settings object").remove(key);
+                    }
+                }
+                merge_file(
+                    &mut doc,
+                    &serde_json::json!({"workItems": value}),
+                    "",
+                    "",
+                    layer,
+                    &mut provenance,
+                );
+            }
+        }
+    }
     for (layer, overrides) in [(Layer::Env, &layers.env), (Layer::Set, &layers.set)] {
         for (path, value) in overrides.iter() {
             apply_override(&mut doc, path, value.clone(), layer, &mut provenance)?;
@@ -1851,6 +1916,12 @@ fn apply_override(
     if path == "workItems.linear.teamId" {
         if let Some(raw) = value.as_str() {
             parse_linear_team_id(raw).map_err(|e| DataError::Other(format!("{path}: {e}")))?;
+        }
+    }
+    if path == "workItems.github.repository" {
+        if let Some(raw) = value.as_str() {
+            super::work_items::parse_github_repository_setting(raw)
+                .map_err(|e| DataError::Other(format!("{path}: {e}")))?;
         }
     }
     set_leaf(target, path, resolved.key, value, layer, provenance);

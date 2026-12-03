@@ -241,7 +241,7 @@ impl HttpIssueSource {
         ));
         self.allowed_url(url.as_str())
     }
-    fn allowed_url(&self, input: &str) -> Result<Url, IssueSourceError> {
+    pub(super) fn allowed_url(&self, input: &str) -> Result<Url, IssueSourceError> {
         validate_raw_url(input, &self.provider)?;
         let mut url =
             Url::parse(input).map_err(|_| unsafe_url(&self.provider, "invalid work item URL"))?;

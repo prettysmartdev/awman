@@ -131,7 +131,7 @@ impl AdmittedAuthoring {
             .map(|p| p.to_string_lossy().replace('\\', "/"))
             .ok_or_else(|| {
                 refused(format!(
-                    "{} is not mounted by the admitted project launch",
+                    "{} is not mounted by the admitted project launch; choose a destination inside a mounted repository, or use project-owned setup to author files in the project folder",
                     host.display()
                 ))
             })

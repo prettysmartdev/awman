@@ -339,7 +339,7 @@ pub enum CommandError {
     #[error("work item {number} not found in aspec/work-items/")]
     WorkItemNotFound { number: u32 },
 
-    #[error("spec template missing at {path}; run `awman init --aspec` to create it")]
+    #[error("spec template missing at {path}; create this file or set workItems.template to an existing template inside the primary repository or project folder")]
     SpecTemplateMissing { path: std::path::PathBuf },
 
     #[error("invalid overlay spec '{spec}': {reason}")]
@@ -353,6 +353,9 @@ pub enum CommandError {
 
     #[error("workflow file not found: {path}")]
     WorkflowFileNotFound { path: std::path::PathBuf },
+
+    #[error("workflow name is ambiguous; matching files:\n{choices}\nChoose a file in workflow prerequisite review, or pass its absolute path (./ selects the invoking directory).")]
+    AmbiguousWorkflowFile { choices: String },
 
     // ── Workflow prerequisites (WI 0149) ──────────────────────────────────
     /// A prerequisite is still unsatisfied after prompts and policy, and the
@@ -637,6 +640,7 @@ impl CommandError {
         | CommandError::InvalidOverlaySpec { .. }
         | CommandError::UnknownConfigField { .. }
         | CommandError::InteractiveInputUnavailable { .. }
+        | CommandError::AmbiguousWorkflowFile { .. }
         | CommandError::WorkflowPrerequisitesUnresolved { .. }
         | CommandError::PrerequisiteWideningRefused { .. }
         | CommandError::PrerequisiteFlagUnsupported { .. }
@@ -891,6 +895,7 @@ impl CommandError {
             | CommandError::InvalidOverlaySpec { .. }
             | CommandError::UnknownConfigField { .. }
             | CommandError::InteractiveInputUnavailable { .. }
+            | CommandError::AmbiguousWorkflowFile { .. }
             | CommandError::WorkflowFileNotFound { .. }
             | CommandError::PrerequisiteWideningRefused { .. }
             | CommandError::PrerequisiteFlagUnsupported { .. }
@@ -1057,6 +1062,7 @@ impl CommandError {
             CommandError::UnknownConfigField { .. } => "unknown_config_field",
             CommandError::InteractiveInputUnavailable { .. } => "interactive_input_unavailable",
             CommandError::WorkflowFileNotFound { .. } => "workflow_file_not_found",
+            CommandError::AmbiguousWorkflowFile { .. } => "workflow_file_ambiguous",
 
             CommandError::WorkflowPrerequisitesUnresolved { .. } => {
                 failure_codes::WORKFLOW_PREREQUISITES_UNRESOLVED

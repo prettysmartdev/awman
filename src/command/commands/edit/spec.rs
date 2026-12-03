@@ -75,8 +75,8 @@ pub(super) async fn run(
         },
         frontend,
     )?;
-    // A named project's local work item must live in its setup source and is
-    // opened at its admitted guest path, never a `/workspace` guess.
+    // Work items may live in the primary repository independently of setup.
+    // The resolver confines the read; the admitted plan must mount the target.
     let resolved = match (resolved, &prepared.project) {
         (
             SpecEditTarget::Local {
@@ -84,8 +84,7 @@ pub(super) async fn run(
             },
             Some(project),
         ) => project
-            .require_in_setup(&host_path)
-            .and_then(|()| project.guest_path(&host_path))
+            .guest_path(&host_path)
             .map(|container_path| SpecEditTarget::Local {
                 item,
                 host_path,

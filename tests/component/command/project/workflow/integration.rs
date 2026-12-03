@@ -80,9 +80,8 @@ fn saved(f: &Fixture, key: Option<&str>) -> WorkflowState {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn setup_source_workflow_fallback_preserves_invoking_directory_precedence_and_names_both_misses(
-) {
-    let s = crate::support::sandbox("command::project::workflow::integration::setup_source_workflow_fallback_preserves_invoking_directory_precedence_and_names_both_misses");
+async fn workflow_lookup_reports_collisions_and_missing_locations() {
+    let s = crate::support::sandbox("command::project::workflow::integration::workflow_lookup_reports_collisions_and_missing_locations");
     let f = project(&s);
     let relative = Path::new(".awman/workflows/integration.toml");
     write(
@@ -94,13 +93,24 @@ async fn setup_source_workflow_fallback_preserves_invoking_directory_precedence_
     assert_eq!(runtime.launches.lock().unwrap().len(), 1, "{output}");
     let (_, output, runtime) = run(&s, &f, flags(Path::new("integration.toml"), false)).await;
     assert_eq!(runtime.launches.lock().unwrap().len(), 1, "{output}");
-    // An invoking-directory file wins, even when the setup source has one.
+    // Colliding files require prerequisite selection; ./ is an exact cwd path.
     write(
         f.session.working_dir(),
         relative.to_str().unwrap(),
         "invalid workflow",
     );
     let (result, _, runtime) = run(&s, &f, flags(relative, false)).await;
+    assert!(matches!(
+        result.unwrap_err(),
+        CommandError::AmbiguousWorkflowFile { .. }
+    ));
+    assert!(runtime.launches.lock().unwrap().is_empty());
+    let (result, _, runtime) = run(
+        &s,
+        &f,
+        flags(Path::new("./.awman/workflows/integration.toml"), false),
+    )
+    .await;
     assert!(result.unwrap_err().to_string().contains("loading workflow"));
     assert!(runtime.launches.lock().unwrap().is_empty());
     let missing = Path::new("missing-workflow.toml");
@@ -171,14 +181,10 @@ async fn scoped_local_snapshot_reaches_a_step_that_omits_its_repository_and_is_s
         })
         .collect();
     let state = &states[0];
-    assert!(state
-        .work_item_key
-        .as_deref()
-        .unwrap()
-        .starts_with("local-"));
+    assert_eq!(state.work_item_key.as_deref(), Some("0042"));
     assert_eq!(
         state.work_item_source_id.as_deref(),
-        Some("local:@api/aspec/work-items/0042-api.md")
+        Some("local:aspec/work-items/0042-api.md")
     );
     assert_eq!(
         state.work_item_snapshot.as_ref().unwrap().content,
@@ -191,7 +197,7 @@ async fn scoped_local_snapshot_reaches_a_step_that_omits_its_repository_and_is_s
     let (_, output, resumed) = run(&s, &f, options).await;
     assert_eq!(resumed.launches.lock().unwrap().len(), 1, "{output}");
     assert!(
-        output.contains("local:@api/aspec/work-items/0042-api.md"),
+        output.contains("local:aspec/work-items/0042-api.md"),
         "{output}"
     );
     s.finish();
@@ -282,7 +288,7 @@ async fn queued_style_ambiguity_fails_before_review_or_launch_with_exact_referen
     let (result, output, runtime) = run(&s, &f, options).await;
     let error = result.unwrap_err();
     assert_eq!(error.code(), "work_item_ambiguous");
-    for expected in ["ambiguous", "repo:api:local:42", "repo:web:local:42"] {
+    for expected in ["ambiguous", "project:local:42", "repo:web:local:42"] {
         assert!(output.contains(expected), "{output}");
     }
     assert!(runtime.launches.lock().unwrap().is_empty());
@@ -347,7 +353,7 @@ async fn changed_source_content_and_repository_context_refuse_unattended_resume(
     let s = crate::support::sandbox("command::project::workflow::integration::changed_source_content_and_repository_context_refuse_unattended_resume");
     let f = project(&s);
     let item = write(
-        f.pin.setup_root.path(),
+        &f.pin.primary_binding().host_root,
         "aspec/work-items/0042-task.md",
         "# First version\n",
     );
@@ -448,7 +454,7 @@ async fn an_already_reviewed_snapshot_resumes_even_when_the_original_design_cont
     let s = crate::support::sandbox("command::project::workflow::integration::an_already_reviewed_snapshot_resumes_even_when_the_original_design_content_differs");
     let f = project(&s);
     write(
-        f.pin.setup_root.path(),
+        &f.pin.primary_binding().host_root,
         "aspec/work-items/0042-task.md",
         "# Reviewed snapshot\n",
     );

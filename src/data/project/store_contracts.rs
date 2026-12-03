@@ -3,7 +3,7 @@ use super::tests::{authorize, draft, env};
 use super::*;
 use crate::data::config::effective::ProjectConfigSource;
 use crate::data::config::{
-    ConfigFile, ConfigLayers, ConfigOverrides, EffectiveConfig, EnvSnapshot, FlagConfig, Layer,
+    ConfigLayers, ConfigOverrides, EffectiveConfig, EnvSnapshot, FlagConfig, Layer,
 };
 use awman_test_support::{TestCase, TestSandbox};
 use serde_json::json;
@@ -116,7 +116,7 @@ fn project_owned_config_excludes_repo_but_retains_all_policies_and_env_names() {
     std::fs::create_dir(root.join(".awman")).unwrap();
     std::fs::write(
         root.join(".awman/config.json"),
-        r#"{"agents":{"default":"repo"},"workflows":{"prerequisites":{"ssh":{"use":"deny"}}}}"#,
+        r#"{"agents":{"default":"repo"},"workItems":{"dir":"requests"},"workflows":{"prerequisites":{"ssh":{"use":"deny"}}}}"#,
     )
     .unwrap();
     let env = EnvSnapshot::with_overrides([
@@ -139,12 +139,18 @@ fn project_owned_config_excludes_repo_but_retains_all_policies_and_env_names() {
         ConfigOverrides::default(),
     )
     .unwrap();
-    assert_eq!(layers.repo, ConfigFile::default());
+    assert_eq!(layers.repo.agents, None);
+    assert_eq!(layers.repo.workflows, None);
+    assert_eq!(
+        layers.repo.work_items.as_ref().unwrap().dir.as_deref(),
+        Some("requests")
+    );
     assert!(layers
         .map_names("agents.flags")
         .contains(&"my-agent".to_string()));
     let config = EffectiveConfig::resolve(layers, FlagConfig::default(), env).unwrap();
     assert_eq!(config.agent().as_deref(), Some("project"));
+    assert_eq!(config.work_items_dir(&root), root.join("requests"));
     assert_eq!(config.source_of("agents.default"), Layer::Project);
     assert_eq!(
         config.value().pointer("/agents/flags/my-agent"),
