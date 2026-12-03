@@ -1349,6 +1349,22 @@ fn binding_problems(
 ) -> (Vec<String>, Vec<String>) {
     let mut missing = Vec::new();
     let mut conflicts = Vec::new();
+    // A check outside the pinned inventory never belongs to this sample: a
+    // Linux SBX trace under a Mac-only pin (or any unselected obligation) is
+    // unbound work, so the breakdown cannot be COMPLETE.
+    let unexpected: BTreeSet<&str> = events
+        .iter()
+        .map(|ev| &ev.input.binding)
+        .chain(ivs.iter().map(|i| &i.binding))
+        .filter_map(|b| b.check_id.as_deref())
+        .filter(|id| !e.checks.iter().any(|c| c == id))
+        .collect();
+    for id in unexpected {
+        missing.push(format!(
+            "check {id} is outside the pinned {} inventory",
+            e.selection.kebab()
+        ));
+    }
     let mut require = |what: String, fields: &[(&str, bool)]| {
         let absent = fields
             .iter()
@@ -1474,6 +1490,29 @@ fn required_missing(
         all_ivs.iter().any(|i| i.event == "admission" && i.closed()),
         "admission interval".into(),
     );
+    // A Linux-selected attempt proves its disposable OCI export before pin
+    // (requirement set v3). The interval must have succeeded, name the Linux
+    // obligation and sit inside an admission interval of this attempt. A
+    // reused admission is still timed by the controller under its own span.
+    if e.selection == SbxSelection::LinuxSelected {
+        use crate::manifest::release_policy::SBX_SMOKE_LINUX;
+        let admissions: Vec<&SpanId> = all_ivs
+            .iter()
+            .filter(|i| i.event == "admission" && i.closed())
+            .map(|i| &i.span_id)
+            .collect();
+        need(
+            all_ivs.iter().any(|i| {
+                i.event == "admission.sbx-export"
+                    && i.closed()
+                    && i.ok()
+                    && i.data.get("obligation").and_then(serde_json::Value::as_str)
+                        == Some(SBX_SMOKE_LINUX)
+                    && i.parent.as_ref().is_some_and(|p| admissions.contains(&p))
+            }),
+            format!("admission.sbx-export {SBX_SMOKE_LINUX} inside an admission interval"),
+        );
+    }
     for p in DRIVER_PHASES {
         if !publication && PUBLICATION_PHASES.contains(p) {
             continue;
@@ -1808,7 +1847,22 @@ pub(crate) mod testkit {
         pub invocation: String,
         pub seq: BTreeMap<String, u64>,
         pub context: CohortKey,
+        /// How `opening` records the Linux export admission.
+        pub export: ExportFixture,
         spans: u64,
+    }
+
+    /// The Linux export-admission interval a synthetic trace carries.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum ExportFixture {
+        /// Succeeded, inside the admission interval (the controller shape).
+        Bound,
+        /// Never emitted.
+        Absent,
+        /// Ended with a failure.
+        Failed,
+        /// Succeeded with no admission parent.
+        Unbound,
     }
 
     impl Trace {
@@ -1827,6 +1881,7 @@ pub(crate) mod testkit {
                     requirement_set: REQUIREMENT_SET.into(),
                     environment_id: "env-a".into(),
                 },
+                export: ExportFixture::Bound,
                 spans: 0,
             }
         }
@@ -1990,13 +2045,51 @@ pub(crate) mod testkit {
         tr.push(5, b);
         tr.instant(5, "admission", "sample.context", Binding::default());
         tr.instant(9, "admission", "attempt.opened", Binding::default());
-        tr.pass(10, 20, "admission", "admission", Binding::default());
+        let admission = tr.pass(10, 20, "admission", "admission", Binding::default());
+        if inv.selection == SbxSelection::LinuxSelected {
+            match tr.export {
+                ExportFixture::Bound => {
+                    export_admission(tr, Some(&admission), 12, 18, Outcome::Succeeded)
+                }
+                ExportFixture::Failed => {
+                    export_admission(tr, Some(&admission), 12, 18, Outcome::Failed)
+                }
+                ExportFixture::Unbound => export_admission(tr, None, 12, 18, Outcome::Succeeded),
+                ExportFixture::Absent => {}
+            }
+        }
         tr.push(
             21,
             EventInput::instant("pin", "attempt.pinned").datum("inventory", json!(inv)),
         );
         tr.pass(21, 22, "pin", "phase", Binding::default());
         tr.pass(22, 23, "push", "phase", Binding::default());
+    }
+
+    /// The Linux disposable export, timed under `admission` as the
+    /// controller emits it (`runtime_smoke::admit`).
+    pub fn export_admission(
+        tr: &mut Trace,
+        admission: Option<&SpanId>,
+        a: i64,
+        b: i64,
+        outcome: Outcome,
+    ) {
+        use crate::manifest::release_policy::SBX_SMOKE_LINUX;
+        tr.spans += 1;
+        let span = format!("{}-s{}-export", tr.invocation, tr.spans);
+        let mut begin =
+            EventInput::interval("admission", "admission.sbx-export", Binding::default())
+                .datum("obligation", SBX_SMOKE_LINUX)
+                .datum("destination", "build@kvm1");
+        begin.span_id = Some(span);
+        begin.parent_span_id = admission.cloned();
+        tr.push(a, begin.clone());
+        let mut end = begin;
+        end.edge = Edge::End;
+        end.outcome = Some(outcome);
+        end.data = Data::new();
+        tr.push(b, end);
     }
 
     pub fn close_invocation(tr: &mut Trace, at: i64, outcome: Outcome) {
@@ -2024,8 +2117,18 @@ pub(crate) mod testkit {
 
     /// Like `verified`, with every Linux-host check started `linux_delay` s later.
     pub fn verified_with(selection: SbxSelection, linux_delay: i64) -> Trace {
+        verified_full(selection, linux_delay, ExportFixture::Bound)
+    }
+
+    /// Like `verified_with`, with the given Linux export admission.
+    pub fn verified_full(
+        selection: SbxSelection,
+        linux_delay: i64,
+        export: ExportFixture,
+    ) -> Trace {
         let inv = inventory(selection);
         let mut tr = Trace::new(selection, Condition::Cold);
+        tr.export = export;
         opening(&mut tr, &inv);
         tr.pass(23, 30, "dispatch", "phase", Binding::default());
         let ci = Binding {
@@ -2496,15 +2599,93 @@ mod tests {
 
     #[test]
     fn a_fully_instrumented_verified_release_is_complete_and_eligible() {
-        // Mac-only SBX release (WI 0165): add `SbxSelection::LinuxSelected` back when the
-        // manifest declares `sbx.linux-x64` again.
-        {
-            let sel = SbxSelection::MacOnly;
+        for sel in [SbxSelection::MacOnly, SbxSelection::LinuxSelected] {
             let s = one(&verified(sel).ledger());
             assert_eq!(s.outcome, SampleOutcome::Verified);
-            assert_eq!(s.breakdown, Verdict::Complete, "{:#?}", s.reasons);
-            assert!(s.endpoint_valid && s.percentile_eligible);
+            assert_eq!(s.breakdown, Verdict::Complete, "{sel:?} {:#?}", s.reasons);
+            assert!(s.endpoint_valid && s.percentile_eligible, "{sel:?}");
+            assert_eq!(s.cohort.selection, sel);
         }
+    }
+
+    /// A Linux-selected sample is complete only with a successful export
+    /// admission bound inside an admission interval. Missing, failed or
+    /// unbound export timing makes the breakdown incomplete; it never changes
+    /// release validity. A Mac-only sample never needs it.
+    #[test]
+    fn a_linux_selected_sample_needs_its_bound_export_admission() {
+        for export in [
+            ExportFixture::Absent,
+            ExportFixture::Failed,
+            ExportFixture::Unbound,
+        ] {
+            let s = one(&verified_full(SbxSelection::LinuxSelected, 0, export).ledger());
+            assert_eq!(s.outcome, SampleOutcome::Verified, "{export:?}");
+            assert!(s.endpoint_valid, "{export:?}");
+            assert_ne!(s.breakdown, Verdict::Complete, "{export:?}");
+            assert!(!s.percentile_eligible, "{export:?}");
+            assert!(
+                s.reasons
+                    .iter()
+                    .any(|r| r.code == reason::REQUIRED_EVENT_MISSING
+                        && r.message.contains("admission.sbx-export")),
+                "{export:?} {:#?}",
+                s.reasons
+            );
+        }
+        let mac = one(&verified_full(SbxSelection::MacOnly, 0, ExportFixture::Absent).ledger());
+        assert_eq!(mac.breakdown, Verdict::Complete, "{:#?}", mac.reasons);
+    }
+
+    #[test]
+    fn mac_only_and_linux_selected_samples_are_never_pooled() {
+        let mac = one(&verified(SbxSelection::MacOnly).ledger());
+        let linux = one(&verified(SbxSelection::LinuxSelected).ledger());
+        assert_ne!(
+            mac.cohort, linux.cohort,
+            "the selection is in the cohort key"
+        );
+        // The pinned inventories differ by exactly the Linux SBX obligation
+        // and its Docker dependency.
+        let m = inventory(SbxSelection::MacOnly);
+        let l = inventory(SbxSelection::LinuxSelected);
+        assert_eq!((m.checks.len(), l.checks.len()), (5, 6));
+        assert!(!m.checks.iter().any(|c| c == "sbx.linux-x64"));
+        assert!(
+            m.check_dependencies.is_empty(),
+            "{:?}",
+            m.check_dependencies
+        );
+        assert_eq!(
+            l.check_dependencies.get("sbx.linux-x64"),
+            Some(&vec!["native.linux-x64-docker".to_string()])
+        );
+        assert_eq!(l.check_hosts["sbx.linux-x64"], "ssh");
+        assert_eq!(l.check_assets["sbx.linux-x64"], "awman-linux-amd64");
+    }
+
+    #[test]
+    fn a_historical_requirement_set_is_never_relabelled_as_current() {
+        // A ledger pinned under an older requirement set keeps its identity:
+        // its inventory is not trusted as current-policy and it never shares a
+        // cohort with a current sample of the same selection.
+        let current = one(&verified(SbxSelection::LinuxSelected).ledger());
+        let mut tr = verified(SbxSelection::LinuxSelected);
+        for e in &mut tr.events {
+            e.context.requirement_set = "release-current-v1".into();
+            if e.name() == "attempt.pinned" {
+                let mut inv = inventory(SbxSelection::LinuxSelected);
+                inv.requirement_set = "release-current-v1".into();
+                e.input
+                    .data
+                    .insert("inventory".into(), serde_json::to_value(inv).unwrap());
+            }
+        }
+        let legacy = one(&tr.ledger());
+        assert_eq!(legacy.cohort.requirement_set, "release-current-v1");
+        assert_ne!(legacy.cohort, current.cohort);
+        assert_ne!(legacy.breakdown, Verdict::Complete, "{:#?}", legacy.reasons);
+        assert!(!legacy.percentile_eligible);
     }
 
     #[test]

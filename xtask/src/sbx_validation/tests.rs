@@ -1,5 +1,77 @@
 use super::*;
 use awman_test_support::{TestCase, TestSandbox};
+use std::time::Duration;
+
+#[cfg(target_os = "linux")]
+fn install_linux_ssh_fixture(s: &mut TestSandbox, transport_interrupted: bool) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+
+    let state = s.work().join("fake-ssh-state");
+    fs::create_dir_all(&state).unwrap();
+    fs::write(state.join("calls"), b"").unwrap();
+    fs::write(state.join("consume-stdin"), b"").unwrap();
+    let sbx = s.bin().join("sbx");
+    fs::write(
+        &sbx,
+        format!(
+            r#"#!/bin/sh
+if test "$1" = --version; then printf 'sbx version 0.54.1\n'; exit 0; fi
+test "$1" = --no-input && shift
+phase=$1
+shift
+printf '%s\n' "$phase" >> '{}'
+case "$phase" in
+  ls) test ! -f '{1}'/consume-stdin || cat >/dev/null; printf '[]\n' ;;
+  create) test ! -f '{1}'/fail-create || exit 1 ;;
+  inspect) printf '{{}}\n' ;;
+  exec|run) cp .host-probe .guest-probe ;;
+esac
+"#,
+            state.join("calls").display(),
+            state.display(),
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&sbx, fs::Permissions::from_mode(0o755)).unwrap();
+    s.register_exe("sbx", &sbx);
+
+    let ssh = s.bin().join("ssh");
+    fs::write(
+        &ssh,
+        format!(
+            r#"#!/bin/bash
+set -o pipefail
+D='{}'
+while test "$#" -gt 0; do
+    case "$1" in -T) shift ;; -o) shift 2 ;; *) break ;; esac
+done
+shift
+PATH='{}':$PATH
+TMPDIR='{}'
+export PATH TMPDIR
+export AWMAN_SBX_FAKE_CALLS="$D/calls"
+remote=$*
+test ! -f "$D/hang-ssh" || exec sleep 5
+tee "$D/received.sh" | sh -c "$remote"
+code=$?
+{}
+exit "$code"
+"#,
+            state.display(),
+            s.bin().display(),
+            s.tmp().display(),
+            if transport_interrupted {
+                "exit 255"
+            } else {
+                ":"
+            },
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&ssh, fs::Permissions::from_mode(0o755)).unwrap();
+    s.register_exe("ssh", &ssh);
+    ssh
+}
 
 fn response(step: &str, workspace: &Path) -> Vec<u8> {
     match step {
@@ -253,5 +325,133 @@ fn retained_report_rejects_missing_failed_or_modified_evidence() {
     fs::remove_file(s.work().join("run.stdout")).unwrap();
     proof.files = files(&s.work()).unwrap();
     assert!(proof.verify(&s.work()).is_err());
+    s.finish();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn diagnostic_ssh_child_cannot_consume_script_and_cleanup_is_recorded() {
+    let mut s = TestSandbox::for_test(TestCase::component(
+        "sbx_validation::tests::diagnostic_ssh_child_cannot_consume_script_and_cleanup_is_recorded",
+    ));
+    let ssh = install_linux_ssh_fixture(&mut s, false);
+    let out = s.work().join("linux-run");
+    linux::run_with_ssh(
+        &out,
+        "user@host",
+        "awman-validate-test",
+        "abc123",
+        &ssh,
+        Duration::from_secs(10),
+    )
+    .unwrap();
+
+    let received = fs::read(s.work().join("fake-ssh-state/received.sh")).unwrap();
+    assert_eq!(
+        received,
+        linux::SCRIPT.as_bytes(),
+        "SSH must receive the full script"
+    );
+    let receipt: serde_json::Value =
+        serde_json::from_slice(&fs::read(out.join("receipt.json")).unwrap()).unwrap();
+    assert_eq!(receipt["exit"], 0);
+    assert_eq!(receipt["steps"]["cleanup"], 0);
+    assert!(fs::read_to_string(s.work().join("fake-ssh-state/calls"))
+        .unwrap()
+        .ends_with("ls\n"));
+    assert!(fs::read_dir(s.tmp()).unwrap().all(|entry| !entry
+        .unwrap()
+        .file_name()
+        .to_string_lossy()
+        .starts_with("awman-sbx-validation.")));
+    s.finish();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn ssh_transport_interruption_overrides_successful_remote_script_status() {
+    let mut s = TestSandbox::for_test(TestCase::component(
+        "sbx_validation::tests::ssh_transport_interruption_overrides_successful_remote_script_status",
+    ));
+    let ssh = install_linux_ssh_fixture(&mut s, true);
+    let out = s.work().join("linux-run");
+    let error = linux::run_with_ssh(
+        &out,
+        "user@host",
+        "awman-validate-test",
+        "abc123",
+        &ssh,
+        Duration::from_secs(10),
+    )
+    .unwrap_err();
+
+    let stop = error
+        .downcast_ref::<crate::release::error::Stop>()
+        .expect("transport interruption is a typed stop");
+    assert_eq!(stop.code, "linux-host-unreachable");
+    let receipt: serde_json::Value =
+        serde_json::from_slice(&fs::read(out.join("receipt.json")).unwrap()).unwrap();
+    assert_eq!(
+        receipt["exit"], 0,
+        "remote script itself completed successfully"
+    );
+    assert_eq!(fs::read_to_string(out.join("ssh-exit.txt")).unwrap(), "255");
+    s.finish();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn diagnostic_failed_create_still_removes_its_claimed_name() {
+    let mut s = TestSandbox::for_test(TestCase::component(
+        "sbx_validation::tests::diagnostic_failed_create_still_removes_its_claimed_name",
+    ));
+    let ssh = install_linux_ssh_fixture(&mut s, false);
+    fs::write(s.work().join("fake-ssh-state/fail-create"), b"").unwrap();
+    let out = s.work().join("linux-run");
+    linux::run_with_ssh(
+        &out,
+        "user@host",
+        "awman-validate-test",
+        "abc123",
+        &ssh,
+        Duration::from_secs(10),
+    )
+    .unwrap_err();
+    let calls = fs::read_to_string(s.work().join("fake-ssh-state/calls")).unwrap();
+    let phases: Vec<&str> = calls.lines().collect();
+    let create = phases.iter().position(|p| *p == "create").unwrap();
+    assert!(
+        phases[create..].contains(&"rm"),
+        "a create that failed after claiming its absent name must be cleaned: {phases:?}"
+    );
+    s.finish();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn diagnostic_controller_deadline_bounds_a_hung_remote_step() {
+    let mut s = TestSandbox::for_test(TestCase::component(
+        "sbx_validation::tests::diagnostic_controller_deadline_bounds_a_hung_remote_step",
+    ));
+    let ssh = install_linux_ssh_fixture(&mut s, false);
+    let state = s.work().join("fake-ssh-state");
+    fs::write(state.join("hang-ssh"), b"").unwrap();
+    let out = s.work().join("linux-run");
+    let started = std::time::Instant::now();
+    let error = linux::run_with_ssh(
+        &out,
+        "user@host",
+        "awman-validate-test",
+        "abc123",
+        &ssh,
+        Duration::from_millis(1500),
+    )
+    .unwrap_err();
+    assert!(
+        started.elapsed() < Duration::from_secs(4),
+        "{:?}",
+        started.elapsed()
+    );
+    assert!(format!("{error:#}").contains("timed out"), "{error:#}");
     s.finish();
 }

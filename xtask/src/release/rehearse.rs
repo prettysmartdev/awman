@@ -38,6 +38,10 @@ const PLAN: &str = include_str!("../../tests/release_contract/fixtures/release-p
 // Explicit optional-SBX scenarios retain all qualification/cleanup refusals.
 const PLAN_WITH_SBX: &str =
     include_str!("../../tests/release_contract/fixtures/release-plan-with-sbx.json");
+// The preserved pre-restoration one-entry (Mac-only SBX) plan: an attempt
+// pinned to it is never widened to Linux SBX.
+const PLAN_MAC_ONLY_LEGACY: &str =
+    include_str!("../../tests/release_contract/fixtures/release-plan-mac-only-legacy.json");
 
 /// One invocation of `make release` and what it must end with.
 pub struct Call {
@@ -1209,7 +1213,139 @@ pub fn scenarios() -> Vec<Scenario> {
         },
     ];
     scenarios.extend(super::runtime_smoke::rehearsal::scenarios());
+    scenarios.extend(super::runtime_smoke::rehearsal::linux_scenarios());
+    scenarios.extend(recovery_scenarios());
     scenarios
+}
+
+/// How many times a sealed file was committed (`upload <name>` calls).
+fn uploads_of(s: &Store, name: &str) -> usize {
+    s.calls
+        .iter()
+        .filter(|c| *c == &format!("upload {name}"))
+        .count()
+}
+/// The sealed file whose transfer hit the modelled deadline.
+fn timed_out_upload(s: &Store) -> Option<String> {
+    s.calls
+        .iter()
+        .find_map(|c| c.strip_prefix("upload-timeout ").map(str::to_string))
+}
+/// No sealed file appears twice on the release and none is incomplete.
+fn no_duplicate_assets(e: &mut Vec<String>, s: &Store) {
+    for r in s.releases.iter().filter(|r| r.tag == VERSION) {
+        let mut names: Vec<_> = r.assets.iter().map(|a| a.name.as_str()).collect();
+        names.sort();
+        let n = names.len();
+        names.dedup();
+        expect(
+            e,
+            names.len() == n,
+            "a sealed file is duplicated on the release",
+        );
+        expect(
+            e,
+            r.assets.iter().all(|a| a.state == "uploaded"),
+            "an incomplete asset survived on the release",
+        );
+    }
+}
+
+/// WI 0112 section 4 recovery worlds that the original inventory lacked:
+/// bounded transfer timeouts, a lost upload response after a timeout, and a
+/// controller-only repair that reuses exact-commit evidence.
+fn recovery_scenarios() -> Vec<Scenario> {
+    vec![
+        Scenario {
+            name: "upload-transfer-timeout",
+            // The first sealed file's transfer stops at its deadline leaving
+            // an owned incomplete stub; the same command reads back, deletes
+            // only that stub and uploads once more.
+            setup: |s| s.faults.push(fault("upload_asset", 1, "timeout-stub")),
+            calls: vec![call(Some("network")), call(None)],
+            check: |w, s| {
+                let mut e = complete(w, s, 5);
+                expect(
+                    &mut e,
+                    count(s, "upload-timeout ") == 1,
+                    "the transfer deadline was not modelled exactly once",
+                );
+                expect(
+                    &mut e,
+                    count(s, "delete-asset") == 1,
+                    "the owned stub was not replaced exactly once",
+                );
+                let name = timed_out_upload(s).unwrap_or_default();
+                expect(
+                    &mut e,
+                    uploads_of(s, &name) == 1,
+                    &format!(
+                        "{name} was uploaded {} times after the timeout",
+                        uploads_of(s, &name)
+                    ),
+                );
+                expect(&mut e, count(s, "native-run") == 4, "a host check reran");
+                expect(&mut e, count(s, "tag ") == 1, "the tag was touched again");
+                no_duplicate_assets(&mut e, s);
+                e
+            },
+        },
+        Scenario {
+            name: "upload-timeout-then-lost-response",
+            // Timeout with nothing committed, then the retried upload commits
+            // but its response is lost: the third call adopts the committed
+            // bytes by name, size and digest and never uploads them again.
+            setup: |s| {
+                s.faults.push(fault("upload_asset", 1, "timeout"));
+                s.faults
+                    .push(fault("upload_asset", 2, "error-after-commit"));
+            },
+            calls: vec![call(Some("network")), call(Some("network")), call(None)],
+            check: |w, s| {
+                let mut e = complete(w, s, 5);
+                let name = timed_out_upload(s).unwrap_or_default();
+                expect(
+                    &mut e,
+                    uploads_of(s, &name) == 1,
+                    &format!(
+                        "{name} committed {} times (the lost response must be adopted)",
+                        uploads_of(s, &name)
+                    ),
+                );
+                expect(
+                    &mut e,
+                    count(s, "delete-asset") == 0,
+                    "a verified committed asset was deleted",
+                );
+                no_duplicate_assets(&mut e, s);
+                e
+            },
+        },
+        Scenario {
+            name: "controller-repair-reuses-evidence",
+            // The controller's in-process CI verifier loses a dependency after
+            // the hosted run finished. Repairing only the controller resumes
+            // on the same commit and run: nothing is dispatched again and the
+            // CI verdict is recomputed, never carried over from the stop.
+            setup: |s| s.faults.push(fault("verify_ci", 1, "tool-missing")),
+            calls: vec![call(Some("tool-missing")), call(None)],
+            check: |w, s| {
+                let mut e = complete(w, s, 5);
+                expect(
+                    &mut e,
+                    count(s, "verify-ci-failed ") == 1 && count(s, "verify-ci ") >= 1,
+                    "the repaired controller did not re-verify the same CI run",
+                );
+                expect(
+                    &mut e,
+                    count(s, "rerun ") == 0,
+                    "a controller repair reran hosted jobs",
+                );
+                expect(&mut e, count(s, "native-run") == 4, "a host check reran");
+                e
+            },
+        },
+    ]
 }
 
 /// The release workflow's transport steps as the classifier reads them at R.
@@ -1360,6 +1496,8 @@ fn tagged_fingerprint(s: &Store) -> Value {
 pub fn run_one(sc: &Scenario, world: &Path, seed: Option<u64>) -> Outcome {
     let plan: Value = serde_json::from_str(if sc.name.starts_with("sbx-") {
         PLAN_WITH_SBX
+    } else if sc.name == "runtime-sbx-legacy-mac-only-plan-not-widened" {
+        PLAN_MAC_ONLY_LEGACY
     } else {
         PLAN
     })
@@ -1371,6 +1509,9 @@ pub fn run_one(sc: &Scenario, world: &Path, seed: Option<u64>) -> Outcome {
         path: world.to_path_buf(),
     };
     dir.with(|s| {
+        s.source
+            .config
+            .insert("awman.release.linuxHost".into(), LINUX_HOST.into());
         if let Some(seed) = seed {
             sample(s, &mut Rng(seed | 1));
         }
@@ -1404,10 +1545,14 @@ pub fn run_one(sc: &Scenario, world: &Path, seed: Option<u64>) -> Outcome {
             }
         }
         let mut opts = Options {
-            linux_host: Some(LINUX_HOST.into()),
+            linux_host: None,
             // The operator's DECIDED_AT, given once: resumes must keep it from
-            // the journal and ledger rather than restart the timing clock.
-            decided_at: (i == 0).then(|| start - chrono::Duration::minutes(DECISION_LEAD_MINUTES)),
+            // the journal and ledger rather than restart the timing clock. A
+            // refused admission pinned nothing, so the same command (with the
+            // same DECIDED_AT) starts the attempt and the clock still runs
+            // from the original decision.
+            decided_at: (i == 0 || journal(world).is_null())
+                .then(|| start - chrono::Duration::minutes(DECISION_LEAD_MINUTES)),
             ..Default::default()
         };
         (c.opts)(&mut opts);
@@ -1673,7 +1818,7 @@ pub fn want(name: &str) -> Option<timing::Want> {
     Some(match name {
         // Clean paths: COMPLETE critical path over the whole inventory.
         "clean" | "experimental-sbx-does-not-gate-release" | "verify-retry" => Want::complete(5),
-        "runtime-sbx-mac-only-with-explicit-linux-host" => Want::complete(5),
+        "runtime-sbx-linux-selected-with-explicit-linux-host" => Want::complete(6),
         // Duplicate/reused hosted checkpoints and in-process automatic
         // recovery (failed-only CI rerun, transport retry, lost tag
         // response): still one complete invocation.
@@ -1753,6 +1898,41 @@ pub fn want(name: &str) -> Option<timing::Want> {
         "product-ci" | "tag-elsewhere" => w("failed", "complete", Stopped),
         // A second controller is refused before it holds any state.
         "second-owner" => w(timing::REFUSED, "incomplete", NONE),
+        // ── Linux SBX release obligation (restored selection, WI 0112) ──
+        // Saved-only host: the Mac-only five-check inventory, uninterrupted.
+        "runtime-sbx-mac-only-with-saved-linux-host" => Want::complete(5),
+        // A refused admission is its own blocked lineage; the same command
+        // (same DECIDED_AT) then starts the attempt on the original clock.
+        "runtime-sbx-linux-export-blocked" | "runtime-sbx-legacy-mac-only-plan-not-widened" => {
+            Want::complete(5)
+        }
+        "runtime-sbx-linux-preflight-blocked" => w("blocked", "incomplete", NONE),
+        // A blocked Linux check is retained and the resumed check's trace
+        // replaces it: the stopped invocation keeps the breakdown incomplete.
+        "runtime-sbx-linux-blocked" => w("verified", "incomplete", Stopped),
+        // FAILED Linux readiness, deadline and cleanup persist across resumes.
+        "runtime-sbx-failed-task" | "runtime-sbx-timeout" | "runtime-sbx-cleanup-failure" => {
+            w("failed", "incomplete", Stopped)
+        }
+        "runtime-sbx-missing-step" => w("failed", "incomplete", NONE),
+        // Killed (at the Linux check or the seal), then resumed or refused.
+        "runtime-sbx-interrupted"
+        | "runtime-sbx-selection-substitution"
+        | "runtime-sbx-selection-drop-unfinished"
+        | "runtime-sbx-selection-omit-complete"
+        | "runtime-sbx-selection-add" => w("verified", "incomplete", Killed),
+        "runtime-sbx-tampered" => w("failed", "incomplete", Killed),
+        "runtime-sbx-supersede-interrupted" => w("verified", "incomplete", Superseded),
+        // ── WI 0112 section 4 recovery worlds ──
+        // Transfer timeout (owned stub) and a lost response after a timeout:
+        // every invocation ends normally, so the breakdown stays complete and
+        // recovery covers the operator pauses.
+        "upload-transfer-timeout" | "upload-timeout-then-lost-response" => Want {
+            resume: Stopped,
+            ..Want::complete(5)
+        },
+        // A controller-only repair resumes on the same exact-commit evidence.
+        "controller-repair-reuses-evidence" => w("verified", "complete", Stopped),
         _ => return None,
     })
 }

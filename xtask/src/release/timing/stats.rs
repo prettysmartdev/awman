@@ -63,6 +63,10 @@ pub struct SampleReport {
     pub bindings: Vec<Binding>,
     pub recovery: bool,
     pub unresolved_failure: bool,
+    /// Stop codes of the lineage in time order (`code@outcome`), so a
+    /// failed, blocked or interrupted release names its blocker.
+    #[serde(default)]
+    pub stops: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -115,6 +119,16 @@ pub mod field {
     pub const TIME_TO_STOP: &str = "time_to_stop_ms";
     pub const LONGEST_HOSTED_CHAIN: &str = "longest_hosted_chain_ms";
     pub const NATIVE_TAIL: &str = "native_tail_ms";
+    /// Wall time (union, never a sum) of each release phase group; groups
+    /// overlap one another, so they are never added together.
+    pub const HOSTED: &str = "hosted_ms";
+    pub const HOST_CHECKS: &str = "host_checks_ms";
+    pub const SEAL: &str = "seal_ms";
+    pub const PUBLICATION: &str = "publication_ms";
+    /// The disposable Linux SBX export exercise inside admission (v3).
+    pub const ADMISSION_SBX_EXPORT: &str = "admission_sbx_export_ms";
+    /// Prefix of one real-host check's wall time (`check:<id>`).
+    pub const CHECK_PREFIX: &str = "check:";
 }
 
 /// Nearest rank `x[ceil(p*N/100)-1]` of a sorted copy; `None` for empty
@@ -418,6 +432,47 @@ pub fn sample_report(sample: &ValidatedSample) -> SampleReport {
         .filter_map(|i| i.finish)
         .max();
     durations.insert(field::NATIVE_TAIL.into(), between(last_release, last_check));
+    // Phase groups for the operator's release report: the wall-clock union
+    // of each group's closed intervals in the lineage, clipped at the
+    // finish. A group with no closed interval is unavailable, never zero.
+    let group = |keep: &dyn Fn(&Interval) -> bool| {
+        let spans: Vec<_> = s
+            .intervals
+            .iter()
+            .filter(|i| i.closed() && keep(i))
+            .filter_map(|i| Some((i.start?, i.finish?)))
+            .collect();
+        if spans.is_empty() {
+            unknown()
+        } else {
+            DurationValue::exact(union_ms(spans, finish), m)
+        }
+    };
+    durations.insert(
+        field::HOSTED.into(),
+        group(&|i| i.event.starts_with("hosted.") || i.event.starts_with("artifact.")),
+    );
+    durations.insert(field::HOST_CHECKS.into(), group(&|i| i.event == "check"));
+    durations.insert(
+        field::SEAL.into(),
+        group(&|i| i.event == "phase" && i.phase == "seal"),
+    );
+    durations.insert(
+        field::PUBLICATION.into(),
+        group(&|i| {
+            i.event == "phase" && matches!(i.phase.as_str(), "land" | "tag" | "publish" | "verify")
+        }),
+    );
+    durations.insert(
+        field::ADMISSION_SBX_EXPORT.into(),
+        group(&|i| i.event == "admission.sbx-export"),
+    );
+    for check in s.expected.iter().flat_map(|e| e.checks.iter()) {
+        durations.insert(
+            format!("{}{check}", field::CHECK_PREFIX),
+            group(&|i| i.event == "check" && i.binding.check_id.as_deref() == Some(check)),
+        );
+    }
 
     // Components (off-path work is shown, labelled; never summed into wall time).
     let mut components: BTreeMap<String, Vec<CriticalSegment>> = BTreeMap::new();
@@ -639,6 +694,16 @@ pub fn sample_report(sample: &ValidatedSample) -> SampleReport {
         bindings,
         recovery,
         unresolved_failure,
+        stops: stops
+            .iter()
+            .map(|x| {
+                format!(
+                    "{}@{}",
+                    x.code.as_deref().unwrap_or("stop"),
+                    x.outcome.kebab()
+                )
+            })
+            .collect(),
     }
 }
 
@@ -1219,6 +1284,7 @@ mod tests {
             bindings: vec![],
             recovery: false,
             unresolved_failure: !ok,
+            stops: Vec::new(),
         }
     }
 

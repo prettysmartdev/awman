@@ -89,6 +89,43 @@ After implementing a work item:
    - Implementation details, decisions, and technical notes belong in the work item spec or code comments, never in published docs
 2. Follow the patterns, conventions, and architecture established in the `aspec/` spec
 
+## Release Reliability and Timing
+
+Release reliability and timing are ongoing concerns, not a closed work item. The
+goals are every release under 60 minutes from the release decision to verified
+publication, a normal path of at most 45 minutes and a p95 of at most 50
+minutes. Follow the [release runbook](aspec/devops/release.md) and the ledger and
+cohort rules in
+[release-measurements.md](aspec/devops/release-measurements.md). Take
+`DECIDED_AT` before preparing the version, notes or documentation and pass the
+same value to every invocation.
+
+An agent performing a release **must give the user a timing report after it**,
+also when it fails, blocks or is interrupted. Build it from the retained ledger
+with `make release-timings` (over the whole state root, so superseded attempts
+are included; add `JSON=1` for per-job detail) and
+`make release-status VERSION=vX.Y.Z`. Copy the ledger before any
+`release-abandon`, which deletes it. Report:
+
+- version, source commit, generation and outcome;
+- the selected SBX hosts;
+- decision-to-verified-publication duration, only when both `DECIDED_AT` and the
+  verification receipt exist; admission duration separately;
+- preparation, hosted queue, build, download and CI, host checks (each one,
+  including Linux SBX and its export admission when selected), seal/upload,
+  confirmation, and publish/anonymous verification;
+- the observed critical path, retries, recovery and pauses;
+- each target missed and the next concrete improvement;
+- where the ledger and evidence are retained.
+
+Use the timing report's own values and never add overlapping phases together.
+Label each figure measured, source-observed, estimated or unavailable. For an
+unsuccessful or interrupted attempt give the elapsed time to the stop, the
+blocker and the recovery action, and no verified finish. Give a cohort's sample
+count and p50/p95 only when it qualifies; below the threshold say `UNMEASURED`.
+Never pool selections or cohorts, and never present `REHEARSE=1` or fault-world
+timing as publication timing.
+
 ## Developer Skills
 
 Repository development skills live in `.agents/skills/<name>/SKILL.md`. Read

@@ -3,20 +3,28 @@
 A release is one command run from the Apple Silicon release Mac:
 
 ```sh
-make release
+make release                        # SBX smoke on this Mac
+make release LINUX_HOST=user@host   # also the SBX smoke on that Linux host
 ```
 
 It starts the hosted CI gate and the four asset builds together, runs the
 required checks on exact attested bytes on this Mac and a Linux host (four
-native checks and the Mac SBX smoke),
+native checks, the Mac SBX smoke and, when `LINUX_HOST` is given explicitly, the
+Linux SBX smoke: five or six real-host checks; see
+[SBX host selection](#sbx-host-selection)),
 seals one draft release, asks once for confirmation, then lands the release
 commit on `main`, tags it, publishes the draft and verifies the public bytes
-anonymously. After any stop, the recovery is the same command again:
-completed work is kept and only unfinished work is repeated.
+anonymously. After any stop, the recovery is the same command again, with the
+same `LINUX_HOST` and `DECIDED_AT` if the attempt was started with them (the
+recovery line of the output names anything else it needs): completed work is
+kept and only unfinished work is repeated.
 
-The target is publication in under one hour from the command, with no
-runner registration, no organization setup and no manual merge. The target is
-an engineering allocation, not a measured guarantee. Measured timings, how they
+The target is verified publication in under one hour from the release decision
+(`DECIDED_AT`, taken before version, notes and documentation preparation), with
+no runner registration, no organization setup and no manual merge. Without
+`DECIDED_AT` only the interval from admission is known, and that interval cannot
+qualify the decision-to-publication target. The target is an engineering
+allocation and an ongoing goal, not a measured guarantee. Measured timings, how they
 were taken and what remains unmeasured are recorded in
 [release-measurements.md](release-measurements.md).
 
@@ -33,9 +41,11 @@ were taken and what remains unmeasured are recorded in
 - Every check on real hosts is required and has no waiver flag: the signed
   offline boot plus persisted-state upgrade of the macOS asset, the Apple
   Containers smoke on the Mac, the offline KVM boot and the Docker smoke of the
-  Linux amd64 asset on the Linux host, and the Mac SBX smoke. A missing,
-  blocked, short, timed-out, stale, unbound or failed result prevents sealing.
-  A blocked check never falls back to another runtime or another host.
+  Linux amd64 asset on the Linux host, the Mac SBX smoke and, once selected by
+  an explicit `LINUX_HOST`, the Linux SBX smoke. A missing, blocked, short,
+  timed-out, stale, unbound or failed result prevents sealing. A blocked check
+  never falls back to another runtime or another host, and a selected check is
+  never dropped by a later invocation.
 - Publication evidence is **sealed** before confirmation: `SHA256SUMS`,
   `release-evidence.json` and `seal.json` freeze every asset digest, the CI run,
   the native results, the commit, tree and plan. The confirmation, the tag
@@ -50,7 +60,7 @@ were taken and what remains unmeasured are recorded in
 - Nothing runs an agent on a host. The boot, Apple Containers and Docker checks
   run a synthetic agent only inside a guest or container started by the exact
   asset; every host mount lies in the check's private state and no parent of the
-  private test repository is mounted. The Mac SBX smoke runs a shell in a disposable
+  private test repository is mounted. The SBX smoke runs a shell in a disposable
   sandbox and a preparation-only `awman ready`; it runs no agent or provider
   task. No GitHub token or provider key is sent to the Linux host. No
   self-hosted runner executes repository workflows.
@@ -102,10 +112,12 @@ exercised by the check itself.
 
 SBX is enabled in shipping builds on Apple silicon macOS and Linux x86_64
 after the accepted native developer smoke. `make release` runs the
-[release SBX smoke](#what-each-smoke-proves) on the selected hosts.
-`make validate-sbx` remains the separate current-session developer diagnostic
-(add `LINUX_HOST=user@host` to include Linux); its report is not release
-evidence.
+[release SBX smoke](#what-each-smoke-proves) on the
+[selected hosts](#sbx-host-selection): always this Mac, and the Linux host when
+`LINUX_HOST` is given explicitly. `make validate-sbx` remains the separate
+current-session developer diagnostic (add `LINUX_HOST=user@host` to include
+Linux). It proves the shell lifecycle only; its report is not release evidence
+and cannot satisfy the release's exact-asset readiness.
 
 The deeper `artifact-sbx-smoke` provider suite and its native kit declaration
 remain registered as opt-in diagnostics, outside the release plan and hosted
@@ -129,11 +141,37 @@ dedicated identity or credential provisioning.
 
 `LINUX_HOST` is stored in `git config --local awman.release.linuxHost` after
 the first successful preflight; later runs may omit it for the KVM and Docker
-checks. Passing `LINUX_HOST` never selects a Linux SBX check.
+checks. The saved value never selects the Linux SBX smoke; only an explicit
+`LINUX_HOST` on the invocation that starts an attempt does.
+
+**Linux host, additionally, when the Linux SBX smoke is selected**
+
+- `sbx` **0.54.0 or newer** on the SSH account's noninteractive `PATH`, signed
+  in with `sbx login` as that account (`sbx --no-input ls --json` succeeds over
+  SSH). The release uses this existing login: no provider key, separate
+  identity, checkout or Rust toolchain is needed on the host.
+- **Git 2.32 or newer** (older versions ignore the settings that isolate the
+  private readiness repository), and `uname`, `setsid`, `timeout`, `sha256sum`,
+  `base64`, `awk`, `sed`, `cat`, `cmp`, `tr`, `grep`, `head`, `wc`, `date`,
+  `env`, `mktemp`, `mkdir`, `rm`, `chmod`, `ln`, `sleep` and `readlink` on that
+  `PATH`.
+- A Docker Engine with Buildx whose **running** builder for that account can
+  **export an OCI image**. A Buildx `docker`-driver builder on an engine without
+  the containerd image store cannot; the release reports this before anything is
+  dispatched (`sbx-oci-export-unsupported`, see
+  [Repairing a blocked check](#repairing-a-blocked-check)). Either an
+  OCI-capable builder (for example a `docker-container` driver builder the
+  operator creates and selects for that account) or Docker Engine's containerd
+  image store satisfies it. Which change to make is the operator's decision;
+  the release creates no builder and does not start a stopped one.
+- The release never changes the account's Docker context, default builder or
+  `~/.docker` configuration, and prunes nothing. Docker is still not needed on
+  the Mac.
 
 Run the release with no Git routing variables (`GIT_DIR`, `GIT_WORK_TREE` and
-the like) set on the Mac or in the Linux SSH account's environment: the SBX
-readiness repository setup does not clear them.
+the like) set on the Mac. On the Linux host the SBX payload unsets every `GIT_*`
+variable and uses no global or system Git configuration, so the SSH account's
+environment cannot route its private readiness repository elsewhere.
 
 ### Doctor probes
 
@@ -144,6 +182,40 @@ readiness repository setup does not clear them.
 | Linux boot host | architecture, `/dev/kvm`, tools, seccomp, free disk | SSH connect 8 s | `linux-host-unreachable`, `linux-host-prerequisite` |
 | Linux Docker | architecture, tools, free disk, `docker version` reaching a server | 20 s | `docker-daemon-unavailable`, or the Linux host codes |
 | Mac SBX | CLI fingerprint, `sbx --version` at least 0.54.0, `sbx --no-input ls --json` | 20 s per command | `sbx-smoke-blocked`, with the reason code in the message |
+| Linux SBX (only with an explicit `LINUX_HOST`) | architecture, required tools, CLI fingerprint and version, `sbx --no-input ls --json`, Docker server and Buildx, the builder's name and driver and the engine's image store | SSH connect 8 s, 20 s per command | the Linux host codes, or `sbx-smoke-blocked` with the reason code in the message |
+
+A host taken only from `awman.release.linuxHost` gets the Linux boot and Docker
+probes and no SBX probe. Every probe is read-only. One failing boundary is
+reported, the first in this order: reachability, operating system and
+architecture, tools, `sbx` presence, version, login, Docker and Buildx, export
+capability.
+
+Read-only facts cannot always prove that a builder exports OCI images. When
+Linux SBX is selected, `make release` (never `release-doctor`) therefore runs
+one **export exercise** on the Linux host after the probes and before the
+attempt is pinned, pushed or dispatched: it records its ownership, creates a
+private directory `awman-sbx-release-<random>` under `/tmp`, exports a
+`FROM scratch` image with the SSH account's existing builder (120 s bound,
+nothing pulled from a registry, no image tagged in the engine), compares the
+account's Docker context, current builder and `~/.docker` configuration before
+and after, removes what it created and verifies its absence (60 s bound).
+Removal does not reach the builder's own history and build cache: the exercise
+leaves an entry there, and the release prunes nothing.
+
+The exercise proves only that this builder's Buildx can export an OCI image. It
+does not show which process or builder `sbx` itself uses during readiness, which
+has not been observed on a real host.
+
+The result is kept in the private state under `sbx-admission/`, and a completed
+one is reused while the host, `sbx` identity and builder are unchanged. An
+export failure stops with `sbx-smoke-blocked` and the missing prerequisite
+before any hosted work starts. An SSH timeout or loss is BLOCKED
+`linux-host-unreachable`; the ownership record is kept and reconciled before the
+exercise is tried again, and there is no automatic retry. Docker state that
+cannot be read before the export is BLOCKED `linux-host-prerequisite`. A changed
+global Docker setting, state that cannot be read back afterwards, and cleanup
+that cannot be verified are terminal. `release-doctor` says when export
+capability is not proven by its probes.
 
 **Release prep**
 
@@ -161,13 +233,19 @@ placeholder) are committed, by the `release-prep` skill, on a clean `main` or
 | `native.linux-x64` | Linux host | `awman-linux-amd64` | native kit: offline KVM boot | always |
 | `native.linux-x64-docker` | Linux host | `awman-linux-amd64` | native kit, suite `artifact-docker-smoke` | always |
 | `sbx.macos-arm64` | release Mac | `awman-macos-arm64` | release-owned SBX smoke | always |
+| `sbx.linux-x64` | Linux host | `awman-linux-amd64` | release-owned SBX smoke over SSH | when `LINUX_HOST` was explicit as the attempt was pinned |
 
 All of them are in addition to the hosted `release` gate and the hosted
 exact-byte smoke of all four assets. The declarations live in `ci/gates.toml`
-(`[release.native.*]` and `[release.sbx_smoke.*]`); the manifest policy rejects
-any other host, asset, selection or step list for these checks. Linux SBX
-coverage remains available through `make validate-sbx LINUX_HOST=user@host`
-and does not block publication.
+(`[release.native.*]` and `[release.sbx_smoke.*]`, the Mac entry with
+`selection = "always"` and the Linux entry with
+`selection = "explicit-linux-host"`); the manifest policy rejects any other
+host, asset, selection or step list for these checks. The release plan lists
+both SBX declarations for every attempt; the attempt's frozen selection decides
+whether the Linux one is required. Once selected it is required like every
+other check: there is no waiver and it contributes to the seal and to the
+release timing. `make validate-sbx LINUX_HOST=user@host` stays an optional
+shell-lifecycle diagnostic and is not a substitute.
 
 ### What each smoke proves
 
@@ -215,26 +293,63 @@ No Windows or Linux arm64 SBX support follows from it. The provider suite
 `artifact-sbx-smoke` (`native.macos-arm64-sbx`) is a different, optional
 diagnostic.
 
-### Linux host selection
+### SBX host selection
 
-`LINUX_HOST` selects the required Linux KVM and Docker host. It never adds a
-Linux SBX check; the release always runs SBX on the Mac only. The Linux SSH
-destination is frozen at admission. A resume with a different saved or
-explicit destination stops
-with `linux-host-changed`, including when a Docker result has already passed.
-Restore the frozen destination to continue, or use `SUPERSEDE=1` before sealing
-to start a new attempt on another host.
+The Linux host for the KVM and Docker checks is the explicit `LINUX_HOST` if
+one is given, otherwise the saved `awman.release.linuxHost`. Both select those
+two checks identically. The SBX selection is decided separately, once, when an
+attempt is admitted:
+
+| At admission | KVM and Docker run on | SBX smoke runs on |
+|---|---|---|
+| explicit `LINUX_HOST=h`: the Make variable, an exported environment variable, or `--linux-host h` (nonempty) | `h` | this Mac and `h` |
+| no explicit value, saved `awman.release.linuxHost = h` | `h` | this Mac only |
+
+The selection and the destination are frozen in the journal, in the remote
+claim and in the evidence (each SBX binding, and `sbx_selection`, `linux_host`
+and the gate lines of the sealed `release-evidence.json`). No later invocation
+adds, drops or moves a required check:
+
+| Frozen selection | Resume input | Behaviour |
+|---|---|---|
+| Mac only | no explicit `LINUX_HOST` | Continues with Mac SBX and the frozen KVM/Docker host. |
+| Mac only | explicit `LINUX_HOST` | Stops with `sbx-selection-changed`: the selection is not expanded. Omit `LINUX_HOST`, or use `SUPERSEDE=1` before sealing. |
+| Mac and Linux `h` | the same explicit `h` | Continues; only verified evidence is reused. |
+| Mac and Linux `h` | no explicit `LINUX_HOST`, Linux SBX not passed | Stops with `sbx-selection-changed` and the exact command, `make release VERSION=vX.Y.Z LINUX_HOST=h`. |
+| Mac and Linux `h` | no explicit `LINUX_HOST`, Linux SBX passed | Continues. The Linux check stays required: its raw evidence is re-verified and its `sbx` identity re-read on `h`. Omission is not deselection. |
+| either | a different KVM/Docker or SBX destination | Stops: `sbx-selection-changed` for a different explicit SBX host, `linux-host-changed` for a different KVM/Docker destination, including when results have already passed. Restore the destination, or use `SUPERSEDE=1` before sealing. |
+
+`sbx-selection-changed` is reported before `linux-host-changed`, and its
+recovery line names the exact command for this attempt. `SUPERSEDE=1` is the
+only way to change the selection: it reconciles what the unsealed attempt owns
+(on its frozen hosts), archives it and admits a new attempt whose selection
+comes from that invocation's explicit input. A sealed or tagged attempt cannot
+be superseded and its selection cannot change.
+
+An attempt keeps the plan it pinned. Upgrading the controller never widens a
+Mac-only attempt. An attempt pinned with a Linux SBX selection by earlier
+tooling resumes under these rules; its passed Linux evidence is reused only if
+the pinned plan, the current acceptance rules, source, asset, CLI identity, age
+and raw files all verify, otherwise it needs `SUPERSEDE=1`. A plan that does
+not declare `sbx.linux-x64` cannot be combined with an explicit `LINUX_HOST` on
+a new attempt (`manifest-stale`).
 
 ### Scheduling and deadlines
 
 Each check starts once its asset (and, for a native check, its kit) is
 verified, while hosted work continues. The controller runs at most two of these
-checks at once per host. Different hosts run in parallel.
+checks at once per host, SBX smokes included. Different hosts run in parallel.
+The Linux SBX smoke additionally waits until the Docker smoke on that host has
+finished, so on the Linux host the KVM boot and the Docker smoke run first and
+the SBX smoke takes the slot Docker frees.
 
 | Check | Deadlines |
 |---|---|
 | Apple and Docker smoke | test suite 420 s, kit run 480 s, controller 780 s; kit service commands 20 s each; owned-object cleanup 120 s |
 | Mac SBX smoke | whole check 1080 s; `create` 300 s and other lifecycle steps 60 s; readiness 420 s; lifecycle as a whole 600 s |
+| Linux SBX smoke | whole check 1080 s; `create` 300 s and other lifecycle steps 60 s; readiness 420 s; asset upload 300 s; stage and listing 60 s |
+| Linux export exercise (before dispatch) | export 120 s; cleanup 60 s |
+| Release asset upload and readback download (not a check) | 900 s per file; other GitHub API calls 120 s |
 
 An Apple or Docker run that exceeds its deadline after the service was admitted
 is FAILED. An SBX readiness or whole-check deadline, or a lifecycle step
@@ -242,7 +357,17 @@ deadline from `create` on, is FAILED. A preflight probe, or an SSH stage or
 upload that cannot reach the host, is BLOCKED, as is a lost SSH connection.
 Cleanup steps keep their own deadline after the overall deadline or an
 interrupt. Commands the controller and kit bound are killed with their process
-groups.
+groups. The SBX check's budget is measured to the end of the check, not of the
+cleanup audit that follows; stopping and removing a Linux check's remote objects
+is bounded at 305 s.
+
+When SSH loses the Linux check's response after the remote worker was
+dispatched, any receipt that did arrive is read first, and a product failure
+recorded there stays FAILED. Otherwise the controller reconciles independently:
+only if it proves the worker stopped and the claimed sandbox names and remote
+directory absent is the check BLOCKED `linux-host-unreachable` and run again by
+the same command. A host that is still unreachable stays BLOCKED with the
+ownership record kept. Cleanup that cannot be verified is FAILED.
 
 For SBX, a prerequisite found before `create` is BLOCKED; a defect from `create`
 on is FAILED, and a cleanup failure takes precedence. A final cleanup listing
@@ -272,13 +397,14 @@ FAILED and retains the intent for reconciliation.
   readiness on the exact asset, an unchanged CLI, verified absence and a
   duration within budget. Anything missing, extra, modified or unbound is
   `sbx-smoke-invalid`.
-- The seal requires a passed record for every native check and the Mac SBX
-  smoke, re-verifies their raw files, applies the evidence age limit to each
-  and re-reads the Mac's `sbx` version and digest.
+- The seal requires a passed record for every native check and for every
+  selected SBX smoke (the Mac, and the Linux host when selected), re-verifies
+  their raw files, applies the evidence age limit to each and re-reads each
+  selected host's `sbx` version and digest.
   `release-evidence.json`, covered by the seal digest, carries the native
   records (with `service`), `sbx_selection`, `sbx_smoke`, `sbx_limits` and one
-  gate line per check; Linux SBX reads `not-selected`. Raw
-  directories stay in private state.
+  gate line per check; Linux SBX reads its outcome when selected and
+  `not-selected` otherwise. Raw directories stay in private state.
 
 ## The command
 
@@ -290,14 +416,17 @@ make release [VERSION=vX.Y.Z] [LINUX_HOST=user@host] [YES=1] \
 
 `DECIDED_AT` records the release decision, taken before version, notes and
 documentation preparation, for example `DECIDED_AT=2026-12-01T09:00:00Z`. The
-one-hour target is measured from it (otherwise from admission). Pass the same
-value on every invocation of the release, including resumes and `SUPERSEDE=1`.
-The value present when the attempt is pinned is kept, so a resume cannot add or
-correct it; superseding with a different value makes the timing sample invalid.
-A release without it works normally but has no decision-to-verification
-measurement.
+one-hour target is measured from it to the first durably recorded
+anonymous-verification receipt, across pauses, recovery and `SUPERSEDE=1`. Pass
+the same value on every invocation of the release, including resumes and
+`SUPERSEDE=1`. The value present when the attempt is pinned is kept, so a resume
+cannot add or correct it; superseding with a different value makes the timing
+sample invalid. A release without it works normally and still reports the
+interval from admission, separately labelled; that interval is not a
+decision-to-verification measurement and cannot qualify the target.
 
-A release that takes longer than 60 minutes still finishes, but the output, the
+A release that takes longer than 60 minutes (from the decision, or from
+admission when no decision was recorded) still finishes, but the output, the
 confirmation summary, `release-status` and `timings.jsonl` mark the performance
 target **MISSED**. That live marker counts whole elapsed minutes above 60; the
 [timing report](#release-timing) counts exactly 60 minutes or more as not under
@@ -305,12 +434,12 @@ an hour.
 
 | Phase | What happens |
 |---|---|
-| preflight | Admit the checkout (branch, clean, version, notes, no existing tag or release, base ancestry), then check tools, GitHub capabilities, workflows, both hosts, Apple Containers, Docker, Mac SBX and pins. |
-| pin | Pin R, its tree, the release plan bytes, policy digest and Mac SBX selection, then create the remote ownership claim. |
+| preflight | Admit the checkout (branch, clean, version, notes, no existing tag or release, base ancestry), then check tools, GitHub capabilities, workflows, both hosts, Apple Containers, Docker, Mac SBX, pins and, when Linux SBX is selected, its prerequisites and the export exercise. |
+| pin | Pin R, its tree, the release plan bytes, policy digest, SBX selection and Linux destination, then create the remote ownership claim. |
 | push | Push R to `release/vX.Y.Z`, never forced. |
 | dispatch | Start the CI `release` gate (or reuse authenticated passing evidence for exactly R) and the four asset builds, each with a durable idempotency key. |
 | collect | Verify CI evidence; per asset verify the attested bytes, the build record and the native kit. One automatic rerun of a classified infrastructure failure per item: a lost runner, or a failed step that the workflow at R defines as transport (checkout, toolchain setup, artifact upload/download, attestation); any other failed step is a product failure. Native checks and SBX smokes start as soon as their inputs verify. |
-| native | Finish the four native checks and the Mac SBX smoke and verify their raw results. |
+| native | Finish the four native checks and the selected SBX smokes and verify their raw results. |
 | seal | Re-authenticate the retained hosted evidence (verified CI record, every `build.json` and asset digest; missing files are recovered from the pinned run and artifact IDs, never rebuilt), the native results, the SBX evidence and the live SBX CLI identity, then create or adopt the owned draft, upload and reconcile the assets, write the seal. |
 | confirm | Print the summary and ask for `y`. `YES=1` answers it. |
 | land | Fast-forward or server-side merge R into `main`. |
@@ -336,9 +465,9 @@ release; the next scheduled run retries the update.
 
 Before the irreversible steps the command prints one summary: version, R,
 landing mode, the four asset digests with attestation status, CI evidence (reused
-or new), each native result, the Mac SBX result with its CLI version and
-digest, an explicit line that Linux SBX is outside the release, the SBX limits
-sentence, the seal digest, the age and result of the latest `main` and nightly
+or new), each native result, each selected SBX result with its host, CLI
+version and digest, an explicit line when Linux SBX was not selected, the SBX
+limits sentence, the seal digest, the age and result of the latest `main` and nightly
 CI as **advisory** lines (they never block), and elapsed time. Type `y` to continue. Any other answer stops with `not-confirmed`; run
 the command again to be asked again. `YES=1` skips the question for
 unattended runs. The confirmation is recorded against the seal digest, so a
@@ -397,8 +526,12 @@ rebuilt or re-run when its result is already valid.
 | Host unreachable or lost mid-check | Only that host's unfinished checks after the host is back; a passed result is reused. SBX cleanup authenticates and stops its recorded remote worker before removing its claimed resources. |
 | A native check or SBX smoke is BLOCKED | That check, once the prerequisite is repaired. Its earlier evidence directory is kept (suffix `-rejected-` or `-blocked-`). |
 | Interrupted during an Apple, Docker or SBX smoke | A native run that is still alive or has finished is adopted; otherwise the check's recorded objects are removed and verified before it runs again. An interrupted SBX smoke runs afresh with a new sandbox name (old directory kept with suffix `-interrupted-`). |
+| SSH response lost during the Linux SBX smoke | The worker and its objects are reconciled and verified absent first, then only that check runs again. A recorded product failure or unverifiable cleanup stays FAILED. |
+| `SUPERSEDE=1` blocked before the new attempt was pinned | Keep `SUPERSEDE=1`, as the recovery line says, until the new attempt is pinned. It continues as the next generation; the archived attempt is not rebuilt. |
 | `sbx` version or bytes changed before the seal | Only that host's SBX smoke; the old evidence is kept with suffix `-previous-`. |
-| Upload error or lost response | Reconciles the draft; only an owned incomplete upload is retried before seal. |
+| `LINUX_HOST` given, omitted or changed against the frozen selection (`sbx-selection-changed`) | Nothing. Run the command the recovery line names; see [SBX host selection](#sbx-host-selection). |
+| Linux export exercise interrupted or its SSH response lost | The recorded worker and directory are reconciled and verified absent, then the exercise once more; nothing was dispatched. |
+| Upload timed out, interrupted or its response lost | Reads the draft back first; a complete, identical asset is adopted, and only an owned incomplete upload is deleted and sent again before the seal. See [Uploads](#uploads). |
 | Tag created, publish failed | Publish only; the tag is untouched. |
 | Published, verification failed on the network | Verification only. |
 | `main` moved | Unrelated movement: fast-forward or merge. A conflict or publication-policy change stops with a single named blocker. |
@@ -411,11 +544,50 @@ evidence: fix the cause, commit and run `make release SUPERSEDE=1` to start a ne
 commit. Rerunning until green is not a policy. A sealed or tagged identity
 cannot be superseded; choose a new version.
 
+### Uploads
+
+Each release asset upload, and each readback download, is a byte transfer with
+its own 900 s deadline; other GitHub calls keep their 120 s deadline. An
+interrupt stops a transfer immediately, and the deadline applies until the
+transfer's whole process group has finished. `gh` reports no byte progress, so
+the command prints only:
+
+```
+<file>: uploading <bytes> bytes (transfer deadline 900 s)
+<file>: uploaded <bytes> bytes in <seconds> s
+```
+
+A transfer that hits its deadline stops BLOCKED `network` with the file name,
+size, deadline and elapsed time. Its remote outcome is unknown, so nothing is
+retried inside that invocation. The same `make release` reads the draft back by
+name, size and digest (downloading and hashing the asset if GitHub reports no
+digest):
+
+| What the draft holds | Result |
+|---|---|
+| The complete, identical file | Adopted; not uploaded again. |
+| This attempt's incomplete upload (state `starter` or `open`), before the seal | Deleted and uploaded once. |
+| Duplicate names, another size or digest, or a missing or unrecognised asset state | `upload-conflict`; nothing is adopted or deleted. |
+| An incomplete or missing asset after the seal was recorded | `seal-mismatch`; sealed bytes are never repaired. |
+
+Publishing and public verification also require the release to be on this
+attempt's tag, to carry its ownership marker, and to hold exactly the sealed
+assets (unique names, identifiers and sizes, all completely uploaded, no
+differing digest). Otherwise they stop `seal-mismatch` without writing an asset
+or a receipt: inspect the release, and publish a new version.
+
+The 900 s deadline is a ceiling, not a time budget. One stalled upload can by
+itself use a third of the 45-minute normal-path target. No upload of the real
+asset sizes (the macOS executable that exceeded the old deadline was
+129,835,392 bytes) has yet been timed under this policy.
+
+### Cleanup ownership
+
 Resume removes only what an interrupted check recorded as its own. For Apple and
 Docker these are the reserved image names, the containers linked to them or to
-the run's owner label, and the private allocation. For SBX they are the two
-sandbox names in `intent.json` and, on Linux, the remote directory whose owner
-file names this check. Nothing is pruned, and Apple and Docker never claim an
+the run's owner label, and the private allocation. For SBX they are the sandbox
+names the check claimed (each claimed only after it was seen to be absent) and,
+on Linux, the remote directory whose owner file names this check. Nothing is pruned, and Apple and Docker never claim an
 object that existed before the run. If absence cannot be verified, the ownership
 record is kept and nothing is discarded: repair the host or service and run the
 same command again.
@@ -440,11 +612,18 @@ prerequisite, confirm with `make release-doctor`, then run the same `make releas
 | `docker-daemon-unavailable` | On the Linux host install or start Docker, give the SSH account access to the socket (for example through the `docker` group, then a new login) and check `ssh user@host docker version`. If the engine is not on the default socket, set `DOCKER_HOST` for noninteractive SSH sessions. |
 | `sbx-cli-missing`, `sbx-cli-too-old` | Install or upgrade `sbx` to 0.54.0 or newer on the named host's `PATH` (over SSH, the noninteractive `PATH`). |
 | `sbx-not-signed-in` | Run `sbx login` on the named host as that account; `sbx --no-input ls --json` must succeed. |
-| `sbx-name-occupied` | A sandbox or remote directory with a name the check needs already exists. A pre-existing lifecycle sandbox name or remote directory is refused before use; inspect it before removing it yourself. A sandbox already holding the readiness name is currently removed by the post-check cleanup and the check reports FAILED, so keep nothing under that name. |
-| `linux-host-unreachable`, `linux-host-prerequisite` | Restore noninteractive SSH or install the named tool; the host must be Linux x86_64. |
+| `sbx-name-occupied` | A sandbox or remote directory with a name the check needs already exists. It is refused and left untouched; inspect it before removing it yourself. |
+| `linux-host-unreachable`, `linux-host-prerequisite` | Restore noninteractive SSH, install the named tool (Git 2.32 or newer for the SBX smoke) or make the account's Docker configuration readable; the host must be Linux x86_64. |
+| `sbx-builder-unavailable` | On the Linux host install or start Docker with Buildx for the SSH account; the message names which of the CLI, the server or Buildx is missing. |
+| `sbx-oci-export-unsupported` | The named builder (with its driver) cannot export an OCI image, or the export exercise failed or timed out. On the Linux host provide an OCI-capable builder selected for the SSH account, or enable Docker Engine's containerd image store; the choice is yours and the release makes neither change. Confirm with `make release-doctor LINUX_HOST=user@host`. |
+| `network` during an upload | Check connectivity and run the same command; the draft is read back before anything is sent again. |
+| `upload-conflict` | Inspect the draft. A completed, foreign, duplicate or unrecognised-state asset is never replaced by the release. |
+| `seal-mismatch` | The sealed release changed: an asset is missing, extra, incomplete or different, the release was moved to another tag, or its ownership marker was removed. Do not publish it; choose a new version. |
+| `sbx-selection-changed` | Run the command in the recovery line: the attempt's original `LINUX_HOST` selection, or `SUPERSEDE=1` before the seal to change it. |
 | a `fixture-ownership` message in the native `runner.log` | Names reserved for the run were already present, or the reservation did not match. Inspect the runtime before retrying. |
 
-A FAILED check is not repaired by rerunning. Inspect its evidence, fix the
+A FAILED check is not repaired by rerunning. This includes the Linux reasons
+`global-docker-config-changed` and `worker-cleanup-unverified`. Inspect its evidence, fix the
 cause, commit and use `SUPERSEDE=1`. After a cleanup failure, check the named
 host (`sbx ls`, `docker ps --all`, `container list --all`) for objects with the
 names the evidence records (`awman-release-…` sandboxes, `awsmoke-…` images)
@@ -477,8 +656,8 @@ make release-abandon VERSION=vX.Y.Z   # delete this attempt's own draft, claim a
 ```
 
 `release-status` shows each phase, the first error with its recovery, each
-native and Mac SBX outcomes with their reasons, the Linux SBX exclusion, the
-SBX limits sentence, and the age and result of the latest
+native and selected SBX outcome with its host and reason, a line when Linux SBX
+was not selected, the SBX limits sentence, and the age and result of the latest
 `main` and nightly gates. An Apple, Docker or SBX check with no result yet,
 including one not started or still running, is also listed as BLOCKED; read the
 first error and its logs before repairing a service. A published release without a
@@ -567,6 +746,27 @@ qualifying samples p50 and p95 are blank and `UNMEASURED`. Selection rollups,
 which acceptance is judged on, and the detailed component timings are in the JSON
 output only. JSON includes local file paths.
 
+A Mac-only attempt has five real-host checks and a Linux-selected attempt six,
+with the Linux SBX smoke, its Docker dependency wait and (before dispatch) its
+export exercise on the Linux host's timeline. They are different selections and
+are never pooled into one cohort. Samples recorded under an earlier requirement
+set or inventory, including Linux-selected samples from before the selection
+was restored and Mac-only samples from while it was removed, keep their recorded
+requirement set and are reported as historical; they are never relabelled as
+measurements of the current policy.
+
+For each sample the text report also names the version, commit and generation,
+the SBX obligations (not their destinations: use `make release-status`), the
+stops in order, invocation, attempt and retry counts, admission with the Linux
+export exercise inside it, hosted queue/build/download/CI, host checks and each
+check, seal/upload, publish/anonymous verification, pauses, recovery, the time
+to the last stop, and whether this one release met the under-60-minute and
+45-minute normal-path targets. Phase groups are the union of their intervals and
+overlap one another: never add them. `unknown` means unavailable, not zero.
+Per-job queue and run times and artifact transfers are in
+`samples[].components` of the JSON output. The report required after a release
+is described in [AGENTS.md](../../AGENTS.md#release-reliability-and-timing).
+
 Exit 0 means a report was produced, whatever it says, including `MISS` and
 `UNMEASURED`. Exit 2 means bad arguments, no readable input or an output failure.
 A ledger written before the current format still loads, as a historical,
@@ -586,14 +786,18 @@ unreachable host, killed command, transient and product CI failures, lost
 responses, partial uploads, moved `main`, tag and verify retries, a second
 owner and incomplete evidence, plus Apple, Docker and SBX cases such as blocked,
 failed, timed-out, interrupted, tampered, short or stale results, selection
-changes and a changed SBX CLI. Each scenario asserts one primary error, one
+changes and a changed SBX CLI, an upload that times out (alone or followed by a
+lost response) and a controller-only repair that reuses verified evidence.
+`cargo xtask release rehearse --list` names the registry. Each scenario asserts one primary error, one
 recovery, what was not repeated and the final published state. Reports are
 written to `target/release-rehearsal/`. Its latencies are modelled; they are
 behavioral evidence, not wall-clock evidence.
 
 `make release REHEARSE=1` runs from any branch against real GitHub, both real
-hosts and their Apple Containers, Docker and Mac SBX services. Pass
-`LINUX_HOST` to name the Linux KVM/Docker host if no host is saved. A finished rehearsal keeps its local
+hosts and their Apple Containers, Docker and SBX services. The
+[selection rules](#sbx-host-selection) are the same as for a release: pass
+`LINUX_HOST` on every invocation of a Linux-selected rehearsal, and leave it
+unset (with a saved host) for a Mac-only one. A finished rehearsal keeps its local
 state; remove it with `make release-abandon VERSION=vX.Y.Z REHEARSE=1`, after
 copying any evidence and timing ledger you want, before starting the next one.
 Rerunning an abandoned rehearsal on the same commit and version adopts its
@@ -643,7 +847,8 @@ a release without blocking it:
   boundary suites.
 - SBX provider, policy and credential coverage is opt-in through `boundary-sbx`
   or `artifact-sbx-smoke`. Provisioned nightly SBX runs are diagnostic. The
-  release Mac SBX smoke does not claim provider or effective-policy coverage.
+  release SBX smoke does not claim provider or effective-policy coverage on
+  either host.
 - Apple, Docker and SBX results describe the service versions the hosts ran. A
   Docker or Apple Containers service or CLI change after a passed result does not
   rerun it; the recorded CLI path, digest and version are shown in the

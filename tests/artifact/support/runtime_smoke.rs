@@ -83,6 +83,37 @@ fn mount_sources(v: &Value) -> Vec<PathBuf> {
         .collect()
 }
 
+/// Parent identity: the project and agent images `ready` built sit on the
+/// loaded pinned layers, and the agent inherits the project's owner label, so
+/// neither build resolved its `FROM` to some other image.
+fn assert_owned_parents(r: &Reservation, cli: &Cli<'_>) {
+    let inspect = |tag: &str| -> (Vec<Value>, Value) {
+        let out = cli.output(&["image", "inspect", tag]).unwrap();
+        let mut rows: Value = serde_json::from_slice(&out).unwrap();
+        let layers = rows[0]["RootFS"]["Layers"].as_array().cloned();
+        let layers = layers.expect("image inspect must expose layers");
+        assert!(!layers.is_empty(), "{tag} has no layers");
+        (layers, rows[0]["Config"]["Labels"].take())
+    };
+    let [agent, project, base] = r.images();
+    let (base_layers, _) = inspect(&base);
+    let (project_layers, _) = inspect(&project);
+    let (agent_layers, agent_labels) = inspect(&agent);
+    assert!(
+        project_layers.starts_with(&base_layers),
+        "project image is not built on the pinned base"
+    );
+    assert!(
+        agent_layers.starts_with(&project_layers),
+        "agent image is not built on the owned project image"
+    );
+    assert_eq!(
+        agent_labels["awman.release.smoke.owner"],
+        r.owner.as_str(),
+        "agent image did not inherit the owned project's label"
+    );
+}
+
 pub fn smoke(runtime: &str, id: &'static str) {
     let mut s = sandbox(id);
     // Check the named service first, so a bare invocation reports its missing
@@ -219,6 +250,9 @@ pub fn smoke(runtime: &str, id: &'static str) {
         true
     );
     ready_span.finish(true);
+    if runtime == "docker" {
+        assert_owned_parents(&owned.r, &owned.cli);
+    }
     let run_span = timing::Span::new(&s, "check.run", "synthetic-session-and-mount-audit");
     let mut task = s
         .command(&a.exe)

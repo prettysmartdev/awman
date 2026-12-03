@@ -5,7 +5,7 @@ use std::io::{BufRead, BufReader};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-const SCRIPT: &str = include_str!("linux.sh");
+pub(super) const SCRIPT: &str = include_str!("linux.sh");
 
 // Only relay progress lines; full SBX output stays in ssh.log. Preserve partial
 // lines between polls so SSH packet boundaries cannot lose or duplicate a step.
@@ -36,24 +36,6 @@ pub(super) fn forward_progress_with(
             pending.clear();
         }
     }
-}
-
-fn ssh_command(destination: &str, name: &str, nonce: &str) -> Result<Command> {
-    ensure!(
-        crate::release::util::valid_ssh_destination(destination),
-        "invalid LINUX_HOST"
-    );
-    ensure!(
-        [name, nonce].iter().all(|s| !s.is_empty()
-            && s.bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')),
-        "invalid remote smoke arguments"
-    );
-    ssh_command_with(
-        Path::new("ssh"),
-        destination,
-        &["sh", "-s", "--", name, nonce],
-    )
 }
 
 /// `program -T <fixed options> <destination> <remote...>`. ssh joins the
@@ -99,10 +81,34 @@ pub(super) fn ssh_command_with(
 }
 
 pub(super) fn run(out: &Path, destination: &str, name: &str, nonce: &str) -> Result<()> {
+    run_with_ssh(
+        out,
+        destination,
+        name,
+        nonce,
+        Path::new("ssh"),
+        Duration::from_secs(900),
+    )
+}
+
+pub(super) fn run_with_ssh(
+    out: &Path,
+    destination: &str,
+    name: &str,
+    nonce: &str,
+    ssh_program: &Path,
+    timeout: Duration,
+) -> Result<()> {
+    ensure!(
+        [name, nonce].iter().all(|s| !s.is_empty()
+            && s.bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')),
+        "invalid remote smoke arguments"
+    );
     fs::create_dir(out)?;
     fs::write(out.join("probe.sh"), SCRIPT)?;
     fs::write(out.join("host.txt"), destination)?;
-    let mut command = ssh_command(destination, name, nonce)?;
+    let mut command = ssh_command_with(ssh_program, destination, &["sh", "-s", "--", name, nonce])?;
     command
         .stdin(fs::File::open(out.join("probe.sh"))?)
         .stdout(fs::File::create(out.join("receipt.json"))?)
@@ -119,7 +125,7 @@ pub(super) fn run(out: &Path, destination: &str, name: &str, nonce: &str) -> Res
     let mut child = command
         .spawn()
         .context("cannot start ssh for Linux SBX validation")?;
-    let deadline = Instant::now() + Duration::from_secs(900);
+    let deadline = Instant::now() + timeout;
     let status = loop {
         if progress_enabled {
             if let Err(error) =
@@ -288,10 +294,25 @@ mod tests {
             "user@host\nfalse",
             "user@$(false)",
         ] {
-            assert!(ssh_command(destination, "awman-validate-test", "abc123").is_err());
+            assert!(ssh_command_with(
+                Path::new("ssh"),
+                destination,
+                &["sh", "-s", "--", "awman-validate-test", "abc123"]
+            )
+            .is_err());
         }
-        assert!(ssh_command("user@host", "bad;name", "abc123").is_err());
-        let c = ssh_command("user@host", "awman-validate-test", "abc123").unwrap();
+        assert!(ssh_command_with(
+            Path::new("ssh"),
+            "user@host",
+            &["sh", "-s", "--", "bad;name", "abc123"]
+        )
+        .is_err());
+        let c = ssh_command_with(
+            Path::new("ssh"),
+            "user@host",
+            &["sh", "-s", "--", "awman-validate-test", "abc123"],
+        )
+        .unwrap();
         let args = c
             .get_args()
             .map(|a| a.to_str().unwrap())
@@ -366,7 +387,7 @@ phase=$2
 printf '%s\n' "$phase" >> "$AWMAN_SBX_FAKE_CALLS"
 if test "$phase" = "$AWMAN_SBX_FAKE_FAIL"; then exit 1; fi
 case "$phase" in
-  ls) printf '[]\n' ;;
+  ls) if test -n "$AWMAN_SBX_FAKE_OCCUPIED"; then printf '[{"name": "awman-validate-test"}]\n'; else printf '[]\n'; fi ;;
   inspect) printf '{}\n' ;;
   exec|run) cp .host-probe .guest-probe ;;
 esac
@@ -376,13 +397,17 @@ esac
         fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
         s.register_exe("sbx", &fake);
         let calls = s.work().join("calls");
-        for fault in ["", "run", "create", "ls"] {
+        for fault in ["", "run", "create", "ls", "occupied"] {
             fs::write(&calls, b"").unwrap();
             let result = s
                 .command("sh")
                 .args(["-s", "--", "awman-validate-test", "abc123"])
                 .stdin(Stdin::Bytes(SCRIPT.as_bytes().to_vec()))
                 .env("AWMAN_SBX_FAKE_FAIL", fault)
+                .env(
+                    "AWMAN_SBX_FAKE_OCCUPIED",
+                    if fault == "occupied" { "1" } else { "" },
+                )
                 .env("AWMAN_SBX_FAKE_CALLS", &calls)
                 .run();
             let receipt: Value = serde_json::from_slice(&result.stdout).unwrap();
@@ -397,7 +422,7 @@ esac
                 result.stderr_text()
             );
             assert_eq!(receipt["guest_round_trip"], fault.is_empty());
-            if fault == "ls" {
+            if matches!(fault, "ls" | "occupied") {
                 assert_eq!(
                     result.exit,
                     awman_test_support::Exit::Code(2),
@@ -405,10 +430,11 @@ esac
                 );
             }
             let calls = fs::read_to_string(&calls).unwrap();
-            if matches!(fault, "create" | "ls") {
+            if matches!(fault, "ls" | "occupied") {
+                // An unreadable or occupied name is never claimed: no create, no rm.
                 assert!(
-                    !calls.lines().any(|s| s == "rm"),
-                    "failed create must not authorize deleting someone else's sandbox"
+                    !calls.lines().any(|s| s == "rm" || s == "create"),
+                    "an unclaimed name must never be created or deleted: {calls}"
                 );
             } else {
                 assert!(calls.ends_with("rm\nls\n"), "{calls}");

@@ -334,6 +334,115 @@ fn concurrent_identical_reservations_share_one_generation_and_request_namespace(
         .any(|s| s == b"test-secret"));
 }
 
+/// Which statement of the first connection's reservation the second
+/// connection commits in front of.
+#[derive(Clone, Copy)]
+enum Window {
+    /// Between the two dedup table reads of the lookup.
+    BetweenDedupReads,
+    /// After the lookup found nothing, before the write transaction begins.
+    BeforeWriteTransaction,
+}
+
+/// Deterministic interleaving: SQLite's authorizer runs while the first
+/// connection prepares a statement, so a second connection can commit an
+/// identical reservation at exactly that point, with no timing dependence.
+fn reserve_with_interleaved_winner(id: &'static str, window: Window) {
+    use rusqlite::hooks::{AuthAction, AuthContext, Authorization, TransactionOperation};
+    let sandbox = crate::support::sandbox(id);
+    let path = sandbox.tmp().join("db");
+    let (db, store, e) = super::automation_store::setup(&path);
+    let other = AutomationStore::open(std::sync::Arc::new(
+        awman::data::fs::api_db::SqliteSessionStore::open(&path).unwrap(),
+    ))
+    .unwrap();
+    let slot = enroll(&store, &e, CredentialUpdateMethod::Live);
+    let request = intent(&e, &slot);
+    let winner = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let hook = {
+        let winner = winner.clone();
+        let request = request.clone();
+        let (owner, command) = (e.owner_key.clone(), e.command_id.clone());
+        let mut begins = 0;
+        move |context: AuthContext<'_>| {
+            let reached = match (window, context.action) {
+                (Window::BetweenDedupReads, AuthAction::Read { table_name, .. }) => {
+                    table_name == "agent_request_dedup"
+                }
+                (
+                    Window::BeforeWriteTransaction,
+                    AuthAction::Transaction {
+                        operation: TransactionOperation::Begin,
+                    },
+                ) => {
+                    // First the lookup's snapshot, then the write.
+                    begins += 1;
+                    begins == 2
+                }
+                _ => false,
+            };
+            if reached {
+                let mut winner = winner.lock().unwrap();
+                if winner.is_none() {
+                    *winner =
+                        Some(other.reserve_credential_update(&owner, &command, &request, 2000));
+                }
+            }
+            Authorization::Allow
+        }
+    };
+    db.with_conn(|c| {
+        c.authorizer(Some(hook))?;
+        Ok(())
+    })
+    .unwrap();
+    let loser = store.reserve_credential_update(&e.owner_key, &e.command_id, &request, 2000);
+    db.with_conn(|c| {
+        c.authorizer(None::<fn(AuthContext<'_>) -> Authorization>)?;
+        Ok(())
+    })
+    .unwrap();
+    let winner = winner
+        .lock()
+        .unwrap()
+        .take()
+        .expect("the second connection must commit inside the window")
+        .unwrap();
+    assert_eq!(
+        loser.expect("an identical request is a replay, not a conflict"),
+        winner
+    );
+    assert_eq!(winner.new_generation, 2, "one generation for both");
+    db.with_conn(|c| {
+        for table in ["agent_credential_updates", "agent_request_dedup"] {
+            let rows: u32 = c.query_row(
+                &format!("SELECT COUNT(*) FROM {table} WHERE request_id=?"),
+                [request.request_id.to_string()],
+                |r| r.get(0),
+            )?;
+            assert_eq!(rows, 1, "{table}");
+        }
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
+fn winner_committing_between_the_dedup_reads_is_never_an_idempotency_conflict() {
+    reserve_with_interleaved_winner(
+        "data::credential_updates::winner_committing_between_the_dedup_reads_is_never_an_idempotency_conflict",
+        Window::BetweenDedupReads,
+    );
+}
+
+#[test]
+fn winner_committing_before_the_write_transaction_is_replayed() {
+    reserve_with_interleaved_winner(
+        "data::credential_updates::winner_committing_before_the_write_transaction_is_replayed",
+        Window::BeforeWriteTransaction,
+    );
+}
+
 #[test]
 fn pre_rotation_database_migrates_twice_without_losing_request_replay() {
     let sandbox=crate::support::sandbox("data::credential_updates::pre_rotation_database_migrates_twice_without_losing_request_replay");

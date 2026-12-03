@@ -95,6 +95,7 @@ fn every_release_target_is_a_thin_call_into_cargo_xtask_release() {
         make.contains("export LINUX_HOST"),
         "Make command-line Linux destinations must reach xtask unchanged"
     );
+    assert!(make.contains("$(if $(LINUX_HOST),--linux-host $(LINUX_HOST))"));
     assert!(!sbx.contains("release run") && !sbx.contains("--tier boundary"));
 }
 
@@ -205,6 +206,7 @@ fn the_checked_in_plan_fixture_is_a_complete_consumer_contract() {
     .unwrap();
     assert_eq!(plan["schema"], 1);
     assert_eq!(plan["assets"].as_array().unwrap().len(), 4);
+    assert_eq!(plan["sbx_smoke"].as_array().unwrap().len(), 2);
     let natives = plan["native"].as_array().unwrap();
     assert_eq!(natives.len(), 4);
     assert!(natives

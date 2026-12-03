@@ -102,6 +102,10 @@ pub struct Script {
     pub sbx_smoke: BTreeMap<String, NativeScript>,
     #[serde(default)]
     pub sbx_smoke_unavailable: BTreeMap<String, String>,
+    /// Scripted disposable OCI export admission per SBX obligation
+    /// (`outcome` = `blocked` | `failed`, `reason_code`); absent = admitted.
+    #[serde(default)]
+    pub sbx_admit: BTreeMap<String, NativeScript>,
     #[serde(default)]
     pub sbx_smoke_version: Option<String>,
     #[serde(default)]
@@ -466,6 +470,10 @@ impl Dir {
         self.with(|s| s.calls.push(text));
     }
 }
+
+/// The modelled transfer deadline; mirrors the existing `gh.rs` transfer
+/// policy (900 s), which fault worlds do not import.
+const MODELLED_TRANSFER_SECONDS: u64 = 900;
 
 fn transient(op: &str) -> Stop {
     Stop::new("network", format!("{op}: injected transient failure"))
@@ -1247,6 +1255,40 @@ impl Forge for DirForge {
             return Err(transient("upload_asset"));
         }
         let bytes = std::fs::read(file).map_err(|e| Stop::new("state-corrupt", e.to_string()))?;
+        // A bounded transfer stopped at its deadline (`GhForge` transfer
+        // policy): the modelled clock pays the whole deadline and the remote
+        // outcome is unknown. `timeout` committed nothing; `timeout-stub`
+        // left an owned incomplete asset on the draft.
+        if let Some(timeout) = effect.as_deref().filter(|e| e.starts_with("timeout")) {
+            let deadline = MODELLED_TRANSFER_SECONDS;
+            self.dir.with(|s| {
+                s.clock += chrono::Duration::seconds(deadline as i64);
+                s.calls.push(format!("upload-timeout {name}"));
+            });
+            if timeout == "timeout-stub" {
+                self.dir.with(|s| {
+                    s.next_id += 1;
+                    let id = s.next_id;
+                    if let Some(r) = s.releases.iter_mut().find(|r| r.id == release_id) {
+                        r.assets.push(AssetInfo {
+                            id,
+                            name: name.into(),
+                            size: bytes.len() as u64,
+                            state: "starter".into(),
+                            digest: None,
+                            url: String::new(),
+                        });
+                    }
+                });
+            }
+            return Err(Stop::new(
+                "network",
+                format!(
+                    "{name}: upload of {} bytes stopped at the {deadline} s transfer deadline after {deadline}.0 s; remote outcome unknown, read back before any retry",
+                    bytes.len()
+                ),
+            ));
+        }
         let blob = self.dir.put_blob(&bytes);
         let stub = effect.as_deref() == Some("stub");
         let info = self.dir.with(|s| {
@@ -1524,6 +1566,17 @@ impl Tools for FakeTools {
         run_id: u64,
         out: &Path,
     ) -> Step<(i32, Vec<u8>)> {
+        // A controller-side defect (missing or broken in-process verifier
+        // dependency): the hosted evidence is untouched, so a controller-only
+        // repair resumes on the same exact-commit run.
+        if self.dir.fault("verify_ci").as_deref() == Some("tool-missing") {
+            self.dir.call(format!("verify-ci-failed {run_id}"));
+            return Err(Stop::new(
+                "tool-missing",
+                "controller verifier dependency is missing (injected controller defect)",
+            ));
+        }
+        self.dir.call(format!("verify-ci {run_id}"));
         let s = self.dir.load();
         let r = s
             .runs
@@ -1597,6 +1650,45 @@ pub struct FakeHosts {
 
 #[allow(private_interfaces)]
 impl Hosts for FakeHosts {
+    fn sbx_smoke_admit(
+        &self,
+        target: &super::runtime_smoke::sbx::Target,
+        _admission_dir: &std::path::Path,
+        _interrupted: &std::sync::atomic::AtomicBool,
+    ) -> Step<super::runtime_smoke::sbx::Admission> {
+        // Only the selected SSH obligation exports; the Mac is never admitted.
+        let super::runtime_smoke::sbx::Target::Ssh { destination } = target else {
+            return Err(Stop::new(
+                "sbx-smoke-invalid",
+                "export admission requested for the local Mac target",
+            ));
+        };
+        let id = "sbx.linux-x64";
+        self.dir.call(format!("sbx-admit {id} on {destination}"));
+        if self.dir.fault(&format!("sbx_admit:{id}")).as_deref() == Some("crash") {
+            return Err(killed(&format!("sbx_admit:{id}")));
+        }
+        let s = self.dir.load();
+        if let Some(script) = s.script.sbx_admit.get(id) {
+            let reason = script.reason_code.clone().unwrap_or_default();
+            match script.outcome.as_deref() {
+                Some("blocked") => {
+                    return Err(Stop::new(
+                        "sbx-smoke-blocked",
+                        format!("{reason}: disposable OCI export admission blocked"),
+                    ))
+                }
+                Some("failed") => {
+                    return Err(Stop::new(
+                        "sbx-smoke-failed",
+                        format!("{reason}: disposable OCI export admission failed"),
+                    ))
+                }
+                _ => {}
+            }
+        }
+        Ok(super::runtime_smoke::sbx::Admission::modelled(target))
+    }
     fn sbx_smoke_reconcile(&self, job: &super::runtime_smoke::sbx::SbxSmokeJob) -> Step {
         self.dir
             .call(format!("sbx-smoke-reconcile {}", job.binding.obligation));
@@ -1611,6 +1703,13 @@ impl Hosts for FakeHosts {
             super::runtime_smoke::sbx::Target::Local => "sbx.macos-arm64",
             super::runtime_smoke::sbx::Target::Ssh { .. } => "sbx.linux-x64",
         };
+        self.dir.call(format!(
+            "sbx-probe {id} on {}",
+            match target {
+                super::runtime_smoke::sbx::Target::Ssh { destination } => destination.as_str(),
+                super::runtime_smoke::sbx::Target::Local => "local",
+            }
+        ));
         let s = self.dir.load();
         if let Some(reason) = s.script.sbx_smoke_unavailable.get(id) {
             return Err(Stop::new("sbx-smoke-blocked", reason));
@@ -1888,6 +1987,7 @@ pub fn world(path: &Path, interrupted: std::sync::Arc<std::sync::atomic::AtomicB
         interrupted,
         poll_seconds: 30,
         production: false,
+        sbx_transport: None,
     }
 }
 

@@ -13,7 +13,7 @@ use serde_json::{Map, Value};
 use std::path::PathBuf;
 
 pub const EVENT_SCHEMA: u32 = 2;
-pub const REQUIREMENT_SET: &str = "release-current-v2";
+pub const REQUIREMENT_SET: &str = "release-current-v3";
 pub const CLOCK_SKEW_TOLERANCE_MS: u64 = 5_000;
 /// The GitHub API reports whole seconds.
 pub const API_RESOLUTION_MS: u64 = 1_000;
@@ -21,6 +21,9 @@ pub const API_RESOLUTION_MS: u64 = 1_000;
 pub const HOUR_MS: u64 = 3_600_000;
 /// The p95 objective (50 minutes, inclusive).
 pub const P95_TARGET_MS: u64 = 3_000_000;
+/// The normal-path target for one release (45 minutes, inclusive). A single
+/// sample against it is a per-release miss/pass, never a percentile.
+pub const NORMAL_PATH_TARGET_MS: u64 = 2_700_000;
 /// Below this many qualified samples no percentile is published.
 pub const MIN_PERCENTILE_SAMPLES: usize = 10;
 /// The selection rollup needs this many strict-cold samples.
@@ -621,7 +624,9 @@ pub enum Shape {
     Interval,
 }
 
-/// The `release-current-v2` catalogue (design 2). Pair intervals by span ID.
+/// The `release-current-v3` catalogue (design 2). Pair intervals by span ID.
+/// v3 (WI 0112) adds `admission.sbx-export` and rejects check events outside
+/// the pinned inventory; v2 ledgers stay historical under their own set.
 pub const CATALOGUE: &[(&str, Shape)] = &[
     // lifecycle
     ("decision", Shape::Instant),
@@ -632,6 +637,7 @@ pub const CATALOGUE: &[(&str, Shape)] = &[
     ("attempt.opened", Shape::Instant),
     ("attempt.pinned", Shape::Instant),
     ("admission", Shape::Interval),
+    ("admission.sbx-export", Shape::Interval),
     ("phase", Shape::Interval),
     ("attempt.stop", Shape::Instant),
     ("attempt.resumed", Shape::Instant),

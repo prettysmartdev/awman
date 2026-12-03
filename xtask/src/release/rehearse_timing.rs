@@ -76,7 +76,10 @@ impl Summary {
             .filter(|s| {
                 !s.sample_id.starts_with("unattached:") && !s.sample_id.starts_with("legacy:")
             })
-            .max_by_key(|s| s.invocations)
+            // The longest lineage; among equals, the one that pinned an
+            // attempt (a refused admission pins nothing and is its own
+            // blocked lineage), then the verified one. Never sample order.
+            .max_by_key(|s| (s.invocations, !s.checks.is_empty(), s.outcome == "verified"))
     }
 
     pub fn to_json(&self) -> Value {
@@ -817,11 +820,8 @@ mod tests {
     }
 
     #[test]
-    fn a_complete_fault_world_trace_passes_for_mac_selection() {
-        // The release is Mac-only SBX (one `release.sbx_smoke` entry); add
-        // `(SbxSelection::LinuxSelected, 6)` back when `sbx.linux-x64` returns (WI 0165).
-        {
-            let (selection, checks) = (SbxSelection::MacOnly, 5);
+    fn a_complete_fault_world_trace_passes_for_both_selections() {
+        for (selection, checks) in [(SbxSelection::MacOnly, 5), (SbxSelection::LinuxSelected, 6)] {
             let t = summarize_ledger(&as_fault_world(cold(selection)).ledger());
             assert_eq!(universal(&t), Vec::<String>::new(), "{selection:?}");
             let s = t.release().expect("one lineage");

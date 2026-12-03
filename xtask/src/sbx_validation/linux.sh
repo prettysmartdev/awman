@@ -23,7 +23,7 @@ step() {
     phase=$1
     shift
     printf 'validate-sbx-linux: %s started\n' "$phase" >&2
-    if timeout 300 "$@" > "$scratch/$phase.stdout"; then code=0; else code=$?; fi
+    if timeout -k 5s 300 "$@" < /dev/null > "$scratch/$phase.stdout"; then code=0; else code=$?; fi
     cat "$scratch/$phase.stdout" >&2
     if test -s "$scratch/steps"; then printf ',' >> "$scratch/steps"; fi
     printf '"%s":%s' "$phase" "$code" >> "$scratch/steps"
@@ -72,9 +72,15 @@ cli_sha=$(sha256sum "$cli")
 cli_sha=${cli_sha%% *}
 step session "$cli" --no-input ls --json || exit 2
 printf '%s\n' "$nonce" > .host-probe
+# The fresh name must be absent before it is claimed; a claimed name is
+# removed even when create times out or fails after the sandbox materialised.
 # create refuses an occupied name; do not use --force or attach by name here.
-step create "$cli" --no-input create --name "$name" shell "$workspace"
+if grep -Eq "\"name\"[[:space:]]*:[[:space:]]*\"$name\"" "$scratch/session.stdout"; then
+    printf 'sandbox name %s is already in use\n' "$name" >&2
+    exit 2
+fi
 created=true
+step create "$cli" --no-input create --name "$name" shell "$workspace"
 step inspect "$cli" --no-input inspect "$name" --json
 guest='set -eu; cd "$2"; test "$(uname -s)" = Linux; test "$(cat .host-probe)" = "$1"; printf "%s\n" "$1" > .guest-probe'
 step exec "$cli" --no-input exec -w "$workspace" "$name" sh -c "$guest" awman-validation "$nonce" "$workspace"
