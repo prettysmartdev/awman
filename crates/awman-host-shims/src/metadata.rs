@@ -65,7 +65,7 @@ fn rename(file: &File, leaf: &OsStr, posix: bool) -> io::Result<()> {
         if posix {
             (*info).Anonymous.Flags = FILE_RENAME_REPLACE_IF_EXISTS | FILE_RENAME_POSIX_SEMANTICS;
         } else {
-            (*info).Anonymous.ReplaceIfExists = true;
+            (*info).Anonymous.ReplaceIfExists = 1;
         }
         (*info).FileNameLength = (name.len() * 2) as u32;
         std::ptr::copy_nonoverlapping(
