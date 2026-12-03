@@ -537,6 +537,132 @@ mod stale_images {
         );
     }
 
+    /// Which production path holds the agent build while another session
+    /// wants to retag its parent.
+    #[derive(Clone, Copy)]
+    enum HeldBuild {
+        /// A session's stale-image refresh.
+        Session,
+        /// `ready --build`'s coordinated runtime build.
+        Ready,
+    }
+
+    /// Deterministic retag race: the first agent build is held inside the
+    /// runtime, and released only after a second session has reported that it
+    /// is waiting for the lease it needs to rebuild the parent.
+    async fn concurrent_retag_waits_for_the_agent_build(id: &'static str, held: HeldBuild) {
+        let s = TestSandbox::for_test(TestCase::component(id));
+        let repo = repo(&s);
+        repo.install_fresh();
+        let parent = repo.runtime.id(&repo.project_tag()).unwrap();
+        let recipe = s.work().join(".awman/Dockerfile.claude");
+        let text = format!("FROM {}\nRUN echo changed\n", repo.project_tag());
+        std::fs::write(&recipe, &text).unwrap();
+        let expected = agent_inputs_hash(text.as_bytes(), &parent);
+        repo.runtime.hold.store(true, Ordering::SeqCst);
+
+        let first = {
+            let (agents, session) = (repo.agents.clone(), repo.session.clone());
+            let (runtime, env) = (repo.runtime.clone(), repo.env.clone());
+            let request = crate::engine::container::BuildRequest::runtime(
+                &repo.agent_tag(),
+                &recipe,
+                &s.work(),
+                false,
+            );
+            tokio::spawn(async move {
+                match held {
+                    HeldBuild::Session => {
+                        let agent = AgentName::new("claude").unwrap();
+                        agents
+                            .ensure_available_for_session(&session, &agent, &mut Seen::default())
+                            .await
+                    }
+                    HeldBuild::Ready => {
+                        crate::engine::image_prep::AgentImagePreparer::for_runtime(
+                            runtime,
+                            crate::data::fs::data_paths::data_home(&env).unwrap(),
+                            crate::engine::image_prep::ImageBuildContext::for_session(
+                                &session, "claude",
+                            ),
+                        )
+                        .build_runtime_coordinated(request, &mut Sink::default())
+                        .await
+                    }
+                }
+            })
+        };
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            repo.runtime.build_entered.notified(),
+        )
+        .await
+        .unwrap();
+
+        // The project inputs change: a second session must retag the parent.
+        std::fs::write(s.work().join("tool.sh"), "echo v2\n").unwrap();
+        let waiting = Arc::new(tokio::sync::Notify::new());
+        let mut second_seen = Seen {
+            waiting: Some(waiting.clone()),
+            ..Default::default()
+        };
+        let (agents, session) = (repo.agents.clone(), repo.session.clone());
+        let second = tokio::spawn(async move {
+            let agent = AgentName::new("claude").unwrap();
+            agents
+                .ensure_available_for_session(&session, &agent, &mut second_seen)
+                .await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(5), waiting.notified())
+            .await
+            .expect("the retag must wait for the agent build's parent lease");
+        assert_eq!(repo.runtime.built(), [repo.agent_tag()]);
+        assert_eq!(repo.runtime.id(&repo.project_tag()), Some(parent.clone()));
+        repo.runtime.release();
+        first.await.unwrap().unwrap();
+        second.await.unwrap().unwrap();
+
+        assert_eq!(
+            repo.runtime.built(),
+            [repo.agent_tag(), repo.project_tag(), repo.agent_tag()]
+        );
+        let new_parent = repo.runtime.id(&repo.project_tag()).unwrap();
+        assert_ne!(new_parent, parent);
+        // Each agent build was labelled with the very parent its FROM tag
+        // still named when the build finished.
+        assert_eq!(
+            *repo.runtime.parents.lock().unwrap(),
+            [
+                (repo.agent_tag(), expected.as_str().to_string(), parent),
+                (repo.agent_tag(), repo.agent_hash(), new_parent),
+            ]
+        );
+        let recipes = repo.runtime.recipes.lock().unwrap();
+        let from = format!("FROM {}\n", repo.project_tag());
+        assert!(recipes[0].starts_with(&from), "{}", recipes[0]);
+        assert!(recipes[2].starts_with(&from), "{}", recipes[2]);
+        assert!(recipes.iter().all(|recipe| !recipe.contains("sha256:")));
+        s.finish();
+    }
+
+    #[tokio::test]
+    async fn concurrent_project_retag_waits_for_a_session_agent_build() {
+        concurrent_retag_waits_for_the_agent_build(
+            "command::commands::workflow_preflight::image_contracts::stale_images::concurrent_project_retag_waits_for_a_session_agent_build",
+            HeldBuild::Session,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn concurrent_project_retag_waits_for_a_ready_agent_build() {
+        concurrent_retag_waits_for_the_agent_build(
+            "command::commands::workflow_preflight::image_contracts::stale_images::concurrent_project_retag_waits_for_a_ready_agent_build",
+            HeldBuild::Ready,
+        )
+        .await;
+    }
+
     #[tokio::test]
     async fn stale_project_label_rebuilds_project_then_agent_once_and_the_next_session_reuses() {
         let s = TestSandbox::for_test(TestCase::component("command::commands::workflow_preflight::image_contracts::stale_images::stale_project_label_rebuilds_project_then_agent_once_and_the_next_session_reuses"));

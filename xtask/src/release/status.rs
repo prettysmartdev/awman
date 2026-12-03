@@ -177,8 +177,8 @@ pub fn render(j: &Journal, w: Option<&World>, receipt: Result<(), String>) -> St
                 r.and_then(|r| r.reason.as_deref()).unwrap_or("")
             ));
         }
-        if !selection.hosts.iter().any(|h| h.host == "ssh") {
-            s.push_str("  sbx.linux-x64: NOT IN RELEASE\n");
+        if let Some(line) = super::runtime_smoke::linux_sbx_not_selected_line(selection) {
+            s.push_str(line);
         }
         s.push_str(super::runtime_smoke::sbx::LIMITS);
         s.push('\n');

@@ -220,8 +220,19 @@ pub(crate) fn build(s: &ValidatedSample) -> (Graph, Vec<Diagnostic>) {
         .min_by_key(|i| i.start);
     let mut lane: Vec<usize> = Vec::new();
     let mut first_adm_node = None;
-    if let Some(n) = first_adm.and_then(|i| node_of(i, "admission".into(), wait::PREPARATION, clip))
+    if let Some(mut n) =
+        first_adm.and_then(|i| node_of(i, "admission".into(), wait::PREPARATION, clip))
     {
+        // Admission work (the disposable Linux SBX export) refines the node
+        // instead of hiding inside it.
+        n.children = s
+            .intervals
+            .iter()
+            .filter(|c| {
+                c.closed() && first_adm.is_some_and(|a| c.parent.as_deref() == Some(&a.span_id))
+            })
+            .cloned()
+            .collect();
         let id = g.add(n);
         if let Some(r) = g.root {
             g.nodes[id].preds.push(r);
@@ -1003,26 +1014,42 @@ mod tests {
         );
     }
 
-    // The release is Mac-only SBX: `ci/gates.toml` declares one `release.sbx_smoke`
-    // entry, so a Linux SBX trace has no pinned binding and is never complete.
-    // WI 0165: when `sbx.linux-x64` returns to the manifest, delete this test and remove
-    // `#[cfg(any())]` from the Linux scheduling test below.
     #[test]
-    fn linux_sbx_is_not_in_the_mac_only_release_inventory() {
-        let tr = verified_with(SbxSelection::LinuxSelected, 300);
+    fn a_linux_sbx_trace_under_a_mac_only_pin_is_incomplete() {
+        let mut tr = verified_with(SbxSelection::LinuxSelected, 300);
+        for e in &mut tr.events {
+            e.context.selection = SbxSelection::MacOnly;
+            if e.name() == "attempt.pinned" {
+                e.input.data.insert(
+                    "inventory".into(),
+                    serde_json::to_value(inventory(SbxSelection::MacOnly)).unwrap(),
+                );
+            }
+        }
+        let (_, p) = path(&tr);
+        assert_ne!(p.verdict, Verdict::Complete);
+    }
+
+    #[test]
+    fn a_linux_selected_pin_without_linux_sbx_events_is_incomplete() {
+        let mut tr = verified_with(SbxSelection::LinuxSelected, 300);
+        tr.events
+            .retain(|e| e.input.binding.check_id.as_deref() != Some("sbx.linux-x64"));
+        for (sequence, e) in tr.events.iter_mut().enumerate() {
+            e.sequence = sequence as u64;
+        }
         let (s, p) = path(&tr);
         assert_eq!(p.verdict, Verdict::Incomplete);
         assert!(
             s.reasons
                 .iter()
-                .any(|d| d.code == reason::REQUIRED_BINDING_MISSING
+                .any(|d| d.code == reason::REQUIRED_EVENT_MISSING
                     && d.message.contains("sbx.linux-x64")),
             "{:#?}",
             s.reasons
         );
     }
 
-    #[cfg(any())]
     #[test]
     fn docker_gates_linux_sbx_even_when_another_slot_is_free() {
         let tr = verified_with(SbxSelection::LinuxSelected, 300);

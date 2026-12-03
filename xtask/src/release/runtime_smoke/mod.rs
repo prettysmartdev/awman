@@ -50,8 +50,8 @@ pub(crate) fn validate_plan(plan: &Plan) -> Step {
             ));
         }
     }
-    // Accept the previous two-host plan only to reconcile a superseded attempt.
-    // The manifest planner now emits the Mac declaration alone.
+    // Current plans declare Mac and conditional Linux. Keep the legacy Mac-only
+    // shape parseable for pinned resumes, supersede cleanup and abandon.
     if !matches!(plan.sbx_smoke.len(), 1 | 2) {
         return Err(bad());
     }
@@ -95,41 +95,79 @@ pub(crate) fn validate_plan(plan: &Plan) -> Step {
     Ok(())
 }
 
-#[cfg(test)]
-mod legacy_plan_tests {
-    use super::*;
-
-    #[test]
-    fn previous_linux_sbx_plan_remains_readable_for_supersede_cleanup() {
-        let mut plan: serde_json::Value = serde_json::from_str(include_str!(
-            "../../../tests/release_contract/fixtures/release-plan.json"
-        ))
-        .unwrap();
-        plan["sbx_smoke"]
-            .as_array_mut()
-            .unwrap()
-            .push(serde_json::json!({
-                "id": SBX_SMOKE_LINUX,
-                "asset": "awman-linux-amd64",
-                "triple": "x86_64-unknown-linux-gnu",
-                "host": "ssh",
-                "selection": "explicit-linux-host",
-                "steps": SBX_SMOKE_STEPS,
-                "ready_agent": "claude",
-                "min_cli_version": "0.54.0",
-                "lifecycle_budget_seconds": 600,
-                "ready_budget_seconds": 420,
-                "budget_seconds": 1080
-            }));
-        let bytes = serde_json::to_vec(&plan).unwrap();
-        assert_eq!(Plan::parse(&bytes).unwrap().0.sbx_smoke.len(), 2);
-    }
-}
-
-pub(crate) fn selection() -> Step<SbxSelection> {
-    sbx::select(SBX_SMOKE_MAC, SBX_SMOKE_LINUX, None)
+pub(crate) fn selection(explicit: Option<&str>) -> Step<SbxSelection> {
+    sbx::select(SBX_SMOKE_MAC, SBX_SMOKE_LINUX, explicit)
         .map_err(|e| Stop::new("sbx-selection-changed", e.to_string()))
 }
+
+/// Refuse an unsatisfiable selection before probing any host.
+pub(crate) fn selection_in_plan(plan: &Plan, selected: &SbxSelection, commit: &str) -> Step {
+    if let Some(h) = selected.hosts.iter().find(|h| h.host == "ssh") {
+        if !plan.sbx_smoke.iter().any(|p| p.id == h.id) {
+            return Err(Stop::new("manifest-stale", format!(
+                "the release plan at {} predates Linux SBX selection; LINUX_HOST={} cannot select sbx.linux-x64 for it",
+                &commit[..commit.len().min(12)], h.destination.as_deref().unwrap_or_default()
+            )).with_remedy("run make release without LINUX_HOST (a saved host serves KVM and Docker), or release a commit whose ci/gates.toml declares sbx.linux-x64"));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn linux_sbx_not_selected_line(sel: &SbxSelection) -> Option<&'static str> {
+    (!sel.hosts.iter().any(|h| h.host == "ssh")).then_some(
+        "  sbx.linux-x64: NOT SELECTED (no explicit LINUX_HOST when this attempt was pinned)\n",
+    )
+}
+
+fn resume_command(
+    j: &super::journal::Journal,
+    linux_host: Option<&str>,
+    supersede: bool,
+) -> String {
+    let mut cmd = format!("make release VERSION={}", j.version);
+    if let Some(host) = linux_host {
+        cmd.push_str(&format!(" LINUX_HOST={host}"));
+    }
+    if j.rehearsal {
+        cmd.push_str(" REHEARSE=1");
+    }
+    if let Some(repo) = &j.disposable_repo {
+        cmd.push_str(&format!(" REHEARSAL_REPO={repo}"));
+    }
+    if supersede {
+        cmd.push_str(" SUPERSEDE=1");
+    }
+    cmd
+}
+
+fn selection_admits(
+    j: &super::journal::Journal,
+    s: &SbxSelection,
+    explicit: Option<&str>,
+    passed: &std::collections::BTreeSet<String>,
+) -> Step {
+    let current = selection(explicit)?;
+    s.admits(&current, passed).map_err(|message| {
+        let host = s.hosts.iter().find(|h| h.host == "ssh").and_then(|h| h.destination.as_deref());
+        let cmd = resume_command(j, host, false);
+        let sealed = j.release.seal_sha256.is_some();
+        let remedy = match (host, explicit, sealed) {
+            (None, Some(_), true) => format!("run {cmd}; a sealed selection cannot change, publish it or choose a new version"),
+            (None, Some(now), false) => format!("run {cmd} (the saved host still serves KVM and Docker); to add Linux SBX start a new attempt: {}", resume_command(j, Some(now), true)),
+            (Some(_), Some(_), true) => format!("run {cmd}; a sealed selection cannot change"),
+            (Some(_), Some(now), false) => format!("run {cmd}; to move to {now} start a new attempt: {}", resume_command(j, Some(now), true)),
+            _ => format!("run {cmd}"),
+        };
+        let message = match (host, explicit) {
+            (None, Some(now)) => format!("this attempt was pinned with SBX on the Mac only; LINUX_HOST={now} would add the Linux SBX check"),
+            (Some(h), None) => format!("this attempt selected Linux SBX on {h} and sbx.linux-x64 has not passed; omitting LINUX_HOST would drop a required check"),
+            (Some(h), Some(now)) => format!("this attempt selected Linux SBX on {h}; LINUX_HOST={now} would substitute another host"),
+            _ => message,
+        };
+        Stop::new("sbx-selection-changed", message).with_remedy(remedy)
+    })
+}
+
 fn frozen<'a>(ctx: &'a Ctx<'_>) -> Step<&'a SbxSelection> {
     let s = ctx.j.sbx_selection.as_ref().ok_or_else(|| {
         Stop::new(
@@ -142,6 +180,13 @@ fn frozen<'a>(ctx: &'a Ctx<'_>) -> Step<&'a SbxSelection> {
         .iter()
         .find(|h| h.host == "ssh")
         .and_then(|h| h.destination.as_deref());
+    if legacy_linux_host.is_some() && legacy_linux_host != ctx.j.linux_host.as_deref() {
+        return Err(Stop::new(
+            "state-corrupt",
+            "frozen SBX destination differs from the KVM/Docker host",
+        ));
+    }
+    selection_in_plan(&ctx.plan, s, &ctx.j.commit)?;
     if *s
         != sbx::select(SBX_SMOKE_MAC, SBX_SMOKE_LINUX, legacy_linux_host)
             .map_err(|e| Stop::new("state-corrupt", e.to_string()))?
@@ -158,14 +203,8 @@ fn target(h: &sbx::SbxHostSelection) -> Target {
         None => Target::Local,
     }
 }
-pub(crate) fn selection_check(ctx: &Ctx) -> Step {
+pub(crate) fn selection_check(ctx: &Ctx, explicit: Option<&str>) -> Step {
     let s = frozen(ctx)?;
-    if s.hosts.iter().any(|h| h.host == "ssh") {
-        return Err(Stop::new(
-            "sbx-selection-changed",
-            "this attempt selected Linux SBX, which is outside the release; run make release SUPERSEDE=1",
-        ));
-    }
     // Only verified complete evidence permits omission of an already completed Linux host.
     let mut passed = std::collections::BTreeSet::new();
     for (id, r) in &ctx.j.sbx_smoke {
@@ -176,8 +215,7 @@ pub(crate) fn selection_check(ctx: &Ctx) -> Step {
             passed.insert(id.clone());
         }
     }
-    s.admits(&selection()?, &passed)
-        .map_err(|m| Stop::new("sbx-selection-changed", m))
+    selection_admits(&ctx.j, s, explicit, &passed)
 }
 pub(crate) fn preflight(
     w: &super::world::World,
@@ -209,6 +247,109 @@ pub(crate) fn preflight(
                 ..s
             })?;
     }
+    Ok(())
+}
+
+/// Only explicit frozen SSH selections exercise export. Doctor calls preflight
+/// alone. Keep admission outside readiness evidence and the immutable seal.
+pub(crate) fn admit(
+    w: &super::world::World,
+    store: &super::journal::Store,
+    selected: &SbxSelection,
+    records: &BTreeMap<String, SbxSmokeRecord>,
+    command: &str,
+) -> Step {
+    for h in &selected.hosts {
+        if h.host != "ssh"
+            || records
+                .get(&h.id)
+                .is_some_and(|r| matches!(r.outcome.as_str(), "passed" | "failed"))
+        {
+            continue;
+        }
+        let dir = store.path(&format!("sbx-admission/{}", h.id));
+        // Attribute the disposable export inside this attempt's admission
+        // interval (requirement set v3); a kill records nothing, like SIGKILL.
+        let recorder = store.timing_recorder();
+        let span = recorder.as_ref().map(|r| {
+            let mut input =
+                EventInput::interval("admission", "admission.sbx-export", Default::default())
+                    .datum("obligation", h.id.clone())
+                    .datum("destination", h.destination.clone().unwrap_or_default());
+            input.parent_span_id = r.open_span("admission");
+            r.begin(w.clock.now(), input)
+        });
+        let admitted = w.sbx_smoke_admit(&target(h), &dir);
+        if let (Some(r), Some(span)) = (&recorder, &span) {
+            match &admitted {
+                Ok(a) => r.end(
+                    w.clock.now(),
+                    span,
+                    Outcome::Succeeded,
+                    serde_json::Map::from_iter([
+                        ("modelled".to_string(), a.modelled.into()),
+                        ("cleanup_verified".to_string(), a.cleanup_verified.into()),
+                    ]),
+                ),
+                Err(s) if s.kind == super::error::Kind::Killed => {}
+                Err(s) => r.end_with_reason(
+                    w.clock.now(),
+                    span,
+                    super::timing::lifecycle::outcome_of(s.kind),
+                    Some(&s.code),
+                    Default::default(),
+                ),
+            }
+        }
+        let record = admitted.map_err(|s| {
+            let detail = s.message.clone();
+            let recovery = if matches!(s.code.as_str(), "sbx-smoke-failed" | "sbx-smoke-invalid") {
+                format!("inspect retained evidence at {}; start a new unsealed attempt: {command} SUPERSEDE=1", dir.display())
+            } else {
+                format!("repair the named prerequisite on {}, then run {command}; owned resources must reconcile before retry", h.destination.as_deref().unwrap_or_default())
+            };
+            Stop { message: format!("{}: {} (logs {})", h.id, detail, dir.display()),
+                remedy: recovery, ..s }
+        })?;
+        if w.sbx_transport.is_some() && (record.modelled || !record.cleanup_verified) {
+            return Err(Stop::new(
+                "sbx-smoke-invalid",
+                "production export admission lacks verified cleanup",
+            ));
+        }
+        store.log(
+            "preflight",
+            &format!(
+                "{} OCI admission sha256={} modelled={} cleanup_verified={} logs={}",
+                h.id,
+                crate::evidence::digest::input_digest(&record)?,
+                record.modelled,
+                record.cleanup_verified,
+                dir.display()
+            ),
+        );
+    }
+    Ok(())
+}
+
+pub(crate) fn supersede_admission(w: &super::world::World, store: &super::journal::Store) -> Step {
+    let dir = store.path("sbx-admission/sbx.linux-x64");
+    if !dir.exists() {
+        return Ok(());
+    }
+    if let Some(t) = &w.sbx_transport {
+        sbx::reconcile_admission(&dir, &t.ssh).map_err(|e| {
+            Stop::new(
+                "sbx-smoke-failed",
+                format!("admission supersede cleanup: {e:#}"),
+            )
+        })?;
+    }
+    std::fs::rename(
+        &dir,
+        dir.with_file_name(format!("sbx.linux-x64-superseded-{}", random_id()?)),
+    )
+    .map_err(anyhow::Error::from)?;
     Ok(())
 }
 pub(crate) fn job(ctx: &Ctx, id: &str) -> Step<Option<SbxSmokeJob>> {
@@ -245,7 +386,7 @@ pub(crate) fn job(ctx: &Ctx, id: &str) -> Step<Option<SbxSmokeJob>> {
         return Err(Stop::new("retained-bytes-missing", "SBX asset changed"));
     }
     let binding = SbxSmokeBinding {
-        schema: sbx::SCHEMA,
+        schema: sbx::BINDING_SCHEMA,
         obligation: id.into(),
         triple: p.triple.clone(),
         commit: ctx.j.commit.clone(),
@@ -274,6 +415,18 @@ pub(crate) fn job(ctx: &Ctx, id: &str) -> Step<Option<SbxSmokeJob>> {
 }
 fn verify_one(ctx: &Ctx, id: &str) -> Step {
     let j = job(ctx, id)?.ok_or_else(|| Stop::new("sbx-smoke-invalid", "missing SBX asset"))?;
+    // Only Linux acceptance changed with the current schema; Mac evidence
+    // of the earlier schema still verifies under its unchanged rules.
+    if ctx.w.production && matches!(j.target, Target::Ssh { .. }) {
+        let path = j.out_dir.join("report.json");
+        if let Ok(bytes) = std::fs::read(&path) {
+            if let Ok(raw) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+                if let Some(schema) = raw["schema"].as_u64().filter(|n| *n < sbx::SCHEMA as u64) {
+                    return Err(recovery(ctx, Stop::new("sbx-smoke-invalid", format!("{id}: retained evidence (schema {schema}) predates the current acceptance policy")), true));
+                }
+            }
+        }
+    }
     let record = ctx.w.hosts.sbx_smoke_verify(&j)?;
     if ctx.j.sbx_smoke.get(id) != Some(&record) {
         return Err(Stop::new(
@@ -282,6 +435,30 @@ fn verify_one(ctx: &Ctx, id: &str) -> Step {
         ));
     }
     Ok(())
+}
+
+fn recovery(ctx: &Ctx, stop: Stop, supersede: bool) -> Stop {
+    let selected = frozen(ctx).ok();
+    let host = selected
+        .as_ref()
+        .and_then(|s| s.hosts.iter().find(|h| h.host == "ssh"))
+        .and_then(|h| h.destination.as_deref());
+    let sealed = ctx.j.release.seal_sha256.is_some();
+    let command = resume_command(&ctx.j, host, supersede && !sealed);
+    let remedy = if sealed {
+        format!("a sealed identity cannot change; publish it or choose a new version; retained evidence: {}", ctx.store.path("sbx-smoke").display())
+    } else if supersede {
+        format!(
+            "inspect retained evidence at {}; start a new unsealed attempt: {command}",
+            ctx.store.path("sbx-smoke").display()
+        )
+    } else {
+        format!(
+            "repair the named prerequisite, then run {command}; retained evidence: {}",
+            ctx.store.path("sbx-smoke").display()
+        )
+    };
+    stop.with_remedy(remedy)
 }
 fn outcome(id: &str, r: &SbxSmokeRecord) -> Step {
     if r.outcome == "passed" {
@@ -407,8 +584,15 @@ pub(crate) fn resume(ctx: &mut Ctx) -> Step {
             );
         }
     }
-    selection_check(ctx)?;
     preflight(ctx.w, &ctx.plan, frozen(ctx)?, &ctx.j.sbx_smoke)
+        .map_err(|s| recovery(ctx, s, false))?;
+    admit(
+        ctx.w,
+        &ctx.store,
+        frozen(ctx)?,
+        &ctx.j.sbx_smoke,
+        &resume_command(&ctx.j, ctx.j.linux_host.as_deref(), false),
+    )
 }
 
 pub(crate) fn tick(ctx: &mut Ctx) -> Step {
@@ -428,7 +612,8 @@ pub(crate) fn tick(ctx: &mut Ctx) -> Step {
             continue;
         }
         if let Some(r) = ctx.j.sbx_smoke.get(id).filter(|r| r.outcome == "failed") {
-            ctx.deferred.push(outcome(id, r).unwrap_err());
+            ctx.deferred
+                .push(recovery(ctx, outcome(id, r).unwrap_err(), true));
             continue;
         }
         if let Some(worker) = ctx.sbx_workers.get(id) {
@@ -480,7 +665,8 @@ pub(crate) fn tick(ctx: &mut Ctx) -> Step {
                     ctx.j.sbx_smoke.insert(id.clone(), r);
                     ctx.save()?;
                     if let Err(e) = result {
-                        ctx.deferred.push(e);
+                        let terminal = e.code == "sbx-smoke-failed";
+                        ctx.deferred.push(recovery(ctx, e, terminal));
                     }
                 }
                 Err(e)
@@ -564,7 +750,17 @@ pub(crate) fn tick(ctx: &mut Ctx) -> Step {
                         .iter()
                         .any(|d| d.message.starts_with(&format!("{n}:")))
             })
-            .count();
+            .count()
+            + ctx
+                .sbx_workers
+                .keys()
+                .filter(|id| {
+                    ctx.plan
+                        .sbx_smoke
+                        .iter()
+                        .any(|other| &other.id == *id && other.host == h.host)
+                })
+                .count();
         let docker = crate::manifest::release_policy::DOCKER_NATIVE;
         let dependency_wait = h.host == "ssh"
             && ctx.plan.native(docker).is_some()
@@ -689,4 +885,505 @@ fn release_slot(ctx: &Ctx<'_>, id: &str, outcome: Outcome) {
             .with_outcome(outcome),
     );
     timing::close(ctx, id, "check", outcome);
+}
+
+#[cfg(test)]
+mod selection_tests {
+    use super::*;
+    use crate::release::{
+        forge_dir::{self, Dir, Fault},
+        journal::{Journal, StateRoot, Store},
+        run::{self, Options},
+        util::{read_json, write_json},
+    };
+    use awman_test_support::TestSandbox;
+    use serde_json::Value;
+    use std::sync::{atomic::AtomicBool, Arc};
+
+    const VERSION: &str = "v0.15.0";
+    const HOST: &str = "build@kvm1";
+    const CURRENT: &str =
+        include_str!("../../../tests/release_contract/fixtures/release-plan.json");
+    const LEGACY: &str =
+        include_str!("../../../tests/release_contract/fixtures/release-plan-mac-only-legacy.json");
+
+    struct Attempt {
+        _sandbox: TestSandbox,
+        dir: Dir,
+        w: crate::release::world::World,
+    }
+    impl Attempt {
+        fn new(id: &str, legacy: bool) -> Self {
+            let sandbox = TestSandbox::named(id);
+            let path = sandbox.work().join("world");
+            forge_dir::seed(
+                &path,
+                VERSION,
+                serde_json::from_str(if legacy { LEGACY } else { CURRENT }).unwrap(),
+            );
+            let dir = Dir { path };
+            dir.with(|s| {
+                s.source
+                    .config
+                    .insert("awman.release.linuxHost".into(), HOST.into());
+                s.faults.push(Fault {
+                    op: "checkpoint:seal".into(),
+                    nth: 1,
+                    effect: "crash".into(),
+                });
+            });
+            let w = forge_dir::world(&dir.path, Arc::new(AtomicBool::new(false)));
+            Self {
+                _sandbox: sandbox,
+                dir,
+                w,
+            }
+        }
+        fn run(&self, explicit: Option<&str>, supersede: bool, doctor: bool) -> Step {
+            run::run(
+                &self.w,
+                &StateRoot::new(self.dir.path.join("state"))?,
+                &Options {
+                    linux_host: explicit.map(str::to_owned),
+                    supersede,
+                    preflight_only: doctor,
+                    ..Default::default()
+                },
+            )
+        }
+        fn ctx(&self) -> Ctx<'_> {
+            let store = Store::open(&self.dir.path.join("state").join(VERSION)).unwrap();
+            let j = store.load().unwrap().unwrap();
+            let (plan, _) = Plan::parse(&std::fs::read(store.path("plan.json")).unwrap()).unwrap();
+            Ctx {
+                w: &self.w,
+                store,
+                j,
+                plan,
+                repo: self.w.forge.repo().unwrap(),
+                linux_host: Some(HOST.into()),
+                previous_owners: vec![],
+                deferred: vec![],
+                retried: Default::default(),
+                controller_sha256: "c".repeat(64),
+                hosts: BTreeMap::new(),
+                invoked: std::time::Instant::now(),
+                sbx_workers: BTreeMap::new(),
+                progress: None,
+                fresh: false,
+            }
+        }
+        fn calls(&self, prefix: &str) -> usize {
+            self.dir
+                .load()
+                .calls
+                .iter()
+                .filter(|s| s.starts_with(prefix))
+                .count()
+        }
+    }
+
+    #[test]
+    fn current_and_historical_plan_shapes_stay_pinned_and_bad_declarations_fail() {
+        let (current, _) = Plan::parse(CURRENT.as_bytes()).unwrap();
+        let (legacy, _) = Plan::parse(LEGACY.as_bytes()).unwrap();
+        assert_eq!(current.sbx_smoke.len(), 2);
+        assert_eq!(legacy.sbx_smoke.len(), 1);
+        let mut historical = current.clone();
+        historical.policy_sha256 = "a".repeat(64);
+        historical.manifest_sha256 = "b".repeat(64);
+        Plan::parse(&serde_json::to_vec(&historical).unwrap()).unwrap();
+        for bad in 0..5 {
+            let mut plan = current.clone();
+            match bad {
+                0 => plan.sbx_smoke.clear(),
+                1 => plan.sbx_smoke.push(plan.sbx_smoke[0].clone()),
+                2 => plan.sbx_smoke[0] = plan.sbx_smoke[1].clone(),
+                3 => plan.sbx_smoke[0].selection = "wrong".into(),
+                _ => plan.sbx_smoke[0].asset = "awman-linux-arm64".into(),
+            }
+            assert_eq!(
+                Plan::parse(&serde_json::to_vec(&plan).unwrap())
+                    .unwrap_err()
+                    .code,
+                "manifest-stale"
+            );
+        }
+    }
+
+    #[test]
+    fn rows_one_and_two_keep_saved_only_mac_selection_and_block_expansion() {
+        let a = Attempt::new("selection::mac_resume", false);
+        assert_eq!(a.run(None, false, false).unwrap_err().code, "killed");
+        let mut ctx = a.ctx();
+        assert_eq!(frozen(&ctx).unwrap().hosts.len(), 1);
+        selection_check(&ctx, None).unwrap();
+        let e = selection_check(&ctx, Some(HOST)).unwrap_err();
+        assert_eq!(e.code, "sbx-selection-changed");
+        assert_eq!(e.message, format!("this attempt was pinned with SBX on the Mac only; LINUX_HOST={HOST} would add the Linux SBX check"));
+        assert_eq!(e.remedy, format!("run make release VERSION={VERSION} (the saved host still serves KVM and Docker); to add Linux SBX start a new attempt: make release VERSION={VERSION} LINUX_HOST={HOST} SUPERSEDE=1"));
+        ctx.j.release.seal_sha256 = Some("a".repeat(64));
+        assert_eq!(selection_check(&ctx, Some(HOST)).unwrap_err().remedy, format!("run make release VERSION={VERSION}; a sealed selection cannot change, publish it or choose a new version"));
+        assert_eq!(a.calls("sbx-smoke-run sbx.linux-x64"), 0);
+    }
+
+    #[test]
+    fn rows_three_through_six_verify_complete_omission_and_refuse_drop_or_substitution() {
+        let a = Attempt::new("selection::linux_resume", false);
+        assert_eq!(a.run(Some(HOST), false, false).unwrap_err().code, "killed");
+        let mut ctx = a.ctx();
+        selection_check(&ctx, Some(HOST)).unwrap();
+        selection_check(&ctx, None).unwrap();
+        verify(&ctx).unwrap();
+        let e = selection_check(&ctx, Some("build@other")).unwrap_err();
+        assert_eq!(e.code, "sbx-selection-changed");
+        assert_eq!(e.message, format!("this attempt selected Linux SBX on {HOST}; LINUX_HOST=build@other would substitute another host"));
+        assert_eq!(e.remedy, format!("run make release VERSION={VERSION} LINUX_HOST={HOST}; to move to build@other start a new attempt: make release VERSION={VERSION} LINUX_HOST=build@other SUPERSEDE=1"));
+        ctx.j.release.seal_sha256 = Some("a".repeat(64));
+        assert_eq!(selection_check(&ctx, Some("build@other")).unwrap_err().remedy, format!("run make release VERSION={VERSION} LINUX_HOST={HOST}; a sealed selection cannot change"));
+        ctx.j.release.seal_sha256 = None;
+        let record = ctx.j.sbx_smoke.remove(SBX_SMOKE_LINUX).unwrap();
+        for outcome in [None, Some("blocked"), Some("failed"), Some("interrupted")] {
+            if let Some(outcome) = outcome {
+                let mut r = record.clone();
+                r.outcome = outcome.into();
+                ctx.j.sbx_smoke.insert(SBX_SMOKE_LINUX.into(), r);
+            }
+            let e = selection_check(&ctx, None).unwrap_err();
+            assert_eq!(e.code, "sbx-selection-changed");
+            assert_eq!(e.message, format!("this attempt selected Linux SBX on {HOST} and sbx.linux-x64 has not passed; omitting LINUX_HOST would drop a required check"));
+            assert_eq!(
+                e.remedy,
+                format!("run make release VERSION={VERSION} LINUX_HOST={HOST}")
+            );
+        }
+        ctx.j.sbx_smoke.insert(SBX_SMOKE_LINUX.into(), record);
+        ctx.j.linux_host = Some("build@other".into());
+        assert_eq!(
+            selection_check(&ctx, Some(HOST)).unwrap_err().code,
+            "state-corrupt"
+        );
+    }
+
+    #[test]
+    fn legacy_mac_plan_resumes_without_widening_and_explicit_admission_never_probes() {
+        let a = Attempt::new("selection::legacy_mac", true);
+        a.dir.with(|s| {
+            s.script
+                .sbx_smoke_unavailable
+                .insert(SBX_SMOKE_MAC.into(), "must not probe".into());
+        });
+        for doctor in [false, true] {
+            assert_eq!(
+                a.run(Some(HOST), false, doctor).unwrap_err().code,
+                "manifest-stale"
+            );
+        }
+        assert_eq!(a.calls("dispatch "), 0);
+        a.dir.with(|s| {
+            s.script.sbx_smoke_unavailable.clear();
+        });
+        assert_eq!(a.run(None, false, false).unwrap_err().code, "killed");
+        let ctx = a.ctx();
+        assert_eq!(ctx.plan.sbx_smoke.len(), 1);
+        selection_check(&ctx, None).unwrap();
+        assert_eq!(
+            selection_check(&ctx, Some(HOST)).unwrap_err().code,
+            "sbx-selection-changed"
+        );
+        drop(ctx);
+        a.run(None, false, false).unwrap();
+        assert_eq!(a.calls("sbx-smoke-run sbx.linux-x64"), 0);
+    }
+
+    #[test]
+    fn selected_linux_raw_evidence_is_required_and_tampering_never_licenses_omission() {
+        let a = Attempt::new("selection::evidence", false);
+        assert_eq!(a.run(Some(HOST), false, false).unwrap_err().code, "killed");
+        let mut ctx = a.ctx();
+        let original = ctx.j.sbx_smoke.remove(SBX_SMOKE_LINUX).unwrap();
+        assert_eq!(verify(&ctx).unwrap_err().code, "sbx-smoke-invalid");
+        ctx.j.sbx_smoke.insert(SBX_SMOKE_LINUX.into(), original);
+        let file = ctx.store.path("sbx-smoke/sbx.linux-x64/raw.json");
+        let raw: Value = read_json(&file).unwrap();
+        for edit in [
+            "steps",
+            "source",
+            "asset",
+            "selection",
+            "schema",
+            "outcome",
+            "deadline",
+        ] {
+            let mut damaged = raw.clone();
+            match edit {
+                "steps" => {
+                    damaged["steps"].as_array_mut().unwrap().pop();
+                }
+                "source" => damaged["binding"]["commit"] = "f".repeat(40).into(),
+                "asset" => damaged["binding"]["asset_sha256"] = "f".repeat(64).into(),
+                "selection" => damaged["binding"]["selection_sha256"] = "f".repeat(64).into(),
+                "schema" => damaged["binding"]["schema"] = 0.into(),
+                "deadline" => {
+                    damaged["outcome"] = "failed".into();
+                    damaged["reason"] = "deadline".into();
+                }
+                _ => damaged["outcome"] = "blocked".into(),
+            }
+            write_json(&file, &damaged).unwrap();
+            assert_eq!(
+                verify(&ctx).unwrap_err().code,
+                "sbx-smoke-invalid",
+                "{edit}"
+            );
+            assert_eq!(
+                selection_check(&ctx, None).unwrap_err().code,
+                "sbx-smoke-invalid",
+                "{edit}"
+            );
+        }
+        write_json(&file, &raw).unwrap();
+        verify(&ctx).unwrap();
+        assert_eq!(a.calls("sbx-smoke-run sbx.linux-x64"), 1);
+        assert_eq!(a.calls("upload "), 0);
+    }
+
+    #[test]
+    fn legacy_linux_complete_omission_keeps_pinned_bytes_and_reverifies_cli_identity() {
+        let a = Attempt::new("selection::legacy_linux", false);
+        a.dir.with(|s| {
+            let plan = s.plans.get_mut("default").unwrap();
+            plan["policy_sha256"] = "a".repeat(64).into();
+            plan["manifest_sha256"] = "b".repeat(64).into();
+        });
+        assert_eq!(a.run(Some(HOST), false, false).unwrap_err().code, "killed");
+        let before = a.ctx();
+        let pinned = before.j.plan_sha256.clone();
+        let selection = before.j.sbx_selection.clone();
+        let record = before.j.sbx_smoke[SBX_SMOKE_LINUX].clone();
+        drop(before);
+        a.dir.with(|s| {
+            s.source
+                .config
+                .insert("awman.release.linuxHost".into(), "build@other".into());
+        });
+        assert_eq!(
+            a.run(None, false, false).unwrap_err().code,
+            "linux-host-changed"
+        );
+        a.dir.with(|s| {
+            s.source
+                .config
+                .insert("awman.release.linuxHost".into(), HOST.into());
+        });
+        a.run(None, false, false).unwrap();
+        let ctx = a.ctx();
+        assert_eq!(ctx.j.plan_sha256, pinned);
+        assert_eq!(ctx.j.sbx_selection, selection);
+        assert_eq!(ctx.j.sbx_smoke[SBX_SMOKE_LINUX], record);
+        assert_eq!(a.calls("sbx-smoke-run sbx.linux-x64"), 1);
+        let evidence: Value = read_json(&ctx.store.path("evidence/release-evidence.json")).unwrap();
+        assert_eq!(evidence["gates"][SBX_SMOKE_LINUX], "passed");
+        assert_eq!(
+            evidence["sbx_selection"],
+            serde_json::to_value(selection).unwrap()
+        );
+    }
+
+    fn rejected_linux_outcome(id: &str, outcome: &str, reason: &str, code: &str) {
+        let a = Attempt::new(id, false);
+        a.dir.with(|s| {
+            s.script.sbx_smoke.insert(
+                SBX_SMOKE_LINUX.into(),
+                crate::release::forge_dir::NativeScript {
+                    outcome: Some(outcome.into()),
+                    reason_code: Some(reason.into()),
+                    ..Default::default()
+                },
+            );
+        });
+        assert_eq!(a.run(Some(HOST), false, false).unwrap_err().code, code);
+        let ctx = a.ctx();
+        assert_eq!(verify(&ctx).unwrap_err().code, code);
+        assert_eq!(a.calls("upload "), 0);
+        assert_eq!(
+            selection_check(&ctx, None).unwrap_err().code,
+            "sbx-selection-changed"
+        );
+    }
+
+    #[test]
+    fn authentic_linux_blocked_evidence_cannot_seal() {
+        rejected_linux_outcome(
+            "selection::blocked",
+            "blocked",
+            "sbx-not-signed-in",
+            "sbx-smoke-blocked",
+        );
+    }
+
+    #[test]
+    fn authentic_linux_product_failure_cannot_seal() {
+        rejected_linux_outcome(
+            "selection::failed",
+            "failed",
+            "readiness",
+            "sbx-smoke-failed",
+        );
+    }
+
+    #[test]
+    fn authentic_linux_timeout_cannot_seal() {
+        rejected_linux_outcome(
+            "selection::deadline",
+            "failed",
+            "deadline",
+            "sbx-smoke-failed",
+        );
+    }
+
+    #[test]
+    fn completed_linux_obligation_still_expires_at_the_seal() {
+        let a = Attempt::new("selection::expired", false);
+        assert_eq!(a.run(Some(HOST), false, false).unwrap_err().code, "killed");
+        a.dir.with(|s| s.clock += chrono::Duration::days(15));
+        assert_eq!(
+            a.run(None, false, false).unwrap_err().code,
+            "evidence-expired"
+        );
+        assert_eq!(a.calls("upload "), 0);
+        assert_eq!(a.calls("sbx-smoke-run sbx.linux-x64"), 1);
+    }
+
+    #[test]
+    fn unfinished_drop_precedes_missing_saved_host_and_supersede_reconciles_the_frozen_target() {
+        let a = Attempt::new("selection::unfinished", false);
+        a.dir.with(|s| {
+            s.faults.clear();
+            s.faults.push(Fault {
+                op: format!("sbx_smoke:{SBX_SMOKE_LINUX}"),
+                nth: 1,
+                effect: "crash".into(),
+            });
+        });
+        assert_eq!(a.run(Some(HOST), false, false).unwrap_err().code, "killed");
+        a.dir.with(|s| {
+            s.source.config.remove("awman.release.linuxHost");
+        });
+        let e = a.run(None, false, false).unwrap_err();
+        assert_eq!(e.code, "sbx-selection-changed");
+        assert_eq!(
+            e.remedy,
+            format!("run make release VERSION={VERSION} LINUX_HOST={HOST}")
+        );
+        a.dir.with(|s| {
+            s.source
+                .config
+                .insert("awman.release.linuxHost".into(), HOST.into());
+        });
+        a.run(None, true, false).unwrap();
+        assert_eq!(a.calls("sbx-smoke-reconcile sbx.linux-x64"), 1);
+        assert_eq!(a.calls("sbx-smoke-run sbx.linux-x64"), 1);
+        assert_eq!(frozen(&a.ctx()).unwrap().hosts.len(), 1);
+    }
+
+    #[test]
+    fn supersede_changes_only_unsealed_selection_and_claim_carries_frozen_host() {
+        let a = Attempt::new("selection::supersede", false);
+        assert_eq!(a.run(Some(HOST), false, false).unwrap_err().code, "killed");
+        let ctx = a.ctx();
+        let claim = a.w.forge.read_claim(&ctx.claim_key()).unwrap().unwrap();
+        let doc: Value = serde_json::from_slice(&claim.files["claim.json"]).unwrap();
+        assert_eq!(doc["linux_host"], HOST);
+        assert_eq!(
+            doc["sbx_selection"],
+            serde_json::to_value(&ctx.j.sbx_selection).unwrap()
+        );
+        drop(ctx);
+        a.run(None, true, false).unwrap();
+        let ctx = a.ctx();
+        assert_eq!(ctx.j.generation, 2);
+        assert_eq!(frozen(&ctx).unwrap().hosts.len(), 1);
+        drop(ctx);
+        assert_eq!(
+            a.run(Some(HOST), true, false).unwrap_err().code,
+            "supersede-refused"
+        );
+        let archived = std::fs::read_dir(a.dir.path.join("state"))
+            .unwrap()
+            .filter_map(Result::ok)
+            .any(|e| e.file_name().to_string_lossy().starts_with("superseded-"));
+        assert!(archived);
+    }
+
+    #[test]
+    fn recovery_command_keeps_rehearsal_identity() {
+        let a = Attempt::new("selection::recovery", false);
+        assert_eq!(a.run(None, false, false).unwrap_err().code, "killed");
+        let mut j: Journal = a.ctx().j;
+        j.rehearsal = true;
+        j.disposable_repo = Some("example/disposable".into());
+        assert_eq!(resume_command(&j, Some(HOST), true), format!("make release VERSION={VERSION} LINUX_HOST={HOST} REHEARSE=1 REHEARSAL_REPO=example/disposable SUPERSEDE=1"));
+    }
+    #[test]
+    fn linux_dispatch_waits_for_docker_and_counts_native_and_sbx_workers() {
+        let a = Attempt::new("scheduling::linux_capacity", false);
+        assert_eq!(a.run(Some(HOST), false, false).unwrap_err().code, "killed");
+        let mut ctx = a.ctx();
+        ctx.j.sbx_smoke.remove(SBX_SMOKE_LINUX);
+        let docker = crate::manifest::release_policy::DOCKER_NATIVE;
+        let completed = ctx.j.native.remove(docker).unwrap();
+        tick(&mut ctx).unwrap();
+        assert!(
+            ctx.sbx_workers.is_empty(),
+            "Docker is a dependency even with a free slot"
+        );
+        ctx.j.native.insert(docker.into(), completed);
+        let native = ctx.plan.native("native.linux-x64").unwrap().clone();
+        ctx.j.native.remove(&native.id);
+        ctx.hosts.insert(
+            native.id.clone(),
+            ctx.w.hosts.host(&native, Some(HOST)).unwrap(),
+        );
+        let mut extra = ctx
+            .plan
+            .sbx_smoke
+            .iter()
+            .find(|p| p.id == SBX_SMOKE_LINUX)
+            .unwrap()
+            .clone();
+        extra.id = "capacity-fixture".into();
+        ctx.plan.sbx_smoke.push(extra);
+        let (release, waiting) = std::sync::mpsc::channel::<()>();
+        ctx.sbx_workers.insert(
+            "capacity-fixture".into(),
+            std::thread::spawn(move || {
+                let _ = waiting.recv();
+                Err(Stop::new("interrupted", "fixture worker stopped"))
+            }),
+        );
+        tick(&mut ctx).unwrap();
+        assert!(
+            !ctx.sbx_workers.contains_key(SBX_SMOKE_LINUX),
+            "two existing SSH consumers occupy both slots"
+        );
+        drop(release);
+        ctx.sbx_workers
+            .remove("capacity-fixture")
+            .unwrap()
+            .join()
+            .unwrap()
+            .unwrap_err();
+        tick(&mut ctx).unwrap();
+        assert!(
+            ctx.sbx_workers.contains_key(SBX_SMOKE_LINUX),
+            "Docker is complete and one slot is now free"
+        );
+        ctx.sbx_workers
+            .remove(SBX_SMOKE_LINUX)
+            .unwrap()
+            .join()
+            .unwrap()
+            .unwrap();
+    }
 }

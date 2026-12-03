@@ -11,6 +11,19 @@ use crate::release::{
 use std::collections::{BTreeMap, BTreeSet};
 
 pub(crate) fn cleanup_attempt(w: &World, store: &Store, journal: &Journal) -> Step {
+    let admission = store.path("sbx-admission/sbx.linux-x64");
+    if let Some(t) = w
+        .sbx_transport
+        .as_ref()
+        .filter(|_| admission.join("intent.json").exists())
+    {
+        super::sbx::reconcile_admission(&admission, &t.ssh).map_err(|e| {
+            Stop::new(
+                "sbx-smoke-failed",
+                format!("admission owned cleanup: {e:#}"),
+            )
+        })?;
+    }
     let (plan, digest) =
         Plan::parse(&std::fs::read(store.path("plan.json")).map_err(anyhow::Error::from)?)?;
     if digest != journal.plan_sha256 {

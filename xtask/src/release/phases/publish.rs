@@ -7,10 +7,10 @@
 //! ledger. The release's timing finish is `receipt.created`, recorded only
 //! after the first receipt is written, hashed and saved in the journal.
 
-use super::seal::{data, expiry, load_seal, measure, size_data, timed, timed_end};
+use super::seal::{data, draft_tag, expiry, load_seal, measure, size_data, timed, timed_end};
 use crate::release::error::{stop, Step, Stop};
 use crate::release::evidence::{
-    parse_sha256sums, tag_message, tag_seal, Receipt, ReceiptAsset, Seal,
+    draft_marker, parse_sha256sums, tag_message, tag_seal, Receipt, ReceiptAsset, Seal,
 };
 use crate::release::forge::{Ancestry, Merge, RefWrite, ReleaseInfo};
 use crate::release::plan::Plan;
@@ -30,7 +30,8 @@ fn draft(ctx: &Ctx) -> Step<ReleaseInfo> {
         .release
         .draft_id
         .ok_or_else(|| Stop::new("state-corrupt", "no draft recorded"))?;
-    ctx.w
+    let release = ctx
+        .w
         .forge
         .releases()?
         .into_iter()
@@ -40,7 +41,85 @@ fn draft(ctx: &Ctx) -> Step<ReleaseInfo> {
                 "seal-mismatch",
                 format!("sealed release {id} no longer exists"),
             )
-        })
+        })?;
+    // The release ID alone does not authenticate it: a release keeps its ID
+    // and asset IDs when its tag or notes are edited. Every irreversible step
+    // and every public verification reads it through here.
+    let tag = draft_tag(ctx);
+    if release.tag != tag {
+        stop!(
+            "seal-mismatch",
+            "release {id} is now attached to tag {:?}, not {tag}; it is never published or verified under {tag}",
+            release.tag
+        );
+    }
+    if !release.body.contains(&draft_marker(&ctx.j.operation)) {
+        stop!(
+            "seal-mismatch",
+            "release {id} no longer carries this attempt's ownership marker"
+        );
+    }
+    Ok(release)
+}
+
+/// The release holds exactly the sealed assets: the same unique names, IDs
+/// and sizes, every one completely uploaded, and no API digest that differs
+/// from the seal. Anything extra, missing, renamed, duplicated or incomplete
+/// is a mismatch; nothing is deleted or replaced.
+fn exact_inventory(release: &ReleaseInfo, seal: &Seal) -> Step {
+    let mut names: Vec<&str> = release.assets.iter().map(|a| a.name.as_str()).collect();
+    names.sort_unstable();
+    if let Some(w) = names.windows(2).find(|w| w[0] == w[1]) {
+        stop!(
+            "seal-mismatch",
+            "release {} holds more than one asset named {}",
+            release.id,
+            w[0]
+        );
+    }
+    let mut have: Vec<_> = release
+        .assets
+        .iter()
+        .map(|a| (a.name.clone(), a.id, a.size))
+        .collect();
+    let mut want: Vec<_> = seal
+        .assets
+        .iter()
+        .map(|a| (a.name.clone(), a.asset_id, a.size))
+        .collect();
+    have.sort();
+    want.sort();
+    if have != want {
+        stop!(
+            "seal-mismatch",
+            "release {} assets differ from the seal",
+            release.id
+        );
+    }
+    for a in &release.assets {
+        if a.state != "uploaded" {
+            stop!(
+                "seal-mismatch",
+                "release asset {} ({}) is in state {:?}, not uploaded",
+                a.name,
+                a.id,
+                a.state
+            );
+        }
+        let sealed = seal
+            .assets
+            .iter()
+            .find(|s| s.asset_id == a.id)
+            .map(|s| s.sha256.as_str());
+        if a.digest.is_some() && a.digest.as_deref() != sealed {
+            stop!(
+                "seal-mismatch",
+                "release asset {} digest differs from the seal",
+                a.name
+            );
+        }
+    }
+    Ok(())
 }
 
 /// A change of publication policy on main since the attempt was pinned
@@ -160,39 +239,7 @@ fn guard(ctx: &mut Ctx, step: &str) -> Step<ReleaseInfo> {
         );
     }
     let d = draft(ctx)?;
-    let mut have: Vec<_> = d
-        .assets
-        .iter()
-        .map(|a| (a.name.clone(), a.id, a.size))
-        .collect();
-    let mut want: Vec<_> = seal
-        .assets
-        .iter()
-        .map(|a| (a.name.clone(), a.asset_id, a.size))
-        .collect();
-    have.sort();
-    want.sort();
-    if have != want {
-        stop!(
-            "seal-mismatch",
-            "release {} assets differ from the seal",
-            d.id
-        );
-    }
-    for a in &d.assets {
-        let sealed = seal
-            .assets
-            .iter()
-            .find(|s| s.asset_id == a.id)
-            .map(|s| s.sha256.as_str());
-        if a.digest.is_some() && a.digest.as_deref() != sealed {
-            stop!(
-                "seal-mismatch",
-                "release asset {} digest differs from the seal",
-                a.name
-            );
-        }
-    }
+    exact_inventory(&d, &seal)?;
     // Expiry applies to every irreversible step that is still to happen,
     // including publication after the tag exists (design 7.16). Only the
     // read-only verification of an already published release skips it,
@@ -504,6 +551,9 @@ fn public_identity(ctx: &mut Ctx, seal: &Seal) -> Step<ReleaseInfo> {
             ctx.j.version
         );
     }
+    // Recovery after publication reaches verification without `guard`: the
+    // public inventory is compared with the seal here, before any receipt.
+    exact_inventory(&release, seal)?;
     Ok(release)
 }
 

@@ -73,15 +73,25 @@ the release plan: signed offline boot and persisted-state upgrade of the macOS
 asset, an Apple Containers session with it (suite `artifact-apple-smoke`),
 offline KVM boot of the Linux amd64 asset and a Docker session with it (suite
 `artifact-docker-smoke`). (4) The release-owned SBX smoke on the Mac, and on
-the Linux host when `LINUX_HOST` was explicitly set as the attempt was pinned
-(`[release.sbx_smoke.*]` in the manifest). The SBX provider artifact smoke is an
-opt-in diagnostic and does not gate release. (5) Anonymous verification of the
+the Linux host when `LINUX_HOST` was explicitly set (Make variable, exported
+environment variable or `--linux-host`) as the attempt was pinned
+(`[release.sbx_smoke.*]` in the manifest: `sbx.macos-arm64` with
+`selection = "always"`, `sbx.linux-x64` with
+`selection = "explicit-linux-host"`). A host taken only from the saved
+`awman.release.linuxHost` serves the KVM and Docker checks and does not select
+Linux SBX. A current release therefore has five or six real-host checks. The
+selection is frozen with the attempt; once selected, Linux SBX is required for
+the seal with no waiver, and no resume adds or drops it
+([release.md](release.md#sbx-host-selection)). `make validate-sbx` is a
+shell-lifecycle diagnostic and never release evidence. The SBX provider artifact
+smoke is an opt-in diagnostic and does not gate release. (5) Anonymous verification of the
 published bytes. Nothing else blocks. CI evidence is verified by
 the same gates-owned verifier exposed by `cargo xtask gates verify-release-evidence`,
 called in process by the release controller; native and SBX results are
 re-derived from their raw files by the release command; neither is trusted from
-a summary. The new Apple and Docker suites appear in no gate cell, so the
-`release` gate's cell set is unchanged.
+a summary. The Apple and Docker suites and both SBX smokes appear in no gate
+cell and in no workflow, so the `release` gate's cell set is unchanged by the
+SBX selection.
 
 **What moved off the release path, and where it runs now.**
 
@@ -249,7 +259,9 @@ local `uses: ./` action in `release.yml`; the workflow lint rejects each.
 - Hosted VMs cannot boot a guest (macOS guests cannot nest Hypervisor.framework).
   Guest boot and the Apple Containers, Docker and SBX smokes are therefore done
   by the release command on the operator's Apple Silicon Mac and on a Linux
-  host reached over SSH, not by a runner. Those hosts execute the already
+  host reached over SSH, not by a runner. That includes the Linux SBX smoke,
+  which the Mac controller drives over SSH when it is selected; no self-hosted
+  runner executes repository workflows. Those hosts execute the already
   attested bytes, from a prebuilt, digest-bound kit for the native checks and
   from the verified asset plus a fixed script for SBX; no checkout, Cargo or
   compile happens on them, and no GitHub token is sent to the Linux host. Their
@@ -296,8 +308,11 @@ The default `GITHUB_TOKEN` should be read-only; allow only pinned actions; keep
   `docs/11-runtimes.md`.
 - A release is built once, validated as those exact bytes, sealed as a draft and
   published by turning that draft into a release after one confirmation. A
-  published tag and published assets are never moved or replaced. The whole
-  procedure, recovery and rollback are in [release.md](release.md).
+  published tag and published assets are never moved or replaced. Asset uploads
+  and readbacks are bounded transfers (900 s per file) reconciled by name, size
+  and digest before any retry, and publication and public verification require
+  exactly the sealed asset inventory ([release.md](release.md#uploads)). The
+  whole procedure, recovery and rollback are in [release.md](release.md).
 - Source: pushed to `main` after PR review, or landed unchanged by `make release`
   from the validated release commit.
 - No crate is published to crates.io.
@@ -319,9 +334,9 @@ see [testing.md](testing.md#reproducing-a-ci-failure).
 
 ## Evidence limits
 
-The four required native checks and the Mac SBX smoke run only through `make release`, on exact attested bytes, and a missing, blocked or short result prevents sealing. No hosted-Mac compilation or Linux pass is native runtime proof. `make validate-native` is a broad operator diagnostic whose evidence directory is checked with `cargo xtask native-validation verify DIR`; it is not part of a release and cannot authorize one. Guest fixtures are pinned to published, architecture-specific archives; a pending pin blocks. Native results are operator evidence, not Actions attestations. Real native boot and upgrade, the real Apple Containers, Docker and SBX services, SSH transport, the Windows firewall and complete publication timing are measured separately in [release-measurements.md](release-measurements.md), not claimed by the local tests.
+The four required native checks, the Mac SBX smoke and, when an explicit `LINUX_HOST` selected it, the Linux SBX smoke run only through `make release`, on exact attested bytes, and a missing, blocked or short result prevents sealing. The developer diagnostic `make validate-sbx` proves the shell lifecycle only and cannot stand in for the release's exact-asset readiness on either host. No hosted-Mac compilation or Linux pass is native runtime proof. `make validate-native` is a broad operator diagnostic whose evidence directory is checked with `cargo xtask native-validation verify DIR`; it is not part of a release and cannot authorize one. Guest fixtures are pinned to published, architecture-specific archives; a pending pin blocks. Native results are operator evidence, not Actions attestations. Real native boot and upgrade, the real Apple Containers, Docker and SBX services, SSH transport, the Windows firewall and complete publication timing are measured separately in [release-measurements.md](release-measurements.md), not claimed by the local tests.
 
-Coverage and mutation results are diagnostics. Performance reports must distinguish cold builds, warm runs and queue time; a single run does not establish p95 or a flake rate. Dependency advisories are reviewed separately from the licenses, bans and sources gate.
+Coverage and mutation results are diagnostics. Performance reports must distinguish cold builds, warm runs and queue time; a single run does not establish p95 or a flake rate. Release timing reports additionally keep the Mac-only (five real-host checks) and Linux-selected (six) selections in separate cohorts, keep samples from earlier requirement sets as historical rather than relabelling them, and count the release from `DECIDED_AT` to the anonymous-verification receipt; an admission-only interval, a `REHEARSE=1` run and a fault-world rehearsal never qualify for publication p50/p95. Ongoing targets are every release under 60 minutes, a normal path of at most 45 minutes and p95 of at most 50 minutes; none is a measured result. Whoever performs a release reports its timing ([AGENTS.md](../../AGENTS.md#release-reliability-and-timing)). The rules are in [release-measurements.md](release-measurements.md). Dependency advisories are reviewed separately from the licenses, bans and sources gate.
 
 A provisioned `sandbox-coverage` job derives all grants from `boundary-sbx`
 requirements and reads the dedicated SBX HOME, operator label, provider-key

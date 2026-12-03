@@ -94,7 +94,8 @@ shell-words = { workspace = true }
 toml = { workspace = true }
 axum = { workspace = true }
 axum-server = { workspace = true }
-rusqlite = { workspace = true }
+# "hooks": race contracts interleave a second writer at an exact SQL statement.
+rusqlite = { workspace = true, features = ["hooks"] }
 uuid = { workspace = true }
 rcgen = { workspace = true }
 ring = { workspace = true }

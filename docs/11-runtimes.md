@@ -738,46 +738,101 @@ runtime is substituted.
 | Apple Containers | the Apple Silicon release Mac | The `container` CLI on `PATH` and its service running: `container system status` succeeds |
 | Docker | the Linux x86_64 release host, reached over SSH | A Docker Engine on that host. The SSH account runs `docker version` without a password, using `DOCKER_HOST` from its noninteractive environment or the default socket `/var/run/docker.sock`. A Docker context alone is not used |
 | Docker Sandboxes, always | the release Mac | `sbx` **0.54.0 or newer** on `PATH`, signed in (`sbx login`); `sbx ls --json` succeeds |
+| Docker Sandboxes, when selected | the Linux release host | `sbx` **0.54.0 or newer** on the SSH account's noninteractive `PATH`, signed in as that account; Git 2.32 or newer; and a Docker builder that can [export OCI images](#setting-up-the-linux-builder) |
 
 The release version requirement for `sbx` is higher than the one for
 [using the runtime](#docker-sandboxes-experimental). The Linux host also needs
-KVM for the builtin boot check. `make release-doctor` probes these services
+KVM for the builtin boot check. No API key, extra identity, source checkout or
+Rust toolchain is needed on it. `make release-doctor` probes these services
 without creating release test containers or sandboxes. The full prerequisite list is in the
 repository's [release runbook](../aspec/devops/release.md#prerequisites-the-prepared-environment).
 
 ### Selecting the Linux release host
 
-The Linux release host is always used for the KVM and Docker checks. Pass
-`LINUX_HOST` to name it:
+A Linux release host is always needed for the KVM and Docker checks. Whether
+Docker Sandboxes is *also* tested there depends on how you name it when the
+release starts:
 
 ```sh
-make release LINUX_HOST=user@host   # KVM and Docker on this Linux host; Docker Sandboxes on the Mac
-make release                        # uses the saved Linux host for KVM and Docker
+make release LINUX_HOST=user@host   # KVM, Docker and Docker Sandboxes on this Linux host
+make release                        # saved Linux host for KVM and Docker; Docker Sandboxes on the Mac only
 ```
 
-awman's release tool saves the host after the first successful preflight. A
-new clone needs `LINUX_HOST` or a saved host set with
-`git config --local awman.release.linuxHost user@host`. The host is fixed when
-the release starts; changing it requires a new attempt with `SUPERSEDE=1`.
-Run `make validate-sbx LINUX_HOST=user@host` to check Linux Docker Sandboxes
-separately. That diagnostic never blocks the release.
+| How the host is given | KVM and Docker | Docker Sandboxes |
+|---|---|---|
+| `LINUX_HOST` on the command line or in the environment | that host | the Mac and that host |
+| Only the saved host | the saved host | the Mac only |
+
+The host is saved after the first successful prerequisite check; a new clone
+needs `LINUX_HOST`, or
+`git config --local awman.release.linuxHost user@host`. A saved host never adds
+the Linux Docker Sandboxes check. An empty `LINUX_HOST` counts as not given, but
+a `LINUX_HOST` left exported in your shell counts as given.
+
+The choice is fixed for the whole release. If you started with `LINUX_HOST`,
+pass the same value each time you run the command again. You can leave it out
+only after the Linux Docker Sandboxes check has passed, and that check stays
+required. To add, remove or change the host before the release is sealed, start
+a new attempt with `SUPERSEDE=1`.
+
+`make validate-sbx LINUX_HOST=user@host` remains a quick shell-sandbox check you
+can run yourself at any time. It does not replace the release check.
+
+### Setting up the Linux builder
+
+The release checks the Linux host before it pushes or builds anything. It reads
+the account's tools, `sbx` version and sign-in, Docker and Buildx, then exports
+a tiny empty image with the account's current builder to confirm that OCI export
+works. The export leaves an entry in that builder's history and cache; nothing
+else is kept. It confirms the builder's export only, not everything
+`sbx` may do later.
+
+Docker's default `docker` builder with the classic image store cannot export OCI
+images. Choose one of these on the Linux host, as the SSH account:
+
+- Create and select a builder that runs in its own container:
+  `docker buildx create --name awman-oci --driver docker-container --use --bootstrap`.
+  This changes that account's default builder.
+- Or enable Docker Engine's containerd image store. Images in the classic store
+  are not visible while it is enabled, so check what the host relies on first.
+
+The selected builder must be running. The release never creates, starts or
+switches a builder, changes your Docker context or settings, or prunes anything.
+Confirm with `make release-doctor LINUX_HOST=user@host`. The doctor only reads,
+so it can report that export is not yet proven; `make release` proves it.
 
 ### What each check proves
 
 | Check | Proves | Does not prove |
 |---|---|---|
 | Apple Containers and Docker | The release binary selects the runtime, prepares images from a local test fixture without pulling, starts a real container, runs one session with a stand-in agent script and returns its output and exit code; only private test files are mounted; its containers and images are removed | Real agents or providers, authentication, registries, network policy, or other runtime features |
-| Docker Sandboxes | The signed-in `sbx` creates, inspects, runs, stops, restarts and removes a disposable shell sandbox; the guest and a private scratch workspace share files; the release binary reports `ready` for `claude` on the `sbx` runtime | **Provider authentication, effective agent policy, or a successful provider task.** Nothing is claimed for Windows or Linux arm64 |
+| Docker Sandboxes (Mac, and Linux when selected) | The signed-in `sbx` creates, inspects, runs, stops, restarts and removes a disposable shell sandbox; the guest and a private scratch workspace share files; the release binary reports `ready` for `claude` on the `sbx` runtime | **Provider authentication, effective agent policy, or a successful provider task.** Nothing is claimed for Windows or Linux arm64 |
 
 The checks never run an agent on your machine, send no API key to the Linux
 host, and never sign `sbx` in or out. They clean up their test containers, images
 and sandboxes, and never prune other objects.
 
+### Uploads and recovery
+
+After any stop, run the command again as its `recovery:` line says. Completed work
+is kept.
+
+- **Uploads.** Each file has 900 seconds. The command shows its name and size,
+  and the elapsed time when it finishes; there is no byte-by-byte progress. If
+  an upload times out, is interrupted or its reply is lost, the next run first
+  reads the draft release back. An identical file is kept, and only an
+  incomplete upload that the release itself made is replaced.
+- **Lost SSH connection.** The next step is taken only after the release has
+  confirmed that its remote process, sandboxes and temporary directory are gone.
+  If the host is unreachable, restore it and run the command again.
+- **Interrupted `SUPERSEDE=1`.** Keep `SUPERSEDE=1` while the recovery line
+  includes it.
+
 ### Repairing a blocked check
 
-`BLOCKED` means a prerequisite was missing. Fix it, check with
-`make release-doctor`, then run the same `make release` command again; completed
-work is kept.
+`BLOCKED` means a prerequisite or infrastructure problem. Fix it, check with
+`make release-doctor` (add `LINUX_HOST=user@host` if you selected Linux Docker
+Sandboxes), then run the same `make release` command again.
 
 | Reported | Fix |
 |---|---|
@@ -785,14 +840,20 @@ work is kept.
 | `docker-daemon-unavailable` | Start Docker on the Linux host, grant the SSH account access to the socket and log in again, then confirm `ssh user@host docker version`. For a non-default socket, set `DOCKER_HOST` for noninteractive SSH sessions |
 | `sbx-cli-missing` or `sbx-cli-too-old` | Install or upgrade `sbx` to 0.54.0 or newer on the named host |
 | `sbx-not-signed-in` | Run `sbx login` on the named host, as the account that runs the check |
+| `sbx-builder-unavailable` | Install or start Docker and Buildx for the SSH account, and start its current builder |
+| `sbx-oci-export-unsupported` | Give the SSH account a builder that can export OCI images ([setup](#setting-up-the-linux-builder)) |
 | `sbx-name-occupied` | A sandbox or remote directory already uses a name the check needs. Inspect it with `sbx ls` or on the host before removing anything |
 | `linux-host-unreachable` or `linux-host-prerequisite` | Restore noninteractive SSH, or install the tool named in the message |
-| `sbx-selection-changed` | Set `LINUX_HOST` as it was when the release started, or omit it for a Mac-only selection. To change the selection before the release is sealed, run with `SUPERSEDE=1` |
+| `sbx-selection-changed` | Run the command on the `recovery:` line. It either repeats the `LINUX_HOST` choice the release started with, or, to change that choice before the release is sealed, adds `SUPERSEDE=1`. A sealed release cannot change: publish it as selected or choose a new version |
+| `network` during an upload | Check your connection and run the same command |
+| `upload-conflict` | Inspect the draft release. An existing file that does not match is never replaced for you |
+| `seal-mismatch` | The sealed release was changed on GitHub. Do not publish it; choose a new version |
 
 `FAILED` is different: a check ran and found a defect, including a test object
 that could not be removed. Rerunning does not clear it. Inspect the evidence the
 message names, remove any leftover test objects it lists, fix the cause, commit,
-and run `make release SUPERSEDE=1`.
+and run `make release SUPERSEDE=1`, with `LINUX_HOST` again if you want the Linux
+Docker Sandboxes check.
 
 ---
 

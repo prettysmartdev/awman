@@ -165,7 +165,7 @@ clean:
 #   make release [VERSION=vX.Y.Z] [LINUX_HOST=user@host] [YES=1]
 #                [SUPERSEDE=1] [TAKEOVER=<owner>] [REHEARSE=1]
 # LINUX_HOST is passed only when explicitly supplied; Git config fallback is
-# for the required KVM/Docker host and never selects Linux SBX.
+# for KVM/Docker; an explicit value also selects required Linux SBX.
 RELEASE_ARGS = $(if $(VERSION),--version $(VERSION)) $(if $(LINUX_HOST),--linux-host $(LINUX_HOST))
 .PHONY: release release-status release-doctor release-abandon release-rehearse release-timings fixtures-pin
 # One-time fixture preparation, separate from the timed release. Publishes a
@@ -181,7 +181,7 @@ release-status:
 	@cargo xtask release status --version "$(VERSION)" $(if $(filter 1,$(REHEARSE)),--rehearse) $(if $(REHEARSAL_REPO),--rehearsal-repo $(REHEARSAL_REPO))
 
 # Prerequisites only: tools, GitHub, fixtures, Apple Containers, Linux KVM/Docker,
-# Mac SBX CLI/login. LINUX_HOST supplies the required KVM/Docker host.
+# Mac SBX CLI/login. Explicit LINUX_HOST also probes Linux SBX prerequisites.
 release-doctor:
 	@cargo xtask release doctor $(RELEASE_ARGS)
 

@@ -25,6 +25,21 @@ use std::path::{Path, PathBuf};
 #[path = "seal_timing_tests.rs"]
 mod timing_tests;
 
+#[cfg(test)]
+#[path = "seal_upload_tests.rs"]
+mod upload_tests;
+
+// Publication tests reuse the seal's fault-world harness above.
+#[cfg(test)]
+#[path = "publish_tests.rs"]
+mod publish_tests;
+
+/// Release-asset states GitHub uses for an upload that never completed
+/// (`starter` while a transfer is open or abandoned; `open` in the REST
+/// schema). Every other state, including a missing one, is not proof of an
+/// incomplete upload and never authorises a deletion.
+const INCOMPLETE_ASSET_STATES: [&str; 2] = ["starter", "open"];
+
 /// Name and tag of the draft: the version, or a disjoint rehearsal name.
 pub fn draft_tag(ctx: &Ctx) -> String {
     if ctx.j.rehearsal {
@@ -125,7 +140,12 @@ fn unacknowledged_upload(events: &[Event], draft: u64, name: &str) -> Option<Spa
             of_file
                 .iter()
                 .find(|e| e.input.edge == Edge::End && e.input.span_id == begin.input.span_id)
-                .is_none_or(|end| end.input.outcome == Some(Outcome::Unknown))
+                .is_none_or(|end| {
+                    matches!(
+                        end.input.outcome,
+                        Some(Outcome::Unknown | Outcome::Interrupted)
+                    )
+                })
         })
         .max_by_key(|e| e.observed_at)
         .and_then(|e| e.input.span_id.clone())
@@ -380,6 +400,10 @@ struct DraftFile<'a> {
     sha: &'a str,
     /// An earlier upload of this file whose response was never observed.
     unacknowledged: Option<SpanId>,
+    /// Local size of the verified bytes.
+    bytes: u64,
+    /// The attempt already recorded a seal: nothing may be replaced.
+    sealed: bool,
 }
 
 /// Upload missing files; keep identical ones; replace only owned stubs.
@@ -413,23 +437,62 @@ fn reconcile_file(
         name,
         path,
         sha,
+        bytes,
+        sealed,
         ref unacknowledged,
     } = file;
-    if let Some(a) = draft.assets.iter().find(|a| a.name == name) {
+    let named: Vec<&AssetInfo> = draft.assets.iter().filter(|a| a.name == name).collect();
+    if named.len() > 1 {
+        stop!(
+            "upload-conflict",
+            "draft {} holds {} assets named {name} ({:?}); none is adopted or deleted",
+            draft.id,
+            named.len(),
+            named.iter().map(|a| a.id).collect::<Vec<_>>()
+        );
+    }
+    if let Some(a) = named.first() {
         if a.state == "uploaded" {
+            // A completed asset is adopted only by name, size and digest.
+            if a.size != bytes {
+                stop!(
+                    "upload-conflict",
+                    "draft asset {name} ({}) holds {} bytes, not the verified {bytes}",
+                    a.id,
+                    a.size
+                );
+            }
             if same_bytes(ctx, span, draft.id, a, sha)? {
                 let disposition = if unacknowledged.is_some() {
                     "recovered-after-lost-response"
                 } else {
                     "retained"
                 };
-                return Ok((a.clone(), disposition));
+                return Ok(((*a).clone(), disposition));
             }
             stop!(
                 "upload-conflict",
                 "draft asset {name} ({}) has bytes other than {}",
                 a.id,
                 &sha[..12]
+            );
+        }
+        if sealed {
+            stop!(
+                "seal-mismatch",
+                "sealed draft asset {name} ({}) is no longer complete; sealed bytes are never repaired",
+                a.id
+            );
+        }
+        // Only a positively recognised incomplete upload is replaced. A
+        // missing or unknown state is not evidence that an upload failed:
+        // the asset may be complete, so nothing is deleted.
+        if !INCOMPLETE_ASSET_STATES.contains(&a.state.as_str()) {
+            stop!(
+                "upload-conflict",
+                "draft asset {name} ({}) reports state {:?}, which is not a known incomplete upload; it is never deleted",
+                a.id,
+                a.state
             );
         }
         ctx.store.log(
@@ -447,16 +510,34 @@ fn reconcile_file(
             || ctx.w.forge.delete_asset(a.id),
             |_| Data::new(),
         )?;
+    } else if sealed {
+        stop!(
+            "seal-mismatch",
+            "{name} is missing from sealed draft {}; sealed bytes are never repaired",
+            draft.id
+        );
     }
+    let deadline = ctx.w.forge.transfer_deadline();
     let mut input = EventInput::interval(
         "seal",
         "seal.upload",
         file_binding(Some(draft.id), name, Some(sha)),
     )
     .with_data(size_data(path));
+    if let Some(d) = deadline {
+        input = input.datum("transfer_deadline_ms", d.as_millis() as u64);
+    }
     if let Some(previous) = unacknowledged {
         input = input.datum("retry_of", previous.clone());
     }
+    // `gh` reports no byte progress: name, size, deadline and elapsed only.
+    ctx.event(&format!(
+        "{name}: uploading {bytes} bytes{}",
+        deadline
+            .map(|d| format!(" (transfer deadline {} s)", d.as_secs()))
+            .unwrap_or_default()
+    ));
+    let started = std::time::Instant::now();
     let upload = timed(ctx, span, input);
     let result = ctx.w.forge.upload_asset(draft.id, name, path);
     let end = match &result {
@@ -465,7 +546,22 @@ fn reconcile_file(
     };
     timed_end_write(ctx, upload.as_deref(), &result, end);
     match result {
-        Ok(a) => Ok((a, "uploaded")),
+        Ok(a) if a.name != name || a.size != bytes || a.state != "uploaded" => stop!(
+            "upload-conflict",
+            "GitHub acknowledged {name} as asset {} named {} with {} bytes ({}), not {bytes} \
+             verified bytes; it is never adopted",
+            a.id,
+            a.name,
+            a.size,
+            a.state
+        ),
+        Ok(a) => {
+            ctx.event(&format!(
+                "{name}: uploaded {bytes} bytes in {:.1} s",
+                started.elapsed().as_secs_f64()
+            ));
+            Ok((a, "uploaded"))
+        }
         Err(e) if e.code == "network" => {
             // Response lost after storage: reconcile on the next pass.
             Err(Stop::new(
@@ -634,6 +730,8 @@ pub fn seal(ctx: &mut Ctx, parent: Option<&str>) -> Step {
             path,
             sha,
             unacknowledged: unacknowledged_upload(&earlier, draft.id, name),
+            bytes,
+            sealed: ctx.j.release.seal_sha256.is_some(),
         };
         let asset = reconcile(ctx, parent, &file)?;
         ctx.event(&format!(
@@ -656,19 +754,42 @@ pub fn seal(ctx: &mut Ctx, parent: Option<&str>) -> Step {
     .into_iter()
     .find(|r| r.id == draft.id)
     .ok_or_else(|| Stop::new("draft-foreign", format!("draft {} disappeared", draft.id)))?;
+    if !draft.draft {
+        stop!(
+            "draft-foreign",
+            "release {} was published outside this attempt before its seal; published bytes are never repaired",
+            draft.id
+        );
+    }
     let mut sealed = Vec::new();
-    for (name, _, sha) in &expected {
+    for (name, path, sha) in &expected {
         ctx.event(&format!("{name}: verifying draft bytes"));
-        let a = draft
-            .assets
-            .iter()
-            .find(|a| &a.name == name && a.state == "uploaded")
+        let named: Vec<&AssetInfo> = draft.assets.iter().filter(|a| &a.name == name).collect();
+        if named.len() > 1 {
+            stop!(
+                "upload-conflict",
+                "draft {} holds {} assets named {name}; none is sealed",
+                draft.id,
+                named.len()
+            );
+        }
+        let a = named
+            .into_iter()
+            .find(|a| a.state == "uploaded")
             .ok_or_else(|| {
                 Stop::new(
                     "network",
                     format!("{name} is not yet complete on draft {}", draft.id),
                 )
             })?;
+        let bytes = std::fs::metadata(path).map_err(anyhow::Error::from)?.len();
+        if a.size != bytes {
+            stop!(
+                "upload-conflict",
+                "draft asset {name} holds {} bytes, not the verified {bytes}",
+                a.size
+            );
+        }
         if !same_bytes(ctx, parent, draft.id, a, sha)? {
             stop!(
                 "upload-conflict",
@@ -840,13 +961,13 @@ pub fn confirm(ctx: &mut Ctx, parent: Option<&str>) -> Step {
             r.cli_sha256.as_deref().unwrap_or("?")
         ));
     }
-    if ctx
+    if let Some(line) = ctx
         .j
         .sbx_selection
         .as_ref()
-        .is_some_and(|selection| !selection.hosts.iter().any(|h| h.host == "ssh"))
+        .and_then(crate::release::runtime_smoke::linux_sbx_not_selected_line)
     {
-        s.push_str("  sbx.linux-x64: NOT IN RELEASE\n");
+        s.push_str(line);
     }
     s.push_str(crate::release::runtime_smoke::sbx::LIMITS);
     s.push('\n');

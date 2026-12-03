@@ -16,10 +16,14 @@ pub(crate) fn run(hosts: &FakeHosts, job: &SbxSmokeJob) -> Step<SbxSmokeRecord> 
         if r.outcome != "blocked" {
             return Ok(r);
         }
+        // Retain the blocked evidence under its own obligation id (a bare
+        // `with_extension` dropped `linux-x64`/`macos-arm64` from the name).
         std::fs::rename(
             &job.out_dir,
-            job.out_dir
-                .with_extension(crate::release::util::random_id()?),
+            job.out_dir.with_file_name(format!(
+                "{id}-blocked-{}",
+                crate::release::util::random_id()?
+            )),
         )
         .map_err(anyhow::Error::from)?;
     }
