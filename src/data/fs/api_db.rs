@@ -1269,6 +1269,17 @@ impl SqliteSessionStore {
         f(&conn)
     }
 
+    /// Borrow the connection exclusively, for connection-local configuration
+    /// such as installing an authorizer. Uses the same store lock as reads
+    /// and transactions; the shared `with_conn` interface remains available.
+    pub fn with_conn_mut<R>(
+        &self,
+        f: impl FnOnce(&mut Connection) -> Result<R, DataError>,
+    ) -> Result<R, DataError> {
+        let mut conn = self.lock();
+        f(&mut conn)
+    }
+
     /// Reserve `key` for `owner`, or report what an earlier request with the
     /// same key did. An unfinished reservation is never taken over while its
     /// daemon instance is alive; one left by an exited daemon is replayed when

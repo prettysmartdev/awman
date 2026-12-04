@@ -391,13 +391,13 @@ fn reserve_with_interleaved_winner(id: &'static str, window: Window) {
             Authorization::Allow
         }
     };
-    db.with_conn(|c| {
+    db.with_conn_mut(|c| {
         c.authorizer(Some(hook))?;
         Ok(())
     })
     .unwrap();
     let loser = store.reserve_credential_update(&e.owner_key, &e.command_id, &request, 2000);
-    db.with_conn(|c| {
+    db.with_conn_mut(|c| {
         c.authorizer(None::<fn(AuthContext<'_>) -> Authorization>)?;
         Ok(())
     })
