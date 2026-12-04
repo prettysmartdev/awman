@@ -356,18 +356,7 @@ fn events(ctx: &crate::release::run::Ctx<'_>) -> Vec<Event> {
     let Some(r) = ctx.timing_recorder() else {
         return vec![];
     };
-    match std::fs::read_to_string(r.ledger_path()) {
-        Ok(s) => s
-            .lines()
-            .filter(check_line)
-            .filter_map(|l| serde_json::from_str::<Event>(l).ok())
-            .filter(|e| e.invocation_id == r.identity().invocation_id)
-            .collect(),
-        Err(_) => {
-            r.latch_loss("runtime scheduler timing lookup");
-            vec![]
-        }
-    }
+    r.current_check_events()
 }
 pub(crate) fn open(ctx: &crate::release::run::Ctx<'_>, id: &str, event: &str) -> Option<String> {
     let events = events(ctx);

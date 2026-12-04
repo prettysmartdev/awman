@@ -172,6 +172,54 @@ mod tests {
         }
     }
     #[test]
+    fn nightly_network_grants_follow_suites_through_runner_outputs() {
+        let m = manifest::load(&crate::gates::root()).unwrap();
+        let plan = create(
+            &m,
+            "nightly",
+            request("workflow_dispatch"),
+            chrono::Utc::now().date_naive(),
+        )
+        .unwrap();
+        let output = outputs(&m, &plan).unwrap();
+        let shards = output["shards"].as_object().unwrap();
+        for (job, entries) in shards {
+            for entry in entries.as_array().unwrap() {
+                let suites: Vec<_> = entry["suites"].as_str().unwrap().split(',').collect();
+                let grants: BTreeSet<_> = entry["host_resources"]
+                    .as_str()
+                    .unwrap()
+                    .split(',')
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                let needs_network = suites
+                    .iter()
+                    .any(|id| m.suites[*id].requires.iter().any(|c| c == "public-network"));
+                assert_eq!(grants.contains("public-network"), needs_network, "{job}");
+                assert!(
+                    !grants.contains("registry-credentials"),
+                    "no credential was provisioned"
+                );
+                if suites.contains(&"soak-private-registry") {
+                    assert_eq!(grants, BTreeSet::from(["public-network"]));
+                }
+                if job.contains("unit") || job.contains("component") {
+                    assert!(
+                        grants.is_empty(),
+                        "hermetic tier received host grants: {job}"
+                    );
+                }
+            }
+        }
+        for suite in ["soak-public-registry", "soak-private-registry"] {
+            assert!(plan
+                .tests
+                .iter()
+                .any(|t| t.suites.split(',').any(|id| id == suite)));
+        }
+    }
+
+    #[test]
     fn docker_shards_carry_an_explicit_engine_endpoint() {
         let m = manifest::load(&crate::gates::root()).unwrap();
         let plan = create(

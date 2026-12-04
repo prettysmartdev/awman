@@ -25,6 +25,16 @@ async fn daemon_status_round_trip_latency_is_recorded() {
         support::soak_sandbox("soak::latency::daemon_status_round_trip_latency_is_recorded");
     let docker = sandbox.require::<Docker>();
     sandbox.grant(&docker);
+    // The daemon defaults to no features. Select the engine explicitly in
+    // this private configuration before measuring its production transport.
+    support::awman(&sandbox)
+        .args(["config", "set", "runtime.kind", "docker"])
+        .run()
+        .assert_success();
+    support::awman(&sandbox)
+        .args(["config", "set", "daemon.features.engine.enabled", "true"])
+        .run()
+        .assert_success();
     let env = support::env_snapshot(&sandbox);
     let paths = DataPaths::from_env(&env).expect("data paths").daemon();
     let mut daemon = support::awman(&sandbox)

@@ -4,7 +4,7 @@ All sources come from immutable published crates. Their `PATCH.md` files record 
 
 | Patch | Purpose | Removal path |
 |---|---|---|
-| `sqlx-sqlite-0.9.0` | One-line native SQLite bound backport, upstream `94aafe3a68884d923b0798a767c8d7f6cfda89d2`; silences `time` 0.3.55 deprecation warnings | Compatible SQLx release plus combined-link, store, migration and catalog checks |
+| `sqlx-sqlite-0.9.0` | Native SQLite bound backport (extended for patched SQLite 3.54.1), upstream `94aafe3a68884d923b0798a767c8d7f6cfda89d2`; silences `time` 0.3.55 deprecation warnings | Compatible SQLx release plus combined-link, store, migration and catalog checks |
 | `microsandbox-filesystem-0.7.8` | Target-aware guest-agent build input (`MSB_EMBED_ARTIFACTS_ROOT/<target-arch>/agentd`) | Equivalent upstream build input API |
 | `microsandbox-0.7.8` | Isolated local backend builder (`build_lazy_isolated`) that ignores installed Microsandbox config | Pinned upstream isolated builder plus hostile-config and native coexistence checks |
 | `microsandbox-network-0.7.8` | Explicit visible-SNI enforcement without interception; exact DNS binding for suffix rules; guest host alias `host.builtin.internal` | Equivalent pinned upstream option plus SDK-boundary and native guest network tests |
@@ -24,7 +24,7 @@ Microsandbox trees are published `0.7.8` crates from upstream revision `7b7b9dc8
 | `microsandbox-network-0.7.8` | `9bfc80d59e60d46b44d19c60e3e9abe5c1b3b41c92cad739f661b752376902c2` | `5dbe1bbd4ee65adb2a518ded77e6737c87225dab1d4ad76a39b8c4538c17a665` |
 | `microsandbox-types-0.7.8` | `74af7e859dcfb714bf612e7e27ad682aaedc946be419ace40e661d7e6ae74ba6` | `f0db5e8555259e07288a97a45a4d3dcb66a561a98cd4c1229bbd26b0f4b0fa41` |
 | `microsandbox-runtime-0.7.8` | `b9748ae73d3b183f52f13bf1c41fe216268978ff24fbd8a3a628f14cf8cc874e` | `ad1a9ff8973c5029b85d35ad715652d1605cc88d9e8b2eeddf70d77c8e77caa9` |
-| `sqlx-sqlite-0.9.0` (unchanged) | n/a | `22a7e9a2e4f9dbf588a514e5305dfd6f21377107bb7600c348660606d664031f` |
+| `sqlx-sqlite-0.9.0` | n/a | `e0ed51d9575ab48132d6edae63faf0d49c21429d4b7c94a38476862e5fd11f1d` |
 
 The Apache-2.0 `LICENSE` in each Microsandbox tree has SHA-256 `a276ca3381fefb9cde42fccae847856085c76027557d62eee83f057eb6c53433`. See [network provenance and boundary](microsandbox-network-0.7.8/PATCH.md), [types provenance](microsandbox-types-0.7.8/PATCH.md), [SDK builder provenance](microsandbox-0.7.8/PATCH.md) and [filesystem provenance](microsandbox-filesystem-0.7.8/PATCH.md).
 

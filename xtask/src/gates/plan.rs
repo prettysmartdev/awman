@@ -255,6 +255,7 @@ pub fn create(m: &Manifest, gate: &str, request: Request, today: NaiveDate) -> R
                         "docker-sbx",
                         "hypervisor",
                         "offline",
+                        "public-network",
                     ]
                     .contains(&c.as_str())
                 })

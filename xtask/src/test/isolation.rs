@@ -84,6 +84,17 @@ fn inherited_input(name: &str) -> bool {
         || name.starts_with("LLVM_")
 }
 
+// Native Windows steps need not export MSYS HOME. USERPROFILE is the same
+// canary input there; neither value is ever forwarded as the child's home.
+fn runner_home(
+    home: Option<std::ffi::OsString>,
+    profile: Option<std::ffi::OsString>,
+) -> Option<PathBuf> {
+    home.filter(|p| !p.is_empty())
+        .or_else(|| profile.filter(|p| !p.is_empty()))
+        .map(PathBuf::from)
+}
+
 pub struct Run {
     root: tempfile::TempDir,
     home: PathBuf,
@@ -101,9 +112,13 @@ impl Drop for Run {
 }
 impl Run {
     pub fn new() -> Result<Self> {
-        let home = std::env::var_os("HOME")
-            .map(PathBuf::from)
-            .context("HOME is required for the run canary")?;
+        let profile = if cfg!(windows) {
+            std::env::var_os("USERPROFILE")
+        } else {
+            None
+        };
+        let home = runner_home(std::env::var_os("HOME"), profile)
+            .context("HOME (or USERPROFILE on Windows) is required for the run canary")?;
         Self::for_home(home)
     }
     pub(super) fn for_home(home: PathBuf) -> Result<Self> {
@@ -326,6 +341,35 @@ fn owned_in_ps_listing(listing: &str, root: &Path, uid: u32, me: u32) -> Vec<(u3
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    // hygiene-allow(H2): Inspects a Command environment without executing it.
+    fn native_windows_home_fallback_still_gives_children_private_roots() {
+        let home = tempfile::tempdir().unwrap();
+        let selected = runner_home(None, Some(home.path().as_os_str().to_owned())).unwrap();
+        let run = Run::for_home(selected).unwrap();
+        let mut c = Command::new("cargo");
+        run.apply(&mut c);
+        for key in ["HOME", "USERPROFILE", "AWMAN_HOME"] {
+            let value = c
+                .get_envs()
+                .find(|(name, _)| *name == key)
+                .and_then(|(_, value)| value)
+                .unwrap();
+            assert!(Path::new(value).starts_with(run.root.path()));
+            assert!(!Path::new(value).starts_with(home.path()));
+        }
+        run.finish().unwrap();
+        assert_eq!(
+            runner_home(Some("explicit".into()), Some("profile".into())),
+            Some("explicit".into())
+        );
+        assert_eq!(
+            runner_home(Some("".into()), Some("profile".into())),
+            Some("profile".into())
+        );
+        assert!(runner_home(None, None).is_none());
+    }
+
     #[test]
     fn canary_detects_changed_content_and_new_paths() {
         let d = tempfile::tempdir().unwrap();

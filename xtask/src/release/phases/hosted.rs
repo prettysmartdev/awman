@@ -1960,10 +1960,7 @@ fn scheduler_events(ctx: &Ctx) -> Vec<timing::Event> {
     let Some(recorder) = ctx.timing_recorder() else {
         return vec![];
     };
-    history_events(ctx, "check")
-        .into_iter()
-        .filter(|e| e.invocation_id == recorder.identity().invocation_id)
-        .collect()
+    recorder.current_check_events()
 }
 
 fn check_open(ctx: &Ctx, id: &str, event: &str) -> Option<String> {

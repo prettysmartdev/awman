@@ -125,6 +125,9 @@ struct Inner {
     /// Lines this writer appended, copied verbatim on attachment.
     own: Vec<String>,
     imported: BTreeSet<String>,
+    // Successful check rows from this writer only. Scheduler polls must not
+    // reread and decode the growing ledger or borrow a previous invocation.
+    checks: Vec<Event>,
 }
 
 impl Recorder {
@@ -152,6 +155,7 @@ impl Recorder {
             open: BTreeMap::new(),
             own: Vec::new(),
             imported: BTreeSet::new(),
+            checks: Vec::new(),
         };
         inner.prepare_target(config.invocation_utc);
         Ok(Recorder {
@@ -167,6 +171,10 @@ impl Recorder {
 
     pub fn identity(&self) -> Identity {
         self.lock().identity.clone()
+    }
+
+    pub(crate) fn current_check_events(&self) -> Vec<Event> {
+        self.lock().checks.clone()
     }
 
     pub fn ledger_path(&self) -> PathBuf {
@@ -520,6 +528,9 @@ impl Inner {
                         self.imported.insert(d.to_string());
                     }
                 }
+                if event.input.event.starts_with("check") {
+                    self.checks.push(event);
+                }
                 self.own.push(line);
                 Some(event_id)
             }
@@ -826,6 +837,58 @@ mod tests {
             .lines()
             .map(|l| serde_json::from_str(l).unwrap())
             .collect()
+    }
+
+    #[test]
+    fn scheduler_observations_pair_across_attachment_but_never_across_invocations() {
+        let s = TestSandbox::named("release::timing::recorder::scheduler");
+        let provisional = s.root().join("provisional/timings.jsonl");
+        let ledger = s.root().join("attempt/timings.jsonl");
+        let r = Recorder::open(config(provisional, "first")).unwrap();
+        let span = r.begin(
+            t("10:00:00"),
+            EventInput::interval("native", "check.dependency-wait", Binding::check("linux")),
+        );
+        r.attach(&ledger, r.identity(), t("10:00:01"));
+        r.record(t("10:00:02"), EventInput::instant("hosted", "hosted.poll"));
+        r.end(t("10:00:03"), &span, Outcome::Succeeded, Data::new());
+        let checks = r.current_check_events();
+        assert_eq!(checks.len(), 2);
+        assert_eq!(checks[0].input.edge, Edge::Begin);
+        assert_eq!(checks[1].input.edge, Edge::End);
+        assert_eq!(checks[0].input.span_id, checks[1].input.span_id);
+        let persisted: Vec<Event> = std::fs::read_to_string(&ledger)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<Event>(line).unwrap())
+            .filter(|e| e.input.event.starts_with("check"))
+            .collect();
+        assert_eq!(checks, persisted);
+        let resumed = Recorder::open(config(ledger, "resumed")).unwrap();
+        assert!(resumed.current_check_events().is_empty());
+        resumed.begin(
+            t("10:01:00"),
+            EventInput::interval("native", "check", Binding::check("linux")),
+        );
+        let fresh = resumed.current_check_events();
+        assert_eq!(fresh.len(), 1);
+        assert_eq!(fresh[0].invocation_id, "resumed");
+    }
+
+    #[test]
+    fn unwritten_check_events_cannot_satisfy_scheduler_observations() {
+        let s = TestSandbox::named("release::timing::recorder::scheduler_loss");
+        let ledger = s.root().join("attempt/timings.jsonl");
+        std::fs::create_dir_all(&ledger).unwrap();
+        let r = Recorder::open(config(ledger, "failed")).unwrap();
+        assert!(r
+            .record(
+                t("10:00:00"),
+                EventInput::instant("native", "check.inputs-ready")
+            )
+            .is_none());
+        assert!(r.current_check_events().is_empty());
+        assert!(r.checkpoint(t("10:00:01")).is_err());
     }
 
     #[test]
