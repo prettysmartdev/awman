@@ -42,7 +42,7 @@ describe('project metadata editor', () => {
     ] } });
     fireEvent.click(screen.getByRole('button', { name: 'Save metadata' }));
     const alert = await screen.findByRole('alert', { name: 'Project errors' });
-    expect(document.activeElement).toBe(alert);
+    await waitFor(() => expect(document.activeElement).toBe(alert));
     expect(screen.getByLabelText('Project name')).toHaveProperty('value', '');
     expect(screen.getByLabelText('Setup source')).toHaveProperty('value', 'primaryRepo');
     expect(screen.getByLabelText('Repository path')).toHaveProperty('value', '/my/new/path');

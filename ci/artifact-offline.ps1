@@ -89,6 +89,16 @@ try {
     $env:AWMAN_TEST_HOST_RESOURCES = "offline=windows-firewall"
     $status = 0
     foreach ($suite in $Suites.Split(',')) {
+        # Scanner access is an explicit grant to this suite alone. Resolve
+        # the installed native tool alongside the already verified linker.
+        $env:AWMAN_TEST_HOST_RESOURCES = "offline=windows-firewall"
+        if ($suite -eq "artifact-deps-scan") {
+            $scanner = Join-Path $compilerDir "dumpbin.exe"
+            if (-not (Test-Path -PathType Leaf $scanner)) {
+                throw "BLOCKED[dependency-scanner]: native dumpbin.exe is unavailable"
+            }
+            $env:AWMAN_TEST_HOST_RESOURCES += ",dependency-scanner=$scanner"
+        }
         cargo xtask test run --suite $suite --build $Build --artifact $exe --artifact-sha256 $Sha256 --evidence-dir (Join-Path $Evidence $suite)
         if ($LASTEXITCODE -ne 0) { $status = $LASTEXITCODE }
     }

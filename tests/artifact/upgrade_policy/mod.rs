@@ -1,12 +1,8 @@
 use crate::support;
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
 use awman_test_support::capability::PreviousRelease;
 #[test]
-#[cfg(not(target_os = "linux"))]
-#[cfg_attr(
-    windows,
-    ignore = "not-applicable: Windows does not ship the builtin worker protocol"
-)]
+#[cfg(target_os = "macos")]
 fn published_previous_protocol_is_accepted_by_exact_candidate() {
     let mut s = support::sandbox(
         "upgrade_policy::published_previous_protocol_is_accepted_by_exact_candidate",
@@ -73,4 +69,26 @@ fn unreleased_linux_builtin_provider_is_explicitly_absent() {
         .arg("__awman-builtin-info")
         .run();
     assert_eq!(out.exit, awman_test_support::Exit::Code(70));
+}
+
+/// Windows ships no builtin worker, so there is no predecessor protocol to
+/// migrate. Exercise that policy on the exact candidate instead of ignoring
+/// the Mac-only predecessor check and leaving this required suite empty.
+#[test]
+#[cfg(windows)]
+fn windows_candidate_has_no_builtin_worker_protocol() {
+    let mut s =
+        support::sandbox("upgrade_policy::windows_candidate_has_no_builtin_worker_protocol");
+    let a = support::artifact(&mut s);
+    let out = support::run_artifact(&s, &a)
+        .arg("__awman-builtin-info")
+        .run();
+    assert_eq!(out.exit, awman_test_support::Exit::Code(70));
+    assert!(
+        out.stdout.is_empty(),
+        "a worker protocol must not be advertised"
+    );
+    assert!(out
+        .stderr_text()
+        .contains("this build has no builtin runtime worker"));
 }
