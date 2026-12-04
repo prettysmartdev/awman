@@ -342,7 +342,7 @@ fn owned_in_ps_listing(listing: &str, root: &Path, uid: u32, me: u32) -> Vec<(u3
 mod tests {
     use super::*;
     #[test]
-    // hygiene-allow(H2): Inspects a Command environment without executing it.
+    /// hygiene-allow(H2): Inspects a Command environment without executing it.
     fn native_windows_home_fallback_still_gives_children_private_roots() {
         let home = tempfile::tempdir().unwrap();
         let selected = runner_home(None, Some(home.path().as_os_str().to_owned())).unwrap();
