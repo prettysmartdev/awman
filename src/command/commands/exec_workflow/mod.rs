@@ -56,6 +56,8 @@ pub struct ExecWorkflowCommandFlags {
     pub yolo: bool,
     pub yolo_authorized: bool,
     pub auto: bool,
+    /// `--auto` was supplied by the caller, not a frontend default.
+    pub auto_explicit: bool,
     pub agent: Option<String>,
     pub model: Option<String>,
     pub launch_mode: Option<crate::data::config::agents::LaunchMode>,
@@ -481,6 +483,7 @@ impl ExecWorkflowCommand {
             yolo: ctx.flags.bool("yolo"),
             yolo_authorized: ctx.flags.explicit("yolo"),
             auto: ctx.flags.bool("auto"),
+            auto_explicit: ctx.flags.explicit("auto"),
             agent: ctx.flags.string("agent"),
             model: ctx.flags.string("model"),
             launch_mode: None, // `--set agents.launchMode=…` (WI 0139)

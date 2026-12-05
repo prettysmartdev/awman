@@ -7,13 +7,6 @@
 //! which agents it will launch, whether their images exist, whether its flag
 //! combination is coherent, and how to render the answer when it is not.
 
-/// Where an image build's raw output stream goes when it is not wanted in the
-/// caller's message sink. The squad daemon implements this with a per-build
-/// log file so build output never floods the daemon log; `begin`/`finish` are
-/// its hooks for the lifecycle messages (including the log file's path) that
-/// replace the streamed lines.
-use std::collections::HashMap;
-
 use crate::command::commands::exec_workflow::{parse_leader_flag, ExecWorkflowCommandFlags};
 use crate::command::commands::launch_policy::LaunchPolicy;
 use crate::command::dispatch::Engines;
@@ -58,174 +51,6 @@ pub(crate) fn ensure_workflow_agents_approved(
     crate::command::commands::agent_trust::ensure_workflow_agents_trusted(
         session, &agents, frontend,
     )
-}
-
-const WORKFLOW_ACP_UNSUPPORTED: &str =
-    "ACP launch mode is not yet supported for workflow steps; run the agent over ACP \
-     with `awman chat` or `awman exec prompt`, or set launchMode: stdio for workflows";
-
-/// Every workflow step's launch mode. Workflow steps run over stdio: the
-/// workflow engine owns each step's execution, which ACP's JSON-RPC driver
-/// would need to own instead. A step whose agent would launch over ACP
-/// refuses the whole workflow before any container starts; an agent without
-/// ACP support follows `agents.acpFallback` as `chat` does.
-pub(crate) fn validate_workflow_acp_preflight(
-    workflow: &Workflow,
-    session: &Session,
-    flags: &ExecWorkflowCommandFlags,
-    sink: &mut dyn UserMessageSink,
-) -> Result<HashMap<String, crate::data::config::agents::LaunchMode>, EngineError> {
-    use crate::data::config::agents::AcpFallback;
-    use crate::data::config::agents::LaunchMode;
-
-    let config = crate::command::commands::exec_workflow::workflow_effective_config(session, flags)
-        .map_err(EngineError::Data)?;
-    let requested = config.launch_mode();
-    let effective_default_agent = config.agent();
-    let mut modes = HashMap::with_capacity(workflow.steps.len());
-    for step in &workflow.steps {
-        let agent_name = step
-            .agent
-            .as_deref()
-            .or(workflow.agent.as_deref())
-            .or(effective_default_agent.as_deref())
-            .ok_or_else(|| {
-                EngineError::Other(format!(
-                    "workflow step '{}' resolves to no agent",
-                    step.name
-                ))
-            })?;
-        let agent = crate::data::session::AgentName::new(agent_name).map_err(EngineError::Data)?;
-        let definition = crate::engine::agent::AgentRegistry::resolve_for_session(session, &agent)?;
-        let mode = if requested == LaunchMode::Acp && !definition.supports_acp {
-            if config.acp_fallback() == AcpFallback::Error {
-                return Err(EngineError::Other(format!(
-                    "workflow ACP pre-flight failed: step '{}' uses agent '{}', which does not support ACP",
-                    step.name,
-                    agent.as_str()
-                )));
-            }
-            sink.write_message(UserMessage {
-                level: MessageLevel::Warning,
-                text: format!(
-                    "workflow step '{}': agent '{}' does not support ACP; falling back to stdio for this session — see agents.acpFallback",
-                    step.name,
-                    agent.as_str()
-                ),
-            });
-            LaunchMode::Stdio
-        } else {
-            requested
-        };
-        modes.insert(step.name.clone(), mode);
-    }
-
-    // Workflow steps cannot yet be driven over ACP. Unlike direct `chat` /
-    // `exec prompt`, the workflow `AgentExecutionFactory` owns and returns the
-    // `AgentExecution` that an `AcpSession` also needs to own to run the
-    // JSON-RPC driver (initialize → session/new → session/prompt). Until that
-    // ownership contract is reworked, a workflow ACP step would launch a
-    // container we never speak ACP to — the agent blocks awaiting `initialize`
-    // while awman holds stdin open — and the step would report a false success.
-    // Fail closed, before any container starts, rather than ship that hang.
-    // Unsupported-agent steps that fell back to `stdio` above still run.
-    if modes.values().any(|m| matches!(m, LaunchMode::Acp)) {
-        return Err(EngineError::NotImplemented(WORKFLOW_ACP_UNSUPPORTED));
-    }
-    Ok(modes)
-}
-
-/// An explicit `--yolo` reaches every step, so a step whose agent has no
-/// equivalent refuses the workflow before any container starts. (A default
-/// yolo is applied where it can be, with a launch warning where not.)
-pub(crate) fn validate_workflow_modes(
-    workflow: &Workflow,
-    session: &Session,
-    flags: &ExecWorkflowCommandFlags,
-) -> Result<(), CommandError> {
-    if !flags.yolo_authorized || flags.plan {
-        return Ok(());
-    }
-    let config =
-        crate::command::commands::exec_workflow::workflow_effective_config(session, flags)?;
-    let default_agent = flags.agent.clone().or_else(|| config.agent());
-    for step in &workflow.steps {
-        let Some(name) = step
-            .agent
-            .as_deref()
-            .or(workflow.agent.as_deref())
-            .or(default_agent.as_deref())
-        else {
-            continue;
-        };
-        let agent = crate::data::session::AgentName::new(name)?;
-        let def = crate::engine::agent::AgentRegistry::resolve_for_session(session, &agent)?;
-        if let Some(reason) = def.mode_gap("yolo") {
-            return Err(CommandError::Other(format!(
-                "exec workflow: step '{}': {reason}",
-                step.name
-            )));
-        }
-    }
-    Ok(())
-}
-
-/// The dynamic-mode ACP check, before the leader runs: the generated steps
-/// can only use the offered agents, so if any of them would launch over ACP
-/// the run is refused before the worktree, images or leader exist.
-/// [`validate_workflow_acp_preflight`] still checks the generated workflow.
-pub(crate) fn validate_dynamic_acp_preflight(
-    agents: &[String],
-    session: &Session,
-    flags: &ExecWorkflowCommandFlags,
-) -> Result<(), EngineError> {
-    use crate::data::config::agents::LaunchMode;
-
-    let config = crate::command::commands::exec_workflow::workflow_effective_config(session, flags)
-        .map_err(EngineError::Data)?;
-    if config.launch_mode() != LaunchMode::Acp {
-        return Ok(());
-    }
-    for name in agents {
-        let agent = crate::data::session::AgentName::new(name).map_err(EngineError::Data)?;
-        if crate::engine::agent::AgentRegistry::resolve_for_session(session, &agent)?.supports_acp {
-            return Err(EngineError::NotImplemented(WORKFLOW_ACP_UNSUPPORTED));
-        }
-    }
-    Ok(())
-}
-
-/// One runtime-capability check for a whole workflow, before discovery,
-/// worktrees, images, prerequisites or any step (design.md "Agent launch
-/// pipeline"). A runtime that cannot host a part of the run refuses the run,
-/// instead of failing after earlier steps already changed the checkout.
-pub(crate) fn validate_workflow_runtime(
-    workflow: Option<&Workflow>,
-    session: &Session,
-    flags: &ExecWorkflowCommandFlags,
-    runtime: &dyn crate::engine::agent_runtime::AgentRuntimeEngine,
-) -> Result<(), crate::command::error::CommandError> {
-    use crate::command::error::CommandError;
-    let caps = runtime.capabilities();
-    let name = runtime.display_name();
-    if session.project_membership().is_some() && !caps.project_workspace() {
-        return Err(CommandError::ProjectRuntimeUnsupported {
-            runtime: name.into(),
-        });
-    }
-    if workflow.is_some_and(|w| !w.setup.is_empty() || !w.teardown.is_empty())
-        && caps.kit_declarative
-    {
-        return Err(CommandError::Other(format!(
-            "exec workflow: the {name} runtime cannot run workflow setup or teardown containers"
-        )));
-    }
-    if flags.worktree && session.project_membership().is_none() && !caps.arbitrary_host_mounts {
-        return Err(CommandError::Other(format!(
-            "exec workflow: the {name} runtime cannot mount a linked worktree's Git directory"
-        )));
-    }
-    Ok(())
 }
 
 /// Validate the `--dynamic` / `--leader` flag relationships before any IO.
@@ -371,54 +196,18 @@ pub(crate) fn workflow_setup_root(session: &Session) -> std::path::PathBuf {
     }
 }
 
-/// What decides whether two concurrent steps would share a settings profile:
-/// the agent and profile a step without its own uses, and the concurrency.
-pub(crate) struct ProfileScope {
-    default_agent: Option<String>,
-    profile: Option<crate::data::settings_profile::SettingsProfileName>,
-    max_concurrent: Option<usize>,
-}
-
-impl ProfileScope {
-    /// The scope of one run: the invoking session's config with the workflow
-    /// flags applied (when the caller has them), and the command's profile.
-    pub(crate) fn for_run(
-        session: &Session,
-        flags: Option<&ExecWorkflowCommandFlags>,
-        profile: Option<&crate::data::settings_profile::SettingsProfileName>,
-    ) -> Result<Self, CommandError> {
-        let config = match flags {
-            Some(flags) => {
-                crate::command::commands::exec_workflow::workflow_effective_config(session, flags)?
-            }
-            None => session.effective_config(),
-        };
-        Ok(Self {
-            default_agent: flags
-                .and_then(|f| f.agent.clone())
-                .or_else(|| config.agent()),
-            profile: profile.cloned(),
-            max_concurrent: config.max_concurrent_steps(),
-        })
-    }
-
-    /// Refuse steps that may run at once with the same agent and profile.
-    pub(crate) fn check(&self, workflow: &Workflow) -> Result<(), String> {
-        workflow
-            .validate_concurrent_profiles(
-                self.default_agent.as_deref(),
-                self.profile.as_ref(),
-                self.max_concurrent,
-            )
-            .map_err(|e| e.to_string())
-    }
-}
-
+/// Load and admit a leader's `workflow.toml`. Every error is returned to the
+/// leader's repair loop, so the leader can correct what it got wrong:
+/// repository selectors, unknown agents, and everything [`WorkflowAdmission`]
+/// refuses (runtime, access, transport, settings profiles, agent modes).
+///
+/// [`WorkflowAdmission`]: crate::command::commands::workflow_admission::WorkflowAdmission
 pub(crate) fn validate_generated_workflow(
     generated_path: &std::path::Path,
     session: &Session,
     paths: &crate::data::RepoDockerfilePaths,
-    profiles: &ProfileScope,
+    admission: &crate::command::commands::workflow_admission::WorkflowAdmission<'_>,
+    sink: &mut dyn UserMessageSink,
 ) -> Result<Workflow, String> {
     if !generated_path.exists() {
         return Err(format!(
@@ -446,9 +235,9 @@ pub(crate) fn validate_generated_workflow(
                 slugs.as_ref().map(|(_, p)| p.as_str()),
             )
             .map_err(|e| e.to_string())?;
-            profiles.check(&wf)?;
             let agents = resolve_workflow_agents(&wf, session, paths)?;
             validate_workflow_agent_definitions(&agents, session)?;
+            admission.check(&wf, sink).map_err(|e| e.to_string())?;
             Ok(wf)
         }
     }
@@ -741,17 +530,11 @@ fn resolve_workflow_agents(
     session: &Session,
     paths: &crate::data::RepoDockerfilePaths,
 ) -> Result<Vec<String>, String> {
-    let workflow_default = workflow.agent.as_deref();
     let session_default = session.default_agent().map(|a| a.as_str().to_string());
 
     let mut resolved: Vec<String> = Vec::new();
     for step in &workflow.steps {
-        let agent = step
-            .agent
-            .as_deref()
-            .or(workflow_default)
-            .or(session_default.as_deref());
-        match agent {
+        match workflow.step_agent(step, session_default.as_deref()) {
             Some(a) => {
                 if !resolved.iter().any(|r| r == a) {
                     resolved.push(a.to_string());
@@ -787,6 +570,11 @@ fn validate_workflow_agent_definitions(agents: &[String], session: &Session) -> 
     Ok(())
 }
 
+/// Where an image build's raw output stream goes when it is not wanted in the
+/// caller's message sink. The squad daemon implements this with a per-build
+/// log file so build output never floods the daemon log; `begin`/`finish` are
+/// its hooks for the lifecycle messages (including the log file's path) that
+/// replace the streamed lines.
 pub(crate) trait BuildOutputTarget: Send + Sync {
     /// A build for `image` is actually starting (never called when the image
     /// already exists).
@@ -1299,6 +1087,7 @@ mod dynamic_flag_tests {
             yolo: true,
             yolo_authorized: true,
             auto: false,
+            auto_explicit: false,
             agent: None,
             model: None,
             launch_mode: None,

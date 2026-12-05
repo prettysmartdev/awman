@@ -188,7 +188,7 @@ pub(crate) fn resolve_workflow_plan(
     session: &Session,
     access: crate::data::workspace::WorkspaceAccess,
     checkouts: &[crate::data::project::RepoCheckout],
-    agents: &[(String, crate::data::config::agents::LaunchMode)],
+    agents: &[crate::data::session::AgentName],
 ) -> Result<Option<Arc<crate::data::project::ResolvedProjectWorkspace>>, CommandError> {
     let Some(plan) = crate::command::project::launch_plan::resolve_launch_plan(
         session,
@@ -206,11 +206,14 @@ pub(crate) fn resolve_workflow_plan(
     };
     let engine =
         crate::command::commands::workspace_access::agent_engine_for(access, &engines.agent_engine);
-    for (agent, mode) in agents {
-        let name =
-            crate::data::session::AgentName::new(agent.as_str()).map_err(CommandError::from)?;
+    // Workflow agents run over stdio (workflow admission).
+    for agent in agents {
         crate::command::project::launch_plan::preflight_project_agent(
-            &plan, &engine, session, &name, *mode,
+            &plan,
+            &engine,
+            session,
+            agent,
+            crate::data::config::agents::LaunchMode::Stdio,
         )?;
     }
     Ok(Some(plan))
@@ -244,7 +247,7 @@ pub(crate) fn preflight_before_worktrees(
     engines: &Engines,
     session: &Session,
     access: crate::data::workspace::WorkspaceAccess,
-    agents: &[(String, crate::data::config::agents::LaunchMode)],
+    agents: &[crate::data::session::AgentName],
     overlays: &[String],
 ) -> Result<(), CommandError> {
     let cli_typed = parse_cli_overlays(session, overlays)?;
@@ -256,35 +259,14 @@ pub(crate) fn preflight_before_worktrees(
     Ok(())
 }
 
-/// Every agent a static workflow can launch, with the launch mode of the
-/// steps that run it (ACP wins when any of its steps uses ACP).
+/// The distinct agents a workflow launches, from its admitted agents.
 pub(crate) fn workflow_launch_agents(
-    workflow: &Workflow,
-    session: &Session,
-    flags: &ExecWorkflowCommandFlags,
-    launch_modes: &HashMap<String, crate::data::config::agents::LaunchMode>,
-) -> Vec<(String, crate::data::config::agents::LaunchMode)> {
-    use crate::data::config::agents::LaunchMode;
-    let session_default = session.default_agent().map(|a| a.as_str().to_string());
-    let mut out: Vec<(String, LaunchMode)> = Vec::new();
-    for step in &workflow.steps {
-        let Some(agent) = step
-            .agent
-            .clone()
-            .or_else(|| workflow.agent.clone())
-            .or_else(|| flags.agent.clone())
-            .or_else(|| session_default.clone())
-        else {
-            continue;
-        };
-        let mode = launch_modes.get(&step.name).copied().unwrap_or_default();
-        match out.iter_mut().find(|(a, _)| *a == agent) {
-            Some((_, existing)) => {
-                if mode == LaunchMode::Acp {
-                    *existing = LaunchMode::Acp;
-                }
-            }
-            None => out.push((agent, mode)),
+    agents: &[crate::command::commands::workflow_admission::WorkflowAgent],
+) -> Vec<crate::data::session::AgentName> {
+    let mut out: Vec<crate::data::session::AgentName> = Vec::new();
+    for a in agents {
+        if !out.contains(&a.agent) {
+            out.push(a.agent.clone());
         }
     }
     out

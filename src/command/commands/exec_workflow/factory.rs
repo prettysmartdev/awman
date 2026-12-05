@@ -215,8 +215,6 @@ pub(crate) struct CommandLayerFactory {
     /// The squad task's durable workspace, overriding the `context(workflow)`
     /// host directory for every step. `None` for an ordinary `exec workflow`.
     pub(crate) task_workspace: Option<PathBuf>,
-    /// Fixed by workflow pre-flight before any step can launch.
-    pub(crate) launch_modes: Arc<HashMap<String, crate::data::config::agents::LaunchMode>>,
     /// Resolves each step's `agentFlags`; see [`workflow_agent_flags`].
     pub(crate) agent_flags: EffectiveConfig,
     /// Mounted read-write at `/awman/output` into every step container
@@ -548,6 +546,27 @@ impl CommandLayerFactory {
             outputs_dir.is_some(),
             &context_overlays,
         );
+        // The step's native start mode, permission modes and mount access, by
+        // the resolver workflow admission already ran for this agent.
+        let outcome = crate::command::commands::workflow_admission::workflow_agent_policy(
+            session,
+            &self.flags,
+            &self.engines,
+            &runtime.step_agent,
+            workspace_access,
+            runtime.step_model.is_some(),
+        )
+        .map_err(|e| EngineError::Other(e.to_string()))?;
+        {
+            let mut frontend = self.shared.lock().unwrap();
+            for note in &outcome.notices {
+                frontend.write_message(UserMessage {
+                    level: note.level,
+                    text: format!("workflow step '{}': {}", step.name, note.text),
+                });
+            }
+        }
+        let policy = outcome.policy;
         let mut run_opts = AgentRunOptions {
             workspace_plan: step_plan,
             working_dir_override: step_cwd,
@@ -555,24 +574,12 @@ impl CommandLayerFactory {
             profile_state: None,
             automation_channel: None,
             command_secrets: self.engines.command_secrets(),
-            // --plan conflicts with an explicit --yolo/--auto in the catalogue and
-            // suppresses an inherited one (WI 0070).
-            yolo: (self.flags.yolo && !self.flags.plan).then_some(YoloMode::Enabled),
+            yolo: outcome.yolo.then_some(YoloMode::Enabled),
             yolo_authorized: self.flags.yolo_authorized,
-            auto: (self.flags.auto && !self.flags.plan).then_some(AutoMode::Enabled),
+            auto: outcome.auto.then_some(AutoMode::Enabled),
             plan: self.flags.plan.then_some(PlanMode::Enabled),
-            // Squad agents are always PTY-backed so a later attach reaches
-            // the real agent UI. ACP is inherently a piped JSON-RPC transport
-            // and therefore cannot satisfy that contract; ordinary `exec
-            // workflow` continues to honour its per-step ACP configuration.
-            launch_mode: if self.squad_identity.is_some() {
-                crate::data::config::agents::LaunchMode::Stdio
-            } else {
-                self.launch_modes
-                    .get(&step.name)
-                    .copied()
-                    .unwrap_or_default()
-            },
+            // Workflow agents run over stdio (workflow admission).
+            launch_mode: crate::data::config::agents::LaunchMode::Stdio,
             allowed_tools: vec![],
             disallowed_tools: vec![],
             initial_prompt: Some(substitution.rendered),
@@ -682,46 +689,6 @@ impl CommandLayerFactory {
             &run_opts,
             &credentials,
         )?;
-        // The step's native start mode and mount access, resolved by the same
-        // pure rule as chat and exec prompt (WI 0070). The workflow preflight
-        // already proved every step can deliver a requested --plan.
-        let step_def =
-            crate::engine::agent::AgentRegistry::resolve_for_session(session, &runtime.step_agent)?;
-        let plan_kind = if self.flags.plan {
-            step_def.native_plan.as_ref().map(|spec| spec.kind)
-        } else {
-            None
-        };
-        let caps = self.engines.runtime.capabilities();
-        let policy = crate::command::commands::launch_policy::resolve_agent_policy_pure(
-            &crate::command::commands::launch_policy::PureRequest {
-                agent: runtime.step_agent.as_str(),
-                plan: self.flags.plan,
-                yolo: crate::command::commands::launch_policy::ModeRequest {
-                    value: self.flags.yolo,
-                    explicit: self.flags.yolo_authorized,
-                },
-                auto: crate::command::commands::launch_policy::ModeRequest {
-                    value: self.flags.auto,
-                    explicit: false,
-                },
-                requested_access: workspace_access,
-                engine_read_only: self.engines.agent_engine.read_only_workspace(),
-                runtime_supports_read_only: caps.read_only_workspace(),
-                runtime_name: self.engines.runtime.display_name(),
-                allow_docker: self.flags.allow_docker,
-                plan_kind,
-                yolo_gap: step_def.mode_gap("yolo"),
-                auto_gap: step_def.mode_gap("auto"),
-                launch: if run_opts.launch_mode == crate::data::config::agents::LaunchMode::Acp {
-                    crate::command::commands::launch_policy::LaunchModeDecision::Acp
-                } else {
-                    crate::command::commands::launch_policy::LaunchModeDecision::Stdio
-                },
-            },
-        )
-        .map_err(|e| EngineError::Other(e.to_string()))?
-        .policy;
         // A main step names its workflow step; an `on_failure`/merge-fix
         // agent has none (its source carries no step), so it never keys a
         // parallel slot.

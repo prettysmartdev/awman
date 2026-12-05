@@ -315,39 +315,12 @@ impl ExecWorkflowCommand {
                 .unwrap_or(self.session.git_root()),
         );
         let dynamic = resolve_dynamic_workflows(&self.session, flags)?;
-        // The leader's run needs a worktree: refuse an incapable runtime
-        // before anything is prepared.
-        crate::command::commands::workflow_preflight::validate_workflow_runtime(
-            None,
-            &self.session,
-            flags,
-            self.engines.runtime.as_ref(),
-        )?;
         // Check project setup before the unified review can prepare images
         // or acquire credentials. Diagnostic mode only reports prerequisites.
         if !flags.prerequisites.check_only {
             validate_dynamic_agent_dockerfiles(&self.session, flags, &dynamic)?;
         }
         let (leader_agent, leader_model) = resolve_leader_model(flags, &self.session, &dynamic)?;
-        // A strict-mode leader needs the explicit `--yolo` dynamic mode does
-        // not imply. Refuse it now, before any worktree or image is prepared.
-        // An explicit --yolo the leader has no flags for is refused too.
-        let leader_def =
-            crate::engine::agent::AgentRegistry::resolve_for_session(&self.session, &leader_agent)?;
-        if !flags.yolo_authorized && leader_def.strict_modes {
-            return Err(CommandError::Other(format!(
-                "exec workflow --dynamic: leader agent '{}' requires an explicit --yolo",
-                leader_agent.as_str()
-            )));
-        }
-        if let Some(reason) = leader_def
-            .mode_gap("yolo")
-            .filter(|_| flags.yolo_authorized)
-        {
-            return Err(CommandError::Other(format!(
-                "exec workflow --dynamic: {reason}"
-            )));
-        }
         frontend
             .with(|f| {
                 crate::command::commands::agent_trust::ensure_agent_trusted(
@@ -377,11 +350,6 @@ impl ExecWorkflowCommand {
         }
         agents.push(leader_agent.as_str().to_owned());
         let offered_agents = agents.clone();
-        crate::command::commands::workflow_preflight::validate_dynamic_acp_preflight(
-            &offered_agents,
-            &self.session,
-            flags,
-        )?;
         let preflight =
             crate::command::commands::workflow_prerequisites::WorkflowPreflightPlan::dynamic(
                 agents,
@@ -406,6 +374,44 @@ impl ExecWorkflowCommand {
                 &names,
                 f,
             )
+        })?;
+
+        // Admission before the leader runs: the leader and every agent it may
+        // choose, by the resolver `chat` uses (strict modes, modes an agent
+        // cannot deliver, transport, runtime). The generated workflow is
+        // admitted again inside the repair loop.
+        let access = crate::command::commands::workspace_access::effective_access(
+            self.workspace_access,
+            &self.engines.agent_engine,
+        );
+        let mut admitted = vec![
+            crate::command::commands::workflow_admission::WorkflowAgent::named(
+                "leader",
+                leader_agent.clone(),
+                access,
+            ),
+        ];
+        for name in offered_agents
+            .iter()
+            .filter(|a| *a != leader_agent.as_str())
+        {
+            admitted.push(
+                crate::command::commands::workflow_admission::WorkflowAgent::named(
+                    format!("agent '{name}' offered to the leader"),
+                    crate::data::session::AgentName::new(name)?,
+                    access,
+                ),
+            );
+        }
+        frontend.with(|f| {
+            crate::command::commands::workflow_admission::WorkflowAdmission::new(
+                &self.session,
+                flags,
+                &self.engines,
+                self.settings_profile.as_ref(),
+                access,
+            )
+            .check_dynamic(&admitted, f)
         })?;
 
         Ok(DynamicPreflight {
@@ -573,20 +579,35 @@ impl ExecWorkflowCommand {
                 &base_session,
                 &parse_cli_overlays(&base_session, &effective_flags.overlay)?,
             )?;
-            offered_agents = workflow_launch_agents(
-                &plan.workflow,
-                &base_session,
-                &effective_flags,
-                &HashMap::new(),
-            )
-            .into_iter()
-            .map(|(agent, _)| agent)
-            .collect();
             validate_workflow_agent_dockerfiles(&plan.workflow, &base_session, &paths)
                 .map_err(CommandError::Other)?;
             frontend.with(|f| {
                 ensure_workflow_agents_approved(&plan.workflow, &base_session, &effective_flags, f)
             })?;
+            // A resumed workflow skips the repair loop; it is admitted the
+            // same way a freshly generated one is.
+            let access = crate::command::commands::workspace_access::effective_access(
+                self.workspace_access,
+                &self.engines.agent_engine,
+            );
+            let admission = crate::command::commands::workflow_admission::WorkflowAdmission::new(
+                &base_session,
+                &effective_flags,
+                &self.engines,
+                self.settings_profile.as_ref(),
+                access,
+            );
+            offered_agents = frontend
+                .with(|f| {
+                    admission.check(&plan.workflow, f)?;
+                    admission.agents_of(&plan.workflow)
+                })
+                .map(|agents| {
+                    workflow_launch_agents(&agents)
+                        .into_iter()
+                        .map(|a| a.as_str().to_string())
+                        .collect()
+                })?;
             (crate::command::commands::workflow_prerequisites::WorkflowPreflightPlan::for_workflow(
                 &plan.workflow, &base_session, &effective_flags)?, None)
         } else {
@@ -611,15 +632,10 @@ impl ExecWorkflowCommand {
             PrerequisiteStart::CheckOnly(outcome) => return Ok(outcome),
         };
 
-        let project_launch_agents: Vec<_> = offered_agents
+        let project_launch_agents = offered_agents
             .iter()
-            .map(|agent| {
-                (
-                    agent.clone(),
-                    crate::data::config::agents::LaunchMode::Stdio,
-                )
-            })
-            .collect();
+            .map(|agent| crate::data::session::AgentName::new(agent))
+            .collect::<Result<Vec<_>, _>>()?;
         // Refused before a named project allocates any worktree.
         if project_worktrees.is_some() {
             preflight_before_worktrees(
@@ -937,13 +953,19 @@ impl ExecWorkflowCommand {
         // The leader commits as every step will: the run's fixed identity.
         let leader_grant_env =
             crate::engine::overlay::prerequisite_grants::agent_container_env(&prerequisites.grants);
-        // Steps the leader makes concurrent must not share an agent's
-        // settings profile; the leader repairs from the error.
-        let profile_scope = crate::command::commands::workflow_preflight::ProfileScope::for_run(
-            &self.session,
-            Some(&self.flags),
+        // The generated workflow is admitted inside the repair loop, so the
+        // leader gets every refusal back to correct.
+        let access = crate::command::commands::workspace_access::effective_access(
+            self.workspace_access,
+            &self.engines.agent_engine,
+        );
+        let admission = crate::command::commands::workflow_admission::WorkflowAdmission::new(
+            &base_session,
+            &effective_flags,
+            &self.engines,
             self.settings_profile.as_ref(),
-        )?;
+            access,
+        );
         let mut repair = WorkflowRepairLoop::new(generated_path.clone(), leader_prompt.clone());
         let validated_workflow = loop {
             if self.cancel.is_cancelled() {
@@ -1050,12 +1072,9 @@ impl ExecWorkflowCommand {
             }
 
             // Validate: file present → parse → agent validation.
-            let result = validate_generated_workflow(
-                &generated_path,
-                &leader_session,
-                &paths,
-                &profile_scope,
-            );
+            let result = frontend.with(|f| {
+                validate_generated_workflow(&generated_path, &leader_session, &paths, &admission, f)
+            });
 
             match repair.record(result) {
                 RepairDecision::Accepted(wf) => break *wf,
@@ -1305,25 +1324,6 @@ impl ExecWorkflowCommand {
         })?;
         self.record_prerequisite_report(&prerequisites.report).await;
 
-        // The dynamically generated workflow is not known until after the
-        // leader phase, so this is its first possible whole-workflow ACP
-        // pre-flight. It still runs before any generated workflow step.
-        let launch_modes = frontend
-            .with(|frontend| {
-                validate_workflow_acp_preflight(
-                    &workflow,
-                    &base_session,
-                    &effective_flags,
-                    frontend,
-                )
-            })
-            .map_err(CommandError::from)?;
-        crate::command::commands::workflow_preflight::validate_workflow_modes(
-            &workflow,
-            &base_session,
-            &effective_flags,
-        )?;
-
         // Build the CLI overlay list (includes the implied context(workflow)).
         let mut cli_typed = Vec::new();
         for s in &effective_flags.overlay {
@@ -1352,7 +1352,6 @@ impl ExecWorkflowCommand {
             git_root_for_scope,
             cwd,
             original_session: base_session,
-            launch_modes,
             skip_state_resume_prompt,
             agent_authored: true,
             prerequisites,

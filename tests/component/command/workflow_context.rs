@@ -183,6 +183,7 @@ fn workflow_flags(reference: &str, dynamic: bool) -> ExecWorkflowCommandFlags {
         yolo: false,
         yolo_authorized: false,
         auto: true,
+        auto_explicit: false,
         agent: Some("claude".into()),
         model: None,
         launch_mode: None,

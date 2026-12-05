@@ -263,7 +263,6 @@ pub(crate) struct PreparedRun {
     /// The pre-worktree session. `execute_prepared` re-roots it at the worktree
     /// when `worktree_path` is set.
     pub(crate) original_session: Session,
-    pub(crate) launch_modes: HashMap<String, crate::data::config::agents::LaunchMode>,
     /// Skip the persisted-state resume prompt below. Set only by the dynamic
     /// resume path, which has already asked the user a strictly better version
     /// of the same question (WI-0115 §2).
@@ -394,7 +393,6 @@ pub(crate) async fn execute_prepared_with_outputs(
         git_root_for_scope,
         cwd,
         original_session,
-        launch_modes,
         skip_state_resume_prompt,
         agent_authored,
         prerequisites,
@@ -686,7 +684,6 @@ pub(crate) async fn execute_prepared_with_outputs(
             workflow_overlays: workflow_overlays_for_factory,
             squad_identity: squad_identity.cloned(),
             task_workspace: task_workspace.map(Path::to_path_buf),
-            launch_modes: Arc::new(launch_modes),
             agent_flags: workflow_agent_flags,
             output_dir: output_dir.map(Path::to_path_buf),
             workspace_access,

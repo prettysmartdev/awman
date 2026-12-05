@@ -935,15 +935,23 @@ impl LocalTaskEvaluator {
                 }
             }
 
-            let profile_scope =
-                crate::command::commands::workflow_preflight::ProfileScope::for_run(
-                    &session, None, None,
-                )?;
+            // Admitted with the flags the generated workflow will run with,
+            // so the leader repairs every refusal before the run starts.
+            let run_flags =
+                squad_workflow_flags(&generated_path, task.uses_worktree(), &task.overlays, None);
+            let admission = crate::command::commands::workflow_admission::WorkflowAdmission::new(
+                &session,
+                &run_flags,
+                &self.engines,
+                None,
+                crate::data::workspace::WorkspaceAccess::ReadWrite,
+            );
             match repair.record(validate_generated_workflow(
                 &generated_path,
                 &session,
                 &dockerfiles,
-                &profile_scope,
+                &admission,
+                &mut sink,
             )) {
                 RepairDecision::Accepted(workflow) => break *workflow,
                 RepairDecision::Exhausted(message) => {
@@ -1369,6 +1377,7 @@ fn squad_workflow_flags(
         yolo: true,
         yolo_authorized: false,
         auto: false,
+        auto_explicit: false,
         agent: None,
         model: None,
         launch_mode: None,

@@ -425,6 +425,38 @@ impl Workflow {
         steps.chain(setup).chain(teardown).collect()
     }
 
+    /// The agent `step` runs: its own, else the workflow's, else `default`
+    /// (the invocation's configured agent: `--agent`, then repo, then global).
+    /// Every caller that names a step's agent uses this one precedence.
+    pub fn step_agent<'a>(
+        &'a self,
+        step: &'a WorkflowStep,
+        default: Option<&'a str>,
+    ) -> Option<&'a str> {
+        step.agent.as_deref().or(self.agent.as_deref()).or(default)
+    }
+
+    /// The agent an `on_failure` remediation runs, by the same precedence.
+    pub fn remediation_agent<'a>(
+        &'a self,
+        remediation: &'a RemediationConfig,
+        default: Option<&'a str>,
+    ) -> Option<&'a str> {
+        remediation
+            .agent
+            .as_deref()
+            .or(self.agent.as_deref())
+            .or(default)
+    }
+
+    /// Every `on_failure` remediation of a setup or teardown entry.
+    pub fn remediations(&self) -> impl Iterator<Item = &RemediationConfig> {
+        self.setup
+            .iter()
+            .filter_map(|e| e.on_failure.as_ref())
+            .chain(self.teardown.iter().filter_map(|e| e.on_failure.as_ref()))
+    }
+
     /// A settings profile serves one agent container at a time, so two steps
     /// that may run at once (neither depends on the other, directly or
     /// transitively) must not use the same agent with the same profile.
@@ -463,11 +495,7 @@ impl Workflow {
             .iter()
             .filter_map(|step| {
                 let profile = step.settings_profile.as_ref().or(default_profile)?;
-                let agent = step
-                    .agent
-                    .as_deref()
-                    .or(self.agent.as_deref())
-                    .or(default_agent)?;
+                let agent = self.step_agent(step, default_agent)?;
                 Some((step, agent, profile, ancestors(&step.name)))
             })
             .collect();

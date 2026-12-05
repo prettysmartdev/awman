@@ -23,6 +23,7 @@ pub mod exec_workflow;
 pub mod squad;
 // WI 0142: hidden `awman view` secondary-frontend entry point (filled by engine-handoff).
 pub mod view;
+pub mod workflow_admission;
 pub mod workflow_preflight;
 pub mod workflow_prerequisites;
 pub mod workspace_access;

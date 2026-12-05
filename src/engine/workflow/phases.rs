@@ -797,11 +797,13 @@ impl WorkflowEngine {
     ) {
         // Owned so it does not hold a borrow on `self.workflow` across the
         // `&mut self` call to `prepare_phase_failure_file` below.
-        let agent_name_str = config
-            .agent
-            .as_deref()
-            .or(self.workflow.agent.as_deref())
-            .unwrap_or("claude")
+        // The documented precedence: its own, the workflow's, then the
+        // invocation's configured agent (claude when nothing names one).
+        let default = self.effective_config.agent();
+        let agent_name_str = self
+            .workflow
+            .remediation_agent(config, default.as_deref())
+            .unwrap_or(crate::data::session::FALLBACK_AGENT)
             .to_string();
         let model = config
             .model

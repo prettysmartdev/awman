@@ -1402,6 +1402,7 @@ mod linear_execution {
             yolo: false,
             yolo_authorized: false,
             auto: true,
+            auto_explicit: false,
             agent: Some("claude".into()),
             model: None,
             launch_mode: None,

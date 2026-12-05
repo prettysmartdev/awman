@@ -130,30 +130,6 @@ impl Command for ExecWorkflowCommand {
         {
             return Err(CommandError::ProfileOwnerRequired);
         }
-        // Concurrent steps sharing an agent's settings profile: refused here,
-        // before prerequisites, the worktree or any step starts.
-        crate::command::commands::workflow_preflight::ProfileScope::for_run(
-            &self.session,
-            Some(&self.flags),
-            self.settings_profile.as_ref(),
-        )?
-        .check(&workflow)
-        .map_err(|e| CommandError::Other(format!("exec workflow: {e}")))?;
-        // Read-only workspace (WI 0152), workflow level: one read-only step
-        // on a runtime that cannot honour it fails here, before prerequisites,
-        // the worktree or setup — not midway through the run.
-        if let Err(e) = crate::command::commands::workspace_access::preflight_workflow_access(
-            &workflow,
-            command_access,
-            self.flags.allow_docker,
-            self.engines.runtime.as_ref(),
-        ) {
-            frontend.write_message(UserMessage {
-                level: MessageLevel::Error,
-                text: format!("exec workflow: {e}"),
-            });
-            return Err(e);
-        }
         // Named projects (WI 0045): `repo` selectors and context scopes of
         // every overlay list are checked before prerequisites or a worktree.
         // CLI overlays take part, so `--overlay` cannot reach a repository an
@@ -200,56 +176,29 @@ impl Command for ExecWorkflowCommand {
             return Err(e);
         }
 
-        // ACP compatibility is a workflow-wide pre-flight check.  Do it
-        // before mount scope, worktree preparation, image setup, overlays, or
-        // the workflow engine so `fallback: error` cannot leave partial work.
-        let launch_modes = match frontend.with(|frontend| {
-            validate_workflow_acp_preflight(&workflow, &self.session, &self.flags, frontend)
+        // Admission: every refusal this workflow can meet (runtime, mount
+        // access, transport, settings profiles, every agent's modes), before
+        // prerequisites, mount scope, worktrees, images or any step.
+        let admission = crate::command::commands::workflow_admission::WorkflowAdmission::new(
+            &self.session,
+            &self.flags,
+            &self.engines,
+            self.settings_profile.as_ref(),
+            command_access,
+        );
+        let launch_agents = match frontend.with(|frontend| {
+            admission.check(&workflow, frontend)?;
+            admission.agents_of(&workflow)
         }) {
-            Ok(modes) => modes,
-            Err(e) => return Err(CommandError::from(e)),
+            Ok(agents) => workflow_launch_agents(&agents),
+            Err(e) => {
+                frontend.write_message(UserMessage {
+                    level: MessageLevel::Error,
+                    text: format!("exec workflow: {e}"),
+                });
+                return Err(e);
+            }
         };
-        crate::command::commands::workflow_preflight::validate_workflow_modes(
-            &workflow,
-            &self.session,
-            &self.flags,
-        )?;
-        if let Err(e) = crate::command::commands::workflow_preflight::validate_workflow_runtime(
-            Some(&workflow),
-            &self.session,
-            &self.flags,
-            self.engines.runtime.as_ref(),
-        ) {
-            frontend.write_message(UserMessage {
-                level: MessageLevel::Error,
-                text: e.to_string(),
-            });
-            return Err(e);
-        }
-
-        // Native plan (WI 0070) is workflow-wide too: every agent step must
-        // deliver --plan on its own route, checked before step 1. Independent
-        // of the read-only mount preflight above.
-        if let Err(e) = native_mode_steps(&workflow, &self.session, &self.flags, &launch_modes)
-            .and_then(|steps| {
-                crate::command::commands::workspace_access::preflight_workflow_native_mode(
-                    &steps,
-                    self.flags.plan,
-                    &self.session,
-                    if self.engines.runtime.capabilities().kit_declarative {
-                        crate::engine::agent::definition::RunParadigm::Sandbox
-                    } else {
-                        crate::engine::agent::definition::RunParadigm::Container
-                    },
-                )
-            })
-        {
-            frontend.write_message(UserMessage {
-                level: MessageLevel::Error,
-                text: format!("exec workflow: {e}"),
-            });
-            return Err(e);
-        }
 
         // Collect the complete workflow scope before any worktree or agent starts.
         let preflight =
@@ -372,7 +321,7 @@ impl Command for ExecWorkflowCommand {
                 &self.engines,
                 &self.session,
                 plan_access,
-                &workflow_launch_agents(&workflow, &self.session, &self.flags, &launch_modes),
+                &launch_agents,
                 &self.flags.overlay,
             ) {
                 frontend.write_message(UserMessage {
@@ -557,7 +506,7 @@ impl Command for ExecWorkflowCommand {
             &self.session,
             plan_access,
             &checkouts,
-            &workflow_launch_agents(&workflow, &self.session, &self.flags, &launch_modes),
+            &launch_agents,
         )
         .and_then(|plan| {
             let leases = crate::command::commands::chat::project_launch::leases(
@@ -636,7 +585,6 @@ impl Command for ExecWorkflowCommand {
             git_root_for_scope,
             cwd,
             original_session: self.session,
-            launch_modes,
             skip_state_resume_prompt: state_resume_settled,
             agent_authored: false,
             prerequisites,
@@ -691,47 +639,4 @@ pub(crate) fn existing_worktree_choice(
         (None, true) => ExistingWorktreeChoice::ResumeAccepted,
         (None, false) => ExistingWorktreeChoice::Ask,
     }
-}
-
-/// Each agent step's route for the `--plan` preflight (WI 0070), resolved
-/// the way the step will launch: agent step > workflow > config, model step
-/// > workflow > config, launch mode from the ACP preflight.
-fn native_mode_steps(
-    workflow: &crate::data::workflow_definition::Workflow,
-    session: &Session,
-    flags: &ExecWorkflowCommandFlags,
-    launch_modes: &std::collections::HashMap<String, crate::data::config::agents::LaunchMode>,
-) -> Result<Vec<crate::command::commands::workspace_access::NativeModeStep>, CommandError> {
-    if !flags.plan {
-        return Ok(Vec::new());
-    }
-    let config = workflow_effective_config(session, flags)?;
-    let default_agent = config.agent();
-    let default_model = config.model();
-    workflow
-        .steps
-        .iter()
-        .map(|step| {
-            let name = step
-                .agent
-                .as_deref()
-                .or(workflow.agent.as_deref())
-                .or(default_agent.as_deref())
-                .ok_or_else(|| {
-                    CommandError::Other(format!(
-                        "workflow step '{}' resolves to no agent",
-                        step.name
-                    ))
-                })?;
-            Ok(crate::command::commands::workspace_access::NativeModeStep {
-                step: step.name.clone(),
-                agent: crate::data::session::AgentName::new(name)?,
-                launch_mode: launch_modes.get(&step.name).copied().unwrap_or_default(),
-                non_interactive: flags.non_interactive,
-                model_requested: step.model.is_some()
-                    || workflow.model.is_some()
-                    || default_model.is_some(),
-            })
-        })
-        .collect()
 }

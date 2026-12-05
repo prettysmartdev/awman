@@ -39,6 +39,7 @@ mod contracts {
             yolo: false,
             yolo_authorized: false,
             auto: false,
+            auto_explicit: false,
             agent: None,
             model: None,
             launch_mode: None,

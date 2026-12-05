@@ -879,6 +879,7 @@ pub(super) fn flags(workflow: &Path, worktree: bool) -> ExecWorkflowCommandFlags
         yolo: false,
         yolo_authorized: false,
         auto: false,
+        auto_explicit: false,
         agent: Some("codex".into()),
         model: None,
         launch_mode: None,
