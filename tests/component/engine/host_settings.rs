@@ -448,3 +448,46 @@ fn claude_atomic_config_updates_round_trip_through_the_canonical_profile_layout(
         .to_string()
         .contains("symlink or special file"));
 }
+
+/// Project admission's query inspects the same selection a launch copies,
+/// with nothing staged: a named project's own skills replace the agent's
+/// native skill directory, so skills alone are not host settings to deliver.
+#[test]
+fn delivery_query_matches_the_project_selection_and_stages_nothing() {
+    let world = World::new(
+        "engine::host_settings::delivery_query_matches_the_project_selection_and_stages_nothing",
+    );
+    let codex = world.s.home().join(".codex");
+    fs::create_dir_all(codex.join("skills/guide")).unwrap();
+    fs::write(codex.join("skills/guide/SKILL.md"), "guide").unwrap();
+    let session = Session::open_at_git_root(
+        world.api.as_path().into(),
+        world.api.as_path().into(),
+        SessionOpenOptions {
+            env: Some(world.env.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let engine = awman::engine::overlay::OverlayEngine::new(&session).unwrap();
+    let agent = AgentName::new("codex").unwrap();
+    let definition = awman::engine::agent::first_party::first_party("codex").unwrap();
+    let temp = session.env().temp_dir();
+    let entries = || {
+        let mut names: Vec<_> = fs::read_dir(&*temp)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        names.sort();
+        names
+    };
+    let before = entries();
+    assert!(!engine
+        .delivers_host_settings(&agent, &definition, true)
+        .unwrap());
+    fs::write(codex.join("config.toml"), "model = 'test-model'\n").unwrap();
+    assert!(engine
+        .delivers_host_settings(&agent, &definition, true)
+        .unwrap());
+    assert_eq!(entries(), before, "the query staged files");
+}
