@@ -116,55 +116,10 @@ impl OverlayEngine {
         names
     }
 
-    /// Build overlay specs for the global skills directory, mapping it to the
-    /// agent's native skills/commands path inside the container (read-only).
-    pub fn skill_overlays(
-        &self,
-        agent: &AgentName,
-        include_all: bool,
-        names: &[String],
-        container_home_override: &Option<String>,
-        git_root: &Path,
-    ) -> Result<Vec<OverlaySpec>, EngineError> {
-        // Early return when no skills requested.
-        if !include_all && names.is_empty() {
-            return Ok(vec![]);
-        }
-        let definition = resolve_definition(&self.snapshot(), agent, git_root);
-        self.skill_overlays_for(
-            definition.as_deref(),
-            agent,
-            include_all,
-            names,
-            container_home_override,
-        )
-    }
-
-    /// [`Self::skill_overlays`] for an already-resolved definition. With
-    /// `None`, skill overlays are skipped with a warning.
-    pub(crate) fn skill_overlays_for(
-        &self,
-        definition: Option<&AgentDefinition>,
-        agent: &AgentName,
-        include_all: bool,
-        names: &[String],
-        container_home_override: &Option<String>,
-    ) -> Result<Vec<OverlaySpec>, EngineError> {
-        self.skill_overlays_for_with_env(
-            &self.snapshot(),
-            definition,
-            agent,
-            include_all,
-            names,
-            container_home_override,
-        )
-    }
-
     /// Default-session delivery: one read-only mount per requested skill under
     /// the agent's native skills directory, or the whole global skills
     /// directory for `skill(*)`. Named projects use
     /// [`Self::resolved_skill_overlays`] instead.
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn skill_overlays_for_with_env(
         &self,
         env: &crate::data::config::env::EnvSnapshot,
@@ -188,7 +143,7 @@ impl OverlayEngine {
             .map_err(EngineError::Data)?;
         let container_home = container_home_override
             .clone()
-            .unwrap_or_else(|| "/root".into());
+            .unwrap_or_else(|| crate::engine::container::DEFAULT_CONTAINER_HOME.into());
         let destination = PathBuf::from(format!(
             "{}/{}",
             container_home.trim_end_matches('/'),
@@ -270,7 +225,6 @@ impl OverlayEngine {
     /// Named-project delivery. Both stdio and ACP use this native-directory
     /// carrier; the source bytes have already passed the same resolver
     /// discovery uses.
-    #[allow(clippy::too_many_arguments)]
     pub fn resolved_skill_overlays(
         &self,
         dirs: &crate::data::fs::skill_dirs::SkillDirs,
@@ -308,7 +262,7 @@ impl OverlayEngine {
         }
         let container_home = container_home_override
             .clone()
-            .unwrap_or_else(|| "/root".into());
+            .unwrap_or_else(|| crate::engine::container::DEFAULT_CONTAINER_HOME.into());
         let tmp = tempfile::Builder::new()
             .prefix("awman-skills-")
             .tempdir()

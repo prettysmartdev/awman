@@ -144,7 +144,9 @@ impl OverlayEngine {
         use crate::engine::workflow::step_commands::PushAuth;
 
         let mut out = GrantOverlays::none();
-        let home = target.container_home.unwrap_or("/root");
+        let home = target
+            .container_home
+            .unwrap_or(crate::engine::container::DEFAULT_CONTAINER_HOME);
         // The run-wide fixed identity reaches every setup/teardown container
         // (as `agent_container_env` does every agent container); a
         // `commit_changes` step also takes an identity resolved for its need.
@@ -606,7 +608,10 @@ impl OverlayEngine {
                         .as_deref()
                         .ok_or_else(|| EngineError::Config("profile definition absent".into()))?,
                     profile,
-                    request.container_home.as_deref().unwrap_or("/root"),
+                    request
+                        .container_home
+                        .as_deref()
+                        .unwrap_or(crate::engine::container::DEFAULT_CONTAINER_HOME),
                     request.materialize_credentials,
                 )?
             } else {
@@ -786,7 +791,7 @@ impl OverlayEngine {
         }
         // Expand ~/ in container path to the container home directory.
         let container_path = if spec.container.starts_with("~/") {
-            let home = container_home.unwrap_or("/root");
+            let home = container_home.unwrap_or(crate::engine::container::DEFAULT_CONTAINER_HOME);
             format!("{}{}", home, &spec.container[1..])
         } else {
             spec.container.clone()
@@ -797,20 +802,6 @@ impl OverlayEngine {
             permission: spec.permission,
         })
     }
-}
-
-/// Resolve `agent` for an overlay entry point that was not handed a
-/// definition. The overlay engine holds no `EnvSnapshot`, so this reads the
-/// process environment (which honours `AWMAN_HOME`). `None` when the
-/// agent does not resolve; the caller degrades exactly as for an unknown name.
-fn resolve_definition(
-    env: &crate::data::config::env::EnvSnapshot,
-    agent: &AgentName,
-    git_root: &Path,
-) -> Option<std::sync::Arc<AgentDefinition>> {
-    AgentRegistry::resolve(env, agent, Some(git_root))
-        .ok()
-        .map(|resolved| resolved.definition())
 }
 
 /// Validate one segment of a `skill(...)` reference (a plain skill name, a

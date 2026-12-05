@@ -27,7 +27,7 @@ impl OverlayEngine {
         let mut staged_credentials = Vec::new();
         let container_home = container_home_override
             .map(|s| s.to_string())
-            .unwrap_or_else(|| "/root".to_string());
+            .unwrap_or_else(|| crate::engine::container::DEFAULT_CONTAINER_HOME.to_string());
 
         let Some(definition) = definition else {
             return Ok((out, staged_credentials));

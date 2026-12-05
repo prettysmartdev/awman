@@ -296,7 +296,7 @@ pub(super) fn effective_image_home(
         .next()
         .unwrap_or_default();
     if name.is_empty() || name == "root" || name == "0" {
-        Ok("/root".into())
+        Ok(super::DEFAULT_CONTAINER_HOME.into())
     } else {
         Err(refuse())
     }

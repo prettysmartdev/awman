@@ -1665,12 +1665,10 @@ impl AgentEngine {
         // breaks credential passthrough. An image whose home is unknown is
         // refused (`ImageHomeUnknown`) rather than mounted at a guess.
         let container_home = self.runtime.image_home_dir(&image_tag)?;
-        emit_read_only_workspace_env(
-            &def,
-            container_home.as_deref().unwrap_or("/root"),
-            self.read_only_workspace,
-            &mut options,
-        )?;
+        let guest_home = container_home
+            .as_deref()
+            .unwrap_or(crate::engine::container::DEFAULT_CONTAINER_HOME);
+        emit_read_only_workspace_env(&def, guest_home, self.read_only_workspace, &mut options)?;
         // Private writable mounts are definition facts. The generic mount
         // option owns each tempdir through the execution's guest-exit guard;
         // an OverlayEngine-wide TempDir would be shared across launches.
@@ -1689,7 +1687,7 @@ impl AgentEngine {
                     options.push(ContainerOption::EnvLiteral(
                         crate::engine::container::options::EnvLiteral {
                             key: var.clone(),
-                            value: Path::new(container_home.as_deref().unwrap_or("/root"))
+                            value: Path::new(guest_home)
                                 .join(&root.home_relative)
                                 .display()
                                 .to_string(),
@@ -1698,8 +1696,7 @@ impl AgentEngine {
                 }
             }
             for storage in &def.session_storage_dirs {
-                let guest = Path::new(container_home.as_deref().unwrap_or("/root"))
-                    .join(&storage.home_relative_path);
+                let guest = Path::new(guest_home).join(&storage.home_relative_path);
                 if let Some(var) = &storage.env_var {
                     options.push(ContainerOption::EnvLiteral(
                         crate::engine::container::options::EnvLiteral {
@@ -1742,8 +1739,7 @@ impl AgentEngine {
                     storage.home_relative_path
                 )));
             }
-            let guest_path =
-                std::path::Path::new(container_home.as_deref().unwrap_or("/root")).join(relative);
+            let guest_path = std::path::Path::new(guest_home).join(relative);
             let dir = tempfile::Builder::new()
                 .prefix("awman-session-storage-")
                 .tempdir_in(session.env().temp_dir())
@@ -1854,10 +1850,7 @@ impl AgentEngine {
             options.push(ContainerOption::EnvLiteral(
                 crate::engine::container::options::EnvLiteral {
                     key: "CLAUDE_CONFIG_DIR".into(),
-                    value: Path::new(container_home.as_deref().unwrap_or("/root"))
-                        .join(".claude")
-                        .display()
-                        .to_string(),
+                    value: Path::new(guest_home).join(".claude").display().to_string(),
                 },
             ));
         }
@@ -1882,19 +1875,12 @@ impl AgentEngine {
                         .map(|profile| profile.run_dir.clone()),
                 )
                 .collect::<Vec<_>>();
-            workspace_trust::stage(
-                trust,
-                Path::new(container_home.as_deref().unwrap_or("/root")),
-                &paths,
-                &overlays,
-                &roots,
-            )?;
+            workspace_trust::stage(trust, Path::new(guest_home), &paths, &overlays, &roots)?;
         }
 
         // OpenCode 1 now receives a private settings copy too. Validate the
         // exact delivered bytes. Never trust a user mount as that copy.
-        let global_guest =
-            Path::new(container_home.as_deref().unwrap_or("/root")).join(OPENCODE_GLOBAL_CONFIG);
+        let global_guest = Path::new(guest_home).join(OPENCODE_GLOBAL_CONFIG);
         for mount in &overlays {
             if settings_guards
                 .iter()
@@ -1949,7 +1935,7 @@ impl AgentEngine {
         }
         if let Some(profile) = &run.profile_state {
             if let Some(spec) = &def.profile_state {
-                let home = Path::new(container_home.as_deref().unwrap_or("/root"));
+                let home = Path::new(guest_home);
                 for mount in &overlays {
                     if skill_guards.contains_key(&mount.host_path)
                         && session.project_membership().is_some()
@@ -2124,7 +2110,7 @@ impl AgentEngine {
             session,
             &def,
             run,
-            Path::new(container_home.as_deref().unwrap_or("/root")),
+            Path::new(guest_home),
             &private_dirs,
             &options,
         )?;
