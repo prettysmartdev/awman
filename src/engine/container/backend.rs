@@ -114,9 +114,9 @@ pub(super) trait ContainerBackend: Send + Sync {
 
     fn stats(&self, handle: &AgentHandle) -> Result<AgentStats, EngineError>;
 
-    /// One agent in depth. The default is built from the handle and
-    /// `stats()`; backends that record more (builtin labels, docker inspect)
-    /// override it.
+    /// One agent in depth. Docker builds it from its listing and `stats()`
+    /// ([`inspect_from_listing`]); Apple adds its launcher owner and builtin
+    /// reports its own resource records.
     fn inspect(&self, handle: &AgentHandle) -> Result<AgentDetail, EngineError>;
 
     /// Explicitly stop the resolved agent; propagate failures. Removal is separate.

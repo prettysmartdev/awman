@@ -396,11 +396,6 @@ pub enum EngineError {
     )]
     AmbientRuntimeOverride { variable: String },
 
-    /// A session's repo `builtin.stateDir` names a different directory than
-    /// the one this process's builtin runtime uses. The state directory is
-    /// process-wide, so that session's launch is refused rather than silently
-    /// run under the process's directory.
-
     /// A final workspace or Git mount does not fit the session's authorized
     /// mount boundary. Refused before any container or VM exists.
     #[error(
