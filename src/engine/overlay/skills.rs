@@ -208,7 +208,7 @@ impl OverlayEngine {
                 );
                 return Ok(vec![]);
             }
-            return Ok(vec![mount(global, destination)]);
+            return Ok(vec![mount(global.into(), destination)]);
         }
         let mut mounts = Vec::new();
         for name in names {

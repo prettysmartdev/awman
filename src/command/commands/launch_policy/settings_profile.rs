@@ -374,7 +374,7 @@ pub fn enter_sync(
             // policy must never publish a partially initialized generation.
             let stage = lease.begin_staging()?;
             let snapshot = match spec.seed(
-                session.env().home_dir().as_deref(),
+                session.env().home_dir().as_ref(),
                 Some(paths.home()),
                 &stage,
             ) {

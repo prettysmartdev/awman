@@ -610,7 +610,7 @@ impl OverlayEngine {
                     request.materialize_credentials,
                 )?
             } else {
-                self.agent_settings_overlays_with_credentials(
+                self.agent_settings_overlays(
                     agent,
                     definition.as_deref(),
                     request.yolo,

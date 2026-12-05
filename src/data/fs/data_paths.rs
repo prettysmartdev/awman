@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 
 use crate::data::config::env::{Env, EnvSnapshot};
 use crate::data::error::DataError;
+use crate::data::fs::path_guard::TrustedBase;
 
 /// The one process variable that relocates every awman path.
 pub const AWMAN_HOME: &str = "AWMAN_HOME";
@@ -39,11 +40,8 @@ pub fn config_home(env: &EnvSnapshot) -> Result<PathBuf, DataError> {
 }
 
 /// Where everything else lives: `$AWMAN_HOME` → `$XDG_DATA_HOME/awman` → `~/.awman`.
-/// The data home as a trusted base (design.md "Host settings delivery"):
-/// resolved through its deepest existing ancestor, so system aliases (macOS
-/// `/var`, a symlinked `/home`) or a relocated data home never reach the
-/// anchored no-follow readers and writers beneath it in another spelling.
-pub fn data_home(env: &EnvSnapshot) -> Result<PathBuf, DataError> {
+/// The data home as a trusted base (design.md "Host settings delivery").
+pub fn data_home(env: &EnvSnapshot) -> Result<TrustedBase, DataError> {
     let lexical = if let Some(home) = awman_home(env) {
         home
     } else if let Some(xdg) = env.xdg_data_home() {
@@ -51,12 +49,13 @@ pub fn data_home(env: &EnvSnapshot) -> Result<PathBuf, DataError> {
     } else {
         user_home(env)?
     };
-    Ok(super::path_guard::trusted_base(&lexical))
+    Ok(TrustedBase::resolve(&lexical))
 }
 
 fn user_home(env: &EnvSnapshot) -> Result<PathBuf, DataError> {
     let home = env
         .home_dir()
+        .map(PathBuf::from)
         .or_else(dirs::home_dir)
         .ok_or(DataError::HomeNotFound)?;
     Ok(home.join(HOME_SUBDIR))
@@ -99,13 +98,16 @@ pub enum MigrationOutcome {
 /// Resolves paths under the shared data root (`<data_home>/data`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DataPaths {
-    root: PathBuf,
+    root: TrustedBase,
 }
 
 impl DataPaths {
-    /// Build `DataPaths` rooted at an explicit `<data_home>/data` directory.
-    pub fn at_root(root: impl Into<PathBuf>) -> Self {
-        Self { root: root.into() }
+    /// Build `DataPaths` rooted at an explicit `<data_home>/data` directory,
+    /// resolved as a trusted base.
+    pub fn at_root(root: impl AsRef<Path>) -> Self {
+        Self {
+            root: TrustedBase::resolve(root.as_ref()),
+        }
     }
 
     /// Resolve from the current process environment.
@@ -115,8 +117,9 @@ impl DataPaths {
 
     /// Resolve from a supplied env snapshot: `<data_home>/data`.
     pub fn from_env(env: &EnvSnapshot) -> Result<Self, DataError> {
-        let data_home = data_home(env)?;
-        Ok(Self::at_root(data_home.join(DATA_SUBDIR)))
+        Ok(Self {
+            root: data_home(env)?.beneath(DATA_SUBDIR),
+        })
     }
 
     /// Where `config.json` lives for `env` (see [`config_home`]).
@@ -140,15 +143,15 @@ impl DataPaths {
     }
 
     /// Owner-private provider profiles for the invoking repository.
-    pub fn agent_profiles_dir(&self, repo_root: &Path) -> PathBuf {
+    pub fn agent_profiles_dir(&self, repo_root: &Path) -> TrustedBase {
         self.repo_state_dir(repo_root)
-            .join(crate::data::settings_profile::AGENT_PROFILES_DIR)
+            .beneath(crate::data::settings_profile::AGENT_PROFILES_DIR)
     }
 
     /// Per-repo state directory: `<root>/repos/<first 16 hex of sha256(git_root)>`.
-    pub fn repo_state_dir(&self, git_root: &Path) -> PathBuf {
+    pub fn repo_state_dir(&self, git_root: &Path) -> TrustedBase {
         let hash = crate::data::fs::hash::sha256_hex(git_root.to_string_lossy().as_bytes());
-        self.root.join("repos").join(&hash[..16])
+        self.root.beneath("repos").beneath(&hash[..16])
     }
 
     /// Path to the shared sqlite database (`<root>/awman.db`).

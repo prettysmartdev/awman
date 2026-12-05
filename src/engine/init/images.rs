@@ -39,7 +39,7 @@ impl InitEngine {
         let preparer = AgentImagePreparer::new(
             config.builtin_settings()?,
             self.runtime.clone(),
-            crate::data::fs::data_paths::data_home(self.session.env())?,
+            crate::data::fs::data_paths::data_home(self.session.env())?.into(),
             context,
         )
         .with_default_source_agent(self.session.configured_agent().as_str())

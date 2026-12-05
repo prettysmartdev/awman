@@ -3,6 +3,7 @@
 use std::path::Path;
 
 use super::{session_seed, AgentDefinition};
+use crate::data::fs::path_guard::TrustedBase;
 use crate::engine::error::EngineError;
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -57,47 +58,62 @@ impl HostSettingsSpec {
 
 /// Shared by ordinary overlays and private session storage. Selection happens
 /// before any entry is opened; accepted inputs retain all secure copy checks.
+/// Returns whether `~/<relative>` existed.
 pub(crate) fn seed(
     definition: &AgentDefinition,
-    home: Option<&Path>,
+    home: Option<&TrustedBase>,
     data_home: Option<&Path>,
     relative: &str,
     destination: &Path,
     project: bool,
-) -> Result<(), EngineError> {
-    let root = Path::new(relative);
-    session_seed::seed_selected_with_data_home(
-        home,
-        data_home,
-        relative,
-        destination,
-        session_seed::SEED_MAX_ENTRIES,
-        session_seed::SEED_MAX_BYTES,
-        &|path| {
-            let path = root.join(path);
-            if project
-                && (definition
-                    .skills_mount
-                    .as_deref()
-                    .is_some_and(|skills| path.starts_with(skills))
-                    || definition.host_settings.as_ref().is_some_and(|spec| {
-                        spec.skill_paths
-                            .iter()
-                            .any(|skills| path.starts_with(skills))
-                    }))
-            {
-                return false;
-            }
-            definition
-                .host_settings
-                .as_ref()
-                .is_none_or(|spec| spec.includes(&path))
-        },
-    )
-    .map_err(|error| {
-        EngineError::Config(format!(
-            "{} host settings (~/{relative}): {error}",
-            definition.name
-        ))
+) -> Result<bool, EngineError> {
+    session_seed::seed_selected(home, data_home, relative, destination, &|path| {
+        selected(definition, relative, project, path)
     })
+    .map_err(|error| named(definition, relative, error))
+}
+
+/// Whether [`seed`] would copy any entry of `~/<relative>`, without staging
+/// anything.
+pub(crate) fn selects_any(
+    definition: &AgentDefinition,
+    home: Option<&TrustedBase>,
+    data_home: Option<&Path>,
+    relative: &str,
+    project: bool,
+) -> Result<bool, EngineError> {
+    session_seed::any_selected(home, data_home, relative, &|path| {
+        selected(definition, relative, project, path)
+    })
+    .map_err(|error| named(definition, relative, error))
+}
+
+/// Whether `path` (relative to `~/<relative>`) is a selected input. A named
+/// project replaces native skill directories with its own selected skills.
+fn selected(definition: &AgentDefinition, relative: &str, project: bool, path: &Path) -> bool {
+    let path = Path::new(relative).join(path);
+    if project
+        && (definition
+            .skills_mount
+            .as_deref()
+            .is_some_and(|skills| path.starts_with(skills))
+            || definition.host_settings.as_ref().is_some_and(|spec| {
+                spec.skill_paths
+                    .iter()
+                    .any(|skills| path.starts_with(skills))
+            }))
+    {
+        return false;
+    }
+    definition
+        .host_settings
+        .as_ref()
+        .is_none_or(|spec| spec.includes(&path))
+}
+
+fn named(definition: &AgentDefinition, relative: &str, error: EngineError) -> EngineError {
+    EngineError::Config(format!(
+        "{} host settings (~/{relative}): {error}",
+        definition.name
+    ))
 }

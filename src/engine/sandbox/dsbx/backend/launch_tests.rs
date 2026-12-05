@@ -141,7 +141,9 @@ impl Fixture {
     }
 
     fn data_home(&self) -> PathBuf {
-        crate::data::fs::data_paths::data_home(&self.snapshot).unwrap()
+        crate::data::fs::data_paths::data_home(&self.snapshot)
+            .unwrap()
+            .into()
     }
 
     /// Calls since the last `reset_calls`, one argv string per call.

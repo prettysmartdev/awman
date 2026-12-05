@@ -621,7 +621,11 @@ proof, at startup and before a project mutation or deletion:
   credential files. Unknown host entries are not settings: exclude them before inspection
   or traversal, rather than maintaining runtime filename exclusions. Never mount live
   host settings as a fallback or silently replace unreadable policy with empty settings.
-  Selected symlinks, special files, hard links and over-budget files refuse the launch.
+  Selected symlinks, special files, hard links, entries another user owns and over-budget
+  files refuse the launch. Files a container can write (a repository's selected skills) are
+  pinned only in an awman-owned directory, never beside the source; where pinning needs one
+  filesystem (macOS `linkat` into `<data home>/tmp`), a repository on another volume is
+  refused with the fix rather than read unpinned.
   Claude credentials remain excluded at every depth; only the existing access-token
   materializer may plant them. Antigravity credentials use its existing secret provider.
   Cursor still receives no host settings/auth; OpenCode 2 receives configuration only,

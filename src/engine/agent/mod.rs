@@ -1196,7 +1196,7 @@ impl AgentEngine {
             let mut preparer = AgentImagePreparer::new(
                 resolved,
                 self.runtime.clone(),
-                crate::data::fs::data_paths::data_home(config.env())?,
+                crate::data::fs::data_paths::data_home(config.env())?.into(),
                 // Default agent = the configured one, as `ready` and preflight
                 // use it, so a single-image default source is refused for
                 // any other agent here too.
@@ -1771,7 +1771,7 @@ impl AgentEngine {
             if let Some(seed) = &storage.seed_from_home {
                 host_settings::seed(
                     &def,
-                    session.env().home_dir().as_deref(),
+                    session.env().home_dir().as_ref(),
                     crate::data::fs::data_paths::data_home(session.env())
                         .ok()
                         .as_deref(),

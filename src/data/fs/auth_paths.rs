@@ -4,9 +4,10 @@
 //! Resolving these paths is a Layer 0 concern; the *passthrough into containers*
 //! (copying files, building bind mounts, scrubbing secrets, …) is Layer 1.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::data::error::DataError;
+use crate::data::fs::path_guard::TrustedBase;
 
 /// Per-agent collection of host-side credential and settings paths.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -23,13 +24,16 @@ pub struct AgentAuthPaths {
 /// Resolves host-side credential and settings paths for known agents.
 #[derive(Debug, Clone)]
 pub struct AuthPathResolver {
-    home: PathBuf,
+    home: TrustedBase,
 }
 
 impl AuthPathResolver {
-    /// Construct a resolver rooted at the supplied home directory.
-    pub fn at_home(home: impl Into<PathBuf>) -> Self {
-        Self { home: home.into() }
+    /// Construct a resolver rooted at the supplied home directory, resolved
+    /// once as a trusted base: the host settings readers walk below it.
+    pub fn at_home(home: impl AsRef<Path>) -> Self {
+        Self {
+            home: TrustedBase::resolve(home.as_ref()),
+        }
     }
 
     /// Resolve from the current process's home directory.
@@ -39,7 +43,7 @@ impl AuthPathResolver {
     }
 
     /// Home directory the resolver was bound to.
-    pub fn home(&self) -> &std::path::Path {
+    pub fn home(&self) -> &TrustedBase {
         &self.home
     }
 

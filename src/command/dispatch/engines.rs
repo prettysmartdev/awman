@@ -47,6 +47,7 @@ pub fn credential_refresh_monitor(
                     config
                         .env()
                         .home_dir()
+                        .map(std::path::PathBuf::from)
                         .or_else(dirs::home_dir)
                         .unwrap_or_else(std::env::temp_dir),
                 ),
@@ -186,6 +187,7 @@ impl Engines {
             config
                 .env()
                 .home_dir()
+                .map(std::path::PathBuf::from)
                 .or_else(dirs::home_dir)
                 .ok_or(crate::data::error::DataError::HomeNotFound)?,
         );

@@ -2,6 +2,7 @@
 //! record; a free OS lease never implies that an execution stopped.
 use super::{private_files::*, DataPaths};
 use crate::data::error::DataError;
+use crate::data::fs::path_guard::TrustedBase;
 use crate::data::ids::ExecutionId;
 use crate::data::session::{AgentName, Session};
 use crate::data::settings_profile::{NativeSessionId, ProfileState, SettingsProfileName};
@@ -155,11 +156,12 @@ impl ProfileManifest {
 }
 #[derive(Debug, Clone)]
 pub struct ProfileLayout {
-    root: PathBuf,
+    /// Beneath the data home's trusted base, spelled lexically below it.
+    root: TrustedBase,
     repository: ProfileRepository,
     agent: String,
     name: SettingsProfileName,
-    boundary: PathBuf,
+    boundary: TrustedBase,
 }
 impl ProfileLayout {
     pub fn new(
@@ -171,8 +173,8 @@ impl ProfileLayout {
         Self {
             root: paths
                 .agent_profiles_dir(&repo.root)
-                .join(agent.as_str())
-                .join(name.as_str()),
+                .beneath(agent.as_str())
+                .beneath(name.as_str()),
             repository: repo.repository.clone(),
             agent: agent.as_str().into(),
             name: name.clone(),
@@ -223,16 +225,11 @@ impl ProfileLayout {
             create_private_dir(&self.root.join(child))?;
         }
         // The private chain has been validated and this lease owns the store.
-        // Downstream no-follow traversal needs resolved system ancestors, while
-        // every guest-writable component below the run root stays unchecked
-        // until it is opened through the secure copier/config reader.
-        let mut layout = self.clone();
-        layout.root =
-            std::fs::canonicalize(&self.root).map_err(|e| DataError::io(&self.root, e))?;
-        layout.boundary =
-            std::fs::canonicalize(&self.boundary).map_err(|e| DataError::io(&self.boundary, e))?;
+        // The root is already in the data home's trusted spelling; every
+        // guest-writable component below the run root stays unchecked until
+        // it is opened through the secure copier/config reader.
         Ok(Some(ProfileLease {
-            layout,
+            layout: self.clone(),
             _file: file,
         }))
     }
@@ -322,14 +319,15 @@ impl ProfileLease {
         create_private_dir_new(&p)?;
         Ok(p)
     }
-    pub fn generation_tree(&self, n: u64) -> PathBuf {
-        self.generation_dir(n).join("tree")
+    /// A published generation's tree: host-owned, beneath the trusted base.
+    pub fn generation_tree(&self, n: u64) -> TrustedBase {
+        self.generation_dir(n).beneath("tree")
     }
-    fn generation_dir(&self, n: u64) -> PathBuf {
+    fn generation_dir(&self, n: u64) -> TrustedBase {
         self.layout
             .root
-            .join("generations")
-            .join(format!("g-{n:08}"))
+            .beneath("generations")
+            .beneath(format!("g-{n:08}"))
     }
     pub fn begin_staging(&self) -> Result<PathBuf, DataError> {
         let p = self.layout.root.join("staging/snapshot");
@@ -378,7 +376,7 @@ impl ProfileLease {
         let dir = self.layout.root.join("generations");
         for e in std::fs::read_dir(&dir).map_err(|e| DataError::io(&dir, e))? {
             let p = e.map_err(|e| DataError::io(&dir, e))?.path();
-            if !keep.iter().any(|n| p == self.generation_dir(*n)) {
+            if !keep.iter().any(|n| *p == *self.generation_dir(*n)) {
                 remove_tree(&p)?;
             }
         }

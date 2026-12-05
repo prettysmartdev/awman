@@ -1,6 +1,7 @@
 //! Definition-selected sanitized settings and history staging. Guest state is
 //! untrusted input; only allowlisted settings and provider history are retained.
 use super::session_seed::copy_profile_tree;
+use crate::data::fs::path_guard::TrustedBase;
 use crate::data::fs::private_files::{create_private_dir, write_private_json_atomic};
 use crate::data::settings_profile::NativeSessionId;
 use crate::engine::error::EngineError;
@@ -155,7 +156,7 @@ impl ProfileStateSpec {
                         || v.starts_with(&format!("{path}/"))
                 })
     }
-    pub fn import(&self, source: &Path, dest: &Path) -> Result<(), EngineError> {
+    pub fn import(&self, source: &TrustedBase, dest: &Path) -> Result<(), EngineError> {
         copy_profile_tree(source, dest, &|p| self.selected(p), &|p, b| {
             self.transform(p, b)
         })?;
@@ -174,7 +175,7 @@ impl ProfileStateSpec {
     }
     pub fn seed(
         &self,
-        home: Option<&Path>,
+        home: Option<&TrustedBase>,
         data_home: Option<&Path>,
         staging: &Path,
     ) -> Result<ExportedSnapshot, EngineError> {

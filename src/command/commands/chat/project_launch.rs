@@ -138,7 +138,7 @@ pub(crate) async fn ensure_owned_images(
             let mut preparer = AgentImagePreparer::new(
                 config.builtin_settings()?,
                 runtime.clone(),
-                crate::data::fs::data_paths::data_home(session.env())?,
+                crate::data::fs::data_paths::data_home(session.env())?.into(),
                 ImageBuildContext::for_session(session, session.configured_agent().as_str()),
             )
             .with_setup_root(root)

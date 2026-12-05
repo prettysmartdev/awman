@@ -340,12 +340,14 @@ impl WorkflowPrerequisiteFlow {
         session: &Session,
         options: WorkflowPrerequisiteFlowOptions,
     ) -> Self {
-        let data_home = crate::data::fs::data_paths::data_home(session.env()).ok();
+        let data_home = crate::data::fs::data_paths::data_home(session.env())
+            .ok()
+            .map(PathBuf::from);
         let grant_store = data_home.as_deref().map(PrerequisiteGrantStore::load);
         let home = session
             .env()
             .home_dir()
-            .unwrap_or_else(|| PathBuf::from("/"));
+            .map_or_else(|| PathBuf::from("/"), PathBuf::from);
         Self {
             workflow_git_source: Self::capture_git_source(
                 engines,

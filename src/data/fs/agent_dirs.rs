@@ -47,7 +47,7 @@ impl AgentDirs {
 
     pub fn from_env(env: &EnvSnapshot, git_root: Option<PathBuf>) -> Result<Self, DataError> {
         Ok(Self {
-            global_home: crate::data::fs::data_paths::data_home(env)?,
+            global_home: crate::data::fs::data_paths::data_home(env)?.into(),
             git_root,
         })
     }

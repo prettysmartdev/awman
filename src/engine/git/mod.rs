@@ -1060,7 +1060,7 @@ impl GitEngine {
         let cwd = dest
             .parent()
             .map(Path::to_path_buf)
-            .unwrap_or_else(|| self.env.temp_dir());
+            .unwrap_or_else(|| self.env.temp_dir().into());
         let (clone, sparse) = Self::sparse_clone_argv(url, dest_str, subdir);
 
         let clone_refs: Vec<&str> = clone.iter().map(String::as_str).collect();
@@ -2084,7 +2084,7 @@ impl GitEngine {
         let cwd = dest
             .parent()
             .map(Path::to_path_buf)
-            .unwrap_or_else(|| self.env.temp_dir());
+            .unwrap_or_else(|| self.env.temp_dir().into());
         let output = run_git_logged_cancellable(&self.env, &args, &cwd, sink, cancel)?;
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);

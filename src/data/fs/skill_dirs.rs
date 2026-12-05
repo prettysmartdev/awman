@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 
 use crate::data::config::env::{Env, EnvSnapshot};
 use crate::data::error::DataError;
+use crate::data::fs::path_guard::TrustedBase;
 use crate::data::fs::skill_library::read_library_meta;
 
 /// Directory name for global skills under the global home.
@@ -66,7 +67,7 @@ pub fn discovery_directories<'a>(
 /// Resolves global and per-repo skill directories.
 #[derive(Debug, Clone)]
 pub struct SkillDirs {
-    global_home: PathBuf,
+    global_home: TrustedBase,
     selected_dir: Option<PathBuf>,
 }
 
@@ -102,9 +103,19 @@ impl SkillDirs {
         })
     }
 
-    /// Path to the global skills directory.
-    pub fn global_dir(&self) -> PathBuf {
-        self.global_home.join(GLOBAL_SKILLS_SUBDIR)
+    /// Path to the global skills directory: host-owned, beneath the data
+    /// home's trusted base.
+    pub fn global_dir(&self) -> TrustedBase {
+        self.global_home.beneath(GLOBAL_SKILLS_SUBDIR)
+    }
+
+    /// Where reads of the guest-writable setup source pin files on hosts
+    /// without `O_PATH`: awman's own `<data home>/tmp`, never a directory a
+    /// container can write.
+    fn pin_staging(&self) -> Result<PathBuf, DataError> {
+        let staging = self.global_home.join("tmp");
+        crate::data::fs::private_files::create_private_dir(&staging)?;
+        Ok(staging)
     }
 
     /// Selected setup's skill directory (the historical method name is kept
@@ -255,7 +266,7 @@ impl SkillDirs {
     pub fn ensure_global(&self) -> Result<PathBuf, DataError> {
         let dir = self.global_dir();
         std::fs::create_dir_all(&dir).map_err(|e| DataError::io(&dir, e))?;
-        Ok(dir)
+        Ok(dir.into())
     }
 
     /// Create the per-repo skills directory on disk, if a git root is bound.
@@ -268,16 +279,16 @@ impl SkillDirs {
     }
 
     /// Path to the root of pulled skill libraries: `~/.awman/skills/.library/`.
-    pub fn library_root(&self) -> PathBuf {
-        self.global_dir().join(LIBRARY_SUBDIR)
+    pub fn library_root(&self) -> TrustedBase {
+        self.global_dir().beneath(LIBRARY_SUBDIR)
     }
 
     /// Path to a single pulled skill library: `~/.awman/skills/.library/<slug>/`.
     ///
     /// Does not create, delete, or validate the path; callers must pass an
     /// already-validated slug.
-    pub fn library_dir(&self, slug: &str) -> PathBuf {
-        crate::data::checkout_paths::skill_library_clone_path(&self.library_root(), slug)
+    pub fn library_dir(&self, slug: &str) -> TrustedBase {
+        self.library_root().beneath(slug)
     }
 
     /// List the slugs of all currently-pulled skill libraries, in ascending
@@ -350,7 +361,7 @@ impl SkillDirs {
                 );
                 continue;
             };
-            match read_library_meta(&path) {
+            match read_library_meta(&self.library_dir(&name)) {
                 Ok(_) => slugs.push(name),
                 Err(e) => {
                     tracing::warn!("skipping invalid skill library '{}': {}", name, e);
@@ -363,7 +374,7 @@ impl SkillDirs {
 }
 
 mod resolved;
-pub(crate) use resolved::read_file as read_skill_file;
+pub(crate) use resolved::read_host_file;
 pub use resolved::ResolvedSkills;
 
 #[cfg(test)]
@@ -392,7 +403,10 @@ mod tests {
             dirs.repo_dir(),
             Some("/private/project/.awman/skills".into())
         );
-        assert_eq!(dirs.global_dir(), PathBuf::from("/private/awman/skills"));
+        assert_eq!(
+            dirs.global_dir().as_path(),
+            Path::new("/private/awman/skills")
+        );
         // The selection cannot encode a list of sibling repositories to search.
         assert_eq!(SkillDirs::from_env(&env, None).unwrap().repo_dir(), None);
     }

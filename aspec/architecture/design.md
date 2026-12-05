@@ -1224,27 +1224,38 @@ Mount guards transfer staged settings ownership to the launch.
 Host trees are read by trust class, never by spelling:
 
 - **Host-owned roots** are `$HOME` and the host-owned parts of the data home
-  and the temporary directory: trees no container can write. Each one is
-  canonicalized once, as a trusted base,
-  when it is anchored, so system aliases such as macOS `/var` or `/tmp`, a
-  symlinked `/home`, or a relocated data home resolve before any no-follow
-  check. Below the base, every component is opened with no-follow and every
-  file with `O_NOFOLLOW|O_NONBLOCK`, followed by an `fstat` regular-file
-  check. No pinning copy is made, and nothing is ever staged in the root's
-  parent.
+  (global skills and libraries, profile generations) and the temporary
+  directory: trees no container can write. Each one is resolved once, where
+  it is produced (`EnvSnapshot::home_dir`, `data_home`, `temp_dir`), as a
+  typed trusted base (`path_guard::TrustedBase`), so system aliases such as
+  macOS `/var` or `/tmp`, a symlinked `/home`, or a relocated data home
+  resolve before any no-follow check. Paths below a base extend it lexically
+  and are never canonicalized again: every component is opened with no-follow
+  (a link below the base is refused, not followed) and every file with
+  `O_NOFOLLOW|O_NONBLOCK`, followed by an `fstat` regular-file check.
+  Existence checks use the same spelling as the reader. No pinning copy is
+  made, and nothing is ever staged beside or inside the root.
 - **Guest-writable roots** are repositories, context, outputs and profile run
   trees. Their admitted roots are already canonical (mount authority). They
   keep descriptor pinning against name exchange. On hosts without `O_PATH`,
-  the pin is staged in the root's parent, which for these roots is always an
-  awman-owned directory. A host-owned root never uses pinning.
+  the pin is staged in an awman-owned directory on the same filesystem: the
+  profile's `runs` directory for run trees, and `<data home>/tmp` (created
+  `0700`) for a repository's selected skills. `linkat` cannot cross
+  filesystems, so on such hosts (macOS) a repository on a different volume
+  from the data home cannot deliver its skills: the launch is refused,
+  naming the file and the fixes (move the repository to the data home's
+  volume, or install the skill in the global skill library). A host-owned
+  root never uses pinning.
 - **Host seeds follow the security contract.** Selected links, special files,
-  hard links and over-budget entries refuse the launch (see `security.md`).
-  The refusal names the exact entry, the reason, and how to fix it. A
-  regular file that changes while it is read (for example `~/.claude.json`,
-  which host agents rewrite constantly) is reread a bounded number of times
-  before it counts as a refusal. Reading never creates links or entries in
-  any host-owned directory, so concurrent launches cannot disturb each
-  other's identity checks.
+  hard links, files owned by another user and over-budget entries refuse the
+  launch at once (see `security.md`). The refusal names the exact entry, the
+  reason, and how to fix it. Only a change of identity (device and inode) or
+  of size, times or link count while a file is read is retried: a host-owned
+  file (for example `~/.claude.json`, which host agents rewrite constantly) is
+  reread a bounded number of times before it counts as a refusal; a
+  guest-writable file is refused on its first change. Reading never creates
+  links or entries in any host-owned directory, so concurrent launches cannot
+  disturb each other's identity checks.
 
 Provider layouts were reviewed against the [Codex configuration reference](https://learn.chatgpt.com/docs/config-file/config-reference),
 [OpenCode configuration](https://opencode.ai/docs/config/),

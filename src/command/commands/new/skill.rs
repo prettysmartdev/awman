@@ -147,7 +147,7 @@ pub(super) async fn run(
             let setup = crate::command::project::authoring::authoring_setup_root(&command.session);
             let dirs = SkillDirs::from_setup_root(command.session.env(), &setup)?;
             let dir = if f.global {
-                dirs.global_dir()
+                dirs.global_dir().into()
             } else if setup.is_project_owned() {
                 setup.skills_dir()
             } else {
@@ -160,7 +160,7 @@ pub(super) async fn run(
                     .map_err(|e| CommandError::Other(e.to_string()))?;
             let seed = format!("---\n{metadata}---\n\n# {title}\n");
             let root = if f.global {
-                crate::data::fs::data_paths::data_home(command.session.env())?
+                crate::data::fs::data_paths::data_home(command.session.env())?.into()
             } else {
                 setup.path().to_path_buf()
             };

@@ -4,7 +4,10 @@
 //! Library children retain their `library/skill` namespace. No bound-repo search
 //! occurs here. Delivery consumes these bytes, never reopens the mutable source.
 use super::SkillDirs;
-use crate::data::{error::DataError, fs::skill_library::SkillLibraryMeta};
+use crate::data::{
+    error::DataError,
+    fs::{path_guard::TrustedBase, safe_tree::TreeTrust},
+};
 use std::{
     collections::BTreeMap,
     path::{Component, Path, PathBuf},
@@ -68,13 +71,16 @@ impl SkillDirs {
         }
         let mut selected = BTreeMap::new();
         if let Some(dir) = self.repo_dir() {
-            selected = read_tree(&dir, true)?;
+            let trust = TreeTrust::GuestWritable {
+                staging: self.pin_staging()?,
+            };
+            selected = read_tree(&dir, true, &trust)?;
             retain_skills(&mut selected);
         }
         let mut global = BTreeMap::new();
         if include_all || !names.is_empty() {
             if include_all {
-                global = read_tree(&self.global_dir(), true)?;
+                global = read_tree(&self.global_dir(), true, &TreeTrust::HostOwned)?;
                 retain_skills(&mut global);
             } else {
                 for name in names
@@ -84,7 +90,11 @@ impl SkillDirs {
                     if std::time::Instant::now() > deadline {
                         return Err(bad(&self.global_dir(), "resolution deadline exceeded"));
                     }
-                    let files = read_tree(&self.global_dir().join(name), true)?;
+                    let files = read_tree(
+                        &self.global_dir().beneath(name),
+                        true,
+                        &TreeTrust::HostOwned,
+                    )?;
                     if files.contains_key(Path::new("SKILL.md")) {
                         for (relative, bytes) in files {
                             global.insert(PathBuf::from(name).join(relative), bytes);
@@ -144,9 +154,7 @@ impl SkillDirs {
                     continue;
                 }
                 let root = self.library_dir(&lib);
-                let meta_files = read_file(&root, ".awman.json")?;
-                let meta: SkillLibraryMeta =
-                    serde_json::from_slice(&meta_files).map_err(|e| bad(&root, e))?;
+                let meta = crate::data::fs::skill_library::read_library_meta(&root)?;
                 if meta.subdir.is_empty()
                     || !Path::new(&meta.subdir)
                         .components()
@@ -154,7 +162,8 @@ impl SkillDirs {
                 {
                     return Err(bad(&root, "invalid library subdirectory"));
                 }
-                let mut files = read_tree(&root.join(&meta.subdir), false)?;
+                let mut files =
+                    read_tree(&root.beneath(&meta.subdir), false, &TreeTrust::HostOwned)?;
                 retain_skills(&mut files);
                 for (path, bytes) in files {
                     global.insert(PathBuf::from(&lib).join(path), bytes);
@@ -211,73 +220,55 @@ fn retain_skills(files: &mut BTreeMap<PathBuf, Vec<u8>>) {
     files.retain(|p, _| roots.iter().any(|r| p.starts_with(r)));
 }
 
-/// Read one file beneath a host-owned root (HOME, the skill library): a tree
-/// no container can write. The file must be a stable, singly linked regular
-/// file. Host agents rewrite their config continuously (often by atomic
-/// rename), so a read that observes a change is retried a few times before
-/// it is refused.
+/// Read one file beneath a host-owned base (HOME, the skill library): a tree
+/// no container can write. Every component is opened with no-follow below the
+/// trusted base; the file must be a stable, singly linked regular file the
+/// host user owns. Host agents rewrite their config continuously (often by
+/// atomic rename), so a read that observes a change is retried a few times
+/// before it is refused. `None` when the file does not exist.
 #[cfg(unix)]
-pub(crate) fn read_file(root: &Path, relative: &str) -> Result<Vec<u8>, DataError> {
-    use crate::data::context::ContextRelPath;
-    use std::io::Read;
-    use std::os::unix::fs::MetadataExt;
-    let relative = ContextRelPath::parse(relative).map_err(|e| bad(root, e))?;
-    let path = root.join(relative.as_str());
-    let segments: Vec<&str> = relative.as_str().split('/').collect();
-    for _ in 0..crate::data::fs::safe_tree::HOST_READ_ATTEMPTS {
-        let mut file = crate::data::fs::safe_tree::platform::open_host_file(root, &segments)
-            .map_err(|e| bad(&path, e))?;
-        let before = file.metadata().map_err(|e| bad(&path, e))?;
-        if before.nlink() != 1 {
-            return Err(bad(&path, "multiply linked input"));
-        }
-        if before.len() > MAX_BYTES as u64 {
-            return Err(bad(&path, "input exceeds the snapshot byte limit"));
-        }
-        let mut bytes = Vec::new();
-        file.by_ref()
-            .take(MAX_BYTES as u64 + 1)
-            .read_to_end(&mut bytes)
-            .map_err(|e| bad(&path, e))?;
-        let after = file.metadata().map_err(|e| bad(&path, e))?;
-        let stable = bytes.len() as u64 == before.len()
-            && before.len() == after.len()
-            && before.mtime() == after.mtime()
-            && before.mtime_nsec() == after.mtime_nsec()
-            && before.ctime() == after.ctime()
-            && before.ctime_nsec() == after.ctime_nsec()
-            && after.nlink() == 1;
-        if stable {
-            return Ok(bytes);
-        }
+pub(crate) fn read_host_file(
+    base: &TrustedBase,
+    relative: &str,
+) -> Result<Option<Vec<u8>>, DataError> {
+    use crate::data::fs::safe_tree::{platform, read_stable_at, StableReadError, TreeTrust};
+    let path = base.join(relative);
+    let relative =
+        crate::data::context::ContextRelPath::parse(relative).map_err(|e| bad(base, e))?;
+    let relative = Path::new(relative.as_str());
+    let (Some(parent), Some(name)) = (relative.parent(), relative.file_name()) else {
+        return Err(bad(&path, "invalid file name"));
+    };
+    let dir = match platform::open_host_dir(base, parent) {
+        Ok(dir) => dir,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(bad(&path, e)),
+    };
+    match read_stable_at(&dir, name, &TreeTrust::HostOwned, MAX_BYTES as u64) {
+        Ok(file) => Ok(Some(file.bytes)),
+        Err(StableReadError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(bad(&path, e)),
     }
-    Err(bad(&path, "input kept changing while reading"))
 }
 
-pub(crate) fn read_tree(
-    root: &Path,
-    missing_ok: bool,
-) -> Result<BTreeMap<PathBuf, Vec<u8>>, DataError> {
-    read_tree_selected(root, missing_ok, &|_| true)
-}
-
-/// Apply selection before inspecting or opening an entry. Settings carriers
-/// use this to exclude runtime state and the separately delivered skills.
+/// Read a skill tree as its trust class requires (design.md "Host settings
+/// delivery"): a host-owned root beneath the data home opens files directly
+/// with bounded rereads; a guest-writable setup root pins each file in an
+/// awman-owned staging directory. Managed library clones (`.library`) are a
+/// separate source and never part of a tree.
 #[cfg(unix)]
-pub(crate) fn read_tree_selected(
+fn read_tree(
     root: &Path,
     missing_ok: bool,
-    include: &dyn Fn(&Path) -> bool,
+    trust: &crate::data::fs::safe_tree::TreeTrust,
 ) -> Result<BTreeMap<PathBuf, Vec<u8>>, DataError> {
+    use crate::data::fs::safe_tree::{platform, read_stable_at, StableReadError};
     use nix::{
         fcntl::{openat, AtFlags, OFlag},
         sys::stat::{fstatat, Mode, SFlag},
     };
-    use std::{
-        io::Read,
-        os::unix::{ffi::OsStrExt, fs::MetadataExt},
-    };
-    let dir = match crate::data::fs::safe_tree::platform::context_root(root, false) {
+    use std::os::unix::ffi::OsStrExt;
+    let dir = match platform::context_root(root, false) {
         Ok(dir) => dir,
         Err(e) if missing_ok && e.kind() == std::io::ErrorKind::NotFound => {
             return Ok(BTreeMap::new())
@@ -302,15 +293,11 @@ pub(crate) fn read_tree_selected(
             if entries > MAX_ENTRIES || std::time::Instant::now() > deadline {
                 return Err(bad(root, "tree budget exceeded"));
             }
-            // Managed clones and hidden metadata are separate sources, never copied.
             if prefix.as_os_str().is_empty() && raw == b".library" {
                 continue;
             }
             let name = std::ffi::OsStr::from_bytes(raw);
             let path = prefix.join(name);
-            if !include(&path) {
-                continue;
-            }
             let stat =
                 fstatat(&dir, name, AtFlags::AT_SYMLINK_NOFOLLOW).map_err(|e| bad(root, e))?;
             let kind = SFlag::from_bits_truncate(stat.st_mode) & SFlag::S_IFMT;
@@ -323,64 +310,30 @@ pub(crate) fn read_tree_selected(
                 )
                 .map_err(|e| bad(root, e))?;
                 stack.push((child, path));
-            } else if kind == SFlag::S_IFREG {
-                // The shared regular-file opener pins before opening (O_PATH
-                // on Linux), so a race cannot invoke a device's open handler.
-                // Compare against this walk's held-directory stat as well.
-                let relative = path
-                    .to_str()
-                    .ok_or_else(|| bad(root, "non UTF-8 skill path"))?;
-                let segments: Vec<_> = relative.split('/').collect();
-                let mut file = crate::data::fs::safe_tree::platform::open_context(root, &segments)
-                    .map_err(|e| bad(root, e))?;
-                let before = file.metadata().map_err(|e| bad(root, e))?;
-                // libc's device/inode integer widths differ across Unix hosts.
-                #[allow(clippy::unnecessary_cast)]
-                let same_identity =
-                    before.ino() == stat.st_ino as u64 && before.dev() == stat.st_dev as u64;
-                if !before.is_file() || before.nlink() != 1 || !same_identity {
-                    return Err(bad(
-                        &root.join(&path),
-                        "input is not a stable, singly linked regular file",
-                    ));
+                continue;
+            }
+            match read_stable_at(&dir, name, trust, bytes_left as u64) {
+                Ok(file) => {
+                    bytes_left -= file.bytes.len();
+                    files.insert(path, file.bytes);
                 }
-                if before.len() > bytes_left as u64 {
+                Err(StableReadError::TooLarge(_)) => {
                     return Err(bad(
                         &root.join(&path),
                         format!("input exceeds the remaining snapshot budget ({bytes_left} bytes)"),
-                    ));
+                    ))
                 }
-                let mut bytes = Vec::new();
-                file.by_ref()
-                    .take(bytes_left as u64 + 1)
-                    .read_to_end(&mut bytes)
-                    .map_err(|e| bad(root, e))?;
-                let after = file.metadata().map_err(|e| bad(root, e))?;
-                if bytes.len() > bytes_left
-                    || bytes.len() as u64 != before.len()
-                    || before.len() != after.len()
-                    || before.mtime_nsec() != after.mtime_nsec()
-                    || before.mtime() != after.mtime()
-                    || before.ctime() != after.ctime()
-                    || before.ctime_nsec() != after.ctime_nsec()
-                    || after.nlink() != 1
-                {
-                    return Err(bad(&root.join(&path), "input changed while reading"));
-                }
-                bytes_left -= bytes.len();
-                files.insert(path, bytes);
-            } else {
-                return Err(bad(&root.join(path), "symlink or special file"));
+                Err(e) => return Err(bad(&root.join(&path), e)),
             }
         }
     }
     Ok(files)
 }
 #[cfg(not(unix))]
-pub(crate) fn read_tree_selected(
+fn read_tree(
     root: &Path,
     missing_ok: bool,
-    include: &dyn Fn(&Path) -> bool,
+    _trust: &crate::data::fs::safe_tree::TreeTrust,
 ) -> Result<BTreeMap<PathBuf, Vec<u8>>, DataError> {
     // Default's portable reader retains its canonical-prefix checks. Named
     // projects remain capability-refused on Windows before skill delivery.
@@ -410,15 +363,12 @@ pub(crate) fn read_tree_selected(
             }
             let path = entry.path();
             let relative = prefix.join(entry.file_name());
-            if !include(&relative) {
-                continue;
-            }
             check_portable_path(&path)?;
             let kind = entry.file_type().map_err(|e| DataError::io(&path, e))?;
             if kind.is_dir() {
                 pending.push((path, relative));
             } else if kind.is_file() {
-                let bytes = read_file(&dir, &entry.file_name().to_string_lossy())?;
+                let bytes = read_portable_file(&dir, &entry.file_name().to_string_lossy())?;
                 if bytes.len() > left {
                     return Err(bad(root, "tree budget exceeded"));
                 }
@@ -432,7 +382,17 @@ pub(crate) fn read_tree_selected(
     Ok(files)
 }
 #[cfg(not(unix))]
-pub(crate) fn read_file(root: &Path, relative: &str) -> Result<Vec<u8>, DataError> {
+pub(crate) fn read_host_file(
+    base: &TrustedBase,
+    relative: &str,
+) -> Result<Option<Vec<u8>>, DataError> {
+    match std::fs::symlink_metadata(base.join(relative)) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        _ => read_portable_file(base, relative).map(Some),
+    }
+}
+#[cfg(not(unix))]
+fn read_portable_file(root: &Path, relative: &str) -> Result<Vec<u8>, DataError> {
     use crate::data::{context::ContextRelPath, fs::safe_tree::SafeTree};
     check_portable_path(&root.join(relative))?;
     let relative = ContextRelPath::parse(relative).map_err(|e| bad(root, e))?;

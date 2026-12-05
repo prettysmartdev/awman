@@ -72,7 +72,7 @@ pub fn protected_root(root: &Path, env: &EnvSnapshot) -> bool {
         );
     }
     if let Ok(data) = data_home(env) {
-        protected.push(data);
+        protected.push(data.into());
     }
     if let Ok(config) = super::data_paths::config_home(env) {
         protected.push(config);

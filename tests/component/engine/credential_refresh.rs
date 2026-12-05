@@ -61,7 +61,7 @@ async fn same_agent_authorities_notify_matching_leases_and_never_rewrite_managed
         time::Duration,
     };
     let sandbox=crate::support::sandbox("engine::credential_refresh::same_agent_authorities_notify_matching_leases_and_never_rewrite_managed_files");
-    let resolver = AuthPathResolver::at_home(sandbox.home().to_path_buf());
+    let resolver = AuthPathResolver::at_home(sandbox.home());
     let a = sandbox.tmp().join("source-a");
     let b = sandbox.tmp().join("source-b");
     std::fs::write(
