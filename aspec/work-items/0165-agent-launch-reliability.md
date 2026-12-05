@@ -352,6 +352,7 @@ Kept deliberately:
 - The unwired TUI ACP window (`AcpFeed`, `acp_view`) is the presentation half
   of the documented, not-yet-available dedicated ACP view.
 
-Open:
-
-- Registered gate evidence. The local gate needs `AWMAN_TEST_TMPROOT` at a path short enough for Unix sockets (about 20 bytes, for example `/tmp/awt`). Under the default macOS temp root every suite is `BLOCKED[tempdir]`.
+Gate evidence: `AWMAN_TEST_TMPROOT=/tmp/awt cargo xtask test run --gate local`
+on macOS arm64 (2026-12-05): all selected suites passed. The local gate needs
+`AWMAN_TEST_TMPROOT` at a path short enough for Unix sockets; under the
+default macOS temp root every suite is `BLOCKED[tempdir]`.
