@@ -58,6 +58,8 @@ pub struct InitEngineOptions {
     /// ordinary single-repository init audit.
     pub audit: Option<AuditScope>,
     pub audit_non_interactive: bool,
+    /// Builds and imports builtin images; `None` uses the host builder.
+    pub local_builder: Option<Arc<dyn crate::engine::image_prep::builder::LocalImageBuilder>>,
 }
 
 impl InitEngineOptions {
@@ -78,6 +80,7 @@ impl InitEngineOptions {
             dockerfile_setup_prompt,
             audit: None,
             audit_non_interactive: false,
+            local_builder: None,
         }
     }
 }
@@ -214,8 +217,6 @@ pub struct InitEngine {
     /// (project-owned roots only), for revision-checked settings writes.
     project_revision: Option<crate::data::project::ProjectRevision>,
     image_preparer: Option<crate::engine::image_prep::AgentImagePreparer>,
-    #[cfg(test)]
-    local_builder: Option<Arc<dyn crate::engine::image_prep::builder::LocalImageBuilder>>,
 }
 
 impl InitEngine {
@@ -250,8 +251,6 @@ impl InitEngine {
             audit_failure: None,
             project_revision: None,
             image_preparer: None,
-            #[cfg(test)]
-            local_builder: None,
         }
     }
 

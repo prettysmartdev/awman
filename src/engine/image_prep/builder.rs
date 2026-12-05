@@ -50,6 +50,12 @@ pub trait LocalImageBuilder: Send + Sync {
     ) -> Result<BuiltImageIdentity, EngineError>;
 }
 
+impl std::fmt::Debug for dyn LocalImageBuilder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("LocalImageBuilder")
+    }
+}
+
 pub struct HostLocalImageBuilder {
     env: crate::data::config::env::EnvSnapshot,
     runner: Arc<dyn HostCommandRunner>,
