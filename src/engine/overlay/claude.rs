@@ -1,49 +1,36 @@
-//! Claude's settings tree: what may be copied, what must be stripped, and
-//! what a synthesised minimal tree looks like.
+//! Claude's settings tree: what may be copied and what must be stripped.
 //!
 //! Split out of `engine/overlay/mod.rs` by WI 0114 F-51. A child module of
 //! `overlay`, so it reaches `OverlayEngine`'s private items unchanged.
 
 use super::*;
-/// Strip `oauthAccount` from `~/.claude.json`, inject
-/// `projects["/workspace"]["hasTrustDialogAccepted"] = true` to suppress the
-/// in-container trust dialog, and write the result to a `TempDir` whose
-/// lifetime is owned by the caller. The sanitized path is `<tempdir>/claude.json`.
-pub(crate) fn sanitize_claude_config(
-    src: &Path,
-) -> Result<(tempfile::TempDir, PathBuf), std::io::Error> {
+
+/// Claude's global config (`~/.claude.json`) as delivered into the private
+/// settings copy, or `{}` when the host has none. `oauthAccount` is removed,
+/// and so are the host `projects` entries: they are keyed by host paths no
+/// container path matches, carry host history and grow without bound. Folder
+/// trust for the launch's directories is added later, by workspace trust.
+pub(crate) fn claude_config(
+    home: &crate::data::fs::path_guard::TrustedBase,
+) -> Result<serde_json::Value, EngineError> {
+    let path = home.join(".claude.json");
+    let Some(raw) = crate::data::fs::skill_dirs::read_host_file(home, ".claude.json")? else {
+        return Ok(serde_json::json!({}));
+    };
     // Decode lossily: a stray non-UTF-8 byte must not turn into an error that
     // tempts a caller into mounting the unsanitized host file.
-    let raw = crate::data::fs::skill_dirs::read_skill_file(
-        src.parent()
-            .ok_or_else(|| std::io::Error::other("config has no parent"))?,
-        src.file_name()
-            .and_then(|name| name.to_str())
-            .ok_or_else(|| std::io::Error::other("invalid config filename"))?,
-    )
-    .map_err(std::io::Error::other)?;
     let raw = String::from_utf8_lossy(&raw);
-    let mut value: serde_json::Value = serde_json::from_str(&raw).map_err(std::io::Error::other)?;
-    if !value.is_object() {
-        return Err(std::io::Error::other("Claude config must be a JSON object"));
-    }
-    if let serde_json::Value::Object(obj) = &mut value {
-        obj.remove("oauthAccount");
-        // Host `projects` entries are keyed by host paths no container path
-        // matches; they carry host history and grow without bound. Start from
-        // the same trusted `/workspace` entry as profile seeding; workspace
-        // trust then adds the launch's actual directories.
-        obj.insert(
-            "projects".into(),
-            serde_json::json!({"/workspace": {"hasTrustDialogAccepted": true}}),
-        );
-    }
-
-    let tmp_dir = tempfile::Builder::new().prefix("awman-claude-").tempdir()?;
-    let dest = tmp_dir.path().join("claude.json");
-    crate::data::fs::private_files::write_private_json_atomic(&dest, &value, || Ok(()))
-        .map_err(std::io::Error::other)?;
-    Ok((tmp_dir, dest))
+    let mut value: serde_json::Value =
+        serde_json::from_str(&raw).map_err(|e| EngineError::io(&path, std::io::Error::other(e)))?;
+    let Some(object) = value.as_object_mut() else {
+        return Err(EngineError::io(
+            &path,
+            std::io::Error::other("Claude config must be a JSON object"),
+        ));
+    };
+    object.remove("oauthAccount");
+    object.remove("projects");
+    Ok(value)
 }
 
 /// Patch only the already validated, private settings copy.
@@ -86,24 +73,4 @@ pub(crate) fn configure_claude_settings(tmp_root: &Path, yolo: bool) -> Result<(
     crate::data::fs::private_files::write_private_json_atomic(&settings_path, &settings, || Ok(()))
         .map_err(std::io::Error::other)?;
     Ok(())
-}
-
-/// Synthesize a minimal `.claude.json` for first-time users: trust dialog
-/// accepted for `/workspace`, no oauthAccount.
-pub(crate) fn synthesize_minimal_claude_config(
-) -> Result<(tempfile::TempDir, PathBuf), std::io::Error> {
-    let value = serde_json::json!({
-        "projects": {
-            "/workspace": {
-                "hasTrustDialogAccepted": true
-            }
-        }
-    });
-    let tmp_dir = tempfile::Builder::new()
-        .prefix("awman-claude-minimal-")
-        .tempdir()?;
-    let dest = tmp_dir.path().join("claude.json");
-    crate::data::fs::private_files::write_private_json_atomic(&dest, &value, || Ok(()))
-        .map_err(std::io::Error::other)?;
-    Ok((tmp_dir, dest))
 }

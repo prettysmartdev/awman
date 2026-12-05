@@ -1638,7 +1638,7 @@ pub fn awman_state_roots(
 ) -> Result<Vec<PathBuf>, crate::engine::error::EngineError> {
     let config = crate::data::fs::data_paths::config_home(env)?;
     let data = crate::data::fs::data_paths::data_home(env)?;
-    Ok(vec![config.join("projects"), config, data])
+    Ok(vec![config.join("projects"), config, data.into()])
 }
 
 /// The shared knowledge stores (`<awman home>/context/global` and

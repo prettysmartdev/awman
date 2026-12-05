@@ -859,7 +859,7 @@ async fn import_agent_image_in(
     let mut preparer = AgentImagePreparer::new(
         session.effective_config().builtin_settings()?,
         runtime,
-        crate::data::fs::data_paths::data_home(session.effective_config().env())?,
+        crate::data::fs::data_paths::data_home(session.effective_config().env())?.into(),
         context,
     )
     .with_definition_env(session.env().clone())

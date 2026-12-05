@@ -114,9 +114,9 @@ pub(super) trait ContainerBackend: Send + Sync {
 
     fn stats(&self, handle: &AgentHandle) -> Result<AgentStats, EngineError>;
 
-    /// One agent in depth. The default is built from the handle and
-    /// `stats()`; backends that record more (builtin labels, docker inspect)
-    /// override it.
+    /// One agent in depth. Docker builds it from its listing and `stats()`
+    /// ([`inspect_from_listing`]); Apple adds its launcher owner and builtin
+    /// reports its own resource records.
     fn inspect(&self, handle: &AgentHandle) -> Result<AgentDetail, EngineError>;
 
     /// Explicitly stop the resolved agent; propagate failures. Removal is separate.
@@ -146,12 +146,14 @@ pub(super) trait ContainerBackend: Send + Sync {
     /// Whether `tag` exists in the backend's local image store.
     fn image_exists(&self, tag: &str) -> Result<bool, EngineError>;
 
-    /// Read the image's effective `$HOME` from its baked-in config. Used by
+    /// The image's effective `$HOME`, from the image itself. Used by
     /// `AgentEngine::build_options` to mount agent settings overlays at the
     /// path the running agent's user actually reads — which can diverge from
     /// the on-disk `Dockerfile.<agent>` after a Dockerfile change that hasn't
     /// been followed by an image rebuild. `Ok(None)` when the image is
-    /// missing, the runtime is unreachable, or the config has no `HOME`.
+    /// missing; [`EngineError::ImageHomeUnknown`] when the image's user has
+    /// no absolute home this backend can know (Docker and Apple:
+    /// [`effective_image_home`]; builtin also reads `/etc/passwd`).
     fn image_home_dir(&self, tag: &str) -> Result<Option<String>, EngineError>;
 
     /// Content identity of a cached image, when the backend records one.
@@ -265,12 +267,13 @@ pub(super) fn inspect_from_listing(
     Ok(detail)
 }
 
-/// The home directory an image's agent runs with, decided from the image
-/// config alone, the same way for every container runtime. A declared
-/// absolute `HOME` wins; a root (or unset) user runs at `/root`; a non-root
-/// user without one is refused, because its home is only known from the
-/// image's `/etc/passwd` at run time and a wrong guess would mount the
-/// agent's settings and credentials where it never reads them.
+/// The home directory an image's agent runs with, for backends that read only
+/// the image config (Docker and Apple). A declared absolute `HOME` wins; a
+/// root (or unset) user runs at `/root`; a non-root user without one is
+/// refused, because its home is only known from the image's `/etc/passwd` at
+/// run time and a wrong guess would mount the agent's settings and
+/// credentials where it never reads them. Builtin, which reads the image
+/// rootfs, resolves `/etc/passwd` homes itself.
 pub(super) fn effective_image_home(
     tag: &str,
     env_home: Option<&str>,
@@ -293,7 +296,7 @@ pub(super) fn effective_image_home(
         .next()
         .unwrap_or_default();
     if name.is_empty() || name == "root" || name == "0" {
-        Ok("/root".into())
+        Ok(super::DEFAULT_CONTAINER_HOME.into())
     } else {
         Err(refuse())
     }

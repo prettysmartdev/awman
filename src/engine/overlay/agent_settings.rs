@@ -6,45 +6,13 @@
 use super::*;
 
 impl OverlayEngine {
-    /// Per-agent private settings overlays. Missing host settings start empty;
-    /// agents with no settings delivery return an empty list.
-    pub fn agent_settings_overlays(
-        &self,
-        agent: &AgentName,
-        git_root: &Path,
-    ) -> Result<Vec<OverlaySpec>, EngineError> {
-        self.agent_settings_overlays_with(agent, false, git_root, None)
-    }
-
-    /// Like `agent_settings_overlays` but threading the `yolo` flag so the
-    /// Claude agent path can inject the bypass-permissions setting, and an
-    /// optional `container_home_override` so all overlay container paths
-    /// agree on the agent's home directory (matches `resolve_user_overlay`
-    /// and `skill_overlays`).
-    pub fn agent_settings_overlays_with(
-        &self,
-        agent: &AgentName,
-        yolo: bool,
-        git_root: &Path,
-        container_home_override: Option<&str>,
-    ) -> Result<Vec<OverlaySpec>, EngineError> {
-        let definition = resolve_definition(&self.snapshot(), agent, git_root);
-        self.agent_settings_overlays_with_credentials(
-            agent,
-            definition.as_deref(),
-            yolo,
-            container_home_override,
-            false,
-            false,
-            crate::data::fs::data_paths::data_home(&self.snapshot())
-                .ok()
-                .as_deref(),
-        )
-        .map(|(overlays, _)| overlays)
-    }
-
+    /// Per-agent private settings overlays, threading the `yolo` flag so the
+    /// Claude path can inject the bypass-permissions setting, and the
+    /// container home so settings paths agree with every other overlay.
+    /// Missing host settings start empty; agents with no settings delivery
+    /// return an empty list.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn agent_settings_overlays_with_credentials(
+    pub(crate) fn agent_settings_overlays(
         &self,
         agent: &AgentName,
         definition: Option<&AgentDefinition>,
@@ -59,7 +27,7 @@ impl OverlayEngine {
         let mut staged_credentials = Vec::new();
         let container_home = container_home_override
             .map(|s| s.to_string())
-            .unwrap_or_else(|| "/root".to_string());
+            .unwrap_or_else(|| crate::engine::container::DEFAULT_CONTAINER_HOME.to_string());
 
         let Some(definition) = definition else {
             return Ok((out, staged_credentials));
@@ -73,15 +41,16 @@ impl OverlayEngine {
             path
         };
         // A failed private copy is never replaced with a live host mount.
-        let stage = |relative: &str| -> Result<tempfile::TempDir, EngineError> {
+        // Returns the private copy and whether `~/<relative>` existed.
+        let stage = |relative: &str| -> Result<(tempfile::TempDir, bool), EngineError> {
             // The snapshot's temporary directory is a trusted base: already
             // canonical, so anchored no-follow access to the copy succeeds.
             let parent = self.snapshot().temp_dir();
             let tmp = tempfile::Builder::new()
                 .prefix("awman-agent-settings-")
                 .tempdir_in(&parent)
-                .map_err(|e| EngineError::io(&parent, e))?;
-            crate::engine::agent::host_settings::seed(
+                .map_err(|e| EngineError::io(parent.as_path(), e))?;
+            let existed = crate::engine::agent::host_settings::seed(
                 definition,
                 Some(home),
                 data_home,
@@ -89,24 +58,18 @@ impl OverlayEngine {
                 tmp.path(),
                 project,
             )?;
-            Ok(tmp)
+            Ok((tmp, existed))
         };
         match &definition.settings_mount {
             SettingsMount::Claude => {
-                let cfg = home.join(".claude.json");
-                let staged = match std::fs::symlink_metadata(&cfg) {
-                    Ok(_) => sanitize_claude_config(&cfg),
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                        synthesize_minimal_claude_config()
-                    }
-                    Err(e) => Err(e),
-                }
-                .map_err(|e| EngineError::io(&cfg, e))?;
-                let (tmp, host_path) = staged;
-                let settings = stage(".claude")?;
-                std::fs::copy(&host_path, settings.path().join(".claude.json"))
-                    .map_err(|e| EngineError::io(&host_path, e))?;
-                drop(tmp);
+                let (settings, _) = stage(".claude")?;
+                // With CLAUDE_CONFIG_DIR, Claude reads its global config from
+                // inside the settings directory.
+                crate::data::fs::private_files::write_private_json_atomic(
+                    &settings.path().join(".claude.json"),
+                    &claude_config(home)?,
+                    || Ok(()),
+                )?;
                 configure_claude_settings(settings.path(), yolo)
                     .map_err(|e| EngineError::io(home.join(".claude/settings.json"), e))?;
                 self.plant_credential_file(
@@ -123,10 +86,10 @@ impl OverlayEngine {
             }
             SettingsMount::Direct(root) => {
                 for relative in std::iter::once(root).chain(&definition.extra_settings_mounts) {
-                    let tmp = stage(relative)?;
+                    let (tmp, existed) = stage(relative)?;
                     // An optional settings source that does not exist must
                     // not introduce a mount (notably in sealed queued jobs).
-                    if relative != root && !host_settings_exist(&home.join(relative))? {
+                    if relative != root && !existed {
                         continue;
                     }
                     out.push(OverlaySpec {
@@ -137,7 +100,7 @@ impl OverlayEngine {
                 }
             }
             SettingsMount::Antigravity => {
-                let tmp = stage(".gemini")?;
+                let (tmp, _) = stage(".gemini")?;
                 let secrets = (self.secret_files_provider)(agent);
                 for secret in secrets {
                     write_secret_file(tmp.path(), &secret)
@@ -157,6 +120,45 @@ impl OverlayEngine {
             .map_err(|_| EngineError::Config("settings staging lock unavailable".into()))?
             .extend(pending);
         Ok((out, staged_credentials))
+    }
+
+    /// Whether launching `definition` would deliver any host settings or
+    /// secret files into its private settings directories. A pure inspection
+    /// of the selection [`Self::agent_settings_overlays`] copies: nothing is
+    /// staged and no mount is taken. Claude always receives a generated
+    /// global config.
+    pub fn delivers_host_settings(
+        &self,
+        agent: &AgentName,
+        definition: &AgentDefinition,
+        project: bool,
+    ) -> Result<bool, EngineError> {
+        let home = self.auth_resolver.home();
+        let data_home = crate::data::fs::data_paths::data_home(&self.snapshot()).ok();
+        let selects = |relative: &str| {
+            crate::engine::agent::host_settings::selects_any(
+                definition,
+                Some(home),
+                data_home.as_deref(),
+                relative,
+                project,
+            )
+        };
+        match &definition.settings_mount {
+            SettingsMount::None => Ok(false),
+            SettingsMount::Claude => Ok(true),
+            SettingsMount::Direct(root) => {
+                for relative in std::iter::once(root).chain(&definition.extra_settings_mounts) {
+                    if selects(relative)? {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            }
+            SettingsMount::Antigravity => {
+                Ok(!(self.secret_files_provider)(agent).is_empty() || selects(".gemini")?)
+            }
+        }
     }
 
     pub(crate) fn plant_credential_file(
@@ -185,14 +187,6 @@ impl OverlayEngine {
             fingerprint,
         });
         Ok(())
-    }
-}
-
-fn host_settings_exist(path: &Path) -> Result<bool, EngineError> {
-    match std::fs::symlink_metadata(path) {
-        Ok(_) => Ok(true),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(error) => Err(EngineError::io(path, error)),
     }
 }
 

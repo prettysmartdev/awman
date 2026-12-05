@@ -477,7 +477,7 @@ impl Command for ReadyCommand {
         )?;
         let mut engine = ReadyEngine::new(
             resolved_builtin,
-            crate::data::fs::data_paths::data_home(session.effective_config().env())?,
+            crate::data::fs::data_paths::data_home(session.effective_config().env())?.into(),
             std::sync::Arc::new(session),
             self.engines.git_engine.clone(),
             self.engines.overlay_engine.clone(),

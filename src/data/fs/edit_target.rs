@@ -23,6 +23,7 @@ use crate::data::config::env::EnvSnapshot;
 use crate::data::context::ContextRelPath;
 use crate::data::error::DataError;
 use crate::data::fs::agent_dirs::{AgentDirs, DefinitionScope, AGENT_DEFINITION_EXT};
+use crate::data::fs::path_guard::TrustedBase;
 use crate::data::fs::safe_tree::{SafeTree, SafeTreeError};
 use crate::data::fs::skill_dirs::{SkillDirs, LIBRARY_SUBDIR};
 use crate::data::fs::skill_library::read_library_meta;
@@ -425,11 +426,11 @@ impl<'a> Ctx<'a> {
                 managed(WorkflowDirs::repo_dir_for(&self.git_root)),
             ],
             ArtifactKind::Skill if self.project_owned => vec![
-                global(self.skills.global_dir()),
+                global(self.skills.global_dir().into()),
                 managed(self.repo_skills_dir()),
             ],
             ArtifactKind::Workflow => vec![global(self.workflows.global_dir()), repo],
-            ArtifactKind::Skill => vec![global(self.skills.global_dir()), repo],
+            ArtifactKind::Skill => vec![global(self.skills.global_dir().into()), repo],
             ArtifactKind::Agent => {
                 let mut roots = vec![global(self.agents.global_dir())];
                 if let Some(dir) = self.agents.repo_dir() {
@@ -706,11 +707,11 @@ impl<'a> Ctx<'a> {
             }
             Ok(meta) if meta.is_dir() => {}
             _ => {
-                return Err(self.not_found(vec![library_dir], false));
+                return Err(self.not_found(vec![library_dir.into()], false));
             }
         }
         let subdir = library_subdir(&library_dir)?;
-        let mut dir = library_dir;
+        let mut dir = PathBuf::from(library_dir);
         dir.extend(&subdir);
         dir.push(skill);
         if std::fs::symlink_metadata(&dir).is_err() {
@@ -864,7 +865,7 @@ impl<'a> Ctx<'a> {
                 vec![],
             ),
             RootScope::Global if rel[0] == LIBRARY_SUBDIR => {
-                self.library_skill_identity(&located.root, &rel, shown)?
+                self.library_skill_identity(&rel, shown)?
             }
             RootScope::Global => (
                 rel.last().cloned().unwrap_or_default(),
@@ -886,7 +887,6 @@ impl<'a> Ctx<'a> {
     /// `rel` = [".library", slug, <subdir...>, skill] exactly.
     fn library_skill_identity(
         &self,
-        global_skills: &Path,
         rel: &[String],
         shown: &Path,
     ) -> Result<(String, ArtifactScope, Vec<String>), EditTargetError> {
@@ -897,7 +897,7 @@ impl<'a> Ctx<'a> {
                 "select one skill inside a library",
             ));
         };
-        let library_dir = global_skills.join(LIBRARY_SUBDIR).join(slug);
+        let library_dir = self.skills.library_dir(slug);
         let subdir = library_subdir(&library_dir)?;
         let below = &rel[2..];
         let skill = match below.split_last() {
@@ -1009,7 +1009,7 @@ fn builtin_agent(name: &str) -> EditTargetError {
 }
 
 /// Read and validate a library's `.awman.json` `subdir` as normal components.
-fn library_subdir(library_dir: &Path) -> Result<Vec<String>, EditTargetError> {
+fn library_subdir(library_dir: &TrustedBase) -> Result<Vec<String>, EditTargetError> {
     let meta = read_library_meta(library_dir)?;
     let parts = rel_components(Path::new(&meta.subdir)).filter(|p| !p.is_empty());
     parts.ok_or_else(|| {

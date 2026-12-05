@@ -208,7 +208,7 @@ pub struct AgentImagePreparer {
     setup_root: Option<crate::data::project::SetupRoot>,
 }
 impl AgentImagePreparer {
-    #[cfg(test)]
+    /// Build and import with `builder` instead of the host builder.
     pub(crate) fn with_local_builder(mut self, builder: Arc<dyn LocalImageBuilder>) -> Self {
         self.local_builder = Some(builder);
         self

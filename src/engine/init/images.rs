@@ -39,18 +39,16 @@ impl InitEngine {
         let preparer = AgentImagePreparer::new(
             config.builtin_settings()?,
             self.runtime.clone(),
-            crate::data::fs::data_paths::data_home(self.session.env())?,
+            crate::data::fs::data_paths::data_home(self.session.env())?.into(),
             context,
         )
         .with_default_source_agent(self.session.configured_agent().as_str())
         .with_setup_root(setup.clone())
         .with_definition_env(self.session.env().clone());
-        #[cfg(test)]
-        let preparer = match &self.local_builder {
+        Ok(match &self.options.local_builder {
             Some(builder) => preparer.with_local_builder(builder.clone()),
             None => preparer,
-        };
-        Ok(preparer)
+        })
     }
 
     /// Prepare the audit image, or all trusted project images after the audit
@@ -148,13 +146,5 @@ impl InitEngine {
             }
         }
         (base_status, agent_status)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn set_local_builder(
-        &mut self,
-        builder: Arc<dyn crate::engine::image_prep::builder::LocalImageBuilder>,
-    ) {
-        self.local_builder = Some(builder);
     }
 }

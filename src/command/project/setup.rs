@@ -382,7 +382,6 @@ pub struct ProjectSetupCommand {
     engines: Engines,
     session: Session,
     headless: Option<HeadlessDefaults>,
-    #[cfg(test)]
     local_builder:
         Option<std::sync::Arc<dyn crate::engine::image_prep::builder::LocalImageBuilder>>,
 }
@@ -394,9 +393,18 @@ impl ProjectSetupCommand {
             engines,
             session,
             headless: None,
-            #[cfg(test)]
             local_builder: None,
         }
+    }
+
+    /// Build and import builtin images with `builder` instead of the host
+    /// builder.
+    pub fn with_local_builder(
+        mut self,
+        builder: std::sync::Arc<dyn crate::engine::image_prep::builder::LocalImageBuilder>,
+    ) -> Self {
+        self.local_builder = Some(builder);
+        self
     }
 
     /// Answer questions from `defaults` instead of the frontend. An
@@ -473,6 +481,7 @@ impl ProjectSetupCommand {
         );
         options.setup_root = setup_root.clone();
         options.audit_non_interactive = self.headless.is_some();
+        options.local_builder = self.local_builder.clone();
         let mut engine = InitEngine::new(
             std::sync::Arc::new(self.session.clone()),
             self.engines.git_engine.clone(),
@@ -481,10 +490,6 @@ impl ProjectSetupCommand {
             self.engines.agent_engine.clone(),
             options,
         );
-        #[cfg(test)]
-        if let Some(builder) = self.local_builder {
-            engine.set_local_builder(builder);
-        }
         // Finish any config/path choices before freezing the audit plan and
         // acquiring the writable-setup lease. Store writes update the engine's
         // session pin without granting new binding authority.
@@ -1350,9 +1355,9 @@ pub(crate) mod orchestration_tests {
 
     async fn run_flags(w: &World, flags: ProjectSetupFlags) -> ProjectSetupOutcome {
         let mut command = ProjectSetupCommand::new(flags, w.engines.clone(), w.session.clone());
-        command.local_builder = w.runtime.source_store.as_ref().map(|store| {
-            store.clone() as Arc<dyn crate::engine::image_prep::builder::LocalImageBuilder>
-        });
+        if let Some(store) = &w.runtime.source_store {
+            command = command.with_local_builder(store.clone());
+        }
         let mut frontend = Accept::default();
         let outcome = command.run_with_frontend(&mut frontend).await.unwrap();
         assert_eq!(frontend.summaries.len(), 1);

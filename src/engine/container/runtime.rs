@@ -327,14 +327,14 @@ impl ContainerRuntime {
         self.backend.list_images_by_repo(repo)
     }
 
-    /// Read the image's baked-in `$HOME` from its config. Used by
-    /// `AgentEngine::build_options` to mount agent settings overlays at the
-    /// path the running container's user actually reads — when the
+    /// The image's effective `$HOME` (see `ContainerBackend::image_home_dir`).
+    /// Used by `AgentEngine::build_options` to mount agent settings overlays
+    /// at the path the running container's user actually reads — when the
     /// `Dockerfile.<agent>` has been changed but the image hasn't been
-    /// rebuilt, the image's User/HOME is the authority, not the Dockerfile.
-    /// Returns `None` when the image is missing or the runtime is
-    /// unreachable, and [`EngineError::ImageHomeUnknown`] for a non-root
-    /// image without an absolute `HOME`.
+    /// rebuilt, the image is the authority, not the Dockerfile. The one
+    /// place lookup failures are filtered: `None` when the image is missing
+    /// or the runtime is unreachable (the agent then runs at `/root`), and
+    /// [`EngineError::ImageHomeUnknown`] passed through.
     pub fn image_home_dir(&self, tag: &str) -> Result<Option<String>, EngineError> {
         match self.backend.image_home_dir(tag) {
             Err(e @ EngineError::ImageHomeUnknown { .. }) => Err(e),

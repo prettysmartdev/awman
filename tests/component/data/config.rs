@@ -288,8 +288,8 @@ fn explicit_home_and_xdg_roots_resolve_independently_without_process_environment
         std::path::PathBuf::from("/memory/xdg-config/awman")
     );
     assert_eq!(
-        data_home(&split).unwrap(),
-        std::path::PathBuf::from("/memory/xdg-data/awman")
+        data_home(&split).unwrap().as_path(),
+        std::path::Path::new("/memory/xdg-data/awman")
     );
 
     let unified = EnvSnapshot::with_overrides([
@@ -302,8 +302,8 @@ fn explicit_home_and_xdg_roots_resolve_independently_without_process_environment
         std::path::PathBuf::from("/memory/awman")
     );
     assert_eq!(
-        data_home(&unified).unwrap(),
-        std::path::PathBuf::from("/memory/awman")
+        data_home(&unified).unwrap().as_path(),
+        std::path::Path::new("/memory/awman")
     );
 }
 

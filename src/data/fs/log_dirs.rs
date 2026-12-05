@@ -24,7 +24,7 @@ impl WorkflowLogPaths {
 
     /// Construct from a supplied env snapshot.
     pub fn from_env(env: &EnvSnapshot) -> Result<Self, DataError> {
-        let awman_home = crate::data::fs::data_paths::data_home(env)?;
+        let awman_home = crate::data::fs::data_paths::data_home(env)?.into();
         Ok(Self { awman_home })
     }
 

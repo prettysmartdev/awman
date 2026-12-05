@@ -302,7 +302,7 @@ baseline shows):
 | Item | Change |
 |---|---|
 | E1–E3 | `TreeTrust` in the seed copier: host-owned trees use direct `O_NOFOLLOW\|O_NONBLOCK` opens (no pins, nothing created in HOME or its parent) with bounded rereads. The Claude config reader and profile seeding use the same path. Actionable refusal text. |
-| E5 | `path_guard::trusted_base` applied where the data home and temporary directory are produced. The ad hoc canonicalization in settings staging and the duplicated helper were removed. |
+| E5 | `path_guard::TrustedBase` is produced where HOME, the data home and the temporary directory are resolved; readers below a base never canonicalize again. The ad hoc canonicalization in settings staging, seeding and profile copies was removed. |
 | Claude config size | The launch sanitizer drops host `projects` entries, matching profile seeding. |
 | R1, R2 | Behavioral defaults removed from `ContainerBackend`; Deferred forwards everything. Apple gains `project_resources_present` and `project_runtime_endpoint` (crash recovery of project leases). `CommandOwnedRuntime` forwards everything, enforced by a test. |
 | R3 | Process-scoped keys are global-only; dead repo/project state-dir comparison code removed. |

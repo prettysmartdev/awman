@@ -197,7 +197,7 @@ pub fn pull_library(
     }
     Ok(PullOutcome {
         slug,
-        dir,
+        dir: dir.into(),
         subdir: meta.subdir,
         skills_found,
         was_update,

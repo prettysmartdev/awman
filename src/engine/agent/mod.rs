@@ -1196,7 +1196,7 @@ impl AgentEngine {
             let mut preparer = AgentImagePreparer::new(
                 resolved,
                 self.runtime.clone(),
-                crate::data::fs::data_paths::data_home(config.env())?,
+                crate::data::fs::data_paths::data_home(config.env())?.into(),
                 // Default agent = the configured one, as `ready` and preflight
                 // use it, so a single-image default source is refused for
                 // any other agent here too.
@@ -1658,37 +1658,17 @@ impl AgentEngine {
         }
 
         // Overlays — agent settings + user-supplied dirs + skills.
-        // Prefer the running image's baked-in `$HOME` (the actual runtime
-        // authority) over what the local `Dockerfile.<agent>` says — the
-        // two can diverge when the Dockerfile was changed but the image
-        // hasn't been rebuilt yet, in which case mounting at the
-        // Dockerfile-derived path silently breaks credential passthrough.
-        // A non-root image without a known HOME is refused rather than
-        // mounted at a guessed path (`ImageHomeUnknown`); a runtime that
-        // cannot inspect images mounts at `/root`.
-        let image_home = match self.runtime.image_home_dir(&image_tag) {
-            Err(e @ EngineError::ImageHomeUnknown { .. }) => return Err(e),
-            Err(_) => None,
-            Ok(home) => home,
-        };
-        if self.runtime.capabilities().image_acquisition
-            == crate::engine::agent_runtime::ImageAcquisition::Import
-            && image_home
-                .as_deref()
-                .is_none_or(|home| !home.starts_with('/'))
-        {
-            return Err(EngineError::Config(format!(
-                "builtin image {image_tag} has no absolute effective HOME: set `ENV HOME=/path` \
-                 in its Dockerfile, or give its USER an absolute home directory in /etc/passwd"
-            )));
-        }
-        let container_home = image_home;
-        emit_read_only_workspace_env(
-            &def,
-            container_home.as_deref().unwrap_or("/root"),
-            self.read_only_workspace,
-            &mut options,
-        )?;
+        // Prefer the running image's `$HOME` (the actual runtime authority)
+        // over what the local `Dockerfile.<agent>` says — the two can diverge
+        // when the Dockerfile was changed but the image hasn't been rebuilt
+        // yet, in which case mounting at the Dockerfile-derived path silently
+        // breaks credential passthrough. An image whose home is unknown is
+        // refused (`ImageHomeUnknown`) rather than mounted at a guess.
+        let container_home = self.runtime.image_home_dir(&image_tag)?;
+        let guest_home = container_home
+            .as_deref()
+            .unwrap_or(crate::engine::container::DEFAULT_CONTAINER_HOME);
+        emit_read_only_workspace_env(&def, guest_home, self.read_only_workspace, &mut options)?;
         // Private writable mounts are definition facts. The generic mount
         // option owns each tempdir through the execution's guest-exit guard;
         // an OverlayEngine-wide TempDir would be shared across launches.
@@ -1707,7 +1687,7 @@ impl AgentEngine {
                     options.push(ContainerOption::EnvLiteral(
                         crate::engine::container::options::EnvLiteral {
                             key: var.clone(),
-                            value: Path::new(container_home.as_deref().unwrap_or("/root"))
+                            value: Path::new(guest_home)
                                 .join(&root.home_relative)
                                 .display()
                                 .to_string(),
@@ -1716,8 +1696,7 @@ impl AgentEngine {
                 }
             }
             for storage in &def.session_storage_dirs {
-                let guest = Path::new(container_home.as_deref().unwrap_or("/root"))
-                    .join(&storage.home_relative_path);
+                let guest = Path::new(guest_home).join(&storage.home_relative_path);
                 if let Some(var) = &storage.env_var {
                     options.push(ContainerOption::EnvLiteral(
                         crate::engine::container::options::EnvLiteral {
@@ -1760,8 +1739,7 @@ impl AgentEngine {
                     storage.home_relative_path
                 )));
             }
-            let guest_path =
-                std::path::Path::new(container_home.as_deref().unwrap_or("/root")).join(relative);
+            let guest_path = std::path::Path::new(guest_home).join(relative);
             let dir = tempfile::Builder::new()
                 .prefix("awman-session-storage-")
                 .tempdir_in(session.env().temp_dir())
@@ -1771,7 +1749,7 @@ impl AgentEngine {
             if let Some(seed) = &storage.seed_from_home {
                 host_settings::seed(
                     &def,
-                    session.env().home_dir().as_deref(),
+                    session.env().home_dir().as_ref(),
                     crate::data::fs::data_paths::data_home(session.env())
                         .ok()
                         .as_deref(),
@@ -1872,10 +1850,7 @@ impl AgentEngine {
             options.push(ContainerOption::EnvLiteral(
                 crate::engine::container::options::EnvLiteral {
                     key: "CLAUDE_CONFIG_DIR".into(),
-                    value: Path::new(container_home.as_deref().unwrap_or("/root"))
-                        .join(".claude")
-                        .display()
-                        .to_string(),
+                    value: Path::new(guest_home).join(".claude").display().to_string(),
                 },
             ));
         }
@@ -1900,19 +1875,12 @@ impl AgentEngine {
                         .map(|profile| profile.run_dir.clone()),
                 )
                 .collect::<Vec<_>>();
-            workspace_trust::stage(
-                trust,
-                Path::new(container_home.as_deref().unwrap_or("/root")),
-                &paths,
-                &overlays,
-                &roots,
-            )?;
+            workspace_trust::stage(trust, Path::new(guest_home), &paths, &overlays, &roots)?;
         }
 
         // OpenCode 1 now receives a private settings copy too. Validate the
         // exact delivered bytes. Never trust a user mount as that copy.
-        let global_guest =
-            Path::new(container_home.as_deref().unwrap_or("/root")).join(OPENCODE_GLOBAL_CONFIG);
+        let global_guest = Path::new(guest_home).join(OPENCODE_GLOBAL_CONFIG);
         for mount in &overlays {
             if settings_guards
                 .iter()
@@ -1967,7 +1935,7 @@ impl AgentEngine {
         }
         if let Some(profile) = &run.profile_state {
             if let Some(spec) = &def.profile_state {
-                let home = Path::new(container_home.as_deref().unwrap_or("/root"));
+                let home = Path::new(guest_home);
                 for mount in &overlays {
                     if skill_guards.contains_key(&mount.host_path)
                         && session.project_membership().is_some()
@@ -2142,7 +2110,7 @@ impl AgentEngine {
             session,
             &def,
             run,
-            Path::new(container_home.as_deref().unwrap_or("/root")),
+            Path::new(guest_home),
             &private_dirs,
             &options,
         )?;

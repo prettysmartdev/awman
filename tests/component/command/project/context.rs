@@ -728,7 +728,7 @@ fn dir_overlays_never_mount_awman_state_or_credential_stores() {
         projects.join(record.dir_name.as_str()),
         approvals,
         config.clone(),
-        data.clone(),
+        data.clone().into(),
         // A directory that contains the awman home.
         config.parent().unwrap().to_path_buf(),
     ];

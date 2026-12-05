@@ -48,6 +48,7 @@ pub fn propose_new_tab_dialog(
         NewTabKind::Directory => working_directory.to_path_buf(),
         NewTabKind::Squad => user_env
             .home_dir()
+            .map(std::path::PathBuf::from)
             .filter(|home| home.is_absolute())
             .ok_or_else(|| {
                 crate::command::error::CommandError::Other(

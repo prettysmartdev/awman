@@ -142,12 +142,6 @@ pub fn squad_workspace_path(task_dir: &Path) -> PathBuf {
 /// Shared with image identity recognition of squad workspace paths.
 pub const SQUAD_WORKSPACE_LEAF: &str = "workspace";
 
-/// Skill library clone under its managed root; `slug` is already validated by
-/// the library parser (or the configured built-in library name).
-pub fn skill_library_clone_path(library_root: &Path, slug: &str) -> PathBuf {
-    library_root.join(slug)
-}
-
 /// Branch name for a work-item worktree: `awman/work-item-NNNN`.
 pub fn worktree_branch_name(work_item: u32) -> String {
     awman_branch_name(&format!("work-item-{}", work_item_dir_name(work_item)))

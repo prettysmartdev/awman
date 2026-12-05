@@ -7,6 +7,158 @@ use std::path::{Path, PathBuf};
 /// agents rewrite their configuration continuously, often by atomic rename.
 pub(crate) const HOST_READ_ATTEMPTS: usize = 5;
 
+/// Who can write a tree being read (design.md "Host settings delivery").
+#[derive(Debug, Clone)]
+pub(crate) enum TreeTrust {
+    /// HOME, the skill library and other host-owned trees: no container can
+    /// write them. Entries must belong to the host user; files are opened
+    /// directly (nothing is created beside them) and a file that changes
+    /// while it is read is reread up to [`HOST_READ_ATTEMPTS`] times.
+    HostOwned,
+    /// Repositories, project setup folders and profile run trees a
+    /// container may write. Ownership may be the guest's; non-Linux opens pin
+    /// each inode in `staging`, an awman-owned directory, and a change while
+    /// reading refuses at once.
+    GuestWritable { staging: PathBuf },
+}
+
+impl TreeTrust {
+    #[cfg(unix)]
+    fn attempts(&self) -> usize {
+        match self {
+            TreeTrust::HostOwned => HOST_READ_ATTEMPTS,
+            TreeTrust::GuestWritable { .. } => 1,
+        }
+    }
+}
+
+/// A selected regular file read as one stable, singly linked snapshot.
+#[cfg(unix)]
+pub(crate) struct StableFile {
+    pub(crate) bytes: Vec<u8>,
+    pub(crate) mode: u32,
+}
+
+/// Why [`read_stable_at`] refused an entry. Displayed after the entry's path:
+/// the reason and how to fix it (security.md "Host settings delivery").
+#[cfg(unix)]
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum StableReadError {
+    #[error(
+        "is a symlink or special file. awman never follows or copies links or special \
+         files: replace it with a regular file (for example, copy the link target in place) \
+         or remove it, then retry"
+    )]
+    LinkOrSpecial,
+    #[error(
+        "is a hard link. awman never copies hard links: replace it with a regular copy or \
+         remove it, then retry"
+    )]
+    HardLink,
+    #[error(
+        "is not owned by the current user, so awman refuses to copy it: make it yours \
+         (`chown`) or remove it, then retry"
+    )]
+    ForeignOwner,
+    /// Larger than the caller's remaining budget.
+    #[error("is {0} bytes, more than awman copies")]
+    TooLarge(u64),
+    /// A host-owned file that changed on every bounded reread.
+    #[error("kept changing while awman read it. Retry once the program writing it is idle")]
+    KeptChanging,
+    /// A guest-writable file that changed during its single read.
+    #[error("changed while awman read it, so awman refused the copy")]
+    Changed,
+    /// A guest-writable file on another volume than its awman-owned pin
+    /// staging directory (`linkat` cannot cross filesystems).
+    #[error(
+        "is on a different volume from awman's data home. On this platform awman reads files \
+         a container can write by pinning them in the data home, which must share their \
+         volume: move the repository to the data home's volume, or install the skill in the \
+         global skill library, then retry"
+    )]
+    OtherVolume,
+    #[error("cannot be read: {0}")]
+    Io(std::io::Error),
+}
+
+/// Read `name` in a held directory as a stable, singly linked regular file
+/// of at most `max_bytes`. Only a change of identity (device and inode) or of
+/// size, times or link count while reading is retried, and only as often as
+/// the tree's trust allows; every other refusal returns at once.
+#[cfg(unix)]
+pub(crate) fn read_stable_at(
+    dir: &impl std::os::fd::AsFd,
+    name: &std::ffi::OsStr,
+    trust: &TreeTrust,
+    max_bytes: u64,
+) -> Result<StableFile, StableReadError> {
+    use nix::fcntl::AtFlags;
+    use nix::sys::stat::{fstatat, SFlag};
+    use std::os::unix::fs::MetadataExt;
+    for _ in 0..trust.attempts() {
+        let stat = fstatat(dir, name, AtFlags::AT_SYMLINK_NOFOLLOW)
+            .map_err(|e| StableReadError::Io(e.into()))?;
+        if SFlag::from_bits_truncate(stat.st_mode) & SFlag::S_IFMT != SFlag::S_IFREG {
+            return Err(StableReadError::LinkOrSpecial);
+        }
+        let mut file = match platform::open_trusted_at(dir, name, trust) {
+            Ok(file) => file,
+            // Replaced between stat and open (by a link, a special file or a
+            // new inode): the next attempt inspects what is there now.
+            Err(e)
+                if e.kind() == std::io::ErrorKind::NotFound
+                    || e.raw_os_error() == Some(libc::ELOOP) =>
+            {
+                continue
+            }
+            Err(e) if e.raw_os_error() == Some(libc::EXDEV) => {
+                return Err(StableReadError::OtherVolume)
+            }
+            Err(e) => return Err(StableReadError::Io(e)),
+        };
+        let before = file.metadata().map_err(StableReadError::Io)?;
+        // libc's device/inode integer widths differ across Unix hosts.
+        #[allow(clippy::unnecessary_cast)]
+        if before.ino() != stat.st_ino as u64 || before.dev() != stat.st_dev as u64 {
+            continue;
+        }
+        if matches!(trust, TreeTrust::HostOwned) && before.uid() != nix::unistd::geteuid().as_raw()
+        {
+            return Err(StableReadError::ForeignOwner);
+        }
+        if before.nlink() != 1 {
+            return Err(StableReadError::HardLink);
+        }
+        if before.len() > max_bytes {
+            return Err(StableReadError::TooLarge(before.len()));
+        }
+        let mut bytes = Vec::new();
+        file.by_ref()
+            .take(max_bytes + 1)
+            .read_to_end(&mut bytes)
+            .map_err(StableReadError::Io)?;
+        let after = file.metadata().map_err(StableReadError::Io)?;
+        let stable = bytes.len() as u64 == before.len()
+            && after.len() == before.len()
+            && after.nlink() == 1
+            && after.mtime() == before.mtime()
+            && after.mtime_nsec() == before.mtime_nsec()
+            && after.ctime() == before.ctime()
+            && after.ctime_nsec() == before.ctime_nsec();
+        if stable {
+            return Ok(StableFile {
+                bytes,
+                mode: before.mode(),
+            });
+        }
+    }
+    Err(match trust {
+        TreeTrust::HostOwned => StableReadError::KeptChanging,
+        TreeTrust::GuestWritable { .. } => StableReadError::Changed,
+    })
+}
+
 pub(crate) struct WalkBudget<'a> {
     cancelled: &'a std::sync::atomic::AtomicBool,
     pub(crate) deadline: std::time::Instant,
@@ -83,7 +235,7 @@ pub(crate) mod platform {
         OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC
     }
 
-    fn open_dir_at(dir: &OwnedFd, name: &std::ffi::OsStr) -> io::Result<OwnedFd> {
+    pub(crate) fn open_dir_at(dir: &OwnedFd, name: &std::ffi::OsStr) -> io::Result<OwnedFd> {
         Ok(openat(dir, name, dir_flags(), Mode::empty())?)
     }
 
@@ -212,16 +364,36 @@ pub(crate) mod platform {
         open_file_at(dir, name, Path::new("/"))
     }
 
-    /// Read-only access to a file beneath a host-owned root. The root is a
-    /// trusted base: it is canonicalized first, so system aliases (macOS
-    /// `/var`, a symlinked `/home`) resolve before the no-follow walk.
-    pub(crate) fn open_host_file(root: &Path, segments: &[&str]) -> io::Result<std::fs::File> {
-        let (last, parents) = segments.split_last().ok_or(io::ErrorKind::NotFound)?;
-        let mut dir = context_root(&std::fs::canonicalize(root)?, false)?;
-        for segment in parents {
-            dir = open_dir_at(&dir, std::ffi::OsStr::new(segment))?;
+    /// The directory `relative` names beneath a trusted base, every component
+    /// opened with no-follow. The base is already resolved; nothing below it
+    /// is canonicalized or followed.
+    pub(crate) fn open_host_dir(
+        base: &crate::data::fs::path_guard::TrustedBase,
+        relative: &Path,
+    ) -> io::Result<OwnedFd> {
+        let mut dir = context_root(base, false)?;
+        for part in relative.components() {
+            match part {
+                std::path::Component::Normal(name) => dir = open_dir_at(&dir, name)?,
+                std::path::Component::CurDir => {}
+                _ => return Err(io::ErrorKind::InvalidInput.into()),
+            }
         }
-        open_host_file_at(&dir, std::ffi::OsStr::new(last))
+        Ok(dir)
+    }
+
+    /// Open `name` in a held directory as the tree's trust class requires:
+    /// directly in a host-owned tree, pinned in an awman-owned staging
+    /// directory in a guest-writable one.
+    pub(crate) fn open_trusted_at(
+        dir: &impl std::os::fd::AsFd,
+        name: &std::ffi::OsStr,
+        trust: &super::TreeTrust,
+    ) -> io::Result<std::fs::File> {
+        match trust {
+            super::TreeTrust::HostOwned => open_host_file_at(dir, name),
+            super::TreeTrust::GuestWritable { staging } => open_file_at(dir, name, staging),
+        }
     }
 
     #[cfg(not(target_os = "linux"))]
@@ -344,7 +516,6 @@ pub(crate) mod platform {
 // canonical-prefix check WI 0137 §3 specifies for "elsewhere".
 #[cfg(not(unix))]
 pub(crate) mod platform {
-    pub(crate) use super::portable::open_beneath as open_host_file;
     pub(crate) use super::portable::{open_beneath, walk};
     pub(crate) use super::portable::{open_beneath as open_context, walk as walk_context};
 }

@@ -58,7 +58,7 @@ pub(crate) fn workflow_image_preparation(
     let setup = super::image_setup_root(session);
     let context =
         ImageBuildContext::for_setup_root(&setup, &config, session.configured_agent().as_str());
-    let home = crate::data::fs::data_paths::data_home(session.env())?;
+    let home = crate::data::fs::data_paths::data_home(session.env())?.into_path_buf();
     let definition = AgentRegistry::resolve_for_session(session, &AgentName::new(agent)?)?;
     let mut preparer = if runtime.capabilities().image_acquisition == ImageAcquisition::Import {
         AgentImagePreparer::new(config.builtin_settings()?, runtime, home, context)

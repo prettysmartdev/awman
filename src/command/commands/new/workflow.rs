@@ -41,7 +41,7 @@ pub(super) async fn run(
         }
     };
     let root = if f.global {
-        crate::data::fs::data_paths::data_home(command.session.env())?
+        crate::data::fs::data_paths::data_home(command.session.env())?.into()
     } else {
         setup.path().to_path_buf()
     };

@@ -4,13 +4,14 @@
 //! calls leak elsewhere in the data layer.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{OnceLock, RwLock};
 
 use serde_json::Value;
 
 use crate::data::config::fields::{self, KeyError, RESERVED_ENV};
 use crate::data::config::overrides::ConfigOverrides;
+use crate::data::fs::path_guard::TrustedBase;
 
 /// `AWMAN_HOME` — the one root for awman's config and data (see
 /// `data::fs::data_paths`). Replaces `AWMAN_CONFIG_HOME`, `AWMAN_API_ROOT`,
@@ -454,9 +455,9 @@ impl EnvSnapshot {
         }
     }
     /// The temporary directory as a trusted base (macOS `TMPDIR` traverses
-    /// `/var -> /private/var`): see `path_guard::trusted_base`.
-    pub fn temp_dir(&self) -> PathBuf {
-        crate::data::fs::path_guard::trusted_base(&self.lexical_temp_dir())
+    /// `/var -> /private/var`).
+    pub fn temp_dir(&self) -> TrustedBase {
+        TrustedBase::resolve(&self.lexical_temp_dir())
     }
 
     fn lexical_temp_dir(&self) -> PathBuf {
@@ -593,10 +594,12 @@ impl EnvSnapshot {
             .map(PathBuf::from)
     }
 
-    /// `HOME` as a `PathBuf` if captured and non-empty. A process snapshot
+    /// `HOME` as a trusted base if captured and non-empty. A process snapshot
     /// resolves it at capture time; an empty snapshot has none.
-    pub fn home_dir(&self) -> Option<PathBuf> {
-        self.get(HOME).filter(|v| !v.is_empty()).map(PathBuf::from)
+    pub fn home_dir(&self) -> Option<TrustedBase> {
+        self.get(HOME)
+            .filter(|v| !v.is_empty())
+            .map(|home| TrustedBase::resolve(Path::new(home)))
     }
 
     /// Whether `AWMAN_TEST_ISOLATION` is set to `1`, `true`, `yes` or `on`

@@ -839,7 +839,7 @@ impl SessionSetup {
         };
         let mut ready_engine = ReadyEngine::for_session_setup(
             resolved_builtin,
-            data_home,
+            data_home.into(),
             Arc::new(session_guard.clone()),
             Arc::clone(&self.engines.git_engine),
             Arc::clone(&self.engines.overlay_engine),

@@ -68,7 +68,7 @@ impl SessionImageInputs {
             git_root: git_root.to_path_buf(),
             project_dockerfile: config.dockerfile_path(git_root),
             env: config.env().clone(),
-            data_home: crate::data::fs::data_paths::data_home(config.env())?,
+            data_home: crate::data::fs::data_paths::data_home(config.env())?.into(),
             setup_root: None,
         })
     }
@@ -129,7 +129,7 @@ impl SessionImageInputs {
             git_root: image_root.to_path_buf(),
             project_dockerfile: project_dockerfile.to_path_buf(),
             env: env.clone(),
-            data_home: crate::data::fs::data_paths::data_home(env)?,
+            data_home: crate::data::fs::data_paths::data_home(env)?.into(),
             setup_root: None,
         })
     }
