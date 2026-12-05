@@ -295,9 +295,7 @@ impl ContainerBackend for AppleBackend {
             .map(|root| format!("apple:{root}"))
             .ok_or_else(|| EngineError::Container("container system status has no appRoot".into()))
     }
-    fn take_notices(&self) -> Vec<String> {
-        Vec::new()
-    }
+    host_cli_backend::host_cli_build_backend_ops!();
     /// Apple container IDs are names: there is no atomic identity boundary
     /// between checking the owner label and removing, so removal by observed
     /// generation is refused rather than performed by name.
@@ -309,34 +307,6 @@ impl ContainerBackend for AppleBackend {
         Err(EngineError::NotImplemented(
             "identity-checked agent removal",
         ))
-    }
-    /// A build backend records no content identity for its images.
-    fn image_identity(
-        &self,
-        _tag: &str,
-    ) -> Result<Option<crate::data::oci_identity::ImageIdentity>, EngineError> {
-        Ok(None)
-    }
-    fn image_matches_source(&self, _request: &ImageImportRequest) -> Result<bool, EngineError> {
-        Ok(false)
-    }
-    fn import_image_cancellable(
-        &self,
-        request: &ImageImportRequest,
-        sink: &mut dyn UserMessageSink,
-        cancel: &crate::engine::oci::CancelToken,
-    ) -> Result<ImportedImage, EngineError> {
-        cancel.check()?;
-        self.import_image(request, sink)
-    }
-    fn import_image_cancellable_in(
-        &self,
-        request: &ImageImportRequest,
-        _env: &crate::data::config::env::EnvSnapshot,
-        sink: &mut dyn UserMessageSink,
-        cancel: &crate::engine::oci::CancelToken,
-    ) -> Result<ImportedImage, EngineError> {
-        self.import_image_cancellable(request, sink, cancel)
     }
     fn inspect_image(
         &self,
