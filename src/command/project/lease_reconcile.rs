@@ -21,7 +21,8 @@
 //! correct for every container a lease covers (agents, workflow setup and
 //! teardown phases, worktree sessions). It costs nothing: a marker is only
 //! examined under the exclusive lifecycle lock, which no live use of the
-//! project allows.
+//! project allows. Writable-setup recovery instead takes the exclusive setup
+//! lock, which excludes live writers while allowing idle tabs to stay open.
 use crate::{
     data::{
         config::env::EnvSnapshot,
@@ -69,20 +70,20 @@ impl LeaseReconciler {
     fn hint(blocked: ReconcileBlocked) -> String {
         match blocked {
             ReconcileBlocked::OwnerLive => {
-                "Close the active project session or job, then retry.".into()
+                "Finish or cancel the active project chat, workflow or job in the awman instance that started it, then check again.".into()
             }
             ReconcileBlocked::OwnerAmbiguous => {
-                "awman could not check who owns this project use; check private lease storage permissions and retry.".into()
+                "awman could not check who owns this project use. Check that your account can read and write the project-leases and project-instance-state directories under awman's data directory, then retry; do not delete the lease records.".into()
             }
             ReconcileBlocked::RuntimeLive => {
-                "Stop and remove the matching project container, then retry.".into()
+                "Stop and remove the matching project container or VM, then retry. Finish or cancel its active run first; for stopped resources, run `awman clean --dry-run`, review the list, then use `awman clean` to confirm cleanup.".into()
             }
             ReconcileBlocked::RuntimeUnqueryable => {
-                "Restore access to the runtime that launched this project use (the same Docker daemon) and retry; awman could not prove its container is absent."
+                "awman could not verify that this project's previous container or VM is gone. Restore access to the runtime that launched it (the same Docker daemon or builtin state directory), then check again."
                     .into()
             }
             ReconcileBlocked::MarkerChanged => {
-                "Retry recovery; the lifecycle marker changed during inspection.".into()
+                "Project activity changed while awman checked it. Wait for launches or shutdowns to finish, then check the draft again.".into()
             }
         }
     }
@@ -133,7 +134,7 @@ impl LeaseReconciler {
         let mut runtime = None;
         let mut owner = None;
         let attempt = self.leases.examine_crashed_use(&record, || {
-            // The owner lock and the exclusive lifecycle lock are held here.
+            // The owner lock and the exclusive lifecycle/setup lock are held here.
             let owner_evidence = self.owner_evidence(&record);
             owner = Some(owner_evidence);
             if owner_evidence != OwnerEvidence::ProvenGone {
@@ -183,7 +184,7 @@ impl ProjectUseReconciler for LeaseReconciler {
                     },
                     blocked: Some(ReconcileBlocked::OwnerAmbiguous),
                     recovery_hint: Some(
-                        "Project markers could not be read; check private lease storage permissions and retry."
+                        "Project use records could not be read. Check that your account can access the project-leases directory under awman's data directory, then retry; do not delete lease records to bypass this check."
                             .into(),
                     ),
                 }],

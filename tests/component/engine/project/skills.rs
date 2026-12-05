@@ -104,6 +104,221 @@ fn project_skills_refuse_a_colliding_user_mount() {
     assert!(err.to_string().contains("collid"), "{err}");
 }
 
+#[cfg(unix)]
+#[test]
+fn project_codex_settings_exclude_runtime_state_before_copying() {
+    check_codex_settings_exclude_runtime_state(
+        "engine::project::skills::project_codex_settings_exclude_runtime_state_before_copying",
+        SetupSource::PrimaryRepo,
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn project_owned_codex_settings_exclude_runtime_state_before_copying() {
+    check_codex_settings_exclude_runtime_state(
+        "engine::project::skills::project_owned_codex_settings_exclude_runtime_state_before_copying",
+        SetupSource::Project,
+    );
+}
+
+#[cfg(unix)]
+fn check_codex_settings_exclude_runtime_state(test_name: &'static str, setup_source: SetupSource) {
+    use awman::command::project::session::{BindingAuthorizer, ProjectSessionBinder};
+    let world = World::new(test_name);
+    let project = world.create("Shop", setup_source);
+    let mut session = world.tab(project.metadata.id, None, None);
+    let (git, store) = (world.git(), world.store());
+    ProjectSessionBinder::new(&store, &git)
+        .with_env(&world.env)
+        .pin_for_invocation(&mut session, &BindingAuthorizer::LocalOwner)
+        .unwrap();
+    let settings = world.s.home().join(".codex");
+    std::fs::create_dir_all(settings.join("sessions")).unwrap();
+    std::fs::create_dir_all(settings.join("packages")).unwrap();
+    std::fs::create_dir_all(settings.join("rules")).unwrap();
+    std::fs::create_dir_all(settings.join("app-server-daemon")).unwrap();
+    std::fs::create_dir_all(settings.join("future-runtime")).unwrap();
+    std::os::unix::fs::symlink(world.s.work(), settings.join("future-link")).unwrap();
+    for relative in ["app-server-daemon/daemon-updater.sock", "future.sock"] {
+        plant_settings_socket(&world.s, &settings.join(relative));
+    }
+    let extra_settings = [
+        ("AGENTS.md", "global instructions"),
+        ("AGENTS.override.md", "override instructions"),
+        ("review.config.toml", "model = 'test-model'"),
+        ("managed_config.toml", "managed policy"),
+        ("requirements.toml", "requirements"),
+        ("hooks.json", "{}"),
+        ("hooks/check.sh", "fixture hook"),
+        ("agents/reviewer.toml", "fixture role"),
+        ("prompts/review.md", "fixture prompt"),
+        ("plugins/example/plugin.json", "fixture plugin"),
+        ("rules/app-server-daemon/policy.rules", "nested policy"),
+    ];
+    for (relative, content) in extra_settings {
+        let path = settings.join(relative);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, content).unwrap();
+    }
+    std::fs::write(
+        settings.join("config.toml"),
+        "approval_policy = 'on-request'\n",
+    )
+    .unwrap();
+    std::fs::write(settings.join("auth.json"), "fixture credential").unwrap();
+    std::fs::write(settings.join("rules/default.rules"), "fixture policy").unwrap();
+    for path in [
+        "sessions/large.jsonl",
+        "packages/cached-tool",
+        "state_5.sqlite",
+        "logs_2.sqlite-wal",
+        "thread_history_1.sqlite",
+        "thread_history_1.sqlite-wal",
+        "thread_history_1.sqlite-shm",
+        "future-runtime/unknown.data",
+        "future-state.data",
+    ] {
+        std::fs::File::create(settings.join(path))
+            .unwrap()
+            .set_len(64 * 1024 * 1024)
+            .unwrap();
+    }
+    // Host skills are replaced entirely, so even their unsafe contents must
+    // never be opened. An unsafe configuration file still refuses the launch.
+    std::os::unix::fs::symlink(world.s.work(), settings.join("skills")).unwrap();
+    let agent = AgentName::new("codex").unwrap();
+    let def = AgentRegistry::resolve_for_session(&session, &agent).unwrap();
+    let engine = OverlayEngine::with_auth_resolver(AuthPathResolver::at_home(world.s.home()));
+    let request = OverlayRequest {
+        agent: Some(agent),
+        definition: Some(def.definition()),
+        container_home: Some("/home/agent".into()),
+        ..Default::default()
+    };
+    let mounts = engine.build_overlays(&session, &request).unwrap();
+    for (name, content) in [
+        ("config.toml", "approval_policy = 'on-request'\n"),
+        ("auth.json", "fixture credential"),
+        ("rules", "fixture policy"),
+    ] {
+        let mount = mounts
+            .iter()
+            .find(|m| m.container_path == Path::new("/home/agent/.codex"))
+            .unwrap();
+        assert!(!mount.host_path.starts_with(&settings));
+        let file = if name == "rules" {
+            mount.host_path.join("rules/default.rules")
+        } else {
+            mount.host_path.join(name)
+        };
+        assert_eq!(std::fs::read_to_string(file).unwrap(), content);
+    }
+    let names: Vec<_> = mounts
+        .iter()
+        .filter_map(|m| m.container_path.strip_prefix("/home/agent/.codex").ok())
+        .collect();
+    assert_eq!(
+        names.len(),
+        2,
+        "settings directory and read-only skills: {names:?}"
+    );
+    for (relative, content) in extra_settings {
+        let guest = Path::new("/home/agent/.codex").join(relative);
+        let mount = mounts
+            .iter()
+            .find(|m| guest.starts_with(&m.container_path))
+            .unwrap();
+        let remainder = guest.strip_prefix(&mount.container_path).unwrap();
+        let file = if remainder.as_os_str().is_empty() {
+            mount.host_path.clone()
+        } else {
+            mount.host_path.join(remainder)
+        };
+        assert_eq!(std::fs::read_to_string(file).unwrap(), content);
+    }
+    let unsafe_policy = settings.join("rules/unsafe.sock");
+    plant_settings_socket(&world.s, &unsafe_policy);
+    let error = engine
+        .build_overlays(&session, &request)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("unsafe.sock") && error.contains("host settings"),
+        "{error}"
+    );
+    std::fs::remove_file(unsafe_policy).unwrap();
+    let skills = mounts
+        .iter()
+        .find(|m| m.container_path == Path::new("/home/agent/.codex/skills"))
+        .unwrap();
+    assert_eq!(skills.permission, OverlayPermission::ReadOnly);
+    std::fs::remove_file(settings.join("config.toml")).unwrap();
+    std::os::unix::fs::symlink(world.s.work(), settings.join("config.toml")).unwrap();
+    assert!(engine.build_overlays(&session, &request).is_err());
+    std::fs::remove_file(settings.join("config.toml")).unwrap();
+    std::fs::File::create(settings.join("config.toml"))
+        .unwrap()
+        .set_len(64 * 1024 * 1024)
+        .unwrap();
+    let error = engine
+        .build_overlays(&session, &request)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("host settings") && error.contains("larger than"),
+        "{error}"
+    );
+
+    // Explicit profiles own their history; host-state exclusions must not
+    // discard it, or consult the oversized host config while using a profile.
+    let run_dir = world.s.work().join("profile-run");
+    std::fs::create_dir_all(run_dir.join(".codex/sessions")).unwrap();
+    std::fs::create_dir_all(run_dir.join(".codex-sqlite")).unwrap();
+    std::fs::write(
+        run_dir.join(".codex/thread_history_1.sqlite"),
+        "profile database",
+    )
+    .unwrap();
+    std::fs::write(
+        run_dir.join(".codex/sessions/history.jsonl"),
+        "profile history",
+    )
+    .unwrap();
+    let profile = awman::engine::agent::profile_state::ProfileRunState {
+        run_dir,
+        execution_id: awman::data::ids::ExecutionId::new(),
+    };
+    let (mounts, _) = engine
+        .build_scoped_profile_overlays(&session, &request, None, &[], Some(&profile))
+        .unwrap();
+    let history = mounts
+        .iter()
+        .find(|m| m.container_path == Path::new("/home/agent/.codex"))
+        .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(history.host_path.join("sessions/history.jsonl")).unwrap(),
+        "profile history"
+    );
+    let database = mounts
+        .iter()
+        .find(|m| m.container_path == Path::new("/home/agent/.codex"))
+        .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(database.host_path.join("thread_history_1.sqlite")).unwrap(),
+        "profile database"
+    );
+}
+
+#[cfg(unix)]
+/// hygiene-allow(H4): Ports owns the short bind path; the listener closes before the socket inode moves into the private fixture tree.
+fn plant_settings_socket(sandbox: &awman_test_support::TestSandbox, destination: &Path) {
+    let socket = sandbox.ports().unix_socket("settings-state.sock");
+    let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    drop(listener);
+    std::fs::rename(socket, destination).unwrap();
+}
+
 #[test]
 fn default_sessions_mount_each_requested_global_skill_from_its_own_directory() {
     let s = crate::support::sandbox(

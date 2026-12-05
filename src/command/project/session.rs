@@ -178,7 +178,7 @@ pub(crate) fn overlap_problems(roots: &[RootCheck<'_>]) -> Vec<(usize, &'static 
                 None
             };
             if let Some(message) = message {
-                problems.push((j, "project_binding_overlap", message));
+                problems.push((j, "project_binding_overlap", format!("{message}; keep only one of these bindings or choose separate, non-nested repositories")));
             }
         }
     }

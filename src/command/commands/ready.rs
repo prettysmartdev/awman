@@ -19,7 +19,7 @@ mod source_setup;
 #[cfg(test)]
 mod source_setup_contracts;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct ReadyCommandFlags {
     pub refresh: bool,
     pub build: bool,
@@ -148,10 +148,9 @@ impl ReadyOutcome {
         let aspec_folder = StepStatus::Skipped;
         let work_items_config = StepStatus::Skipped;
 
-        // `refresh` is derived from the flag — Done if user asked for it,
-        // Skipped otherwise.
+        // Report what ran, not just what was requested.
         let refresh = if self.refresh_requested {
-            StepStatus::Done
+            self.audit.clone()
         } else {
             StepStatus::Skipped
         };
@@ -462,6 +461,20 @@ impl Command for ReadyCommand {
             },
             frontend.as_mut(),
         )?;
+        let audit_scope = if self.flags.refresh && session.project_membership().is_some() {
+            Some(crate::command::project::setup::project_refresh_scope(
+                &session,
+                &self.engines,
+                &agent,
+            )?)
+        } else {
+            None
+        };
+        let _audit_leases = crate::command::commands::chat::project_launch::leases(
+            &session,
+            audit_scope.as_ref().map(|scope| scope.plan.as_ref()),
+            runtime.as_ref(),
+        )?;
         let mut engine = ReadyEngine::new(
             resolved_builtin,
             crate::data::fs::data_paths::data_home(session.effective_config().env())?,
@@ -472,6 +485,7 @@ impl Command for ReadyCommand {
             self.engines.agent_engine.clone(),
             options,
         );
+        engine.set_audit_scope(audit_scope);
         #[cfg(test)]
         if let Some(ping) = self.host_ping {
             engine.set_host_ping(ping);
@@ -481,9 +495,11 @@ impl Command for ReadyCommand {
             engine.set_agent_credentials(credential_health(&self.engines.auth_engine, &agent));
         }
         let cancel = engine.cancel_token();
+        let audit_cancel = frontend.audit_cancellation().unwrap_or_default();
         let mut answering = HeadlessReadyFrontend {
             inner: frontend.as_mut(),
             defaults: self.headless.clone(),
+            audit_cancel: audit_cancel.clone(),
         };
         let result = {
             let run = engine.run_to_completion(&mut answering);
@@ -492,6 +508,7 @@ impl Command for ReadyCommand {
                 result = &mut run => result,
                 _ = tokio::signal::ctrl_c() => {
                     cancel.cancel();
+                    audit_cancel.cancel();
                     run.await
                 }
             }
@@ -563,6 +580,7 @@ fn resolve_builtin_inputs(
 struct HeadlessReadyFrontend<'a> {
     inner: &'a mut dyn ReadyCommandFrontend,
     defaults: Option<HeadlessDefaults>,
+    audit_cancel: tokio_util::sync::CancellationToken,
 }
 
 impl crate::data::message::UserMessageSink for HeadlessReadyFrontend<'_> {
@@ -575,6 +593,31 @@ impl crate::data::message::UserMessageSink for HeadlessReadyFrontend<'_> {
 }
 
 impl crate::engine::agent::AgentImageFrontend for HeadlessReadyFrontend<'_> {
+    fn audit_frontend(
+        &mut self,
+        facts: crate::data::launch_metadata::LaunchFacts,
+        interactive: bool,
+    ) -> Box<dyn crate::engine::agent_runtime::frontend::AgentFrontend> {
+        self.inner.audit_frontend(facts, interactive)
+    }
+    fn audit_started(
+        &mut self,
+        execution: &crate::engine::agent_runtime::execution::AgentExecution,
+    ) {
+        self.inner.audit_started(execution);
+    }
+    fn audit_finished(&mut self, exit_code: i32) {
+        self.inner.audit_finished(exit_code);
+    }
+    fn drain_audit_output(
+        &mut self,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
+        self.inner.drain_audit_output()
+    }
+    fn audit_cancellation(&self) -> Option<tokio_util::sync::CancellationToken> {
+        Some(self.audit_cancel.clone())
+    }
+
     fn report_step_status(
         &mut self,
         step: &crate::data::setup_step::SetupStep,

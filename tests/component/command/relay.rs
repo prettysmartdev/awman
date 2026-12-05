@@ -13,6 +13,83 @@ use awman::data::{
 use awman::engine::workflow::EngineRequest;
 
 #[test]
+fn refresh_uses_the_tab_terminal_on_local_and_daemon_tui_backends() {
+    use awman::command::dispatch::{
+        catalogue::{CommandCatalogue, FrontendKind},
+        parsed_input,
+    };
+    use awman::command::instance::frontend::{DialogChannels, InstanceCommandFrontend};
+    use awman::data::{
+        config::{runtime::RuntimeKind, LaunchMode},
+        launch_metadata::LaunchFacts,
+        session::AgentName,
+    };
+    use awman::engine::{
+        agent::AgentImageFrontend,
+        agent_runtime::frontend::{AgentIo, AgentStatus},
+    };
+    for kind in [FrontendKind::Tui, FrontendKind::RELAYED_TUI] {
+        for runtime in [
+            RuntimeKind::Docker,
+            RuntimeKind::AppleContainers,
+            RuntimeKind::BuiltinExperimental,
+        ] {
+            for command in ["ready --refresh", "init", "project setup --audit"] {
+                let feeds = TabCommandFeeds::new();
+                let events = feeds.container.events.clone();
+                let (requests, _requests_rx) = std::sync::mpsc::channel();
+                let (_responses, responses_rx) = std::sync::mpsc::channel();
+                let (stdout, mut output) = tokio::sync::mpsc::unbounded_channel();
+                let (stdin_tx, stdin_rx) = tokio::sync::mpsc::unbounded_channel();
+                let input = stdin_tx.clone();
+                let (resize, resize_rx) = tokio::sync::mpsc::unbounded_channel();
+                let mut frontend = InstanceCommandFrontend::new(
+                    parsed_input::parse(command, CommandCatalogue::get()).unwrap(),
+                    DialogChannels::new(requests, responses_rx),
+                    AgentIo {
+                        stdout: stdout.clone(),
+                        stderr: stdout,
+                        stdin_tx,
+                        stdin_rx,
+                        resize: Some(resize_rx),
+                        initial_size: Some((103, 37)),
+                    },
+                    feeds,
+                )
+                .with_kind(kind);
+                let facts = LaunchFacts::agent(AgentName::new("claude").unwrap(), None)
+                    .on_runtime(Some(runtime))
+                    .via(LaunchMode::Stdio);
+                let mut agent = frontend.audit_frontend(facts.clone(), true);
+                let mut io = agent.take_io();
+                assert_eq!(
+                    io.initial_size,
+                    Some((103, 37)),
+                    "{kind:?} {runtime:?} {command}"
+                );
+                input.send(b"continue\r".to_vec()).unwrap();
+                assert_eq!(io.stdin_rx.try_recv().unwrap(), b"continue\r");
+                resize.send((120, 40)).unwrap();
+                assert_eq!(io.resize.as_mut().unwrap().try_recv().unwrap(), (120, 40));
+                io.stdout.send(b"audit output".to_vec()).unwrap();
+                assert_eq!(output.try_recv().unwrap(), b"audit output");
+                agent.report_status(AgentStatus::Running {
+                    container_name: "refresh".into(),
+                });
+                frontend.audit_finished(7);
+                let events = events.lock().unwrap();
+                assert!(events.iter().any(|e| matches!(e, ContainerSlotEvent::LaunchDescribed { launch } if launch.facts == facts)));
+                assert!(events.iter().any(|e| matches!(e, ContainerSlotEvent::SequentialRunning { container_name, .. } if container_name == "refresh")));
+                assert!(events.iter().any(|e| matches!(
+                    e,
+                    ContainerSlotEvent::SequentialExited { exit_code: 7, .. }
+                )));
+            }
+        }
+    }
+}
+
+#[test]
 fn complete_phase_plans_reach_the_overview_and_api_before_steps_start() {
     use awman::command::dispatch::{catalogue::CommandCatalogue, parsed_input};
     use awman::command::instance::frontend::{DialogChannels, InstanceCommandFrontend};

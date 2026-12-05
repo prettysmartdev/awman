@@ -62,33 +62,37 @@ impl SetupSource {
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ProjectValidationError {
-    #[error("project name is empty")]
+    #[error("project name is empty; enter a name for the project")]
     NameEmpty,
-    #[error("project name exceeds 64 characters")]
+    #[error("project name exceeds 64 characters; shorten it to 64 characters or fewer")]
     NameTooLong,
-    #[error("project name contains a control or formatting character")]
+    #[error("project name contains a control or formatting character; retype it without hidden characters or line breaks")]
     NameControlCharacter,
-    #[error("Default is a reserved project name")]
+    #[error("Default is a reserved project name; choose a different name")]
     NameReserved,
-    #[error("invalid project directory name: {0}")]
+    #[error("invalid project directory name: {0}; use 1–63 lowercase letters, digits or hyphens, starting with a letter or digit")]
     DirNameInvalid(String),
-    #[error("invalid repository slug: {0}")]
+    #[error("invalid repository slug: {0}; use 1–63 lowercase letters, digits, hyphens, dots or underscores, starting with a letter or digit; consecutive dots are not allowed")]
     SlugInvalid(String),
-    #[error("duplicate repository slug: {0}")]
+    #[error(
+        "duplicate repository slug: {0}; give each repository a different slug (ignoring case)"
+    )]
     SlugDuplicate(String),
-    #[error("duplicate binding ID: {0}")]
+    #[error("duplicate binding ID: {0}; remove the duplicate repository entry and add it again if needed")]
     BindingIdDuplicate(RepoBindingId),
-    #[error("project requires at least one binding")]
+    #[error(
+        "project requires at least one repository or working directory; add one before saving"
+    )]
     NoBindings,
-    #[error("primary binding {0} is not in the project")]
+    #[error("primary binding {0} is not in the project; choose one of the remaining repositories as primary")]
     PrimaryNotInProject(RepoBindingId),
-    #[error("root must be an absolute normalized path: {0}")]
+    #[error("root must be an absolute normalized path: {0}; enter the full directory path without . or .. components")]
     RootNotAbsolute(PathBuf),
-    #[error("repository roots overlap: {a}, {b}")]
+    #[error("repository roots overlap: {a}, {b}; keep one binding or choose separate directories that are not inside each other")]
     RootOverlap { a: String, b: String },
-    #[error("invalid remote URL: {0}")]
+    #[error("invalid remote URL: {0}; check the repository URL, or clone it locally and bind the checkout directory")]
     RemoteUrlInvalid(String),
-    #[error("unsupported project schema version: {0}")]
+    #[error("unsupported project schema version: {0}; use an awman version that supports this project, or restore a compatible config.json backup")]
     UnsupportedSchema(u32),
 }
 impl ProjectValidationError {

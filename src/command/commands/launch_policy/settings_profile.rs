@@ -96,6 +96,55 @@ impl Drop for CleanupCompletion {
         }
     }
 }
+/// Owns an entered profile until a launch hands it off. A launch that fails
+/// after entering (credentials, option resolution, build) drops the guard,
+/// which leaves the profile as interrupted, so a retry or restart never finds
+/// it still claimed by a launch that never started.
+pub struct ProfileGuard {
+    profile: Option<ProfileSession>,
+    runtime: Arc<dyn AgentRuntimeEngine>,
+}
+
+impl ProfileGuard {
+    pub fn new(profile: Option<ProfileSession>, runtime: Arc<dyn AgentRuntimeEngine>) -> Self {
+        Self { profile, runtime }
+    }
+    pub fn get(&self) -> Option<&ProfileSession> {
+        self.profile.as_ref()
+    }
+    pub fn get_mut(&mut self) -> Option<&mut ProfileSession> {
+        self.profile.as_mut()
+    }
+    /// Hand the profile to the started execution that will leave it.
+    pub fn take(&mut self) -> Option<ProfileSession> {
+        self.profile.take()
+    }
+}
+
+impl Drop for ProfileGuard {
+    fn drop(&mut self) {
+        let Some(profile) = self.profile.take() else {
+            return;
+        };
+        let runtime = self.runtime.clone();
+        let leave = async move {
+            if let Err(error) = profile
+                .leave(runtime, crate::data::fs::agent_profiles::TurnStateAtExit::Interrupted)
+                .await
+            {
+                tracing::warn!(%error, "profile of a failed launch remains closing");
+            }
+        };
+        match tokio::runtime::Handle::try_current() {
+            Ok(handle) => drop(handle.spawn(leave)),
+            Err(_) => tracing::warn!(
+                "profile of a failed launch could not be left outside a runtime; \
+                 the next launch reconciles it"
+            ),
+        }
+    }
+}
+
 pub struct ProfileSession {
     completion: std::sync::Mutex<Option<CleanupCompletion>>,
     lease: ProfileLease,

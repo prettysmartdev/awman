@@ -226,7 +226,113 @@ impl AppleBackend {
     }
 }
 
+/// Rows of `container list --all --format json` (an array, or one object per
+/// line), after the same validation the stop/clean paths apply.
+fn apple_listing_rows(stdout: &str) -> Result<Vec<serde_json::Value>, EngineError> {
+    validate_apple_listing(stdout)?;
+    Ok(serde_json::from_str::<Vec<serde_json::Value>>(stdout).unwrap_or_else(|_| {
+        stdout
+            .lines()
+            .filter_map(|line| serde_json::from_str(line).ok())
+            .collect()
+    }))
+}
+
+/// Whether any listed container (running or stopped) carries `awman.project`.
+fn apple_listing_has_project(rows: &[serde_json::Value], project: &str) -> bool {
+    rows.iter().any(|row| {
+        row.pointer("/configuration/labels/awman.project")
+            .and_then(serde_json::Value::as_str)
+            == Some(project)
+    })
+}
+
+/// The `appRoot` row of `container system status`: one store per user,
+/// distinct for another install or app root.
+fn apple_app_root(status: &str) -> Option<String> {
+    status.lines().find_map(|line| {
+        let (field, value) = line.trim().split_once(char::is_whitespace)?;
+        (field == "appRoot")
+            .then(|| value.trim().to_owned())
+            .filter(|value| !value.is_empty())
+    })
+}
+
 impl ContainerBackend for AppleBackend {
+    fn project_resources_present(
+        &self,
+        project_id: crate::data::project::ProjectId,
+    ) -> Result<bool, EngineError> {
+        let output = crate::engine::host_cli::checked_output(
+            self.cli()
+                .command()
+                .args(["list", "--all", "--format", "json"]),
+            "container",
+        )?;
+        if !output.status.success() {
+            return Err(EngineError::Container(
+                "project runtime inspection failed".into(),
+            ));
+        }
+        let rows = apple_listing_rows(&String::from_utf8_lossy(&output.stdout))?;
+        Ok(apple_listing_has_project(&rows, &project_id.to_string()))
+    }
+    /// The container store's app root: crash recovery accepts runtime
+    /// absence only from the same store that recorded the launch.
+    fn project_runtime_endpoint(&self) -> Result<String, EngineError> {
+        let output = crate::engine::host_cli::checked_output(
+            self.cli().command().args(["system", "status"]),
+            "container",
+        )?;
+        if !output.status.success() {
+            return Err(EngineError::Container(
+                "container system status failed".into(),
+            ));
+        }
+        apple_app_root(&String::from_utf8_lossy(&output.stdout))
+            .map(|root| format!("apple:{root}"))
+            .ok_or_else(|| EngineError::Container("container system status has no appRoot".into()))
+    }
+    fn take_notices(&self) -> Vec<String> {
+        Vec::new()
+    }
+    /// Apple container IDs are names: there is no atomic identity boundary
+    /// between checking the owner label and removing, so removal by observed
+    /// generation is refused rather than performed by name.
+    fn remove_agent_checked(
+        &self,
+        _handle: &AgentHandle,
+        _execution: &str,
+    ) -> Result<(), EngineError> {
+        Err(EngineError::NotImplemented(
+            "identity-checked agent removal",
+        ))
+    }
+    /// A build backend records no content identity for its images.
+    fn image_identity(&self, _tag: &str) -> Result<Option<crate::data::oci_identity::ImageIdentity>, EngineError> {
+        Ok(None)
+    }
+    fn image_matches_source(&self, _request: &ImageImportRequest) -> Result<bool, EngineError> {
+        Ok(false)
+    }
+    fn import_image_cancellable(
+        &self,
+        request: &ImageImportRequest,
+        sink: &mut dyn UserMessageSink,
+        cancel: &crate::engine::oci::CancelToken,
+    ) -> Result<ImportedImage, EngineError> {
+        cancel.check()?;
+        self.import_image(request, sink)
+    }
+    fn import_image_cancellable_in(
+        &self,
+        request: &ImageImportRequest,
+        _env: &crate::data::config::env::EnvSnapshot,
+        sink: &mut dyn UserMessageSink,
+        cancel: &crate::engine::oci::CancelToken,
+    ) -> Result<ImportedImage, EngineError> {
+        self.import_image_cancellable(request, sink, cancel)
+    }
     fn inspect_image(
         &self,
         tag: &str,
@@ -837,5 +943,25 @@ mod missing_timestamp_tests {
             super::extract_apple_started_at(&row),
             super::extract_apple_started_at(&row)
         );
+    }
+}
+
+#[cfg(test)]
+mod project_inspection_tests {
+    #[test]
+    fn project_presence_and_store_identity_come_from_the_listing_and_status() {
+        let rows = super::apple_listing_rows(
+            r#"[{"configuration":{"labels":{"awman.project":"p1"}}},{"configuration":{}}]"#,
+        )
+        .unwrap();
+        assert!(super::apple_listing_has_project(&rows, "p1"));
+        assert!(!super::apple_listing_has_project(&rows, "p2"));
+        let status = "FIELD   VALUE\nstatus  running\nappRoot /Users/u/Library/Application Support/com.apple.container/\n";
+        assert_eq!(
+            super::apple_app_root(status).as_deref(),
+            Some("/Users/u/Library/Application Support/com.apple.container/")
+        );
+        assert_eq!(super::apple_app_root("status running\n"), None);
+        assert!(super::apple_listing_rows("not json").is_err());
     }
 }

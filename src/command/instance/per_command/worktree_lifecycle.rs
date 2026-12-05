@@ -26,6 +26,7 @@ fn format_file_list(files: &[String]) -> String {
 impl WorktreeLifecycleFrontend for InstanceCommandFrontend {
     fn ask_pre_worktree_uncommitted_files(
         &mut self,
+        repository: &std::path::Path,
         files: &[String],
         suggested_message: &str,
     ) -> Result<PreWorktreeDecision, CommandError> {
@@ -33,7 +34,7 @@ impl WorktreeLifecycleFrontend for InstanceCommandFrontend {
             return Ok(defaults.pre_worktree_uncommitted_files(suggested_message));
         }
         let file_list = format_file_list(files);
-        let body = format!("{} uncommitted file(s):\n\n{}", files.len(), file_list);
+        let body = format!("Repository: {}\n\n{} uncommitted file(s):\n\n{}\n\nCommit first includes these changes in a new worktree. Use last commit leaves them in this checkout.", repository.display(), files.len(), file_list);
         let response = self.ask_dialog(DialogRequest::Custom {
             title: "Uncommitted files".into(),
             body,
@@ -54,9 +55,10 @@ impl WorktreeLifecycleFrontend for InstanceCommandFrontend {
                     DialogResponse::Text(msg) if !msg.is_empty() => {
                         PreWorktreeDecision::Commit { message: msg }
                     }
-                    _ => PreWorktreeDecision::Commit {
+                    DialogResponse::Text(_) => PreWorktreeDecision::Commit {
                         message: suggested_message.to_string(),
                     },
+                    _ => PreWorktreeDecision::Abort,
                 }
             }
             DialogResponse::Char('u') => PreWorktreeDecision::UseLastCommit,

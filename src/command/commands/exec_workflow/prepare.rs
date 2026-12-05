@@ -332,14 +332,13 @@ pub(crate) async fn execute_prepared_with_outputs(
     profile_owner: bool,
     publication_owner: bool,
 ) -> Result<ExecWorkflowOutcome, CommandError> {
-    if !profile_owner
-        && (settings_profile.is_some()
-            || prepared
-                .workflow
-                .steps
-                .iter()
-                .any(|s| s.settings_profile.is_some()))
-    {
+    let uses_profiles = settings_profile.is_some()
+        || prepared
+            .workflow
+            .steps
+            .iter()
+            .any(|s| s.settings_profile.is_some());
+    if !profile_owner && uses_profiles {
         return Err(CommandError::ProfileOwnerRequired);
     }
     if engines.agent_engine.is_lease_workspace() {
@@ -697,6 +696,13 @@ pub(crate) async fn execute_prepared_with_outputs(
             project_plan: project_plan.clone(),
             project_contexts,
             launched: launched.clone(),
+            worktree_git_mount: worktree_git_mount.as_ref().map(|m| {
+                crate::engine::overlay::DirectorySpec {
+                    host: m.host_path.to_string_lossy().into_owned(),
+                    container: m.container_path.to_string_lossy().into_owned(),
+                    permission: m.permission,
+                }
+            }),
         };
         let publication_grants = match &project_plan {
             Some(plan) => super::publication::prepare_requests(
@@ -826,6 +832,16 @@ pub(crate) async fn execute_prepared_with_outputs(
                 project_plan: project_plan.as_ref().map(|plan| plan.to_persisted()),
             },
         )?;
+
+        // Recover profiles a crashed earlier run left claimed before any step
+        // enters one, exactly as chat and exec prompt do on entry.
+        if profile_owner && uses_profiles {
+            crate::command::commands::launch_policy::settings_profile::reconcile_repository(
+                &session,
+                engines.runtime.clone(),
+            )
+            .await?;
+        }
 
         // === SETUP PHASE ===
         //

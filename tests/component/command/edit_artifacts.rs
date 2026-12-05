@@ -31,6 +31,7 @@ struct Messages(
     Arc<Mutex<Vec<String>>>,
     Option<MountScopeDecision>,
     Arc<Mutex<usize>>,
+    Arc<Mutex<Vec<bool>>>,
 );
 struct Front(Messages);
 impl UserMessageSink for Front {
@@ -74,6 +75,12 @@ impl HasAgentFrontend for Front {
 impl AgentTrustFrontend for Front {}
 impl AgentLaunchFrontend for Front {
     fn set_pty_active(&mut self, _: bool) {}
+    /// The frontend decides piped versus PTY I/O; record that the launch
+    /// took its session I/O.
+    fn begin_agent_session(&mut self) -> Box<dyn AgentFrontend> {
+        self.0 .3.lock().unwrap().push(true);
+        Box::new(Piped)
+    }
 }
 impl EditCommandFrontend for Front {}
 impl awman::command::work_item::spec_service::NewSpecFrontend for Front {}
@@ -312,9 +319,14 @@ async fn creation_authors_scoped_files_with_supplied_brief_and_yolo() {
             }
             .join(relative);
             let command = NewCommand::new(sub, w.engines.clone(), w.session.clone());
-            let task =
-                tokio::spawn(command.run_with_frontend(Box::new(Front(Messages::default()))));
+            let messages = Messages::default();
+            let task = tokio::spawn(command.run_with_frontend(Box::new(Front(messages.clone()))));
             held(&w.docker, 0).await;
+            assert_eq!(
+                *messages.3.lock().unwrap(),
+                [true],
+                "authoring takes its session I/O exactly once"
+            );
             let run = w
                 .docker
                 .calls()
@@ -322,6 +334,10 @@ async fn creation_authors_scoped_files_with_supplied_brief_and_yolo() {
                 .find(|c| c.argv.first().is_some_and(|a| a == "run"))
                 .unwrap();
             let argv = run.argv.join(" ");
+            assert!(
+                !run.argv.iter().any(|a| a == "-t" || a == "-it"),
+                "headless authoring runs without a TTY: {argv}"
+            );
             let prompt = String::from_utf8(run.stdin).unwrap();
             assert!(prompt.contains("Keep the literal {path}"), "{prompt}");
             assert!(argv.contains("--dangerously-skip-permissions"), "{argv}");
@@ -844,7 +860,12 @@ fn nested_cwd_asks_for_mount_scope_and_never_widens_a_narrower_choice() {
         // Both an in-place repository edit and a staged global edit mount the
         // repository, so both need consent.
         for global in [false, true] {
-            let messages = Messages(Default::default(), Some(decision), Default::default());
+            let messages = Messages(
+                Default::default(),
+                Some(decision),
+                Default::default(),
+                Default::default(),
+            );
             let result = rt.block_on(
                 command(&w, "workflow", "release", false, Some("change it"), global)
                     .run_with_frontend(Box::new(Front(messages.clone()))),

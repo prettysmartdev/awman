@@ -27,12 +27,14 @@ use crate::engine::overlay::{ContextOverlay, DirectorySpec, OverlayEngine, Overl
 use crate::engine::sandbox::options::SandboxOption;
 use crate::engine::worker::lease_workspace::{read_only_unsupported, validate_workspace_mounts};
 
+pub(crate) mod audit;
 pub mod automation;
 pub mod custom;
 pub mod definition;
 pub mod download;
 pub mod first_party;
 pub mod frontend;
+pub mod host_settings;
 pub mod image_freshness;
 pub mod opencode_plan_guard;
 pub mod profile_state;
@@ -40,6 +42,7 @@ pub mod registry;
 pub mod sbx_contract;
 mod seeded_prompt;
 pub mod session_seed;
+mod workspace_trust;
 
 pub use definition::*;
 pub use frontend::AgentImageFrontend;
@@ -1768,15 +1771,15 @@ impl AgentEngine {
             // One-way private copy of host state (opencode-v2's config). Never
             // copied back; the host files are never written.
             if let Some(seed) = &storage.seed_from_home {
-                session_seed::seed_with_data_home(
+                host_settings::seed(
+                    &def,
                     session.env().home_dir().as_deref(),
                     crate::data::fs::data_paths::data_home(session.env())
                         .ok()
                         .as_deref(),
                     seed,
                     dir.path(),
-                    session_seed::SEED_MAX_ENTRIES,
-                    session_seed::SEED_MAX_BYTES,
+                    session.project_membership().is_some(),
                 )?;
             }
             private_dirs.push((storage.home_relative_path.clone(), dir.path().to_path_buf()));
@@ -1795,7 +1798,6 @@ impl AgentEngine {
         // Native plan prerequisites (WI 0070): verify the configuration the
         // plan selection relies on, then stage any private settings patch.
         // Both run before any container exists and never touch host files.
-        prepare_native_plan(session, &def, run, env_pass, &private_dirs)?;
         if let Some(view) = &view {
             crate::engine::container::options::validate_project_sources(
                 view.plan(),
@@ -1828,11 +1830,22 @@ impl AgentEngine {
                     .map(|repo| repo.host_path.as_path()),
                 cwd.as_deref(),
             );
-            dirs.check_repository_discovery(
-                &directories,
-                def.repo_skill_discovery.as_deref(),
-                Path::new(native),
-            )?;
+            match def.repo_skill_discovery.as_deref() {
+                Some(discovery) => {
+                    for source in
+                        dirs.repository_masks(&directories, discovery, Path::new(native))?
+                    {
+                        options.push(ContainerOption::ProjectSkillMask(
+                            crate::engine::container::options::ProjectSkillMask::prepare(
+                                view,
+                                &source,
+                                &session.env().temp_dir(),
+                            )?,
+                        ));
+                    }
+                }
+                None => dirs.check_repository_discovery(&directories, None, Path::new(native))?,
+            }
         }
         let request = OverlayRequest {
             directories: run.directory_overlays.clone(),
@@ -1856,6 +1869,68 @@ impl AgentEngine {
             &run.command_mounts,
             run.profile_state.as_ref(),
         )?;
+        let settings_guards = self.overlay_engine.take_settings_mount_guards(&overlays)?;
+        if matches!(def.settings_mount, definition::SettingsMount::Claude) {
+            options.push(ContainerOption::EnvLiteral(
+                crate::engine::container::options::EnvLiteral {
+                    key: "CLAUDE_CONFIG_DIR".into(),
+                    value: Path::new(container_home.as_deref().unwrap_or("/root"))
+                        .join(".claude")
+                        .display()
+                        .to_string(),
+                },
+            ));
+        }
+        if let Some(trust) = def
+            .host_settings
+            .as_ref()
+            .and_then(|spec| spec.trust.as_ref())
+        {
+            let paths = match &view {
+                Some(view) => std::iter::once(view.cwd().to_path_buf())
+                    .chain(view.additional_dirs().into_iter().map(|(path, _)| path))
+                    .collect(),
+                None => vec![Path::new("/workspace").to_path_buf()],
+            };
+            let roots = settings_guards
+                .iter()
+                .map(|guard| guard.host_path().to_path_buf())
+                .chain(private_dirs.iter().map(|(_, root)| root.clone()))
+                .chain(
+                    run.profile_state
+                        .iter()
+                        .map(|profile| profile.run_dir.clone()),
+                )
+                .collect::<Vec<_>>();
+            workspace_trust::stage(
+                trust,
+                Path::new(container_home.as_deref().unwrap_or("/root")),
+                &paths,
+                &overlays,
+                &roots,
+            )?;
+        }
+
+        // OpenCode 1 now receives a private settings copy too. Validate the
+        // exact delivered bytes. Never trust a user mount as that copy.
+        let global_guest =
+            Path::new(container_home.as_deref().unwrap_or("/root")).join(OPENCODE_GLOBAL_CONFIG);
+        for mount in &overlays {
+            if settings_guards
+                .iter()
+                .any(|guard| mount.host_path.starts_with(guard.host_path()))
+            {
+                if let Ok(relative) = mount.container_path.strip_prefix(&global_guest) {
+                    let mut root = mount.host_path.clone();
+                    for _ in relative.components() {
+                        root.pop();
+                    }
+                    private_dirs.push((OPENCODE_GLOBAL_CONFIG.into(), root));
+                    break;
+                }
+            }
+        }
+        prepare_native_plan(session, &def, run, env_pass, &private_dirs)?;
         // Take each skill carrier now: if this build fails before a launch
         // owns it, dropping it here removes the staged copy.
         let mut skill_guards = std::collections::HashMap::new();
@@ -1867,20 +1942,59 @@ impl AgentEngine {
                 skill_guards.insert(spec.host_path.clone(), guard);
             }
         }
+        for skill in overlays
+            .iter()
+            .filter(|m| skill_guards.contains_key(&m.host_path))
+        {
+            for parent in &overlays {
+                let private = settings_guards
+                    .iter()
+                    .any(|g| parent.host_path.starts_with(g.host_path()))
+                    || run
+                        .profile_state
+                        .as_ref()
+                        .is_some_and(|p| parent.host_path.starts_with(&p.run_dir));
+                if private
+                    && skill.container_path != parent.container_path
+                    && skill.container_path.starts_with(&parent.container_path)
+                {
+                    options.push(ContainerOption::SettingsSkillMount(
+                        crate::engine::container::options::SettingsSkillMount::new(
+                            parent.clone(),
+                            skill.clone(),
+                        ),
+                    ));
+                }
+            }
+        }
         if let Some(profile) = &run.profile_state {
             if let Some(spec) = &def.profile_state {
                 let home = Path::new(container_home.as_deref().unwrap_or("/root"));
                 for mount in &overlays {
+                    if skill_guards.contains_key(&mount.host_path)
+                        && session.project_membership().is_some()
+                        && def
+                            .skills_mount
+                            .as_ref()
+                            .is_some_and(|native| mount.container_path == home.join(native))
+                    {
+                        continue;
+                    }
                     for root in &spec.roots {
                         let guest = home.join(&root.home_relative);
                         if mount.container_path.starts_with(&guest)
                             || guest.starts_with(&mount.container_path)
                         {
-                            let expected = profile.run_dir.join(&root.home_relative);
-                            if mount.container_path != guest
-                                || comparable_host_path(&mount.host_path)
-                                    != comparable_host_path(&expected)
-                            {
+                            let relative = mount.container_path.strip_prefix(&guest).ok();
+                            let valid = relative.is_some_and(|relative| {
+                                let mut expected = profile.run_dir.join(&root.home_relative);
+                                if !relative.as_os_str().is_empty() {
+                                    expected.push(relative);
+                                }
+                                comparable_host_path(&mount.host_path)
+                                    == comparable_host_path(&expected)
+                            });
+                            if !valid {
                                 return Err(EngineError::Config("an overlay replaces private profile settings or history; remove the conflicting overlay".into()));
                             }
                         }
@@ -1889,6 +2003,9 @@ impl AgentEngine {
             }
         }
         let sanctioned_mounts = overlays.clone();
+        for guard in settings_guards {
+            options.push(ContainerOption::RetainMountGuard(guard));
+        }
         for spec in overlays {
             if let Some(guard) = skill_guards.remove(&spec.host_path) {
                 options.push(ContainerOption::RetainMountGuard(guard));
@@ -1994,15 +2111,6 @@ impl AgentEngine {
             }
         }
 
-        if let Some(view) = &view {
-            if matches!(def.settings_mount, definition::SettingsMount::Claude) {
-                trust_project_claude_paths(
-                    view,
-                    container_home.as_deref().unwrap_or("/root"),
-                    &mut options,
-                )?;
-            }
-        }
         if let Some(body) = session.inline_work_item() {
             options.push(ContainerOption::Overlay(
                 crate::engine::container::options::OverlaySpec {
@@ -2041,6 +2149,26 @@ impl AgentEngine {
             &options,
         )?;
         Ok(options)
+    }
+
+    /// Resolve credentials at launch time using the runtime's delivery mode.
+    /// Prompted sessions and setup audits both use this before option building.
+    pub fn resolve_launch_credentials(
+        &self,
+        auth: &crate::engine::auth::AuthEngine,
+        session: &Session,
+        agent: &AgentName,
+    ) -> Result<AgentCredentials, EngineError> {
+        let credentials = auth.resolve_agent_auth(session, agent)?;
+        // Agent kits retain their env-only delivery; staged files are only
+        // supported by container-class runtimes.
+        if self.runtime.capabilities().kit_declarative
+            && matches!(credentials.delivery, CredentialDelivery::File(_))
+        {
+            auth.agent_env_credentials(agent)
+        } else {
+            Ok(credentials)
+        }
     }
 
     /// Cross-paradigm option builder. Maps a single `AgentRunOptions` (the same
@@ -3620,67 +3748,3 @@ mod native_plan_option_tests {
 }
 
 pub mod credential_routes;
-
-/// Stage trust for exactly the paths in this container; never edit the host's Claude config.
-fn trust_project_claude_paths(
-    view: &crate::data::project::ProjectLaunchView,
-    home: &str,
-    options: &mut Vec<ContainerOption>,
-) -> Result<(), EngineError> {
-    let guest = Path::new(home).join(".claude.json");
-    let index = options
-        .iter()
-        .position(|o| matches!(o, ContainerOption::Overlay(s) if s.container_path == guest));
-    let mut config = if let Some(i) = index {
-        let ContainerOption::Overlay(spec) = &options[i] else {
-            unreachable!()
-        };
-        let bytes =
-            std::fs::read(&spec.host_path).map_err(|e| EngineError::io(&spec.host_path, e))?;
-        serde_json::from_slice::<serde_json::Value>(&bytes)
-            .map_err(|e| EngineError::Config(format!("private Claude config: {e}")))?
-    } else {
-        serde_json::json!({})
-    };
-    let mut projects = serde_json::Map::new();
-    for path in std::iter::once(view.cwd().to_path_buf())
-        .chain(view.additional_dirs().into_iter().map(|(p, _)| p))
-    {
-        projects.insert(
-            path.display().to_string(),
-            serde_json::json!({"hasTrustDialogAccepted":true}),
-        );
-    }
-    if !config.is_object() {
-        return Err(EngineError::Config(
-            "private Claude config must be a JSON object".into(),
-        ));
-    }
-    config["projects"] = serde_json::Value::Object(projects);
-    let mut file = tempfile::Builder::new()
-        .prefix("awman-project-claude-")
-        .tempfile()
-        .map_err(|e| EngineError::Other(e.to_string()))?;
-    use std::io::Write as _;
-    file.write_all(
-        serde_json::to_string(&config)
-            .map_err(|e| EngineError::Config(e.to_string()))?
-            .as_bytes(),
-    )
-    .map_err(|e| EngineError::Other(e.to_string()))?;
-    if let Some(i) = index {
-        options.remove(i);
-    }
-    let host_path = file.path().to_path_buf();
-    options.push(ContainerOption::Overlay(
-        crate::engine::container::options::OverlaySpec {
-            host_path,
-            container_path: guest,
-            permission: crate::engine::container::options::OverlayPermission::ReadWrite,
-        },
-    ));
-    options.push(ContainerOption::RetainMountGuard(
-        crate::engine::container::options::MountGuard::new(file),
-    ));
-    Ok(())
-}

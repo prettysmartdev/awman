@@ -332,41 +332,41 @@ fn dispatch_accepts_equal_effective_values_and_session_options_but_refuses_proce
     s.finish();
 }
 
+/// Process-scoped keys are global-only, so a repository can never make the
+/// same command launch from a one-shot CLI and be refused by the TUI or
+/// daemon (design.md "Process-scoped and session-scoped settings").
 #[test]
-fn repository_state_directory_conflict_keeps_its_typed_error_and_can_be_overridden_to_match() {
-    let s = support::sandbox("daemon::process_config::repository_state_directory_conflict_keeps_its_typed_error_and_can_be_overridden_to_match");
+fn repository_config_cannot_set_process_scoped_keys() {
+    let s = support::sandbox("daemon::process_config::repository_config_cannot_set_process_scoped_keys");
     write_config(&s, "builtin");
-    let repo = awman_test_support::fixtures::RepoBuilder::new(&s, "repository")
-        .file(
-            ".awman/config.json",
-            serde_json::to_string(&json!({
-                "runtime":{"builtin":{"stateDir":s.root().join("repo-state")}}
-            }))
-            .unwrap(),
+    for (name, value, key) in [
+        (
+            "state",
+            json!({"runtime":{"builtin":{"stateDir":s.root().join("repo-state")}}}),
+            "runtime.builtin.stateDir",
+        ),
+        (
+            "refresh",
+            json!({"agents":{"auth":{"refresh":{"tick":"5s"}}}}),
+            "agents.auth.refresh.tick",
+        ),
+    ] {
+        let repo = awman_test_support::fixtures::RepoBuilder::new(&s, name)
+            .file(".awman/config.json", serde_json::to_string(&value).unwrap())
+            .init();
+        let err = Session::open_at_git_root(
+            repo.path().to_path_buf(),
+            repo.path().to_path_buf(),
+            SessionOpenOptions {
+                env: Some(support::env_snapshot(&s)),
+                ..Default::default()
+            },
         )
-        .init();
-    let env = support::env_snapshot(&s);
-    let config = Engines::resolve_process_config(env.clone(), Default::default()).unwrap();
-    let engines = fake_engines(&config).unwrap();
-    let session = Session::open_at_git_root(
-        repo.path().to_path_buf(),
-        repo.path().to_path_buf(),
-        SessionOpenOptions {
-            env: Some(env),
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    let err = built_command(&session, &engines, &[]).err().unwrap();
-    assert!(matches!(
-        err,
-        CommandError::Engine(EngineError::BuiltinStateDirMismatch { .. })
-    ));
-    let matching = format!(
-        "runtime.builtin.stateDir={}",
-        config.builtin_state_dir().unwrap().display()
-    );
-    assert!(built_command(&session, &engines, &[matching]).is_ok());
+        .err()
+        .expect("a repository process-scoped key is refused")
+        .to_string();
+        assert!(err.contains(key) && err.contains("global config"), "{err}");
+    }
     s.finish();
 }
 

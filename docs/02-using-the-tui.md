@@ -738,6 +738,13 @@ overview without selecting that project. Choose **Project details**,
 Changes in these sections stay in one draft; awman writes nothing until you
 review and save the whole draft.
 
+**Project details** shows a list of fields and bound repositories, with **PRIMARY**
+and **NEW** badges. The adjacent panel explains the selected item and shows its full
+location; on narrower terminals it appears below the list. Press **Enter** to edit
+a field or open repository actions in that panel. **PgUp/PgDn** move five entries,
+and **Home/End** jump to the first or last entry. Changes are marked as unsaved
+until you return to **Review and save**.
+
 | Section | Keys |
 |---|---|
 | Project details | **Enter** edits the name, adds a repository, toggles setup source, or opens repository settings. In repository settings, choose an action with **Up/Down** and **Enter**: make primary, change mount scope, or remove from the project. **m** changes mount scope; **p** makes primary; **r** or **Delete** removes a repository. **Esc** returns to overview. |
@@ -746,6 +753,12 @@ review and save the whole draft.
 | Approval review | A project needing approval shows changes since approval, or explains that previous binding details are unavailable and lists all current repositories. Press **a** to approve. |
 | Unsaved changes | **Esc** from the overview asks what to do. **d** discards and closes; **Esc**, **k**, or **Enter** keeps editing. |
 | Delete confirmation | **Ctrl-D** opens a confirmation naming the project folder that will be removed and noting that repositories remain. **Cancel** is selected by default; use **Left/Right** or **Tab**, then **Enter**, or press **y** to delete. **Esc** or **n** cancels. |
+
+You can edit a draft while a chat or workflow has the project setup mounted for
+writing. Saving waits until that session finishes; use **v** in **Review and save**
+to check again. An idle tab does not prevent recovery of a stale setup marker.
+Builtin checks its sandbox catalog for previous project VMs. If cleanup cannot be
+verified, the review shows the recovery reason rather than assuming a chat is active.
 
 On a stale revision or validation problem, the editor keeps the entire draft,
 shows the issues, and refreshes the displayed baseline, including when another

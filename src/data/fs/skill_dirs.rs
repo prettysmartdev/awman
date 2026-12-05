@@ -199,6 +199,58 @@ impl SkillDirs {
         Ok(())
     }
 
+    /// Existing native directories that a known adapter can hide with private,
+    /// read-only mounts. Never follow links while deriving mount destinations.
+    pub fn repository_masks(
+        &self,
+        directories: &[PathBuf],
+        discovery: &[String],
+        native_home: &Path,
+    ) -> Result<Vec<PathBuf>, DataError> {
+        let mut paths: Vec<&Path> = discovery.iter().map(Path::new).collect();
+        if !paths.contains(&native_home) {
+            paths.push(native_home);
+        }
+        let mut masks = Vec::new();
+        for root in directories {
+            for relative in &paths {
+                if relative.as_os_str().is_empty()
+                    || !relative
+                        .components()
+                        .all(|c| matches!(c, std::path::Component::Normal(_)))
+                {
+                    return Err(DataError::InvalidPath {
+                        path: relative.to_path_buf(),
+                        reason: "skill_delivery_unsupported: invalid native skills path".into(),
+                    });
+                }
+                let mut cursor = root.clone();
+                let mut exists = true;
+                for component in relative.components() {
+                    cursor.push(component);
+                    match std::fs::symlink_metadata(&cursor) {
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                            exists = false;
+                            break;
+                        }
+                        Err(e) => return Err(DataError::io(&cursor, e)),
+                        Ok(meta) if !meta.is_dir() || meta.file_type().is_symlink() => {
+                            return Err(DataError::InvalidPath {
+                                path: cursor,
+                                reason: "skill_delivery_unsupported: native skill paths must be real directories".into(),
+                            });
+                        }
+                        Ok(_) => {}
+                    }
+                }
+                if exists && !masks.contains(&cursor) {
+                    masks.push(cursor);
+                }
+            }
+        }
+        Ok(masks)
+    }
+
     /// Create the global skills directory on disk, if missing.
     pub fn ensure_global(&self) -> Result<PathBuf, DataError> {
         let dir = self.global_dir();
@@ -312,7 +364,6 @@ impl SkillDirs {
 
 mod resolved;
 pub(crate) use resolved::read_file as read_skill_file;
-pub(crate) use resolved::read_tree as snapshot_tree;
 pub use resolved::ResolvedSkills;
 
 #[cfg(test)]

@@ -234,14 +234,19 @@ impl ReadySummary {
 
     /// Whether a required step failed: a top-level step `awman ready` owns,
     /// a non-default agent image, a base-image build, or either stage of any
-    /// per-image result. Warnings and the audit are not failures. This is
+    /// per-image result, including a requested audit. Warnings are not failures. This is
     /// the broad reading the legacy `ready --json` `ready` field reports;
     /// the exit status and outcome line use [`Self::is_ready`].
     pub fn has_failures(&self) -> bool {
         let failed = |s: &StepStatus| matches!(s, StepStatus::Failed(_));
-        [&self.dockerfile, &self.local_agent, &self.image_rebuild]
-            .into_iter()
-            .any(failed)
+        [
+            &self.dockerfile,
+            &self.local_agent,
+            &self.image_rebuild,
+            &self.audit,
+        ]
+        .into_iter()
+        .any(failed)
             || self.agent_definition.as_ref().is_some_and(failed)
             || self.non_default_agent_images.iter().any(|(_, s)| failed(s))
             || self.has_image_failures()
@@ -274,6 +279,8 @@ impl ReadySummary {
     /// session setup.
     pub fn is_ready(&self) -> bool {
         !self.has_image_failures()
+            && !matches!(self.audit, StepStatus::Failed(_))
+            && !matches!(self.image_rebuild, StepStatus::Failed(_))
             && self
                 .agent_definition
                 .as_ref()
@@ -298,6 +305,11 @@ impl ReadySummary {
     pub fn not_ready_reason(&self) -> Option<String> {
         if self.is_ready() {
             return None;
+        }
+        for (label, status) in [("Audit", &self.audit), ("Rebuild", &self.image_rebuild)] {
+            if let StepStatus::Failed(reason) = status {
+                return Some(format!("{label}: {reason}"));
+            }
         }
         let mut stages: Vec<(String, &StepStatus)> = vec![
             ("Base image".into(), &self.base_image),
@@ -351,6 +363,11 @@ impl ReadySummary {
     /// generic retry line, and only a summary without per-image data falls
     /// back to the summary-wide [`ReadyImageAction`] verb.
     pub fn hint(&self) -> Option<String> {
+        if matches!(self.audit, StepStatus::Failed(_)) {
+            return Some(
+                "resolve the refresh agent error, then run \"awman ready --refresh\" again.".into(),
+            );
+        }
         if !self.is_ready() {
             let failed = self
                 .image_results

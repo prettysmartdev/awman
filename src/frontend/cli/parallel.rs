@@ -348,11 +348,12 @@ impl AgentAuthFrontend for CliParallelFrontend {
 impl WorktreeLifecycleFrontend for CliParallelFrontend {
     fn ask_pre_worktree_uncommitted_files(
         &mut self,
+        repository: &std::path::Path,
         files: &[String],
         suggested_message: &str,
     ) -> Result<PreWorktreeDecision, CommandError> {
         self.inner
-            .ask_pre_worktree_uncommitted_files(files, suggested_message)
+            .ask_pre_worktree_uncommitted_files(repository, files, suggested_message)
     }
 
     fn ask_existing_worktree(

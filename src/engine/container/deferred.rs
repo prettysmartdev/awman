@@ -127,8 +127,20 @@ impl ContainerBackend for DeferredBackend {
     fn inspect(&self, handle: &AgentHandle) -> Result<AgentDetail, EngineError> {
         self.get()?.inspect(handle)
     }
+    fn resource_label(&self, handle: &AgentHandle, key: &str) -> Result<Option<String>, EngineError> {
+        self.get()?.resource_label(handle, key)
+    }
     fn stop(&self, handle: &AgentHandle) -> Result<(), EngineError> {
         self.get()?.stop(handle)
+    }
+    fn remove_agent_checked(&self, handle: &AgentHandle, execution: &str) -> Result<(), EngineError> {
+        self.get()?.remove_agent_checked(handle, execution)
+    }
+    fn start_project_background(
+        &self,
+        options: ResolvedContainerOptions,
+    ) -> Result<String, EngineError> {
+        self.get()?.start_project_background(options)
     }
     fn remove_agent(&self, id: &str) -> Result<(), EngineError> {
         self.get()?.remove_agent(id)

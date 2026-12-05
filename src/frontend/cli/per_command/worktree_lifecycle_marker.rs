@@ -29,6 +29,7 @@ fn read_line_or_default(default_letter: char) -> char {
 impl WorktreeLifecycleFrontend for CliFrontend {
     fn ask_pre_worktree_uncommitted_files(
         &mut self,
+        repository: &std::path::Path,
         files: &[String],
         suggested_message: &str,
     ) -> Result<PreWorktreeDecision, CommandError> {
@@ -38,8 +39,9 @@ impl WorktreeLifecycleFrontend for CliFrontend {
                 .pre_worktree_uncommitted_files(suggested_message));
         }
         eprintln!(
-            "awman: {} uncommitted file(s) in working tree:",
-            files.len()
+            "awman: {} uncommitted file(s) in repository {}:",
+            files.len(),
+            repository.display()
         );
         for f in files.iter().take(10) {
             eprintln!("  {f}");

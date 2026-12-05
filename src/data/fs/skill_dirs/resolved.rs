@@ -38,7 +38,7 @@ impl ResolvedSkills {
 fn bad(path: &Path, reason: impl std::fmt::Display) -> DataError {
     DataError::InvalidPath {
         path: path.into(),
-        reason: format!("skill source refused: {reason}"),
+        reason: format!("source refused: {reason}"),
     }
 }
 fn normal(path: &Path) -> bool {
@@ -211,44 +211,63 @@ fn retain_skills(files: &mut BTreeMap<PathBuf, Vec<u8>>) {
     files.retain(|p, _| roots.iter().any(|r| p.starts_with(r)));
 }
 
+/// Read one file beneath a host-owned root (HOME, the skill library): a tree
+/// no container can write. The file must be a stable, singly linked regular
+/// file. Host agents rewrite their config continuously (often by atomic
+/// rename), so a read that observes a change is retried a few times before
+/// it is refused.
 #[cfg(unix)]
 pub(crate) fn read_file(root: &Path, relative: &str) -> Result<Vec<u8>, DataError> {
-    use crate::data::{context::ContextRelPath, fs::safe_tree::SafeTree};
-    let relative = ContextRelPath::parse(relative).map_err(|e| bad(root, e))?;
-    let mut opened = SafeTree::new(root)
-        .open(&relative)
-        .map_err(|e| bad(root, e))?;
-    use std::os::unix::fs::MetadataExt;
-    let before = opened.file.metadata().map_err(|e| bad(root, e))?;
-    if before.nlink() != 1 || before.len() > MAX_BYTES as u64 {
-        return Err(bad(root, "multiply linked input"));
-    }
+    use crate::data::context::ContextRelPath;
     use std::io::Read;
-    let mut bytes = Vec::new();
-    opened
-        .file
-        .by_ref()
-        .take(MAX_BYTES as u64 + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|e| bad(root, e))?;
-    let after = opened.file.metadata().map_err(|e| bad(root, e))?;
-    if bytes.len() as u64 != before.len()
-        || before.len() != after.len()
-        || before.mtime() != after.mtime()
-        || before.mtime_nsec() != after.mtime_nsec()
-        || before.ctime() != after.ctime()
-        || before.ctime_nsec() != after.ctime_nsec()
-        || after.nlink() != 1
-    {
-        return Err(bad(root, "input changed while reading"));
+    use std::os::unix::fs::MetadataExt;
+    let relative = ContextRelPath::parse(relative).map_err(|e| bad(root, e))?;
+    let path = root.join(relative.as_str());
+    let segments: Vec<&str> = relative.as_str().split('/').collect();
+    for _ in 0..crate::data::fs::safe_tree::HOST_READ_ATTEMPTS {
+        let mut file = crate::data::fs::safe_tree::platform::open_host_file(root, &segments)
+            .map_err(|e| bad(&path, e))?;
+        let before = file.metadata().map_err(|e| bad(&path, e))?;
+        if before.nlink() != 1 {
+            return Err(bad(&path, "multiply linked input"));
+        }
+        if before.len() > MAX_BYTES as u64 {
+            return Err(bad(&path, "input exceeds the snapshot byte limit"));
+        }
+        let mut bytes = Vec::new();
+        file.by_ref()
+            .take(MAX_BYTES as u64 + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|e| bad(&path, e))?;
+        let after = file.metadata().map_err(|e| bad(&path, e))?;
+        let stable = bytes.len() as u64 == before.len()
+            && before.len() == after.len()
+            && before.mtime() == after.mtime()
+            && before.mtime_nsec() == after.mtime_nsec()
+            && before.ctime() == after.ctime()
+            && before.ctime_nsec() == after.ctime_nsec()
+            && after.nlink() == 1;
+        if stable {
+            return Ok(bytes);
+        }
     }
-    Ok(bytes)
+    Err(bad(&path, "input kept changing while reading"))
 }
 
-#[cfg(unix)]
 pub(crate) fn read_tree(
     root: &Path,
     missing_ok: bool,
+) -> Result<BTreeMap<PathBuf, Vec<u8>>, DataError> {
+    read_tree_selected(root, missing_ok, &|_| true)
+}
+
+/// Apply selection before inspecting or opening an entry. Settings carriers
+/// use this to exclude runtime state and the separately delivered skills.
+#[cfg(unix)]
+pub(crate) fn read_tree_selected(
+    root: &Path,
+    missing_ok: bool,
+    include: &dyn Fn(&Path) -> bool,
 ) -> Result<BTreeMap<PathBuf, Vec<u8>>, DataError> {
     use nix::{
         fcntl::{openat, AtFlags, OFlag},
@@ -289,6 +308,9 @@ pub(crate) fn read_tree(
             }
             let name = std::ffi::OsStr::from_bytes(raw);
             let path = prefix.join(name);
+            if !include(&path) {
+                continue;
+            }
             let stat =
                 fstatat(&dir, name, AtFlags::AT_SYMLINK_NOFOLLOW).map_err(|e| bad(root, e))?;
             let kind = SFlag::from_bits_truncate(stat.st_mode) & SFlag::S_IFMT;
@@ -316,12 +338,17 @@ pub(crate) fn read_tree(
                 #[allow(clippy::unnecessary_cast)]
                 let same_identity =
                     before.ino() == stat.st_ino as u64 && before.dev() == stat.st_dev as u64;
-                if !before.is_file()
-                    || before.nlink() != 1
-                    || before.len() > bytes_left as u64
-                    || !same_identity
-                {
-                    return Err(bad(root, "unsafe or oversized input"));
+                if !before.is_file() || before.nlink() != 1 || !same_identity {
+                    return Err(bad(
+                        &root.join(&path),
+                        "input is not a stable, singly linked regular file",
+                    ));
+                }
+                if before.len() > bytes_left as u64 {
+                    return Err(bad(
+                        &root.join(&path),
+                        format!("input exceeds the remaining snapshot budget ({bytes_left} bytes)"),
+                    ));
                 }
                 let mut bytes = Vec::new();
                 file.by_ref()
@@ -338,7 +365,7 @@ pub(crate) fn read_tree(
                     || before.ctime_nsec() != after.ctime_nsec()
                     || after.nlink() != 1
                 {
-                    return Err(bad(root, "input changed while reading"));
+                    return Err(bad(&root.join(&path), "input changed while reading"));
                 }
                 bytes_left -= bytes.len();
                 files.insert(path, bytes);
@@ -350,9 +377,10 @@ pub(crate) fn read_tree(
     Ok(files)
 }
 #[cfg(not(unix))]
-pub(crate) fn read_tree(
+pub(crate) fn read_tree_selected(
     root: &Path,
     missing_ok: bool,
+    include: &dyn Fn(&Path) -> bool,
 ) -> Result<BTreeMap<PathBuf, Vec<u8>>, DataError> {
     // Default's portable reader retains its canonical-prefix checks. Named
     // projects remain capability-refused on Windows before skill delivery.
@@ -381,8 +409,11 @@ pub(crate) fn read_tree(
                 continue;
             }
             let path = entry.path();
-            check_portable_path(&path)?;
             let relative = prefix.join(entry.file_name());
+            if !include(&relative) {
+                continue;
+            }
+            check_portable_path(&path)?;
             let kind = entry.file_type().map_err(|e| DataError::io(&path, e))?;
             if kind.is_dir() {
                 pending.push((path, relative));

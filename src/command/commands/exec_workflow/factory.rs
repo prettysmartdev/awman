@@ -238,6 +238,9 @@ pub(crate) struct CommandLayerFactory {
     pub(crate) project_contexts: Option<crate::data::context::RepoContextIdentities>,
     /// Set once a container of this run owns the checkouts.
     pub(crate) launched: crate::command::project::worktree_guard::LaunchMarker,
+    /// A Default run's linked worktree points at its repository's common Git
+    /// directory; every agent step mounts it, as chat and phases do.
+    pub(crate) worktree_git_mount: Option<crate::engine::overlay::DirectorySpec>,
 }
 
 /// The plan and working directory one workflow agent launches with, mounting
@@ -515,6 +518,15 @@ impl CommandLayerFactory {
         if let Some(TypedOverlay::Directory(directory)) = &self.work_item_overlay {
             command_mounts.push(directory.clone());
         }
+        if let Some(mount) = &self.worktree_git_mount {
+            // Part of the workspace: a read-only step must not commit there.
+            let mut mount = mount.clone();
+            crate::command::commands::workspace_access::restrict_to_access(
+                &mut mount,
+                workspace_access,
+            );
+            command_mounts.push(mount);
+        }
         let outputs_dir = self
             .output_dir
             .as_ref()
@@ -594,32 +606,35 @@ impl CommandLayerFactory {
             agent_session: None,
         };
         let def = launch_engine.resolve_definition(session, &runtime.step_agent)?;
-        let mut profile = crate::command::commands::launch_policy::settings_profile::enter_sync(
-            session,
-            &runtime.step_agent,
-            &request,
-            &run_opts,
-            &def,
+        let mut profile = crate::command::commands::launch_policy::settings_profile::ProfileGuard::new(
+            crate::command::commands::launch_policy::settings_profile::enter_sync(
+                session,
+                &runtime.step_agent,
+                &request,
+                &run_opts,
+                &def,
+                self.engines.runtime.clone(),
+            )
+            .map_err(|e| EngineError::Other(e.to_string()))?,
             self.engines.runtime.clone(),
-        )
-        .map_err(|e| EngineError::Other(e.to_string()))?;
-        run_opts.profile_state = profile.as_ref().map(|p| p.run_state());
+        );
+        run_opts.profile_state = profile.get().map(|p| p.run_state());
         // Resolve keychain credentials so the agent can reach its backend.
         // Mirrors the same step in `chat` and `exec_prompt`. The centralized
         // builder folds them into the paradigm-appropriate option (container
         // env vars, or — under sbx — `sbx secret set` registration).
-        let resolved_credentials = self
-            .engines
-            .auth_engine
-            .resolve_agent_auth(session, &runtime.step_agent)
-            .unwrap_or_default();
+        let credentials = launch_engine.resolve_launch_credentials(
+            &self.engines.auth_engine,
+            session,
+            &runtime.step_agent,
+        )?;
         // A file-delivered credential is deliberately refreshed before the
         // container options are built when it is on the edge of expiry. The
         // refresh is bounded and advisory: a stale host credential must not
         // make an otherwise runnable workflow step fail to launch.
         if !self.engines.runtime.capabilities().kit_declarative
             && matches!(
-                resolved_credentials.delivery,
+                credentials.delivery,
                 crate::engine::auth::CredentialDelivery::File(_)
             )
         {
@@ -660,19 +675,6 @@ impl CommandLayerFactory {
                 }
             }
         }
-        let credentials = if self.engines.runtime.capabilities().kit_declarative
-            && matches!(
-                resolved_credentials.delivery,
-                crate::engine::auth::CredentialDelivery::File(_)
-            ) {
-            self.engines
-                .auth_engine
-                .agent_env_credentials(&runtime.step_agent)
-                .unwrap_or_default()
-        } else {
-            resolved_credentials
-        };
-
         let resolved = launch_engine.resolve_agent_options(
             session,
             &runtime.step_agent,
@@ -771,7 +773,7 @@ impl CommandLayerFactory {
             run_opts.launch_mode == crate::data::config::agents::LaunchMode::Acp,
         )
         .with_source(runtime.source.clone());
-        if let Some(profile) = profile.as_mut() {
+        if let Some(profile) = profile.get_mut() {
             let redaction = instance.output_redaction();
             redaction.absorb(&proxy.output_redaction());
             profile
@@ -783,7 +785,7 @@ impl CommandLayerFactory {
         }
         let execution = instance.run_with_frontend(Box::new(proxy))?;
         self.launched.mark();
-        if let Some(profile) = profile {
+        if let Some(profile) = profile.take() {
             self.profiles
                 .lock()
                 .unwrap()

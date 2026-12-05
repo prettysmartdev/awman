@@ -36,6 +36,9 @@ pub enum MountAuthoritySource {
     VerifiedWorktree,
     /// Exactly one selected project setup directory.
     ProjectSetup,
+    /// A directory inside another authority's root, chosen at the
+    /// mount-scope prompt ("current directory only").
+    ScopedDirectory,
 }
 
 impl MountAuthoritySource {
@@ -47,6 +50,7 @@ impl MountAuthoritySource {
             Self::RemoteClone => "remote_clone",
             Self::VerifiedWorktree => "verified_worktree",
             Self::ProjectSetup => "project_setup",
+            Self::ScopedDirectory => "scoped_directory",
         }
     }
 
@@ -211,6 +215,25 @@ impl MountAuthority {
             source: MountAuthoritySource::VerifiedWorktree,
             policy_granted: self.policy_granted,
         }
+    }
+
+    /// Narrow this authority to `dir`, a directory inside its root. The
+    /// narrowed launch may mount exactly `dir` and no Git directory: the
+    /// repository's metadata lies outside it. It never widens the source.
+    pub fn narrowed_to(&self, dir: &Path) -> Result<Self, MountAuthorityError> {
+        let dir = canonical(dir)?;
+        if !dir.starts_with(&self.root) {
+            return Err(MountAuthorityError::Outside {
+                path: dir,
+                root: self.root.clone(),
+            });
+        }
+        Ok(Self {
+            root: dir,
+            git_dirs: Vec::new(),
+            source: MountAuthoritySource::ScopedDirectory,
+            policy_granted: self.policy_granted,
+        })
     }
 
     pub fn root(&self) -> &Path {

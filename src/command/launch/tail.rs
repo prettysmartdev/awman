@@ -1,0 +1,217 @@
+//! Stage 5: the tail every launch ends in, whatever stage it failed at. It
+//! owns the resources preparation created and settles them in one order:
+//! prelaunch worktrees, native session identity, then the settings profile.
+//!
+//! The first error always wins. A later cleanup failure is reported as a
+//! warning and never replaces the error that ended the launch (a failed
+//! launch is never reported as `NativeSessionNotFound`).
+
+use crate::command::automation::controller::FinishedExecution;
+use crate::command::commands::launch_policy::settings_profile::ProfileSession;
+use crate::command::commands::session_worktree::{report_kept_session_worktree, SessionWorktree};
+use crate::command::dispatch::Engines;
+use crate::command::error::CommandError;
+use crate::command::project::worktree_guard::{LaunchMarker, PrelaunchWorktreeGuard};
+use crate::data::fs::agent_profiles::TurnStateAtExit;
+use crate::data::message::{MessageLevel, UserMessage};
+use crate::data::project::lease::ProjectUseLease;
+use crate::engine::agent_output::native_observation::NativeStream;
+
+use super::{SessionLaunch, SessionLaunchFrontend, SessionLaunchOutcome};
+
+pub(crate) struct LaunchTail {
+    prelaunch: Option<PrelaunchWorktreeGuard>,
+    worktree: Option<SessionWorktree>,
+    /// Held until the launch ends; dropping releases them.
+    _leases: Vec<ProjectUseLease>,
+    profile: Option<ProfileSession>,
+    pub native_stream: NativeStream,
+    /// A headless profile run observes the agent's native session output.
+    pub observe_native: bool,
+    pub automation_finished: Option<FinishedExecution>,
+}
+
+impl LaunchTail {
+    pub fn new(intent: &SessionLaunch) -> Self {
+        Self {
+            prelaunch: None,
+            worktree: None,
+            _leases: Vec::new(),
+            profile: None,
+            native_stream: NativeStream::new(intent.profile.agent_session.clone()),
+            observe_native: false,
+            automation_finished: None,
+        }
+    }
+
+    pub fn hold_prelaunch(&mut self, guard: PrelaunchWorktreeGuard) {
+        self.prelaunch = Some(guard);
+    }
+    pub fn keep_worktree(&mut self, worktree: SessionWorktree) {
+        self.worktree = Some(worktree);
+    }
+    pub fn worktree(&self) -> Option<&SessionWorktree> {
+        self.worktree.as_ref()
+    }
+    pub fn hold_leases(&mut self, leases: Vec<ProjectUseLease>) {
+        self._leases = leases;
+    }
+    pub fn enter_profile(&mut self, profile: Option<ProfileSession>) {
+        self.profile = profile;
+    }
+    pub fn profile(&self) -> Option<&ProfileSession> {
+        self.profile.as_ref()
+    }
+    pub fn has_profile(&self) -> bool {
+        self.profile.is_some()
+    }
+    pub fn profile_run_state(
+        &self,
+    ) -> Option<crate::engine::agent::profile_state::ProfileRunState> {
+        self.profile.as_ref().map(ProfileSession::run_state)
+    }
+
+    /// Marks the prelaunch worktrees as owned by a started container.
+    pub fn launch_marker(&self) -> LaunchMarker {
+        self.prelaunch
+            .as_ref()
+            .map(PrelaunchWorktreeGuard::launch_marker)
+            .unwrap_or_default()
+    }
+
+    /// Bind the profile to the built instance's redaction and resource name.
+    pub fn bind_instance(
+        &mut self,
+        instance: &dyn crate::engine::agent_runtime::AgentInstance,
+    ) -> Result<(), CommandError> {
+        if let Some(profile) = self.profile.as_mut() {
+            profile.bind_redaction(instance.output_redaction())?;
+            profile.bind_resource(&instance.handle_preview().name)?;
+        }
+        Ok(())
+    }
+
+    pub async fn finish(
+        mut self,
+        mut outcome: Result<SessionLaunchOutcome, CommandError>,
+        engines: &Engines,
+        frontend: &mut dyn SessionLaunchFrontend,
+    ) -> Result<SessionLaunchOutcome, CommandError> {
+        // Image, overlay, auth, mount, plan and cancellation failures all end
+        // here before a container owned the checkouts.
+        if let Some(prelaunch) = self.prelaunch.take() {
+            prelaunch.settle(outcome.is_err(), frontend);
+        }
+        let unconfirmed_resume =
+            self.observe_native && !self.native_stream.exact_resume_confirmed();
+        if unconfirmed_resume {
+            secondary(&mut outcome, CommandError::NativeSessionNotFound, frontend);
+        }
+        if let Some(mut profile) = self.profile.take() {
+            if unconfirmed_resume {
+                if let Err(error) = profile.reject_native_identity() {
+                    secondary(&mut outcome, error, frontend);
+                }
+            }
+            let native = self.native_stream.identity();
+            let automation_native = self
+                .automation_finished
+                .as_ref()
+                .and_then(|f| f.automation.native_session_id.clone())
+                .filter(|id| native.as_ref() != Some(id));
+            for id in native.into_iter().chain(automation_native) {
+                if let Err(error) = profile.observe_native_session(id) {
+                    secondary(&mut outcome, error, frontend);
+                }
+            }
+            let successful_exit = outcome
+                .as_ref()
+                .is_ok_and(|result| result.exit_code.unwrap_or_default() == 0);
+            let turn = turn_state(
+                successful_exit,
+                self.native_stream.complete(),
+                self.observe_native,
+            );
+            match profile.leave(engines.runtime.clone(), turn).await {
+                Ok(m) if m.history_unavailable.as_deref() == Some("output_incomplete") => {
+                    secondary(
+                        &mut outcome,
+                        CommandError::Other("output_incomplete: profile history withheld".into()),
+                        frontend,
+                    );
+                }
+                Ok(m) if m.state.admits_writer() => {}
+                result => {
+                    let detail = result.err().map(|e| e.to_string()).unwrap_or_default();
+                    frontend.write_message(UserMessage {
+                        level: MessageLevel::Warning,
+                        text: format!(
+                            "Profile cleanup remains unconfirmed; run awman agents profile close. {detail}"
+                        ),
+                    });
+                    // An automation command never reports success or complete
+                    // cleanup over an unconfirmed profile cleanup; the error
+                    // it reports carries any earlier one.
+                    if let Some(finished) = &self.automation_finished {
+                        outcome = Err(crate::command::automation::launch::cleanup_unconfirmed(
+                            finished,
+                            outcome.err(),
+                            &detail,
+                        ));
+                    }
+                }
+            }
+        }
+        if let Some(worktree) = &self.worktree {
+            report_kept_session_worktree(worktree, frontend);
+        }
+        outcome
+    }
+}
+
+/// A cleanup error becomes the outcome only when the launch itself succeeded.
+fn secondary(
+    outcome: &mut Result<SessionLaunchOutcome, CommandError>,
+    error: CommandError,
+    frontend: &mut dyn SessionLaunchFrontend,
+) {
+    if outcome.is_ok() {
+        *outcome = Err(error);
+    } else {
+        frontend.write_message(UserMessage {
+            level: MessageLevel::Warning,
+            text: error.to_string(),
+        });
+    }
+}
+
+/// One rule for every caller. A failed run is interrupted. A successful run
+/// is complete when its native turn completed or when nothing observed it (an
+/// interactive session the person ended); otherwise its state is unknown.
+pub(crate) fn turn_state(
+    successful_exit: bool,
+    native_turn_completed: bool,
+    observes_native_completion: bool,
+) -> TurnStateAtExit {
+    if !successful_exit {
+        TurnStateAtExit::Interrupted
+    } else if native_turn_completed || !observes_native_completion {
+        TurnStateAtExit::Complete
+    } else {
+        TurnStateAtExit::Unknown
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::turn_state;
+    use crate::data::fs::agent_profiles::TurnStateAtExit;
+
+    #[test]
+    fn interactive_success_is_complete_and_unconfirmed_headless_is_unknown() {
+        assert!(matches!(turn_state(false, true, true), TurnStateAtExit::Interrupted));
+        assert!(matches!(turn_state(true, false, false), TurnStateAtExit::Complete));
+        assert!(matches!(turn_state(true, true, true), TurnStateAtExit::Complete));
+        assert!(matches!(turn_state(true, false, true), TurnStateAtExit::Unknown));
+    }
+}

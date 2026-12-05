@@ -34,13 +34,18 @@ use awman::{
 };
 use std::sync::{Arc, Mutex};
 
+#[cfg(unix)]
+mod matrix;
+
 pub(super) struct Runtime {
+    name: &'static str,
     caps: Capabilities,
     pub launches: Mutex<Vec<ResolvedContainerOptions>>,
 }
 impl Runtime {
     pub fn new() -> Self {
         Self {
+            name: "recording",
             caps: Capabilities {
                 arbitrary_host_mounts: true,
                 kit_declarative: false,
@@ -55,7 +60,7 @@ impl Runtime {
 }
 impl AgentRuntimeEngine for Runtime {
     fn runtime_name(&self) -> &'static str {
-        "recording"
+        self.name
     }
     fn display_name(&self) -> &'static str {
         "recording"
@@ -125,7 +130,7 @@ pub(super) fn engines(
 ) -> Engines {
     let env = session.env().clone();
     let auth = AuthPathResolver::at_home(s.home());
-    let overlay = Arc::new(OverlayEngine::with_auth_resolver(auth.clone()));
+    let overlay = Arc::new(OverlayEngine::new(session).unwrap());
     Engines {
         runtime: runtime.clone(),
         container_runtime: None,
@@ -260,6 +265,127 @@ async fn chat_delivers_the_pinned_project_prompt_permissions_and_mounts() {
     );
     check(rt.launches.lock().unwrap().last().unwrap(), false);
 }
+
+#[test]
+fn authoring_helpers_retain_mount_identity_until_runtime_creation() {
+    use awman::command::commands::launch_policy::agent_session::{
+        build_instance, AgentSessionRequest,
+    };
+    use awman::engine::agent::AgentRunOptions;
+    let world = super::journeys::World::new(
+        "command::project::chat_exec::authoring_helpers_retain_mount_identity_until_runtime_creation",
+    );
+    let session = world.default_session(&world.api);
+    let rt = Arc::new(Runtime::new());
+    let engines = engines(&world.s, &session, rt.clone());
+    let agent = AgentName::new("codex").unwrap();
+    let result = build_instance(
+        &engines,
+        &session,
+        &AgentSessionRequest {
+            label: "new spec",
+            agent: &agent,
+            run_opts: AgentRunOptions {
+                non_interactive: true,
+                initial_prompt: Some("Write the specification".into()),
+                ..Default::default()
+            },
+            credentials: None,
+        },
+        &mut frontend("new spec"),
+    );
+    assert!(result.is_err()); // The recording runtime stops at build.
+    let launches = rt.launches.lock().unwrap();
+    assert_eq!(launches.len(), 1);
+    let guard = launches[0]
+        .mount_guard
+        .as_ref()
+        .expect("launch identity guard");
+    guard.verify().unwrap();
+    let displaced = world.api.with_file_name("displaced-api");
+    std::fs::rename(&world.api, &displaced).unwrap();
+    std::fs::create_dir(&world.api).unwrap();
+    assert!(
+        guard.verify().is_err(),
+        "a replaced checkout must refuse before create"
+    );
+}
+
+#[tokio::test]
+async fn project_codex_yolo_chat_reaches_runtime_without_host_thread_history() {
+    let s = crate::support::sandbox(
+        "command::project::chat_exec::project_codex_yolo_chat_reaches_runtime_without_host_thread_history",
+    );
+    let mut f = fixture(&s, true, true);
+    prepared(&mut f.session);
+    put_codex_history(&s);
+    let rt = Arc::new(Runtime::new());
+    let e = engines(&s, &f.session, rt.clone());
+    for non_interactive in [false, true] {
+        let flags = ChatCommandFlags {
+            non_interactive,
+            yolo: true,
+            yolo_authorized: true,
+            ..flags()
+        };
+        let error = ChatCommand::new(flags, e.clone(), f.session.clone())
+            .run_with_frontend(Box::new(frontend("chat")))
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("captured project launch"),
+            "{error}"
+        );
+        let launches = rt.launches.lock().unwrap();
+        let launch = launches.last().unwrap();
+        check(launch, false);
+        check_codex_settings(launch);
+    }
+    assert_eq!(rt.launches.lock().unwrap().len(), 2);
+}
+
+pub(super) fn put_codex_history(s: &awman_test_support::TestSandbox) {
+    let settings = s.home().join(".codex");
+    std::fs::create_dir_all(&settings).unwrap();
+    std::fs::write(
+        settings.join("config.toml"),
+        "approval_policy = 'on-request'\n",
+    )
+    .unwrap();
+    for name in [
+        "thread_history_1.sqlite",
+        "thread_history_1.sqlite-wal",
+        "thread_history_1.sqlite-shm",
+    ] {
+        std::fs::File::create(settings.join(name))
+            .unwrap()
+            .set_len(32 * 1024 * 1024)
+            .unwrap();
+    }
+}
+
+fn check_codex_settings(launch: &ResolvedContainerOptions) {
+    let root = std::path::Path::new("/home/awman/.codex");
+    let settings = launch
+        .overlays
+        .iter()
+        .find(|m| m.container_path == root)
+        .unwrap();
+    let config: toml::Table =
+        toml::from_str(&std::fs::read_to_string(settings.host_path.join("config.toml")).unwrap())
+            .unwrap();
+    assert_eq!(config["approval_policy"].as_str(), Some("on-request"));
+    assert!(!settings.host_path.join("sessions").exists());
+    assert!(!settings.host_path.join("thread_history_1.sqlite").exists());
+    assert!(launch.overlays.iter().all(|m| {
+        m.container_path != root.join("config.toml")
+            && !m
+                .container_path
+                .strip_prefix(root)
+                .is_ok_and(|p| p.to_string_lossy().starts_with("thread_history_"))
+    }));
+}
+
 #[tokio::test]
 async fn exec_planning_clamps_every_project_mount_and_context() {
     let s = crate::support::sandbox(
@@ -267,6 +393,7 @@ async fn exec_planning_clamps_every_project_mount_and_context() {
     );
     let mut f = fixture(&s, true, true);
     prepared(&mut f.session);
+    put_codex_history(&s);
     let rt = Arc::new(Runtime::new());
     let e = engines(&s, &f.session, rt.clone());
     let flags = ExecPromptCommandFlags {
@@ -287,7 +414,9 @@ async fn exec_planning_clamps_every_project_mount_and_context() {
         session_worktree: None,
         automation: None,
     };
-    let error = ExecPromptCommand::new(flags, e, f.session)
+    // Retain the overlay engine while inspecting its staged settings after
+    // the recording runtime deliberately refuses the launch.
+    let error = ExecPromptCommand::new(flags, e.clone(), f.session)
         .run_with_frontend(Box::new(frontend("exec prompt")))
         .await
         .unwrap_err();
@@ -295,7 +424,10 @@ async fn exec_planning_clamps_every_project_mount_and_context() {
         error.to_string().contains("captured project launch"),
         "{error}"
     );
-    check(rt.launches.lock().unwrap().last().unwrap(), true);
+    let launches = rt.launches.lock().unwrap();
+    let launch = launches.last().unwrap();
+    check(launch, true);
+    check_codex_settings(launch);
 }
 #[tokio::test]
 async fn acp_refuses_unproven_directory_support_before_runtime_or_task_delivery() {
@@ -470,4 +602,80 @@ async fn chat_fake_docker_receives_all_mounts_cwd_and_agent_permissions() {
         "project prompt not delivered: {:?}",
         run.argv
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn chat_cancellation_stops_and_reaps_interactive_and_headless_launches() {
+    use std::time::Duration;
+    for (agent, launch_mode, non_interactive) in [
+        ("codex", LaunchMode::Stdio, false),
+        ("codex", LaunchMode::Stdio, true),
+        ("cline", LaunchMode::Acp, false),
+        ("cline", LaunchMode::Acp, true),
+    ] {
+        let world = super::journeys::World::new(
+            "command::project::chat_exec::chat_cancellation_stops_and_reaps_interactive_and_headless_launches",
+        );
+        let mut session = world.default_session(&world.api);
+        prepared(&mut session);
+        session.set_lease_images(LeaseImageBinding {
+            project: format!("sha256:{}", "b".repeat(64)),
+            agents: [(agent.into(), format!("sha256:{}", "a".repeat(64)))].into(),
+        });
+        world.docker.on(&["run"]).hold_until_released();
+        let mut flags = flags();
+        flags.agent = Some(agent.into());
+        flags.launch_mode = Some(launch_mode);
+        flags.non_interactive = non_interactive;
+        flags.overlay.clear();
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let command = ChatCommand::new(flags, Engines::build(&session).unwrap(), session)
+            .with_cancellation(cancel.clone());
+        let task = tokio::spawn(command.run_with_frontend(Box::new(frontend("chat"))));
+        let docker = world.docker.clone();
+        tokio::task::spawn_blocking(move || docker.wait_until_held(Duration::from_secs(5)))
+            .await
+            .unwrap();
+        cancel.cancel();
+        let docker = world.docker.clone();
+        let stopped = tokio::task::spawn_blocking(move || {
+            awman_test_support::wait_for(
+                "chat cancellation reaches runtime stop",
+                Duration::from_secs(5),
+                || {
+                    docker
+                        .calls()
+                        .into_iter()
+                        .find(|call| call.argv.first().is_some_and(|arg| arg == "stop"))
+                },
+            )
+        })
+        .await;
+        // The fake CLI does not implement Docker's daemon: its run process
+        // exits only when released. Model that exit after observing stop,
+        // including when the assertion fails, so no held child is stranded.
+        world.docker.release();
+        stopped.unwrap();
+        let result = tokio::time::timeout(Duration::from_secs(5), task).await;
+        let outcome = result
+            .expect("chat must observe command cancellation")
+            .unwrap();
+        match outcome {
+            Ok(outcome) => assert_ne!(outcome.exit_code, Some(0)),
+            Err(error) => assert!(
+                matches!(
+                    error,
+                    awman::command::error::CommandError::RuntimeWaitFailed(_)
+                ),
+                "{error}"
+            ),
+        }
+        let calls = world.docker.calls();
+        assert!(calls
+            .iter()
+            .any(|call| call.argv.first().is_some_and(|arg| arg == "stop")));
+        assert!(calls
+            .iter()
+            .any(|call| call.argv.first().is_some_and(|arg| arg == "rm")));
+    }
 }

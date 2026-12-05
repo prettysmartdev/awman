@@ -300,6 +300,10 @@ impl AgentRuntimeEngine for CommandOwnedRuntime {
         self.inner.reattach_after_owner_exit()
     }
 
+    fn remove_agent_checked(&self, handle: &AgentHandle, execution: &str) -> Result<(), EngineError> {
+        self.inner.remove_agent_checked(handle, execution)
+    }
+
     fn remove_agent(&self, id: &str) -> Result<(), EngineError> {
         self.inner.remove_agent(id)
     }
@@ -337,6 +341,16 @@ impl AgentRuntimeEngine for CommandOwnedRuntime {
         self.inner.import_image(request, sink)
     }
 
+    fn import_image_in(
+        &self,
+        request: &ImageImportRequest,
+        env: &crate::data::config::env::EnvSnapshot,
+        sink: &mut dyn crate::data::message::UserMessageSink,
+        cancel: &crate::engine::oci::CancelToken,
+    ) -> Result<ImportedImage, EngineError> {
+        self.inner.import_image_in(request, env, sink, cancel)
+    }
+
     fn import_image_cancellable(
         &self,
         request: &ImageImportRequest,
@@ -352,5 +366,35 @@ impl AgentRuntimeEngine for CommandOwnedRuntime {
 
     fn image_matches_source(&self, request: &ImageImportRequest) -> Result<bool, EngineError> {
         self.inner.image_matches_source(request)
+    }
+}
+
+#[cfg(test)]
+mod forwarding_tests {
+    /// Trait defaults describe a runtime that lacks an operation. A wrapper
+    /// that inherits one silently changes behavior (an identity-checked
+    /// removal refused, an import losing its session env), so every runtime
+    /// operation is forwarded explicitly.
+    #[test]
+    fn command_owned_runtime_forwards_every_runtime_operation() {
+        fn methods(source: &str, block_start: &str) -> std::collections::BTreeSet<String> {
+            let block = &source[source.find(block_start).expect(block_start)..];
+            let block = &block[..block.find("\n}\n").expect("block end")];
+            block
+                .lines()
+                .filter_map(|line| line.strip_prefix("    fn "))
+                .map(|rest| rest.split(['(', '<']).next().unwrap().to_owned())
+                .collect()
+        }
+        let declared = methods(
+            include_str!("../../../engine/agent_runtime/mod.rs"),
+            "pub trait AgentRuntimeEngine",
+        );
+        let forwarded = methods(
+            include_str!("owned_runtime.rs"),
+            "impl AgentRuntimeEngine for CommandOwnedRuntime",
+        );
+        let missing: Vec<_> = declared.difference(&forwarded).collect();
+        assert!(missing.is_empty(), "not forwarded: {missing:?}");
     }
 }

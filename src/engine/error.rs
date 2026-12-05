@@ -392,15 +392,6 @@ pub enum EngineError {
     /// the one this process's builtin runtime uses. The state directory is
     /// process-wide, so that session's launch is refused rather than silently
     /// run under the process's directory.
-    #[error(
-        "invalid configuration: this repository's builtin.stateDir resolves to {}, but this \
-         awman process uses the builtin state directory {}; the state directory is \
-         process-wide. Remove the repository's builtin.stateDir or set it to {}.",
-        session.display(),
-        process.display(),
-        process.display()
-    )]
-    BuiltinStateDirMismatch { process: PathBuf, session: PathBuf },
 
     /// A final workspace or Git mount does not fit the session's authorized
     /// mount boundary. Refused before any container or VM exists.

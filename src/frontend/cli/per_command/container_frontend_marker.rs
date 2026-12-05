@@ -62,7 +62,7 @@ impl CliFrontend {
         let tty = std::io::stdout().is_terminal();
         let policy = self.host_output_policy;
         let suppress_stdout = self.worker_json;
-        tokio::spawn(async move {
+        self.output_drains.push(tokio::spawn(async move {
             let mut filter = tty.then(|| HostOutputFilter::new(policy));
             while let Some(bytes) = stdout_rx.recv().await {
                 if suppress_stdout {
@@ -83,9 +83,9 @@ impl CliFrontend {
                 filter.finish(&mut safe);
                 let _ = std::io::stdout().lock().write_all(&safe);
             }
-        });
+        }));
 
-        tokio::spawn(async move {
+        self.output_drains.push(tokio::spawn(async move {
             let mut filter = tty.then(|| HostOutputFilter::new(policy));
             while let Some(bytes) = stderr_rx.recv().await {
                 let mut safe = Vec::new();
@@ -103,7 +103,7 @@ impl CliFrontend {
                 filter.finish(&mut safe);
                 let _ = std::io::stderr().lock().write_all(&safe);
             }
-        });
+        }));
 
         AgentIo {
             stdout: stdout_tx,
@@ -137,7 +137,7 @@ impl CliFrontend {
         // Drain stdout to host stdout (unbuffered for raw mode).
         let tty = std::io::stdout().is_terminal();
         let policy = self.host_output_policy;
-        tokio::spawn(async move {
+        self.output_drains.push(tokio::spawn(async move {
             let mut filter = tty.then(|| HostOutputFilter::new(policy));
             while let Some(bytes) = stdout_rx.recv().await {
                 let mut safe = Vec::new();
@@ -155,10 +155,10 @@ impl CliFrontend {
                 filter.finish(&mut safe);
                 let _ = std::io::stdout().lock().write_all(&safe);
             }
-        });
+        }));
 
         // Drain stderr to host stderr (unbuffered for raw mode).
-        tokio::spawn(async move {
+        self.output_drains.push(tokio::spawn(async move {
             let mut filter = tty.then(|| HostOutputFilter::new(policy));
             while let Some(bytes) = stderr_rx.recv().await {
                 let mut safe = Vec::new();
@@ -176,7 +176,7 @@ impl CliFrontend {
                 filter.finish(&mut safe);
                 let _ = std::io::stderr().lock().write_all(&safe);
             }
-        });
+        }));
 
         // Retain a sender clone so the workflow control board can rebind
         // stdio after temporarily releasing the terminal for a prompt.

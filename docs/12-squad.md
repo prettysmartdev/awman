@@ -286,7 +286,9 @@ On Docker and Apple Containers, fresh images are reused; stale or unlabelled
 images are rebuilt, and missing images are built. If a refresh of an existing
 image fails, the run keeps that image and records a stale-image warning. The
 warning is marked in run history and explained in the run detail. On importing
-runtimes, images are acquired from the configured source instead.
+runtimes, images are acquired from the configured source. With builtin's
+builder enabled and a local `apple-local` or `docker-local` source, squad
+builds missing or stale images in that store before importing them.
 
 ### Task workspaces
 
@@ -346,6 +348,11 @@ Directory-task images use task-specific tags, such as
 `awman-squad-<name>:latest` and `awman-squad-<name>-<agent>:latest`. A custom
 workspace that is a Git repository continues to use that repository's image
 context and tags.
+
+Older agent recipes that still name `awman-workspace:latest` as their base
+use the current task's base image when built, including with builtin's local
+builder. Your saved Dockerfiles are preserved; no registry copy of that old
+base image is required.
 
 Whether the task uses the default workspace or a custom path, the durable
 task workspace is also available to its containers through the
@@ -992,7 +999,7 @@ guardrails to every run rather than leaving them optional:
   clear error naming the configured runtime. Use `docker`, `apple` or `builtin`
   (below) instead. Terminal viewers (`attach` and `squad attach`) connect to an
   already-running daemon and do not probe the viewer's local runtime.
-- **The experimental builtin runtime (`runtime.kind` `builtin`; Apple Silicon, or Linux x86_64 with KVM) works with squad, with limits.** Squad runs its agents there and serves their terminals through the daemon, as on other runtimes. Its tasks need imported images. Squad evaluates images by importing them from the configured source; it does not build on its own. Prepare them first with `awman ready` (with `runtime.builtin.builder.enabled` and a local `docker-local` or `apple-local` source, `ready` builds then imports; `awman ready --build` forces a refresh). Registry, archive and remote Docker sources are import-only. Like Apple Containers, a builtin session can be reattached only while the awman process that launched it (the squad daemon, for squad tasks) is still running; if the daemon exits, the agent VMs it launched stop with it. On macOS the squad daemon runs in the background under launchd, so macOS may ask for folder access again after every awman upgrade if a task's workspace is under `~/Desktop`, `~/Documents` or another protected folder; see [The macOS binary, Gatekeeper and permissions](11-runtimes.md#the-macos-binary-gatekeeper-and-permissions). See [Runtimes: Builtin microVM](11-runtimes.md#builtin-microvm-experimental).
+- **The experimental builtin runtime (`runtime.kind` `builtin`; Apple Silicon, or Linux x86_64 with KVM) works with squad, with limits.** Squad runs its agents there and serves their terminals through the daemon, as on other runtimes. Its tasks need imported images. Squad imports images from the configured source. With `runtime.builtin.builder.enabled` and a local `docker-local` or `apple-local` source, it builds missing or stale task images before importing them. With the builder disabled, prepare the source images before running the task. Registry, archive and remote Docker sources are import-only. Like Apple Containers, a builtin session can be reattached only while the awman process that launched it (the squad daemon, for squad tasks) is still running; if the daemon exits, the agent VMs it launched stop with it. On macOS the squad daemon runs in the background under launchd, so macOS may ask for folder access again after every awman upgrade if a task's workspace is under `~/Desktop`, `~/Documents` or another protected folder; see [The macOS binary, Gatekeeper and permissions](11-runtimes.md#the-macos-binary-gatekeeper-and-permissions). See [Runtimes: Builtin microVM](11-runtimes.md#builtin-microvm-experimental).
 
 ---
 

@@ -173,6 +173,10 @@ and logs remain runtime state on disk.
 
 ### Runtime backend operations
 
+Claude argv prompts follow an explicit `--` end-of-options marker, so variadic
+options such as `--add-dir` cannot consume the task as another directory.
+Stdin prompt delivery is unchanged.
+
 Container-tier agent launches keep initial prompts of at most 64 KiB in their
 normal delivery channel. Larger prompts that would be argv operands are staged
 verbatim in a private temporary file, mounted read-only, and replaced with a
@@ -207,8 +211,15 @@ kind. With `runtime.builtin.builder.enabled`, a command whose `BuildPolicy` allo
 may build through the local Docker Engine (Unix socket) or Apple Containers
 store selected by that image's resolved source, then import from that same
 source. `ready` (`Ready`), API session setup, and the agent availability check behind
-`chat`/`exec prompt` may build. With an enabled compatible local builder,
-`SessionSetup` checks source input hashes and builds missing or stale images,
+`chat`/`exec prompt` may build. Project-owned `ready --refresh`, `init` audits and
+`project setup` use this same preparer for bootstrap and post-audit images,
+including `project setup --build` without an audit. They never call the importing
+runtime's direct build operation.
+Only agent images are imported; the base stays in the selected source store.
+Bootstrap preparation must complete before the audit launches, and a successful
+audit forces a new preparation pass for every trusted project agent Dockerfile.
+With an enabled compatible local builder, `SessionSetup` checks source input
+hashes and builds missing or stale images,
 even when an older copy is installed. Workflow prerequisite solves (static,
 dynamic and worker leases) and squad evaluation use the same decision.
 The prerequisite review reports pending builds and imports before preparation.
@@ -233,6 +244,12 @@ local Apple, incompatible, unconfigured or disabled) from it, builds through
 the `LocalImageBuilder` handle when the policy allows, and acquires with
 provenance checks. `LocalImageBuilder` exposes build-time operations only; it
 cannot start or run an agent, which stays inside the builtin runtime.
+
+Local source builds bind an agent recipe's awman project-base `FROM` to the
+current image family's base tag, just like runtime builds. This includes
+older squad recipes naming `awman-workspace:latest`. Binding uses a private
+temporary recipe while the source-store base lease is held; the saved recipe
+and build context are unchanged, and freshness hashes use the saved inputs.
 
 Image-source configuration belongs to the data layer (which also resolves the
 session's builtin settings into process-wide and per-launch parts), acquisition,
@@ -325,6 +342,89 @@ Lower layers request input/output from higher layers via traits:
 This approach decouples business logic from presentation while preserving the ability to customize behavior per frontend.
 
 A command owns its frontend for its whole lifetime. Commands that hand the same frontend to several phases or runtimes hold it behind a shared handle (`SharedWorkflowFrontend`) and pass clones; they never reclaim it. In exchange, a runtime must drop the frontend no later than when `AgentExecution::wait()` resolves, when the `wait()` future is dropped, or when the execution is dropped.
+
+### Agent launch pipeline (WI 0165)
+
+Every agent container awman starts goes through one Layer 2 module,
+`command::launch`. That includes chat, prompt execution, workflow steps
+(static, generated, parallel, failure and merge-fix), dynamic leaders and
+repairs, authoring helpers (`new`/`edit`/spec), readiness and setup audits,
+squad leaders, and queued or remote jobs. No other command-layer code calls
+`AgentEngine::resolve_agent_options`, `AgentRuntimeEngine::build` or
+`agent_runtime::session::run`. A caller describes *what* it wants as a
+`LaunchIntent`. The pipeline owns *how*, and runs the same ordered stages for
+every caller:
+
+1. **Admit** (`LaunchIntent -> Admitted`). This stage has no side effects; the
+   only exceptions are the trust and mount-scope questions it may ask the
+   person. It:
+   - resolves the agent and its definition, then runs trust review;
+   - resolves the launch transport (stdio, ACP or native automation) and the
+     agent policy;
+   - computes workspace access and applies the mount scope;
+   - parses overlays;
+   - runs the single runtime-support check, `admission::check`, which returns
+     every capability refusal: project workspace, linked-worktree Git
+     directory, read-only, `--allow-docker`, kit runtimes, profiles, ACP and
+     strict-mode authorization.
+
+   Any refusal at this stage happens before a worktree, lease, profile,
+   image, credential or container exists. Callers that launch several agents
+   (workflows, squad) admit every agent up front, during preflight.
+2. **Prepare** (`Admitted -> Prepared`). Side effects happen in this fixed
+   order, each owned by a guard that undoes it if a later stage fails:
+   1. workspace (worktree, project checkouts, launch plan and leases);
+   2. settings profile;
+   3. image readiness (one `ensure_image` for owned, leased and standard
+      images);
+   4. credentials (`resolve_launch_credentials`, including refresh near
+      expiry);
+   5. context overlays and system prompt;
+   6. the complete `AgentRunOptions`.
+3. **Start** (`Prepared -> Started`). Checks for cancellation, resolves the
+   paradigm options, builds the instance on the runtime the intent was
+   admitted against, then reports `LaunchFacts`. Facts describe what was
+   actually built, never what was only requested.
+4. **Run** (`Started -> Ran`). Starts the transport through the frontend's
+   `begin_agent_session`/`finish_agent_session` pair. Stdio, ACP, interactive
+   automation and headless automation all use the same session guard.
+   `finish` is called on every path, including launch errors. Agent
+   diagnostics, including ACP stderr, go to the frontend's message sink and
+   never to host stderr. Callers whose engine owns waiting (the workflow
+   engine) take the started execution instead, plus a `LaunchTail` they must
+   finish.
+5. **Finish** (`LaunchTail`). Settles prelaunch worktrees, confirms the
+   native session, records the profile turn state (one rule for every caller)
+   and leaves the profile. The first error always wins. Later cleanup
+   failures are reported as warnings and attached to that error; they never
+   replace it.
+
+A `LaunchIntent` carries only what genuinely differs between callers:
+
+- the label;
+- the agent selection;
+- interaction (interactive, headless or automation);
+- the prompt and how it is delivered;
+- the requested modes, together with the authority that grants them;
+- overlays, workspace access, workspace target, settings profile and native
+  session;
+- outputs, grants and secrets;
+- an optional repository view (a workflow `repos` narrowing) and an image tag
+  override.
+
+Strict-mode agents (OpenCode 2, Cursor) need an explicit `--yolo`; an implied
+yolo (API/worker defaults, `--dynamic`, squad) never authorizes them. Such a
+launch is refused at admission, before any side effect: a dynamic run with a
+strict leader is refused before its worktree exists.
+
+Launch configuration ACP is a preference. Where the caller owns a terminal
+that cannot host ACP (workflow steps, automation), a config-sourced ACP setting
+falls back to stdio with a warning. An explicit `--launch-mode acp` that cannot
+be honoured is refused at admission.
+
+Runtime wrappers (`DeferredBackend`, `CommandOwnedRuntime`) implement every
+backend operation explicitly. Operations whose absence changes behavior have
+no trait default, so the compiler requires each wrapper to forward them.
 
 ### Workflow prerequisite lifecycle
 
@@ -539,6 +639,13 @@ resource.
   the template, optional Dockerfile refresh agent, rebuild) parameterized by the setup root and the
   project's launch plan. The refresh agent is offered at creation, is never started implicitly by
   an unattended caller, and its launch, audit and rebuild failures are reported separately.
+- Refresh and ordinary stdio `exec prompt` sessions share credential resolution,
+  runtime option building, terminal binding, and one engine execution lifecycle.
+  That lifecycle owns launch, status subscription, waiting, cancellation (stop,
+  removal and reaping), output draining and terminal release. Refresh supplies
+  its setup prompt and restricted workspace plan, then rebuilds only after a
+  successful session; it must not maintain a separate agent runner. ACP and
+  durable automation retain their protocol-specific lifecycles.
 
 ### Configuration precedence
 
@@ -735,12 +842,25 @@ identity do not depend on the workflow's steps.
 - **Order and base.** The plan is made for all bindings before any is created. The primary is
   prepared first (with its existing questions), then the secondaries in binding order, each from
   its own repository's `HEAD`. The base commit of every checkout is recorded.
-- **Dirty sources.** Uncommitted files in a source checkout are not carried into its worktree;
-  awman says so per repository and continues.
+- **Dirty sources.** Workflow prerequisites inspect every bound source checkout in binding order,
+  including the primary, before creating any worktree. Each dirty repository gets its own
+  repository-labelled choice: commit first, use the last commit without the uncommitted files,
+  or abort. Headless frontends apply their existing dirty-source policy per repository.
+  Cancellation stops before any worktree is allocated. Resumed worktrees retain their contents;
+  committing source changes does not copy them into an existing worktree.
 - **Collisions.** A fresh run stops when a secondary's worktree path already exists (another run
-  may own it). A branch that existed before the run is used but never deleted.
+  may own it). A branch that existed before the run is used but never deleted by rollback
+  or finalization.
 - **Reuse and resume.** Secondaries are reused only together with a reused primary; a resumed run
   gets exactly the checkouts it had, re-verified against their recorded identity.
+- **Recreation.** The explicit recreate policy or Recreate answer applies to the entire
+  run's existing checkout set. Under the run lease, verify every checkout's repository
+  ownership and expected run branch before deleting any checkout or branch. A foreign,
+  symlinked, switched or locked checkout refuses the whole operation. Discard the verified
+  worktrees and their branches, then create fresh checkouts from each source repository's
+  HEAD. Missing secondary checkouts are allocated normally; a pre-existing branch without
+  a checkout retains the collision policy above. Explicit recreation also handles remaining
+  secondaries when the primary was removed. Source-status cancellation precedes deletion.
 - **Rollback.** If preparation fails part-way, or the launch fails or is cancelled before the
   first container, awman removes only worktrees this attempt created that are clean, at their
   creation commit and unused, deletes a branch only if this attempt created it and it has not
@@ -835,8 +955,10 @@ runtime's image build operation and does not use the builtin image builder.
 - The effective process config is resolved exactly once, from global file,
   environment and startup `--set` in the normal precedence, **before** any
   runtime, credential monitor or `Core` is constructed. A one-shot CLI invocation
-  includes its invocation repository layer before binding these settings; the
-  multi-session daemon and TUI use global/env/startup settings only. `Engines` keeps the
+  binds the same global/env/startup settings as the multi-session daemon and
+  TUI. Process-scoped keys are global-only: a repository or project layer that
+  sets one is a configuration error naming the key, so a command never
+  launches from one surface and is refused from another. `Engines` keeps the
   `ProcessBinding` it was built from, and construction fails if the engine it
   built does not report the bound `runtime_kind`. Daemon bootstrap uses that
   same resolved config; it never resolves a second, different one.
@@ -849,8 +971,8 @@ runtime's image build operation and does not use the builtin image builder.
   ``` `<key>` is fixed for this awman process (running with <bound>; requested <requested>). Restart the daemon or TUI with `--set <key>=<requested>`, or change the global config and restart. ```
   Engines are never rebuilt or hot-swapped under live sessions.
 - A value the bound engine would ignore is never accepted silently, and no
-  other isolation backend is substituted. A repository-layer `runtime.builtin.stateDir`
-  that differs keeps its existing `BuiltinStateDirMismatch` refusal.
+  other isolation backend is substituted. `runtime.builtin.stateDir` is a
+  process-scoped key and is therefore global-only like the others.
 
 ### Store opening and legacy migration (A04, A10)
 
@@ -1055,3 +1177,49 @@ transport and execution without waiting for a wedged peer.
 - Cancellation never depends on queue space: every blocked send and receive
   selects on the session's cancellation token, and cancelling stops the reader
   task and releases what is queued.
+
+### Host settings delivery
+
+`AgentDefinition.host_settings` describes positive HOME-relative configuration
+selection for each first-party adapter. `engine::agent::host_settings` applies it
+before the shared secure session seed reader opens entries; both overlays and
+private session-storage seeds use it. Custom definitions select their declared
+settings root in full. All container-class runtimes receive private copies, with
+no write-back or live-directory fallback. Project skill replacement excludes
+native host skill paths at selection time. Profile run trees remain governed by
+the profile settings/history contract and are not re-snapshotted as host settings.
+Mount guards transfer staged settings ownership to the launch.
+
+Host trees are read by trust class, never by spelling:
+
+- **Host-owned roots** are `$HOME` and the host-owned parts of the data home
+  and the temporary directory: trees no container can write. Each one is
+  canonicalized once, as a trusted base,
+  when it is anchored, so system aliases such as macOS `/var` or `/tmp`, a
+  symlinked `/home`, or a relocated data home resolve before any no-follow
+  check. Below the base, every component is opened with no-follow and every
+  file with `O_NOFOLLOW|O_NONBLOCK`, followed by an `fstat` regular-file
+  check. No pinning copy is made, and nothing is ever staged in the root's
+  parent.
+- **Guest-writable roots** are repositories, context, outputs and profile run
+  trees. Their admitted roots are already canonical (mount authority). They
+  keep descriptor pinning against name exchange. On hosts without `O_PATH`,
+  the pin is staged in the root's parent, which for these roots is always an
+  awman-owned directory. A host-owned root never uses pinning.
+- **Host seeds follow the security contract.** Selected links, special files,
+  hard links and over-budget entries refuse the launch (see `security.md`).
+  The refusal names the exact entry, the reason, and how to fix it. A
+  regular file that changes while it is read (for example `~/.claude.json`,
+  which host agents rewrite constantly) is reread a bounded number of times
+  before it counts as a refusal. Reading never creates links or entries in
+  any host-owned directory, so concurrent launches cannot disturb each
+  other's identity checks.
+
+Provider layouts were reviewed against the [Codex configuration reference](https://learn.chatgpt.com/docs/config-file/config-reference),
+[OpenCode configuration](https://opencode.ai/docs/config/),
+[Copilot configuration directory](https://docs.github.com/en/copilot/reference/copilot-cli-reference/cli-config-dir-reference),
+[Cline configuration](https://github.com/cline/cline/blob/main/docs/getting-started/config.mdx),
+and [Antigravity CLI settings](https://antigravity.google/docs/cli/using).
+Cursor intentionally retains its existing no-host-seed policy. Claude retains
+its settings transformations and separate access-token delivery while using
+the same bounded reader and explicit input selection as the other adapters.

@@ -68,6 +68,9 @@ pub struct CliFrontend {
     /// RAII guard that restores cooked mode when dropped. Present while a
     /// full-screen interactive container owns the terminal.
     pub(crate) raw_mode_guard: Option<RawModeGuard>,
+    /// Output consumers must finish before an audit restores cooked mode
+    /// and prints the rebuild/summary that follows it.
+    pub(crate) output_drains: Vec<tokio::task::JoinHandle<()>>,
     /// Shutdown flag for the interactive `/dev/stdin` reader thread. Set
     /// by `report_step_status` on a terminal status so the thread exits
     /// without waiting for a final keystroke; the thread polls this on
@@ -470,6 +473,7 @@ impl CliFrontend {
             status_gate: Default::default(),
             countdown_kind: Default::default(),
             raw_mode_guard: None,
+            output_drains: Vec::new(),
             stdin_reader_shutdown: None,
             stdin_reader_handle: None,
             container_stdin_tx: None,

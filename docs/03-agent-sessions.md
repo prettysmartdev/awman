@@ -2,6 +2,25 @@
 
 An agent session is a container (on whichever [runtime](11-runtimes.md) you use) running your configured AI agent (Claude Code, Codex, OpenCode 1.x or 2.x, Cursor, Antigravity, GitHub Copilot CLI, Cline, or any [custom agent](15-custom-agents.md) you define) against your project. awman handles starting the container, injecting your credentials, and connecting your terminal to the agent's input/output.
 
+`ready --refresh` opens an interactive session like `exec prompt`, with a setup
+review prompt already supplied. You can type, resize the terminal, and cancel
+the agent in the same way. In a project tab, it opens the full container window.
+After a successful review, awman rebuilds the setup image; cancellation or an
+agent failure stops setup without rebuilding. Use `--headless` for piped output.
+Setup reviews select the agent's supported auto/edit mode (Codex uses
+`workspace-write`). Agents without that mode keep their normal approval
+behavior. Every project repository is mounted and listed in the review prompt
+so the agent can inspect all required tooling. With project-owned setup,
+repositories remain mounted read-only and the project setup folder is writable.
+Agents that cannot receive the full project context are refused before launch.
+
+awman prepares folder trust for the repositories in each session, including
+secondary repositories in a named project. Agent settings are private writable
+copies, so saving trust decisions and other configuration works without changing
+your host settings. Selected project skills remain read-only. Folder trust is
+separate from tool approval: `--yolo`, `--auto`, and read-only mounts retain their
+usual meanings.
+
 Sessions normally use the standard stdio launch mode. You can also use
 [ACP mode](#acp-launch-mode) when you want awman to render structured agent
 activity instead of the agent's raw terminal stream. ACP currently supports
@@ -32,6 +51,12 @@ that result. This matters most for `awman chat --headless` run from a
 script or CI job, where the exit code is how the caller finds out whether the
 agent succeeded.
 
+Cancelling a running chat stops the agent and waits for it to exit before the
+command finishes. This also applies while an ACP agent is connecting. A
+cancelled command reports a nonzero result even if the agent exits cleanly in
+response to the stop request. Detaching from an existing agent is a separate
+action and leaves it running.
+
 ---
 
 ## ACP launch mode
@@ -45,7 +70,7 @@ ACP is supported by **Cline** and **OpenCode 1.x** (`opencode acp`). `opencode-v
 and `cursor` do not offer ACP and refuse it before launch. Other agents use the
 standard stdio launch mode.
 
-ACP is available with the Docker and Apple Containers runtimes. The
+ACP is available with the Docker and Apple Containers runtimes.
 The `sbx` runtime refuses ACP launch mode. The `builtin` runtime carries ACP over its own binary-clean stream: frames reach the agent byte-for-byte, and closing the client's stdin ends the agent's input as it does on Docker.
 
 The interactive ACP experience currently ships in the **CLI**. See
@@ -672,6 +697,41 @@ skill. Explicit `skill(name)` and `skill(*)` overlays can add global skills
 that are not shadowed by the selected source. For details on global and pulled
 libraries, see [Skills](#skills).
 
+Agent settings are copied into private session directories. Changes in a session
+do not modify your host settings. Awman copies supported configuration and
+customizations, leaving out unrelated host history, caches, databases and daemon
+sockets, including files introduced by newer agent versions.
+
+Private settings use the session's temporary directory. Symlinked temporary
+directory paths, including macOS's `/var` path, are supported; selected settings
+files and directories must still pass the safety checks below.
+
+| Agent | Host settings included |
+|---|---|
+| Claude | Settings JSON, instructions, rules, commands, agents, hooks, plugins, output styles and skills; the separate Claude config is sanitized and credentials are supplied separately. |
+| Codex | Config and config profiles, managed policy, auth file, instructions, rules, prompts, agents, hooks, plugins and skills. |
+| OpenCode 1 | Config and TUI JSON/JSONC, instructions, agents, commands, plugins, tools, themes, skills and the separate auth file. |
+| OpenCode 2 | The same configuration selection; host auth and history databases are not copied. |
+| Cursor | No host settings or credentials; starts with private storage and explicitly granted authentication. |
+| Copilot | Config/settings, instructions, MCP/LSP definitions, agents, hooks, extensions, installed plugins, skills and MCP credential files. |
+| Cline | Global state, secrets and the settings directory under `~/.cline/data`. |
+| Antigravity | Settings, instructions, CLI rules/agents/hooks/plugins/skills and credentials supplied separately. |
+
+The selection is explicit: other files in these directories are not copied.
+Keep custom helper files within the supported customization directories, or
+provide them with an explicit directory overlay. Unsafe or oversized selected
+configuration fails the launch with the affected settings path; awman does not
+drop that configuration or fall back to mounting the live host directory.
+Secure host-settings copying currently requires Unix. On Windows, an existing
+host settings directory is refused; missing settings start empty. Cursor's
+no-host-seed behavior is unchanged.
+
+Named projects replace native host skills with the project's resolved skill set,
+including when that set is empty. Default sessions retain native skills.
+Explicitly selected settings profiles retain their own supported history; it is
+not copied again through the settings size limit when adding project skills.
+
+
 The project skill directory must be isolated from competing repository-native
 skill discovery. awman checks the skill folders each agent's CLI discovers
 inside a repository (for example `.claude/skills` for Claude, OpenCode,
@@ -717,7 +777,7 @@ An unsupported combination stops before the agent starts, with `agent <name> can
 ### Other commands in a project tab
 
 - `ready` checks and prepares images from the project's [setup source](07-configuration.md#choosing-the-setup-source). With project-owned setup, `ready --refresh` runs the Dockerfile audit across every bound repository and rebuilds the project images.
-- With project-owned setup, `init` and [`project setup`](07-configuration.md#refreshing-the-dockerfile-with-an-agent) also prepare the project folder. With primary-repository setup, run `init` and `ready --refresh` in a Default tab in that repository.
+- With project-owned setup, `init` and [`project setup`](07-configuration.md#refreshing-the-dockerfile-with-an-agent) also prepare the project folder. With primary-repository setup, these commands use the primary repository’s setup; refresh in the project tab examines every bound repository.
 - `edit …`, `new spec`, `new workflow`, `new skill` and `new agent` can author files from a project tab. With project-owned setup, project targets are written under the project setup folder; with primary-repository setup, they are written in the selected primary repository's setup tree. Global targets keep their global scope. The agent must be able to write the workspace, so authoring is refused for read-only project runs. `new skill --pull` remains a library-install operation.
 
 ### Not yet supported
@@ -809,6 +869,9 @@ Interactive agents clarify the request with you as needed. Choose the starting b
 - **`--amend`.** The agent reviews the artifact against the available evidence and corrects what has drifted. For a spec that is the code that was written; for a workflow, the commands and files it references; for a skill, the behavior it describes; for an agent definition, the settings it declares. It keeps what it can verify, records what was intended, and reports what it cannot determine instead of guessing. `--amend --headless` can run without `--prompt`; any other headless edit needs one.
 
 The agent launch flags (`--agent`, `--model`, `--overlay`, `--agent-flag`, `--auto`, `--yolo`, `--allow-docker`) work as they do for `chat`. `--json` prints the outcome as JSON and implies `--headless`.
+
+Headless authoring and editing use piped output. Interactive sessions use the
+agent terminal; both wait for final output before returning to awman.
 
 Agents can summarize their changes when finished, both in edit sessions and in
 `new spec`, `new workflow`, `new skill` and `new agent` sessions. Their status appears in
@@ -1076,17 +1139,17 @@ The token value is never shown in displayed container commands; the mounted `~/.
 | Agent | Auth mechanism |
 |-------|---------------|
 | `claude` | OAuth credential read from macOS Keychain (or `~/.claude/.credentials.json`), delivered as a live-refreshed `.credentials.json` file in the staged `~/.claude` mount — never as an env var |
-| `codex` | `~/.codex/` mounted directly when present (including file-backed `auth.json`); or `OPENAI_API_KEY` through `env()`. Each container launch also receives a private temporary SQLite directory at `$HOME/.codex-sqlite`. |
-| `opencode` | `~/.config/opencode/` config and `~/.local/share/opencode/` provider credentials mounted directly when present; or provider key through `env()` |
+| `codex` | Selected `~/.codex/` settings and file-backed `auth.json` copied privately; or `OPENAI_API_KEY` through `env()`. Each container launch also receives a private temporary SQLite directory at `$HOME/.codex-sqlite`. |
+| `opencode` | Selected `~/.config/opencode/` config and `~/.local/share/opencode/auth.json` copied privately when present; or provider key through `env()` |
 | `opencode-v2` | Provider key through `env()` (for example `env(ANTHROPIC_API_KEY)`). A private copy of `~/.config/opencode/` is seeded one way; nothing is mounted live and logins made inside the session are discarded |
 | `cursor` | `CURSOR_API_KEY` through `env()` or a secret overlay. No host `~/.cursor/` is mounted; Cursor's state lives in a private per-launch directory |
 | `antigravity` | Google account credential staged under `~/.gemini/antigravity-cli/`, or `GEMINI_API_KEY` through `env()` when `modelProvider` is `gemini` |
-| `copilot` | `~/.copilot/` mounted directly when present (including `settings.json` and any file-backed token in `config.json`); or GitHub token via `env()` overlay (`COPILOT_GITHUB_TOKEN`, `GH_TOKEN`, or `GITHUB_TOKEN`) |
-| `cline` | `~/.cline/data/` mounted directly when present (current provider settings are in `settings/providers.json`) |
+| `copilot` | Selected `~/.copilot/` settings copied privately, including any file-backed token in `config.json`; or GitHub token via `env()` overlay (`COPILOT_GITHUB_TOKEN`, `GH_TOKEN`, or `GITHUB_TOKEN`) |
+| `cline` | Selected `~/.cline/data/` settings and credentials copied privately (current provider settings are in `settings/providers.json`) |
 
-`env()` overlays pass named host variables into the agent container. Host directories mounted directly are live and writable from the container; account credentials in those directories should be treated as secrets. Claude and Antigravity use staged copies.
+`env()` overlays pass named host variables into the agent container. Automatically delivered host settings use private copies; changes inside the container are discarded when the execution ends. Account credentials in those copies remain secrets. Explicit directory overlays have their own mount permissions.
 
-For Codex container launches, awman sets `CODEX_SQLITE_HOME` and a `sqlite_home` CLI override to the private directory, so a host `config.toml` setting cannot redirect the database back into the shared `~/.codex` mount. The directory is removed after the container or microVM exits. This isolates SQLite storage; file-backed `auth.json` remains on the direct host mount and is still shared by parallel Codex sessions.
+For Codex container launches, awman sets `CODEX_SQLITE_HOME` and a `sqlite_home` CLI override to the private directory, so a host `config.toml` setting cannot redirect the database outside that directory. The directory is removed after the container or microVM exits. File-backed `auth.json` is also copied separately for each execution; session changes do not update host credentials.
 
 ### Host settings injection
 
@@ -1123,7 +1186,7 @@ awman has two separate OpenCode agents. They are installed, selected, ready-chec
 |---|---|---|
 | OpenCode line | Any 1.x release | Any 2.x release |
 | Launch | `opencode` | `opencode --standalone` (a private server, never shared with another run) |
-| Host config | `~/.config/opencode/` and `~/.local/share/opencode/` mounted directly | Private copy of `~/.config/opencode/`, seeded one way; changes and logins are discarded when the session ends |
+| Host config | Private copies of selected `~/.config/opencode/` settings and `~/.local/share/opencode/auth.json` | Private copy of selected `~/.config/opencode/` settings, seeded one way; changes and logins are discarded when the session ends |
 | Plugins | 1.x plugins and `plugin` setting | 1.x plugins and the `plugin` setting do not load |
 | Provider keys | host credentials or `env()` | `env()` (for example `env(ANTHROPIC_API_KEY)`) |
 | ACP | `opencode acp` | not supported |
@@ -1132,7 +1195,7 @@ awman has two separate OpenCode agents. They are installed, selected, ready-chec
 
 Existing `--agent opencode` users keep OpenCode 1.x; adding `opencode-v2` never changes which version `opencode` runs. To try 2.x, run `awman chat --agent opencode-v2` (awman offers to download `Dockerfile.opencode-v2` and build it on first use) or `awman init --agent opencode-v2`.
 
-OpenCode readiness now checks the image only and skips the former host authentication ping. OpenCode 1.x retains its direct writable host config/data mounts and its historical `--yolo` no-op. Docker Sandboxes uses its own per-agent kit and readiness checks; see [Docker Sandboxes (`sbx`)](#docker-sandboxes-sbx).
+OpenCode readiness now checks the image only and skips the former host authentication ping. Both versions receive private configuration copies; OpenCode 1.x retains its historical `--yolo` no-op. Docker Sandboxes uses its own per-agent kit and readiness checks; see [Docker Sandboxes (`sbx`)](#docker-sandboxes-sbx).
 
 OpenCode 2 and Cursor require an explicit `--yolo` to authorize their broad approval modes. API and worker defaults, dynamic mode and squad leaders do not grant this authorization. A launch with only an implied yolo mode is refused; dynamic workflows using these agents need an explicit `--yolo`. Squad evaluation leaders and their workflows currently cannot use these agents with their automatic yolo mode.
 
@@ -1184,9 +1247,9 @@ If you remove `GEMINI_API_KEY`, also remove `modelProvider: "gemini"`; otherwise
 
 ### OAuth token (`~/.gemini/antigravity-cli/` mount)
 
-`settings.json` holds preferences, not the OAuth token. awman stages a copy of the host's `~/.gemini/` directory and seeds `antigravity-cli/antigravity-oauth-token` from the host credential store when available. It mounts the staged directory at the container user's `$HOME/.gemini`.
+`settings.json` holds preferences, not the OAuth token. awman stages selected configuration from the host's `~/.gemini/` directory and seeds `antigravity-cli/antigravity-oauth-token` from the host credential store when available. It mounts the staged directory at the container user's `$HOME/.gemini`.
 
-If neither host settings nor a usable host credential exists, there is no staged auth mount. Sign in with `agy` on the host first or configure the Gemini API key path above.
+If no usable host credential exists, the private settings directory contains no injected OAuth token. Sign in with `agy` on the host first or configure the Gemini API key path above.
 
 Changes inside the staged copy do not modify the host directory.
 

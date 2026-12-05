@@ -15,6 +15,7 @@ pub mod git_summary;
 pub mod headless;
 pub mod host_output;
 pub mod interaction;
+pub mod launch;
 pub mod program_status_projection;
 pub mod prompts;
 pub mod session_create;

@@ -808,6 +808,11 @@ fn make_sock_dir(root: &Path) -> (PathBuf, Option<tempfile::TempDir>) {
 /// Create an owned temporary directory with owner-only permissions at creation
 /// time, independent of the caller's umask. Used for sandbox and short VM roots.
 pub fn private_tempdir(prefix: &str, parent: &Path) -> tempfile::TempDir {
+    // Filesystem boundaries consume canonical owned roots. Tests of aliases
+    // construct those aliases explicitly rather than inheriting macOS /var
+    // from the runner and failing before reaching the behavior under test.
+    let parent = std::fs::canonicalize(parent)
+        .unwrap_or_else(|e| panic!("BLOCKED[tempdir]: cannot resolve {}: {e}", parent.display()));
     let mut builder = tempfile::Builder::new();
     builder.prefix(prefix).rand_bytes(8);
     #[cfg(unix)]
@@ -815,7 +820,7 @@ pub fn private_tempdir(prefix: &str, parent: &Path) -> tempfile::TempDir {
         use std::os::unix::fs::PermissionsExt;
         builder.permissions(std::fs::Permissions::from_mode(0o700));
     }
-    builder.tempdir_in(parent).unwrap_or_else(|e| {
+    builder.tempdir_in(&parent).unwrap_or_else(|e| {
         panic!(
             "BLOCKED[tempdir]: cannot create a private directory in {}: {e}",
             parent.display()

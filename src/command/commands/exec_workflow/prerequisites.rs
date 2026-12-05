@@ -29,30 +29,80 @@ pub(crate) enum PrerequisiteStart {
 
 pub(crate) use crate::command::work_item::FrozenWorkItem;
 
+pub(super) struct ReviewedPrerequisites {
+    needs: crate::data::workflow_prerequisites::WorkflowPrerequisites,
+    report: WorkflowPrerequisiteReport,
+}
+
 impl ExecWorkflowCommand {
     /// Read-only work-item stage of the existing prerequisite review. Complete
     /// this before template expansion, worktree planning or image preparation.
-    pub(super) async fn review_work_item(
+    pub(super) fn review_work_item(
         &self,
+        plan: Option<&WorkflowPreflightPlan>,
+        discovery: crate::command::work_item::WorkItemDiscovery,
         frontend: &mut dyn ExecWorkflowCommandFrontend,
-    ) -> Result<Option<FrozenWorkItem>, CommandError> {
+    ) -> Result<(Option<FrozenWorkItem>, Option<ReviewedPrerequisites>), CommandError> {
         use crate::command::work_item::{review_discovered_work_item, WorkItemResolver};
         let resolver =
             WorkItemResolver::new(self.session.clone(), Arc::clone(&self.engines.git_engine));
-        let discovery = resolver
-            .discover_for_workflow(
-                self.flags.work_item.as_deref(),
-                self.flags.prerequisites.check_only || self.flags.non_interactive,
-                frontend,
-            )
-            .await?;
-        review_discovered_work_item(
+        use crate::data::workflow_prerequisites::{
+            PrerequisiteCheck, PrerequisiteStatus, WorkflowPrerequisite,
+        };
+        let mut reviewed = None;
+        if let crate::command::work_item::WorkItemDiscovery::Ambiguous {
+            candidates,
+            unavailable,
+            ..
+        } = &discovery
+        {
+            let plan = plan.expect("ambiguous input has a collected workflow scope");
+            let flow = self.prerequisite_flow(plan.needs.origin);
+            let can_ask = !self.flags.prerequisites.check_only
+                && !self.flags.non_interactive
+                && frontend.can_ask_prerequisites();
+            let mut report = flow.preflight_with_messages(&plan.needs, can_ask, frontend);
+            report.checks.insert(0, PrerequisiteCheck {
+                prerequisite: WorkflowPrerequisite::WorkItemSelection,
+                status: PrerequisiteStatus::Missing,
+                explanation: format!("Choose a work item from {} verified candidates; {} sources could not be verified.", candidates.len(), unavailable.len()),
+                needed_by: vec![],
+                remediations: vec![],
+            });
+            frontend.show_workflow_prerequisites(
+                &report,
+                if can_ask {
+                    PrerequisiteReportNext::Questions {
+                        unresolved: flow
+                            .options()
+                            .policy
+                            .unresolved_or(crate::data::config::workflows::UnresolvedMode::Warn),
+                    }
+                } else {
+                    PrerequisiteReportNext::CheckOnly
+                },
+            )?;
+            reviewed = Some(ReviewedPrerequisites {
+                needs: plan.needs.clone(),
+                report,
+            });
+        }
+        let frozen = review_discovered_work_item(
             discovery,
             &resolver.project_name(),
             self.flags.prerequisites.check_only || self.flags.non_interactive,
             self.session.project().is_some(),
             frontend,
-        )
+        )?;
+        if let Some(reviewed) = &mut reviewed {
+            let check = &mut reviewed.report.checks[0];
+            check.status = PrerequisiteStatus::Satisfied;
+            check.explanation = frozen
+                .as_ref()
+                .map(|f| f.origin_note.clone())
+                .unwrap_or_default();
+        }
+        Ok((frozen, reviewed))
     }
 
     /// The flow for this command, rooted at the session's git root.
@@ -84,13 +134,19 @@ impl ExecWorkflowCommand {
         &self,
         plan: &WorkflowPreflightPlan,
         work_item: Option<&FrozenWorkItem>,
+        reviewed: Option<ReviewedPrerequisites>,
         workflow_name: String,
         frontend: &SharedWorkflowFrontend,
     ) -> Result<PrerequisiteStart, CommandError> {
         let flow = self.prerequisite_flow(plan.needs.origin);
         let can_ask =
             !self.flags.prerequisites.check_only && frontend.with(|f| f.can_ask_prerequisites());
-        let mut report = frontend.with(|f| flow.preflight_with_messages(&plan.needs, can_ask, f));
+        let reviewed = reviewed.filter(|review| review.needs == plan.needs);
+        let already_shown = reviewed.is_some();
+        let mut report = match reviewed {
+            Some(review) => review.report,
+            None => frontend.with(|f| flow.preflight_with_messages(&plan.needs, can_ask, f)),
+        };
         if self.session.project().is_some() {
             if let Some(item) = work_item {
                 report.notes.push(item.origin_note.clone());
@@ -108,7 +164,7 @@ impl ExecWorkflowCommand {
                 worktree_used: false,
             }));
         }
-        if can_ask {
+        if can_ask && !already_shown {
             frontend.with(|f| {
                 f.show_workflow_prerequisites(
                     &report,

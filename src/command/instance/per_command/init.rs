@@ -68,7 +68,7 @@ impl InitFrontend for InstanceCommandFrontend {
             let text_response = self
                 .ask_dialog(DialogRequest::TextInput {
                     title: "Dockerfile path".into(),
-                    prompt: "Path relative to repo root:".into(),
+                    prompt: "Path relative to setup root:".into(),
                     default_text: None,
                 })
                 .map_err(|e| EngineError::Other(e.to_string()))?;
@@ -86,7 +86,30 @@ impl InitFrontend for InstanceCommandFrontend {
         self.messages.info(format!("init: {phase:?}"));
     }
 
-    fn report_summary(&mut self, _summary: &InitSummary) {
-        self.messages.success("init completed");
+    fn report_summary(&mut self, summary: &InitSummary) {
+        let mut failed = false;
+        for (label, status) in [
+            ("Configuration", &summary.config),
+            ("Dockerfile", &summary.dockerfile),
+            ("Base image", &summary.image_build),
+            ("Agent image", &summary.agent_image_build),
+            ("Refresh agent", &summary.audit),
+            ("Rebuild", &summary.image_rebuild),
+        ] {
+            if let crate::data::step_status::StepStatus::Failed(reason) = status {
+                self.messages.error_msg(format!("{label} failed: {reason}"));
+                failed = true;
+            }
+        }
+        if failed {
+            self.messages
+                .error_msg("Setup did not complete; review the errors above.");
+        } else if summary.audit == crate::data::step_status::StepStatus::Done {
+            self.messages
+                .success("Setup completed; the refresh agent finished and images were prepared.");
+        } else {
+            self.messages
+                .info("Setup completed; the refresh agent was not run.");
+        }
     }
 }

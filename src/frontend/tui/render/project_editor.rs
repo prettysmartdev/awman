@@ -11,6 +11,8 @@ use crate::frontend::tui::dialogs::project_editor::{
 };
 use crate::frontend::tui::text_edit::TextEdit;
 
+mod details;
+
 const HEADING: &str = "§ ";
 
 fn scope_label(scope: BindingMountScope) -> &'static str {
@@ -122,11 +124,6 @@ fn body(editor: &ProjectEditor) -> (Vec<String>, usize) {
                                 if new { " [new]" } else { "" },
                             ));
                             lines.push(format!("    mount scope: {}", scope_label(scope)));
-                            if selected && editor.may_edit_metadata() {
-                                lines.push(
-                                    "    [Enter] Repository settings   [p] Make primary".into(),
-                                );
-                            }
                             lines.push(String::new());
                         }
                         issues(editor, &ProjectEditorField::Repo(index), &mut lines);
@@ -450,10 +447,9 @@ fn styled(line: String) -> Line<'static> {
 
 /// Lines `text` occupies when wrapped at `width`.
 fn wrapped_rows(lines: &[Line], width: u16) -> usize {
-    lines
-        .iter()
-        .map(|line| line.width().max(1).div_ceil(width.max(1) as usize))
-        .sum()
+    Paragraph::new(lines.to_vec())
+        .wrap(Wrap { trim: false })
+        .line_count(width.max(1))
 }
 
 fn input_box(edit: &TextEdit, area: Rect, frame: &mut Frame) {
@@ -498,6 +494,13 @@ fn dialog_area(area: Rect, max_height: u16) -> Rect {
 }
 
 pub(super) fn render_editor(editor: &ProjectEditor, busy: bool, area: Rect, frame: &mut Frame) {
+    if editor.screen == Screen::Details
+        && !editor.confirm_discard
+        && ((area.width >= 94 && area.height >= 18) || (area.width >= 50 && area.height >= 24))
+    {
+        details::render(editor, busy, area, frame);
+        return;
+    }
     if editor.screen == Screen::Settings
         && !editor.confirm_discard
         && area.width >= 65
@@ -564,7 +567,16 @@ pub(super) fn render_editor(editor: &ProjectEditor, busy: bool, area: Rect, fram
     } else {
         body(editor)
     };
-    let text: Vec<Line> = lines.into_iter().map(styled).collect();
+    let cursor_line = lines
+        .iter()
+        .take(cursor_line)
+        .map(|line| line.split('\n').count())
+        .sum::<usize>();
+    let text: Vec<Line> = lines
+        .into_iter()
+        .flat_map(|line| line.split('\n').map(str::to_owned).collect::<Vec<_>>())
+        .map(styled)
+        .collect();
     let rows = wrapped_rows(&text, body_area.width);
     let cursor_rows = wrapped_rows(&text[..cursor_line.min(text.len())], body_area.width);
     let mut scroll = editor.scroll as usize;

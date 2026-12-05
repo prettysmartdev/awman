@@ -213,6 +213,16 @@ pub fn review_discovered_work_item(
                 .enumerate()
                 .map(|(i, c)| c.row(i))
                 .collect::<Vec<_>>();
+            let mut body = format!(
+                "Project: {project}\nReference: {reference}\n\nMore than one source may match. Choose the work item to use for this run."
+            );
+            if !unavailable.is_empty() {
+                body.push_str("\n\nSources that could not be verified:");
+                for (source, reason) in &unavailable {
+                    body.push_str(&format!("\n  {}: {}", safe_line(source), safe_line(reason)));
+                }
+                body.push_str("\nOnly verified candidates are listed below.");
+            }
             let error = selection_error(&reference, project, &candidates, unavailable);
             if check_only || !frontend.can_ask_prerequisites() {
                 frontend.write_message(UserMessage {
@@ -226,17 +236,18 @@ pub fn review_discovered_work_item(
                 .iter()
                 .map(|row| {
                     format!(
-                        "[{}] {} {} — {}",
+                        "{}\n    Source: {} ({})\n    Location: {}\n    Exact reference: {}",
+                        row.title,
                         row.labels.join(", "),
                         row.kind,
                         row.identity,
-                        row.title
+                        row.select_ref
                     )
                 })
                 .collect::<Vec<_>>();
             let selected = crate::command::commands::workflow_prerequisites::select_prerequisite(
                 &format!("Choose the work item for {reference:?}"),
-                &error.to_string(),
+                &body,
                 &labels,
                 frontend,
             )?;

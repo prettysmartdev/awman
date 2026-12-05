@@ -297,6 +297,12 @@ impl ReadyEngine {
         if self.runtime.capabilities().kit_declarative
             && !matches!(self.phase, ReadyPhase::Complete)
         {
+            if self.options.refresh {
+                return Err(EngineError::UnsupportedOnRuntime {
+                    runtime: self.runtime.display_name(),
+                    operation: "Dockerfile refresh (this runtime uses agent kits)",
+                });
+            }
             let result = self.runtime.ready_agent(
                 self.options.agent.as_str(),
                 ReadyAgentOptions {
@@ -824,7 +830,10 @@ impl ReadyEngine {
                 // A named project's refresh audit must see every bound repository
                 // and the project setup mount; that is `project setup --audit`,
                 // never this single-repository audit.
-                if self.options.refresh && self.session.project_membership().is_some() {
+                if self.options.refresh
+                    && self.session.project_membership().is_some()
+                    && self.audit_scope.is_none()
+                {
                     let reason = "ready --refresh does not audit a named project; run \
                                   `awman project setup --audit` in the project"
                         .to_string();
@@ -842,6 +851,14 @@ impl ReadyEngine {
                     self.phase = ReadyPhase::RebuildingAfterAudit;
                     return Ok(self.phase.clone());
                 }
+                if matches!(self.summary.base_image, StepStatus::Failed(_))
+                    || matches!(self.summary.agent_image, StepStatus::Failed(_))
+                {
+                    self.summary.audit =
+                        StepStatus::Failed("the refresh agent image could not be prepared".into());
+                    self.phase = ReadyPhase::RebuildingAfterAudit;
+                    return Ok(self.phase.clone());
+                }
                 let dockerfile_path = self.preparer.project_dockerfile().to_path_buf();
                 if dockerfile_path.exists() {
                     let content = std::fs::read_to_string(&dockerfile_path).unwrap_or_default();
@@ -854,9 +871,23 @@ impl ReadyEngine {
                         });
                     }
                 }
-                if frontend.ask_run_audit_on_template()? {
-                    use crate::data::templates::ready_audit_prompt;
+                {
+                    // --refresh is the explicit request to run the audit.
                     use crate::engine::agent::AgentRunOptions;
+
+                    let (prompt, workspace_plan) = match &self.audit_scope {
+                        Some(scope) => (scope.prompt()?, Some(scope.plan.clone())),
+                        None => {
+                            let relative = dockerfile_path.strip_prefix(self.session.setup_root().path())
+                                .map_err(|_| EngineError::Config("the refresh Dockerfile must be inside the mounted setup root".into()))?;
+                            (
+                                crate::data::templates::audit_prompts::dockerfile_audit_prompt(
+                                    &std::path::Path::new("/workspace").join(relative),
+                                )?,
+                                None,
+                            )
+                        }
+                    };
 
                     let run_opts = AgentRunOptions {
                         yolo: None,
@@ -864,7 +895,8 @@ impl ReadyEngine {
                         plan: None,
                         allowed_tools: vec![],
                         disallowed_tools: vec![],
-                        initial_prompt: Some(ready_audit_prompt().to_string()),
+                        initial_prompt: Some(prompt),
+                        workspace_plan,
                         allow_docker: self.options.allow_docker,
                         non_interactive: self.options.non_interactive,
                         model: None,
@@ -875,47 +907,26 @@ impl ReadyEngine {
                         image_tag_override: None,
                         ..Default::default()
                     };
-                    match self.agent_engine.build_options(
+                    self.summary.audit = match crate::engine::agent::audit::run(
+                        &self.agent_engine,
+                        &self.runtime,
                         &self.session,
                         &self.options.agent,
                         &run_opts,
-                    ) {
-                        Err(e) => {
-                            self.summary.audit = StepStatus::Failed(e.to_string());
+                        frontend,
+                    )
+                    .await
+                    {
+                        Ok(()) => StepStatus::Done,
+                        Err(crate::engine::init::AuditRunFailure::Launch(reason)) => {
+                            StepStatus::Failed(format!(
+                                "the refresh agent could not be launched: {reason}"
+                            ))
                         }
-                        Ok(options) => match ResolvedAgentOptions::container(options)
-                            .and_then(|o| self.runtime.build(o))
-                        {
-                            Err(e) => {
-                                self.summary.audit = StepStatus::Failed(e.to_string());
-                            }
-                            Ok(instance) => {
-                                let container_fe = frontend.container_frontend();
-                                match instance.run_with_frontend(container_fe) {
-                                    Err(e) => {
-                                        self.summary.audit = StepStatus::Failed(e.to_string());
-                                    }
-                                    Ok(mut exec) => match exec.wait().await {
-                                        Err(e) => {
-                                            self.summary.audit = StepStatus::Failed(e.to_string());
-                                        }
-                                        Ok(exit) => {
-                                            if exit.exit_code == 0 {
-                                                self.summary.audit = StepStatus::Done;
-                                            } else {
-                                                self.summary.audit = StepStatus::Failed(format!(
-                                                    "audit exited with code {}",
-                                                    exit.exit_code
-                                                ));
-                                            }
-                                        }
-                                    },
-                                }
-                            }
-                        },
-                    }
-                } else {
-                    self.summary.audit = StepStatus::Skipped;
+                        Err(crate::engine::init::AuditRunFailure::Audit(reason)) => {
+                            StepStatus::Failed(reason)
+                        }
+                    };
                 }
                 ReadyPhase::RebuildingAfterAudit
             }
@@ -1007,82 +1018,74 @@ impl ReadyEngine {
                                     &ReadyStep::RebuildingAfterAudit.into(),
                                     StepStatus::Failed(msg),
                                 );
+                                self.phase = ReadyPhase::Complete;
+                                return Ok(self.phase.clone());
                             }
                         }
 
-                        // Issue 9: Also rebuild agent images that layer FROM the project base.
-                        let awman_dir = git_root.join(".awman");
-                        if awman_dir.exists() {
-                            if let Ok(entries) = std::fs::read_dir(&awman_dir) {
-                                for entry in entries.flatten() {
-                                    let name = entry.file_name();
-                                    let name_str = name.to_string_lossy().to_string();
-                                    if name_str.starts_with("Dockerfile.") {
-                                        let agent =
-                                            name_str.strip_prefix("Dockerfile.").unwrap_or("");
-                                        if !agent.is_empty() {
-                                            let prepared = async {
-                                                let name = AgentName::new(agent)?;
-                                                let def = if agent == self.options.agent.as_str() {
-                                                    self.definition.clone().expect("ready resolved the selected definition")
-                                                } else {
-                                                    self.agent_engine.resolve_definition(&self.session, &name)?
-                                                };
-                                                let sync = crate::engine::agent::provision_agent_dockerfile(
-                                                    &def, &crate::data::RepoDockerfilePaths::new(&git_root), &tag,
-                                                ).await?;
-                                                Ok::<_, EngineError>((def, sync))
-                                            }.await;
-                                            let (definition, sync) = match prepared {
-                                                Ok(prepared) => prepared,
-                                                Err(error) => {
-                                                    frontend.report_step_status(
-                                                        &ReadyStep::BuildAgentImageFor(
-                                                            agent.into(),
-                                                        )
-                                                        .into(),
-                                                        StepStatus::Failed(error.to_string()),
-                                                    );
-                                                    continue;
-                                                }
-                                            };
-                                            for warning in sync.warnings {
-                                                frontend.write_message(crate::data::message::UserMessage {
-                                                    level: crate::data::message::MessageLevel::Warning, text: warning,
-                                                });
-                                            }
-                                            let agent_tag = agent_image_tag(&git_root, agent);
-                                            let mut agent_sink = |line: &str| {
-                                                frontend.report_step_status(
-                                                    &SetupStep::output(line),
-                                                    StepStatus::Running,
-                                                );
-                                            };
-                                            let result = self.runtime.build_image(
-                                                &setup_build_request(
-                                                    &setup,
-                                                    &agent_tag,
-                                                    &entry.path(),
-                                                    &git_root,
-                                                    self.options.no_cache,
-                                                ),
-                                                &mut agent_sink,
-                                            );
-                                            if let Err(error) = result {
-                                                frontend.report_step_status(
-                                                    &ReadyStep::BuildAgentImageFor(agent.into())
-                                                        .into(),
-                                                    StepStatus::Failed(
-                                                        crate::engine::agent::custom_build_failure(
-                                                            &definition,
-                                                            error,
-                                                        ),
-                                                    ),
-                                                );
-                                            }
-                                        }
-                                    }
+                        let paths = RepoDockerfilePaths::new(&git_root);
+                        let (buildable, skipped) =
+                            crate::engine::agent::AgentRegistry::buildable_agent_dockerfiles(
+                                &self.session,
+                                paths.discover_agent_dockerfiles(),
+                            );
+                        for agent in skipped {
+                            frontend.write_message(crate::data::message::UserMessage {
+                                level: crate::data::message::MessageLevel::Warning,
+                                text: format!("skipped .awman/Dockerfile.{agent}: no trusted agent definition"),
+                            });
+                        }
+                        for (agent, dockerfile) in buildable {
+                            let result = async {
+                                let name = AgentName::new(&agent)?;
+                                let definition =
+                                    self.agent_engine.resolve_definition(&self.session, &name)?;
+                                let sync = crate::engine::agent::provision_agent_dockerfile(
+                                    &definition,
+                                    &paths,
+                                    &tag,
+                                )
+                                .await?;
+                                for warning in sync.warnings {
+                                    frontend.write_message(crate::data::message::UserMessage {
+                                        level: crate::data::message::MessageLevel::Warning,
+                                        text: warning,
+                                    });
                                 }
+                                let mut sink = |line: &str| {
+                                    frontend.report_step_status(
+                                        &SetupStep::output(line),
+                                        StepStatus::Running,
+                                    )
+                                };
+                                self.runtime
+                                    .build_image(
+                                        &setup_build_request(
+                                            &setup,
+                                            &agent_image_tag(&git_root, &agent),
+                                            &dockerfile,
+                                            &git_root,
+                                            self.options.no_cache,
+                                        ),
+                                        &mut sink,
+                                    )
+                                    .map_err(|error| {
+                                        EngineError::Other(
+                                            crate::engine::agent::custom_build_failure(
+                                                &definition,
+                                                error,
+                                            ),
+                                        )
+                                    })
+                            }
+                            .await;
+                            if let Err(error) = result {
+                                let status = StepStatus::Failed(format!("{agent}: {error}"));
+                                self.summary.image_rebuild = status.clone();
+                                frontend.report_step_status(
+                                    &ReadyStep::BuildAgentImageFor(agent).into(),
+                                    status,
+                                );
                             }
                         }
                     } else {

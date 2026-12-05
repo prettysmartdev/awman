@@ -977,13 +977,13 @@ fn recreating_the_primary_does_not_adopt_the_previous_runs_secondaries() {
 }
 
 #[tokio::test]
-async fn recreate_is_refused_before_the_primary_is_touched_while_old_secondaries_exist() {
+async fn recreate_resets_every_repository_and_tracks_the_new_checkouts() {
     use awman::command::commands::{
         api_server::event_bus::EventBus,
         worktree_lifecycle::{ExistingWorktreeChoice, ExistingWorktreeDecision},
     };
     use awman::frontend::api::command_frontend::ApiDispatchFrontend;
-    let s = crate::support::sandbox("command::project::worktrees::teardown_effects::recreate_is_refused_before_the_primary_is_touched_while_old_secondaries_exist");
+    let s = crate::support::sandbox("command::project::worktrees::teardown_effects::recreate_resets_every_repository_and_tracks_the_new_checkouts");
     let f = fixture(&s, false, false);
     let git = Arc::new(GitEngine::with_env(f.env.clone()));
     let plan = || {
@@ -1005,46 +1005,73 @@ async fn recreate_is_refused_before_the_primary_is_touched_while_old_secondaries
         &mut sink,
     )
     .unwrap();
-    // The previous run committed work on the primary branch.
-    std::fs::write(c[0].run_checkout.join("work.txt"), "kept\n").unwrap();
-    for args in [
-        vec!["add", "-A"],
-        vec![
-            "-c",
-            "user.name=Agent",
-            "-c",
-            "user.email=agent@example.test",
-            "commit",
-            "-q",
-            "-m",
-            "primary work",
-        ],
-    ] {
-        s.command("git")
-            .args(args)
-            .current_dir(&c[0].run_checkout)
-            .run()
-            .assert_success();
+    // Both repositories contain previous run commits and uncommitted files.
+    for checkout in &c {
+        std::fs::write(checkout.run_checkout.join("work.txt"), "old run\n").unwrap();
+        for args in [
+            vec!["add", "-A"],
+            vec![
+                "-c",
+                "user.name=Agent",
+                "-c",
+                "user.email=agent@example.test",
+                "commit",
+                "-q",
+                "-m",
+                "primary work",
+            ],
+        ] {
+            s.command("git")
+                .args(args)
+                .current_dir(&checkout.run_checkout)
+                .run()
+                .assert_success();
+        }
+        std::fs::write(checkout.run_checkout.join("untracked.txt"), "old edits\n").unwrap();
     }
-    let head = git.head_sha(&c[0].run_checkout).unwrap();
     drop(first);
     let mut again = plan();
     let bus = EventBus::new(64);
     let mut frontend = ApiDispatchFrontend::new("exec workflow", &[], bus.sender());
-    let error = again
-        .prepare(
+    // The production static/dynamic commands prepare a cloned primary
+    // lifecycle, then hand its creation evidence back to the set.
+    let mut primary = again.primary_lifecycle().unwrap();
+    let path = primary
+        .prepare_with_existing(
             &mut frontend,
             ExistingWorktreeChoice::Explicit(ExistingWorktreeDecision::Recreate),
         )
         .await
-        .unwrap_err();
-    assert_eq!(error.code(), "project_worktree_recreate_blocked", "{error}");
-    assert!(error.to_string().contains("'web'"), "{error}");
-    // Nothing was deleted: the primary worktree, its branch and commit survive.
-    assert!(c[0].run_checkout.join("work.txt").is_file());
-    assert_eq!(git.head_sha(&c[0].run_checkout).unwrap(), head);
-    assert!(git.branch_exists(&c[0].original_root, &c[0].branch));
-    assert!(c[1].run_checkout.exists());
+        .unwrap();
+    let (fresh, guard) = again
+        .after_primary_guarded(
+            awman::command::commands::worktree_lifecycle::PrimaryWorktree {
+                path,
+                reused: true,
+                branch: Some(primary.branch().into()),
+                created: primary.created_worktree().cloned(),
+                resumed: false,
+            },
+            &mut sink,
+        )
+        .unwrap();
+    for (old, new) in c.iter().zip(&fresh) {
+        assert_eq!(old.binding, new.binding);
+        assert_eq!(old.run_checkout, new.run_checkout);
+        assert!(new.created_by_run);
+        assert!(!new.run_checkout.join("work.txt").exists());
+        assert!(!new.run_checkout.join("untracked.txt").exists());
+        assert_eq!(
+            git.head_sha(&new.run_checkout).unwrap(),
+            git.head_sha(&new.original_root).unwrap()
+        );
+    }
+    // A later prelaunch failure cleans up both new worktrees and branches.
+    guard.cleanup(&mut sink);
+    for checkout in &fresh {
+        assert!(!checkout.run_checkout.exists());
+        assert!(!git.branch_exists(&checkout.original_root, &checkout.branch));
+    }
 }
 
 #[test]

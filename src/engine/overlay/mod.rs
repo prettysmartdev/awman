@@ -18,62 +18,6 @@ use crate::engine::container::options::{OverlayPermission, OverlaySpec};
 use crate::engine::error::EngineError;
 use crate::engine::overlay::prerequisite_grants::GrantTarget;
 
-/// Top-level entries in `~/.claude/` that the legacy code excludes when
-/// preparing a sanitized overlay copy. Single source of truth.
-pub const CLAUDE_DENYLIST: &[&str] = &[
-    "projects",
-    "sessions",
-    "session-env",
-    "debug",
-    "file-history",
-    "history.jsonl",
-    "telemetry",
-    "downloads",
-    "ide",
-    "shell-snapshots",
-    "paste-cache",
-    // The host copy contains the refresh token.  Containers receive only the
-    // awman-authored, refresh-token-free replacement planted below. The
-    // case-insensitive, every-depth guard in `is_denied_credential_name` is the
-    // real enforcement (INV-2); this entry keeps the exact top-level name in the
-    // single-source list.
-    ".credentials.json",
-];
-
-/// Credential filenames that must NEVER be copied into a staged Claude settings
-/// overlay at ANY recursion depth, matched case-insensitively so
-/// `.Credentials.json` (or any other case variant) cannot smuggle a copy of the
-/// host refresh token into the read-write `~/.claude` bind mount (INV-2).
-const CLAUDE_CREDENTIAL_DENYLIST: &[&str] = &[".credentials.json"];
-
-/// True when `name` is a host-credential filename we must never mount. Compared
-/// with `eq_ignore_ascii_case`, so case variants are rejected too.
-fn is_denied_credential_name(name: &str) -> bool {
-    CLAUDE_CREDENTIAL_DENYLIST
-        .iter()
-        .any(|denied| name.eq_ignore_ascii_case(denied))
-}
-
-/// Opaque filesystem identity used to reject a hard link or alias that points
-/// at the very same inode as the host `.credentials.json`, regardless of the
-/// name it wears. On unix this is `(dev, ino)`; elsewhere the canonical path.
-#[cfg(unix)]
-type FileIdentity = (u64, u64);
-#[cfg(not(unix))]
-type FileIdentity = PathBuf;
-
-#[cfg(unix)]
-fn file_identity(path: &Path) -> Option<FileIdentity> {
-    use std::os::unix::fs::MetadataExt;
-    // `metadata` follows symlinks intentionally: an alias pointing at the host
-    // credential resolves to the same (dev, ino) as the credential itself.
-    std::fs::metadata(path).ok().map(|m| (m.dev(), m.ino()))
-}
-#[cfg(not(unix))]
-fn file_identity(path: &Path) -> Option<FileIdentity> {
-    std::fs::canonicalize(path).ok()
-}
-
 // `ContextScope` and `DirectorySpec` are Layer 0: the overlay grammar in
 // `data::config::overlays` parses both, and a Layer 0 parser cannot name a
 // Layer 1 type (WI 0114 F-27). Re-exported here for one release so existing
@@ -162,11 +106,8 @@ pub struct OverlayEngine {
     /// for testability; defaults to the real host-keychain reader.
     secret_files_provider: AgentSecretFilesProvider,
     credential_provider: AgentCredentialFileProvider,
-    /// Sanitized temp directories that back agent-settings overlays. Held
-    /// here so the directories live as long as this engine instance and are
-    /// removed on `Drop` (RAII via `tempfile::TempDir`). This prevents the
-    /// sanitized `~/.claude.json` and copied `~/.claude/` contents from
-    /// leaking to `/tmp` after process exit.
+    /// Settings copies waiting for a launch to take their mount guards.
+    /// Inspection-only callers retain them until the engine drops.
     sanitized: std::sync::Mutex<Vec<tempfile::TempDir>>,
     skill_carriers:
         std::sync::Mutex<HashMap<PathBuf, crate::engine::container::options::MountGuard>>,
@@ -479,6 +420,33 @@ impl OverlayEngine {
         self
     }
 
+    /// Transfer private settings directories to
+    /// the execution that uses them, rather than retaining them in a daemon.
+    pub(crate) fn take_settings_mount_guards(
+        &self,
+        overlays: &[OverlaySpec],
+    ) -> Result<Vec<crate::engine::container::options::MountGuard>, EngineError> {
+        let mut pending = self
+            .sanitized
+            .lock()
+            .map_err(|_| EngineError::Config("settings staging lock unavailable".into()))?;
+        let mut guards = Vec::new();
+        let mut index = 0;
+        while index < pending.len() {
+            if overlays
+                .iter()
+                .any(|spec| spec.host_path.starts_with(pending[index].path()))
+            {
+                guards.push(crate::engine::container::options::MountGuard::new_dir(
+                    pending.swap_remove(index),
+                ));
+            } else {
+                index += 1;
+            }
+        }
+        Ok(guards)
+    }
+
     /// Replace the keychain provider. Used in tests to substitute a stub for
     /// the OS-keychain reader so the test suite stays deterministic and never
     /// reads a developer's real credentials.
@@ -492,16 +460,6 @@ impl OverlayEngine {
     pub fn with_credential_provider(mut self, provider: AgentCredentialFileProvider) -> Self {
         self.credential_provider = provider;
         self
-    }
-
-    /// Track a sanitized tempdir so its cleanup is deferred until this
-    /// engine is dropped.
-    fn retain_tempdir(&self, dir: tempfile::TempDir) -> PathBuf {
-        let path = dir.path().to_path_buf();
-        if let Ok(mut guard) = self.sanitized.lock() {
-            guard.push(dir);
-        }
-        path
     }
 
     /// Build the resolved overlay set for a request. Deduplicated by
@@ -659,6 +617,7 @@ impl OverlayEngine {
                     session.git_root(),
                     request.container_home.as_deref(),
                     request.materialize_credentials,
+                    session.project_membership().is_some(),
                     crate::data::fs::data_paths::data_home(session.env())
                         .ok()
                         .as_deref(),
@@ -685,8 +644,11 @@ impl OverlayEngine {
                     &pin.setup_root,
                 )
                 .map_err(EngineError::Data)?;
+                // Known adapters isolate native discovery through sealed masks
+                // in AgentEngine. Unknown adapters retain the source refusal.
                 if let Some(native) = definition
                     .as_ref()
+                    .filter(|def| def.repo_skill_discovery.is_none())
                     .and_then(|def| def.skills_mount.as_deref())
                 {
                     dirs.check_native_repo_sources(
@@ -706,8 +668,12 @@ impl OverlayEngine {
                     &request.container_home,
                     session.git_root(),
                 )? {
-                    self.separate_skill_settings_mount(&mut by_key, &settings_keys, &spec)?;
-                    skills::validate_skill_mount(&by_key, &spec)?;
+                    self.prepare_nested_skill_mount(
+                        &by_key,
+                        &settings_keys,
+                        &spec,
+                        profile.is_some(),
+                    )?;
                     let key = OverlayPathResolver::conflict_key(&spec.host_path);
                     insert_or_merge(&mut by_key, key, spec);
                 }
@@ -834,63 +800,6 @@ impl OverlayEngine {
             permission: spec.permission,
         })
     }
-}
-
-fn copy_dir_all(src: &Path, dst: &Path) -> std::io::Result<()> {
-    std::fs::create_dir_all(dst)?;
-    if let Ok(entries) = std::fs::read_dir(src) {
-        for entry in entries.flatten() {
-            let target = dst.join(entry.file_name());
-            if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
-                copy_dir_all(&entry.path(), &target)?;
-            } else {
-                std::fs::copy(entry.path(), target)?;
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Recursively copy a subtree of the host `~/.claude` into a staged overlay
-/// while applying the credential guard at EVERY depth (INV-2, BLOCKING-1):
-/// files whose name matches the credential denylist (case-insensitively),
-/// symlinks and other non-regular entries, and any file sharing the host
-/// credential's inode identity are all skipped. Unlike `copy_dir_all` this
-/// never follows a symlink and never copies a nested `.credentials.json`.
-fn copy_claude_tree_secure(
-    src: &Path,
-    dst: &Path,
-    host_credential: &Option<FileIdentity>,
-) -> std::io::Result<()> {
-    std::fs::create_dir_all(dst)?;
-    if let Ok(entries) = std::fs::read_dir(src) {
-        for entry in entries.flatten() {
-            let name = entry.file_name();
-            let name_str = name.to_string_lossy();
-            if is_denied_credential_name(&name_str) {
-                continue;
-            }
-            let src_path = entry.path();
-            let Ok(meta) = std::fs::symlink_metadata(&src_path) else {
-                continue;
-            };
-            if meta.file_type().is_symlink() {
-                continue;
-            }
-            let target = dst.join(&name);
-            if meta.is_dir() {
-                copy_claude_tree_secure(&src_path, &target, host_credential)?;
-            } else if meta.is_file() {
-                let identity = file_identity(&src_path);
-                if identity.is_some() && identity == *host_credential {
-                    continue;
-                }
-                std::fs::copy(&src_path, &target)?;
-            }
-            // Any other file type is never mounted.
-        }
-    }
-    Ok(())
 }
 
 /// Parse a Dockerfile for the last non-root `USER` directive and return

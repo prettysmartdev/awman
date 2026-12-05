@@ -216,7 +216,9 @@ pub fn decide(
         label: label.into(),
         hint,
     };
-    let observer_hint = || "Read-only observers can view projects but not change them.".to_string();
+    let observer_hint = || {
+        "Read-only observers can view projects but not change them. Open an interactive owner session or ask the local owner to make the change.".to_string()
+    };
     let mut actions = Vec::new();
 
     // Open the editor (read the baseline or the repair review).
@@ -225,7 +227,7 @@ pub fn decide(
             A::OpenEditor,
             Some(U::BindingUnauthorized),
             "Edit",
-            "This project binds directories outside the ones you may open.".into(),
+            "This project binds directories outside the ones you may open. Select an authorized project or ask the local owner to review its bindings.".into(),
         ),
         _ if !approved => state(
             A::OpenEditor,
@@ -251,7 +253,7 @@ pub fn decide(
             A::EditMetadata,
             Some(U::BindingUnauthorized),
             "Save",
-            "You may only change projects whose every directory you may open.".into(),
+            "You may only change projects whose every directory you may open. Ask the local owner to review the bindings or make this change.".into(),
         ),
         _ if !approved => state(
             A::EditMetadata,
@@ -265,9 +267,10 @@ pub fn decide(
         ),
         _ if busy_setup => state(
             A::EditMetadata,
-            Some(U::InUse),
+            None,
             "Save",
-            "An agent is editing this project's setup; save after it finishes.".into(),
+            "You can edit a draft now. Use Review and save to check what is blocking the setup lease; finish active runs or follow the recovery steps shown there, then check again."
+                .into(),
         ),
         _ => state(
             A::EditMetadata,
@@ -294,9 +297,9 @@ pub fn decide(
         ),
         ActionCaller::LocalOwner if busy_setup => state(
             A::EditConfig,
-            Some(U::InUse),
+            None,
             "Settings",
-            "An agent is editing this project's setup; save after it finishes.".into(),
+            "You can edit a draft now. Use Review and save to check what is blocking the setup lease; finish active runs or follow the recovery steps shown there, then check again.".into(),
         ),
         ActionCaller::LocalOwner => state(
             A::EditConfig,
@@ -509,8 +512,8 @@ mod tests {
             ..Default::default()
         };
         let p = decide(ActionCaller::LocalOwner, true, true, "S", "s", writer);
-        assert!(!p.is_available(A::EditMetadata));
-        assert!(!p.is_available(A::EditConfig));
+        assert!(p.is_available(A::EditMetadata));
+        assert!(p.is_available(A::EditConfig));
         assert!(!p.is_available(A::Delete));
         let unknown = ProjectUseState {
             unknown: true,

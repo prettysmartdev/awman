@@ -42,6 +42,9 @@ pub(super) struct Launch {
     pub mounts: Vec<(PathBuf, PathBuf, bool)>,
     pub working_dir: Option<PathBuf>,
     pub prompt: Option<String>,
+    pub mode_flags: Vec<String>,
+    pub additional_dirs: Vec<(String, PathBuf)>,
+    pub codex_settings_files: Vec<String>,
 }
 
 /// Records every image build and container launch; never runs anything.
@@ -147,6 +150,19 @@ impl AgentRuntimeEngine for Recorder {
                 .collect(),
             working_dir: options.working_dir.clone(),
             prompt: options.seeded_prompt.clone(),
+            mode_flags: options.agent_mode_flags.clone(),
+            additional_dirs: options.agent_add_dirs.clone(),
+            codex_settings_files: options
+                .overlays
+                .iter()
+                .find(|m| m.container_path.ends_with(".codex"))
+                .map(|m| {
+                    std::fs::read_dir(&m.host_path)
+                        .unwrap()
+                        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                        .collect()
+                })
+                .unwrap_or_default(),
         });
         Err(EngineError::Other(
             "captured by the recording runtime".into(),

@@ -144,15 +144,15 @@ A few settings choose machinery that a running awman process builds once, so the
 - `runtime.builtin.stateDir` (only when the runtime is `builtin`; also `AWMAN_RUNTIME_BUILTIN_STATE_DIR`), and
 - `agents.auth.refresh.enabled`, `.threshold` and `.tick`.
 
-The TUI, the daemon and the squad daemon resolve these once at startup, from the global file, environment variables and any startup `--set`, with the normal precedence. Everything else in the reference table (builtin `network`, `vcpus`, `memory`, `rootDisk`, `mountQuota`, image sources and `builder.enabled`, agent choice, flags, workflow and automation settings) is resolved per session and keeps working per command.
+These keys are global-only: set them in the global config file, an environment variable or a startup `--set`, never in a repository or project config file. Every awman process (a one-shot CLI command, the TUI, the daemon and the squad daemon) resolves them once at startup with the normal precedence, so the same command behaves the same from every surface. Everything else in the reference table (builtin `network`, `vcpus`, `memory`, `rootDisk`, `mountQuota`, image sources and `builder.enabled`, agent choice, flags, workflow and automation settings) is resolved per session and keeps working per command.
 
-A one-shot CLI command (`awman chat`, `awman exec …`) is its own process, so it honours these settings from your global file, environment, repository and `--set` for that run. A command submitted to a process that is already running cannot change them. A `--set` in the TUI command box or in an API command's `args` that differs from what the process is running, or a repository value for `stateDir` or the refresh settings that differs from it, is refused before anything is created (over the API: HTTP 409, code `process_scoped_setting`):
+A command submitted to a process that is already running cannot change them. A `--set` in the TUI command box or in an API command's `args` that differs from what the process is running is refused before anything is created (over the API: HTTP 409, code `process_scoped_setting`):
 
 ```text
 `runtime.kind` is fixed for this awman process (running with docker; requested builtin). Restart the daemon or TUI with `--set runtime.kind=builtin`, or change the global config and restart.
 ```
 
-A request that names the value the process already uses is accepted (equivalent durations such as `60s` and `1m` count as equal). A repository config file cannot hold `runtime.kind` at all; it is global-only. `awman config set` can still write a process-scoped key for the next start, but a reload does not apply it (`restart the daemon to apply`).
+A request that names the value the process already uses is accepted (equivalent durations such as `60s` and `1m` count as equal). A repository or project config file that sets one of these keys is a configuration error naming the key; move the value to the global config. `awman config set` can still write a process-scoped key for the next start, but a reload does not apply it (`restart the daemon to apply`).
 
 An invalid or unavailable runtime is never replaced by Docker. If the global file is malformed, edit it directly. If it is valid but names a runtime this host cannot use, give the repair command a valid startup override, for example `awman --set runtime.kind=docker config set runtime.kind docker`.
 
@@ -215,7 +215,7 @@ The primary repository is the one chosen for the tab. Other repositories' files 
 
 **Work-item settings use the same rule in both setup modes:** defaults → global → primary repository → project overrides. Each setting inherits separately, so setting only `workItems.dir` in the project keeps the primary's source and template. Task, environment and command overrides still take priority. HTTP provider definitions remain global-only.
 
-Restrictions are the exception. In both modes, the `runtime.builtin.network.*` and `workflows.prerequisites.*` restrictions in the project file and in **every** bound repository's `.awman/config.json` apply together, within the limits your global settings allow. Adding or switching the primary repository cannot drop one. If they cannot be satisfied, the command stops and names the repository and key. A `runtime.builtin.stateDir` in any of these files must match the one the awman process is using.
+Restrictions are the exception. In both modes, the `runtime.builtin.network.*` and `workflows.prerequisites.*` restrictions in the project file and in **every** bound repository's `.awman/config.json` apply together, within the limits your global settings allow. Adding or switching the primary repository cannot drop one. If they cannot be satisfied, the command stops and names the repository and key.
 
 The project creation preview checks every bound repository config before saving. An invalid file, including one with an old `agent` key, must be fixed in that repository; use `agents.default` for the default agent. A project already created with such a file can open tabs after the file is corrected.
 
@@ -247,7 +247,7 @@ With **project-owned setup**, creating the project adds `config.json`, a `Docker
 
 If a required setup file is missing or unreadable, awman says so and stops. Adding a repository or changing the primary does not change the setup source. Workflow arguments can also name files in the invoking directory; [prerequisite review resolves colliding names](05-workflows.md#selecting-workflow-inputs).
 
-**Project skills.** A named project uses skills from its selected setup source: `<project>/.awman/skills/` with project-owned setup, or the primary repository's `.claude/skills/` with primary-repository setup. Bound sibling repositories are not searched. A selected project skill takes precedence over a same-named global skill; explicitly requested global skills remain available through [`skill()` overlays](08-overlays.md#skillname). If another bound repository (or a folder between a repository root and the working directory) has a skill directory the agent's CLI would discover there, such as `.claude/skills`, `.agents/skills`, `.opencode/skill` or `.github/skills`, awman refuses that launch rather than risk using the competing skills. Named-project ACP and sandbox launches are not supported.
+**Project skills.** A named project uses skills from its selected setup source: `<project>/.awman/skills/` with project-owned setup, or the primary repository's `.claude/skills/` with primary-repository setup. Bound sibling repositories are not searched. A selected project skill takes precedence over a same-named global skill; explicitly requested global skills remain available through [`skill()` overlays](08-overlays.md#skillname). If another bound repository (or a folder between a repository root and the working directory) has a skill directory the agent's CLI would discover there, such as `.claude/skills`, `.agents/skills`, `.opencode/skill` or `.github/skills`, awman's built-in agent adapters hide those directories inside the container and deliver the selected setup's skills separately. Your repository files stay unchanged. Custom agents with unknown discovery rules, and native skill paths containing symlinks, still refuse unsafe delivery. Named-project ACP and sandbox launches are not supported.
 
 ### The project-folder build context
 
@@ -286,6 +286,12 @@ With project-owned setup, an agent can write the project's Dockerfile for you fr
 ready --refresh
 ```
 
+The refresh opens the full interactive agent window in the TUI. You can type
+answers and instructions just as in `chat`; resizing the window also resizes
+the agent terminal. On the CLI, `awman ready --refresh` gives the agent control
+of your terminal until it exits. Use `--headless` to run without interaction;
+the CLI also uses headless mode when stdin is not a terminal.
+
 You can also run the refresh on a new or existing Dockerfile through the project setup command:
 
 ```text
@@ -296,6 +302,7 @@ project setup
 |---|---|
 | `--audit` | Run the refresh agent without asking |
 | `--no-audit` | Don't run it, and don't ask |
+| `--headless` | Use unattended setup answers; with `--audit`, run the agent without interaction |
 | `--build` | Build the project's images, even when the agent is not run |
 | `--agent <name>` | Prepare and run with this agent instead of the configured default |
 
@@ -306,13 +313,23 @@ When you accept:
 1. awman creates the base and agent Dockerfiles if they are missing, keeping existing ones.
 2. It builds images from them, so the agent has somewhere to run.
 3. The agent runs with every bound repository at `/workspace/repos/<slug>` and the project folder at `/awman/project`. It is asked to check each repository's manifests, build and test commands, CI settings and tooling, then update the one base Dockerfile with pinned tools for the whole project, keep your useful customizations, and report requirements that conflict.
-4. awman rebuilds the base image, then the selected agent's image and those of the other agent Dockerfiles in the folder. An `.awman/Dockerfile.<name>` is built only when `<name>` is an agent awman knows and trusts (a built-in agent or an approved [custom agent](15-custom-agents.md)); any other is skipped with a warning. `project setup --build` follows the same rule.
+4. After the agent exits successfully, awman rebuilds the base image, then the selected agent's image and those of the other agent Dockerfiles in the folder. An `.awman/Dockerfile.<name>` is built only when `<name>` is an agent awman knows and trusts (a built-in agent or an approved [custom agent](15-custom-agents.md)); any other is skipped with a warning. `project setup --build` follows the same rule.
 
 The result is one shared toolchain: every session in the project runs in an agent image built on that base image.
 
+On the builtin runtime, enable `runtime.builtin.builder.enabled` and select a
+local `apple-local` or `docker-local` image source to build these images. The
+refresh uses the project's effective settings: it builds in that source's store,
+imports the agent image before the audit, then rebuilds and imports the project
+agent images after the audit succeeds. With the builder disabled or another
+source type, preparation imports existing images from the configured source;
+it cannot build the Dockerfile changes locally. The result reports that rebuilding is unavailable; it does not claim that the changed images were prepared.
+
 The repositories are mounted read-only for the refresh agent; only the project folder at `/awman/project` is writable. If launching, the agent run or the rebuild fails, awman reports which, exits with an error, and keeps the project and its files so you can fix the problem and run it again. Declining launches nothing. The refresh needs an agent that [works in a project](03-agent-sessions.md#which-agents-work-in-a-project), such as Claude, Codex or Copilot.
 
-A primary-repository project has no project-wide refresh. To refresh its Dockerfile, run `ready --refresh` in a Default tab opened in that repository; that run sees only that repository.
+With primary-repository setup, `ready --refresh` in the project tab also examines every bound repository and updates the selected Dockerfile in the primary repository. The primary repository is writable; the other repositories are read-only. A Default tab refresh examines only its own repository.
+
+The refresh agent opens in the tab’s terminal, with keyboard input and resize support, on both local and daemon backends. It uses the same credential delivery as other agent sessions. The configured `runtime.dockerfile` is the target throughout setup, audit, and rebuilding. Docker and Apple Containers build directly; builtin uses its configured image source and builder. Docker Sandboxes (`sbx`) uses agent kits and refuses Dockerfile refresh explicitly. Cancelling or failing the refresh preserves existing files and reports that refresh did not complete.
 
 ### Managing projects
 
@@ -391,19 +408,42 @@ never been approved is identified separately.
 The `.locks` folder inside `projects/` is normal awman state. If an older failed deletion left `.deleted-*` folders there, inspect them for setup files you want to keep before removing them. They are not listed as projects.
 
 If awman stops unexpectedly during a project run, it may leave a use marker.
-On Docker, awman checks for project containers before clearing a marker it can
+On Docker and builtin, awman checks for project containers or VMs before clearing a marker it can
 prove is abandoned. Reconciliation runs at startup, during owner `project`
 commands, and when the owner's TUI project editor opens, previews or saves; a
 marker is retained while a project container may still be running, and while a
 running awman workspace still has the session open as a tab. The check is made
-against the same Docker daemon that started the run: after you switch runtime,
-Docker context or `DOCKER_HOST`, switch back to clear the marker. If the runtime
+against the same runtime that started the run: after you switch runtime,
+Docker context, `DOCKER_HOST` or builtin state directory, switch back to clear the marker. If the runtime
 cannot prove that no project container remains, the project stays protected
 and the operation reports that it is still in use. Browser and API-key callers
-never clear markers; recover from the owner's shell. Apple Containers and the builtin
-runtime do not currently provide this recovery inspection, so a stale marker
-there may continue to block project changes. Do not delete lease records by
+never clear markers; recover from the owner's shell. Builtin checks its sandbox catalog,
+including stopped VMs, in the state directory used by the run. Its image source and
+builder settings do not affect this check. Apple Containers does not currently provide
+this recovery inspection, so a stale marker there may continue to block project changes.
+The editor reports whether a session, a remaining container or an unavailable runtime
+is preventing recovery. Do not delete lease records by
 hand while a project may still be running.
+
+### Fixing project creation and editing problems
+
+Creation checks and **Review and save** identify the affected field and give a
+next step. A refused save keeps your draft. In the creation wizard, use
+**Shift+Tab** to return to earlier fields and **v** on the review page to check
+again. In the editor, **Esc** returns to the sections; fix the field and reopen
+**Review and save**. **PgUp/PgDn** scroll long problems and recovery instructions.
+
+| Problem | What to do |
+|---|---|
+| Duplicate name or repository slug | Choose a different name or slug. Slugs must be unique within the project, ignoring case. |
+| Missing or inaccessible repository | Check that the checkout exists on the machine running awman and that your account can access it. Restore it or correct the binding. |
+| Overlapping repositories | Keep one binding for a directory and its children. Separate worktrees of the same Git repository also cannot be bound together. |
+| Invalid project setting | Follow the field's format help, or unset its project override to inherit a value. Global-only settings must be changed in global configuration. |
+| Project changed while editing | Your draft is kept. Review the latest project, then press **r** in **Review and save** to recheck the draft against it. |
+| Approval required | The local owner reviews the bindings and setup source before approving. Missing or changed paths must be repaired before approval. |
+| Previous container or VM remains | Finish or cancel its run. For stopped resources, review `awman clean --dry-run`, then run `awman clean` and confirm only after checking the list. Check the draft again afterwards. |
+| Runtime cannot be inspected | Restore access to the runtime that started the run, including its Docker daemon or builtin state directory. An idle tab alone is not evidence that an old VM is gone. |
+| Refresh or image build failed after creation | The project is kept. Fix the reported launch or build error; use `ready --refresh` in its tab to retry the refresh, or `ready` to retry preparation without requesting another refresh. |
 
 ---
 
@@ -1105,7 +1145,7 @@ These `sbx` errors stop a launch or `awman ready` before an agent starts. None f
 
 The `runtime.builtin.*` keys are read only when `runtime.kind` is `builtin`. They can appear in both the global and the repo config; repo values win per key, and the `images` and `registries` maps are replaced as a whole when the repo sets them. Unknown keys are rejected. `network`, `vcpus`, `memory`, `rootDisk`, `mountQuota`, `registries`, the image sources and `builder.enabled` are resolved for each session from that session's own repo, so the TUI, the API and squad each honour the repo a session runs in, even when several repos share one awman process. A workflow worktree keeps the `runtime.builtin` settings of the checkout you launched from, so a narrowing you haven't committed still applies. An invalid repo setting (for example one that widens the global `network`) fails that repo's launches only; it doesn't stop a TUI or API server started in that repo, and other runtimes never read it.
 
-`runtime.builtin.stateDir` is the exception: the state directory is process-wide. If a repo's `stateDir` resolves to a different directory than the one the awman process uses, the launch is refused with an error naming both paths (`this repository's runtime.builtin.stateDir resolves to <repo path>, but this awman process uses the builtin state directory <process path>`). Remove the repo's `stateDir` or set it to the process's path. `AWMAN_RUNTIME_BUILTIN_STATE_DIR` and `--set` outrank every file, so they never cause this mismatch.
+`runtime.builtin.stateDir` is the exception: the state directory is process-wide, so it is global-only. A repository or project config file that sets it is refused with an error naming the key; set it in the global config, `AWMAN_RUNTIME_BUILTIN_STATE_DIR` or a startup `--set` instead.
 
 ```json
 {
@@ -1210,9 +1250,9 @@ have the effective defaults above.
 | `agents.flags.*` | list<string> | `[]` | task | no | no | `AWMAN_AGENTS_FLAGS_<NAME>` | Extra arguments appended to the named agent's launch command. |
 | `agents.yolo.disallowedTools` | list<string> | `[]` | task | no | no | `AWMAN_AGENTS_YOLO_DISALLOWED_TOOLS` | Tools an agent may not use in yolo mode. |
 | `agents.auth.mode` | enum `keychain\|passthrough\|none` | `"keychain"` | repo | no | no | `AWMAN_AGENTS_AUTH_MODE` | How host credentials are injected into agent containers. |
-| `agents.auth.refresh.enabled` | bool | `true` | repo | no | no | `AWMAN_AGENTS_AUTH_REFRESH_ENABLED` | Refresh agent credentials while an agent runs. |
-| `agents.auth.refresh.threshold` | duration | `"20m"` | repo | no | no | `AWMAN_AGENTS_AUTH_REFRESH_THRESHOLD` | Refresh a credential when it expires sooner than this. |
-| `agents.auth.refresh.tick` | duration | `"60s"` | repo | no | no | `AWMAN_AGENTS_AUTH_REFRESH_TICK` | How often credential expiry is checked. |
+| `agents.auth.refresh.enabled` | bool | `true` | global | no | no | `AWMAN_AGENTS_AUTH_REFRESH_ENABLED` | Refresh agent credentials while an agent runs. |
+| `agents.auth.refresh.threshold` | duration | `"20m"` | global | no | no | `AWMAN_AGENTS_AUTH_REFRESH_THRESHOLD` | Refresh a credential when it expires sooner than this. |
+| `agents.auth.refresh.tick` | duration | `"60s"` | global | no | no | `AWMAN_AGENTS_AUTH_REFRESH_TICK` | How often credential expiry is checked. |
 | `agents.programStatus.enabled` | bool | `true` | repo | no | no | `AWMAN_AGENTS_PROGRAM_STATUS_ENABLED` | Collect program status from agents. |
 | `agents.automation.startupTimeout` | duration | `"120s"` | task | no | no | `AWMAN_AGENTS_AUTOMATION_STARTUP_TIMEOUT` | How long an automation launch may take to become ready for a task (1s to 1h). |
 | `agents.automation.cancelTimeout` | duration | `"10s"` | task | no | no | `AWMAN_AGENTS_AUTOMATION_CANCEL_TIMEOUT` | Total time to stop an owned agent after cancellation is accepted (1s to 1h). |
@@ -1220,7 +1260,7 @@ have the effective defaults above.
 | `runtime.kind` | enum `docker\|apple\|sbx\|builtin` | `"docker"` | global | no | no | `AWMAN_RUNTIME_KIND` | Agent runtime; `sbx` and `builtin` are experimental. |
 | `runtime.baseImage` | string | `null` | repo | no | no | `AWMAN_RUNTIME_BASE_IMAGE` | Base image tag for setup and teardown containers. |
 | `runtime.dockerfile` | string | `"Dockerfile.dev"` | repo | no | no | `AWMAN_RUNTIME_DOCKERFILE` | Dockerfile, relative to the repo root, that agent images are built from. |
-| `runtime.builtin.stateDir` | string | `null` | repo | no | no | `AWMAN_RUNTIME_BUILTIN_STATE_DIR` | Absolute private state directory of the builtin runtime (default <AWMAN_HOME>/builtin). |
+| `runtime.builtin.stateDir` | string | `null` | global | no | no | `AWMAN_RUNTIME_BUILTIN_STATE_DIR` | Absolute private state directory of the builtin runtime (default <AWMAN_HOME>/builtin). |
 | `runtime.builtin.vcpus` | int 1..255 | `4` | repo | no | yes | `AWMAN_RUNTIME_BUILTIN_VCPUS` | Whole vCPUs per builtin agent VM. |
 | `runtime.builtin.memory` | size | `"4GiB"` | repo | no | no | `AWMAN_RUNTIME_BUILTIN_MEMORY` | Guest memory per builtin agent VM (at least 128MiB). |
 | `runtime.builtin.rootDisk` | size | `"30GiB"` | repo | no | no | `AWMAN_RUNTIME_BUILTIN_ROOT_DISK` | Writable root disk per builtin agent VM (at least 256MiB). |

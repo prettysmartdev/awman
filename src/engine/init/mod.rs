@@ -15,7 +15,7 @@ use crate::data::session::{AgentName, Session};
 use crate::data::setup_step::{InitStep, SetupStep};
 use crate::data::step_status::StepStatus;
 use crate::engine::agent::AgentEngine;
-use crate::engine::agent_runtime::{AgentRuntimeEngine, ResolvedAgentOptions};
+use crate::engine::agent_runtime::AgentRuntimeEngine;
 use crate::engine::error::EngineError;
 use crate::engine::git::GitEngine;
 use crate::engine::init::frontend::DockerfileSetupChoice;
@@ -24,6 +24,7 @@ use crate::engine::overlay::OverlayEngine;
 #[cfg(test)]
 mod contracts;
 pub mod frontend;
+mod images;
 pub mod phase;
 pub mod summary;
 
@@ -56,6 +57,7 @@ pub struct InitEngineOptions {
     /// and the project folder writable at `/awman/project`. `None` runs the
     /// ordinary single-repository init audit.
     pub audit: Option<AuditScope>,
+    pub audit_non_interactive: bool,
 }
 
 impl InitEngineOptions {
@@ -75,6 +77,7 @@ impl InitEngineOptions {
             git_root,
             dockerfile_setup_prompt,
             audit: None,
+            audit_non_interactive: false,
         }
     }
 }
@@ -90,6 +93,33 @@ pub struct AuditScope {
 }
 
 impl AuditScope {
+    pub fn for_primary_plan(
+        plan: Arc<ResolvedProjectWorkspace>,
+        dockerfile: &std::path::Path,
+    ) -> Result<Self, EngineError> {
+        let primary = plan
+            .repos()
+            .iter()
+            .find(|repo| repo.binding == plan.pin().primary)
+            .ok_or(EngineError::ProjectPlanMissing)?;
+        let relative = dockerfile.strip_prefix(&primary.host_path).map_err(|_| {
+            EngineError::Config("the audit Dockerfile must be inside the primary repository".into())
+        })?;
+        if primary.access.is_read_only()
+            || relative
+                .components()
+                .any(|c| !matches!(c, std::path::Component::Normal(_)))
+        {
+            return Err(EngineError::Config(
+                "the audit needs a writable Dockerfile inside the primary repository".into(),
+            ));
+        }
+        Ok(Self {
+            dockerfile_guest_path: primary.guest_path.join(relative),
+            plan,
+        })
+    }
+
     /// Build the scope from a plan with a project setup mount. The plan must
     /// be writable: the audit edits `/awman/project/Dockerfile.dev`.
     pub fn for_plan(plan: Arc<ResolvedProjectWorkspace>) -> Result<Self, EngineError> {
@@ -151,6 +181,7 @@ pub struct InitEngine {
     phase: InitPhase,
     summary: InitSummary,
     pending_dockerfile_path: Option<String>,
+    dockerfile_path: PathBuf,
     /// Whether `.awman/config.json` existed when init started. Captured in
     /// `Preflight` so the `UseExisting` decision can decide whether to merge
     /// into the existing file (via `SavingDockerfileConfig`) or fold the
@@ -182,6 +213,9 @@ pub struct InitEngine {
     /// The project config revision this run last wrote or was pinned at
     /// (project-owned roots only), for revision-checked settings writes.
     project_revision: Option<crate::data::project::ProjectRevision>,
+    image_preparer: Option<crate::engine::image_prep::AgentImagePreparer>,
+    #[cfg(test)]
+    local_builder: Option<Arc<dyn crate::engine::image_prep::builder::LocalImageBuilder>>,
 }
 
 impl InitEngine {
@@ -193,6 +227,9 @@ impl InitEngine {
         agent_engine: Arc<AgentEngine>,
         options: InitEngineOptions,
     ) -> Self {
+        let dockerfile_path = session
+            .effective_config()
+            .dockerfile_path(options.setup_root.path());
         Self {
             session,
             git_engine,
@@ -203,6 +240,7 @@ impl InitEngine {
             phase: InitPhase::Preflight,
             summary: InitSummary::default(),
             pending_dockerfile_path: None,
+            dockerfile_path,
             config_existed_at_start: false,
             repo_config: ConfigFile::default(),
             definition: None,
@@ -211,6 +249,9 @@ impl InitEngine {
             aspec_downloader: crate::engine::aspec::AspecDownloader::canonical(),
             audit_failure: None,
             project_revision: None,
+            image_preparer: None,
+            #[cfg(test)]
+            local_builder: None,
         }
     }
 
@@ -337,70 +378,81 @@ impl InitEngine {
         Ok(())
     }
 
-    /// Apply `edit` to the project-owned root `config.json` through the
-    /// project store: revision-checked against the pin (or this run's last
-    /// write), refusing metadata changes, and validated as a project file.
-    /// The repository config writer is never used for a project. A refused
-    /// write (another process edited the file, a writable setup lease is
-    /// held) is reported as a warning and leaves the file untouched.
+    /// Commit setup settings before launch leases, retaining the existing
+    /// binding authorities and accepting only this store write's new revision.
     fn save_project_settings(
         &mut self,
-        frontend: &mut dyn InitFrontend,
+        _frontend: &mut dyn InitFrontend,
         edit: &mut dyn FnMut(&mut serde_json::Value),
-    ) {
-        let SetupRoot::Project { project_id, .. } = &self.options.setup_root else {
-            return;
-        };
-        let warn = |frontend: &mut dyn InitFrontend, reason: String| {
-            frontend.write_message(crate::data::message::UserMessage {
-                level: crate::data::message::MessageLevel::Warning,
-                text: format!(
-                    "project config.json was not updated ({reason}); set the value with \
-                     `awman config set --project`"
-                ),
-            });
-        };
-        let Some(expected) = self.project_revision.clone() else {
-            return warn(frontend, "the session is not pinned to this project".into());
-        };
-        let store = match crate::data::project::ProjectStore::from_env(self.session.env()) {
-            Ok(store) => store,
-            Err(e) => return warn(frontend, e.to_string()),
-        };
-        let result = store.update_settings(*project_id, &expected, &mut |doc| {
-            if !doc.is_object() {
-                *doc = serde_json::json!({});
-            }
-            for key in ["agents", "runtime"] {
-                if !doc.get(key).is_some_and(serde_json::Value::is_object) {
-                    doc[key] = serde_json::json!({});
+    ) -> Result<(), EngineError> {
+        let pin = self
+            .session
+            .project()
+            .ok_or(EngineError::ProjectPlanMissing)?
+            .clone();
+        let expected = self
+            .project_revision
+            .as_ref()
+            .ok_or(EngineError::ProjectPlanMissing)?;
+        let store = crate::data::project::ProjectStore::from_env(self.session.env())?;
+        let record = store
+            .update_settings(pin.project_id, expected, &mut |doc| {
+                if !doc.is_object() {
+                    *doc = serde_json::json!({});
                 }
-            }
-            edit(doc);
-            Ok(())
-        });
-        match result {
-            Ok(record) => {
-                self.project_revision = Some(record.revision.clone());
-                if let Ok(file) =
-                    ConfigFile::load(&self.options.setup_root.config_path(), FileKind::Project)
-                {
-                    self.repo_config = file;
+                for key in ["agents", "runtime"] {
+                    if !doc.get(key).is_some_and(serde_json::Value::is_object) {
+                        doc[key] = serde_json::json!({});
+                    }
                 }
-            }
-            Err(e) => warn(frontend, e.to_string()),
+                edit(doc);
+                Ok(())
+            })
+            .map_err(|error| EngineError::Config(error.to_string()))?;
+        let mut updated = pin;
+        updated.config_revision = record.revision.clone();
+        let mut session = (*self.session).clone();
+        session.pin_project(updated, &record)?;
+        self.project_revision = Some(record.revision.clone());
+        self.repo_config = record.settings.clone();
+        self.dockerfile_path = session
+            .effective_config()
+            .dockerfile_path(self.options.setup_root.path());
+        self.session = Arc::new(session);
+        Ok(())
+    }
+
+    pub(crate) fn session(&self) -> &Session {
+        &self.session
+    }
+
+    fn reload_saved_config(&mut self) -> Result<(), EngineError> {
+        let mut session = (*self.session).clone();
+        if let Some(pin) = session.project().cloned() {
+            let record = crate::data::project::ProjectStore::from_env(session.env())?
+                .find(pin.project_id)
+                .map_err(|error| EngineError::Config(error.to_string()))?;
+            // Retain the authorized bindings and revision: a concurrent
+            // project edit must be admitted by a fresh invocation.
+            session.pin_project(pin, &record)?;
+        } else {
+            session.reload_config()?;
         }
+        self.dockerfile_path = session
+            .effective_config()
+            .dockerfile_path(self.options.setup_root.path());
+        self.session = Arc::new(session);
+        Ok(())
+    }
+
+    pub(crate) fn set_audit_scope(&mut self, scope: Option<AuditScope>) {
+        self.options.audit = scope;
     }
 
     /// The audit never started: record it apart from an agent failure.
     fn fail_audit_launch(&mut self, frontend: &mut dyn InitFrontend, reason: String) {
-        if self.project_owned() {
-            self.summary.audit =
-                StepStatus::Failed(format!("the refresh agent could not be launched: {reason}"));
-        } else {
-            // Ordinary init keeps its existing recovery: skip and continue.
-            self.summary.audit = StepStatus::Skipped;
-        }
+        self.summary.audit =
+            StepStatus::Failed(format!("the refresh agent could not be launched: {reason}"));
         frontend.write_message(crate::data::message::UserMessage {
             level: crate::data::message::MessageLevel::Warning,
             text: format!("skipping audit: {reason}"),
@@ -543,7 +595,7 @@ impl InitEngine {
                 InitPhase::SettingUpDockerfile
             }
             InitPhase::SettingUpDockerfile => {
-                let dockerfile_path = dockerfile_path_or_default(&self.repo_config, &root);
+                let dockerfile_path = self.dockerfile_path.clone();
                 match inspect_project_dockerfile(&dockerfile_path) {
                     ExistingDockerfile::Usable => {
                         self.summary.dockerfile = StepStatus::Done;
@@ -571,11 +623,11 @@ impl InitEngine {
             InitPhase::AwaitingDockerfileDecision => {
                 use crate::engine::init::frontend::DockerfileSetupDecision;
                 let dockerfile_display = self
-                    .repo_config
-                    .runtime
-                    .as_ref()
-                    .and_then(|r| r.dockerfile.clone())
-                    .unwrap_or_else(|| "Dockerfile.dev".to_string());
+                    .dockerfile_path
+                    .strip_prefix(&root)
+                    .unwrap_or(&self.dockerfile_path)
+                    .display()
+                    .to_string();
                 match frontend.ask_dockerfile_setup(
                     &self.options.dockerfile_setup_prompt,
                     &root,
@@ -586,7 +638,7 @@ impl InitEngine {
                         // build reads — the configured `runtime.dockerfile`,
                         // else `Dockerfile.dev` — never a fixed name the
                         // build would then ignore.
-                        let dockerfile_path = dockerfile_path_or_default(&self.repo_config, &root);
+                        let dockerfile_path = self.dockerfile_path.clone();
                         let tree = self.tree();
                         match ProjectDockerfileTarget::classify(&tree, &dockerfile_path) {
                             ProjectDockerfileTarget::InRepo(rel) => {
@@ -640,7 +692,19 @@ impl InitEngine {
                                 InitFileStatus::Skipped { reason }
                             }
                         };
+                        if !matches!(
+                            ProjectDockerfileTarget::classify(&self.tree(), &resolved),
+                            ProjectDockerfileTarget::InRepo(_)
+                        ) {
+                            return Err(EngineError::Config(
+                                "the refresh Dockerfile must be inside the setup root".into(),
+                            ));
+                        }
+                        if let InitFileStatus::Skipped { reason } = &status {
+                            return Err(EngineError::Config(reason.clone()));
+                        }
                         self.record_project_dockerfile(&resolved, status);
+                        self.dockerfile_path = resolved;
                         self.pending_dockerfile_path = Some(path);
                         // If config already existed at init start, merge into
                         // it via SavingDockerfileConfig. Otherwise, let
@@ -654,7 +718,7 @@ impl InitEngine {
                         }
                     }
                     DockerfileSetupDecision::Skip => {
-                        let dockerfile_path = dockerfile_path_or_default(&self.repo_config, &root);
+                        let dockerfile_path = self.dockerfile_path.clone();
                         self.record_project_dockerfile(
                             &dockerfile_path,
                             InitFileStatus::Skipped {
@@ -681,9 +745,10 @@ impl InitEngine {
                         .and_then(|r| r.dockerfile.clone());
                     self.save_project_settings(frontend, &mut |doc| {
                         doc["runtime"]["dockerfile"] = serde_json::json!(dockerfile);
-                    });
+                    })?;
                 } else {
                     self.save_existing_repo_config(&root, frontend)?;
+                    self.reload_saved_config()?;
                 }
                 self.summary.dockerfile = StepStatus::Done;
                 InitPhase::SettingUpAgentDockerfile
@@ -741,7 +806,7 @@ impl InitEngine {
                     let agent = self.options.agent.as_str().to_string();
                     self.save_project_settings(frontend, &mut |doc| {
                         doc["agents"]["default"] = serde_json::json!(agent);
-                    });
+                    })?;
                 }
                 self.summary.config = StepStatus::Done;
                 InitPhase::AwaitingAuditDecision
@@ -770,6 +835,7 @@ impl InitEngine {
                             .to_string(),
                     });
                 }
+                self.reload_saved_config()?;
                 self.summary.config = StepStatus::Done;
                 InitPhase::AwaitingAuditDecision
             }
@@ -782,6 +848,25 @@ impl InitEngine {
                     self.summary.agent_image_build = StepStatus::Skipped;
                     self.summary.image_rebuild = StepStatus::Skipped;
                     InitPhase::AwaitingWorkItemsDecision
+                }
+            }
+            InitPhase::BuildingImage if self.imports_images() => {
+                let (base, agent) = self.prepare_import_images(false, frontend).await;
+                let failure = match (&base, &agent) {
+                    (StepStatus::Failed(error), _) | (_, StepStatus::Failed(error)) => {
+                        Some(error.clone())
+                    }
+                    _ => None,
+                };
+                self.summary.image_build = base;
+                self.summary.agent_image_build = agent;
+                if let Some(error) = failure {
+                    self.audit_failure = Some(AuditRunFailure::Launch(error));
+                    self.summary.audit = StepStatus::Skipped;
+                    self.summary.image_rebuild = StepStatus::Skipped;
+                    InitPhase::AwaitingWorkItemsDecision
+                } else {
+                    InitPhase::RunningAudit
                 }
             }
             InitPhase::BuildingImage => {
@@ -800,7 +885,7 @@ impl InitEngine {
                     return Ok(self.phase.clone());
                 }
 
-                let dockerfile_path = dockerfile_path_or_default(&self.repo_config, &root);
+                let dockerfile_path = self.dockerfile_path.clone();
                 let tag = crate::data::image_tags::setup_project_image_tag(&setup);
                 frontend.report_step_status(&InitStep::BuildBaseImage.into(), StepStatus::Running);
                 let mut sink = |line: &str| {
@@ -878,15 +963,27 @@ impl InitEngine {
                         text: "Agent Dockerfile not found; skipping agent image build.".to_string(),
                     });
                 }
-                InitPhase::RunningAudit
+                if let StepStatus::Failed(reason) = &self.summary.agent_image_build {
+                    self.audit_failure = Some(AuditRunFailure::Launch(reason.clone()));
+                    self.summary.audit =
+                        StepStatus::Failed("the refresh agent image could not be prepared".into());
+                    InitPhase::AwaitingWorkItemsDecision
+                } else if self.summary.agent_image_build == StepStatus::Skipped {
+                    self.fail_audit_launch(
+                        frontend,
+                        "the refresh agent Dockerfile is missing".into(),
+                    );
+                    InitPhase::AwaitingWorkItemsDecision
+                } else {
+                    InitPhase::RunningAudit
+                }
             }
             InitPhase::RunningAudit => {
-                use crate::data::templates::init_audit_prompt;
                 use crate::engine::agent::AgentRunOptions;
 
-                // Route through `AgentEngine::build_options` so overlays,
-                // agent settings, env passthrough, and the standard /workspace
-                // working dir all apply — matching `ReadyEngine::RunningAudit`.
+                // Use the shared credentialed audit launch so overlays,
+                // settings and the standard /workspace working dir apply,
+                // with the same terminal lifecycle as ready's audit.
                 // A project audit instead carries the resolved multi-repo
                 // plan: the engine derives every mount, the primary cwd, the
                 // additional directories and the project prompt section from
@@ -901,7 +998,20 @@ impl InitEngine {
                             return Ok(self.phase.clone());
                         }
                     },
-                    None => (init_audit_prompt().to_string(), None),
+                    None => {
+                        let relative = self.dockerfile_path.strip_prefix(&root).map_err(|_| {
+                            EngineError::Config(
+                                "the refresh Dockerfile must be inside the mounted setup root"
+                                    .into(),
+                            )
+                        })?;
+                        (
+                            crate::data::templates::audit_prompts::dockerfile_audit_prompt(
+                                &std::path::Path::new("/workspace").join(relative),
+                            )?,
+                            None,
+                        )
+                    }
                 };
                 let run_opts = AgentRunOptions {
                     yolo: None,
@@ -911,7 +1021,7 @@ impl InitEngine {
                     disallowed_tools: vec![],
                     initial_prompt: Some(initial_prompt),
                     allow_docker: false,
-                    non_interactive: false,
+                    non_interactive: self.options.audit_non_interactive,
                     model: None,
                     env_passthrough: None,
                     directory_overlays: vec![],
@@ -921,39 +1031,44 @@ impl InitEngine {
                     workspace_plan,
                     ..Default::default()
                 };
-                let launched = self
-                    .agent_engine
-                    .build_options(&self.session, &self.options.agent, &run_opts)
-                    .and_then(ResolvedAgentOptions::container)
-                    .and_then(|o| self.runtime.build(o))
-                    .and_then(|instance| instance.run_with_frontend(frontend.container_frontend()));
-                match launched {
-                    // Unknown agent, option-build or container-start failure:
-                    // the audit never ran (init flow continues).
-                    Err(e) => self.fail_audit_launch(frontend, e.to_string()),
-                    Ok(mut exec) => match exec.wait().await {
-                        Err(e) => {
-                            self.summary.audit = StepStatus::Failed(e.to_string());
-                            self.audit_failure = Some(AuditRunFailure::Audit(e.to_string()));
+                match crate::engine::agent::audit::run(
+                    &self.agent_engine,
+                    &self.runtime,
+                    &self.session,
+                    &self.options.agent,
+                    &run_opts,
+                    frontend,
+                )
+                .await
+                {
+                    Ok(()) => self.summary.audit = StepStatus::Done,
+                    Err(AuditRunFailure::Launch(reason)) => {
+                        self.fail_audit_launch(frontend, reason)
+                    }
+                    Err(failure @ AuditRunFailure::Audit(_)) => {
+                        if let AuditRunFailure::Audit(reason) = &failure {
+                            self.summary.audit = StepStatus::Failed(reason.clone());
                         }
-                        Ok(exit) => {
-                            if exit.exit_code == 0 {
-                                self.summary.audit = StepStatus::Done;
-                            } else {
-                                let msg = format!("audit exited with code {}", exit.exit_code);
-                                self.summary.audit = StepStatus::Failed(msg.clone());
-                                self.audit_failure = Some(AuditRunFailure::Audit(msg));
-                            }
-                        }
-                    },
+                        self.audit_failure = Some(failure);
+                    }
                 }
                 // Issue 12: After the audit, rebuild images if audit succeeded.
                 InitPhase::RebuildingAfterAudit
             }
             // Issue 12: Post-audit image rebuild in init.
+            InitPhase::RebuildingAfterAudit if self.imports_images() => {
+                if matches!(self.summary.audit, StepStatus::Done) {
+                    let (base, agent) = self.rebuild_import_images(frontend).await;
+                    self.summary.image_rebuild = base;
+                    self.summary.agent_image_build = agent;
+                } else {
+                    self.summary.image_rebuild = StepStatus::Skipped;
+                }
+                InitPhase::AwaitingWorkItemsDecision
+            }
             InitPhase::RebuildingAfterAudit => {
                 if matches!(self.summary.audit, StepStatus::Done) {
-                    let dockerfile_path = dockerfile_path_or_default(&self.repo_config, &root);
+                    let dockerfile_path = self.dockerfile_path.clone();
                     let paths = RepoDockerfilePaths::new(&root);
                     let tag = crate::data::image_tags::setup_project_image_tag(&setup);
                     frontend.report_step_status(
@@ -1121,23 +1236,6 @@ impl InitEngine {
             }
         }
         Ok(self.summary.clone())
-    }
-}
-
-/// `runtime.dockerfile` of a repo file resolved against `git_root`, else
-/// `<git_root>/Dockerfile.dev`.
-fn dockerfile_path_or_default(config: &ConfigFile, git_root: &std::path::Path) -> PathBuf {
-    let raw = config
-        .runtime
-        .as_ref()
-        .and_then(|r| r.dockerfile.as_deref())
-        .filter(|d| !d.is_empty())
-        .unwrap_or("Dockerfile.dev");
-    let path = std::path::Path::new(raw);
-    if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        git_root.join(path)
     }
 }
 

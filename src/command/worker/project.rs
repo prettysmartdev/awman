@@ -71,6 +71,10 @@ fn admission_path(session: &Session, run: uuid::Uuid) -> Result<std::path::PathB
 /// crash marker keeps deletion blocked until the owning queue reconciles it.
 pub struct AdmittedProjectJob {
     pub snapshot: ProjectRunSnapshot,
+    /// The agent the job was admitted to run: the first requested agent,
+    /// whose plan the admission resolved. The snapshot's image map is keyed
+    /// by name and so carries no order.
+    pub primary_agent: AgentName,
     pub contexts: RepoContextIdentities,
     pub session: Session,
     _leases: Vec<ProjectUseLease>,
@@ -107,8 +111,10 @@ impl AdmittedProjectJob {
         let crate::engine::container::options::ResolvedContainerOptions {
             // Validated below: the sealed plan, image and every host mount.
             project_workspace: _,
+            settings_skill_mounts: _,
             image: _,
             overlays: _,
+            project_skill_masks: _,
             agent_settings: _,
             system_prompt_file: _,
             system_prompt_env_file: _,
@@ -484,6 +490,10 @@ pub fn admit(
     bind_images(&mut session, &snapshot, agents)?;
     let skill_destinations = skill_destinations(engines, &session, agents)?;
     Ok(AdmittedProjectJob {
+        primary_agent: agents
+            .first()
+            .cloned()
+            .ok_or_else(|| refused("a project job names no agent"))?,
         snapshot,
         contexts,
         session,
@@ -613,6 +623,10 @@ pub fn resume(
     )?;
     let skill_destinations = skill_destinations(engines, &session, agents)?;
     Ok(AdmittedProjectJob {
+        primary_agent: agents
+            .first()
+            .cloned()
+            .ok_or_else(|| refused("a project job names no agent"))?,
         snapshot,
         contexts,
         session,

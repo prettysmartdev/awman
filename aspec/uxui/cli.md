@@ -547,6 +547,13 @@ accepts the pull-worker interaction setting, but no pull worker runs currently.
 
 ## Projects
 
+Project diagnostics state the cause and a concrete recovery step wherever one is known.
+Validation points to the affected field or repository; permission errors direct callers to
+an authorized owner without revealing hidden paths. Refusals distinguish active use from
+unverified crash recovery. A kept draft or a created project remains clearly identified when
+later preparation fails. The TUI must make complete errors and recovery steps readable,
+including in narrow terminals; stable error codes remain unchanged.
+
 **Revised after adversarial review.** Named-project `--plan` makes all repository, auxiliary Git,
 project setup and project/repo context mounts read-only; Default keeps its existing native-plan
 behavior. Worktree selectors in named projects isolate all writable Git bindings, with the requested
@@ -554,6 +561,40 @@ branch/PR applying to the primary. Writable plain directories cannot participate
 Metadata/settings changes while a live writable setup mount exists report `project_in_use` without
 discarding input; agent edits remain live and apply to future validated invocations. Deletion is also
 refused while sessions, admitted jobs or runs hold project lifecycle leases.
+
+`ready --refresh` uses the tab’s interactive terminal on both local and daemon
+backends, including input, resize, cancellation and launch/exit metadata, through
+the same stdio session lifecycle as `exec prompt`. Init
+and ready resolve audit credentials through the normal agent auth path. The
+effective `runtime.dockerfile` identifies the same target for setup, prompting
+and rebuilding. Setup settings are saved and the authorized session refreshed
+before freezing the launch plan and acquiring the writable setup lease. A
+project-owned audit mounts every repository read-only and the project setup
+writable. A primary-repository project audit mounts the primary writable and
+other repositories read-only; a Default audit sees only its repository. Failed
+launches, agents and rebuilds are distinct, visible failures, never successful
+skips. Docker and Apple build directly; builtin uses its source/builder policy
+and reports unavailable rebuilding explicitly. SBX refuses Dockerfile refresh
+because its runtime uses agent kits.
+
+Setup audits (`init`, `ready --refresh`, and `project setup --audit`) select
+the agent definition's auto/edit mode when it declares one. For Codex this is
+`workspace-write`, so additional project directories are accepted and the
+target Dockerfile can be edited. Agents without auto support retain their
+normal approval behavior; audits never substitute yolo. Every launched project
+audit receives all bound repositories and their paths in its prompt. Missing
+directory or prompt delivery capabilities refuse the launch before building,
+rather than silently limiting the audit to the primary repository. Runtime
+mount permissions still enforce the audit's repository and setup access.
+
+On the CLI, refresh owns the terminal interactively until the agent exits;
+explicit `--headless` or unavailable stdin selects headless agent arguments
+and piped I/O together, including `project setup --audit`. Final agent output
+is drained before restoring terminal mode and reporting rebuild progress.
+Where `ready --refresh --json` is supported, audit output goes to stderr;
+stdout contains only the final JSON result, on local and relayed CLI routes.
+Cancellation during a ready audit reaches the running execution, not only
+the image preparer.
 
 Creation commits before the optional refresh audit. Cancelling/failing the audit retains the created
 project and reports preparation status; cancelling the uncommitted wizard leaves no partial project.
@@ -655,6 +696,12 @@ unsupported-attachment error; named sessions are never relabeled Default.
   primary, setup source) and ordinary project configuration (effective value and provenance). A
   section opens its own detail/edit screen; returning keeps its changes in one draft.
   Repository rows open a focused action menu for primary selection, mount scope and removal.
+  Project details uses a stable-height list with primary/new badges and a separate inspector
+  for the selected field or repository. Long paths never change list row heights; the inspector
+  wraps the full location. The viewport stays put until focus moves outside it. PageUp/PageDown
+  move by five entries; Home/End select the first/last entry. Repository actions and text inputs
+  appear in the inspector without displacing the list. Narrow terminals stack the panels, with
+  a compact fallback on very small screens. Contextual key hints and draft status remain visible.
   Project settings reuse the TUI config-show table and schema parser, limited to project-level
   keys, with format help, a marked draft column and explicitly labelled saved effective values.
   Invalid input stays in the editor for correction; global-only keys are omitted. A final
@@ -674,6 +721,15 @@ unsupported-attachment error; named sessions are never relabeled Default.
   guidance from the action projection and exposes no control or request for them.
 - **Read-only observers** see project state and cannot create, edit,
   approve, delete or select projects or open tabs.
+
+### Workflow prerequisite selection layout
+
+Work-item disambiguation shows each verified candidate as a separate scrollable
+entry with its title, source, location and exact scoped reference. Number keys
+select an entry; pagination and cancellation controls stay below the scrolling
+body. Source failures are shown once above the candidates. Before an isolated
+project workflow creates worktrees, every bound repository receives its own Git
+status decision, with the repository path shown in the prompt.
 
 ### Workflows in a named project
 
@@ -726,9 +782,10 @@ project"; this is its user-visible surface.
   kept, including when an interrupted cancellation is finished later.
 - **One invocation per run.** A second invocation for a run whose worktrees
   are in use fails with `workflow_run_in_progress` before preparing anything.
-  Recreate is refused (`project_worktree_recreate_blocked`) while the earlier
-  run's other worktrees exist; resume refuses a worktree on another branch
-  (`project_worktree_branch_mismatch`).
+  Recreate discards the run's existing worktrees and branches in every bound
+  repository. All are checked before deletion; a locked or unverifiable checkout or
+  unexpected branch refuses recreation (`project_worktree_recreate_blocked`).
+  Resume refuses a worktree on another branch (`project_worktree_branch_mismatch`).
 
 ### Overlays and context scopes
 
@@ -776,12 +833,12 @@ silently mapped to Docker. Configuration uses the nested `runtime` object:
 }
 ```
 
-`runtime.kind` and `runtime.builtin.stateDir` are process-scoped. The process
-resolves them at startup; a command-local override that differs from the
+`runtime.kind`, `runtime.builtin.stateDir` and `agents.auth.refresh.*` are
+process-scoped and global-only: a repository or project config file that sets
+one is a configuration error. Every process resolves them at startup; a command-local override that differs from the
 running process is refused and requires restarting with the requested value.
 `runtime.builtin.stateDir` resolves from `AWMAN_RUNTIME_BUILTIN_STATE_DIR`,
-then global config, then `<data home>/builtin`; a repository value may repeat
-that path but cannot change it. Other builtin settings, including `network`,
+then global config, then `<data home>/builtin`. Other builtin settings, including `network`,
 `vcpus`, `memory`, `rootDisk`, `mountQuota`, image sources, images,
 registries and `builder.enabled`, are session-scoped and resolve from each
 session's effective config. Repository values override global values by key;

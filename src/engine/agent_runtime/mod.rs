@@ -35,6 +35,7 @@ pub mod execution;
 pub mod frontend;
 pub mod output_tail;
 pub mod program_status;
+pub mod session;
 
 pub use background::{AgentExec, ExecOutput};
 pub use capabilities::{Capabilities, ImageAcquisition};

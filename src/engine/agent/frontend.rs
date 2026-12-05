@@ -28,4 +28,35 @@ pub trait AgentImageFrontend: UserMessageSink + Send {
     fn container_frontend(
         &mut self,
     ) -> Box<dyn crate::engine::agent_runtime::frontend::AgentFrontend>;
+
+    /// Bind an audit to the same interactive window as an ordinary agent.
+    /// Headless callers retain piped I/O; build progress never takes the PTY.
+    fn audit_frontend(
+        &mut self,
+        _facts: crate::data::launch_metadata::LaunchFacts,
+        _interactive: bool,
+    ) -> Box<dyn crate::engine::agent_runtime::frontend::AgentFrontend> {
+        self.container_frontend()
+    }
+
+    fn audit_started(
+        &mut self,
+        _execution: &crate::engine::agent_runtime::execution::AgentExecution,
+    ) {
+    }
+
+    fn audit_cancellation(&self) -> Option<tokio_util::sync::CancellationToken> {
+        None
+    }
+
+    /// Flush the agent's final bytes before returning the terminal to setup
+    /// progress. Called after the runtime has released its output senders.
+    fn drain_audit_output(
+        &mut self,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
+        Box::pin(async {})
+    }
+
+    /// Restore command presentation before post-audit image preparation.
+    fn audit_finished(&mut self, _exit_code: i32) {}
 }

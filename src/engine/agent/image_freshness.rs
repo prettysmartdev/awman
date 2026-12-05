@@ -327,7 +327,7 @@ where
         // Docker reads a recipe-specific ignore policy only beside the recipe
         // it builds (`<recipe>.dockerignore`), and it takes precedence over the
         // context root's. Keep the agent recipe's policy for the pinned copy.
-        let _ignore = pin_recipe_ignore(root, agent, pinned.path())?;
+        let _ignore = pin_recipe_ignore(root, &dockerfile, pinned.path())?;
         let mut request = inputs.runtime_request(&tag, pinned.path());
         request.use_staged_recipe(pinned.path());
         rebuild(
@@ -449,7 +449,7 @@ fn stage_project_recipe(
     }))
 }
 
-struct PinnedIgnore(std::path::PathBuf);
+pub(crate) struct PinnedIgnore(std::path::PathBuf);
 
 impl Drop for PinnedIgnore {
     fn drop(&mut self) {
@@ -457,17 +457,22 @@ impl Drop for PinnedIgnore {
     }
 }
 
-/// Copy `.awman/Dockerfile.<agent>.dockerignore` (read without following a
+/// Copy the recipe's `.dockerignore` (read without following a
 /// link) beside the pinned recipe as `<pinned>.dockerignore`, so the build
 /// applies the same policy as a build of the recipe itself.
-fn pin_recipe_ignore(
+pub(crate) fn pin_recipe_ignore(
     root: &std::path::Path,
-    agent: &str,
+    dockerfile: &std::path::Path,
     pinned: &std::path::Path,
 ) -> Result<Option<PinnedIgnore>, EngineError> {
     use crate::data::image_inputs::{BuildContext, ContextEntry, DirBuildContext};
     let context = DirBuildContext::new(root);
-    let rel = format!(".awman/Dockerfile.{agent}.dockerignore");
+    let relative = dockerfile
+        .strip_prefix(root)
+        .ok()
+        .and_then(std::path::Path::to_str)
+        .ok_or_else(|| EngineError::Config("build recipe must be inside its context".into()))?;
+    let rel = format!("{relative}.dockerignore");
     match context.kind(&rel) {
         ContextEntry::File => {}
         ContextEntry::Missing => return Ok(None),

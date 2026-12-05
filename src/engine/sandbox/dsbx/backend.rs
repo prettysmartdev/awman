@@ -1060,10 +1060,13 @@ mod adapter_tail_tests {
     #[test]
     fn published_workloads_get_only_their_headless_selector_and_prompt() {
         assert_eq!(run("claude", true, None, None), with_prefix(&[]));
-        assert_eq!(run("claude", true, None, Some("hi")), with_prefix(&["hi"]));
+        assert_eq!(
+            run("claude", true, None, Some("hi")),
+            with_prefix(&["--", "hi"])
+        );
         assert_eq!(
             run("claude", false, Some("opus"), Some("hi")),
-            with_prefix(&["--print", "hi"]),
+            with_prefix(&["--print", "--", "hi"]),
             "claude's model is a managed setting, never argv"
         );
         assert_eq!(

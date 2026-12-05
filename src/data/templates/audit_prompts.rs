@@ -21,6 +21,15 @@ pub fn init_audit_prompt() -> &'static str {
     ready_audit_prompt()
 }
 
+/// The configured recipe is data, never an interpolated instruction. Both
+/// init and ready must audit the same file that image preparation builds.
+pub fn dockerfile_audit_prompt(
+    path: &std::path::Path,
+) -> Result<String, crate::data::error::DataError> {
+    let target = super::super::project::prompt_data::prompt_literal(&path.to_string_lossy())?;
+    Ok(format!("{}\n\nThe Dockerfile referred to above is at this JSON-encoded absolute path: {target}. Use that exact file; preserve useful existing customizations.", ready_audit_prompt().replace("Dockerfile.dev", "the selected Dockerfile")))
+}
+
 /// One bound repository as the project refresh audit sees it: its slug and
 /// the absolute guest path it is mounted at. Both come from the resolved
 /// launch plan, never from host paths.
@@ -80,9 +89,8 @@ useful existing customizations in that Dockerfile; do not discard working setup.
 If two repositories require incompatible tools or versions that one image cannot satisfy, do \
 not guess: keep the compatible set and clearly report each incompatible requirement (which \
 repositories, which tool, which versions) in your final message.\n\n\
-Only modify the Dockerfile at PROJECT_DATA.dockerfile. Do not modify, add or delete any file \
-in the repositories, and do not change anything outside the project setup folder that \
-contains that Dockerfile."
+Only modify the Dockerfile at PROJECT_DATA.dockerfile. Do not modify, add or delete any \
+other file, including files in the repositories. Preserve useful existing customizations."
     ))
 }
 

@@ -192,6 +192,7 @@ pub struct AgentImagePreparer {
     image_importer: Arc<dyn ImageImporter>,
     build_locks: ImageBuildLockStore,
     pending_builds: PendingBuiltImageStore,
+    recipe_root: PathBuf,
     prepared_bases: HashMap<(BuildStoreKey, String), Result<(), String>>,
     base_results: Vec<ReadyBaseImageResult>,
     prevalidation_failures: HashMap<String, String>,
@@ -207,6 +208,12 @@ pub struct AgentImagePreparer {
     setup_root: Option<crate::data::project::SetupRoot>,
 }
 impl AgentImagePreparer {
+    #[cfg(test)]
+    pub(crate) fn with_local_builder(mut self, builder: Arc<dyn LocalImageBuilder>) -> Self {
+        self.local_builder = Some(builder);
+        self
+    }
+
     /// On-demand preparation shared by launches and workflow prerequisites.
     /// An enabled local builder checks installed images' source inputs too.
     /// Disabled/unusable builders retain the caller's check/import policy.
@@ -263,6 +270,7 @@ impl AgentImagePreparer {
             local_builder: None,
             build_locks: ImageBuildLockStore::under_data_home(&data_home),
             pending_builds: PendingBuiltImageStore::under_data_home(&data_home),
+            recipe_root: data_home.join("image-recipes"),
             prepared_bases: HashMap::new(),
             base_results: Vec::new(),
             prevalidation_failures: HashMap::new(),
@@ -417,7 +425,7 @@ impl AgentImagePreparer {
         let agent = self.context.default_agent.clone();
         let tag = self.agent_tag(&agent);
         let plan = self.plan(&tag, &agent);
-        self.default_image_has_source() && !matches!(plan.selection, BuilderSelection::Disabled)
+        self.default_image_has_source() && matches!(plan.selection, BuilderSelection::Local(_))
     }
 
     /// Check all outputs before the first write, using the same cached plans

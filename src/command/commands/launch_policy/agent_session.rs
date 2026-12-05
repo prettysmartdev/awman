@@ -11,7 +11,6 @@ use crate::data::session::{AgentName, Session};
 use crate::engine::agent::AgentRunOptions;
 use crate::engine::agent_runtime::{AgentExitInfo, AgentInstance};
 use crate::engine::auth::AgentCredentials;
-use crate::engine::container::options::ContainerOption;
 use crate::engine::error::EngineError;
 
 pub struct AgentSessionRequest<'a> {
@@ -42,16 +41,17 @@ pub fn build_instance(
         run_opts,
         credentials,
     } = request;
-    let built = match credentials {
-        Some(credentials) => engines.agent_engine.build_options_with_credentials(
-            session,
-            agent,
-            run_opts,
-            credentials,
-        ),
-        None => engines.agent_engine.build_options(session, agent, run_opts),
-    };
-    let mut options = match built {
+    // Helper commands launch real executions too: retain the same source
+    // identity guard, session environment and credential delivery as chat,
+    // workflow steps and audits. Preview option bags do not carry that guard.
+    let empty_credentials = AgentCredentials::default();
+    let built = engines.agent_engine.resolve_agent_options(
+        session,
+        agent,
+        run_opts,
+        credentials.as_ref().unwrap_or(&empty_credentials),
+    );
+    let options = match built {
         Ok(o) => o,
         Err(e) => {
             frontend.write_message(UserMessage {
@@ -61,27 +61,13 @@ pub fn build_instance(
             return Err(CommandError::from(e));
         }
     };
-    if let Some(credentials) = credentials {
-        if !credentials.env_vars.is_empty()
-            && matches!(
-                credentials.delivery,
-                crate::engine::auth::CredentialDelivery::Env
-            )
-        {
-            options.push(ContainerOption::AgentCredentials {
-                env_vars: credentials.env_vars.clone(),
-            });
-        }
-    }
-    crate::engine::agent_runtime::ResolvedAgentOptions::container(options)
-        .and_then(|o| engines.runtime.build(o))
-        .map_err(|e| {
-            frontend.write_message(UserMessage {
-                level: MessageLevel::Error,
-                text: format!("{label}: failed to build container instance: {e}"),
-            });
-            CommandError::from(e)
-        })
+    engines.runtime.build(options).map_err(|e| {
+        frontend.write_message(UserMessage {
+            level: MessageLevel::Error,
+            text: format!("{label}: failed to build container instance: {e}"),
+        });
+        CommandError::from(e)
+    })
 }
 
 pub fn resolve_agent(
@@ -108,8 +94,8 @@ pub fn resolve_credentials(
     frontend: &mut dyn AgentLaunchFrontend,
 ) -> Result<AgentCredentials, CommandError> {
     engines
-        .auth_engine
-        .resolve_agent_auth(session, agent)
+        .agent_engine
+        .resolve_launch_credentials(&engines.auth_engine, session, agent)
         .map_err(|e| {
             frontend.write_message(UserMessage {
                 level: MessageLevel::Error,
@@ -119,8 +105,10 @@ pub fn resolve_credentials(
         })
 }
 
-/// Launch a container, own the PTY until its single wait completes, and request
-/// cancellation at most once. A wait error is distinct from a launch failure.
+/// Launch an agent, own its selected I/O until waiting and draining complete,
+/// and propagate cancellation through the shared session lifecycle. A wait
+/// error is distinct from a launch failure. The image is made ready first,
+/// exactly as for chat (design.md "Agent launch pipeline").
 pub async fn run_agent_session(
     engines: &Engines,
     session: &Session,
@@ -128,12 +116,33 @@ pub async fn run_agent_session(
     cancel: &CancellationToken,
     frontend: &mut dyn AgentLaunchFrontend,
 ) -> Result<AgentExitInfo, AgentSessionError> {
-    engines
-        .require_container_runtime()
-        .map_err(CommandError::from)
-        .map_err(AgentSessionError::Launch)?;
-    // Every authoring/helper agent (new/edit workflow, skill, agent, spec)
-    // launches here: publish it as resolved, on the runtime it is built on.
+    let label = request.label;
+    let launch_failed = |frontend: &mut dyn AgentLaunchFrontend, error: CommandError| {
+        if !matches!(error, CommandError::Aborted) {
+            frontend.write_message(UserMessage {
+                level: MessageLevel::Error,
+                text: format!("{label}: failed to launch the agent: {error}"),
+            });
+        }
+        AgentSessionError::Launch(error)
+    };
+    if cancel.is_cancelled() {
+        return Err(AgentSessionError::Launch(CommandError::Aborted));
+    }
+    if let Err(error) = engines.require_container_runtime() {
+        return Err(launch_failed(frontend, error.into()));
+    }
+    if let Err(error) =
+        crate::command::launch::ensure_image(engines, session, request.agent, frontend).await
+    {
+        return Err(launch_failed(frontend, error));
+    }
+    let instance =
+        build_instance(engines, session, &request, frontend).map_err(AgentSessionError::Launch)?;
+    if cancel.is_cancelled() {
+        return Err(AgentSessionError::Launch(CommandError::Aborted));
+    }
+    // Facts describe the instance that was built.
     frontend.report_launch(
         crate::data::launch_metadata::LaunchFacts::agent(
             request.agent.clone(),
@@ -142,53 +151,34 @@ pub async fn run_agent_session(
         .on_runtime(engines.runtime.runtime_kind())
         .via(request.run_opts.launch_mode),
     );
-    let instance =
-        build_instance(engines, session, &request, frontend).map_err(AgentSessionError::Launch)?;
     frontend.write_message(UserMessage {
         level: MessageLevel::Info,
         text: "Launching agent container…".into(),
     });
-    frontend.set_pty_active(true);
-    let cf = frontend.container_frontend_for_pty();
-    let mut execution = match instance.run_with_frontend(cf) {
-        Ok(execution) => execution,
-        Err(error) => {
-            frontend.set_pty_active(false);
-            frontend.replay_queued();
-            frontend.write_message(UserMessage {
-                level: MessageLevel::Error,
-                text: format!("{}: failed to run container: {error}", request.label),
-            });
-            return Err(AgentSessionError::Launch(CommandError::from(error)));
-        }
+    let io = frontend.begin_agent_session();
+    let outcome = crate::engine::agent_runtime::session::run(
+        instance,
+        engines.runtime.clone(),
+        io,
+        cancel.cancelled(),
+        &mut crate::command::commands::agent_setup::LaunchSessionFrontend {
+            frontend: &mut *frontend,
+            label,
+            on_started: || {},
+        },
+    )
+    .await;
+    let outcome = match outcome {
+        Ok(outcome) => outcome,
+        Err(error) => return Err(launch_failed(frontend, error.into())),
     };
-    frontend.set_stuck_sender(execution.stuck_sender());
-    let mut cancel_handle = execution.cancel_handle();
-    let wait = execution.wait();
-    tokio::pin!(wait);
-    let mut cancelled = false;
-    let result = loop {
-        tokio::select! {
-            result = &mut wait => break result,
-            _ = cancel.cancelled(), if !cancelled => {
-                cancelled = true;
-                if let Some(handle) = cancel_handle.take() {
-                    let result = tokio::task::spawn_blocking(move || handle.cancel()).await;
-                    if !matches!(result, Ok(Ok(()))) {
-                        frontend.write_message(UserMessage {
-                            level: MessageLevel::Warning,
-                            text: match result {
-                                Ok(Err(error)) => format!("Agent cancellation failed: {error}"),
-                                _ => "Agent cancellation task failed".into(),
-                            },
-                        });
-                    }
-                }
+    outcome
+        .exit
+        .map(|mut exit| {
+            if outcome.cancelled && exit.exit_code == 0 {
+                exit.exit_code = crate::data::command_status::CANCELLED_EXIT_CODE;
             }
-        }
-    };
-    frontend.set_pty_active(false);
-    frontend.wait_output_drained().await;
-    frontend.replay_queued();
-    result.map_err(AgentSessionError::Wait)
+            exit
+        })
+        .map_err(AgentSessionError::Wait)
 }

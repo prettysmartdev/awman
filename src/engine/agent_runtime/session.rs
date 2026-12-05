@@ -1,0 +1,112 @@
+//! The ordinary stdio agent lifecycle, shared by prompted sessions and setup
+//! audits. Callers prepare policy, credentials and I/O; this owns the execution
+//! until its final output has drained and the frontend releases the terminal.
+
+use std::{future::Future, pin::Pin, sync::Arc};
+
+use super::{AgentExecution, AgentExitInfo, AgentFrontend, AgentInstance, AgentRuntimeEngine};
+use crate::data::command_status::CANCELLED_EXIT_CODE;
+use crate::engine::error::EngineError;
+
+pub trait SessionFrontend: Send {
+    fn started(&mut self, execution: &AgentExecution);
+    fn cancelled(&mut self) {}
+    fn drain_output(&mut self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>>;
+    fn finished(&mut self, exit_code: i32);
+}
+
+pub struct SessionOutcome {
+    pub exit: Result<AgentExitInfo, EngineError>,
+    pub cancelled: bool,
+}
+
+/// A returned error means launch failed; an outcome means an agent ran, even
+/// when waiting failed. Cancellation stops the runtime resource and reaps the
+/// execution before releasing its output and terminal.
+pub async fn run(
+    instance: Box<dyn AgentInstance>,
+    runtime: Arc<dyn AgentRuntimeEngine>,
+    io: Box<dyn AgentFrontend>,
+    cancel: impl Future<Output = ()> + Send,
+    frontend: &mut dyn SessionFrontend,
+) -> Result<SessionOutcome, EngineError> {
+    let mut execution = match instance.run_with_frontend(io) {
+        Ok(execution) => execution,
+        Err(error) => {
+            frontend.drain_output().await;
+            frontend.finished(1);
+            return Err(error);
+        }
+    };
+    frontend.started(&execution);
+    let handle = execution.handle().clone();
+    let cancel_handle = execution.cancel_handle();
+    let wait = execution.wait();
+    tokio::pin!(wait);
+    let (exit, cancelled) = tokio::select! {
+        // Poll wait first to arm backend cancellation ownership, including
+        // when cancellation arrived during launch. Completed exits win races.
+        biased;
+        exit = &mut wait => (exit, false),
+        _ = cancel => {
+            frontend.cancelled();
+            let stop = tokio::task::spawn_blocking(move || {
+                if let Some(cancel) = cancel_handle {
+                    let _ = cancel.cancel();
+                }
+                stop_and_remove_agent(runtime.as_ref(), &handle)
+            });
+            // Keep polling wait while the blocking runtime stop runs.
+            let (exit, stopped) = tokio::join!(&mut wait, stop);
+            if let Ok(Err(error)) = stopped {
+                tracing::warn!(%error, "cancel: stopping the agent failed");
+            }
+            (exit, true)
+        }
+    };
+    frontend.drain_output().await;
+    let exit_code = match &exit {
+        Ok(exit) if cancelled && exit.exit_code == 0 => CANCELLED_EXIT_CODE,
+        Ok(exit) => exit.exit_code,
+        Err(_) if cancelled => CANCELLED_EXIT_CODE,
+        Err(_) => 1,
+    };
+    frontend.finished(exit_code);
+    Ok(SessionOutcome { exit, cancelled })
+}
+
+/// Some runtimes remove on stop or do not support explicit removal. A failed
+/// removal is only an error when the resource still exists (or cannot be read).
+pub(crate) fn remove_stopped_agent(
+    runtime: &dyn AgentRuntimeEngine,
+    id: &str,
+) -> Result<(), EngineError> {
+    match runtime.remove_agent(id) {
+        Ok(()) | Err(EngineError::UnsupportedOnRuntime { .. }) => Ok(()),
+        Err(error) => {
+            let still_present = runtime
+                .list_running_all()
+                .and_then(|mut running| {
+                    running.extend(runtime.list_stopped()?);
+                    Ok(running)
+                })
+                .map(|agents| agents.iter().any(|h| h.id == id))
+                .unwrap_or(true);
+            if still_present {
+                Err(error)
+            } else {
+                Ok(())
+            }
+        }
+    }
+}
+
+/// Stop then best-effort remove, returning whether removal succeeded. Shared
+/// with `agents kill` so cancellation has the same runtime cleanup semantics.
+pub fn stop_and_remove_agent(
+    runtime: &dyn AgentRuntimeEngine,
+    handle: &super::AgentHandle,
+) -> Result<bool, EngineError> {
+    runtime.stop(handle)?;
+    Ok(remove_stopped_agent(runtime, &handle.id).is_ok())
+}

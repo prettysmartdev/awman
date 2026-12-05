@@ -120,6 +120,7 @@ impl GitRemoteUrl {
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum WorkflowPrerequisite {
+    WorkItemSelection,
     AgentImage {
         agent: String,
         tag: String,

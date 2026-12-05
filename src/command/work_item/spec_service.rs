@@ -574,6 +574,11 @@ pub async fn run_remote_spec_edit_with_overlays(
     if session.project_membership().is_some() && run_opts.workspace_plan.is_none() {
         return Err(CommandError::ProjectPlanMissing);
     }
+    if cancel.is_cancelled() {
+        return Err(CommandError::Aborted);
+    }
+    // The image is ready before a draft exists, exactly as for chat.
+    crate::command::launch::ensure_image(engines, session, agent, frontend).await?;
     let git_root = session.git_root().to_path_buf();
     let origin_url = engines.git_engine.remote_effective_url(&git_root, "origin");
     let mut collected = session
@@ -611,12 +616,10 @@ pub async fn run_remote_spec_edit_with_overlays(
         }
         error
     };
-    // The spec agent as resolved, on the runtime it is about to be built on.
-    frontend.report_launch(
+    let facts =
         crate::data::launch_metadata::LaunchFacts::agent(agent.clone(), run_opts.model.clone())
             .on_runtime(engines.runtime.runtime_kind())
-            .via(run_opts.launch_mode),
-    );
+            .via(run_opts.launch_mode);
     let instance = {
         // A named project's admitted plan declares the context access.
         let policy = LaunchPolicy::for_session(session).with_git(&engines.git_engine);
@@ -661,17 +664,21 @@ pub async fn run_remote_spec_edit_with_overlays(
         Ok(instance) => instance,
         Err(e) => return Err(discard_draft(prepared.draft, frontend, e)),
     };
+    if cancel.is_cancelled() {
+        return Err(discard_draft(prepared.draft, frontend, CommandError::Aborted));
+    }
+    // Facts describe the instance that was built.
+    frontend.report_launch(facts);
     frontend.write_message(UserMessage {
         level: MessageLevel::Info,
         text: "Launching agent container…".into(),
     });
-    frontend.set_pty_active(true);
-    let cf = frontend.container_frontend_for_pty();
+    let cf = frontend.begin_agent_session();
     let mut execution = match instance.run_with_frontend(cf) {
         Ok(e) => e,
         Err(e) => {
-            frontend.set_pty_active(false);
-            frontend.replay_queued();
+            frontend.wait_output_drained().await;
+            frontend.finish_agent_session(1);
             frontend.write_message(UserMessage {
                 level: MessageLevel::Error,
                 text: format!("{label}: failed to run container: {e}"),
@@ -692,10 +699,17 @@ pub async fn run_remote_spec_edit_with_overlays(
         git_root,
     });
     let outcome =
-        wait_with_draft_sync(&mut execution, running, events, cancel, &mut *frontend).await;
-    frontend.set_pty_active(false);
+        wait_with_draft_sync(
+            &mut execution,
+            engines.runtime.clone(),
+            running,
+            events,
+            cancel,
+            &mut *frontend,
+        )
+        .await;
     frontend.wait_output_drained().await;
-    frontend.replay_queued();
+    frontend.finish_agent_session(outcome.execution.as_ref().map_or(1, |info| info.exit_code));
 
     Ok(RemoteSpecEditEnd {
         execution: outcome.execution,

@@ -229,9 +229,9 @@ impl ProjectLeaseStore {
         self.marker_path(record).with_extension("lock")
     }
 
-    /// Remove the exact marker `record` only if no process holds the project or
-    /// the marker, and `proof` succeeds while this holds both the exclusive
-    /// lifecycle lock and the marker's owner lock. This closes the gap between
+    /// Remove the exact marker `record` only while its owner is gone and new
+    /// conflicting launches are excluded (setup lock for writers, lifecycle
+    /// lock otherwise). This closes the gap between
     /// runtime inspection and marker removal. Only Layer 2 reconciliation may
     /// supply `proof`; an unknown record never authorizes cleanup.
     pub fn examine_crashed_use(
@@ -240,10 +240,18 @@ impl ProjectLeaseStore {
         proof: impl FnOnce() -> Result<bool, DataError>,
     ) -> Result<CrashedUseAttempt, DataError> {
         private_files::create_private_dir(&self.root)?;
+        // Idle project tabs hold lifecycle leases. They must not prevent
+        // recovery of an abandoned writer. The exclusive setup lock excludes
+        // every new or live writable mount while its runtime is checked.
+        let suffix = if matches!(record.owner, ProjectUseOwner::WritableSetup(_)) {
+            "setup"
+        } else {
+            "lifecycle"
+        };
         let Some(_lifecycle) = private_files::lock_private_timeout(
             &self
                 .root
-                .join(format!("{}.lifecycle.lock", record.project_id)),
+                .join(format!("{}.{suffix}.lock", record.project_id)),
             LockMode::Exclusive,
             Duration::ZERO,
             || Ok(()),
@@ -283,7 +291,7 @@ impl ProjectLeaseStore {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CrashedUseAttempt {
     Removed,
-    /// A process still holds the project or this marker.
+    /// A process still holds a conflicting project lease or this marker.
     OwnerLive,
     /// The marker on disk is not the record that was examined.
     MarkerChanged,

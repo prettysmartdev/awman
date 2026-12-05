@@ -815,6 +815,35 @@ impl Session {
         Ok(session)
     }
 
+    /// The mount-scope answer "current directory only": the same session,
+    /// narrowed to `dir` inside its admitted root. Configuration, identity
+    /// and provenance stay this session's. The narrowed root is a plain
+    /// directory, because the repository's Git directory lies outside it, and
+    /// its mount authority is narrowed through `MountAuthority::narrowed_to`.
+    pub fn scoped_to_directory(&self, dir: &Path) -> Result<Self, DataError> {
+        let mount_authority = match &self.mount_authority {
+            SessionMountAuthority::Granted(authority) => SessionMountAuthority::Granted(
+                authority
+                    .narrowed_to(dir)
+                    .map_err(|e| DataError::InvalidPath {
+                        path: dir.into(),
+                        reason: e.to_string(),
+                    })?,
+            ),
+            other => other.clone(),
+        };
+        let dir = crate::data::mount_authority::canonical(dir).map_err(|e| {
+            DataError::InvalidPath {
+                path: dir.into(),
+                reason: e.to_string(),
+            }
+        })?;
+        let mut session = Self::open_worktree_with_invoker_config(dir.clone(), dir, self)?;
+        session.is_git_repo = false;
+        session.mount_authority = mount_authority;
+        Ok(session)
+    }
+
     /// Re-root a validated session without reading configuration from the target.
     ///
     /// Branch/PR checkouts can contain untrusted repo configuration. Preserve
@@ -865,7 +894,7 @@ impl Session {
     ) -> Result<Self, DataError> {
         let env = opts.env.unwrap_or_else(EnvSnapshot::empty);
         // Checked before any repository file is read from the root.
-        let mount_authority = match opts.mount_authority {
+        let authority = match opts.mount_authority {
             Some(authority) => {
                 let resolved = std::fs::canonicalize(&git_root)
                     .map_err(|source| DataError::io(&git_root, source))?;
@@ -879,12 +908,15 @@ impl Session {
                         ),
                     });
                 }
-                SessionMountAuthority::Granted(authority)
+                authority
             }
-            None => SessionMountAuthority::Granted(
-                crate::data::mount_authority::MountAuthority::local_invocation(&git_root),
-            ),
+            None => crate::data::mount_authority::MountAuthority::local_invocation(&git_root),
         };
+        // Config access uses descriptor-relative no-follow traversal. Use the
+        // same resolved root that admission authorized (including system path
+        // aliases such as macOS /var), not the caller's lexical spelling.
+        let git_root = authority.root().to_path_buf();
+        let mount_authority = SessionMountAuthority::Granted(authority);
         if let Some(membership) = &opts.project {
             membership.validate()?;
         }

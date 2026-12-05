@@ -183,12 +183,13 @@ impl AgentImagePreparer {
         let cancel = self.cancel.clone();
         let env = self.definition_env.clone();
         let tag = request.reference.clone();
+        let recipes = self.recipe_root.clone();
         sink.build_started(&tag);
         let result = stream(
             cancel.clone(),
             move |tx| {
                 let control = crate::engine::container::BuildControl::source_build(cancel);
-                let request = super::freshness::label_build(&request, &env, |reference| {
+                let mut request = super::freshness::label_build(&request, &env, |reference| {
                     match builder.inspect_metadata(&request.target, reference, &control) {
                         Ok(Some(image)) => return Ok(Some(image.id)),
                         Ok(None) | Err(EngineError::NotImplemented(_)) => {}
@@ -207,9 +208,39 @@ impl AgentImagePreparer {
                         _ => Ok(None),
                     }
                 })?;
-                builder.build(&request, &control, &mut |line| {
+                // The caller holds the source-store base lease. Bind old or
+                // relocated agent recipes to that base, just as runtime builds
+                // do. Hash the saved inputs above, before staging a build copy.
+                let parent = request.base_image_tag();
+                let recipe = if Self::normalize_build_reference(&request.reference)
+                    != Self::normalize_build_reference(&parent)
+                {
+                    let bytes = request.read_recipe()?;
+                    let text =
+                        crate::data::image_inputs::bind_project_base(&bytes, &parent, &parent)
+                            .map_err(EngineError::Config)?;
+                    crate::data::fs::private_files::create_private_dir(&recipes)?;
+                    let pinned = tempfile::NamedTempFile::new_in(&recipes)
+                        .map_err(|e| EngineError::io(&recipes, e))?;
+                    std::fs::write(pinned.path(), text)
+                        .map_err(|e| EngineError::io(pinned.path(), e))?;
+                    let ignore = crate::engine::agent::image_freshness::pin_recipe_ignore(
+                        &request.context,
+                        &request.dockerfile,
+                        pinned.path(),
+                    )?;
+                    request.use_staged_recipe(pinned.path());
+                    Some((pinned, ignore))
+                } else {
+                    None
+                };
+                let result = builder.build(&request, &control, &mut |line| {
                     let _ = tx.blocking_send(line.to_string());
-                })
+                });
+                // The worker owns both files until the builder exits, even
+                // when the preparation future is cancelled or dropped.
+                drop(recipe);
+                result
             },
             |line| sink.build_output(&line),
         )

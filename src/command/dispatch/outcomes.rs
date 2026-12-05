@@ -80,7 +80,34 @@ impl CommandOutcome {
             Self::Ready(outcome) if !outcome.ready => 1,
             // A requested refresh agent that did not finish its work is not
             // successful preparation (WI 0045 §3a).
-            Self::ProjectSetup(outcome) if outcome.audit.is_failure() => 1,
+            Self::ProjectSetup(outcome)
+                if outcome.audit.is_failure()
+                    || [
+                        &outcome.summary.image_build,
+                        &outcome.summary.agent_image_build,
+                        &outcome.summary.image_rebuild,
+                    ]
+                    .into_iter()
+                    .any(|status| {
+                        matches!(status, crate::data::step_status::StepStatus::Failed(_))
+                    }) =>
+            {
+                1
+            }
+            Self::Init(outcome)
+                if [
+                    &outcome.summary.audit,
+                    &outcome.summary.image_build,
+                    &outcome.summary.agent_image_build,
+                    &outcome.summary.image_rebuild,
+                ]
+                .into_iter()
+                .any(|status| {
+                    matches!(status, crate::data::step_status::StepStatus::Failed(_))
+                }) =>
+            {
+                1
+            }
             _ if self.is_partial_failure() => 1,
             _ => 0,
         }

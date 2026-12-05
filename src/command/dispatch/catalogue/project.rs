@@ -42,6 +42,18 @@ pub(super) const PROJECT_SETUP: CommandSpec = CommandSpec {
     arguments: &[],
     flags: &[
         FlagSpec {
+            long: "headless",
+            short: None,
+            help:
+                "Use unattended setup answers and run an explicitly requested audit in print mode.",
+            kind: FlagKind::Bool,
+            default: FlagDefault::Bool(false),
+            frontends: FrontendVisibility::All,
+            conflicts_with: &[],
+            implies: &[],
+            optional: true,
+        },
+        FlagSpec {
             long: "audit",
             short: None,
             help: "Run the Dockerfile refresh agent over every bound repository, then rebuild the \

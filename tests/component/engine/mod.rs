@@ -20,6 +20,8 @@ mod git_credentials_windows;
 mod git_push_retry;
 mod git_transport;
 mod host_cli;
+#[cfg(unix)]
+mod host_settings;
 mod image_prep;
 mod issue;
 mod network;

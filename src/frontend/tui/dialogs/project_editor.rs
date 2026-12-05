@@ -106,6 +106,8 @@ pub struct ProjectEditor {
     pub screen: Screen,
     pub overview_cursor: usize,
     pub details_cursor: usize,
+    /// Render-owned viewport; focus changes do not reset the list to its top.
+    pub details_offset: std::cell::Cell<usize>,
     pub settings_cursor: usize,
     /// Focused repository action menu.
     pub repository: Option<usize>,
@@ -145,6 +147,7 @@ impl ProjectEditor {
             screen: Screen::Overview,
             overview_cursor: 0,
             details_cursor: 0,
+            details_offset: std::cell::Cell::new(0),
             settings_cursor: 0,
             repository: None,
             repository_action: 0,
@@ -414,6 +417,14 @@ impl ProjectEditor {
             return self.text_key(key);
         }
         match key.code {
+            KeyCode::PageUp if self.screen == Screen::Details => {
+                self.details_cursor = self.details_cursor.saturating_sub(5);
+                return EditorAction::None;
+            }
+            KeyCode::PageDown if self.screen == Screen::Details => {
+                self.details_cursor = (self.details_cursor + 5).min(self.detail_rows().len() - 1);
+                return EditorAction::None;
+            }
             KeyCode::PageUp if self.screen == Screen::Settings => {
                 self.settings_cursor = self.settings_cursor.saturating_sub(10);
                 return EditorAction::None;
@@ -488,6 +499,8 @@ impl ProjectEditor {
             KeyCode::Esc => self.back(),
             KeyCode::Up => self.details_cursor = self.details_cursor.saturating_sub(1),
             KeyCode::Down => self.details_cursor = (self.details_cursor + 1).min(rows.len() - 1),
+            KeyCode::Home => self.details_cursor = 0,
+            KeyCode::End => self.details_cursor = rows.len() - 1,
             _ if !editable => {}
             KeyCode::Enter => match row {
                 DetailRow::Name => {
@@ -706,7 +719,7 @@ impl ProjectEditor {
                     let result = fields::resolve(field)
                         .and_then(|r| fields::parse_input(r.key, value.trim()));
                     if let Err(error) = result {
-                        self.notice = Some(error.to_string());
+                        self.notice = Some(format!("{error}. Correct the value using the format help, then press Enter; Esc cancels this edit."));
                         return EditorAction::None;
                     }
                 }

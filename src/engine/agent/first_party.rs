@@ -72,12 +72,15 @@ fn duplicate_switch(flags: &[&str]) -> ModeSelector {
 fn base(name: &str, display_name: &str) -> AgentDefinition {
     AgentDefinition {
         additional_dirs: match name {
-            "claude" | "codex" | "copilot" => AdditionalDirsMode::Flag("--add-dir".into()),
+            "claude" | "codex" | "copilot" | "antigravity" => {
+                AdditionalDirsMode::Flag("--add-dir".into())
+            }
             _ => AdditionalDirsMode::Unsupported,
         },
         acp_additional_dirs: false,
         automation_adapter: automation_adapter(name),
         profile_state: profile_spec(name),
+        host_settings: Some(host_settings_spec(name)),
         native_resume: resume_spec(name),
         name: name.to_string(),
         display_name: display_name.to_string(),
@@ -137,6 +140,9 @@ fn base(name: &str, display_name: &str) -> AgentDefinition {
 pub fn first_party(name: &str) -> Option<AgentDefinition> {
     Some(match name {
         "claude" => AgentDefinition {
+            // End variadic options such as --add-dir before the task operand.
+            interactive_seed_delivery: InteractiveSeedDelivery::Flag("--".into()),
+            headless_prompt_flag: Some("--".into()),
             non_interactive_flag: Some("--print".into()),
             output_format: AgentOutputFormat::ClaudeStreamJson,
             native_plan: argv_plan(NativePlanKind::Plan, &["--permission-mode", "plan"]),
@@ -370,6 +376,7 @@ pub fn first_party(name: &str) -> Option<AgentDefinition> {
         },
         "cursor" => AgentDefinition {
             interactive_entrypoint: strings(&["cursor-agent"]),
+            interactive_only_flags: strings(&["--trust"]),
             non_interactive_flag: Some("--print".into()),
             // Answers workspace trust (headless runs otherwise exit 1). This
             // is not `--force`.
@@ -739,6 +746,136 @@ fn profile_spec(name: &str) -> Option<super::profile_state::ProfileStateSpec> {
         },
         database_history: db,
     })
+}
+
+/// Only provider configuration is seeded from HOME. Runtime state is unknown
+/// by default, so new caches, databases and daemon sockets cannot enter a copy.
+fn host_settings_spec(name: &str) -> super::host_settings::HostSettingsSpec {
+    use super::host_settings::HostSettingsSpec;
+    let paths: &[&str] = match name {
+        "claude" => &[
+            ".claude/settings.json",
+            ".claude/settings.local.json",
+            ".claude/CLAUDE.md",
+            ".claude/rules",
+            ".claude/commands",
+            ".claude/agents",
+            ".claude/hooks",
+            ".claude/plugins",
+            ".claude/output-styles",
+            ".claude/skills",
+            ".claude/.mcp.json",
+        ],
+        "codex" => &[
+            ".codex/config.toml",
+            ".codex/managed_config.toml",
+            ".codex/requirements.toml",
+            ".codex/auth.json",
+            ".codex/AGENTS.md",
+            ".codex/AGENTS.override.md",
+            ".codex/rules",
+            ".codex/prompts",
+            ".codex/agents",
+            ".codex/hooks.json",
+            ".codex/hooks",
+            ".codex/plugins",
+            ".codex/skills",
+        ],
+        "opencode" | "opencode-v2" => &[
+            ".config/opencode/opencode.json",
+            ".config/opencode/opencode.jsonc",
+            ".config/opencode/tui.json",
+            ".config/opencode/tui.jsonc",
+            ".config/opencode/AGENTS.md",
+            ".config/opencode/agents",
+            ".config/opencode/agent",
+            ".config/opencode/commands",
+            ".config/opencode/command",
+            ".config/opencode/plugins",
+            ".config/opencode/plugin",
+            ".config/opencode/tools",
+            ".config/opencode/tool",
+            ".config/opencode/themes",
+            ".config/opencode/skills",
+            ".config/opencode/skill",
+            ".config/opencode/package.json",
+            ".local/share/opencode/auth.json",
+        ],
+        // Cursor's host settings and credentials are never seeded.
+        "cursor" => &[],
+        "copilot" => &[
+            ".copilot/config.json",
+            ".copilot/settings.json",
+            ".copilot/mcp-config.json",
+            ".copilot/lsp-config.json",
+            ".copilot/copilot-instructions.md",
+            ".copilot/instructions",
+            ".copilot/agents",
+            ".copilot/hooks",
+            ".copilot/extensions",
+            ".copilot/installed-plugins",
+            ".copilot/skills",
+            ".copilot/mcp-oauth-config",
+            ".copilot/mcp-secrets",
+        ],
+        "cline" => &[
+            ".cline/data/globalState.json",
+            ".cline/data/secrets.json",
+            ".cline/data/settings",
+        ],
+        "antigravity" => &[
+            ".gemini/settings.json",
+            ".gemini/GEMINI.md",
+            ".gemini/AGENTS.md",
+            ".gemini/config/config.json",
+            ".gemini/antigravity-cli/settings.json",
+            ".gemini/antigravity-cli/mcp_config.json",
+            ".gemini/antigravity-cli/rules",
+            ".gemini/antigravity-cli/agents",
+            ".gemini/antigravity-cli/hooks",
+            ".gemini/antigravity-cli/skills",
+            ".gemini/antigravity-cli/plugins",
+        ],
+        _ => &[],
+    };
+    HostSettingsSpec {
+        trust: {
+            use super::host_settings::{WorkspaceTrustFormat as Format, WorkspaceTrustSpec};
+            let mapping = match name {
+                "claude" => Some((".claude/.claude.json", Format::ClaudeJson)),
+                "codex" => Some((".codex/config.toml", Format::CodexToml)),
+                "copilot" => Some((
+                    ".copilot/config.json",
+                    Format::JsonArray("trustedFolders".into()),
+                )),
+                "antigravity" => Some((
+                    ".gemini/antigravity-cli/settings.json",
+                    Format::JsonArray("trustedWorkspaces".into()),
+                )),
+                _ => None,
+            };
+            mapping.map(|(file, format)| WorkspaceTrustSpec {
+                file: file.into(),
+                format,
+            })
+        },
+        paths: strings(paths),
+        file_suffixes: if name == "codex" {
+            vec![(".codex".into(), ".config.toml".into())]
+        } else {
+            vec![]
+        },
+        excluded_names: if name == "claude" {
+            strings(&[".credentials.json"])
+        } else {
+            vec![]
+        },
+        skill_paths: if matches!(name, "opencode" | "opencode-v2") {
+            strings(&[".config/opencode/skill", ".config/opencode/skills"])
+        } else {
+            vec![]
+        },
+    }
 }
 
 #[cfg(test)]

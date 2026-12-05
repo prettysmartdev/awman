@@ -166,7 +166,11 @@ impl WorkflowPrerequisiteFrontend for InstanceCommandFrontend {
         &mut self,
         prompt: &crate::data::prompt::Prompt<usize>,
     ) -> Result<usize, CommandError> {
-        self.ask_prerequisite_prompt(prompt)
+        let state = ReviewRequest::selection(prompt);
+        match self.ask_dialog(DialogRequest::Review(state))? {
+            DialogResponse::Char(key) => prompt.answer_for_key(key).ok_or(CommandError::Aborted),
+            _ => Err(CommandError::Aborted),
+        }
     }
 
     fn ask_prerequisite_gap(

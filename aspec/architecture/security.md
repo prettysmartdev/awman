@@ -383,7 +383,8 @@ operation over the existing project operations and config service.
   available and why not (`ProjectActionProjection`). Frontends render controls and key hints only
   from it and treat a missing action as unavailable. The projection is presentation data: every
   operation re-checks authority when it runs, and an owner-only action has no disabled-but-callable
-  path for other callers. Observers read filtered state and can save nothing.
+  path for other callers. Observers read filtered state and can save nothing. A writable setup
+  lease blocks preview/save, not editing the local draft; action hints distinguish those states.
 
 ### Target-issued admission (WI 0118)
 
@@ -541,7 +542,10 @@ behalf of the invoking user, before any container exists.
   unattended/check-only runs must supply an exact scoped reference. With no verified candidate,
   lookup fails. A provider's ambiguous not-found/no-access response follows the same rule.
 - **No silent choice.** Several candidates are decided by a person in the prerequisite review or
-  fail the run. The choice is frozen: content and hash are captured once, delivered to containers
+  fail the run. Work-item ambiguity appears as an unmet check in the full startup summary;
+  Continue resolves that choice before credential questions in the same prerequisite flow.
+  Cancelling either dialog stops before image preparation or worktree allocation.
+  The choice is frozen: content and hash are captured once, delivered to containers
   from a private read-only file, and the stored identity (key and source id, which distinguish
   equal numbers from different bindings) is verified on resume.
 
@@ -550,7 +554,10 @@ behalf of the invoking user, before any container exists.
 A crashed process can leave a project lifecycle marker. awman removes one automatically only on
 proof, at startup and before a project mutation or deletion:
 
-- Reconciliation holds the project's lifecycle lock exclusively and the marker's owner lock.
+- Reconciliation holds the marker's owner lock and an exclusive launch-exclusion lock:
+  the setup lock for a writable-setup marker, otherwise the lifecycle lock. Idle tabs may
+  retain lifecycle leases during writable-setup recovery; a live or newly launching writer
+  cannot acquire its setup lease while the proof is collected.
 - **Owner absence** is proven by taking the marker's owner lock and finding the recorded session
   absent from live instance state: no instance whose owner lock is held lists it as a member tab.
   A held lock, a live record, unreadable instance state or an ambiguous owner is not proof. Other
@@ -559,7 +566,9 @@ proof, at startup and before a project mutation or deletion:
   label `awman.project=<project id>` (a superset of the marker's own containers). Inspection goes
   through `AgentRuntimeEngine` capability methods; Layer 2 never matches a concrete backend.
 - A launching lease records the runtime **endpoint identity** (`project_runtime_endpoint`; for
-  Docker the daemon ID) in its marker. Runtime absence is accepted only from that same endpoint: a
+  Docker the daemon ID; for builtin the canonical state directory and its device/inode identity)
+  in its marker. Builtin inspection includes all owners and stopped sandboxes in that catalog;
+  a catalog error is not an absence proof. Runtime absence is accepted only from that same endpoint: a
   different runtime, Docker context or `DOCKER_HOST`, or a launching marker with no recorded
   endpoint, is `RuntimeUnqueryable`. Startup reconciles every project under this rule.
 - Recovery is owner-local: only local-owner project operations and startup reconcile. Browser,
@@ -606,15 +615,48 @@ proof, at startup and before a project mutation or deletion:
   confinement check approved. Default
   sessions are unchanged: each requested global skill or library is mounted from its own
   directory, and `skill(*)` mounts the global skills directory.
+- Host settings delivery uses one bounded, private, no-follow copy path for every
+  container-class runtime and frontend, including setup/audit launches. Each built-in
+  definition positively selects its configuration, policy, customizations and permitted
+  credential files. Unknown host entries are not settings: exclude them before inspection
+  or traversal, rather than maintaining runtime filename exclusions. Never mount live
+  host settings as a fallback or silently replace unreadable policy with empty settings.
+  Selected symlinks, special files, hard links and over-budget files refuse the launch.
+  Claude credentials remain excluded at every depth; only the existing access-token
+  materializer may plant them. Antigravity credentials use its existing secret provider.
+  Cursor still receives no host settings/auth; OpenCode 2 receives configuration only,
+  never the host credential database. Custom definitions explicitly select their entire
+  approved settings directory; unknown content there must fail validation, not be guessed
+  to be runtime state. Copies never write back to the host.
+- Agent settings remain writable directory mounts so atomic config replacement
+  works. A selected read-only skills directory may nest inside an owned private
+  settings directory through a typed, exact mount-pair exception; arbitrary
+  overlapping mounts remain refused. Never split settings into file mounts to
+  deliver skills. Startup folder trust is seeded only for the invocation's
+  actual cwd, repository roots and setup directory, through the agent's declared
+  native mechanism. This trust never changes tool approval or mount permissions,
+  and never writes to host settings. Claude's global config lives inside its
+  private `CLAUDE_CONFIG_DIR`; profile snapshots retain their canonical layout.
+  Empty private settings storage and launch-derived trust contain no host
+  configuration; queued admission still refuses unfrozen provider settings.
+- For named projects exclude replaced host skill subtrees before copying, including
+  nested native skill paths. Default sessions retain native skills. Explicit profile run
+  trees already have their own settings/history contract: never re-copy their history
+  through a settings/skill byte budget when composing mounts for project skills.
 - A home-directory skill mount does not isolate a provider that also discovers skills inside a
   bound repository. Each agent definition declares the repository-relative skill directories its
   CLI discovers (`repo_skill_discovery`, separate from its home `skills_mount`); a definition that
   does not (every custom agent) is checked against all known conventions. When any bound
   repository, or any directory from a repository root down to the launch's working directory,
-  exposes one of those directories (or the native path) that is not the selected source and there
-  is no typed grant that can mask it, the required delivery is refused with
-  `skill_delivery_unsupported` before launch; nested repository overlays are not permitted for
-  this. Named-project ACP and sandbox delivery remain capability refusals.
+  exposes one of those directories (or the native path), a known adapter masks that native
+  directory with an execution-private empty read-only directory. A sealed engine-owned mask
+  is the only permitted nested repository overlay: it must stay below an admitted repository,
+  may not hide the cwd, and its host destination chain must contain only real directories.
+  The final backend check revalidates that chain, the empty source, exact mount and access;
+  user overlays cannot mint masks or replace them. Selected skills are delivered from the frozen
+  home carrier, even when their original repository path is masked. Unknown discovery rules
+  retain the competing-source refusal. Unsafe mask paths fail with `skill_delivery_unsupported`.
+  Named-project ACP and sandbox delivery remain capability refusals.
 - Queued (target-admitted) jobs have no frozen skill delivery: a selected skills directory refuses
   admission, and one that appears later refuses dequeue and launch.
 - `edit` and `new` in a named project resolve and authorize the bindings, definition and Dockerfile

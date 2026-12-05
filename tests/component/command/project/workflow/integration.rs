@@ -476,3 +476,53 @@ async fn an_already_reviewed_snapshot_resumes_even_when_the_original_design_cont
     assert_eq!(runtime.launches.lock().unwrap().len(), 1, "{output}");
     s.finish();
 }
+
+#[tokio::test]
+async fn static_and_dynamic_launches_resolve_dirty_secondary_sources() {
+    for dynamic in [false, true] {
+        let s = crate::support::sandbox("command::project::workflow::integration::static_and_dynamic_launches_resolve_dirty_secondary_sources");
+        let f = project(&s);
+        let primary = &f.pin.primary_binding().host_root;
+        write(
+            primary,
+            "aspec/work-items/0042-change.md",
+            "# Change\n\nUpdate both repositories.\n",
+        );
+        let secondary = &f
+            .pin
+            .bindings
+            .iter()
+            .find(|b| b.id != f.pin.primary)
+            .unwrap()
+            .host_root;
+        write(secondary, "untracked.txt", "include this in the workflow\n");
+        let workflow = write(
+            f.pin.setup_root.path(),
+            ".awman/workflows/integration.toml",
+            WORKFLOW,
+        );
+        let mut options = flags(&workflow, true);
+        options.work_item = Some("repo:api:local:42".into());
+        options.dynamic = dynamic;
+        if dynamic {
+            options.workflow = None;
+            options.leader = Some("codex::gpt-5".into());
+        }
+        let (_, output, runtime) = run(&s, &f, options).await;
+        assert_eq!(
+            runtime.launches.lock().unwrap().len(),
+            1,
+            "dynamic={dynamic}: {output}"
+        );
+        // The API's established dirty-source policy commits. It must apply
+        // to every binding before even a dynamic leader can be built.
+        assert!(f.git.is_clean(primary).unwrap(), "{output}");
+        assert!(
+            f.git.is_clean(secondary).unwrap(),
+            "dynamic={dynamic}: {output}"
+        );
+        assert!(std::fs::read_to_string(secondary.join("untracked.txt"))
+            .unwrap()
+            .contains("include this"));
+    }
+}

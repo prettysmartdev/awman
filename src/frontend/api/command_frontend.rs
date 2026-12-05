@@ -1546,6 +1546,7 @@ impl WorkflowFrontend for ApiDispatchFrontend {
 impl WorktreeLifecycleFrontend for ApiDispatchFrontend {
     fn ask_pre_worktree_uncommitted_files(
         &mut self,
+        _repository: &std::path::Path,
         _files: &[String],
         suggested_message: &str,
     ) -> Result<PreWorktreeDecision, CommandError> {
@@ -1859,15 +1860,7 @@ impl crate::command::commands::daemon::lifecycle::DaemonCommandFrontend for ApiD
     }
 }
 
-impl ChatCommandFrontend for ApiDispatchFrontend {
-    fn report_agent_policy(
-        &mut self,
-        policy: crate::data::agent_policy::ResolvedAgentPolicy,
-        step: Option<&str>,
-    ) {
-        emit_agent_policy(&self.event_bus, policy, step);
-    }
-}
+impl ChatCommandFrontend for ApiDispatchFrontend {}
 
 /// The resolved native start mode / workspace access of one launch (WI
 /// 0070) as a `status_message` with phase `agent_policy` whose message is
@@ -1959,6 +1952,10 @@ impl crate::command::commands::agent_setup::AgentLaunchFrontend for ApiDispatchF
 }
 
 impl AcpFrontend for ApiDispatchFrontend {
+    fn report_diagnostic(&mut self, message: crate::data::message::UserMessage) {
+        crate::data::message::UserMessageSink::write_message(self, message);
+    }
+
     fn render_update(&mut self, update: SessionUpdate) {
         self.event_bus.emit(EventPayload::StatusMessage {
             phase: "acp".to_string(),
@@ -1975,7 +1972,10 @@ impl AcpFrontend for ApiDispatchFrontend {
     }
 }
 
-impl ExecPromptCommandFrontend for ApiDispatchFrontend {
+impl ExecPromptCommandFrontend for ApiDispatchFrontend {}
+
+/// One prompted-session surface for `chat` and `exec prompt` over the API.
+impl crate::command::launch::SessionLaunchFrontend for ApiDispatchFrontend {
     fn report_agent_policy(
         &mut self,
         policy: crate::data::agent_policy::ResolvedAgentPolicy,

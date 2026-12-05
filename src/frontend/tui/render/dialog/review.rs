@@ -311,7 +311,28 @@ pub(crate) fn render_review(state: &ReviewState, area: Rect, frame: &mut Frame) 
             .collect()
     };
     let mut keys: Vec<Line<'static>> = Vec::new();
+    let selection_keys: Vec<_> = state
+        .keys
+        .iter()
+        .filter(|(_, label)| label.is_empty())
+        .map(|(key, _)| key.to_string())
+        .collect();
+    if !selection_keys.is_empty() {
+        keys.extend(
+            wrap_words(
+                &format!("[{}] Select item", selection_keys.join(",")),
+                text_w,
+                "",
+                "",
+            )
+            .into_iter()
+            .map(|row| Line::from(Span::styled(row, Style::default().fg(Color::Cyan)))),
+        );
+    }
     for (ch, label) in &state.keys {
+        if label.is_empty() {
+            continue;
+        }
         let (text, style) = if state.accepts(*ch) {
             (label.clone(), Style::default())
         } else {
@@ -446,4 +467,64 @@ pub(crate) fn render_review(state: &ReviewState, area: Rect, frame: &mut Frame) 
     footer.push(Line::from(""));
     footer.extend(keys);
     frame.render_widget(Paragraph::new(footer), footer_area);
+}
+
+#[cfg(test)]
+mod selection_tests {
+    use super::*;
+    use crate::data::{
+        dialog::ReviewRequest,
+        prompt::{Choice, Prompt},
+    };
+    use ratatui::{backend::TestBackend, Terminal};
+
+    #[test]
+    fn long_candidates_scroll_without_crowding_out_controls() {
+        let choices = (1..=7).map(|n| Choice::new(
+            char::from(b'0' + n),
+            format!("Candidate {n}\n    Source: repository-{n} (local)\n    Location: /a/very/long/path/to/repository-{n}/aspec/work-items/0042-a-long-title.md\n    Exact reference: repo:repository-{n}:42"),
+            n as usize,
+        )).chain(std::iter::once(Choice::new('n', "More choices", usize::MAX))).collect();
+        let prompt = Prompt::new(
+            "Choose the work item",
+            "Project: Example\nChoose the source for this run.",
+            choices,
+            None,
+        );
+        for (width, height) in [(100, 32), (80, 24), (48, 16)] {
+            let mut state: ReviewState = ReviewRequest::selection(&prompt).into();
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+            terminal
+                .draw(|frame| render_review(&state, frame.area(), frame))
+                .unwrap();
+            let text = terminal
+                .backend()
+                .buffer()
+                .content
+                .iter()
+                .map(|cell| cell.symbol())
+                .collect::<String>();
+            assert!(
+                text.contains("Project: Example"),
+                "{width}x{height}: {text}"
+            );
+            assert!(text.contains("[n] More choices"), "{text}");
+            assert!(text.contains("[Esc] cancel"), "{text}");
+            assert!(state.max_scroll.get() > 0);
+            assert!(state.accepts('7'));
+            state.scroll = state.max_scroll.get();
+            terminal
+                .draw(|frame| render_review(&state, frame.area(), frame))
+                .unwrap();
+            let text = terminal
+                .backend()
+                .buffer()
+                .content
+                .iter()
+                .map(|cell| cell.symbol())
+                .collect::<String>();
+            assert!(text.contains("repo:repository-7:42"), "{text}");
+            assert!(text.contains("[n] More choices"), "{text}");
+        }
+    }
 }

@@ -222,8 +222,17 @@ impl ProfileLayout {
         for child in ["generations", "staging", "runs"] {
             create_private_dir(&self.root.join(child))?;
         }
+        // The private chain has been validated and this lease owns the store.
+        // Downstream no-follow traversal needs resolved system ancestors, while
+        // every guest-writable component below the run root stays unchecked
+        // until it is opened through the secure copier/config reader.
+        let mut layout = self.clone();
+        layout.root =
+            std::fs::canonicalize(&self.root).map_err(|e| DataError::io(&self.root, e))?;
+        layout.boundary =
+            std::fs::canonicalize(&self.boundary).map_err(|e| DataError::io(&self.boundary, e))?;
         Ok(Some(ProfileLease {
-            layout: self.clone(),
+            layout,
             _file: file,
         }))
     }

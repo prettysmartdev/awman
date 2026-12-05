@@ -371,101 +371,59 @@ fn skill_path_confined(root: &Path, path: &Path) -> bool {
     }
 }
 
-/// A staged native settings root must not hide the separately resolved skills
-/// carrier. Split only its siblings; never retain host-native skill discovery.
+/// Keep private settings as directories: agents save configuration by atomic
+/// rename, which cannot replace a bind-mounted individual file.
 impl OverlayEngine {
-    pub(super) fn separate_skill_settings_mount(
+    pub(super) fn prepare_nested_skill_mount(
         &self,
-        mounts: &mut HashMap<String, OverlaySpec>,
+        mounts: &HashMap<String, OverlaySpec>,
         settings_keys: &std::collections::HashSet<String>,
         skill: &OverlaySpec,
+        profile: bool,
     ) -> Result<(), EngineError> {
-        let ancestors: Vec<_> = mounts
-            .iter()
-            .filter(|(key, m)| {
-                settings_keys.contains(*key)
-                    && skill.container_path != m.container_path
-                    && skill.container_path.starts_with(&m.container_path)
-            })
-            .map(|(k, _)| k.clone())
-            .collect();
-        for key in ancestors {
-            let mut parent = mounts.remove(&key).expect("listed mount");
-            let private = self
-                .sanitized
-                .lock()
-                .map_err(|_| EngineError::Config("skill settings staging lock unavailable".into()))?
-                .iter()
-                .any(|dir| parent.host_path.starts_with(dir.path()));
-            if !private {
-                // Splitting a mutable host settings root into child mounts would
-                // follow agent-planted child symlinks at runtime mount time. Freeze
-                // it first using the same bounded no-follow reader as skills.
-                let files = crate::data::fs::skill_dirs::snapshot_tree(&parent.host_path, false)
-                    .map_err(EngineError::Data)?;
-                let tmp = tempfile::Builder::new()
-                    .prefix("awman-skill-settings-")
-                    .tempdir()
-                    .map_err(|e| {
-                        EngineError::Config(format!("skill settings staging failed: {e}"))
-                    })?;
-                for (relative, bytes) in files {
-                    let target = tmp.path().join(relative);
-                    if let Some(dir) = target.parent() {
-                        std::fs::create_dir_all(dir).map_err(|e| EngineError::io(dir, e))?;
-                    }
-                    std::fs::write(&target, bytes).map_err(|e| EngineError::io(&target, e))?;
-                }
-                parent.host_path = self.retain_tempdir(tmp);
+        let guest = OverlayPathResolver::normalize_lexically(&skill.container_path);
+        for (key, parent) in mounts {
+            let other = OverlayPathResolver::normalize_lexically(&parent.container_path);
+            if !guest.starts_with(&other) && !other.starts_with(&guest) {
+                continue;
             }
-            let mut pending = vec![parent];
-            while let Some(parent) = pending.pop() {
-                for entry in std::fs::read_dir(&parent.host_path)
-                    .map_err(|e| EngineError::io(&parent.host_path, e))?
-                {
-                    let entry = entry.map_err(|e| EngineError::io(&parent.host_path, e))?;
-                    let guest = parent.container_path.join(entry.file_name());
-                    if guest == skill.container_path {
-                        continue;
-                    }
-                    let kind = entry
-                        .file_type()
-                        .map_err(|e| EngineError::io(entry.path(), e))?;
-                    if kind.is_symlink() || (!kind.is_dir() && !kind.is_file()) {
+            let private = settings_keys.contains(key)
+                && (profile
+                    || self
+                        .sanitized
+                        .lock()
+                        .map_err(|_| {
+                            EngineError::Config("settings staging lock unavailable".into())
+                        })?
+                        .iter()
+                        .any(|dir| parent.host_path.starts_with(dir.path())));
+            if !private || guest == other || !guest.starts_with(&other) {
+                return Err(EngineError::Config(
+                    "skill delivery collides with another mount".into(),
+                ));
+            }
+            let mut target = parent.host_path.clone();
+            for part in guest.strip_prefix(&other).expect("descendant").components() {
+                if !matches!(part, std::path::Component::Normal(_)) {
+                    return Err(EngineError::Config("invalid native skill directory".into()));
+                }
+                target.push(part);
+                match std::fs::symlink_metadata(&target) {
+                    Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => {}
+                    Ok(_) => {
                         return Err(EngineError::Config(
-                            "skill settings contain a symlink or special file".into(),
-                        ));
+                            "native skill directory is not a private directory".into(),
+                        ))
                     }
-                    let spec = OverlaySpec {
-                        host_path: entry.path(),
-                        container_path: guest,
-                        permission: parent.permission,
-                    };
-                    if skill.container_path.starts_with(&spec.container_path) {
-                        pending.push(spec);
-                        continue;
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        std::fs::create_dir(&target).map_err(|e| EngineError::io(&target, e))?;
                     }
-                    mounts.insert(OverlayPathResolver::conflict_key(&spec.host_path), spec);
+                    Err(e) => return Err(EngineError::io(&target, e)),
                 }
             }
         }
         Ok(())
     }
-}
-pub(super) fn validate_skill_mount(
-    mounts: &HashMap<String, OverlaySpec>,
-    skill: &OverlaySpec,
-) -> Result<(), EngineError> {
-    let guest = OverlayPathResolver::normalize_lexically(&skill.container_path);
-    for mount in mounts.values() {
-        let other = OverlayPathResolver::normalize_lexically(&mount.container_path);
-        if guest.starts_with(&other) || other.starts_with(&guest) {
-            return Err(EngineError::Config(
-                "skill delivery collides with another mount".into(),
-            ));
-        }
-    }
-    Ok(())
 }
 
 #[cfg(test)]

@@ -7,9 +7,7 @@ use crate::data::session::{AgentName, Session};
 use crate::data::setup_step::{ReadyStep, SetupStep};
 use crate::data::step_status::StepStatus;
 use crate::engine::agent::AgentEngine;
-use crate::engine::agent_runtime::{
-    AgentRuntimeEngine, ImageAcquisition, ReadyAgentOptions, ResolvedAgentOptions,
-};
+use crate::engine::agent_runtime::{AgentRuntimeEngine, ImageAcquisition, ReadyAgentOptions};
 use crate::engine::error::EngineError;
 use crate::engine::git::GitEngine;
 
@@ -73,6 +71,7 @@ pub struct ReadyEngine {
     preparer: crate::engine::image_prep::AgentImagePreparer,
     image_policy: crate::engine::image_prep::BuildPolicy,
     cancel: crate::engine::oci::CancelToken,
+    audit_scope: Option<crate::engine::init::AuditScope>,
 }
 
 impl ReadyEngine {
@@ -172,7 +171,12 @@ impl ReadyEngine {
             preparer,
             image_policy,
             cancel,
+            audit_scope: None,
         }
+    }
+
+    pub(crate) fn set_audit_scope(&mut self, scope: Option<crate::engine::init::AuditScope>) {
+        self.audit_scope = scope;
     }
 
     #[cfg(test)]

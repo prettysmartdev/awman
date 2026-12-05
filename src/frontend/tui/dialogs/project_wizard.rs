@@ -381,7 +381,7 @@ impl ProjectWizard {
                     lines.push(if v.ok {
                         "✓ Ready to create".into()
                     } else {
-                        "! Fix these issues before creating".into()
+                        "! Nothing has been created. Use Shift+Tab to go back and correct these fields, then press v here to check again.".into()
                     });
                     for issue in &v.issues {
                         let field = match &issue.field {
@@ -436,19 +436,19 @@ impl ProjectWizard {
                             lines.push("✓ Required setup files are present".into());
                         }
                         if r.missing_config {
-                            lines.push("Missing setup config.json".into());
+                            lines.push("Missing setup config.json; prepare the selected setup with ready in the project tab after creation.".into());
                         }
                         if r.missing_project_dockerfile {
-                            lines.push(format!("Missing {}", r.project_dockerfile));
+                            lines.push(format!("Missing {}; create it through ready in the project tab after creation, or restore your existing Dockerfile.", r.project_dockerfile));
                         }
                         for agent in &r.missing_agent_dockerfiles {
-                            lines.push(format!("Missing agent Dockerfile: {agent}"));
+                            lines.push(format!("Missing agent Dockerfile: {agent}; use ready in the project tab to prepare that agent before launching it."));
                         }
                         if r.unwritable {
-                            lines.push("Setup origin is absent or unwritable".into());
+                            lines.push("Setup origin is absent or unwritable; restore the directory and write access, or go back and select another setup source.".into());
                         }
                         for path in &r.symlinked_entries {
-                            lines.push(format!("Inaccessible / linked setup entry: {path}"));
+                            lines.push(format!("Inaccessible / linked setup entry: {path}; restore an accessible real file or directory at this location before preparing setup."));
                         }
                         if p.offer_project_setup {
                             lines.push("Tip: primary setup is incomplete. Go back and choose project-owned setup to create the missing files.".into());
@@ -462,7 +462,7 @@ impl ProjectWizard {
                 lines.push(if self.first_tab_opened {
                     "Project created and its first tab is ready.".into()
                 } else if self.error.is_some() {
-                    "Project saved, but its first tab could not open. Retry or close this dialog."
+                    "Project saved, but its first tab could not open. Fix the error below and press Enter to retry, or Esc to close; the created project is kept."
                         .into()
                 } else {
                     "Project created and selected. Opening its first tab…".into()

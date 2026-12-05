@@ -75,21 +75,20 @@ pub enum SystemPromptMode {
 
 /// How awman passes an agent's host settings directory into a container.
 ///
-/// Most agents take the plain `Direct` strategy: mount `$HOME/<path>` at
-/// `<container_home>/<path>` when the host directory exists. Claude and
-/// antigravity stage a sanitized or keychain-seeded copy instead, and those
-/// two strategies stay explicit in `OverlayEngine`. A custom definition can
+/// Every strategy stages a private settings copy. Claude and Antigravity
+/// additionally sanitize or materialize credentials in that copy.
+/// A custom definition can
 /// only ever produce `None` or `Direct`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SettingsMount {
-    /// No host settings overlay for this agent (copilot).
+    /// No host settings overlay for this agent.
     None,
-    /// Mount `$HOME/<path>` read-write at `<container_home>/<path>` when the
-    /// host directory exists.
+    /// Seed a private directory from `$HOME/<path>` and mount the copy
+    /// read-write at `<container_home>/<path>`.
     Direct(String),
     /// Claude's strategy: a sanitized `~/.claude.json` (synthesized when
-    /// absent) plus a sanitized `~/.claude` settings dir that also carries
-    /// the refreshable credential file.
+    /// absent) inside a sanitized `~/.claude` directory, selected through
+    /// CLAUDE_CONFIG_DIR, that also carries the refreshable credential file.
     Claude,
     /// Antigravity's strategy: a staged `~/.gemini` seeded with the OAuth
     /// token read from the host keychain, synthesized when the host dir is
@@ -420,6 +419,9 @@ pub struct AgentDefinition {
     /// How the host agent's settings/credential directory is passed into a
     /// container. Consumed by `OverlayEngine::agent_settings_overlays_*`.
     pub settings_mount: SettingsMount,
+    /// Positive selection of host configuration. `None` means a custom
+    /// definition's explicitly approved directory is copied in full.
+    pub host_settings: Option<super::host_settings::HostSettingsSpec>,
     /// Additional host directories mounted at the same relative location in
     /// the guest (for agents that split configuration and credentials).
     pub extra_settings_mounts: Vec<String>,
@@ -2219,8 +2221,8 @@ mod sbx_tests {
     fn published_workload_tails_preserve_entrypoints_and_deliver_headless_prompts() {
         let model = ModelFlagForm::Argument("chosen".into());
         for (agent, interactive, expected) in [
-            ("claude", true, vec!["hello"]),
-            ("claude", false, vec!["--print", "hello"]),
+            ("claude", true, vec!["--", "hello"]),
+            ("claude", false, vec!["--print", "--", "hello"]),
             ("codex", true, vec!["--model", "chosen", "hello"]),
             ("codex", false, vec!["exec", "--model", "chosen", "hello"]),
             ("copilot", true, vec!["-i", "hello"]),

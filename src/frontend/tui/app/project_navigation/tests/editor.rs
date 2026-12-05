@@ -543,6 +543,51 @@ async fn narrow_terminals_keep_editor_and_delete_dialogs_usable() {
 }
 
 #[tokio::test]
+async fn operation_errors_keep_the_draft_and_show_scrollable_recovery_steps() {
+    let s = case!("operation_errors_keep_the_draft_and_show_scrollable_recovery_steps");
+    let (mut app, backend) = fixture(&s);
+    let (_, billing) = two_projects(&mut app, &s);
+    open_editor(&mut app, billing);
+    stage_rename(&mut app, " Ops");
+    let draft = app.projects.editor.as_ref().unwrap().draft.clone();
+    let message = format!(
+        "Cannot save project settings.\n{}\nRestore access, then check again.",
+        "The configured runtime could not inspect this project's previous sandbox.\n".repeat(12)
+    );
+    assert!(app
+        .editor_reply(
+            PendingOp::EditorSave,
+            ProjectResult::Error {
+                code: "project_in_use".into(),
+                message,
+                issues: vec![],
+            }
+        )
+        .is_none());
+    let editor = app.projects.editor.as_ref().unwrap();
+    assert_eq!(editor.draft, draft);
+    assert_eq!(editor.screen, Screen::Review);
+    assert!(draw(&mut app, 60, 20).contains("Cannot save project settings."));
+    let mut found_recovery = false;
+    for _ in 0..20 {
+        bare(&mut app, KeyCode::PageDown);
+        if draw(&mut app, 60, 20).contains("Restore access, then check again.") {
+            found_recovery = true;
+            break;
+        }
+    }
+    assert!(
+        found_recovery,
+        "the final recovery step must be reachable on a narrow terminal"
+    );
+    bare(&mut app, KeyCode::Esc);
+    assert_eq!(app.projects.editor.as_ref().unwrap().draft, draft);
+    drop(app);
+    drop(backend);
+    s.finish();
+}
+
+#[tokio::test]
 async fn a_refused_save_result_is_shown_without_closing_the_editor() {
     let s = case!("a_refused_save_result_is_shown_without_closing_the_editor");
     let (mut app, backend) = fixture(&s);
@@ -827,6 +872,97 @@ async fn settings_use_scoped_table_and_shared_value_parser() {
 }
 
 #[tokio::test]
+async fn details_keep_rows_stable_and_scroll_focus_with_visible_edit_controls() {
+    use crate::data::project::{BindingMountScope, CandidateRepo};
+    let s = case!("details_keep_rows_stable_and_scroll_focus_with_visible_edit_controls");
+    let (mut app, backend) = fixture(&s);
+    let (_, billing) = two_projects(&mut app, &s);
+    open_editor(&mut app, billing);
+    open_section(&mut app, "Project details");
+    // Many bindings and long paths must not make focus change row heights.
+    for index in 0..12 {
+        app.projects
+            .editor
+            .as_mut()
+            .unwrap()
+            .draft
+            .metadata
+            .repos
+            .push(CandidateRepo::New {
+                repo: RepoDraftWire {
+                    source: RepoDraftSourceWire::Local {
+                        path: s.work().join(format!(
+                            "long-directory-name/another-directory/repository-{index}"
+                        )),
+                    },
+                    slug: Some(format!("repository-{index}")),
+                    mount_scope: Some(BindingMountScope::Directory),
+                },
+            });
+    }
+    let before = draw(&mut app, 120, 40);
+    // Use the list-only badge: "Project name" also occurs in the inspector's title.
+    let primary_position = |screen: &str| {
+        screen
+            .find("[PRIMARY]")
+            .map(|offset| screen[..offset].chars().count() / 120)
+    };
+    let primary_y = primary_position(&before).unwrap();
+    bare(&mut app, KeyCode::Down);
+    let focused = draw(&mut app, 120, 40);
+    assert_eq!(primary_position(&focused), Some(primary_y));
+    assert!(focused.contains("[PRIMARY]"));
+    assert!(focused.contains("[NEW]"));
+    assert!(focused.contains("repository settings"));
+    bare(&mut app, KeyCode::PageDown);
+    draw(&mut app, 120, 40);
+    bare(&mut app, KeyCode::PageDown);
+    let scrolled = draw(&mut app, 120, 40);
+    let offset = app.projects.editor.as_ref().unwrap().details_offset.get();
+    assert!(offset > 0);
+    assert!(scrolled.contains("repository-9"), "{scrolled}");
+    bare(&mut app, KeyCode::Up);
+    draw(&mut app, 120, 40);
+    assert_eq!(
+        app.projects.editor.as_ref().unwrap().details_offset.get(),
+        offset
+    );
+    bare(&mut app, KeyCode::Enter);
+    for (width, height) in [(120, 40), (60, 24)] {
+        let frame = draw(&mut app, width, height);
+        assert!(
+            frame.contains("Remove from project"),
+            "{width}x{height}:\n{frame}"
+        );
+        assert!(frame.contains("[Enter] apply"), "{frame}");
+    }
+    bare(&mut app, KeyCode::Esc);
+    bare(&mut app, KeyCode::Home);
+    draw(&mut app, 120, 40);
+    assert_eq!(
+        app.projects.editor.as_ref().unwrap().details_offset.get(),
+        0
+    );
+    bare(&mut app, KeyCode::Enter);
+    type_text(&mut app, " edited");
+    for (width, height) in [(120, 40), (60, 24), (40, 8)] {
+        let frame = draw(&mut app, width, height);
+        assert!(
+            frame.contains("Billing edited"),
+            "{width}x{height}:\n{frame}"
+        );
+    }
+    bare(&mut app, KeyCode::Enter);
+    bare(&mut app, KeyCode::End);
+    let frame = draw(&mut app, 120, 40);
+    assert!(frame.contains("change source"));
+    assert!(frame.contains("Unsaved changes"));
+    drop(app);
+    drop(backend);
+    s.finish();
+}
+
+#[tokio::test]
 async fn repository_menu_stages_scope_without_writing_until_save() {
     let s = case!("repository_menu_stages_scope_without_writing_until_save");
     let repo = awman_test_support::fixtures::RepoBuilder::new(&s, "Billing").init();
@@ -863,5 +999,32 @@ async fn repository_menu_stages_scope_without_writing_until_save() {
     drop(app);
     drop(backend);
     drop(repo);
+    s.finish();
+}
+
+#[tokio::test]
+async fn settings_remain_editable_while_setup_is_busy_and_save_after_it_closes() {
+    let s = case!("settings_remain_editable_while_setup_is_busy_and_save_after_it_closes");
+    let (mut app, backend) = fixture(&s);
+    let (_, billing) = two_projects(&mut app, &s);
+    let env = app.active_tab().session.env().clone();
+    let store = crate::data::project::ProjectLeaseStore::from_env(&env).unwrap();
+    let writer = store.acquire_writable_setup(billing).unwrap();
+    open_editor(&mut app, billing);
+    stage_agent(&mut app, "codex");
+    assert!(app.projects.editor.as_ref().unwrap().draft.config.iter().any(|change|
+        matches!(change, CandidateConfigChange::Set { key, value } if key == "agents.default" && value == "codex")));
+    open_section(&mut app, "Review and save");
+    settled(&mut app);
+    assert!(!app.projects.editor.as_ref().unwrap().save_offered());
+    drop(writer);
+    bare(&mut app, KeyCode::Char('v'));
+    settled(&mut app);
+    assert!(app.projects.editor.as_ref().unwrap().save_offered());
+    bare(&mut app, KeyCode::Enter);
+    settled(&mut app);
+    assert!(config_bytes(&app, billing).contains("codex"));
+    drop(app);
+    drop(backend);
     s.finish();
 }

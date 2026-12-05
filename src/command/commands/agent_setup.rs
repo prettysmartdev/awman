@@ -140,6 +140,22 @@ pub trait AgentLaunchFrontend:
     /// says so there, which is visible in review; a silent default is not.
     fn set_pty_active(&mut self, active: bool);
 
+    /// Hand this launch's agent I/O to a single agent: the terminal for an
+    /// interactive session, the frontend's headless pipes otherwise. Each
+    /// frontend decides which inside `container_frontend_for_pty`, from the
+    /// interaction it was built for; callers never choose a different I/O
+    /// path. Refresh audits and prompted sessions use the same path.
+    fn begin_agent_session(&mut self) -> Box<dyn AgentFrontend> {
+        self.set_pty_active(true);
+        self.container_frontend_for_pty()
+    }
+
+    /// Called after output has drained, including on launch or wait failure.
+    fn finish_agent_session(&mut self, _exit_code: i32) {
+        self.set_pty_active(false);
+        self.replay_queued();
+    }
+
     /// Where an automation execution launched through this frontend is
     /// hosted (WI 0070). Frontends that run commands in the invoking
     /// process keep the default, an intentional foreground run that records
@@ -171,6 +187,43 @@ pub trait AgentLaunchFrontend:
             tokio::sync::broadcast::Sender<crate::engine::agent_runtime::StuckEvent>,
         >,
     ) {
+    }
+}
+
+/// Adapt the command frontend to the engine's shared stdio lifecycle. The
+/// start hook lets commands retain worktrees only after an actual launch.
+pub(crate) struct LaunchSessionFrontend<'a, F: ?Sized, Started> {
+    pub frontend: &'a mut F,
+    pub label: &'a str,
+    pub on_started: Started,
+}
+
+impl<F, Started> crate::engine::agent_runtime::session::SessionFrontend
+    for LaunchSessionFrontend<'_, F, Started>
+where
+    F: AgentLaunchFrontend + ?Sized,
+    Started: FnMut() + Send,
+{
+    fn started(&mut self, execution: &crate::engine::agent_runtime::AgentExecution) {
+        (self.on_started)();
+        self.frontend.set_stuck_sender(execution.stuck_sender());
+    }
+
+    fn cancelled(&mut self) {
+        self.frontend.write_message(UserMessage {
+            level: crate::data::message::MessageLevel::Warning,
+            text: format!("{}: cancelled; stopping the agent", self.label),
+        });
+    }
+
+    fn drain_output(
+        &mut self,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
+        self.frontend.wait_output_drained()
+    }
+
+    fn finished(&mut self, exit_code: i32) {
+        self.frontend.finish_agent_session(exit_code);
     }
 }
 

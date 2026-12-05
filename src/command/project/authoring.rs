@@ -192,12 +192,14 @@ pub fn prepare_authoring(
 ) -> Result<PreparedAuthoring, CommandError> {
     let label = request.label;
     let agent = resolve_agent(session, request.agent, label, frontend)?;
+    // Review a custom definition before anything resolves it, for every
+    // session: a Default authoring launch prompts exactly as chat does.
+    crate::command::commands::agent_trust::ensure_agent_trusted(session, &agent, frontend)?;
     let project = admit_authoring(
         engines,
         session,
         &agent,
         request.other_guest_paths,
-        frontend,
     )
     .inspect_err(|e| {
         frontend.write_message(UserMessage {
@@ -219,7 +221,6 @@ pub fn admit_authoring(
     session: &Session,
     agent: &AgentName,
     other_guest_paths: Vec<PathBuf>,
-    frontend: &mut dyn AgentLaunchFrontend,
 ) -> Result<Option<AdmittedAuthoring>, CommandError> {
     if session.project_membership().is_none() {
         return Ok(None);
@@ -238,7 +239,6 @@ pub fn admit_authoring(
                 .into(),
         ));
     }
-    crate::command::commands::agent_trust::ensure_agent_trusted(session, agent, frontend)?;
     let plan = resolve_launch_plan(
         session,
         runtime,

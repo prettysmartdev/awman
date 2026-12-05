@@ -60,13 +60,33 @@ impl Command for ExecWorkflowCommand {
             frontend.report_workspace_access(self.workspace_access, None);
         }
 
-        // Selection is the first prerequisite-review stage, before all allocation.
-        let frozen_work_item = self.review_work_item(&mut *frontend).await?;
-        let work_item = frozen_work_item.as_ref().map(|f| f.item.clone());
+        let resolver = crate::command::work_item::WorkItemResolver::new(
+            self.session.clone(),
+            Arc::clone(&self.engines.git_engine),
+        );
+        let check_only = self.flags.prerequisites.check_only || self.flags.non_interactive;
+        let discovery = resolver
+            .discover_for_workflow(self.flags.work_item.as_deref(), check_only, &mut *frontend)
+            .await?;
+        if (check_only || !frontend.can_ask_prerequisites())
+            && matches!(
+                discovery,
+                crate::command::work_item::WorkItemDiscovery::Ambiguous { .. }
+            )
+        {
+            return crate::command::work_item::review_discovered_work_item(
+                discovery,
+                &resolver.project_name(),
+                true,
+                self.session.project().is_some(),
+                &mut *frontend,
+            )
+            .map(|_| unreachable!("ambiguous input cannot resolve unattended"));
+        }
 
         // Dynamic mode: a leader agent designs the workflow, then it executes.
         if self.flags.dynamic {
-            return self.run_dynamic(frontend, frozen_work_item).await;
+            return self.run_dynamic(frontend, discovery).await;
         }
         let mut frontend = SharedWorkflowFrontend::new(frontend);
 
@@ -180,6 +200,18 @@ impl Command for ExecWorkflowCommand {
             Ok(modes) => modes,
             Err(e) => return Err(CommandError::from(e)),
         };
+        if let Err(e) = crate::command::commands::workflow_preflight::validate_workflow_runtime(
+            Some(&workflow),
+            &self.session,
+            &self.flags,
+            self.engines.runtime.as_ref(),
+        ) {
+            frontend.write_message(UserMessage {
+                level: MessageLevel::Error,
+                text: e.to_string(),
+            });
+            return Err(e);
+        }
 
         // Native plan (WI 0070) is workflow-wide too: every agent step must
         // deliver --plan on its own route, checked before step 1. Independent
@@ -212,10 +244,14 @@ impl Command for ExecWorkflowCommand {
                 &self.session,
                 &self.flags,
             )?;
+        let (frozen_work_item, reviewed) =
+            frontend.with(|f| self.review_work_item(Some(&preflight), discovery, f))?;
+        let work_item = frozen_work_item.as_ref().map(|f| f.item.clone());
         let prerequisites = match self
             .start_prerequisites(
                 &preflight,
                 frozen_work_item.as_ref(),
+                reviewed,
                 crate::engine::workflow::workflow_name_for(&workflow),
                 &frontend,
             )
@@ -430,6 +466,13 @@ impl Command for ExecWorkflowCommand {
             state_resume_settled = true;
             resumed_run = resumed;
 
+            frontend
+                .resolve_project_source_statuses(&mut project_worktrees)
+                .await?;
+            let lifecycle = project_worktrees
+                .as_ref()
+                .and_then(|set| set.primary_lifecycle())
+                .unwrap_or(lifecycle);
             primary_existed = lifecycle.worktree_path().exists();
             let prepared_worktree = frontend
                 .prepare_worktree(

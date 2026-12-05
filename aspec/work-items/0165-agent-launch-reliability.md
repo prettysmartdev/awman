@@ -1,0 +1,329 @@
+# Work Item: Bug
+
+Title: Agent launch reliability across commands, runtimes and frontends
+Issue: User-reported launch failures and requested full launch-path review
+
+## Summary:
+
+- Review the current working tree, including the in-progress project changes,
+  for launch correctness across every built-in agent and supported interaction.
+- Fix reproducible failures through shared production paths and record evidence
+  separately from unsupported combinations and unavailable external validation.
+- Initial failure: anchored settings access rejects macOS `/var` in an owned
+  temporary settings root, failing before a runtime can start an agent.
+
+## User Stories
+
+### User Story 1:
+As a: user
+
+I want to:
+Launch agents consistently from all supported commands and interfaces, with or
+without a named project, and receive an actionable refusal for unsupported modes.
+
+So I can:
+Use workflows, setup and interactive sessions without discovering incompatible
+launch behavior one command at a time.
+
+## Implementation Details:
+
+- Inventory command entry points and follow them through policy, image/auth
+  preparation, options, runtime creation, execution, output drain and cleanup.
+- Review Claude, Codex, OpenCode 1, OpenCode 2, Cursor, Copilot, Cline and
+  Antigravity; Docker, Apple Containers, builtin and experimental Docker Sandboxes.
+- Cover Default, primary-repository projects, project-owned setup, worktrees and
+  queue/worker workspaces; ordinary settings, named profiles and native resume.
+- Cover CLI interactive/unattended, TUI, API/web/remote daemon, squad and worker.
+- Treat explicit refusals (for example project mounts on Docker Sandboxes) as
+  contracts to verify, not as successful agent launches or missing features to
+  enable by weakening security.
+- Keep selected-source no-follow checks, mount authority, credential boundaries
+  and the sole HostAgentPinger exception intact.
+
+## Edge Case Considerations:
+
+- Symlinked temporary/data-home ancestors versus guest-controlled links inside
+  settings and profile trees; absent, invalid, oversized and inaccessible config.
+- Auto/yolo/plan/read-only, ACP versus stdio, prompt delivery and additional dirs.
+- Launch failures, nonzero exits, cancellation, retry/replacement, final output,
+  resource ownership and cleanup after errors.
+- Runtime and agent capability differences must refuse before side effects.
+
+## Test Considerations:
+
+- Use existing registered manifest suites and private fakes for launch contracts.
+- Add cross-product tests at shared option/runtime boundaries and command-family
+  journeys where caller decisions differ. Avoid claiming exhaustive native
+  behavior from fake-runtime evidence.
+- Record native/runtime/provider checks that cannot run without explicitly
+  supplied resources or isolated credentials as outstanding evidence.
+
+## Codebase Integration:
+
+- Follow `aspec/architecture/design.md`, `security.md`, `uxui/cli.md`,
+  `devops/testing.md` and `ci/gates.toml`.
+- Preserve unrelated working-tree changes.
+
+## Documentation
+
+- Update existing user-facing agent/session and command documentation for any
+  changed behavior. Keep this review's technical matrix and evidence here.
+
+## Review scope and method
+
+Reviewed the working tree as of 2026-12-04, including the existing project,
+settings, audit and shared-session changes. This is a code-path review and
+local contract qualification, not certification of every installed provider
+binary or real VM. Unrelated in-progress edits remain in place.
+
+The inventory starts at the command catalogue and follows every production
+`runtime.build` / `run_with_frontend` call. Commands are grouped only where they
+share the same implementation. The ordinary stdio lifecycle is
+`engine/agent_runtime/session.rs`; ACP, durable automation, workflow recovery,
+draft sync and attaching retain their specialized protocols.
+
+### Findings and repairs
+
+| Finding | Repair | Regression / evidence |
+|---|---|---|
+| Settings staging used ambient temporary paths. On macOS, descriptor-relative no-follow access encounters the `/var` alias and returns ENOTDIR before runtime creation. | Resolve the session's temporary parent before creating a private settings root. Keep selected files and guest-controlled descendants under no-follow checks. | Reproduced the reported failure before the fix; `engine::host_settings` covers all providers, private copies, trust, profile round-trip and an explicit temporary-parent alias. |
+| Session configuration could receive an admitted root in its lexical alias spelling. | Read configuration from the canonical root already recorded by mount authority. | `data::config::sessions_resolve_admitted_root_aliases_before_reading_configuration`; an internal config symlink still fails. |
+| Profile leases under aliased data-home ancestors returned noncanonical run paths to strict readers/copiers. | Normalize the validated, locked store root and boundary before creating runs. | `data::agent_profiles::symlinked_home_ancestor_is_allowed_above_the_private_store_boundary` now exercises launch-style writes, export and guest link refusal. |
+| Authoring helpers used preview option builders, losing the final source-identity guard and session environment. | Use `resolve_agent_options` for all real helper launches, as chat, workflows and audits do. | `command::project::chat_exec::authoring_helpers_retain_mount_identity_until_runtime_creation` verifies identity and refuses a replaced root. |
+| Chat and helpers always selected PTY frontend I/O, even for headless requests. Remote draft editing had the same issue. | Select I/O through `begin_agent_session(!non_interactive)`; drain and finish through the frontend lifecycle, including launch failure. | Authoring journeys record headless I/O selection; chat, audit and frontend journeys exercise their normal paths. |
+| Ordinary chat ignored command cancellation; ACP chat did not race cancellation during startup or turns. | Use the shared stdio lifecycle; race ACP initialization/drive against cancellation; stop and reap; propagate nonzero cancellation status. Also check cancellation before runtime build for Default sessions. | Held fake-runtime regression covers stdio and ACP startup in both interaction modes, observing stop/remove before releasing the fake run process. |
+| Chat, workflow steps, dynamic leaders and squad duplicated credential delivery selection; workflow/squad swallowed resolver errors. | All use `resolve_launch_credentials`, including helpers, exec prompt and audits. Preserve advisory near-expiry refresh and existing missing-credential policy. | Existing credential, workflow, squad and launch contract suites. This does not claim resolver errors caused the reported ENOTDIR. |
+| Dynamic leaders could advance/restart after requesting stop but before the wait task finished. | Join the leader's wait task before returning its drive outcome and allowing workspace reuse. | Existing dynamic/workflow control contracts; actual daemon termination remains a boundary-tier obligation. |
+| ACP teardown ran potentially blocking runtime stop commands on the async executor. | Offload backend cancellation in `AcpSession::shutdown` and runtime stopping in prompted ACP execution. | ACP session and command cancellation contracts. |
+
+Test sandboxes now create canonical owned roots. Alias cases are constructed
+explicitly, so a macOS system alias cannot cause unrelated suites to fail before
+the behavior under test. A short private test parent is used for the validation
+run to remain within Unix socket path limits.
+
+### Command and lifecycle inventory
+
+| Entry points / roles | Production route | Contracts to retain |
+|---|---|---|
+| `chat` | LaunchPolicy → project/worktree admission → image/auth/profile → AgentEngine → stdio runner or ACP/automation | Blank initial conversation, correct I/O, native resume identity, cancel before/during launch, exit and final output. |
+| `exec prompt` (text and work-item input) | Same shared resolution and stdio runner; ACP first turn or durable automation when selected | Nonblank task before side effects, exactly-once initial prompt, provider lookup failure, exit classification and cancellation. |
+| `init`, `ready`, `ready --refresh`, project setup create/edit/refresh journeys | Init/Ready preparation and `engine/agent/audit.rs` | Prepare-only starts no task; audit failures stop setup; project context reaches the review agent; interactive versus headless uses frontend I/O. |
+| `new spec`, `new workflow`, `new skill`, `new agent`; `edit spec/workflow/skill/agent` | `launch_policy/agent_session`; remote spec uses the same builder plus DraftSync | Current directory/project authority, writable selected artifact, read-only references, correct I/O, cleanup and final sync. TOML/YAML variants share this route. |
+| `exec workflow`: normal steps, parallel steps, failure handlers, merge-fix agents | `exec_workflow/factory.rs` / workflow engine; merge repair reuses the factory | Resolve every step's mode before running; preserve context and policy through retries; pinned mounts/images and per-step launch metadata; report wait failures. |
+| Dynamic workflow leader and repair | `exec_workflow/dynamic.rs`, then ordinary workflow factory | Resolved leader agent/model, credentials, project/worktree authority, countdown/control decisions, stop and reap before advancing. |
+| Squad evaluation leader/repair and generated workflows | `squad/evaluation.rs` → `engine/squad/launcher.rs`, then ExecWorkflowCommand | Unattended countdown behavior, deterministic identity, durable task assets, credential resolution and final verdict. Squad configuration/status commands do not themselves create an agent. |
+| Queue pick/run and worker leased execution | Worker/queue admission → admitted project/image/workspace → normal prompt/workflow dispatch | Revision/image pins, granted environment only, cancellation and output/terminal relay; no second provider adapter. |
+| `agents attach`, squad/command attach, resume existing terminal | Runtime attach / terminal relay; automation uses saved execution state | Detach does not kill the owned resource; profile ownership and writer fences remain enforced. These are not fresh option-building paths. |
+| `agents kill`, clean/profile close | Runtime stop/remove and profile reconciliation | Stop/remove semantics follow runtime capability; failed absence proof retains profile state. |
+| Config/view/list/status/auth/profile management, daemon startup, queue submission and project metadata commands | No task-agent launch of their own; may dispatch one of the paths above | Runtime-independent commands remain usable without a working runtime. The sole fixed-greeting HostAgentPinger exception is unchanged. |
+| Workflow setup/teardown shell containers and image probes/builds | Container/background primitives | These execute setup commands, not coding agents; they still require mount/access authority and supported container capabilities. |
+
+### Builtin agent and runtime matrix
+
+The new `command::project::chat_exec::matrix` exercises each of the eight
+agents against Docker, Apple Containers, builtin and SBX capabilities; Default,
+primary-repository and project-owned setup; interactive/headless; stdio/ACP.
+It checks supported resolution, explicit refusal, mount identity, private inputs,
+project mounts, environment propagation and builtin launch settings. SBX project
+refusals are checked at plan admission before the mode loop.
+
+| Builtin agent | Container stdio, Default | Container stdio, named project | Container ACP, Default | SBX stdio, Default |
+|---|---|---|---|---|
+| Claude | Supported | Supported | Refused | Supported |
+| Codex | Supported | Supported | Refused | Supported |
+| Copilot | Supported | Supported | Refused | Supported |
+| Antigravity | Supported | Supported | Refused | Supported |
+| OpenCode 1 (`opencode`) | Supported | Refused | Supported | Supported |
+| OpenCode 2 (`opencode-v2`) | Supported | Refused | Refused | Refused |
+| Cursor | Supported | Refused | Refused | Refused |
+| Cline | Supported | Refused | Supported | Supported |
+
+“Container” includes Docker, Apple Containers and builtin. Named projects require
+all directories and the system prompt to reach the provider; unsupported agents
+are refused rather than launched with partial context. ACP projects and SBX
+projects are refused. This table is option/admission support, not a live provider
+login or model-availability guarantee.
+
+Other mode dimensions are covered by existing policy and adapter tests: auto,
+yolo, plan, read-only workspace, model and flags, prompt delivery, settings
+profiles/native resume, overlays/skills and Docker socket access. These are
+capability-dependent; the matrix does not bypass authorization for Cursor or
+OpenCode 2, grant unsupported modes, or turn a writable mount into a plan mode.
+
+| Runtime | Boundary inspected | Additional qualification required |
+|---|---|---|
+| Docker | Shared ContainerInstance argv, piped/PTY/ACP, pre-spawn mount recheck, environment/credential delivery, stop/remove | `boundary-docker`, provider/template conformance and signed Docker artifact smoke on a granted private daemon. |
+| Apple Containers | Shared process bridge plus Apple runtime adapter and attach socket; mount recheck and readiness | `boundary-apple` and Apple artifact smoke on an eligible macOS host. |
+| Builtin | Resolved per-launch settings, imported image identity, mount bindings, execution bridge, stream and cancellation contracts | Feature-enabled builtin contracts, guest boot/exec/import/network/strategy suites, signed artifact path with verified payload and pinned fixtures; HVF and KVM separately. |
+| Docker Sandboxes | Kit admission, agent-specific argv/seed, headless support, env-only secret transport, mount pins, runtime stop semantics | `boundary-sbx`, dedicated test identity/provider credentials and optional SBX artifact smoke. Unsupported mounts/modes remain refusals. |
+
+### Interaction surfaces
+
+| Surface | Shared path and existing evidence | Qualification limit |
+|---|---|---|
+| Local CLI, terminal and redirected/JSON output | Catalogue and raw-argument contracts; command journeys; ready CLI/JSON tests; PTY/piped selection | This run does not manually operate every installed provider's terminal UI. |
+| TUI | Same dispatch and command traits; ready journey and project navigation/editor contracts; terminal bridge contracts | ACP renders summaries, but has no interactive follow-up or permission dialogs; requests without pre-approval are denied. A matrix ACP option success does not imply full TUI ACP interaction support. |
+| HTTP API and web | API command frontend, session admission, command outcomes, terminal stream; project and daemon component suites | Browser/network sessions do not gain local-owner profile or host-path authority. |
+| Local daemon and remote relay | Same catalogue with origin/authority checks; builtin-dispatch/daemon/differential parity suites | “builtin backend” parity means in-process dispatch, not a real builtin VM. |
+| Squad | Unattended frontend, evaluation/repair, workflow and verdict suites | Interactive recovery is not inferred for unattended tasks. |
+| Queue/worker | Admission, pinned images, lease execution and worker terminal exchange suites | External work-server/service availability needs its own boundary evidence. |
+
+### Sustained regression strategy
+
+1. Keep capability/adapter differences in the registry and shared resolver. Every
+   real agent launch must use `resolve_agent_options`; preview `build_options`
+   callers are test-only after this repair.
+2. Keep one ordinary stdio lifecycle for launch, wait, cancellation and output
+   drain. Specialized drivers must demonstrate those same lifecycle boundaries
+   while retaining ACP, automation, DraftSync or workflow recovery semantics.
+3. Run the agent/runtime/workspace/mode matrix at the shared boundary. Add a
+   command journey when the caller makes a distinct policy, authority or I/O
+   decision, not a redundant copy for every provider.
+4. Exercise both successful launches and refusals before side effects, then
+   failures during create, handshake, wait, final output, cancellation and
+   recovery. Retain alias-versus-guest-link regressions as explicit cases.
+5. Keep the registered local gate required, and qualify external implementations
+   through the manifest boundary/guest/artifact suites. Missing capabilities are
+   blocked evidence, never a skip counted as success.
+
+### Validation record
+
+Final manifest and lint results are recorded below when the runs complete.
+Earlier diagnostic runs are not passing evidence: sandbox loopback restrictions
+and long Unix socket paths blocked tests; one initial cancellation fixture failed
+because fake `stop` does not terminate fake `run`. The corrected fixture models
+that daemon behavior explicitly after observing the stop request.
+
+No real provider task ran on the host. No live Docker, Apple, SBX or microVM
+provider session has been claimed from these local fake-runtime tests. Native
+qualification requires the manifest's explicit host-resource grants, payloads,
+fixtures and (where applicable) isolated provider credentials.
+
+## Systematic redesign (2026-12-04)
+
+A second, read-only review of all launch families found that the failures are
+structural rather than local. Each caller assembled its own launch from about
+25 ordered steps:
+
+- `chat`
+- `exec prompt`
+- workflow factory
+- dynamic leader
+- phase containers
+- authoring helper
+- audit
+- squad launcher
+- queued project job
+
+Every new invariant (mount pins, private settings, profiles, PTY handoff,
+worktree retention, cancellation) was added to whichever caller failed first.
+The other callers then failed the next time. The fix is the single
+`command::launch` pipeline and the host-tree trust classes now specified in
+`design.md` ("Agent launch pipeline", "Host settings delivery"), plus
+global-only process-scoped settings.
+
+### Defect catalogue
+
+Status: open unless marked. P0 means it blocks ordinary launches; P1 means
+one scenario launches and another fails; P2 means degraded or misleading
+behavior.
+
+| # | P | Scenario | Defect | Root-cause class |
+|---|---|---|---|---|
+| E1 | P0 | macOS, any agent with existing HOME settings (Claude with `~/.claude.json`) | No-follow reads stage `linkat` pins in `HOME.parent()` (`/Users`, root 755), which fails with EACCES. Settings staging is now fail-closed, so the launch aborts. | host-tree trust class |
+| E2 | P0 | Named profile created from host settings on macOS | `ProfileStateSpec::seed` uses the same `parent()` staging, so it fails with EACCES. | host-tree trust class |
+| E3 | P1 | `~/.claude.json` rewritten by a host agent; concurrent launches | "changed while reading" and `nlink != 1` checks fire intermittently. | host-tree trust class |
+| E4 | P1 | Dotfile-managed or symlinked settings and skills, plugin trees over the budget, malformed or large `.claude.json` / `settings.json` | One entry aborts the launch, where it previously degraded. | host-seed leniency |
+| E5 | P1 | Symlinked HOME, data home, AWMAN_HOME or XDG under an alias | Skill dirs, the project store and config anchors are read from a non-canonical spelling. | trusted base canonicalization |
+| R1 | P1 | TUI or daemon started while builtin was unavailable | `DeferredBackend` misses `resource_label`, `remove_agent_checked` and `start_project_background`; project phases and profile reconcile fail. | wrapper forwarding |
+| R2 | P1 | API worker | `CommandOwnedRuntime` misses `remove_agent_checked` and `import_image_in`; profiles get stuck in `closing`. | wrapper forwarding |
+| R3 | P1 | Repo config sets `agents.auth.refresh.*` or `runtime.builtin.stateDir` | The CLI launches, but every TUI, daemon and web command is refused with `ProcessScopedSetting`. | process scope |
+| C1 | P1 | `chat`/`exec --branch/--worktree` (Default) followed by any refusal | The worktree is created before policy, overlay, adapter or runtime refusals, and is retained, leaking a branch on each attempt. | admission before side effects |
+| C2 | P1 | Subdirectory cwd, "current dir only" | `chat` discards the `MountScope` answer and `exec prompt` never asks. The whole repo is mounted either way. | admission |
+| C3 | P2 | Headless resume whose launch fails | The real error is replaced by `NativeSessionNotFound`; cleanup errors also overwrite it. | tail ordering |
+| C4 | P1 | Interactive `exec --automation`, then `chat --agent-session` | Turn-state formulas differ, so the resume is refused. | tail |
+| C5 | P1 | Automation branches (chat interactive, exec headless/interactive) | `finish_agent_session` is skipped on errors; the PTY gate stays on and the TUI never sees the exit. | run guard |
+| C6 | — | Headless `chat` (non-TTY stdin) | Not a defect: headless chat is a piped conversation (API clients supply stdin). The proposed refusal was reverted after the API chat journeys disproved it. | — |
+| C7 | P1 | ACP on TUI/daemon/web | Agent stderr goes through `eprintln!`: it corrupts the TUI and is lost in the daemon. | run diagnostics |
+| A1 | P1 | `new`/`edit` helpers on a fresh repo, owned setup or stale image | No image readiness step; fails at container start. | prepare stage |
+| A2 | P1 | Default authoring, init, project setup with a custom agent | Trust review skipped, giving a hard refusal. | admission |
+| A3 | P1 | Audit under API | Builds on `AgentEngine`'s base runtime instead of the command-owned one: no cancel, cleanup or terminal registration. | runtime ownership |
+| A4 | P2 | Remote spec edit | Its own wait loop: no stop/remove on cancel, no pre-launch cancel. | run stage |
+| A5 | P2 | Helper launch failures | The launch-error message was dropped; facts were reported before build. | start stage |
+| W1 | P1 | Config `agents.launchMode: acp` | Every `exec workflow` is refused; with `--dynamic`, only after the leader ran. | transport preference |
+| W2 | P1 | `--dynamic` or squad with Cursor/OpenCode 2 | Refused mid-run after worktree and images. The documented policy (explicit `--yolo` only) is kept; a strict dynamic leader is now refused in preflight. Squad remains unsupported for strict agents, as documented. | refusal before side effects |
+| W3 | P1 | Step launch failure with a settings profile | `ProfileSession` dropped without `leave`; the retry finds a dirty profile; `enter_sync` skips reconcile. | prepare guards |
+| W4 | P1 | Parallel steps sharing agent and profile | The second step fails `SettingsProfileBusy`, stopping the group. | admission |
+| W5 | P2 | Leader crashes on startup | Exit code ignored; repair attempts burned with a misleading message. | run outcome |
+| W6 | P1 | Docker Sandboxes with project, teardown or non-project worktree workflows | Refused only after steps or worktrees ran. | admission |
+| W7 | P1 | Non-project worktree workflow agent steps and leader | No linked-worktree `.git` mount (chat and phases have one). | prepare stage |
+| W8 | P2 | Dynamic leader | No profile, no auth recovery; config overlays, SSH dirs and skills dropped; policy misreported. | duplicated assembly |
+| S1 | P1 | Queued project prompt job with several agents | Runs the alphabetically first agent; modes forced off. | intent carried in admission |
+| S2 | P2 | Squad credential resolution | Now fatal: needs a clear message. | prepare stage |
+
+Unrelated to launching, noted during the review:
+
+- Squad `seed_task_dir` writes through links.
+- `spawn_detached(current_exe())` has no test-binary guard.
+- The project editor's PageDown/End underflow on an empty list.
+
+These are tracked for follow-up and do not block this work item.
+
+### Phased implementation
+
+Every phase leaves the tree compiling with the registered local gate green.
+
+- **A. Host-tree trust classes (E1–E5).**
+  - Trusted-base anchoring and direct no-follow regular-file opens for
+    host-owned roots.
+  - Awman-owned pin staging for guest-writable roots.
+  - Lenient host seeds with launch notices, bounded change retries, and
+    restored Claude minimal-config fallbacks.
+- **B. Runtime and process boundaries (R1–R3, C7, A3).**
+  - Required wrapper operations.
+  - Global-only process keys.
+  - ACP diagnostics to the frontend sink.
+  - Audits built on the command runtime.
+- **C. `command::launch` pipeline; migrate `chat` and `exec prompt` (C1–C6).**
+- **D. Migrate authoring, audit and remote spec edit (A1, A2, A4, A5).**
+- **E. Migrate the workflow factory and dynamic leader (W1–W8).**
+  - Admission of every step in preflight.
+  - Transport preference and mode authority.
+  - Profile guards.
+- **F. Migrate the squad leader and queued jobs (S1, S2, W2).**
+- **G. Matrix journeys per caller family through the pipeline; user docs.**
+
+### Implementation status (2026-12-05)
+
+Done (compiling; library suite green; affected component groups green in
+isolation, with the same `cargo test` thread-pool flakes the pre-change
+baseline shows):
+
+| Item | Change |
+|---|---|
+| E1–E3 | `TreeTrust` in the seed copier: host-owned trees use direct `O_NOFOLLOW\|O_NONBLOCK` opens (no pins, nothing created in HOME or its parent) with bounded rereads. The Claude config reader and profile seeding use the same path. Actionable refusal text. |
+| E5 | `path_guard::trusted_base` applied where the data home and temporary directory are produced. The ad hoc canonicalization in settings staging and the duplicated helper were removed. |
+| Claude config size | The launch sanitizer drops host `projects` entries, matching profile seeding. |
+| R1, R2 | Behavioral defaults removed from `ContainerBackend`; Deferred forwards everything. Apple gains `project_resources_present` and `project_runtime_endpoint` (crash recovery of project leases). `CommandOwnedRuntime` forwards everything, enforced by a test. |
+| R3 | Process-scoped keys are global-only; dead repo/project state-dir comparison code removed. |
+| C1–C5, C7 | `command::launch` pipeline (admit → prepare → start → run → tail). Chat and exec prompt are thin callers; `preflight_project_session` removed. One `SessionLaunchFrontend` per surface. ACP diagnostics go through `AcpFrontend::report_diagnostic`/`take_diagnostics`. Mount scope is honoured through `Session::scoped_to_directory`/`MountAuthority::narrowed_to`. Chat now receives granted fixed Git identities like exec prompt. |
+| Headless I/O regression | `begin_agent_session()` always takes the frontend's session I/O; the frontend decides headless versus PTY. |
+| A1–A5 | Authoring runs trust review for every session and makes the image ready; facts are reported after build; launch failures are reported once. Audits build on the invocation runtime. Remote spec edit gains image readiness, pre-launch cancel and stop/remove on cancel. |
+| W1 | Config ACP falls back to stdio for workflows, with a warning. |
+| W2 | Documented policy kept; a strict dynamic leader is refused in preflight. |
+| W3 | `ProfileGuard` leaves a failed step's profile; workflows reconcile profiles before steps. |
+| W5 | A leader that exits nonzero without a workflow is a leader failure. |
+| W6 | `validate_workflow_runtime` runs before discovery and worktrees. |
+| W7 | Default worktree steps mount the common Git directory, restricted by access. |
+| S1 | Queued project jobs run their admitted primary agent. |
+| S2 | Squad credential failures name the reason. |
+
+Open:
+
+- W4: refuse parallel steps sharing an agent and settings profile.
+- W8: move workflow step and leader assembly onto the shared prepare/start stages. This needs a synchronous start entry for the workflow factory.
+- Queued jobs: take mode defaults the way ordinary dispatch does.
+- Docker/Apple: refuse an image with a non-root user and no HOME.
+- Copilot `--auto` and OpenCode 1 `--yolo` are dropped silently.
+- User docs for the changed behavior: docs/03 ACP-in-workflows and mount scope, docs/05.
+- Registered gate evidence. The local gate needs `AWMAN_TEST_TMPROOT` at a path short enough for Unix sockets (about 20 bytes, for example `/tmp/awt`). Under the default macOS temp root every suite is `BLOCKED[tempdir]`.

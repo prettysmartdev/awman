@@ -1561,3 +1561,137 @@ fn work_item_settings_are_allowed_in_all_layers_and_validate_repository_names() 
         );
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ambiguous_item_is_resolved_after_summary_before_credential_questions() {
+    use awman::command::{
+        commands::{
+            exec_workflow::{ExecWorkflowCommand, ExecWorkflowCommandFlags},
+            Command,
+        },
+        dispatch::{catalogue::CommandCatalogue, parsed_input},
+        instance::{
+            feeds::TabCommandFeeds,
+            frontend::{DialogChannels, InstanceCommandFrontend},
+        },
+    };
+    use awman::data::{
+        dialog::{DialogRequest, DialogResponse, ReviewBody},
+        workflow_prerequisites::{PrerequisiteStatus, WorkflowPrerequisite},
+    };
+    use awman::engine::agent_runtime::frontend::AgentIo;
+    for dynamic in [false, true] {
+        for cancel_summary in [false, true] {
+            let s = support::sandbox("command::project::setup::work_items::discovery::ambiguous_item_is_resolved_after_summary_before_credential_questions");
+            let mut f = fixture(&s, true, false);
+            local(&root(&f, "api"), "api");
+            local(&root(&f, "web"), "web");
+            write(
+                f.pin.setup_root.path(),
+                ".awman/Dockerfile.codex",
+                "FROM scratch\n",
+            );
+            let workflow = write(f.pin.setup_root.path(), ".awman/workflows/test.toml", "[[step]]\nname = 'work'\nprompt = 'work'\n[[teardown]]\ntype = 'commit_changes'\nmessage = 'test'\n");
+            let (engines, rt) = project_engines(&s, &mut f);
+            let flags = ExecWorkflowCommandFlags {
+                workflow: (!dynamic).then_some(workflow),
+                work_item: Some("42".into()),
+                non_interactive: false,
+                plan: false,
+                allow_docker: false,
+                worktree: false,
+                yolo: false,
+                yolo_authorized: false,
+                auto: false,
+                agent: Some("codex".into()),
+                model: None,
+                launch_mode: None,
+                overlay: vec![],
+                agent_flags: None,
+                max_concurrent: None,
+                dynamic,
+                leader: None,
+                on_dirty_merge_target: None,
+                on_merge_failure: None,
+                on_existing_worktree: None,
+                prerequisites: Box::default(),
+                squad_task_prerequisites: None,
+            };
+            let (requests, requests_rx) = std::sync::mpsc::channel();
+            let (responses, responses_rx) = std::sync::mpsc::channel();
+            let (stdout, _stdout_rx) = tokio::sync::mpsc::unbounded_channel();
+            let (stdin_tx, stdin_rx) = tokio::sync::mpsc::unbounded_channel();
+            let feeds = TabCommandFeeds::new();
+            let cancel = feeds.command_cancel.clone();
+            let frontend = InstanceCommandFrontend::new(
+                parsed_input::parse(
+                    "exec workflow --dynamic --work-item 42",
+                    CommandCatalogue::get(),
+                )
+                .unwrap(),
+                DialogChannels::new(requests, responses_rx),
+                AgentIo {
+                    stdout: stdout.clone(),
+                    stderr: stdout,
+                    stdin_tx,
+                    stdin_rx,
+                    resize: None,
+                    initial_size: None,
+                },
+                feeds,
+            );
+            let responder = std::thread::spawn(move || {
+                let next = || loop {
+                    let request = requests_rx
+                        .recv_timeout(std::time::Duration::from_secs(5))
+                        .expect("prerequisite dialog");
+                    if let DialogRequest::Review(review) = request {
+                        break review;
+                    }
+                    assert!(!request.awaits_answer(), "unexpected dialog: {request:?}");
+                };
+                let summary = next();
+                let ReviewBody::Prerequisites(report) = summary.body else {
+                    panic!("summary must precede selection: {summary:?}");
+                };
+                assert_eq!(
+                    report
+                        .find(&WorkflowPrerequisite::WorkItemSelection)
+                        .unwrap()
+                        .status,
+                    PrerequisiteStatus::Missing
+                );
+                assert!(report.find(&WorkflowPrerequisite::GitIdentity).is_some());
+                responses
+                    .send(if cancel_summary {
+                        DialogResponse::Interrupted
+                    } else {
+                        DialogResponse::Char('\n')
+                    })
+                    .unwrap();
+                if cancel_summary {
+                    return;
+                }
+                let choice = next();
+                assert!(choice.title.contains("Choose the work item"), "{choice:?}");
+                responses.send(DialogResponse::Char('2')).unwrap();
+                let identity = next();
+                assert!(
+                    identity.title.to_ascii_lowercase().contains("identity"),
+                    "{identity:?}"
+                );
+                cancel.cancel();
+            });
+            let result = ExecWorkflowCommand::new(flags, engines, f.session.clone())
+                .run_with_frontend(Box::new(frontend))
+                .await;
+            responder.join().unwrap();
+            assert!(matches!(result, Err(CommandError::Aborted)), "{result:?}");
+            assert!(rt.builds.lock().unwrap().is_empty());
+            assert!(rt.launches.lock().unwrap().is_empty());
+            for binding in &f.pin.bindings {
+                assert!(!binding.host_root.join(".git/worktrees").exists());
+            }
+        }
+    }
+}

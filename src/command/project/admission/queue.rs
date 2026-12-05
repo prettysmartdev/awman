@@ -34,12 +34,7 @@ pub fn build(
     {
         return Err(refusal(AdmissionRefusal::Unsupported));
     }
-    let agent = admitted
-        .snapshot
-        .agents()
-        .next()
-        .ok_or_else(|| refusal(AdmissionRefusal::Unsupported))?
-        .to_owned();
+    let agent = admitted.primary_agent.as_str().to_owned();
     let access = admitted.snapshot.plan().access();
     admitted.output_dir = Some(output.clone());
     let flags = ExecPromptCommandFlags {

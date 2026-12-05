@@ -26,6 +26,10 @@ use crate::frontend::terminal_output_filter::{filter_all, HostOutputFilter};
 use crate::frontend::cli::command_frontend::CliFrontend;
 
 impl AcpFrontend for CliFrontend {
+    fn report_diagnostic(&mut self, message: crate::data::message::UserMessage) {
+        crate::data::message::UserMessageSink::write_message(self, message);
+    }
+
     fn render_update(&mut self, update: SessionUpdate) {
         let stream = match &update {
             SessionUpdate::AgentMessageChunk { chunk } => Some((chunk, false)),

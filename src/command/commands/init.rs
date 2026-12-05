@@ -65,6 +65,8 @@ pub struct SerializableInitSummary {
     pub config: StepStatus,
     pub audit: StepStatus,
     pub image_build: StepStatus,
+    pub agent_image_build: StepStatus,
+    pub image_rebuild: StepStatus,
     pub work_items_setup: StepStatus,
 }
 
@@ -76,6 +78,8 @@ impl From<&InitSummary> for SerializableInitSummary {
             config: s.config.clone(),
             audit: s.audit.clone(),
             image_build: s.image_build.clone(),
+            agent_image_build: s.agent_image_build.clone(),
+            image_rebuild: s.image_rebuild.clone(),
             work_items_setup: s.work_items_setup.clone(),
         }
     }
@@ -189,6 +193,35 @@ impl Command for InitCommand {
 
 impl InitCommand {
     async fn run(self, frontend: &mut dyn InitFrontend) -> Result<InitOutcome, CommandError> {
+        if self.session.setup_root().is_project_owned() {
+            let mut command = crate::command::project::setup::ProjectSetupCommand::new(
+                crate::command::project::setup::ProjectSetupFlags {
+                    audit: None,
+                    build: false,
+                    agent: Some(self.flags.agent.clone()),
+                },
+                self.engines.clone(),
+                self.session.clone(),
+            );
+            if let Some(defaults) = self.headless.clone() {
+                command = command.with_headless(defaults);
+            }
+            let outcome = command.run_with_frontend(frontend).await?;
+            return Ok(InitOutcome {
+                agent: self.flags.agent,
+                aspec_requested: self.flags.aspec,
+                summary: SerializableInitSummary::from(&outcome.summary),
+                files: outcome.summary.files,
+            });
+        }
+        if self.engines.runtime.capabilities().kit_declarative {
+            return Err(crate::engine::error::EngineError::UnsupportedOnRuntime {
+                runtime: self.engines.runtime.display_name(),
+                operation: "Dockerfile initialization (this runtime uses agent kits)",
+            }
+            .into());
+        }
+
         frontend.write_message(UserMessage {
             level: MessageLevel::Info,
             text: "init: initializing awman for this repository".into(),
@@ -234,25 +267,8 @@ impl InitCommand {
             session.git_root().to_path_buf(),
             crate::command::prompts::dockerfile_setup(),
         );
-        // A session pinned to project-owned setup initializes the project
-        // folder, never a bound repository, and its audit is the project
-        // refresh audit over every bound repository (as `project setup`).
-        // A plan that cannot be admitted leaves the audit unlaunchable; the
-        // engine then reports a launch failure instead of mounting one repo.
         options.setup_root = crate::engine::image_prep::image_setup_root(&session);
-        if options.setup_root.is_project_owned() {
-            match crate::command::project::setup::project_audit_scope(
-                &session,
-                &self.engines,
-                &options.agent,
-            ) {
-                Ok(scope) => options.audit = Some(scope),
-                Err(e) => frontend.write_message(UserMessage {
-                    level: MessageLevel::Warning,
-                    text: format!("init: the project refresh audit is unavailable: {e}"),
-                }),
-            }
-        }
+        options.audit_non_interactive = self.headless.is_some();
         frontend.write_message(UserMessage {
             level: MessageLevel::Info,
             text: format!("init: configuring agent '{}'", &self.flags.agent),
@@ -261,10 +277,7 @@ impl InitCommand {
             std::sync::Arc::new(session),
             self.engines.git_engine.clone(),
             self.engines.overlay_engine.clone(),
-            self.engines
-                .require_container_runtime()
-                .map_err(CommandError::from)?
-                .clone(),
+            self.engines.runtime.clone(),
             self.engines.agent_engine.clone(),
             options,
         );
@@ -272,6 +285,29 @@ impl InitCommand {
             level: MessageLevel::Info,
             text: "init: running initialization steps (directories, config, image build)".into(),
         });
+        while *engine.phase() != InitPhase::AwaitingAuditDecision {
+            engine.step(frontend).await?;
+        }
+        // A declined audit needs no launch admission or project lease.
+        // Asking advances to BuildingImage without building anything yet.
+        engine.step(frontend).await?;
+        let scope = if engine.session().project_membership().is_some()
+            && *engine.phase() == InitPhase::BuildingImage
+        {
+            Some(crate::command::project::setup::project_refresh_scope(
+                engine.session(),
+                &self.engines,
+                &AgentName::new(self.flags.agent.clone())?,
+            )?)
+        } else {
+            None
+        };
+        let _leases = crate::command::commands::chat::project_launch::leases(
+            engine.session(),
+            scope.as_ref().map(|s| s.plan.as_ref()),
+            self.engines.runtime.as_ref(),
+        )?;
+        engine.set_audit_scope(scope);
         let summary = match engine.run_to_completion(frontend).await {
             Ok(s) => s,
             Err(e) => {
@@ -283,10 +319,6 @@ impl InitCommand {
                 return Err(cmd_err);
             }
         };
-        frontend.write_message(UserMessage {
-            level: MessageLevel::Info,
-            text: "init: configuration written successfully".into(),
-        });
         frontend.replay_queued();
         Ok(InitOutcome {
             agent: self.flags.agent,
@@ -315,6 +347,31 @@ impl UserMessageSink for HeadlessInitFrontend<'_> {
 }
 
 impl AgentImageFrontend for HeadlessInitFrontend<'_> {
+    fn audit_frontend(
+        &mut self,
+        facts: crate::data::launch_metadata::LaunchFacts,
+        interactive: bool,
+    ) -> Box<dyn crate::engine::agent_runtime::frontend::AgentFrontend> {
+        self.inner.audit_frontend(facts, interactive)
+    }
+    fn audit_started(
+        &mut self,
+        execution: &crate::engine::agent_runtime::execution::AgentExecution,
+    ) {
+        self.inner.audit_started(execution);
+    }
+    fn audit_finished(&mut self, exit_code: i32) {
+        self.inner.audit_finished(exit_code);
+    }
+    fn drain_audit_output(
+        &mut self,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
+        self.inner.drain_audit_output()
+    }
+    fn audit_cancellation(&self) -> Option<tokio_util::sync::CancellationToken> {
+        self.inner.audit_cancellation()
+    }
+
     fn report_step_status(&mut self, step: &SetupStep, status: StepStatus) {
         self.inner.report_step_status(step, status);
     }

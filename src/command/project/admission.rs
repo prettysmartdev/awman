@@ -348,11 +348,17 @@ fn supported_delivery(
         {
             return Err(refusal(AdmissionRefusal::Unsupported));
         }
-        if !engines
+        // Empty private directories provide writable storage, not host
+        // configuration. Any seeded content still needs frozen delivery.
+        let settings = engines
             .overlay_engine
-            .agent_settings_overlays(agent, seed.git_root())?
-            .is_empty()
-        {
+            .agent_settings_overlays(agent, seed.git_root())?;
+        let _guards = engines
+            .overlay_engine
+            .take_settings_mount_guards(&settings)?;
+        if settings.iter().any(|mount| {
+            !std::fs::read_dir(&mount.host_path).is_ok_and(|mut entries| entries.next().is_none())
+        }) {
             return Err(CommandError::Project(ProjectOpErrorData {
                 code: "project_admission_unsupported",
                 message: "queued agent settings and credentials need frozen provider delivery"

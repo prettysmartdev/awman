@@ -143,6 +143,46 @@ impl DockerBackend {
 }
 
 impl ContainerBackend for DockerBackend {
+    fn take_notices(&self) -> Vec<String> {
+        Vec::new()
+    }
+    fn inspect(
+        &self,
+        handle: &AgentHandle,
+    ) -> Result<crate::engine::agent_runtime::execution::AgentDetail, EngineError> {
+        super::backend::inspect_from_listing(self, handle)
+    }
+    /// A build backend records no content identity for its images.
+    fn image_identity(
+        &self,
+        _tag: &str,
+    ) -> Result<Option<crate::data::oci_identity::ImageIdentity>, EngineError> {
+        Ok(None)
+    }
+    fn image_matches_source(
+        &self,
+        _request: &crate::engine::agent_runtime::ImageImportRequest,
+    ) -> Result<bool, EngineError> {
+        Ok(false)
+    }
+    fn import_image_cancellable(
+        &self,
+        request: &crate::engine::agent_runtime::ImageImportRequest,
+        sink: &mut dyn crate::data::message::UserMessageSink,
+        cancel: &crate::engine::oci::CancelToken,
+    ) -> Result<crate::engine::agent_runtime::ImportedImage, EngineError> {
+        cancel.check()?;
+        self.import_image(request, sink)
+    }
+    fn import_image_cancellable_in(
+        &self,
+        request: &crate::engine::agent_runtime::ImageImportRequest,
+        _env: &crate::data::config::env::EnvSnapshot,
+        sink: &mut dyn crate::data::message::UserMessageSink,
+        cancel: &crate::engine::oci::CancelToken,
+    ) -> Result<crate::engine::agent_runtime::ImportedImage, EngineError> {
+        self.import_image_cancellable(request, sink, cancel)
+    }
     fn project_resources_present(
         &self,
         project_id: crate::data::project::ProjectId,

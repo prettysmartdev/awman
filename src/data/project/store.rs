@@ -70,32 +70,34 @@ pub struct NewProject {
 }
 #[derive(Debug, Clone, thiserror::Error)]
 pub enum ProjectStoreError {
-    #[error("project not found: {0}")]
+    #[error("project not found: {0}; refresh the project list and select an existing project")]
     NotFound(String),
-    #[error("project name already exists: {0}")]
+    #[error(
+        "project name already exists: {0}; choose a different name or open the existing project"
+    )]
     NameConflict(String),
-    #[error("project directory already exists: {0}")]
+    #[error("project directory already exists: {0}; inspect that folder before retrying, or choose a different project name")]
     DirConflict(String),
-    #[error("duplicate project UUID: {0}")]
+    #[error("duplicate project UUID: {0}; restore the intended project folder and move its duplicate outside the projects directory, then refresh the list")]
     DuplicateId(ProjectId),
     #[error(transparent)]
     Validation(#[from] ProjectValidationError),
-    #[error("malformed project at {path}: {reason}")]
+    #[error("malformed project at {path}: {reason}; repair the reported config.json field or restore a valid backup, then reopen the project")]
     Malformed { path: PathBuf, reason: String },
-    #[error("unsupported project schema {found} at {path}")]
+    #[error("unsupported project schema {found} at {path}; use an awman version that supports this schema or restore a compatible config.json backup")]
     UnsupportedSchema { path: PathBuf, found: u32 },
-    #[error("project revision conflict: expected {expected}, found {actual}")]
+    #[error("project revision conflict: expected {expected}, found {actual}; reload the project, review the latest changes, then retry your edit")]
     RevisionConflict {
         expected: ProjectRevision,
         actual: ProjectRevision,
     },
-    #[error("unsafe project symlink: {path}")]
+    #[error("unsafe project symlink: {path}; restore the actual project directory or file at this location instead of a symbolic link, then retry")]
     SymlinkEscape { path: PathBuf },
-    #[error("project I/O at {path}: {reason}")]
+    #[error("project I/O at {path}: {reason}; check that this location is accessible to your account and, for writes, that its disk has free space, then retry")]
     Io { path: PathBuf, reason: String },
-    #[error("project needs explicit authorization: {0}")]
+    #[error("project needs explicit authorization: {0}; ask the local owner to review the repository bindings and setup source, then approve the project")]
     NeedsApproval(String),
-    #[error("project is in use: {0}")]
+    #[error("project is in use: {0}; finish its active runs and check again from the owner's TUI or shell; deletion also requires closing its idle tabs")]
     InUse(String),
 }
 impl ProjectStoreError {

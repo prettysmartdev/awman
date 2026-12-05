@@ -710,6 +710,11 @@ If a workflow is interrupted mid-setup or mid-teardown and then resumed, the ful
 
 ### Base image and `gh` CLI
 
+Install tools used by shell steps in the selected setup's `Dockerfile.dev`
+and put them on its `ENV PATH`. Enabling the builtin image builder rebuilds
+that recipe; it does not infer packages from shell commands. A second bound
+repository does not supply its own toolchain to the shared phase image.
+
 If your teardown includes a `create_pull_request` step, the base container image **must have the GitHub CLI (`gh`) installed**. awman checks this before the workflow starts and reports how to add the missing tool to your base image. By default, the base image is the project's `Dockerfile.dev`.
 
 ### Complete example: setup + steps + teardown
@@ -1200,8 +1205,11 @@ GitHub repository. Scoped paths start at the named repository root; unscoped
 relative paths start at the invoking directory. Scopes are case-insensitive.
 
 Before a workflow allocates a worktree or starts an agent, prerequisite review
-resolves ambiguous inputs. It shows candidate titles, sources and exact
-`--work-item` references; long lists have more pages. If some sources could not
+lists an ambiguous work item alongside Git identity, SSH, token and image requirements.
+Press Enter in the summary to resolve unmet prerequisites: choose the work item,
+then continue through the credential questions in the same flow. The choice shows candidate titles, sources and exact
+`--work-item` references in separate, scrollable entries. Number keys select an item;
+page controls and Cancel remain visible below the list. Long lists have more pages. If some sources could not
 be checked, it shows those failures and asks before using a verified match.
 A provider's “not found” may also mean “no access”, so it cannot silently make
 another match the winner. Esc or Ctrl-C cancels without starting the run.
@@ -1398,12 +1406,13 @@ awman checks every `repo` and `repos` value, every [`context()` overlay](08-over
 With `--worktree` (or the worktree implied by `--yolo`, `--auto` or `--dynamic`), **every** repository gets its own worktree, mounted at the usual slug path:
 
 - A writable run is refused, before anything is created, if the project includes a plain directory.
+- Before creating worktrees, awman checks every bound repository, including the primary. For each repository with tracked or untracked changes, choose **Commit first**, **Use last commit**, or **Abort**. Each prompt names the repository. Use last commit leaves its changes in the source checkout; abort stops before worktree creation. Existing resumed worktrees keep their own contents.
 - The primary repository's worktree behaves as described under [Worktrees](#worktrees), including the questions and [merge-back](#worktree-merge-back).
-- Worktree branches and directories of a project workflow include the project's folder name, so two projects that share a repository never use the same worktree. A branch that already existed before the run is never deleted, even when its unused worktree is removed.
+- Worktree branches and directories of a project workflow include the project's folder name, so two projects that share a repository never use the same worktree. Automatic cleanup never deletes a branch that already existed before the run, even when its unused worktree is removed.
 - Every bound repository gets its own worktree for the run, even when a step's `repos` list omits that repository. Each worktree starts from that repository's last commit, so uncommitted files in the original checkout are not copied into it. Repository-specific teardown actions operate on the selected repository's worktree; ordinary automatic final merge and publication still apply only to the primary. Awman removes an unused, unchanged secondary worktree, and keeps one that has changes, commits, or a safety reason that prevents removal. A kept checkout is reported for manual review with its repository, path, branch and whether it has uncommitted changes or new commits; the final status also calls out retained secondary checkouts. Use the [explicit secondary publication](#explicitly-publishing-a-secondary-repository) request when the workflow should push or open a pull request for one. A published checkout is also retained and its location is reported.
 - Resuming reuses the worktrees, provided each is still on the run's branch; a worktree switched to another branch stops the resume (`project_worktree_branch_mismatch`). A fresh run stops if another repository still has a worktree of that name; resume the earlier run, or remove it with `git worktree remove`. If a repository already has a branch with the run's name, awman warns that its worktree starts from that branch instead of `HEAD`.
 - Only one invocation at a time can use a run's worktrees. A second `exec workflow` for the same run while the first is still running stops before preparing anything (`workflow_run_in_progress`). The claim ends with the process, so a crashed run never blocks a later resume.
-- Recreating (`--on-existing-worktree recreate` or the Recreate answer) is refused while the earlier run's worktrees of other repositories still exist (`project_worktree_recreate_blocked`), before anything is deleted; resume the run, or review and remove those worktrees first.
+- Recreating (`--on-existing-worktree recreate` or the Recreate answer) discards the run's existing worktrees and branches in **every bound repository**, including their uncommitted changes and branch commits, then starts fresh from each source repository's `HEAD`. awman checks all existing worktrees before deleting any; a locked worktree, one that no longer belongs to its repository, or one that has switched branches blocks the operation (`project_worktree_recreate_blocked`). Missing secondary worktrees are created normally; if their branch was kept, it is reused with the warning described above. Explicit `--on-existing-worktree recreate` also handles remaining secondary worktrees when the primary was already removed.
 - If a merge fails, no merge-fix agent runs in a project, even if you or `--on-merge-failure agent` ask for one; awman says so and keeps the worktree for you to resolve.
 
 Cancellation never publishes any repository. Awman lists the checkouts it kept

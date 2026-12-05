@@ -15,7 +15,7 @@ use std::{
 };
 
 #[derive(Default)]
-struct Driver(Mutex<Option<SandboxSummary>>);
+struct Driver(Mutex<Option<SandboxSummary>>, std::sync::atomic::AtomicBool);
 impl SandboxDriver for Driver {
     fn hypervisor_available(&self) -> Result<(), EngineError> {
         Ok(())
@@ -41,6 +41,9 @@ impl SandboxDriver for Driver {
             .ok_or_else(|| EngineError::AgentNotFound { id: id.into() })
     }
     fn list(&self) -> Result<Vec<SandboxSummary>, EngineError> {
+        if self.1.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(EngineError::Other("catalog unavailable".into()));
+        }
         Ok(self.0.lock().unwrap().clone().into_iter().collect())
     }
     fn exec(&self, _: &str, _: ExecRequest) -> Result<ExecSession, EngineError> {
@@ -112,6 +115,61 @@ impl SandboxDriver for Driver {
     fn remove_image(&self, _: &str) -> Result<(), EngineError> {
         unreachable!()
     }
+}
+
+#[test]
+fn project_recovery_inspects_other_owners_and_stopped_sandboxes() {
+    let s = awman_test_support::TestSandbox::new();
+    let driver = Arc::new(Driver::default());
+    let backend = backend(&s, driver.clone());
+    let project = crate::data::project::ProjectId::new();
+    assert!(!backend.project_resources_present(project).unwrap());
+    *driver.0.lock().unwrap() = Some(SandboxSummary {
+        handle: AgentHandle {
+            id: "previous-run".into(),
+            name: "previous-run".into(),
+            image_tag: "fixture".into(),
+            started_at: chrono::Utc::now(),
+        },
+        labels: [
+            ("awman.project".into(), project.to_string()),
+            (naming::LABEL_OWNER.into(), "another-instance".into()),
+        ]
+        .into(),
+        stopped: false,
+    });
+    assert!(backend.project_resources_present(project).unwrap());
+    driver.0.lock().unwrap().as_mut().unwrap().stopped = true;
+    assert!(backend.project_resources_present(project).unwrap());
+    assert!(!backend
+        .project_resources_present(crate::data::project::ProjectId::new())
+        .unwrap());
+    *driver.0.lock().unwrap() = None;
+    assert!(!backend.project_resources_present(project).unwrap());
+    driver.1.store(true, std::sync::atomic::Ordering::Relaxed);
+    assert!(backend.project_resources_present(project).is_err());
+}
+
+#[test]
+fn project_endpoint_tracks_the_builtin_state_directory_across_restarts() {
+    let s = awman_test_support::TestSandbox::new();
+    let driver = Arc::new(Driver::default());
+    let first = backend(&s, driver.clone())
+        .project_runtime_endpoint()
+        .unwrap();
+    let mut restarted = backend(&s, driver);
+    restarted.owner = "new-process".into();
+    assert_eq!(first, restarted.project_runtime_endpoint().unwrap());
+    let other = s.work().join("other-state");
+    std::fs::create_dir(&other).unwrap();
+    restarted.paths.home = other.clone();
+    let second = restarted.project_runtime_endpoint().unwrap();
+    assert_ne!(first, second);
+    std::fs::rename(&other, s.work().join("old-state")).unwrap();
+    std::fs::create_dir(&other).unwrap();
+    assert_ne!(second, restarted.project_runtime_endpoint().unwrap());
+    std::fs::remove_dir(&other).unwrap();
+    assert!(restarted.project_runtime_endpoint().is_err());
 }
 
 #[test]

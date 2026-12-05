@@ -32,6 +32,5 @@ mod workflow_frontend;
 mod workflow_prerequisites;
 mod worktree_lifecycle;
 
-pub use acp_frontend::{AcpPromptReceiver, AcpPromptSender, InstanceAcpFrontend};
 pub use container_frontend::InstanceContainerProxy;
 pub(crate) use launch::LaunchPublisher;

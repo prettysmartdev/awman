@@ -60,23 +60,26 @@ pub(crate) fn ensure_workflow_agents_approved(
     )
 }
 
+/// Every workflow step's launch mode. Workflow steps run over stdio: the
+/// workflow engine owns each step's execution and terminal, which ACP's
+/// JSON-RPC driver would need to own instead. `agents.launchMode: acp` is a
+/// configured preference for `chat` and `exec prompt`, so it never breaks a
+/// workflow: steps fall back to stdio with one warning (design.md "Agent
+/// launch pipeline"). Each step must still resolve to an agent.
 pub(crate) fn validate_workflow_acp_preflight(
     workflow: &Workflow,
     session: &Session,
     flags: &ExecWorkflowCommandFlags,
     sink: &mut dyn UserMessageSink,
 ) -> Result<HashMap<String, crate::data::config::agents::LaunchMode>, EngineError> {
-    use crate::data::config::agents::AcpFallback;
     use crate::data::config::agents::LaunchMode;
 
     let config = crate::command::commands::exec_workflow::workflow_effective_config(session, flags)
         .map_err(EngineError::Data)?;
-    let requested = config.launch_mode();
     let effective_default_agent = config.agent();
     let mut modes = HashMap::with_capacity(workflow.steps.len());
     for step in &workflow.steps {
-        let agent_name = step
-            .agent
+        step.agent
             .as_deref()
             .or(workflow.agent.as_deref())
             .or(effective_default_agent.as_deref())
@@ -86,47 +89,50 @@ pub(crate) fn validate_workflow_acp_preflight(
                     step.name
                 ))
             })?;
-        let agent = crate::data::session::AgentName::new(agent_name).map_err(EngineError::Data)?;
-        let definition = crate::engine::agent::AgentRegistry::resolve_for_session(session, &agent)?;
-        let mode = if requested == LaunchMode::Acp && !definition.supports_acp {
-            if config.acp_fallback() == AcpFallback::Error {
-                return Err(EngineError::Other(format!(
-                    "workflow ACP pre-flight failed: step '{}' uses agent '{}', which does not support ACP",
-                    step.name,
-                    agent.as_str()
-                )));
-            }
-            sink.write_message(UserMessage {
-                level: MessageLevel::Warning,
-                text: format!(
-                    "workflow step '{}': agent '{}' does not support ACP; falling back to stdio for this session — see agents.acpFallback",
-                    step.name,
-                    agent.as_str()
-                ),
-            });
-            LaunchMode::Stdio
-        } else {
-            requested
-        };
-        modes.insert(step.name.clone(), mode);
+        modes.insert(step.name.clone(), LaunchMode::Stdio);
     }
-
-    // Workflow steps cannot yet be driven over ACP. Unlike direct `chat` /
-    // `exec prompt`, the workflow `AgentExecutionFactory` owns and returns the
-    // `AgentExecution` that an `AcpSession` also needs to own to run the
-    // JSON-RPC driver (initialize → session/new → session/prompt). Until that
-    // ownership contract is reworked, a workflow ACP step would launch a
-    // container we never speak ACP to — the agent blocks awaiting `initialize`
-    // while awman holds stdin open — and the step would report a false success.
-    // Fail closed, before any container starts, rather than ship that hang.
-    // Unsupported-agent steps that fell back to `stdio` above still run.
-    if modes.values().any(|m| matches!(m, LaunchMode::Acp)) {
-        return Err(EngineError::NotImplemented(
-            "ACP launch mode is not yet supported for workflow steps; run the agent over ACP \
-             with `awman chat` or `awman exec prompt`, or set launchMode: stdio for workflows",
-        ));
+    if config.launch_mode() == LaunchMode::Acp {
+        sink.write_message(UserMessage {
+            level: MessageLevel::Warning,
+            text: "workflow steps run over stdio; agents.launchMode=acp applies to `awman chat` \
+                   and `awman exec prompt`"
+                .into(),
+        });
     }
     Ok(modes)
+}
+
+/// One runtime-capability check for a whole workflow, before discovery,
+/// worktrees, images, prerequisites or any step (design.md "Agent launch
+/// pipeline"). A runtime that cannot host a part of the run refuses the run,
+/// instead of failing after earlier steps already changed the checkout.
+pub(crate) fn validate_workflow_runtime(
+    workflow: Option<&Workflow>,
+    session: &Session,
+    flags: &ExecWorkflowCommandFlags,
+    runtime: &dyn crate::engine::agent_runtime::AgentRuntimeEngine,
+) -> Result<(), crate::command::error::CommandError> {
+    use crate::command::error::CommandError;
+    let caps = runtime.capabilities();
+    let name = runtime.display_name();
+    if session.project_membership().is_some() && !caps.project_workspace() {
+        return Err(CommandError::ProjectRuntimeUnsupported {
+            runtime: name.into(),
+        });
+    }
+    if workflow.is_some_and(|w| !w.setup.is_empty() || !w.teardown.is_empty())
+        && caps.kit_declarative
+    {
+        return Err(CommandError::Other(format!(
+            "exec workflow: the {name} runtime cannot run workflow setup or teardown containers"
+        )));
+    }
+    if flags.worktree && session.project_membership().is_none() && !caps.arbitrary_host_mounts {
+        return Err(CommandError::Other(format!(
+            "exec workflow: the {name} runtime cannot mount a linked worktree's Git directory"
+        )));
+    }
+    Ok(())
 }
 
 /// Validate the `--dynamic` / `--leader` flag relationships before any IO.
@@ -169,6 +175,9 @@ pub(crate) fn validate_dynamic_flags(
 /// and `worktree` to `true` and appends `context(workflow)` to the overlay
 /// list if it is not already present. Called once before any downstream
 /// resolution so all subsequent code sees the correct values.
+///
+/// The implied yolo is not an authorization: strict-mode agents still need
+/// an explicit `--yolo` (docs/03 "strict modes").
 pub(crate) fn apply_dynamic_implied_flags(flags: &mut ExecWorkflowCommandFlags) {
     flags.yolo = true;
     flags.worktree = true;

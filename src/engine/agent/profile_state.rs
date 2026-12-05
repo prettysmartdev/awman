@@ -134,6 +134,14 @@ impl ProfileStateSpec {
     }
 
     fn selected(&self, p: &Path) -> bool {
+        if p == Path::new(".claude/.claude.json")
+            && self
+                .settings
+                .iter()
+                .any(|rule| rule.sanitizer == SeedSanitizer::ClaudeConfig)
+        {
+            return true;
+        }
         let path = p.to_string_lossy();
         !self.excluded(&path)
             && self
@@ -154,7 +162,11 @@ impl ProfileStateSpec {
         self.ensure_roots(dest)
     }
     fn transform(&self, p: &Path, bytes: Vec<u8>) -> Result<Vec<u8>, EngineError> {
-        if let Some(rule) = self.settings.iter().find(|r| Path::new(&r.path) == p) {
+        if let Some(rule) = self.settings.iter().find(|r| {
+            Path::new(&r.path) == p
+                || (r.sanitizer == SeedSanitizer::ClaudeConfig
+                    && p == Path::new(".claude/.claude.json"))
+        }) {
             sanitize(&rule.sanitizer, &bytes)
         } else {
             Ok(bytes)
@@ -203,7 +215,7 @@ impl ProfileStateSpec {
             return Err(EngineError::Config("output_incomplete".into()));
         }
         let tree = staging.join("tree");
-        super::session_seed::copy_profile_tree_with_owner(
+        super::session_seed::copy_run_tree(
             run,
             &tree,
             &|p| self.selected(p),
@@ -217,10 +229,21 @@ impl ProfileStateSpec {
                     None => Ok(bytes),
                 }
             },
-            false,
         )?;
         if redaction.is_some_and(|r| r.is_retired()) {
             return Err(EngineError::Config("output_incomplete".into()));
+        }
+        if self
+            .settings
+            .iter()
+            .any(|rule| rule.sanitizer == SeedSanitizer::ClaudeConfig)
+        {
+            let runtime = tree.join(".claude/.claude.json");
+            match std::fs::rename(&runtime, tree.join(".claude.json")) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(EngineError::io(&runtime, error)),
+            }
         }
         let mut snapshot = self.snapshot(&tree, staging)?;
         if run

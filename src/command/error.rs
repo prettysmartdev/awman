@@ -20,48 +20,50 @@ pub struct ProjectOpErrorData {
 
 #[derive(Debug, Error)]
 pub enum CommandError {
-    #[error("project not found: {name}")]
+    #[error(
+        "project not found: {name}; run `awman project list` and select an existing name or ID"
+    )]
     ProjectNotFound { name: String },
-    #[error("project {name} unavailable ({code}): {reason}")]
+    #[error("project {name} unavailable ({code}): {reason}; ask the local owner to inspect it in the project list or with `awman project show NAME`, resolve the reported problem, then retry")]
     ProjectUnavailable {
         name: String,
         code: &'static str,
         reason: String,
     },
-    #[error("project {name} needs metadata approval")]
+    #[error("project {name} needs metadata approval; ask the local owner to open its approval review in the TUI, or run `awman project approve NAME` to review its bindings and setup source before approving")]
     ProjectNeedsApproval { name: String },
-    #[error("project {name} changed; reload and retry")]
+    #[error("project {name} changed; reload it and review the latest bindings and settings before retrying; an open editor keeps your draft")]
     ProjectRevisionConflict { name: String },
-    #[error("project binding {slug} is unauthorized: {reason}")]
+    #[error("project binding {slug} is unauthorized: {reason}; choose a directory this caller is allowed to use, or ask the local owner to review the project")]
     ProjectBindingUnauthorized { slug: String, reason: String },
-    #[error("project binding {slug} unavailable: {reason}")]
+    #[error("project binding {slug} unavailable: {reason}; restore access to the configured checkout, or have the local owner correct its binding and review the project again")]
     ProjectBindingUnavailable { slug: String, reason: String },
-    #[error("selected {setup_source} setup is missing: {missing:?}")]
+    #[error("selected {setup_source} setup is missing or inaccessible: {missing:?}; restore the listed files and directory permissions, then run `ready` in the project tab to prepare its selected setup")]
     ProjectSetupMissing {
         setup_source: &'static str,
         missing: Vec<String>,
     },
-    #[error("project setup requires project-owned setup")]
+    #[error("project setup requires project-owned setup; choose Project folder as Setup source in Project details, or run `ready` in the project tab to prepare its current setup")]
     ProjectSetupNotProjectOwned,
-    #[error("runtime {runtime} cannot mount a project workspace")]
+    #[error("runtime {runtime} cannot mount a project workspace; select a runtime that supports named projects, such as Docker or builtin, and restart awman if the runtime setting changed")]
     ProjectRuntimeUnsupported { runtime: String },
-    #[error("project prompt cannot be delivered to {agent}: {reason}")]
+    #[error("project prompt cannot be delivered to {agent}: {reason}; select an agent with project support, such as Claude, Codex or Copilot")]
     ProjectPromptUndeliverable { agent: String, reason: String },
-    #[error("agent {agent} cannot access the required project directories")]
+    #[error("agent {agent} cannot access the required project directories; select an agent with project support, such as Claude, Codex or Copilot")]
     ProjectAgentDirsUnsupported { agent: String },
-    #[error("this session belongs to a project but has no project workspace plan")]
+    #[error("this session belongs to a project but has no project workspace plan; reopen a tab in the project and retry; if it persists, report this error with the awman version")]
     ProjectPlanMissing,
-    #[error("context(project) requires a named project")]
+    #[error("context(project) requires a named project; select a project tab or use --project NAME for a command that supports it")]
     ProjectContextScope,
-    #[error("observers cannot mutate projects")]
+    #[error("observers cannot mutate projects; open an interactive owner session or ask the local owner to make the change")]
     ProjectObserverForbidden,
-    #[error("project missing or changed on target: {reason}")]
+    #[error("project missing or changed on target: {reason}; ask the target's local owner to restore or review the project, then submit a fresh request")]
     ProjectRemoteMissing { reason: String },
-    #[error("project work-server leases are unsupported")]
+    #[error("project work-server leases are unsupported; run the task directly in the named project instead of pulling it as a work-server lease")]
     ProjectLeaseUnsupported,
-    #[error("project {name} is in use ({sessions} sessions)")]
+    #[error("project {name} is in use ({sessions} sessions); finish or cancel its active runs and close its tabs, including idle tabs, before closing or deleting the project")]
     ProjectInUse { name: String, sessions: usize },
-    #[error("writable plain-directory binding {slug} cannot be isolated")]
+    #[error("writable plain-directory binding {slug} cannot be isolated; use a Git checkout for this binding or choose a run without worktree isolation")]
     ProjectWorktreePlainDirectory { slug: String },
     #[error("{0}")]
     Project(ProjectOpErrorData),

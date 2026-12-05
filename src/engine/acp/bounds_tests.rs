@@ -149,12 +149,7 @@ fn harness_reading(
     reads: usize,
 ) -> (AcpSession, Agent, mpsc::UnboundedReceiver<Value>) {
     let (transport, agent, from_client) = wire(gated, reads);
-    let session = AcpSession::from_transport(
-        execution(),
-        transport,
-        Box::new(Quiet),
-        PermissionPolicy::Ask,
-    );
+    let session = AcpSession::from_transport(execution(), transport, PermissionPolicy::Ask);
     (session, agent, from_client)
 }
 
@@ -229,6 +224,7 @@ struct Stalled {
 }
 
 impl AcpFrontend for Stalled {
+    fn report_diagnostic(&mut self, _message: crate::data::message::UserMessage) {}
     fn render_update(&mut self, update: SessionUpdate) {
         if let SessionUpdate::AgentMessageChunk { chunk } = update {
             if let crate::engine::acp::ContentBlock::Text { text } = chunk.content {

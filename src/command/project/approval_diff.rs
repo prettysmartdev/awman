@@ -49,7 +49,7 @@ impl<'a, 'o> ApprovalReview<'a, 'o> {
             .map_err(|e| ProjectOpError::new("project_unavailable", e.to_string()))?;
         let baseline = approvals
             .approved_baseline(record.metadata.id)
-            .map_err(|e| ProjectOpError::new("project_approval_baseline_invalid", e.to_string()))?;
+            .map_err(|e| ProjectOpError::new("project_approval_baseline_invalid", format!("{e}; check access to awman's private approval storage and repair or restore the reported file from a valid backup, then reopen the approval review")))?;
         let mut diff = binding_diff(
             baseline.as_ref(),
             &record.metadata,
@@ -72,7 +72,7 @@ impl<'a, 'o> ApprovalReview<'a, 'o> {
                 issues.push(issue(
                     repo,
                     "project_binding_unavailable",
-                    "remote bindings need clone provisioning on this daemon, which is not available".into(),
+                    "remote bindings need clone provisioning on this daemon, which is not available; clone the repository locally and have the owner replace this binding with the local checkout before approving".into(),
                 ));
                 continue;
             };
@@ -82,7 +82,7 @@ impl<'a, 'o> ApprovalReview<'a, 'o> {
                     issues.push(issue(
                         repo,
                         "project_binding_unavailable",
-                        format!("{} is not a directory", c.display()),
+                        format!("{} is not a directory; restore the checkout directory or correct this binding in the project's config.json, then review approval again", c.display()),
                     ));
                     continue;
                 }
@@ -90,7 +90,7 @@ impl<'a, 'o> ApprovalReview<'a, 'o> {
                     issues.push(issue(
                         repo,
                         "project_binding_unavailable",
-                        format!("{}: {e}", root.display()),
+                        format!("cannot open {}: {e}; restore access to the checkout or correct this binding in the project's config.json, then review approval again", root.display()),
                     ));
                     continue;
                 }
@@ -100,7 +100,7 @@ impl<'a, 'o> ApprovalReview<'a, 'o> {
                     repo,
                     "project_binding_symlink",
                     format!(
-                        "{} now resolves to {} (a symbolic link or reparse point changed)",
+                        "{} now resolves to {} (a symbolic link or reparse point changed); restore the original directory or have the owner update the binding to the intended real directory before reviewing approval again",
                         root.display(),
                         canonical.display()
                     ),
@@ -111,7 +111,7 @@ impl<'a, 'o> ApprovalReview<'a, 'o> {
                     repo,
                     "project_binding_unauthorized",
                     format!(
-                        "{} is a protected awman or credential location",
+                        "{} is a protected awman or credential location; have the owner replace this binding with a repository or working directory outside these protected locations before approving",
                         canonical.display()
                     ),
                 ));
@@ -124,7 +124,7 @@ impl<'a, 'o> ApprovalReview<'a, 'o> {
                     issues.push(issue(
                         repo,
                         "project_binding_not_git_root",
-                        format!("{} is not a Git root", canonical.display()),
+                        format!("{} is not a Git root; restore the checkout's Git metadata or have the owner correct the binding path and mount scope before approving", canonical.display()),
                     ));
                 }
             }

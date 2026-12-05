@@ -300,7 +300,7 @@ impl ProjectManageRequest {
             other => {
                 return Err(invalid(
                     "project_operation_unavailable",
-                    format!("`project {other}` is not a project command"),
+                    format!("`project {other}` is not a project command; use create, list, show, edit, approve or delete; run `awman project --help` for usage"),
                 ))
             }
         })
@@ -590,7 +590,7 @@ impl ProjectManageCommand {
                     invalid(
                         "project_binding_unavailable",
                         format!(
-                            "project {} has no repository {selector:?}",
+                            "project {} has no repository {selector:?}; run `awman project show NAME` and use one of its listed repository slugs or IDs",
                             record.metadata.name
                         ),
                     )

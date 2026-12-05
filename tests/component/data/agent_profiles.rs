@@ -242,4 +242,20 @@ fn symlinked_home_ancestor_is_allowed_above_the_private_store_boundary() {
             &SettingsProfileName::parse("review").unwrap(),
         ))
         .unwrap();
+    let run = lease.create_run_dir(&ExecutionId::new()).unwrap();
+    assert_eq!(run, std::fs::canonicalize(&run).unwrap());
+    let spec = awman::engine::agent::first_party::first_party("claude")
+        .unwrap()
+        .profile_state
+        .unwrap();
+    spec.ensure_roots(&run).unwrap();
+    let config = run.join(".claude/.claude.json");
+    awman::data::fs::config_file::write_config_file_within(&run, &config, "{}").unwrap();
+    let staging = lease.begin_staging().unwrap();
+    spec.export(&run, &staging).unwrap();
+    assert!(staging.join("tree/.claude.json").is_file());
+    std::fs::remove_file(&config).unwrap();
+    std::os::unix::fs::symlink(s.home().join("outside.json"), &config).unwrap();
+    assert!(awman::data::fs::config_file::write_config_file_within(&run, &config, "{}").is_err());
+    assert!(!s.home().join("outside.json").exists());
 }

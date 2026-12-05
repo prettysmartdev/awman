@@ -611,4 +611,190 @@ fn an_unverifiable_new_secondary_is_kept_with_concurrent_changes() {
     );
 }
 
+mod recreation;
 mod teardown_effects;
+
+use awman::command::commands::worktree_lifecycle::{
+    DirtyMergeTargetDecision, ExistingWorktreeChoice, ExistingWorktreeDecision, MergeFailure,
+    PostWorkflowWorktreeAction, PostWorkflowWorktreePrompt, PreWorktreeDecision,
+    WorktreeLifecycleFrontend, WorktreeMergeMode,
+};
+
+struct SourceReview {
+    roots: Vec<PathBuf>,
+    git: Arc<GitEngine>,
+    decisions: std::collections::VecDeque<PreWorktreeDecision>,
+    asked: Vec<PathBuf>,
+}
+impl UserMessageSink for SourceReview {
+    fn write_message(&mut self, _: UserMessage) {}
+    fn replay_queued(&mut self) {}
+}
+impl GitFrontend for SourceReview {}
+impl WorktreeLifecycleFrontend for SourceReview {
+    fn ask_pre_worktree_uncommitted_files(
+        &mut self,
+        repository: &Path,
+        files: &[String],
+        _: &str,
+    ) -> Result<PreWorktreeDecision, CommandError> {
+        assert!(!files.is_empty());
+        for root in &self.roots {
+            assert_eq!(
+                self.git.list_worktrees(root).unwrap().len(),
+                1,
+                "review must finish before allocation"
+            );
+        }
+        self.asked.push(repository.to_path_buf());
+        Ok(self
+            .decisions
+            .pop_front()
+            .expect("one decision per dirty repository"))
+    }
+    fn ask_existing_worktree(
+        &mut self,
+        _: &Path,
+        _: &str,
+    ) -> Result<ExistingWorktreeDecision, CommandError> {
+        panic!("fresh run")
+    }
+    fn report_worktree_created(&mut self, _: &Path, _: &str) {}
+    fn ask_post_workflow_action(
+        &mut self,
+        _: &PostWorkflowWorktreePrompt,
+    ) -> Result<PostWorkflowWorktreeAction, CommandError> {
+        panic!("preparation only")
+    }
+    fn ask_worktree_commit_before_merge(
+        &mut self,
+        _: &str,
+        _: &[String],
+        _: &str,
+    ) -> Result<Option<String>, CommandError> {
+        panic!("preparation only")
+    }
+    fn ask_merge_mode(&mut self, _: &str) -> Result<WorktreeMergeMode, CommandError> {
+        panic!("preparation only")
+    }
+    fn ask_dirty_merge_target(
+        &mut self,
+        _: &str,
+        _: &[String],
+        _: &str,
+    ) -> Result<DirtyMergeTargetDecision, CommandError> {
+        panic!("preparation only")
+    }
+    fn ask_launch_merge_fix_agent(&mut self, _: &MergeFailure) -> Result<bool, CommandError> {
+        panic!("preparation only")
+    }
+    fn confirm_worktree_cleanup(&mut self, _: &str, _: &Path) -> Result<bool, CommandError> {
+        panic!("preparation only")
+    }
+    fn report_merge_conflict(&mut self, _: &str, _: &Path, _: &Path) {}
+    fn report_worktree_discarded(&mut self, _: &str) {}
+    fn report_worktree_kept(&mut self, _: &Path, _: &str) {}
+}
+
+#[tokio::test]
+async fn every_dirty_binding_is_reviewed_before_allocation_with_independent_decisions() {
+    let s = crate::support::sandbox("command::project::worktrees::every_dirty_binding_is_reviewed_before_allocation_with_independent_decisions");
+    let f = super::launch_plan::fixture_with(&s, false, false, &["docs", "clean"]);
+    let git = Arc::new(GitEngine::with_env(f.env.clone()));
+    let roots: Vec<_> = f.pin.bindings.iter().map(|b| b.host_root.clone()).collect();
+    std::fs::write(roots[0].join("src/lib.rs"), "// primary edits\n").unwrap();
+    std::fs::write(roots[1].join("untracked.txt"), "leave here\n").unwrap();
+    std::fs::write(roots[2].join("untracked.txt"), "include me\n").unwrap();
+    let mut review = SourceReview {
+        roots: roots.clone(),
+        git: git.clone(),
+        asked: vec![],
+        decisions: [
+            PreWorktreeDecision::Commit {
+                message: "primary WIP".into(),
+            },
+            PreWorktreeDecision::UseLastCommit,
+            PreWorktreeDecision::Commit {
+                message: "docs WIP".into(),
+            },
+        ]
+        .into(),
+    };
+    let mut set = ProjectWorktreeSet::plan(
+        git.clone(),
+        &f.pin,
+        uuid::Uuid::new_v4(),
+        &name(),
+        WorkspaceAccess::ReadWrite,
+    )
+    .unwrap();
+    let checkouts = set
+        .prepare(&mut review, ExistingWorktreeChoice::Ask)
+        .await
+        .unwrap();
+    assert_eq!(review.asked, roots[..3]);
+    assert!(review.decisions.is_empty());
+    assert_eq!(checkouts.len(), 4);
+    let checkout = |index: usize| {
+        &checkouts
+            .iter()
+            .find(|c| c.binding == f.pin.bindings[index].id)
+            .unwrap()
+            .run_checkout
+    };
+    assert_eq!(
+        std::fs::read_to_string(checkout(0).join("src/lib.rs")).unwrap(),
+        "// primary edits\n"
+    );
+    assert!(!checkout(1).join("untracked.txt").exists());
+    assert!(roots[1].join("untracked.txt").exists());
+    assert_eq!(
+        std::fs::read_to_string(checkout(2).join("untracked.txt")).unwrap(),
+        "include me\n"
+    );
+    assert!(git.is_clean(&roots[0]).unwrap());
+    assert!(git.is_clean(&roots[2]).unwrap());
+}
+
+#[tokio::test]
+async fn aborting_a_secondary_status_review_creates_no_worktrees() {
+    let s = crate::support::sandbox(
+        "command::project::worktrees::aborting_a_secondary_status_review_creates_no_worktrees",
+    );
+    let f = super::launch_plan::fixture_with(&s, false, false, &["docs"]);
+    let git = Arc::new(GitEngine::with_env(f.env.clone()));
+    let roots: Vec<_> = f.pin.bindings.iter().map(|b| b.host_root.clone()).collect();
+    for root in &roots {
+        std::fs::write(root.join("untracked.txt"), "untouched\n").unwrap();
+    }
+    let mut review = SourceReview {
+        roots: roots.clone(),
+        git: git.clone(),
+        asked: vec![],
+        decisions: [
+            PreWorktreeDecision::UseLastCommit,
+            PreWorktreeDecision::Abort,
+        ]
+        .into(),
+    };
+    let mut set = ProjectWorktreeSet::plan(
+        git.clone(),
+        &f.pin,
+        uuid::Uuid::new_v4(),
+        &name(),
+        WorkspaceAccess::ReadWrite,
+    )
+    .unwrap();
+    assert!(matches!(
+        set.prepare(&mut review, ExistingWorktreeChoice::Ask).await,
+        Err(CommandError::Aborted)
+    ));
+    assert_eq!(review.asked, roots[..2]);
+    for root in &roots {
+        assert_eq!(git.list_worktrees(root).unwrap().len(), 1);
+        assert_eq!(
+            std::fs::read_to_string(root.join("untracked.txt")).unwrap(),
+            "untouched\n"
+        );
+    }
+}

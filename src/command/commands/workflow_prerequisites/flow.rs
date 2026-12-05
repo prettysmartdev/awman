@@ -723,7 +723,11 @@ impl WorkflowPrerequisiteFlow {
                 .checks
                 .iter()
                 .filter(|check| {
-                    !matches!(check.prerequisite, WorkflowPrerequisite::AgentImage { .. })
+                    !matches!(
+                        check.prerequisite,
+                        WorkflowPrerequisite::AgentImage { .. }
+                            | WorkflowPrerequisite::WorkItemSelection
+                    )
                 })
                 .map(
                     |check| crate::data::workflow_prerequisites::PrerequisiteNeed {
@@ -885,7 +889,7 @@ impl WorkflowPrerequisiteFlow {
                 _ => "origin".into(),
             };
             let resolution = match &check.prerequisite {
-                WorkflowPrerequisite::AgentImage { .. } => Resolution::Unchanged,
+                WorkflowPrerequisite::AgentImage { .. } | WorkflowPrerequisite::WorkItemSelection => Resolution::Unchanged,
                 WorkflowPrerequisite::GitIdentity => {
                     self.resolve_identity(&check, &mut grants, frontend, can_ask)?
                 }

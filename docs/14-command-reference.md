@@ -1049,6 +1049,7 @@ Available via: CLI, TUI, API
 
 | Flag | Kind | Default | Implies | Conflicts | Frontends | Help |
 |---|---|---|---|---|---|---|
+| `--headless` | bool | false | — | — | CLI, TUI, API | Use unattended setup answers and run an explicitly requested audit in print mode. |
 | `--audit` | bool | false | — | `--no-audit` | CLI, TUI, API | Run the Dockerfile refresh agent over every bound repository, then rebuild the project images. |
 | `--no-audit` | bool | false | — | `--audit` | CLI, TUI, API | Do not run the Dockerfile refresh agent, and do not ask. |
 | `--build` | bool | false | — | — | CLI, TUI, API | Build the project base and agent images from the project folder. |

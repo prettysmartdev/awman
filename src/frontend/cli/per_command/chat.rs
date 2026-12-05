@@ -5,7 +5,7 @@
 //! AgentAuthFrontend`. The supertraits are already implemented on
 //! `CliFrontend`; we only need to provide the accessor here.
 
-use crate::command::commands::agent_setup::HasAgentFrontend;
+use crate::command::commands::agent_setup::{AgentLaunchFrontend, HasAgentFrontend};
 use crate::command::commands::chat::ChatCommandFrontend;
 use crate::engine::agent_runtime::frontend::AgentFrontend;
 
@@ -13,20 +13,20 @@ use crate::frontend::cli::command_frontend::CliFrontend;
 
 impl HasAgentFrontend for CliFrontend {
     fn container_frontend(&mut self) -> Box<dyn AgentFrontend> {
-        let inner = (|| {
-            if self.worker_events.is_some() {
-                let io = self.take_non_interactive_io();
-                return crate::command::worker::events::recording_frontend(
-                    Box::new(
-                        super::container_frontend_marker::CliInteractiveContainerProxy {
-                            container_io: Some(io),
-                        },
-                    ),
-                    self.worker_events.clone(),
-                );
-            }
-            Box::new(super::container_frontend_marker::CliContainerProxy)
-        })();
+        let mut io = self.take_non_interactive_io();
+        // Commands with a final JSON result reserve stdout for that document.
+        // Worker runs already suppress raw stdout in their output reader.
+        if self.is_json_mode() && !self.worker_json {
+            io.stdout = io.stderr.clone();
+        }
+        let inner = crate::command::worker::events::recording_frontend(
+            Box::new(
+                super::container_frontend_marker::CliInteractiveContainerProxy {
+                    container_io: Some(io),
+                },
+            ),
+            self.worker_events.clone(),
+        );
         crate::engine::agent_runtime::frontend::with_stuck_timeout(inner, self.agent_stuck_timeout)
     }
 
@@ -51,9 +51,29 @@ impl HasAgentFrontend for CliFrontend {
 
 impl ChatCommandFrontend for CliFrontend {}
 
+/// One prompted-session surface for `chat` and `exec prompt` on the CLI.
+impl crate::command::launch::SessionLaunchFrontend for CliFrontend {}
+
 /// One `AgentLaunchFrontend` for the CLI: `chat`, `exec prompt`,
 /// `exec workflow` and `new spec` all gated host stdio the same way before F-35.
 impl crate::command::commands::agent_setup::AgentLaunchFrontend for CliFrontend {
+    fn finish_agent_session(&mut self, _exit_code: i32) {
+        self.unbind_container_stdio();
+        self.container_stdin_tx = None;
+        self.set_pty_active(false);
+        crate::data::message::UserMessageSink::replay_queued(&mut self.messages);
+    }
+
+    fn wait_output_drained(
+        &mut self,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
+        Box::pin(async {
+            for drain in std::mem::take(&mut self.output_drains) {
+                let _ = drain.await;
+            }
+        })
+    }
+
     fn set_pty_active(&mut self, active: bool) {
         self.messages.set_pty_active(active);
         if !active && self.is_agent_attach() {
@@ -106,6 +126,31 @@ impl crate::command::commands::agent_setup::AgentLaunchFrontend for CliFrontend 
 /// `init` has no `--json` flag, so `is_json_mode()` is always false there
 /// and the merge is behaviour-preserving.
 impl crate::engine::agent::AgentImageFrontend for CliFrontend {
+    fn audit_frontend(
+        &mut self,
+        _facts: crate::data::launch_metadata::LaunchFacts,
+        _interactive: bool,
+    ) -> Box<dyn AgentFrontend> {
+        self.begin_agent_session()
+    }
+
+    fn drain_audit_output(
+        &mut self,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
+        self.wait_output_drained()
+    }
+
+    fn audit_started(
+        &mut self,
+        execution: &crate::engine::agent_runtime::execution::AgentExecution,
+    ) {
+        self.set_stuck_sender(execution.stuck_sender());
+    }
+
+    fn audit_finished(&mut self, exit_code: i32) {
+        self.finish_agent_session(exit_code);
+    }
+
     fn report_step_status(
         &mut self,
         step: &crate::data::setup_step::SetupStep,

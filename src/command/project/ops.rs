@@ -136,14 +136,14 @@ impl ProjectOpError {
     pub fn observer() -> Self {
         Self::new(
             "project_observer_forbidden",
-            "read-only observers cannot create, edit or select projects or open project tabs",
+            "read-only observers cannot create, edit or select projects or open project tabs; open an interactive owner session or ask the local owner to make the change",
         )
     }
     /// An API-key frontend is never the local owner (WI 0045 §11.2).
     pub fn api_key_forbidden() -> Self {
         Self::new(
             "project_binding_unauthorized",
-            "an API-key frontend cannot create, edit, approve, delete or select projects or open project tabs",
+            "an API-key frontend cannot create, edit, approve, delete or select projects or open project tabs; ask the local owner to use the CLI or TUI on the machine that owns the project",
         )
     }
     pub fn to_result(&self) -> ProjectResult {
@@ -402,7 +402,7 @@ pub struct ProjectOperations<'a> {
 pub(crate) fn not_local_owner(action: &str) -> ProjectOpError {
     ProjectOpError::new(
         "project_binding_unauthorized",
-        format!("only the local owner (CLI or TUI) can {action} a project"),
+        format!("only the local owner can {action} a project; use the CLI or TUI on the machine that owns the project"),
     )
 }
 
@@ -467,19 +467,25 @@ impl<'a> ProjectOperations<'a> {
     }
     /// Reconcile crashed uses of `id` before a mutation takes its lease.
     /// Whatever stays unreconciled keeps blocking through the lease store.
-    pub(crate) fn reconcile_before_mutation(&self, id: ProjectId) {
+    pub(crate) fn reconcile_before_mutation(
+        &self,
+        id: ProjectId,
+    ) -> crate::data::project::reconcile::ReconcileReport {
         // An observer mutates nothing, lease markers included. Recovery is an
         // owner-local lifecycle action: a browser or API-key caller never
         // triggers marker removal or runtime inspection (the markers keep
         // blocking and the owner shell recovers them).
         if self.observer || !self.authorizer.is_local_owner() {
-            return;
+            return Default::default();
         }
         if let Some(reconciler) = self.reconciler {
-            if reconciler.reconcile(id).has_unreconciled() {
+            let report = reconciler.reconcile(id);
+            if report.has_unreconciled() {
                 tracing::info!(project = %id, "project has unreconciled lifecycle uses");
             }
+            return report;
         }
+        Default::default()
     }
     pub(crate) fn refuse_observer(&self) -> Result<(), ProjectOpError> {
         if self.observer {
@@ -554,7 +560,7 @@ impl<'a> ProjectOperations<'a> {
             issues.push(ProjectIssue::new(
                 "project_root_not_absolute",
                 ProjectField::Repo(index),
-                format!("{} is not an absolute path", path.display()),
+                format!("{} is not an absolute path; enter the full path to an existing repository or working directory on this machine", path.display()),
             ));
             return None;
         }
@@ -571,7 +577,7 @@ impl<'a> ProjectOperations<'a> {
             issues.push(ProjectIssue::new(
                 "project_binding_unauthorized",
                 ProjectField::Repo(index),
-                format!("repo {} is outside the directories you may bind", index + 1),
+                format!("repo {} is outside the directories you may bind; choose a directory within your authorized workspace or ask the local owner to configure the project", index + 1),
             ));
             return None;
         }
@@ -581,7 +587,7 @@ impl<'a> ProjectOperations<'a> {
                 issues.push(ProjectIssue::new(
                     "project_binding_unavailable",
                     ProjectField::Repo(index),
-                    format!("{} is not a directory", p.display()),
+                    format!("{} is not a directory; choose the checkout or working directory itself, not a file", p.display()),
                 ));
                 return None;
             }
@@ -589,7 +595,7 @@ impl<'a> ProjectOperations<'a> {
                 issues.push(ProjectIssue::new(
                     "project_binding_unavailable",
                     ProjectField::Repo(index),
-                    format!("{}: {e}", path.display()),
+                    format!("cannot open {}: {e}; check that the directory exists on this machine and is accessible to your account, then enter its full path again", path.display()),
                 ));
                 return None;
             }
@@ -614,7 +620,7 @@ impl<'a> ProjectOperations<'a> {
                 "project_binding_unauthorized",
                 ProjectField::Repo(index),
                 format!(
-                    "{} is a protected awman or credential location",
+                    "{} is a protected awman or credential location; choose a repository or working directory outside awman's data and credential folders",
                     root.display()
                 ),
             ));
@@ -670,7 +676,7 @@ impl<'a> ProjectOperations<'a> {
                     issues.push(ProjectIssue::new(
                         "project_slug_conflict",
                         ProjectField::Slug(i + index_offset),
-                        format!("slug {slug} is already used in this project"),
+                        format!("slug {slug} is already used in this project; enter a different slug for this repository (ignoring case)"),
                     ));
                 } else {
                     taken.push(slug.clone());
@@ -743,13 +749,13 @@ impl<'a> ProjectOperations<'a> {
                 issues.push(ProjectIssue::new(
                     "project_default_agent_scope",
                     ProjectField::DefaultAgent,
-                    "a project default agent requires project-owned setup",
+                    "a project default agent requires project-owned setup; choose Project folder as the setup source or clear the default agent",
                 ));
             } else if let Err(error) = crate::data::session::AgentName::new(agent) {
                 issues.push(ProjectIssue::new(
                     "project_default_agent_invalid",
                     ProjectField::DefaultAgent,
-                    error.to_string(),
+                    format!("{error}; enter a valid agent name or leave the default agent blank"),
                 ));
             }
         }
@@ -764,7 +770,7 @@ impl<'a> ProjectOperations<'a> {
                     issues.push(ProjectIssue::new(
                         "project_name_conflict",
                         ProjectField::Name,
-                        format!("a project named {name} already exists"),
+                        format!("a project named {name} already exists; choose a different name or open the existing project"),
                     ));
                 }
                 Some(name)
@@ -814,7 +820,7 @@ impl<'a> ProjectOperations<'a> {
                 issues.push(ProjectIssue::new(
                     "project_repo_config_invalid",
                     ProjectField::Repo(index),
-                    error.to_string(),
+                    format!("{error}; repair the repository configuration at {} or restore a valid backup, then validate the project again", path.display()),
                 ));
             }
         }
@@ -924,7 +930,7 @@ impl<'a> ProjectOperations<'a> {
                     .issues
                     .first()
                     .map(|i| i.message.clone())
-                    .unwrap_or_else(|| "the project draft is incomplete".into()),
+                    .unwrap_or_else(|| "the project draft is incomplete; provide a name, at least one repository, a primary repository and a setup source, then check again".into()),
                 issues: validation.issues,
             });
         }
@@ -989,10 +995,16 @@ impl<'a> ProjectOperations<'a> {
         };
         match self.approve_record(&record) {
             Ok(record) => Ok(ProjectView { record }),
-            Err(error) => {
+            Err(mut error) => {
                 // Roll back: an unapproved partial project must not remain.
                 if let Err(cleanup) = self.store.discard_unapproved_created(&record) {
                     tracing::warn!(error = %cleanup, "could not remove unapproved project after a failed create");
+                    let recovery = if self.authorizer.is_local_owner() {
+                        format!(" The unapproved project folder at {} could not be removed: {cleanup}. Inspect and repair or restore that folder before retrying creation.", record.dir.display())
+                    } else {
+                        " An unapproved project folder remains; ask the local owner to inspect and repair or restore it before retrying creation.".into()
+                    };
+                    error.message.push_str(&recovery);
                 }
                 Err(error)
             }
@@ -1020,7 +1032,7 @@ impl<'a> ProjectOperations<'a> {
             return Err(ProjectOpError::new(
                 "project_needs_approval",
                 format!(
-                    "project {} changed outside awman; approve it before editing",
+                    "project {} changed outside awman; open its approval review in the owner's TUI and check the bindings and setup source before approving, then retry the edit",
                     record.metadata.name
                 ),
             ));
@@ -1057,7 +1069,7 @@ impl<'a> ProjectOperations<'a> {
                 let r = resolved.into_iter().next().flatten().ok_or_else(|| {
                     ProjectOpError::new(
                         "project_binding_unavailable",
-                        "repository could not be resolved",
+                        "repository could not be resolved; check that its directory still exists and is accessible, then add it again",
                     )
                 })?;
                 metadata.repos.push(RepoBinding {
@@ -1079,7 +1091,7 @@ impl<'a> ProjectOperations<'a> {
                 if metadata.repos.len() == before {
                     return Err(ProjectOpError::new(
                         "project_binding_unavailable",
-                        "the project has no such repository",
+                        "the project has no such repository; refresh the project details and choose a currently listed repository",
                     ));
                 }
             }
@@ -1087,7 +1099,7 @@ impl<'a> ProjectOperations<'a> {
                 if metadata.binding(repo).is_none() {
                     return Err(ProjectOpError::new(
                         "project_binding_unavailable",
-                        "the project has no such repository",
+                        "the project has no such repository; refresh the project details and choose a currently listed repository",
                     ));
                 }
                 metadata.primary_repo_id = repo;

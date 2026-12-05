@@ -25,6 +25,8 @@ pub(crate) struct Store {
         Mutex<HashMap<String, crate::data::config::image_source::ImageSourceSpec>>,
     pub built: Mutex<Vec<String>>,
     pub source_build_recipes: Mutex<Vec<(BuildTarget, String)>>,
+    pub source_build_requests: Mutex<Vec<BuildRequest>>,
+    pub source_build_ignores: Mutex<Vec<Option<Vec<u8>>>>,
     pub imports: Mutex<Vec<String>>,
     pub import_requests: Mutex<Vec<ImageImportRequest>>,
     pub fail_build: std::sync::atomic::AtomicBool,
@@ -206,6 +208,16 @@ impl LocalImageBuilder for Store {
             request.target.clone(),
             std::fs::read_to_string(&request.dockerfile).unwrap_or_default(),
         ));
+        self.source_build_requests
+            .lock()
+            .unwrap()
+            .push(request.clone());
+        let mut ignore = request.dockerfile.as_os_str().to_owned();
+        ignore.push(".dockerignore");
+        self.source_build_ignores
+            .lock()
+            .unwrap()
+            .push(std::fs::read(std::path::Path::new(&ignore)).ok());
         if self.fail_build.load(std::sync::atomic::Ordering::SeqCst) {
             return Err(EngineError::ImageBuildExitNonzero {
                 tag: request.reference.clone(),
@@ -1169,24 +1181,25 @@ async fn builtin_local_builders_use_the_project_tag_for_agent_images() {
         ));
         let store = Arc::new(Store::default());
         let mut prep = preparer(&s, store.clone(), true, Some(source.clone()));
-        let project_tag = project_image_tag(&s.work());
-        let agent_tag = agent_image_tag(&s.work(), "claude");
-        std::fs::write(
-            s.work().join(".awman/Dockerfile.claude"),
-            format!("FROM {project_tag}\nRUN true\n"),
-        )
-        .unwrap();
+        // A paused squad task can retain the old shared workspace base name.
+        let root = s.work().join("tasks/fix-main-ci/workspace");
+        std::fs::create_dir_all(root.join(".awman")).unwrap();
+        std::fs::write(root.join("Dockerfile.dev"), "FROM scratch\n").unwrap();
+        prep.context.git_root = root.clone();
+        prep.context.project_dockerfile = root.join("Dockerfile.dev");
+        let project_tag = project_image_tag(&root);
+        let agent_tag = agent_image_tag(&root, "claude");
+        let recipe = "FROM awman-workspace:latest\nRUN true\n";
+        std::fs::write(root.join(".awman/Dockerfile.claude"), recipe).unwrap();
+        let ignore = b"private-input\n";
+        std::fs::write(root.join(".awman/Dockerfile.claude.dockerignore"), ignore).unwrap();
 
         let result = prep
             .prepare(
                 &AgentImageRequest {
                     tag: &agent_tag,
                     agent: "claude",
-                    policy: BuildPolicy::Ready {
-                        build: true,
-                        no_cache: false,
-                        refresh: false,
-                    },
+                    policy: BuildPolicy::SessionSetup,
                 },
                 &mut Sink::default(),
             )
@@ -1199,16 +1212,78 @@ async fn builtin_local_builders_use_the_project_tag_for_agent_images() {
             continue;
         }
         assert_eq!(result.build, StepStatus::Done, "{source:?}");
-        let recipes = store.source_build_recipes.lock().unwrap();
-        assert_eq!(recipes.len(), 2, "{source:?}");
-        assert_eq!(recipes[1].1, format!("FROM {project_tag}\nRUN true\n"));
-        assert!(match (&source, &recipes[1].0) {
-            (ImageSourceSpec::AppleStore { .. }, BuildTarget::Apple) => true,
-            (ImageSourceSpec::DockerStore { .. }, BuildTarget::Docker { endpoint }) => {
-                endpoint == docker_host
+        {
+            let recipes = store.source_build_recipes.lock().unwrap();
+            assert_eq!(recipes.len(), 2, "{source:?}");
+            assert_eq!(recipes[0].1, "FROM scratch\n");
+            assert_eq!(recipes[1].1, format!("FROM {project_tag}\nRUN true\n"));
+            assert_eq!(
+                store.source_build_ignores.lock().unwrap()[1].as_deref(),
+                Some(ignore.as_slice()),
+                "the staged build must retain the recipe's ignore policy"
+            );
+            {
+                let requests = store.source_build_requests.lock().unwrap();
+                assert_eq!(requests[1].context, root);
+                assert_eq!(
+                    requests[1].dockerfile.parent(),
+                    Some(s.root().join("data/image-recipes").as_path()),
+                    "stage outside the build context in private awman storage"
+                );
+                assert!(
+                    !requests[1].dockerfile.exists(),
+                    "temporary recipe is removed"
+                );
+                let mut staged_ignore = requests[1].dockerfile.as_os_str().to_owned();
+                staged_ignore.push(".dockerignore");
+                assert!(!std::path::Path::new(&staged_ignore).exists());
             }
-            _ => false,
-        });
+            assert_eq!(
+                std::fs::read_to_string(root.join(".awman/Dockerfile.claude")).unwrap(),
+                recipe,
+                "binding the build must not overwrite the saved recipe"
+            );
+            assert_eq!(
+                store.built.lock().unwrap().as_slice(),
+                [project_tag.clone(), agent_tag.clone()],
+                "build the task base before its agent"
+            );
+            assert_eq!(
+                store.imports.lock().unwrap().as_slice(),
+                std::slice::from_ref(&agent_tag)
+            );
+            let metadata = store.source_metadata.lock().unwrap();
+            assert_eq!(
+                metadata[&agent_tag].labels[crate::data::image_inputs::INPUTS_LABEL],
+                crate::data::image_inputs::agent_inputs_hash(
+                    recipe.as_bytes(),
+                    &metadata[&project_tag].id
+                )
+                .as_str(),
+                "freshness must hash the saved recipe, not its temporary build copy"
+            );
+            assert!(match (&source, &recipes[1].0) {
+                (ImageSourceSpec::AppleStore { .. }, BuildTarget::Apple) => true,
+                (ImageSourceSpec::DockerStore { .. }, BuildTarget::Docker { endpoint }) => {
+                    endpoint == docker_host
+                }
+                _ => false,
+            });
+        }
+        let reused = prep
+            .prepare(
+                &AgentImageRequest {
+                    tag: &agent_tag,
+                    agent: "claude",
+                    policy: BuildPolicy::SessionSetup,
+                },
+                &mut Sink::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(reused.build, StepStatus::Skipped);
+        assert_eq!(store.built.lock().unwrap().len(), 2);
+        assert_eq!(store.imports.lock().unwrap().len(), 1);
         s.finish();
     }
 }

@@ -593,44 +593,6 @@ impl EffectiveConfig {
                     reason: e.to_string(),
                 })?;
         }
-        // stateDir is process-wide even when ordinary repo setup is excluded.
-        if !self.policy_files().iter().any(|(_, file)| {
-            file.runtime
-                .as_ref()
-                .and_then(|r| r.builtin.as_ref())
-                .is_some_and(|b| b.state_dir.is_some())
-        }) {
-            return Ok(());
-        }
-        let trusted = Self::resolve(
-            ConfigLayers {
-                global: self.layers.global.clone(),
-                env: self.layers.env.clone(),
-                set: self.layers.set.clone(),
-                ..Default::default()
-            },
-            self.flags.clone(),
-            self.env.clone(),
-        )?
-        .builtin_state_dir()?;
-        for (slug, file) in self.policy_files() {
-            if let Some(dir) = file
-                .runtime
-                .as_ref()
-                .and_then(|r| r.builtin.as_ref())
-                .and_then(|b| b.state_dir.as_ref())
-            {
-                let same = dir == &trusted
-                    || matches!((dir.canonicalize(), trusted.canonicalize()), (Ok(a), Ok(b)) if a == b);
-                if !same {
-                    return Err(DataError::IncompatibleRepoPolicy {
-                        slug: slug.into(),
-                        key: "runtime.builtin.stateDir".into(),
-                        reason: "must match the process-wide state directory".into(),
-                    });
-                }
-            }
-        }
         Ok(())
     }
 
@@ -993,25 +955,12 @@ impl EffectiveConfig {
             .validate_resources()
             .map_err(DataError::BuiltinConfig)?;
         let network = self.builtin_network().map_err(DataError::BuiltinConfig)?;
-        let repo_sets_state_dir = self
-            .layers
-            .repo
-            .runtime
-            .as_ref()
-            .and_then(|r| r.builtin.as_ref())
-            .is_some_and(|b| b.state_dir.is_some());
-        let repo_state_dir = if repo_sets_state_dir {
-            Some(self.builtin_state_dir()?)
-        } else {
-            None
-        };
         Ok(BuiltinLaunchSettings {
             vcpus: builtin.vcpus_or_default(),
             memory_mib: builtin.memory_mib_or_default(),
             root_disk_mib: builtin.root_disk_mib_or_default(),
             mount_quota_mib: builtin.mount_quota_mib_or_default(),
             network,
-            repo_state_dir,
         })
     }
 

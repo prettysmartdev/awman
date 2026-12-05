@@ -2,6 +2,11 @@
 use crate::data::context::{ContextFileMeta, ContextRelPath};
 use std::io::Read;
 use std::path::{Path, PathBuf};
+
+/// Bounded rereads of a host-owned file that changed while it was read. Host
+/// agents rewrite their configuration continuously, often by atomic rename.
+pub(crate) const HOST_READ_ATTEMPTS: usize = 5;
+
 pub(crate) struct WalkBudget<'a> {
     cancelled: &'a std::sync::atomic::AtomicBool,
     pub(crate) deadline: std::time::Instant,
@@ -145,8 +150,8 @@ pub(crate) mod platform {
     /// Reopening the pinned regular inode through procfs cannot follow a name
     /// exchanged by the agent. O_NOFOLLOW on the initial handle rejects links.
     #[cfg(target_os = "linux")]
-    fn open_file_at(
-        dir: &OwnedFd,
+    pub(crate) fn open_file_at(
+        dir: &impl std::os::fd::AsFd,
         name: &std::ffi::OsStr,
         _staging: &Path,
     ) -> io::Result<std::fs::File> {
@@ -169,12 +174,54 @@ pub(crate) mod platform {
     }
 
     #[cfg(not(target_os = "linux"))]
-    fn open_file_at(
-        dir: &OwnedFd,
+    pub(crate) fn open_file_at(
+        dir: &impl std::os::fd::AsFd,
         name: &std::ffi::OsStr,
         staging: &Path,
     ) -> io::Result<std::fs::File> {
         open_linked_regular_at(dir, name, staging)
+    }
+
+    /// Open a regular file in a host-owned tree: one no container can write.
+    /// Nothing can exchange the name for a device, so no pin is needed and
+    /// nothing is created beside the tree. `O_NONBLOCK` keeps a FIFO left by
+    /// the host from blocking; the opened inode must be a regular file.
+    #[cfg(not(target_os = "linux"))]
+    pub(crate) fn open_host_file_at(
+        dir: &impl std::os::fd::AsFd,
+        name: &std::ffi::OsStr,
+    ) -> io::Result<std::fs::File> {
+        let file = std::fs::File::from(openat(
+            dir,
+            name,
+            OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC,
+            Mode::empty(),
+        )?);
+        if !file.metadata()?.is_file() {
+            return Err(io::ErrorKind::NotFound.into());
+        }
+        Ok(file)
+    }
+
+    /// Linux pins every open through `O_PATH`, which never creates entries.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn open_host_file_at(
+        dir: &impl std::os::fd::AsFd,
+        name: &std::ffi::OsStr,
+    ) -> io::Result<std::fs::File> {
+        open_file_at(dir, name, Path::new("/"))
+    }
+
+    /// Read-only access to a file beneath a host-owned root. The root is a
+    /// trusted base: it is canonicalized first, so system aliases (macOS
+    /// `/var`, a symlinked `/home`) resolve before the no-follow walk.
+    pub(crate) fn open_host_file(root: &Path, segments: &[&str]) -> io::Result<std::fs::File> {
+        let (last, parents) = segments.split_last().ok_or(io::ErrorKind::NotFound)?;
+        let mut dir = context_root(&std::fs::canonicalize(root)?, false)?;
+        for segment in parents {
+            dir = open_dir_at(&dir, std::ffi::OsStr::new(segment))?;
+        }
+        open_host_file_at(&dir, std::ffi::OsStr::new(last))
     }
 
     #[cfg(not(target_os = "linux"))]
@@ -299,6 +346,7 @@ pub(crate) mod platform {
 pub(crate) mod platform {
     pub(crate) use super::portable::{open_beneath, walk};
     pub(crate) use super::portable::{open_beneath as open_context, walk as walk_context};
+    pub(crate) use super::portable::open_beneath as open_host_file;
 }
 
 /// The canonical-prefix fallback (WI 0137 §3) for platforms without

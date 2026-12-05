@@ -446,16 +446,6 @@ impl Engines {
         let bound = self.process_binding();
         let requested = ProcessBinding::from_config(config)?;
         if let Some(difference) = bound.difference(&requested) {
-            // Preserve the established repository state-directory refusal.
-            if difference.key == "runtime.builtin.stateDir"
-                && config.source_of(&difference.key) == crate::data::config::Layer::Repo
-            {
-                return Err(EngineError::BuiltinStateDirMismatch {
-                    process: bound.builtin_state_dir.unwrap(),
-                    session: requested.builtin_state_dir.unwrap(),
-                }
-                .into());
-            }
             return Err(CommandError::ProcessScopedSetting {
                 key: difference.key,
                 bound: difference.bound,

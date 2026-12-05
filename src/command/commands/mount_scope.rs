@@ -81,7 +81,7 @@ impl MountScope {
             .filter(|root| path.starts_with(root));
         match (git_root, decision) {
             (None, Some(BindingMountScope::GitRoot)) => Err(unavailable(format!(
-                "{} is not inside a Git repository",
+                "{} is not inside a Git repository; choose directory-only mount scope or select a Git checkout",
                 path.display()
             ))),
             (None, _) => Ok((path, BindingMountScope::Directory)),

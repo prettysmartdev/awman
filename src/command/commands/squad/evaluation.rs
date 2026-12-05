@@ -753,24 +753,18 @@ impl LocalTaskEvaluator {
         // missing `env()` names do, so it does not design a step that will fail.
         let prompt = with_prerequisite_summary(prompt, &self.engines, &session, task);
 
+        // The squad daemon resolves the same credentials a foreground launch
+        // would. A daemon without access to them (for example, started where
+        // the keychain is locked) fails the evaluation with that reason.
+        let credentials = launch_engine
+            .resolve_launch_credentials(&self.engines.auth_engine, &session, &agent)
+            .map_err(|e| {
+                crate::engine::error::EngineError::Other(format!(
+                    "squad leader '{}': cannot resolve agent credentials in the squad daemon: {e}",
+                    agent.as_str()
+                ))
+            })?;
         let launcher = SquadAgentLauncher::new(launch_engine, Arc::clone(&self.engines.runtime));
-        let resolved_credentials = self
-            .engines
-            .auth_engine
-            .resolve_agent_auth(&session, &agent)
-            .unwrap_or_default();
-        let credentials = if self.engines.runtime.capabilities().kit_declarative
-            && matches!(
-                resolved_credentials.delivery,
-                crate::engine::auth::CredentialDelivery::File(_)
-            ) {
-            self.engines
-                .auth_engine
-                .agent_env_credentials(&agent)
-                .unwrap_or_default()
-        } else {
-            resolved_credentials
-        };
 
         let generated_path = request.task_dir.join("workflow.toml");
         let mut repair = WorkflowRepairLoop::new(generated_path.clone(), prompt);

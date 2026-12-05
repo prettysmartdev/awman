@@ -67,21 +67,36 @@ pub struct AcpSession {
     advertised_modes: Option<crate::engine::acp::protocol::SessionModeState>,
     /// Named in a start-mode refusal.
     agent_name: String,
+    /// Agent stderr and protocol warnings the client's tasks queued.
+    diagnostics: tokio::sync::mpsc::UnboundedReceiver<crate::data::message::UserMessage>,
+}
+
+/// The client's diagnostics sink: queues for the session to deliver through
+/// its frontend (`AcpFrontend::report_diagnostic`) or `take_diagnostics`.
+struct QueuedDiagnostics(tokio::sync::mpsc::UnboundedSender<crate::data::message::UserMessage>);
+
+impl UserMessageSink for QueuedDiagnostics {
+    fn write_message(&mut self, msg: crate::data::message::UserMessage) {
+        let _ = self.0.send(msg);
+    }
+    fn replay_queued(&mut self) {}
 }
 
 impl AcpSession {
     pub fn from_transport(
         execution: AgentExecution,
         transport: AcpTransport,
-        sink: Box<dyn UserMessageSink>,
         permissions: PermissionPolicy,
     ) -> Self {
-        Self::new(execution, AcpClient::new(transport, sink), permissions)
+        let (tx, diagnostics) = tokio::sync::mpsc::unbounded_channel();
+        let client = AcpClient::new(transport, Box::new(QueuedDiagnostics(tx)));
+        Self::with_client(execution, client, diagnostics, permissions)
     }
 
-    pub fn new(
+    fn with_client(
         execution: AgentExecution,
         mut client: AcpClient,
+        diagnostics: tokio::sync::mpsc::UnboundedReceiver<crate::data::message::UserMessage>,
         permissions: PermissionPolicy,
     ) -> Self {
         let permissions_rx = client.take_incoming();
@@ -100,7 +115,19 @@ impl AcpSession {
             current_mode: None,
             advertised_modes: None,
             agent_name: "agent".into(),
+            diagnostics,
         }
+    }
+
+    /// Diagnostics queued so far, for a caller that will not `drive` (a
+    /// failed handshake): an ACP auth or startup failure is reported, never
+    /// lost with the session.
+    pub fn take_diagnostics(&mut self) -> Vec<crate::data::message::UserMessage> {
+        let mut out = Vec::new();
+        while let Ok(message) = self.diagnostics.try_recv() {
+            out.push(message);
+        }
+        out
     }
 
     /// Negotiate ACP v1 then create a session rooted at the supplied absolute
@@ -275,7 +302,11 @@ impl AcpSession {
     pub async fn shutdown(&mut self) -> Result<AgentExitInfo, EngineError> {
         let _ = self.cancel_now().await;
         self.cancel.cancel();
-        let _ = self.execution.cancel();
+        if let Some(cancel) = self.execution.cancel_handle() {
+            // Runtime CLIs may wait through a stop grace period. Keep that
+            // blocking work off the executor while other sessions drain.
+            let _ = tokio::task::spawn_blocking(move || cancel.cancel()).await;
+        }
         self.execution.wait().await
     }
 
@@ -410,6 +441,18 @@ impl AcpSession {
         frontend: &mut dyn AcpFrontend,
         initial: Option<String>,
     ) -> Result<AgentExitInfo, EngineError> {
+        let result = self.drive_turns(frontend, initial).await;
+        for message in self.take_diagnostics() {
+            frontend.report_diagnostic(message);
+        }
+        result
+    }
+
+    async fn drive_turns(
+        &mut self,
+        frontend: &mut dyn AcpFrontend,
+        initial: Option<String>,
+    ) -> Result<AgentExitInfo, EngineError> {
         self.ensure_start_mode()?;
         let mut next = initial;
         loop {
@@ -495,6 +538,7 @@ impl AcpSession {
                             return self.finish_transport().await;
                         }
                     },
+                    Some(message) = self.diagnostics.recv() => frontend.report_diagnostic(message),
                 }
             }
         }
@@ -529,18 +573,12 @@ mod start_mode_tests {
     //! session mode before the first prompt, through a fake agent speaking
     //! JSON-RPC over the real transport.
     use super::*;
-    use crate::data::message::{UserMessage, UserMessageSink};
+
     use crate::engine::acp::protocol::SessionUpdate;
     use crate::engine::agent_runtime::execution::{CancelHandle, ExecutionBackend};
     use crate::engine::agent_runtime::frontend::AgentFrontend;
     use serde_json::{json, Value};
     use std::sync::Mutex as StdMutex;
-
-    struct Quiet;
-    impl UserMessageSink for Quiet {
-        fn write_message(&mut self, _msg: UserMessage) {}
-        fn replay_queued(&mut self) {}
-    }
 
     struct Done;
     impl ExecutionBackend for Done {
@@ -622,12 +660,7 @@ mod start_mode_tests {
             Arc::new(stuck),
             None,
         );
-        let session = AcpSession::from_transport(
-            execution,
-            transport,
-            Box::new(Quiet),
-            PermissionPolicy::Ask,
-        )
+        let session = AcpSession::from_transport(execution, transport, PermissionPolicy::Ask)
         .with_agent_name("cline");
         (session, seen)
     }
@@ -759,6 +792,7 @@ mod start_mode_tests {
     struct NoPrompts;
     impl AcpFrontend for NoPrompts {
         fn render_update(&mut self, _update: SessionUpdate) {}
+        fn report_diagnostic(&mut self, _message: crate::data::message::UserMessage) {}
         fn request_permission(&mut self, _request: PermissionRequest) -> PermissionDecision {
             PermissionDecision::Cancelled
         }

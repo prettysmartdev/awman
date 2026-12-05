@@ -662,6 +662,7 @@ impl AgentAuthFrontend for UnattendedFrontend {
 impl WorktreeLifecycleFrontend for UnattendedFrontend {
     fn ask_pre_worktree_uncommitted_files(
         &mut self,
+        _repository: &std::path::Path,
         _files: &[String],
         suggested_message: &str,
     ) -> Result<PreWorktreeDecision, CommandError> {

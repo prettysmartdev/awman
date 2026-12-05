@@ -187,16 +187,6 @@ impl BuiltinBackend {
                 "builtin launch settings (the session's network policy, vCPUs and memory)".into(),
             )
         })?;
-        if let Some(requested) = &launch.repo_state_dir {
-            let same = *requested == self.settings.state_dir
-                || requested.canonicalize().ok().as_deref() == Some(self.paths.home.as_path());
-            if !same {
-                return Err(EngineError::BuiltinStateDirMismatch {
-                    process: self.settings.state_dir.clone(),
-                    session: requested.clone(),
-                });
-            }
-        }
         Ok(launch)
     }
     /// Run the probe script in sandbox `id` and return its stdout, bounded by
@@ -474,6 +464,38 @@ impl BuiltinBackend {
     }
 }
 impl ContainerBackend for BuiltinBackend {
+    fn project_resources_present(
+        &self,
+        project_id: crate::data::project::ProjectId,
+    ) -> Result<bool, EngineError> {
+        let project = project_id.to_string();
+        // Include stopped sandboxes and other awman instances. A stopped VM
+        // still owns its mounts until its catalog entry is removed.
+        Ok(self
+            .driver
+            .list()?
+            .iter()
+            .any(|sandbox| sandbox.labels.get("awman.project") == Some(&project)))
+    }
+
+    fn project_runtime_endpoint(&self) -> Result<String, EngineError> {
+        use std::os::unix::fs::MetadataExt;
+        let root = self
+            .paths
+            .home
+            .canonicalize()
+            .map_err(|e| EngineError::io(&self.paths.home, e))?;
+        let metadata = std::fs::metadata(&root).map_err(|e| EngineError::io(&root, e))?;
+        // Stable across process restarts and image-source changes, but not
+        // across state-directory replacement or selection of another catalog.
+        Ok(format!(
+            "builtin:{}:{}:{}",
+            root.display(),
+            metadata.dev(),
+            metadata.ino()
+        ))
+    }
+
     fn inspect_image(
         &self,
         tag: &str,

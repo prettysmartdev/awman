@@ -39,14 +39,19 @@ pub fn config_home(env: &EnvSnapshot) -> Result<PathBuf, DataError> {
 }
 
 /// Where everything else lives: `$AWMAN_HOME` → `$XDG_DATA_HOME/awman` → `~/.awman`.
+/// The data home as a trusted base (design.md "Host settings delivery"):
+/// resolved through its deepest existing ancestor, so system aliases (macOS
+/// `/var`, a symlinked `/home`) or a relocated data home never reach the
+/// anchored no-follow readers and writers beneath it in another spelling.
 pub fn data_home(env: &EnvSnapshot) -> Result<PathBuf, DataError> {
-    if let Some(home) = awman_home(env) {
-        return Ok(home);
-    }
-    if let Some(xdg) = env.xdg_data_home() {
-        return Ok(xdg.join("awman"));
-    }
-    user_home(env)
+    let lexical = if let Some(home) = awman_home(env) {
+        home
+    } else if let Some(xdg) = env.xdg_data_home() {
+        xdg.join("awman")
+    } else {
+        user_home(env)?
+    };
+    Ok(super::path_guard::trusted_base(&lexical))
 }
 
 fn user_home(env: &EnvSnapshot) -> Result<PathBuf, DataError> {

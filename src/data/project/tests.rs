@@ -356,17 +356,11 @@ fn mounted_policy_ceiling_intersection_and_state_dir_are_enforced() {
         EffectiveConfig::resolve(bad, FlagConfig::default(), EnvSnapshot::empty()),
         Err(crate::data::error::DataError::IncompatibleRepoPolicy { .. })
     ));
-    let mut bad = layers;
-    let (awman_home, other_state) = if cfg!(windows) {
-        (r"C:\awman-project-test", r"C:\other-state")
-    } else {
-        ("/private/awman", "/other/state")
-    };
-    bad.mounted_repos[1].file = settings(json!({"runtime":{"builtin":{"stateDir":other_state}}}));
-    assert!(EffectiveConfig::resolve(
-        bad,
-        FlagConfig::default(),
-        EnvSnapshot::with_overrides([("AWMAN_HOME", awman_home)])
+    // The builtin state directory is process-wide and global-only: no bound
+    // repository file can name one.
+    assert!(ConfigFile::from_value(
+        json!({"runtime":{"builtin":{"stateDir":"/other/state"}}}),
+        FileKind::Repo
     )
     .is_err());
 }

@@ -453,7 +453,13 @@ impl EnvSnapshot {
             Vec::new()
         }
     }
+    /// The temporary directory as a trusted base (macOS `TMPDIR` traverses
+    /// `/var -> /private/var`): see `path_guard::trusted_base`.
     pub fn temp_dir(&self) -> PathBuf {
+        crate::data::fs::path_guard::trusted_base(&self.lexical_temp_dir())
+    }
+
+    fn lexical_temp_dir(&self) -> PathBuf {
         for key in if cfg!(windows) {
             &["TMP", "TEMP", "USERPROFILE"][..]
         } else {

@@ -9,7 +9,6 @@
 //!
 //! [`EffectiveConfig`]: crate::data::config::effective::EffectiveConfig
 
-use std::path::PathBuf;
 
 use crate::data::config::builtin_network::BuiltinNetworkSettings;
 use crate::data::config::builtin_runtime::{
@@ -31,11 +30,6 @@ pub struct BuiltinLaunchSettings {
     pub mount_quota_mib: u32,
     /// Guest network policy: the global block narrowed by the repo block.
     pub network: BuiltinNetworkSettings,
-    /// The state directory this session resolves to, present only when its
-    /// repo config sets `builtin.stateDir`. The state directory is
-    /// process-wide, so this is compared with the process's and never used to
-    /// open a second one.
-    pub repo_state_dir: Option<PathBuf>,
 }
 
 impl Default for BuiltinLaunchSettings {
@@ -47,7 +41,6 @@ impl Default for BuiltinLaunchSettings {
             root_disk_mib: DEFAULT_ROOT_DISK_MIB,
             mount_quota_mib: DEFAULT_MOUNT_QUOTA_MIB,
             network: BuiltinNetworkSettings::default(),
-            repo_state_dir: None,
         }
     }
 }

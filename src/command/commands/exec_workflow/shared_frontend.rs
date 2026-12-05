@@ -2,7 +2,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use super::ExecWorkflowCommandFrontend;
 use crate::command::commands::worktree_lifecycle::{
-    ExistingWorktreeChoice, FinalizeOutcome, FinalizePolicy, MergeFailure, WorktreeLifecycle,
+    ExistingWorktreeChoice, FinalizeOutcome, FinalizePolicy, MergeFailure, ProjectWorktreeSet,
+    WorktreeLifecycle,
 };
 use crate::command::error::CommandError;
 use crate::data::message::{UserMessage, UserMessageSink};
@@ -51,6 +52,28 @@ impl SharedWorkflowFrontend {
 
     pub(crate) fn into_workflow_frontend(self) -> Box<dyn WorkflowFrontend> {
         Box::new(self.0)
+    }
+
+    /// Git probes and interactive answers use the same blocking boundary as
+    /// worktree creation, so waiting for a person cannot stall the runtime.
+    pub(crate) async fn resolve_project_source_statuses(
+        &self,
+        set: &mut Option<ProjectWorktreeSet>,
+    ) -> Result<(), CommandError> {
+        if let Some(mut project) = set.take() {
+            let frontend = self.clone();
+            *set = Some(
+                tokio::task::spawn_blocking(move || {
+                    frontend.with(|frontend| project.resolve_source_statuses(frontend))?;
+                    Ok::<_, CommandError>(project)
+                })
+                .await
+                .map_err(|error| {
+                    CommandError::Other(format!("repository status review task failed: {error}"))
+                })??,
+            );
+        }
+        Ok(())
     }
 
     pub(crate) async fn prepare_worktree(

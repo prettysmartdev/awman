@@ -252,8 +252,11 @@ pub(crate) fn clear_dynamic_resume_artifacts(
 /// Outcome of driving a single leader/repair agent attempt through the stuck →
 /// yolo countdown → auto-advance pipeline.
 pub(crate) enum LeaderDriveOutcome {
-    /// The leader container completed or was advanced; proceed to validation.
+    /// The leader was advanced; proceed to validation.
     Advanced,
+    /// The leader container exited on its own with this code; proceed to
+    /// validation unless it failed before producing the workflow.
+    Exited(i32),
     /// The user aborted the dynamic invocation.
     Aborted,
     /// The user paused at the leader step — stop cleanly (no error) and leave
@@ -288,7 +291,117 @@ pub(crate) enum LeaderControlOutcome {
     Dismiss,
 }
 
+struct DynamicPreflight {
+    plan: crate::command::commands::workflow_prerequisites::WorkflowPreflightPlan,
+    leader: (
+        crate::data::config::ResolvedDynamicWorkflows,
+        crate::data::session::AgentName,
+        Option<String>,
+        String,
+    ),
+    agents: Vec<String>,
+}
+
 impl ExecWorkflowCommand {
+    fn fresh_dynamic_preflight(
+        &self,
+        flags: &ExecWorkflowCommandFlags,
+        frontend: &mut SharedWorkflowFrontend,
+    ) -> Result<DynamicPreflight, CommandError> {
+        let paths = crate::data::RepoDockerfilePaths::new(
+            self.session
+                .project()
+                .map(|pin| pin.setup_root.path())
+                .unwrap_or(self.session.git_root()),
+        );
+        let dynamic = resolve_dynamic_workflows(&self.session, flags)?;
+        // The leader's run needs a worktree: refuse an incapable runtime
+        // before anything is prepared.
+        crate::command::commands::workflow_preflight::validate_workflow_runtime(
+            None,
+            &self.session,
+            flags,
+            self.engines.runtime.as_ref(),
+        )?;
+        // Check project setup before the unified review can prepare images
+        // or acquire credentials. Diagnostic mode only reports prerequisites.
+        if !flags.prerequisites.check_only {
+            validate_dynamic_agent_dockerfiles(&self.session, flags, &dynamic)?;
+        }
+        let (leader_agent, leader_model) = resolve_leader_model(flags, &self.session, &dynamic)?;
+        // A strict-mode leader needs the explicit `--yolo` dynamic mode does
+        // not imply. Refuse it now, before any worktree or image is prepared.
+        if !flags.yolo_authorized
+            && crate::engine::agent::AgentRegistry::resolve_for_session(&self.session, &leader_agent)?
+                .strict_modes
+        {
+            return Err(CommandError::Other(format!(
+                "exec workflow --dynamic: leader agent '{}' requires an explicit --yolo",
+                leader_agent.as_str()
+            )));
+        }
+        frontend
+            .with(|f| {
+                crate::command::commands::agent_trust::ensure_agent_trusted(
+                    &self.session,
+                    &leader_agent,
+                    f,
+                )
+            })
+            .map_err(|e| attribute_leader_error(&dynamic, e))?;
+        let (available, warnings) = self
+            .engines
+            .agent_engine
+            .filter_available_agents(&self.session, paths.discover_agent_dockerfiles());
+        for text in warnings {
+            frontend.write_message(UserMessage {
+                level: MessageLevel::Warning,
+                text,
+            });
+        }
+        let (agents_section, mut agents, warnings) =
+            agents_section_for_leader(&dynamic, &available)?;
+        for text in warnings {
+            frontend.write_message(UserMessage {
+                level: MessageLevel::Warning,
+                text,
+            });
+        }
+        agents.push(leader_agent.as_str().to_owned());
+        let offered_agents = agents.clone();
+        let preflight =
+            crate::command::commands::workflow_prerequisites::WorkflowPreflightPlan::dynamic(
+                agents,
+                &self.session,
+                flags,
+            )?;
+        let names = preflight
+            .needs
+            .needs
+            .iter()
+            .filter_map(|need| match &need.prerequisite {
+                crate::data::workflow_prerequisites::WorkflowPrerequisite::AgentImage {
+                    agent,
+                    ..
+                } => Some(crate::data::session::AgentName::new(agent)),
+                _ => None,
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        frontend.with(|f| {
+            crate::command::commands::agent_trust::ensure_workflow_agents_trusted(
+                &self.session,
+                &names,
+                f,
+            )
+        })?;
+
+        Ok(DynamicPreflight {
+            plan: preflight,
+            leader: (dynamic, leader_agent, leader_model, agents_section),
+            agents: offered_agents,
+        })
+    }
+
     /// Dynamic mode (WI-0092): a leader agent designs a `workflow.toml` for the
     /// requested work item, then awman validates and executes it. Performs all
     /// shared setup (worktree, context, work item) exactly once, then falls
@@ -297,7 +410,7 @@ impl ExecWorkflowCommand {
     pub(crate) async fn run_dynamic(
         self,
         frontend: Box<dyn ExecWorkflowCommandFrontend>,
-        work_item: Option<crate::command::work_item::FrozenWorkItem>,
+        discovery: crate::command::work_item::WorkItemDiscovery,
     ) -> Result<ExecWorkflowOutcome, CommandError> {
         let mut frontend = SharedWorkflowFrontend::new(frontend);
 
@@ -307,10 +420,23 @@ impl ExecWorkflowCommand {
         let mut effective_flags = self.flags.clone();
         apply_dynamic_implied_flags(&mut effective_flags);
 
-        let frozen = work_item.ok_or(crate::command::work_item::WorkItemError::MissingInput)?;
-        let item = &frozen.item;
         let base_session = self.session.clone();
         let git_root_for_scope = base_session.git_root().to_path_buf();
+        // An ambiguous item needs a complete summary before its choice.
+        // A unique item can inspect saved state first and use the resume scope.
+        let fresh = if matches!(
+            discovery,
+            crate::command::work_item::WorkItemDiscovery::Ambiguous { .. }
+        ) {
+            Some(self.fresh_dynamic_preflight(&effective_flags, &mut frontend)?)
+        } else {
+            None
+        };
+        let (work_item, reviewed) = frontend.with(|f| {
+            self.review_work_item(fresh.as_ref().map(|fresh| &fresh.plan), discovery, f)
+        })?;
+        let frozen = work_item.ok_or(crate::command::work_item::WorkItemError::MissingInput)?;
+        let item = &frozen.item;
         let cwd = base_session.working_dir().to_path_buf();
         let prepared_input =
             crate::command::work_item::prepare_frozen_work_item_input(&frozen, &base_session)?;
@@ -420,10 +546,13 @@ impl ExecWorkflowCommand {
         // a fresh dynamic run includes the leader and every agent offered to it.
         // Agent Dockerfiles come from the selected setup source (the primary
         // repository, or the project folder in project-owned mode).
-        let paths = match base_session.project() {
-            Some(pin) => crate::data::RepoDockerfilePaths::new(pin.setup_root.path()),
-            None => crate::data::RepoDockerfilePaths::new(&git_root_for_scope),
-        };
+
+        let paths = crate::data::RepoDockerfilePaths::new(
+            base_session
+                .project()
+                .map(|pin| pin.setup_root.path())
+                .unwrap_or(&git_root_for_scope),
+        );
         let offered_agents: Vec<String>;
         let (preflight, leader_plan) = if let Some(plan) = &resume_plan {
             preflight_project_workflow(
@@ -448,77 +577,18 @@ impl ExecWorkflowCommand {
             (crate::command::commands::workflow_prerequisites::WorkflowPreflightPlan::for_workflow(
                 &plan.workflow, &base_session, &effective_flags)?, None)
         } else {
-            let dynamic = resolve_dynamic_workflows(&base_session, &effective_flags)?;
-            // Check project setup before the unified review can prepare images
-            // or acquire credentials. Diagnostic mode only reports prerequisites.
-            if !effective_flags.prerequisites.check_only {
-                validate_dynamic_agent_dockerfiles(&base_session, &effective_flags, &dynamic)?;
-            }
-            let (leader_agent, leader_model) =
-                resolve_leader_model(&effective_flags, &base_session, &dynamic)?;
-            frontend
-                .with(|f| {
-                    crate::command::commands::agent_trust::ensure_agent_trusted(
-                        &base_session,
-                        &leader_agent,
-                        f,
-                    )
-                })
-                .map_err(|e| attribute_leader_error(&dynamic, e))?;
-            let (available, warnings) = self
-                .engines
-                .agent_engine
-                .filter_available_agents(&base_session, paths.discover_agent_dockerfiles());
-            for text in warnings {
-                frontend.write_message(UserMessage {
-                    level: MessageLevel::Warning,
-                    text,
-                });
-            }
-            let (agents_section, mut agents, warnings) =
-                agents_section_for_leader(&dynamic, &available)?;
-            for text in warnings {
-                frontend.write_message(UserMessage {
-                    level: MessageLevel::Warning,
-                    text,
-                });
-            }
-            agents.push(leader_agent.as_str().to_owned());
-            offered_agents = agents.clone();
-            let preflight =
-                crate::command::commands::workflow_prerequisites::WorkflowPreflightPlan::dynamic(
-                    agents,
-                    &base_session,
-                    &effective_flags,
-                )?;
-            let names = preflight
-                .needs
-                .needs
-                .iter()
-                .filter_map(|need| match &need.prerequisite {
-                    crate::data::workflow_prerequisites::WorkflowPrerequisite::AgentImage {
-                        agent,
-                        ..
-                    } => Some(crate::data::session::AgentName::new(agent)),
-                    _ => None,
-                })
-                .collect::<Result<Vec<_>, _>>()?;
-            frontend.with(|f| {
-                crate::command::commands::agent_trust::ensure_workflow_agents_trusted(
-                    &base_session,
-                    &names,
-                    f,
-                )
-            })?;
-            (
-                preflight,
-                Some((dynamic, leader_agent, leader_model, agents_section)),
-            )
+            let fresh = match fresh {
+                Some(fresh) => fresh,
+                None => self.fresh_dynamic_preflight(&effective_flags, &mut frontend)?,
+            };
+            offered_agents = fresh.agents;
+            (fresh.plan, Some(fresh.leader))
         };
         let mut prerequisites = match self
             .start_prerequisites(
                 &preflight,
                 Some(&frozen),
+                reviewed,
                 format!("dynamic-{wi_key}"),
                 &frontend,
             )
@@ -559,6 +629,13 @@ impl ExecWorkflowCommand {
                     self.flags.on_existing_worktree,
                     resume_plan.is_some(),
                 );
+                frontend
+                    .resolve_project_source_statuses(&mut project_worktrees)
+                    .await?;
+                let lifecycle = project_worktrees
+                    .as_ref()
+                    .and_then(|set| set.primary_lifecycle())
+                    .unwrap_or(lifecycle);
                 let primary_existed = lifecycle.worktree_path().exists();
                 let (lifecycle, worktree_path) =
                     frontend.prepare_worktree(lifecycle, choice).await?;
@@ -873,7 +950,15 @@ impl ExecWorkflowCommand {
                 )
                 .await?;
             match drive {
-                LeaderDriveOutcome::Advanced => {}
+                LeaderDriveOutcome::Advanced | LeaderDriveOutcome::Exited(0) => {}
+                // A leader that failed before writing the workflow (bad auth,
+                // a refused flag) is a leader failure, not a repair attempt.
+                LeaderDriveOutcome::Exited(code) if !generated_path.exists() => {
+                    return Err(CommandError::Other(format!(
+                        "dynamic workflow leader agent exited with code {code} before writing its workflow"
+                    )));
+                }
+                LeaderDriveOutcome::Exited(_) => {}
                 LeaderDriveOutcome::Cancelled => {
                     return Ok(self.cancelled_during_leader(
                         &shared,
@@ -1386,23 +1471,11 @@ impl ExecWorkflowCommand {
             grant_env,
             ..Default::default()
         };
-        let resolved_credentials = self
-            .engines
-            .auth_engine
-            .resolve_agent_auth(session, agent)
-            .unwrap_or_default();
-        let credentials = if self.engines.runtime.capabilities().kit_declarative
-            && matches!(
-                resolved_credentials.delivery,
-                crate::engine::auth::CredentialDelivery::File(_)
-            ) {
-            self.engines
-                .auth_engine
-                .agent_env_credentials(agent)
-                .unwrap_or_default()
-        } else {
-            resolved_credentials
-        };
+        let credentials = self.engines.agent_engine.resolve_launch_credentials(
+            &self.engines.auth_engine,
+            session,
+            agent,
+        )?;
         let resolved = self.engines.agent_engine.resolve_agent_options(
             session,
             agent,
@@ -1462,7 +1535,7 @@ impl ExecWorkflowCommand {
         let mut stuck_rx = execution.subscribe_stuck();
         let handle = execution.handle().clone();
         let (wait_tx, mut wait_rx) = tokio::sync::oneshot::channel::<i32>();
-        tokio::spawn(async move {
+        let wait_task = tokio::spawn(async move {
             let code = execution
                 .wait()
                 .await
@@ -1547,7 +1620,7 @@ impl ExecWorkflowCommand {
                             Some(p) => {
                                 break LeaderDriveOutcome::Failed(reported_failure_reason(p))
                             }
-                            None => break LeaderDriveOutcome::Advanced,
+                            None => break LeaderDriveOutcome::Exited(code),
                         }
                     }
                     LeaderCountdownOutcome::Recovered => {
@@ -1574,14 +1647,12 @@ impl ExecWorkflowCommand {
             tokio::select! {
                 biased;
                 code = &mut wait_rx => {
-                    shared
-                        .lock()
-                        .unwrap()
-                        .report_container_exited(code.unwrap_or(-1));
+                    let code = code.unwrap_or(-1);
+                    shared.lock().unwrap().report_container_exited(code);
                     // A problem the leader reported outranks its exit code.
                     match &reported_problem {
                         Some(p) => break LeaderDriveOutcome::Failed(reported_failure_reason(p)),
-                        None => break LeaderDriveOutcome::Advanced,
+                        None => break LeaderDriveOutcome::Exited(code),
                     }
                 }
                 // After `wait_rx` (the loop is biased): a leader that already
@@ -1673,9 +1744,13 @@ impl ExecWorkflowCommand {
             }
         };
 
+        // A stop request is not proof that the process has exited. Reap the
+        // leader before a repair/restart or workflow can reuse its workspace.
+        let waited = wait_task.await;
         let mut g = shared.lock().unwrap();
         g.set_pty_active(false);
         g.replay_queued();
+        waited.map_err(|error| CommandError::Other(format!("leader wait task failed: {error}")))?;
         Ok(outcome)
     }
 }

@@ -32,6 +32,50 @@ use crate::frontend::api::command_frontend::ApiDispatchFrontend;
 use crate::frontend::cli::CliFrontend;
 use crate::frontend::tui::command_frontend::TuiPresentation;
 
+#[tokio::test(flavor = "multi_thread")]
+async fn cli_refresh_and_project_setup_headless_launch_headless_agents() {
+    for (path, args) in [
+        (vec!["ready"], vec!["ready", "--refresh"]),
+        (
+            vec!["project", "setup"],
+            vec!["project", "setup", "--audit"],
+        ),
+    ] {
+        let mut argv = vec!["awman"];
+        argv.extend(args);
+        argv.extend(["--headless", "--agent", "codex"]);
+        let matches = crate::command::dispatch::catalogue::CommandCatalogue::get()
+            .build_clap_command()
+            .try_get_matches_from(argv)
+            .unwrap();
+        crate::command::project::setup::orchestration_tests::assert_headless_refresh(
+            CliFrontend::new(matches),
+            &path,
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn json_refresh_keeps_agent_output_off_result_stdout() {
+    let matches = crate::command::dispatch::catalogue::CommandCatalogue::get()
+        .build_clap_command()
+        .try_get_matches_from(["awman", "ready", "--refresh", "--json"])
+        .unwrap();
+    let mut frontend = CliFrontend::new(matches);
+    let mut agent = frontend.audit_frontend(Default::default(), false);
+    let io = agent.take_io();
+    assert!(
+        io.stdout.same_channel(&io.stderr),
+        "audit diagnostics must use stderr in JSON mode"
+    );
+    assert!(io.initial_size.is_none());
+    drop(io);
+    drop(agent);
+    frontend.drain_audit_output().await;
+    frontend.audit_finished(1);
+}
+
 struct Ping;
 #[async_trait::async_trait]
 impl ReadyHostPing for Ping {

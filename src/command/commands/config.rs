@@ -775,29 +775,41 @@ pub fn apply_project_config_changes(
             refused.push((
                 path.to_string(),
                 "project_config_metadata",
-                "project metadata is changed through the project details, not configuration"
+                "project metadata cannot be changed as a setting; use Project details in the TUI or `awman project edit NAME` to change the name, repositories, primary or setup source"
                     .to_string(),
             ));
             continue;
         }
-        let key =
-            match resolve_for_edit(path, matches!(change, CandidateConfigChange::Unset { .. })) {
-                Ok(key) => key,
-                Err(e) => {
-                    refused.push((
+        let key = match resolve_for_edit(
+            path,
+            matches!(change, CandidateConfigChange::Unset { .. }),
+        ) {
+            Ok(key) => key,
+            Err(e) => {
+                refused.push((
                         path.to_string(),
                         "project_config_key_invalid",
-                        e.to_string(),
+                        format!("{e}; choose a supported key from Project settings or `awman config show --project NAME`"),
                     ));
-                    continue;
-                }
-            };
-        if !FileKind::Project.admits(key.scope) || key.kind == ValueKind::Object {
+                continue;
+            }
+        };
+        if key.kind == ValueKind::Object {
             refused.push((
                 path.to_string(),
                 "project_config_scope",
                 format!(
-                    "{path} cannot be set for a project (allowed in: {})",
+                    "{path} is a group of settings; choose an individual setting within this group"
+                ),
+            ));
+            continue;
+        }
+        if !FileKind::Project.admits(key.scope) {
+            refused.push((
+                path.to_string(),
+                "project_config_scope",
+                format!(
+                    "{path} cannot be set for a project; remove it from this draft and set it in an allowed configuration layer instead (allowed in: {})",
                     key.scope.allowed_files()
                 ),
             ));
@@ -816,7 +828,7 @@ pub fn apply_project_config_changes(
                     Err(e) => refused.push((
                         path.to_string(),
                         "project_config_value_invalid",
-                        e.to_string(),
+                        format!("{e}; correct the value for {path}, or remove this project override to inherit its value"),
                     )),
                 }
             }

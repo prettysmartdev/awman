@@ -55,6 +55,19 @@ pub fn validate_under_root(root: &Path, resolved: &Path, reason: &str) -> Result
 /// So canonicalize the deepest existing ancestor, then re-apply the trailing
 /// components lexically. Those components do not exist, so none of them can be
 /// a symlink and resolving them lexically cannot hide a traversal — a trailing
+/// A host-owned root (HOME, the data home, the temporary directory) as a
+/// trusted base for anchored no-follow access: resolved through its deepest
+/// existing ancestor on Unix, where those readers run. Windows keeps the
+/// lexical path (its canonical form is a verbatim `\\?\` path, and its
+/// portable reader canonicalizes for itself).
+pub fn trusted_base(path: &Path) -> PathBuf {
+    if cfg!(unix) {
+        canonicalize_lenient(path)
+    } else {
+        path.to_path_buf()
+    }
+}
+
 /// `..` pops a directory exactly as the kernel would.
 pub(crate) fn canonicalize_lenient(path: &Path) -> PathBuf {
     // Walk up to the deepest existing ancestor, collecting what we skip past.

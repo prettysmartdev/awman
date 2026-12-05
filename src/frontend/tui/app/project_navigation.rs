@@ -658,7 +658,22 @@ impl App {
                         return None;
                     }
                 } else if let Some(editor) = self.projects.editor.as_mut() {
-                    editor.notice = Some(error);
+                    // A failed operation needs the scrollable review, not a
+                    // clipped one-line notice. Keep the entire draft intact.
+                    editor.refused(
+                        vec![crate::data::project::ProjectEditorIssue {
+                            code,
+                            field: crate::data::project::ProjectEditorField::General,
+                            message: format!(
+                                "{message}{}",
+                                issues
+                                    .iter()
+                                    .map(|i| format!("\n{}", i.message))
+                                    .collect::<String>()
+                            ),
+                        }],
+                        None,
+                    );
                     return None;
                 }
                 self.status_bar.text = error.clone();
@@ -777,7 +792,22 @@ impl App {
                     "{message} ({code}){}",
                     issues
                         .iter()
-                        .map(|i| format!("\n{:?}: {}", i.field, i.message))
+                        .map(|i| {
+                            let field = match i.field {
+                                ProjectFieldWire::Name => "Name".into(),
+                                ProjectFieldWire::Repo(index) => {
+                                    format!("Repository {}", index + 1)
+                                }
+                                ProjectFieldWire::Slug(index) => {
+                                    format!("Repository {} slug", index + 1)
+                                }
+                                ProjectFieldWire::Primary => "Primary repository".into(),
+                                ProjectFieldWire::SetupSource => "Setup source".into(),
+                                ProjectFieldWire::DefaultAgent => "Default agent".into(),
+                                ProjectFieldWire::General => "Project".into(),
+                            };
+                            format!("\n{field}: {}", i.message)
+                        })
                         .collect::<String>()
                 );
                 if let Some(wizard) = self.projects.wizard.as_mut() {
