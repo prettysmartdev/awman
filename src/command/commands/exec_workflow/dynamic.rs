@@ -932,6 +932,13 @@ impl ExecWorkflowCommand {
         // The leader commits as every step will: the run's fixed identity.
         let leader_grant_env =
             crate::engine::overlay::prerequisite_grants::agent_container_env(&prerequisites.grants);
+        // Steps the leader makes concurrent must not share an agent's
+        // settings profile; the leader repairs from the error.
+        let profile_scope = crate::command::commands::workflow_preflight::ProfileScope::for_run(
+            &self.session,
+            Some(&self.flags),
+            self.settings_profile.as_ref(),
+        )?;
         let mut repair = WorkflowRepairLoop::new(generated_path.clone(), leader_prompt.clone());
         let validated_workflow = loop {
             if self.cancel.is_cancelled() {
@@ -1038,7 +1045,12 @@ impl ExecWorkflowCommand {
             }
 
             // Validate: file present → parse → agent validation.
-            let result = validate_generated_workflow(&generated_path, &leader_session, &paths);
+            let result = validate_generated_workflow(
+                &generated_path,
+                &leader_session,
+                &paths,
+                &profile_scope,
+            );
 
             match repair.record(result) {
                 RepairDecision::Accepted(wf) => break *wf,

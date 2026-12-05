@@ -916,9 +916,14 @@ notice. `--plan` is not allowed to mix with a step's own provider selector in
 
 `--settings-profile NAME` applies to every step, scoped separately per provider, so a
 Claude step and a Codex step each get their own profile named `NAME`. A step's
-`settings_profile` overrides it. Two steps of the same provider that run in parallel
-need different profile names; otherwise the second is refused with
-`settings_profile_busy`. A step's continuation container is never shared across
+`settings_profile` overrides it. A profile serves one container at a time, so two steps
+that can run at the same time (neither depends on the other, directly or through
+other steps) must not use the same agent with the same profile. awman refuses such a
+workflow before anything starts, naming both steps; add `depends_on` so they run in
+order, or give one a different agent or `settings_profile`. With
+`workflows.maxConcurrentSteps` set to 1 steps never overlap and the check does not
+apply. In a dynamic workflow the leader receives the same error and repairs its
+`workflow.toml`. A step's continuation container is never shared across
 different profile scopes.
 
 ### Retired and custom agents in workflows

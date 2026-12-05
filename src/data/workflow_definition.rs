@@ -425,6 +425,69 @@ impl Workflow {
         steps.chain(setup).chain(teardown).collect()
     }
 
+    /// A settings profile serves one agent container at a time, so two steps
+    /// that may run at once (neither depends on the other, directly or
+    /// transitively) must not use the same agent with the same profile.
+    /// `default_agent` and `default_profile` are what a step without its own
+    /// `agent`/`settings_profile` uses; `max_concurrent` of 1 runs every step
+    /// alone. The error names both steps and the two ways to fix it, because
+    /// a dynamic workflow's leader repairs from it.
+    pub fn validate_concurrent_profiles(
+        &self,
+        default_agent: Option<&str>,
+        default_profile: Option<&crate::data::settings_profile::SettingsProfileName>,
+        max_concurrent: Option<usize>,
+    ) -> Result<(), DataError> {
+        if max_concurrent.is_some_and(|n| n <= 1) {
+            return Ok(());
+        }
+        let deps: HashMap<&str, &[String]> = self
+            .steps
+            .iter()
+            .map(|s| (s.name.as_str(), s.depends_on.as_slice()))
+            .collect();
+        let ancestors = |name: &str| {
+            let mut seen = std::collections::HashSet::new();
+            let mut stack = vec![name];
+            while let Some(current) = stack.pop() {
+                for dep in deps.get(current).copied().unwrap_or_default() {
+                    if seen.insert(dep.as_str()) {
+                        stack.push(dep.as_str());
+                    }
+                }
+            }
+            seen
+        };
+        let scoped: Vec<_> = self
+            .steps
+            .iter()
+            .filter_map(|step| {
+                let profile = step.settings_profile.as_ref().or(default_profile)?;
+                let agent = step
+                    .agent
+                    .as_deref()
+                    .or(self.agent.as_deref())
+                    .or(default_agent)?;
+                Some((step, agent, profile, ancestors(&step.name)))
+            })
+            .collect();
+        for (i, (a, agent, profile, a_up)) in scoped.iter().enumerate() {
+            for (b, b_agent, b_profile, b_up) in &scoped[i + 1..] {
+                let ordered = a_up.contains(b.name.as_str()) || b_up.contains(a.name.as_str());
+                if agent == b_agent && profile == b_profile && !ordered {
+                    return Err(DataError::WorkflowState(format!(
+                        "steps '{}' and '{}' can run at the same time, but both use agent \
+                         '{agent}' with settings profile '{}', which serves one agent at a \
+                         time. Add depends_on = [\"{}\"] to step '{}' so they run in order, \
+                         or give one of them a different agent or settings_profile.",
+                        a.name, b.name, profile, a.name, b.name
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Validate `repo` and `repos` selectors against the invocation's bound
     /// slugs. Callers run it before prerequisites, worktrees or any container.
     ///
@@ -795,5 +858,116 @@ steps:
         assert!(build
             .workspace_access(WorkspaceAccess::ReadOnly)
             .is_read_only());
+    }
+}
+
+#[cfg(test)]
+mod concurrent_profile_tests {
+    use super::*;
+    use crate::data::settings_profile::SettingsProfileName;
+
+    fn workflow(steps: &str) -> Workflow {
+        Workflow::parse(steps, WorkflowFormat::Toml).unwrap()
+    }
+
+    fn profile() -> SettingsProfileName {
+        SettingsProfileName::parse("work").unwrap()
+    }
+
+    const PARALLEL: &str = r#"
+[[step]]
+name = "parser"
+prompt = "p"
+
+[[step]]
+name = "writer"
+prompt = "w"
+"#;
+
+    #[test]
+    fn parallel_steps_sharing_an_agent_and_profile_name_both_steps_and_the_fix() {
+        let error = workflow(PARALLEL)
+            .validate_concurrent_profiles(Some("claude"), Some(&profile()), None)
+            .unwrap_err()
+            .to_string();
+        for part in [
+            "'parser' and 'writer'",
+            "agent 'claude'",
+            "settings profile 'work'",
+            "depends_on = [\"parser\"]",
+            "different agent or settings_profile",
+        ] {
+            assert!(error.contains(part), "{part}: {error}");
+        }
+    }
+
+    #[test]
+    fn ordered_steps_different_agents_or_no_profile_are_accepted() {
+        let chained = workflow(
+            r#"
+[[step]]
+name = "a"
+prompt = "a"
+
+[[step]]
+name = "b"
+prompt = "b"
+depends_on = ["a"]
+
+[[step]]
+name = "c"
+prompt = "c"
+depends_on = ["b"]
+"#,
+        );
+        let p = profile();
+        // Transitively ordered: a → b → c never overlap.
+        chained
+            .validate_concurrent_profiles(Some("claude"), Some(&p), None)
+            .unwrap();
+        let parallel = workflow(PARALLEL);
+        // No profile in effect.
+        parallel
+            .validate_concurrent_profiles(Some("claude"), None, None)
+            .unwrap();
+        // One step at a time.
+        parallel
+            .validate_concurrent_profiles(Some("claude"), Some(&p), Some(1))
+            .unwrap();
+        // Different agents hold different profile copies.
+        workflow(
+            r#"
+[[step]]
+name = "parser"
+prompt = "p"
+agent = "codex"
+
+[[step]]
+name = "writer"
+prompt = "w"
+"#,
+        )
+        .validate_concurrent_profiles(Some("claude"), Some(&p), None)
+        .unwrap();
+    }
+
+    #[test]
+    fn a_step_level_profile_conflicts_only_with_the_same_profile() {
+        let steps = r#"
+[[step]]
+name = "parser"
+prompt = "p"
+settings_profile = "work"
+
+[[step]]
+name = "writer"
+prompt = "w"
+"#;
+        workflow(steps)
+            .validate_concurrent_profiles(Some("claude"), None, None)
+            .unwrap();
+        assert!(workflow(steps)
+            .validate_concurrent_profiles(Some("claude"), Some(&profile()), None)
+            .is_err());
     }
 }

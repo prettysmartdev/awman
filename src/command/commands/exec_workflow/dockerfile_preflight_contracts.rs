@@ -133,8 +133,11 @@ fn generated_workflow_missing_dockerfiles_do_not_consume_leader_repairs() {
     std::fs::write(&path, content).unwrap();
     let paths = crate::data::RepoDockerfilePaths::new(s.work());
     let mut repair = WorkflowRepairLoop::new(&path, "design");
+    let scope =
+        crate::command::commands::workflow_preflight::ProfileScope::for_run(&session, None, None)
+            .unwrap();
     let RepairDecision::Accepted(workflow) =
-        repair.record(validate_generated_workflow(&path, &session, &paths))
+        repair.record(validate_generated_workflow(&path, &session, &paths, &scope))
     else {
         panic!("project setup must not be sent to the leader for repair");
     };
@@ -148,8 +151,43 @@ fn generated_workflow_missing_dockerfiles_do_not_consume_leader_repairs() {
     // Invalid leader output still consumes a repair, preserving the budget.
     std::fs::write(&path, "invalid TOML").unwrap();
     assert!(matches!(
-        repair.record(validate_generated_workflow(&path, &session, &paths)),
+        repair.record(validate_generated_workflow(&path, &session, &paths, &scope)),
         RepairDecision::Retry { attempt: 1, .. }
+    ));
+    s.finish();
+}
+
+#[test]
+fn a_leader_that_shares_a_settings_profile_across_parallel_steps_repairs_from_the_error() {
+    let s = sandbox("command::commands::exec_workflow::dockerfile_preflight_contracts::a_leader_that_shares_a_settings_profile_across_parallel_steps_repairs_from_the_error");
+    let session = session(&s);
+    let path = s.work().join("workflow.toml");
+    let parallel = "[[step]]\nname = 'parser'\nagent = 'claude'\nprompt = 'p'\n\n\
+                    [[step]]\nname = 'writer'\nagent = 'claude'\nprompt = 'w'\n";
+    std::fs::write(&path, parallel).unwrap();
+    let paths = crate::data::RepoDockerfilePaths::new(s.work());
+    let profile = crate::data::settings_profile::SettingsProfileName::parse("work").unwrap();
+    let scope = crate::command::commands::workflow_preflight::ProfileScope::for_run(
+        &session,
+        None,
+        Some(&profile),
+    )
+    .unwrap();
+    let mut repair = WorkflowRepairLoop::new(&path, "design");
+    let RepairDecision::Retry { attempt: 1, error } =
+        repair.record(validate_generated_workflow(&path, &session, &paths, &scope))
+    else {
+        panic!("a shared profile across parallel steps must go back to the leader");
+    };
+    assert!(error.contains("'parser' and 'writer'"), "{error}");
+    assert!(error.contains("depends_on = [\"parser\"]"), "{error}");
+    // The repair agent is told exactly what to change.
+    assert!(repair.prompt().contains(&error), "{}", repair.prompt());
+    // The repaired workflow orders the two steps and is accepted.
+    std::fs::write(&path, format!("{parallel}depends_on = ['parser']\n")).unwrap();
+    assert!(matches!(
+        repair.record(validate_generated_workflow(&path, &session, &paths, &scope)),
+        RepairDecision::Accepted(_)
     ));
     s.finish();
 }

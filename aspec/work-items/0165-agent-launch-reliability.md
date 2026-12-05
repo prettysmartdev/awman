@@ -316,12 +316,12 @@ baseline shows):
 | W6 | `validate_workflow_runtime` runs before discovery and worktrees. |
 | W7 | Default worktree steps mount the common Git directory, restricted by access. |
 | W8 | `launch::build_agent` is the one build step for prompted sessions, workflow steps and the dynamic leader. Steps and the leader now report launch facts after the build, step policy reports carry the real yolo/auto, and the leader gets the worktree Git directory read-only. Helper (`new`/`edit`) launches show launch notices. Step run-option assembly stays in the workflow factory: its mounts (step views, squad workspace, per-step overlays) genuinely differ, and the factory boundary is synchronous. |
+| W4 | `Workflow::validate_concurrent_profiles` refuses steps with no dependency path between them that share an agent and settings profile (unless `maxConcurrentSteps` is 1). Static workflows are refused before prerequisites and worktrees; a dynamic or squad leader receives the error, naming both steps and the `depends_on` fix, through the repair loop. The leader's workflow guide states the rule. |
 | S1 | Queued project jobs run their admitted primary agent. |
 | S2 | Squad credential failures name the reason. |
 
 Open:
 
-- W4: refuse parallel steps sharing an agent and settings profile.
 - Queued jobs: take mode defaults the way ordinary dispatch does.
 - Docker/Apple: refuse an image with a non-root user and no HOME.
 - Copilot `--auto` and OpenCode 1 `--yolo` are dropped silently.

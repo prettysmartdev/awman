@@ -336,10 +336,54 @@ pub(crate) fn workflow_setup_root(session: &Session) -> std::path::PathBuf {
     }
 }
 
+/// What decides whether two concurrent steps would share a settings profile:
+/// the agent and profile a step without its own uses, and the concurrency.
+pub(crate) struct ProfileScope {
+    default_agent: Option<String>,
+    profile: Option<crate::data::settings_profile::SettingsProfileName>,
+    max_concurrent: Option<usize>,
+}
+
+impl ProfileScope {
+    /// The scope of one run: the invoking session's config with the workflow
+    /// flags applied (when the caller has them), and the command's profile.
+    pub(crate) fn for_run(
+        session: &Session,
+        flags: Option<&ExecWorkflowCommandFlags>,
+        profile: Option<&crate::data::settings_profile::SettingsProfileName>,
+    ) -> Result<Self, CommandError> {
+        let config = match flags {
+            Some(flags) => {
+                crate::command::commands::exec_workflow::workflow_effective_config(session, flags)?
+            }
+            None => session.effective_config(),
+        };
+        Ok(Self {
+            default_agent: flags
+                .and_then(|f| f.agent.clone())
+                .or_else(|| config.agent()),
+            profile: profile.cloned(),
+            max_concurrent: config.max_concurrent_steps(),
+        })
+    }
+
+    /// Refuse steps that may run at once with the same agent and profile.
+    pub(crate) fn check(&self, workflow: &Workflow) -> Result<(), String> {
+        workflow
+            .validate_concurrent_profiles(
+                self.default_agent.as_deref(),
+                self.profile.as_ref(),
+                self.max_concurrent,
+            )
+            .map_err(|e| e.to_string())
+    }
+}
+
 pub(crate) fn validate_generated_workflow(
     generated_path: &std::path::Path,
     session: &Session,
     paths: &crate::data::RepoDockerfilePaths,
+    profiles: &ProfileScope,
 ) -> Result<Workflow, String> {
     if !generated_path.exists() {
         return Err(format!(
@@ -367,6 +411,7 @@ pub(crate) fn validate_generated_workflow(
                 slugs.as_ref().map(|(_, p)| p.as_str()),
             )
             .map_err(|e| e.to_string())?;
+            profiles.check(&wf)?;
             let agents = resolve_workflow_agents(&wf, session, paths)?;
             validate_workflow_agent_definitions(&agents, session)?;
             Ok(wf)

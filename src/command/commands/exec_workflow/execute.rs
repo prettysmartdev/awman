@@ -130,6 +130,15 @@ impl Command for ExecWorkflowCommand {
         {
             return Err(CommandError::ProfileOwnerRequired);
         }
+        // Concurrent steps sharing an agent's settings profile: refused here,
+        // before prerequisites, the worktree or any step starts.
+        crate::command::commands::workflow_preflight::ProfileScope::for_run(
+            &self.session,
+            Some(&self.flags),
+            self.settings_profile.as_ref(),
+        )?
+        .check(&workflow)
+        .map_err(|e| CommandError::Other(format!("exec workflow: {e}")))?;
         // Read-only workspace (WI 0152), workflow level: one read-only step
         // on a runtime that cannot honour it fails here, before prerequisites,
         // the worktree or setup — not midway through the run.

@@ -435,6 +435,12 @@ and, only after the build, the launch facts. The frontend side is one trait,
 repository's common Git directory into every step (restricted by the step's
 access) and read-only into the dynamic leader.
 
+A settings profile serves one container at a time. Workflow validation
+(`Workflow::validate_concurrent_profiles`) refuses steps that may run at once
+with the same agent and profile: a static workflow before prerequisites or
+worktrees, a generated workflow through the leader's repair loop, with an
+error naming both steps and the `depends_on` fix.
+
 Runtime wrappers (`DeferredBackend`, `CommandOwnedRuntime`) implement every
 backend operation explicitly. Operations whose absence changes behavior have
 no trait default, so the compiler requires each wrapper to forward them.

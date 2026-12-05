@@ -935,10 +935,15 @@ impl LocalTaskEvaluator {
                 }
             }
 
+            let profile_scope =
+                crate::command::commands::workflow_preflight::ProfileScope::for_run(
+                    &session, None, None,
+                )?;
             match repair.record(validate_generated_workflow(
                 &generated_path,
                 &session,
                 &dockerfiles,
+                &profile_scope,
             )) {
                 RepairDecision::Accepted(workflow) => break *workflow,
                 RepairDecision::Exhausted(message) => {
