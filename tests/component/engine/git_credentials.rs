@@ -321,6 +321,8 @@ impl<T> CloneWorker<T> {
         }
     }
 
+    /// Only the Linux `/proc` test joins explicitly; elsewhere `Drop` does.
+    #[cfg(target_os = "linux")]
     fn join(mut self) -> std::thread::Result<T> {
         let join = self.join.as_ref().expect("worker handle is present");
         wait_for_with_budget(

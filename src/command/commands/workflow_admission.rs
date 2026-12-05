@@ -308,3 +308,7 @@ fn name_refusal(error: CommandError, label: &str) -> CommandError {
         other => other,
     }
 }
+
+#[cfg(test)]
+#[path = "workflow_admission_contracts.rs"]
+mod contracts;
