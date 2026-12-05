@@ -44,11 +44,15 @@ pub(crate) struct Admitted {
 
 impl Admitted {
     pub fn launch_mode(&self) -> LaunchMode {
-        if self.launch == LaunchModeDecision::Acp {
-            LaunchMode::Acp
-        } else {
-            LaunchMode::Stdio
-        }
+        launch_mode_of(self.launch)
+    }
+}
+
+fn launch_mode_of(launch: LaunchModeDecision) -> LaunchMode {
+    if launch == LaunchModeDecision::Acp {
+        LaunchMode::Acp
+    } else {
+        LaunchMode::Stdio
     }
 }
 
@@ -112,7 +116,7 @@ pub(crate) fn admit(
             text: LaunchPolicy::acp_fallback_warning(&agent),
         });
     }
-    let policy = policy_for.resolve_agent_policy(
+    let mut policy = policy_for.resolve_agent_policy(
         AgentPolicyRequest {
             agent: &agent,
             plan: intent.plan,
@@ -126,8 +130,7 @@ pub(crate) fn admit(
         },
         &engines.agent_engine,
     )?;
-    let mut policy = policy;
-    let access = crate::command::commands::chat::project_launch::access_for(
+    let access = crate::command::project::agent_launch::access_for(
         invoker,
         intent.plan,
         policy.policy.workspace_access,
@@ -144,11 +147,7 @@ pub(crate) fn admit(
     )?;
     policy_for.require_context_scopes(&collected.context_overlays)?;
 
-    let mode = if launch == LaunchModeDecision::Acp {
-        LaunchMode::Acp
-    } else {
-        LaunchMode::Stdio
-    };
+    let mode = launch_mode_of(launch);
     // A named project's plan: a queued job re-verifies its admitted plan;
     // otherwise the plan is resolved and the agent checked against it.
     let plan = match &intent.admitted_project {

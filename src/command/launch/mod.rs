@@ -18,6 +18,7 @@
 
 mod admit;
 mod build;
+pub(crate) mod credentials;
 mod prepare;
 mod run;
 mod tail;
@@ -25,6 +26,7 @@ mod tail;
 pub use build::LaunchReportFrontend;
 pub(crate) use build::{build_agent, BuildRequest};
 pub(crate) use prepare::ensure_image;
+pub(crate) use tail::turn_state;
 
 use std::path::PathBuf;
 
@@ -130,6 +132,14 @@ fn report(frontend: &mut dyn SessionLaunchFrontend, label: &str, error: &Command
     }
 }
 
+/// The one message every launch shows as its agent starts.
+pub(crate) fn launching_message(engines: &Engines) -> UserMessage {
+    UserMessage {
+        level: MessageLevel::Info,
+        text: format!("Launching agent ({})…", engines.runtime.display_name()),
+    }
+}
+
 /// An agent built on the runtime, not yet started.
 pub(crate) struct Started {
     instance: Box<dyn crate::engine::agent_runtime::AgentInstance>,
@@ -193,10 +203,7 @@ fn start(
         frontend,
     )?;
     tail.bind_instance(instance.as_ref())?;
-    frontend.write_message(UserMessage {
-        level: MessageLevel::Info,
-        text: format!("Launching agent ({})…", engines.runtime.display_name()),
-    });
+    frontend.write_message(launching_message(engines));
     Ok(Started {
         instance,
         run_opts,

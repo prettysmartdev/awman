@@ -39,10 +39,12 @@ pub trait AgentExecutionFactory: Send + Sync {
     }
 
     /// The runtime wait and its output readers have ended. The command layer
-    /// can now reconcile any private state owned by this execution.
+    /// can now reconcile any private state owned by this execution;
+    /// `successful_exit` is whether the agent exited 0.
     fn execution_finished(
         &self,
         _handle: AgentHandle,
+        _successful_exit: bool,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
         Box::pin(async {})
     }
@@ -95,4 +97,12 @@ pub trait AgentExecutionFactory: Send + Sync {
     fn stop_agent(&self, _handle: &AgentHandle) -> Result<(), EngineError> {
         Ok(())
     }
+}
+
+/// Whether an agent wait ended in a successful exit, for
+/// [`AgentExecutionFactory::execution_finished`].
+pub(crate) fn succeeded(
+    result: &Result<crate::engine::agent_runtime::AgentExitInfo, EngineError>,
+) -> bool {
+    matches!(result, Ok(exit) if exit.exit_code == 0)
 }

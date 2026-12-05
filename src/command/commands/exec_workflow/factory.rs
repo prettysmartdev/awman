@@ -328,67 +328,7 @@ pub(crate) fn workflow_agent_flags(
         })
 }
 
-/// A workflow launch must never wait indefinitely for a host credential
-/// refresh. The monitor applies this timeout internally; this helper also
-/// keeps the synchronous `AgentExecutionFactory` boundary free of runtime
-/// assumptions by driving the wait on a short-lived current-thread runtime.
-pub(crate) const CREDENTIAL_REFRESH_WAIT: Duration = Duration::from_secs(30);
-
-pub(crate) fn refresh_credential_blocking(
-    monitor: Arc<crate::engine::credential_refresh::CredentialRefreshMonitor>,
-    agent: crate::data::session::AgentName,
-    checkout_roots: Vec<PathBuf>,
-) -> RefreshOutcome {
-    monitor.add_checkout_roots(checkout_roots);
-    std::thread::scope(|scope| {
-        scope
-            .spawn(move || {
-                let runtime = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                    .map_err(|_| ())?;
-                Ok::<_, ()>(runtime.block_on(monitor.refresh_now(&agent, CREDENTIAL_REFRESH_WAIT)))
-            })
-            .join()
-            .ok()
-            .and_then(Result::ok)
-            .unwrap_or_else(|| RefreshOutcome::Stale {
-                remediation: "credential refresh worker stopped unexpectedly".to_string(),
-            })
-    })
-}
-
-pub(crate) fn refresh_warning(outcome: &RefreshOutcome) -> Option<String> {
-    match outcome {
-        RefreshOutcome::Stale { remediation } => {
-            Some(format!("credential refresh did not advance; {remediation}"))
-        }
-        RefreshOutcome::Unavailable { reason } => {
-            Some(format!("credential refresh unavailable: {reason}"))
-        }
-        RefreshOutcome::NotNeeded { .. } | RefreshOutcome::Refreshed { .. } => None,
-    }
-}
-
 impl CommandLayerFactory {
-    /// Roots the host-agent credential ping must never resolve an executable
-    /// in: `base` plus, in a named project, every pinned binding root, the
-    /// setup folder and every checkout and Git directory the invocation's
-    /// plan mounts (security review M2).
-    fn ping_excluded_roots(
-        &self,
-        session: Option<&Session>,
-        mut base: Vec<PathBuf>,
-    ) -> Vec<PathBuf> {
-        if let Some(pin) = session.and_then(Session::project) {
-            base.extend(pin.host_roots());
-        }
-        if let Some(plan) = &self.project_plan {
-            base.extend(plan.host_roots());
-        }
-        base
-    }
-
     fn execution_with_prompt(
         &self,
         step: &WorkflowStep,
@@ -631,58 +571,20 @@ impl CommandLayerFactory {
         // Mirrors the same step in `chat` and `exec_prompt`. The centralized
         // builder folds them into the paradigm-appropriate option (container
         // env vars, or — under sbx — `sbx secret set` registration).
-        let credentials = launch_engine.resolve_launch_credentials(
-            &self.engines.auth_engine,
+        let credentials = crate::command::launch::credentials::launch_credentials(
+            &self.engines,
+            &launch_engine,
             session,
+            self.project_plan.as_deref(),
             &runtime.step_agent,
         )?;
-        // A file-delivered credential is deliberately refreshed before the
-        // container options are built when it is on the edge of expiry. The
-        // refresh is bounded and advisory: a stale host credential must not
-        // make an otherwise runnable workflow step fail to launch.
-        if !self.engines.runtime.capabilities().kit_declarative
-            && matches!(
-                credentials.delivery,
-                crate::engine::auth::CredentialDelivery::File(_)
-            )
-        {
-            let settings = session.effective_config().auth_refresh();
-            let near_expiry = self
-                .engines
-                .auth_engine
-                .list_agent_credentials(&runtime.step_agent)
-                .ok()
-                .and_then(|status| status.expires_at)
-                .map(
-                    |expires_at| match expires_at.duration_since(std::time::SystemTime::now()) {
-                        Ok(remaining) => remaining < settings.threshold,
-                        Err(_) => true,
-                    },
-                )
-                .unwrap_or(false);
-            if near_expiry {
-                if let Some(monitor) = self.engines.credential_monitor.clone() {
-                    let outcome = refresh_credential_blocking(
-                        monitor,
-                        runtime.step_agent.clone(),
-                        self.ping_excluded_roots(
-                            Some(session),
-                            vec![
-                                session.working_dir().to_path_buf(),
-                                session.git_root().to_path_buf(),
-                                session.definition_root().to_path_buf(),
-                            ],
-                        ),
-                    );
-                    if let Some(warning) = refresh_warning(&outcome) {
-                        self.shared.lock().unwrap().write_message(UserMessage {
-                            level: MessageLevel::Warning,
-                            text: format!("workflow step '{}': {warning}", step.name),
-                        });
-                    }
-                }
-            }
+        if let Some(warning) = &credentials.warning {
+            self.shared.lock().unwrap().write_message(UserMessage {
+                level: MessageLevel::Warning,
+                text: format!("workflow step '{}': {warning}", step.name),
+            });
         }
+        let credentials = credentials.credentials;
         let resolved = launch_engine.resolve_agent_options(
             session,
             &runtime.step_agent,
@@ -758,18 +660,19 @@ impl AgentExecutionFactory for CommandLayerFactory {
     fn execution_finished(
         &self,
         handle: crate::data::session::AgentHandle,
+        successful_exit: bool,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
         let profile = self.profiles.lock().unwrap().remove(&handle.id);
         Box::pin(async move {
             if let Some(profile) = profile {
-                if let Err(error) = profile
-                    .leave(
-                        self.engines.runtime.clone(),
-                        crate::data::fs::agent_profiles::TurnStateAtExit::Unknown,
-                    )
-                    .await
-                {
-                    tracing::warn!(%error,"workflow profile remains closing");
+                // The pipeline's one turn-state rule; workflow steps do not
+                // observe a native completion stream.
+                let turn = crate::command::launch::turn_state(successful_exit, false, false);
+                if let Err(error) = profile.leave(self.engines.runtime.clone(), turn).await {
+                    self.shared.lock().unwrap().write_message(UserMessage {
+                        level: MessageLevel::Warning,
+                        text: format!("settings profile remains closing: {error}"),
+                    });
                 }
             }
         })
@@ -840,12 +743,13 @@ impl AgentExecutionFactory for CommandLayerFactory {
         let Some(monitor) = self.engines.credential_monitor.clone() else {
             return Ok(false);
         };
-        let outcome = refresh_credential_blocking(
-            monitor,
-            agent.clone(),
-            self.ping_excluded_roots(None, vec![self.image_git_root.clone()]),
-        );
-        if let Some(warning) = refresh_warning(&outcome) {
+        let mut roots = vec![self.image_git_root.clone()];
+        if let Some(plan) = &self.project_plan {
+            roots.extend(plan.host_roots());
+        }
+        let outcome =
+            crate::command::launch::credentials::refresh_blocking(monitor, agent.clone(), roots);
+        if let Some(warning) = crate::command::launch::credentials::refresh_warning(&outcome) {
             self.shared.lock().unwrap().write_message(UserMessage {
                 level: MessageLevel::Warning,
                 text: format!("workflow authentication recovery: {warning}"),

@@ -216,9 +216,10 @@ pub const ACP_HISTORY_LIMIT: usize = 2000;
 /// while its modal is open.
 ///
 /// The feed is shared (`Arc<Mutex<…>>`, see [`SharedAcpFeed`]) between the
-/// ACP frontend running on the engine task, which appends updates in
-/// `render_update`, and every view presenting the slot, which reads the
-/// history to draw the window on its next frame. Per-view navigation (the
+/// producer and every view presenting the slot, which reads the history to
+/// draw the window on its next frame. No producer exists yet: TUI ACP launches
+/// render update summaries as status lines (docs/03 "ACP in the TUI"), and
+/// this window is the presentation half of the dedicated view still to come. Per-view navigation (the
 /// list scroll offset) is presenter state and lives with each view, never
 /// here, so two views of one slot scroll independently (WI 0142 D9).
 #[derive(Debug, Default)]

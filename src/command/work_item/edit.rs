@@ -169,25 +169,19 @@ pub async fn wait_with_draft_sync(
                 cancelled = true;
                 // Cancellation is requested once. Keep the single wait future
                 // alive until the backend has released its frontend.
-                let handle = cancel_handle.take();
-                let runtime = runtime.clone();
-                let agent = agent.clone();
-                let result = tokio::task::spawn_blocking(move || {
-                    if let Some(handle) = handle {
-                        let _ = handle.cancel();
-                    }
-                    crate::engine::agent_runtime::session::stop_and_remove_agent(
-                        runtime.as_ref(),
-                        &agent,
-                    )
-                })
-                .await;
-                if !matches!(result, Ok(Ok(_))) {
-                    sink.write_message(UserMessage { level: MessageLevel::Warning,
-                        text: match result {
-                            Ok(Err(error)) => format!("Agent cancellation failed: {error}"),
-                            _ => "Agent cancellation task failed".into(),
-                        } });
+                if let Err(error) = crate::engine::agent_runtime::session::stop_cancelled_agent(
+                    runtime.clone(),
+                    agent.clone(),
+                    cancel_handle.take(),
+                    None,
+                )
+                .await
+                {
+                    sink.write_message(
+                        crate::command::commands::agent_setup::stop_failed_message(
+                            "edit", &error,
+                        ),
+                    );
                 }
             }
         }

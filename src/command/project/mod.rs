@@ -7,6 +7,7 @@ pub mod setup;
 // WI 0118: project management, launch preparation, admission and recovery.
 pub mod actions;
 pub mod admission;
+pub(crate) mod agent_launch;
 pub mod approval_diff;
 pub mod authoring;
 pub mod editor;

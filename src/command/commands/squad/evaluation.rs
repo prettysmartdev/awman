@@ -522,7 +522,7 @@ impl LocalTaskEvaluator {
             workspace_access,
             &self.engines.agent_engine,
         );
-        let _project_leases = crate::command::commands::chat::project_launch::leases(
+        let _project_leases = crate::command::project::agent_launch::leases(
             &session,
             workspace_plan.as_deref(),
             self.engines.runtime.as_ref(),
@@ -756,14 +756,24 @@ impl LocalTaskEvaluator {
         // The squad daemon resolves the same credentials a foreground launch
         // would. A daemon without access to them (for example, started where
         // the keychain is locked) fails the evaluation with that reason.
-        let credentials = launch_engine
-            .resolve_launch_credentials(&self.engines.auth_engine, &session, &agent)
-            .map_err(|e| {
-                crate::engine::error::EngineError::Other(format!(
-                    "squad leader '{}': cannot resolve agent credentials in the squad daemon: {e}",
-                    agent.as_str()
-                ))
-            })?;
+        // The credentials step every launch shares (refreshed near expiry).
+        let credentials = crate::command::launch::credentials::launch_credentials(
+            &self.engines,
+            &launch_engine,
+            &session,
+            workspace_plan.as_deref(),
+            &agent,
+        )
+        .map_err(|e| {
+            crate::engine::error::EngineError::Other(format!(
+                "squad leader '{}': cannot resolve agent credentials in the squad daemon: {e}",
+                agent.as_str()
+            ))
+        })?;
+        if let Some(warning) = &credentials.warning {
+            tracing::warn!(task = %task.name, "squad leader: {warning}");
+        }
+        let credentials = credentials.credentials;
         let launcher = SquadAgentLauncher::new(launch_engine, Arc::clone(&self.engines.runtime));
 
         let generated_path = request.task_dir.join("workflow.toml");

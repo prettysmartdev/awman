@@ -24,10 +24,10 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use crate::command::commands::agent_setup::AgentLaunchFrontend;
 use crate::command::commands::launch_policy::agent_session::{resolve_agent, resolve_credentials};
 use crate::command::dispatch::Engines;
 use crate::command::error::CommandError;
+use crate::command::launch::LaunchReportFrontend;
 use crate::command::project::launch_plan::{
     preflight_project_agent, resolve_launch_plan, LaunchPlanRequest,
 };
@@ -188,7 +188,7 @@ pub fn prepare_authoring(
     engines: &Engines,
     session: &Session,
     request: AuthoringRequest<'_>,
-    frontend: &mut dyn AgentLaunchFrontend,
+    frontend: &mut dyn LaunchReportFrontend,
 ) -> Result<PreparedAuthoring, CommandError> {
     let label = request.label;
     let agent = resolve_agent(session, request.agent, label, frontend)?;
@@ -262,7 +262,7 @@ pub fn admit_authoring(
     let store = ProjectLeaseStore::from_env(session.env())?;
     // The authoring agent runs on this runtime; record its endpoint so crash
     // recovery only trusts an absence proof from the same endpoint.
-    let endpoint = crate::command::commands::chat::project_launch::launch_endpoint(runtime);
+    let endpoint = crate::command::project::agent_launch::launch_endpoint(runtime);
     let mut leases = vec![store.acquire_launch_use(
         plan.project_id(),
         crate::data::project::ProjectUseOwner::Invocation(uuid::Uuid::new_v4()),

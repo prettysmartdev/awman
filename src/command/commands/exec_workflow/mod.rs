@@ -28,7 +28,6 @@ use crate::engine::agent::AgentRunOptions;
 use crate::engine::agent_runtime::frontend::AgentFrontend;
 use crate::engine::auth::keychain::refreshable_spec_for;
 use crate::engine::container::options::{AutoMode, PlanMode, YoloMode};
-use crate::engine::credential_refresh::RefreshOutcome;
 use crate::engine::error::EngineError;
 use crate::engine::workflow::actions::{
     AvailableActions, CountdownKind, NextAction, WorkflowOutcome,

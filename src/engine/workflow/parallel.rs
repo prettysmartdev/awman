@@ -6,6 +6,7 @@
 //! code did before the move; methods it defines are `pub(super)` so the
 //! other halves of the engine can still call them.
 
+use super::factory::succeeded;
 use super::*;
 
 impl WorkflowEngine {
@@ -493,7 +494,9 @@ impl WorkflowEngine {
         waits.push(Box::pin(async move {
             let mut execution = execution;
             let r = execution.wait().await;
-            factory.execution_finished(execution.handle().clone()).await;
+            factory
+                .execution_finished(execution.handle().clone(), succeeded(&r))
+                .await;
             (name, launch_id, r)
         }));
 

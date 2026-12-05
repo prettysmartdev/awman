@@ -300,6 +300,9 @@ struct DynamicPreflight {
         String,
     ),
     agents: Vec<String>,
+    /// The leader and every offered agent, admitted once the run is known to
+    /// start fresh (not resume), whatever form the work item reference took.
+    admit: Vec<crate::command::commands::workflow_admission::WorkflowAgent>,
 }
 
 impl ExecWorkflowCommand {
@@ -376,10 +379,9 @@ impl ExecWorkflowCommand {
             )
         })?;
 
-        // Admission before the leader runs: the leader and every agent it may
-        // choose, by the resolver `chat` uses (strict modes, modes an agent
-        // cannot deliver, transport, runtime). The generated workflow is
-        // admitted again inside the repair loop.
+        // The leader and every agent it may choose, for the admission a fresh
+        // run makes before the leader runs (`run_dynamic`). The generated
+        // workflow is admitted again inside the repair loop.
         let access = crate::command::commands::workspace_access::effective_access(
             self.workspace_access,
             &self.engines.agent_engine,
@@ -403,21 +405,11 @@ impl ExecWorkflowCommand {
                 ),
             );
         }
-        frontend.with(|f| {
-            crate::command::commands::workflow_admission::WorkflowAdmission::new(
-                &self.session,
-                flags,
-                &self.engines,
-                self.settings_profile.as_ref(),
-                access,
-            )
-            .check_dynamic(&admitted, f)
-        })?;
-
         Ok(DynamicPreflight {
             plan: preflight,
             leader: (dynamic, leader_agent, leader_model, agents_section),
             agents: offered_agents,
+            admit: admitted,
         })
     }
 
@@ -615,6 +607,22 @@ impl ExecWorkflowCommand {
                 Some(fresh) => fresh,
                 None => self.fresh_dynamic_preflight(&effective_flags, &mut frontend)?,
             };
+            // A fresh run: admit the leader and every agent it may choose
+            // before the worktree, images or leader exist.
+            let access = crate::command::commands::workspace_access::effective_access(
+                self.workspace_access,
+                &self.engines.agent_engine,
+            );
+            frontend.with(|f| {
+                crate::command::commands::workflow_admission::WorkflowAdmission::new(
+                    &base_session,
+                    &effective_flags,
+                    &self.engines,
+                    self.settings_profile.as_ref(),
+                    access,
+                )
+                .check_dynamic(&fresh.admit, f)
+            })?;
             offered_agents = fresh.agents;
             (fresh.plan, Some(fresh.leader))
         };
@@ -634,7 +642,7 @@ impl ExecWorkflowCommand {
 
         let project_launch_agents = offered_agents
             .iter()
-            .map(|agent| crate::data::session::AgentName::new(agent))
+            .map(crate::data::session::AgentName::new)
             .collect::<Result<Vec<_>, _>>()?;
         // Refused before a named project allocates any worktree.
         if project_worktrees.is_some() {
@@ -716,7 +724,7 @@ impl ExecWorkflowCommand {
             &project_launch_agents,
         )
         .and_then(|plan| {
-            let leases = crate::command::commands::chat::project_launch::leases(
+            let leases = crate::command::project::agent_launch::leases(
                 &base_session,
                 plan.as_deref(),
                 self.engines.runtime.as_ref(),
@@ -1520,11 +1528,33 @@ impl ExecWorkflowCommand {
             grant_env,
             ..Default::default()
         };
-        let credentials = self.engines.agent_engine.resolve_launch_credentials(
-            &self.engines.auth_engine,
-            session,
-            agent,
-        )?;
+        // The credentials step every launch shares (refreshed near expiry).
+        let credentials = {
+            let (engines, session, plan, agent) = (
+                self.engines.clone(),
+                session.clone(),
+                project_plan.cloned(),
+                agent.clone(),
+            );
+            tokio::task::spawn_blocking(move || {
+                crate::command::launch::credentials::launch_credentials(
+                    &engines,
+                    &engines.agent_engine,
+                    &session,
+                    plan.as_deref(),
+                    &agent,
+                )
+            })
+            .await
+            .map_err(|e| CommandError::Other(format!("resolving credentials failed: {e}")))??
+        };
+        if let Some(warning) = credentials.warning {
+            shared.lock().unwrap().write_message(UserMessage {
+                level: MessageLevel::Warning,
+                text: format!("leader: {warning}"),
+            });
+        }
+        let credentials = credentials.credentials;
         let resolved = self.engines.agent_engine.resolve_agent_options(
             session,
             agent,

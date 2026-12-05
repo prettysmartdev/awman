@@ -82,6 +82,7 @@ impl AgentLaunchFrontend for Front {
         Box::new(Piped)
     }
 }
+impl awman::command::launch::LaunchReportFrontend for Front {}
 impl EditCommandFrontend for Front {}
 impl awman::command::work_item::spec_service::NewSpecFrontend for Front {}
 impl awman::command::commands::new::NewCommandFrontend for Front {}

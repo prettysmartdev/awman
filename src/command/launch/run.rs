@@ -1,8 +1,12 @@
 //! Stage 4: run one transport. Stdio goes through the shared
 //! `agent_runtime::session::run`; ACP and native automation keep their own
-//! protocols. Every route that takes the agent's I/O through
-//! `begin_agent_session` releases it through `finish_agent_session` after
-//! the output drained, on every path including launch errors.
+//! protocols. Stdio and both automation routes take the agent's terminal I/O
+//! through `begin_agent_session` and release it through
+//! `finish_agent_session` after the output drained, on every path including
+//! launch errors. ACP takes no terminal: its updates, permission requests and
+//! diagnostics go through the frontend's `AcpFrontend`. Every route stops a
+//! cancelled agent with `session::stop_cancelled_agent` and shows a failed
+//! stop to the user.
 
 use std::future::Future;
 use std::pin::Pin;
@@ -13,12 +17,13 @@ use super::admit::Admitted;
 use super::tail::LaunchTail;
 use super::{SessionLaunch, SessionLaunchFrontend, SessionLaunchOutcome, Started};
 use crate::command::automation::launch::{HeadlessRun, StartRequest};
+use crate::command::commands::agent_setup::stop_failed_message;
 use crate::command::commands::launch_policy::{LaunchModeDecision, LaunchPolicy};
 use crate::command::dispatch::Engines;
 use crate::command::error::CommandError;
 use crate::data::command_status::CANCELLED_EXIT_CODE;
 use crate::data::message::{MessageLevel, UserMessage};
-use crate::engine::agent_runtime::session::stop_and_remove_agent;
+use crate::engine::agent_runtime::session::stop_cancelled_agent;
 use crate::engine::agent_runtime::AgentExitInfo;
 use crate::engine::container::options::{AutoMode, YoloMode};
 use crate::engine::error::EngineError;
@@ -40,23 +45,21 @@ pub(crate) async fn run(
     cancel: &CancellationToken,
     frontend: &mut dyn SessionLaunchFrontend,
 ) -> Result<SessionLaunchOutcome, CommandError> {
+    let route = Route {
+        engines,
+        intent,
+        admitted,
+        cancel,
+    };
     let ran = match (intent.automation, admitted.withhold_task) {
-        (Some(mode), true) => {
-            interactive_automation(
-                engines, intent, admitted, started, mode, tail, cancel, frontend,
-            )
-            .await?
-        }
+        (Some(mode), true) => interactive_automation(&route, started, mode, tail, frontend).await?,
         _ if admitted.launch == LaunchModeDecision::Acp => {
-            acp(engines, intent, admitted, started, tail, cancel, frontend).await?
+            acp(&route, started, tail, frontend).await?
         }
-        (None, _) => stdio(engines, intent, admitted, started, tail, cancel, frontend).await?,
+        (None, _) => stdio(&route, started, tail, frontend).await?,
         (Some(mode), false) => {
             let io = frontend.begin_agent_session();
-            let ran = headless_automation(
-                engines, intent, admitted, started, mode, io, tail, cancel, frontend,
-            )
-            .await;
+            let ran = headless_automation(&route, started, mode, io, tail, frontend).await;
             frontend.wait_output_drained().await;
             frontend.finish_agent_session(ran.as_ref().map_or(1, Ran::code));
             ran?
@@ -92,47 +95,60 @@ impl Ran {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn start_request<'a>(
-    engines: &Engines,
+/// What every transport route reads.
+struct Route<'a> {
+    engines: &'a Engines,
     intent: &'a SessionLaunch,
     admitted: &'a Admitted,
-    session: &'a crate::data::session::Session,
+    cancel: &'a CancellationToken,
+}
+
+/// The automation controller's start request. Automation admission requires a
+/// settings profile, so a launch without one cannot reach here; it is still a
+/// typed refusal rather than a panic.
+fn start_request<'a>(
+    route: &Route<'a>,
+    started: &'a Started,
     tail: &'a LaunchTail,
     mode: crate::data::automation::AutomationMode,
     host: Result<crate::command::automation::launch::AutomationHosting, CommandError>,
     interactive: bool,
-    channel: Option<crate::engine::agent::automation::observer::ChannelMount>,
-) -> StartRequest<'a> {
-    StartRequest {
-        command: intent.command,
-        session,
-        definition: &admitted.definition,
-        profile: tail
-            .profile()
-            .expect("automation admission requires a settings profile"),
-        policy: &admitted.policy.policy,
+) -> Result<StartRequest<'a>, CommandError> {
+    let profile = tail.profile().ok_or_else(|| {
+        CommandError::InvalidRequest("native automation requires a settings profile".into())
+    })?;
+    Ok(StartRequest {
+        command: route.intent.command,
+        session: &started.session,
+        definition: &route.admitted.definition,
+        profile,
+        policy: &route.admitted.policy.policy,
         mode,
-        requested_native: intent.profile.agent_session.clone(),
-        runtime: engines.runtime.runtime_name().to_string(),
+        requested_native: route.intent.profile.agent_session.clone(),
+        runtime: route.engines.runtime.runtime_name().to_string(),
         host,
-        initial_task: interactive.then(|| intent.task.clone()).flatten(),
+        initial_task: interactive.then(|| route.intent.task.clone()).flatten(),
         interactive,
-        channel,
-    }
+        channel: interactive
+            .then(|| started.automation_channel.clone())
+            .flatten(),
+    })
 }
 
 /// The ordinary stdio session: the shared runner owns launch, wait,
 /// cancellation (stop and reap) and the I/O release.
 async fn stdio(
-    engines: &Engines,
-    intent: &SessionLaunch,
-    admitted: &Admitted,
+    route: &Route<'_>,
     started: Started,
     tail: &mut LaunchTail,
-    cancel: &CancellationToken,
     frontend: &mut dyn SessionLaunchFrontend,
 ) -> Result<Ran, CommandError> {
+    let Route {
+        engines,
+        intent,
+        admitted,
+        cancel,
+    } = *route;
     let mut io = frontend.begin_agent_session();
     if tail.has_profile() && started.run_opts.non_interactive {
         tail.observe_native = true;
@@ -170,14 +186,17 @@ async fn stdio(
 /// ACP: the handshake and every turn race cancellation; the task (if any)
 /// is the first turn. Diagnostics reach the frontend on every path.
 async fn acp(
-    engines: &Engines,
-    intent: &SessionLaunch,
-    admitted: &Admitted,
+    route: &Route<'_>,
     started: Started,
     tail: &mut LaunchTail,
-    cancel: &CancellationToken,
     frontend: &mut dyn SessionLaunchFrontend,
 ) -> Result<Ran, CommandError> {
+    let Route {
+        engines,
+        intent,
+        admitted,
+        cancel,
+    } = *route;
     let (runtime_frontend, transport) = crate::engine::acp::AcpTransport::channel();
     let execution = started
         .instance
@@ -224,13 +243,10 @@ async fn acp(
                 level: MessageLevel::Warning,
                 text: format!("{}: cancelled; stopping the agent", intent.label),
             });
-            let runtime = engines.runtime.clone();
-            let stopped = tokio::task::spawn_blocking(move || {
-                stop_and_remove_agent(runtime.as_ref(), &handle)
-            })
-            .await;
-            if let Ok(Err(error)) = stopped {
-                tracing::warn!(%error, "cancel: stopping the ACP agent failed");
+            if let Err(error) =
+                stop_cancelled_agent(engines.runtime.clone(), handle, None, None).await
+            {
+                frontend.write_message(stop_failed_message(intent.label, &error));
             }
             Ran {
                 exit: session.shutdown().await,
@@ -253,29 +269,20 @@ fn report_diagnostics(
 
 /// Interactive native automation: the task is delivered once, guarded,
 /// after readiness, through the execution-private lifecycle channel.
-#[allow(clippy::too_many_arguments)]
 async fn interactive_automation(
-    engines: &Engines,
-    intent: &SessionLaunch,
-    admitted: &Admitted,
+    route: &Route<'_>,
     started: Started,
     mode: crate::data::automation::AutomationMode,
     tail: &mut LaunchTail,
-    cancel: &CancellationToken,
     frontend: &mut dyn SessionLaunchFrontend,
 ) -> Result<Ran, CommandError> {
+    let Route {
+        engines, cancel, ..
+    } = *route;
     let host = frontend.automation_host();
     let run = crate::command::automation::launch::start(start_request(
-        engines,
-        intent,
-        admitted,
-        &started.session,
-        tail,
-        mode,
-        host,
-        true,
-        started.automation_channel.clone(),
-    ))?;
+        route, &started, tail, mode, host, true,
+    )?)?;
     let cancel_timeout = started
         .session
         .effective_config()
@@ -307,18 +314,20 @@ async fn interactive_automation(
 /// provider's one-shot runs. The saved startup deadline replaces the
 /// first-byte grace, and an accepted stop is bounded by the saved
 /// cancellation budget. The caller owns the I/O release.
-#[allow(clippy::too_many_arguments)]
 async fn headless_automation(
-    engines: &Engines,
-    intent: &SessionLaunch,
-    admitted: &Admitted,
+    route: &Route<'_>,
     started: Started,
     mode: crate::data::automation::AutomationMode,
     mut io: Box<dyn crate::engine::agent_runtime::AgentFrontend>,
     tail: &mut LaunchTail,
-    cancel: &CancellationToken,
     frontend: &mut dyn SessionLaunchFrontend,
 ) -> Result<Ran, CommandError> {
+    let Route {
+        engines,
+        intent,
+        admitted,
+        cancel,
+    } = *route;
     let task = intent
         .task
         .clone()
@@ -333,17 +342,7 @@ async fn headless_automation(
     }
     let host = frontend.automation_host();
     let mut run = HeadlessRun::start(
-        start_request(
-            engines,
-            intent,
-            admitted,
-            &started.session,
-            tail,
-            mode,
-            host,
-            false,
-            None,
-        ),
+        start_request(route, &started, tail, mode, host, false)?,
         &task,
     )?;
     run.launching()?;
@@ -421,16 +420,15 @@ async fn headless_automation(
             });
             // Bounded: a hung runtime cannot hold the saved deadline.
             let deadline = tokio::time::Instant::now() + cancel_budget;
-            if let Some(handle) = cancel_handle.take() {
-                let interrupt = tokio::task::spawn_blocking(move || handle.cancel());
-                drop(tokio::time::timeout_at(deadline, interrupt).await);
-            }
-            let runtime = engines.runtime.clone();
-            let stop = tokio::task::spawn_blocking(move || {
-                stop_and_remove_agent(runtime.as_ref(), &handle)
-            });
-            if let Ok(Ok(Err(error))) = tokio::time::timeout_at(deadline, stop).await {
-                tracing::warn!(%error, "cancel: stopping the automation agent failed");
+            if let Err(error) = stop_cancelled_agent(
+                engines.runtime.clone(),
+                handle,
+                cancel_handle.take(),
+                Some(deadline),
+            )
+            .await
+            {
+                frontend.write_message(stop_failed_message(intent.label, &error));
             }
             match tokio::time::timeout_at(deadline, &mut wait_rx).await {
                 Ok(result) => result.unwrap_or_else(|_| dropped()),

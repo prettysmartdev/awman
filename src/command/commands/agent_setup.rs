@@ -190,6 +190,17 @@ pub trait AgentLaunchFrontend:
     }
 }
 
+/// The one warning every cancellation path shows when stopping failed.
+pub(crate) fn stop_failed_message(
+    label: &str,
+    error: &crate::engine::error::EngineError,
+) -> UserMessage {
+    UserMessage {
+        level: crate::data::message::MessageLevel::Warning,
+        text: format!("{label}: stopping the cancelled agent failed: {error}"),
+    }
+}
+
 /// Adapt the command frontend to the engine's shared stdio lifecycle. The
 /// start hook lets commands retain worktrees only after an actual launch.
 pub(crate) struct LaunchSessionFrontend<'a, F: ?Sized, Started> {
@@ -214,6 +225,11 @@ where
             level: crate::data::message::MessageLevel::Warning,
             text: format!("{}: cancelled; stopping the agent", self.label),
         });
+    }
+
+    fn stop_failed(&mut self, error: &crate::engine::error::EngineError) {
+        self.frontend
+            .write_message(stop_failed_message(self.label, error));
     }
 
     fn drain_output(

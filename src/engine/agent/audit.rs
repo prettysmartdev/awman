@@ -86,6 +86,13 @@ impl crate::engine::agent_runtime::session::SessionFrontend for AuditSessionFron
         self.0.audit_started(execution);
     }
 
+    fn stop_failed(&mut self, error: &crate::engine::error::EngineError) {
+        self.0.write_message(crate::data::message::UserMessage {
+            level: crate::data::message::MessageLevel::Warning,
+            text: format!("audit: stopping the cancelled agent failed: {error}"),
+        });
+    }
+
     fn drain_output(
         &mut self,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {

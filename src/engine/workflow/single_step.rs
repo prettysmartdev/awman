@@ -6,6 +6,7 @@
 //! code did before the move; methods it defines are `pub(super)` so the
 //! other halves of the engine can still call them.
 
+use super::factory::succeeded;
 use super::*;
 
 /// Resolved inputs for one launch. Scheduling and frontend notifications stay
@@ -273,7 +274,7 @@ impl WorkflowEngine {
                 .expect("launch_step stored execution");
             let result = exec.wait().await;
             self.agent_factory
-                .execution_finished(exec.handle().clone())
+                .execution_finished(exec.handle().clone(), succeeded(&result))
                 .await;
             result
         };
@@ -444,7 +445,9 @@ impl WorkflowEngine {
         let factory = self.agent_factory.clone();
         tokio::spawn(async move {
             let result = exec.wait().await;
-            factory.execution_finished(exec.handle().clone()).await;
+            factory
+                .execution_finished(exec.handle().clone(), succeeded(&result))
+                .await;
             let _ = wait_tx.send((exec, result));
         });
 

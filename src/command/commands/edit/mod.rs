@@ -2,10 +2,10 @@
 
 use async_trait::async_trait;
 
-use crate::command::commands::agent_setup::AgentLaunchFrontend;
 use crate::command::commands::Command;
 use crate::command::dispatch::{BuildContext, Engines};
 use crate::command::error::CommandError;
+use crate::command::launch::LaunchReportFrontend;
 use crate::data::message::{MessageLevel, UserMessage, UserMessageSink};
 use crate::data::session::Session;
 use crate::engine::agent::AgentRunOptions;
@@ -262,7 +262,7 @@ pub fn conclude(
     }
 }
 
-pub trait EditCommandFrontend: UserMessageSink + AgentLaunchFrontend + Send + Sync {
+pub trait EditCommandFrontend: LaunchReportFrontend + Send + Sync {
     fn show_edit_outcome(&mut self, _outcome: &EditOutcome) {}
 }
 
@@ -387,7 +387,7 @@ impl Command for EditCommand {
 /// and the admitted launch plan decide every mount (WI 0118).
 pub(crate) fn require_repository_mount(
     session: &Session,
-    frontend: &mut dyn AgentLaunchFrontend,
+    frontend: &mut dyn LaunchReportFrontend,
     label: &str,
     what: &str,
 ) -> Result<(), CommandError> {

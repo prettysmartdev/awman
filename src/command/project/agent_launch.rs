@@ -1,4 +1,6 @@
-//! Shared non-workflow project admission. Default retains its existing policy.
+//! Named-project pieces every agent launch shares: the mount access a project
+//! session grants, its leases, ACP paths and owned images. A Default session
+//! keeps its own policy (each helper is a no-op or identity there).
 use crate::{
     command::error::CommandError,
     data::{

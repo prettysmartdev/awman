@@ -19,9 +19,9 @@ use crate::{
         worker::{lease_images::LeaseImageBinding, JobSpec, ProjectJobSpec},
         workspace::WorkspaceAccess,
     },
-    engine::agent::{definition::AgentOrigin, AgentRunOptions},
+    engine::agent::definition::AgentOrigin,
 };
-use std::{collections::BTreeMap, sync::Arc};
+use std::collections::BTreeMap;
 
 fn refused(reason: impl Into<String>) -> CommandError {
     CommandError::Project(crate::command::error::ProjectOpErrorData {
@@ -325,16 +325,12 @@ impl AdmittedProjectJob {
             context_identities: self.contexts.to_map(),
         }
     }
-    pub fn run_options(&self, agent: &AgentName) -> Result<AgentRunOptions, CommandError> {
-        let image = self
-            .snapshot
+    /// The immutable image admitted for `agent`; the job launches exactly it.
+    pub fn image_tag(&self, agent: &AgentName) -> Result<String, CommandError> {
+        self.snapshot
             .image_for(agent.as_str())
-            .ok_or_else(|| refused("agent was not admitted for this project job"))?;
-        Ok(AgentRunOptions {
-            workspace_plan: Some(Arc::new(self.snapshot.plan().clone())),
-            image_tag_override: Some(image.identity.clone()),
-            ..Default::default()
-        })
+            .map(|image| image.identity.clone())
+            .ok_or_else(|| refused("agent was not admitted for this project job"))
     }
 }
 
@@ -466,7 +462,7 @@ pub fn admit(
             })
             .collect(),
     )?;
-    let leases = crate::command::commands::chat::project_launch::leases(
+    let leases = crate::command::project::agent_launch::leases(
         &session,
         Some(&plan),
         engines.runtime.as_ref(),
@@ -616,7 +612,7 @@ pub fn resume(
     {
         return Err(refused("project job fields differ from target admission"));
     }
-    let leases = crate::command::commands::chat::project_launch::leases(
+    let leases = crate::command::project::agent_launch::leases(
         &session,
         Some(snapshot.plan()),
         engines.runtime.as_ref(),

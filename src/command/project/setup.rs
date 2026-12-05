@@ -509,7 +509,7 @@ impl ProjectSetupCommand {
             }
         };
         let _leases = match &audit {
-            Some(scope) => crate::command::commands::chat::project_launch::leases(
+            Some(scope) => crate::command::project::agent_launch::leases(
                 engine.session(),
                 Some(&scope.plan),
                 self.engines.runtime.as_ref(),

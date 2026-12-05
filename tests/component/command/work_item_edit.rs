@@ -131,6 +131,7 @@ impl AgentLaunchFrontend for Front {
         self.log.0.lock().unwrap().push(Event::StatusConnected);
     }
 }
+impl awman::command::launch::LaunchReportFrontend for Front {}
 impl EditCommandFrontend for Front {}
 impl NewSpecFrontend for Front {
     fn ask_spec_title(&mut self) -> Result<String, CommandError> {

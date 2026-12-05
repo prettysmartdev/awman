@@ -470,7 +470,7 @@ impl Command for ReadyCommand {
         } else {
             None
         };
-        let _audit_leases = crate::command::commands::chat::project_launch::leases(
+        let _audit_leases = crate::command::project::agent_launch::leases(
             &session,
             audit_scope.as_ref().map(|scope| scope.plan.as_ref()),
             runtime.as_ref(),

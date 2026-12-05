@@ -192,6 +192,32 @@ fn selection_error(
 
 /// Select only through the workflow prerequisite frontend. This function is
 /// shared by static and dynamic commands and never performs I/O or allocation.
+/// The refusal of an ambiguous work item when nobody can choose (headless,
+/// check-only or a frontend that cannot ask): it names every verified
+/// candidate's exact reference. Shown, then returned.
+pub fn refuse_ambiguous_work_item(
+    discovery: WorkItemDiscovery,
+    project: &str,
+    sink: &mut dyn crate::data::message::UserMessageSink,
+) -> crate::command::error::CommandError {
+    let WorkItemDiscovery::Ambiguous {
+        reference,
+        candidates,
+        unavailable,
+    } = discovery
+    else {
+        return crate::command::error::CommandError::Other(
+            "the work item reference is not ambiguous".into(),
+        );
+    };
+    let error = selection_error(&reference, project, &candidates, unavailable);
+    sink.write_message(UserMessage {
+        level: MessageLevel::Error,
+        text: error.to_string(),
+    });
+    error.into()
+}
+
 pub fn review_discovered_work_item(
     discovery: WorkItemDiscovery,
     project: &str,
@@ -223,13 +249,16 @@ pub fn review_discovered_work_item(
                 }
                 body.push_str("\nOnly verified candidates are listed below.");
             }
-            let error = selection_error(&reference, project, &candidates, unavailable);
             if check_only || !frontend.can_ask_prerequisites() {
-                frontend.write_message(UserMessage {
-                    level: MessageLevel::Error,
-                    text: error.to_string(),
-                });
-                return Err(error.into());
+                return Err(refuse_ambiguous_work_item(
+                    WorkItemDiscovery::Ambiguous {
+                        reference,
+                        candidates,
+                        unavailable,
+                    },
+                    project,
+                    frontend,
+                ));
             }
             let count = candidates.len();
             let labels = rows

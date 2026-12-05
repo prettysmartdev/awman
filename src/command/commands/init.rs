@@ -302,7 +302,7 @@ impl InitCommand {
         } else {
             None
         };
-        let _leases = crate::command::commands::chat::project_launch::leases(
+        let _leases = crate::command::project::agent_launch::leases(
             engine.session(),
             scope.as_ref().map(|s| s.plan.as_ref()),
             self.engines.runtime.as_ref(),

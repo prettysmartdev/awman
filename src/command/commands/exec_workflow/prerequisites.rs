@@ -56,7 +56,14 @@ impl ExecWorkflowCommand {
             ..
         } = &discovery
         {
-            let plan = plan.expect("ambiguous input has a collected workflow scope");
+            // The run's complete scope is the choice's summary; callers collect
+            // it before reviewing an ambiguous item.
+            let plan = plan.ok_or_else(|| {
+                CommandError::Other(
+                    "an ambiguous work item needs the workflow's scope before it can be chosen"
+                        .into(),
+                )
+            })?;
             let flow = self.prerequisite_flow(plan.needs.origin);
             let can_ask = !self.flags.prerequisites.check_only
                 && !self.flags.non_interactive

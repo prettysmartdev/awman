@@ -74,14 +74,11 @@ impl Command for ExecWorkflowCommand {
                 crate::command::work_item::WorkItemDiscovery::Ambiguous { .. }
             )
         {
-            return crate::command::work_item::review_discovered_work_item(
+            return Err(crate::command::work_item::refuse_ambiguous_work_item(
                 discovery,
                 &resolver.project_name(),
-                true,
-                self.session.project().is_some(),
                 &mut *frontend,
-            )
-            .map(|_| unreachable!("ambiguous input cannot resolve unattended"));
+            ));
         }
 
         // Dynamic mode: a leader agent designs the workflow, then it executes.
@@ -509,7 +506,7 @@ impl Command for ExecWorkflowCommand {
             &launch_agents,
         )
         .and_then(|plan| {
-            let leases = crate::command::commands::chat::project_launch::leases(
+            let leases = crate::command::project::agent_launch::leases(
                 &self.session,
                 plan.as_deref(),
                 self.engines.runtime.as_ref(),

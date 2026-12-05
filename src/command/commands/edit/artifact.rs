@@ -12,6 +12,7 @@
 //! its options built, with their trust check) before the agent starts, so
 //! editing that same definition cannot change the running session.
 
+use crate::command::launch::LaunchReportFrontend;
 use std::path::PathBuf;
 
 use super::*;
@@ -44,7 +45,7 @@ pub(crate) async fn run(
     kind: ArtifactKind,
     flags: EditArtifactFlags,
     prepared: Option<PreparedAuthoring>,
-    frontend: &mut dyn AgentLaunchFrontend,
+    frontend: &mut dyn LaunchReportFrontend,
 ) -> Result<EditOutcome, CommandError> {
     let edit_kind = edit_kind(kind);
     let creation_label = format!("new {}", edit_kind.as_str());
@@ -516,7 +517,7 @@ fn check(target: &ArtifactTarget) -> Result<SaveSummary, SaveFailure> {
 /// The agent never ran: remove the unused draft and return `error`.
 fn discard(
     stage: Option<EditStage>,
-    frontend: &mut dyn AgentLaunchFrontend,
+    frontend: &mut dyn LaunchReportFrontend,
     label: &str,
     error: CommandError,
 ) -> CommandError {
@@ -544,14 +545,14 @@ fn bullet_list(items: &[String]) -> String {
     items.iter().map(|i| format!("\n  - {i}")).collect()
 }
 
-fn error(frontend: &mut dyn AgentLaunchFrontend, label: &str, text: &str) {
+fn error(frontend: &mut dyn LaunchReportFrontend, label: &str, text: &str) {
     frontend.write_message(UserMessage {
         level: MessageLevel::Error,
         text: format!("{label}: {text}"),
     });
 }
 
-fn warn(frontend: &mut dyn AgentLaunchFrontend, label: &str, text: &str) {
+fn warn(frontend: &mut dyn LaunchReportFrontend, label: &str, text: &str) {
     frontend.write_message(UserMessage {
         level: MessageLevel::Warning,
         text: format!("{label}: {text}"),

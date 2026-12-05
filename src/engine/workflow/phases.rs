@@ -6,6 +6,7 @@
 //! code did before the move; methods it defines are `pub(super)` so the
 //! other halves of the engine can still call them.
 
+use super::factory::succeeded;
 use super::*;
 
 impl WorkflowEngine {
@@ -1016,7 +1017,9 @@ impl WorkflowEngine {
         let factory = self.agent_factory.clone();
         tokio::spawn(async move {
             let result = exec.wait().await;
-            factory.execution_finished(exec.handle().clone()).await;
+            factory
+                .execution_finished(exec.handle().clone(), succeeded(&result))
+                .await;
             let _ = wait_tx.send(result);
         });
 

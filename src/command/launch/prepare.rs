@@ -9,14 +9,14 @@ use std::path::PathBuf;
 use super::admit::{guest_paths, Admitted};
 use super::tail::LaunchTail;
 use super::{SessionLaunch, SessionLaunchFrontend};
-use crate::command::commands::chat::project_launch;
 use crate::command::commands::launch_policy::{settings_profile, LaunchModeDecision, LaunchPolicy};
 use crate::command::commands::session_worktree::{
-    prepare_project_session_worktrees, report_kept_session_worktree, resolve_session_worktree,
+    prepare_project_session_worktrees, resolve_session_worktree,
 };
 use crate::command::commands::workspace_access;
 use crate::command::dispatch::Engines;
 use crate::command::error::CommandError;
+use crate::command::project::agent_launch;
 use crate::data::message::{MessageLevel, UserMessage};
 use crate::data::session::{AgentName, Session};
 use crate::engine::agent::AgentRunOptions;
@@ -55,6 +55,8 @@ pub(crate) async fn prepare(
                     .into(),
             });
         }
+        // The command's own outputs directory exists (and is listed by the
+        // API) whether or not this runtime can mount it.
         crate::data::fs::command_outputs::prepare_output_dir(dir, true).map_err(|e| {
             CommandError::Other(format!(
                 "failed to prepare the outputs directory {}: {e}",
@@ -82,7 +84,6 @@ pub(crate) async fn prepare(
             let worktree =
                 resolve_session_worktree(target, invoker, engines.git_engine.clone(), frontend)
                     .await?;
-            report_kept_session_worktree(&worktree, frontend);
             frontend.report_session_worktree(&worktree.path, worktree.branch.as_deref());
             tail.keep_worktree(worktree);
         }
@@ -135,8 +136,8 @@ pub(crate) async fn prepare(
         }
         plan
     };
-    tail.hold_leases(project_launch::leases(&session, plan.as_deref(), runtime)?);
-    let acp = project_launch::acp_paths(plan.as_ref(), agent)?;
+    tail.hold_leases(agent_launch::leases(&session, plan.as_deref(), runtime)?);
+    let acp = agent_launch::acp_paths(plan.as_ref(), agent)?;
     LaunchPolicy::for_session(&session).warn_config(frontend);
 
     // Settings profile.
@@ -161,16 +162,42 @@ pub(crate) async fn prepare(
         .await?,
     );
 
-    // Image, then credentials.
-    ensure_image(engines, &image_session, agent, frontend).await?;
+    // Image, then credentials. A queued project job launches the immutable
+    // image it was admitted with, which was prepared before admission.
+    if intent.admitted_project.is_none() {
+        ensure_image(engines, &image_session, agent, frontend).await?;
+    }
     frontend.write_message(UserMessage {
         level: MessageLevel::Info,
         text: "Resolving agent credentials…".into(),
     });
-    let credentials =
-        admitted
-            .launch_engine
-            .resolve_launch_credentials(&engines.auth_engine, &session, agent)?;
+    let credentials = {
+        let (engines, launch_engine, session, plan, agent) = (
+            engines.clone(),
+            admitted.launch_engine.clone(),
+            session.clone(),
+            plan.clone(),
+            agent.clone(),
+        );
+        tokio::task::spawn_blocking(move || {
+            super::credentials::launch_credentials(
+                &engines,
+                &launch_engine,
+                &session,
+                plan.as_deref(),
+                &agent,
+            )
+        })
+        .await
+        .map_err(|e| CommandError::Other(format!("resolving credentials failed: {e}")))??
+    };
+    if let Some(warning) = credentials.warning {
+        frontend.write_message(UserMessage {
+            level: MessageLevel::Warning,
+            text: warning,
+        });
+    }
+    let credentials = credentials.credentials;
 
     // Context, outputs and the read-only section, in that order.
     let access = admitted.workspace_access;
@@ -295,8 +322,8 @@ pub(crate) async fn prepare(
     };
     run_opts.automation_channel = automation_channel.clone();
     if let Some(job) = &intent.admitted_project {
-        job.recheck_launch(engines, agent)?;
-        run_opts.image_tag_override = job.run_options(agent)?.image_tag_override;
+        // Re-checked once more right before the build (start stage).
+        run_opts.image_tag_override = Some(job.image_tag(agent)?);
     }
 
     Ok(Prepared {
@@ -332,7 +359,7 @@ pub(crate) async fn ensure_image(
         text: "Checking agent availability…".into(),
     });
     let engine = engines.agent_engine.as_ref();
-    if project_launch::ensure_owned_images(engine, image_session, agent, frontend).await? {
+    if agent_launch::ensure_owned_images(engine, image_session, agent, frontend).await? {
         return Ok(());
     }
     let mut adapter = crate::command::commands::agent_setup::AgentFrontendAdapter::new(frontend);

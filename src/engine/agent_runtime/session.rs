@@ -11,6 +11,8 @@ use crate::engine::error::EngineError;
 pub trait SessionFrontend: Send {
     fn started(&mut self, execution: &AgentExecution);
     fn cancelled(&mut self) {}
+    /// Stopping a cancelled agent failed; the user is told, not only the log.
+    fn stop_failed(&mut self, error: &EngineError);
     fn drain_output(&mut self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>>;
     fn finished(&mut self, exit_code: i32);
 }
@@ -50,16 +52,13 @@ pub async fn run(
         exit = &mut wait => (exit, false),
         _ = cancel => {
             frontend.cancelled();
-            let stop = tokio::task::spawn_blocking(move || {
-                if let Some(cancel) = cancel_handle {
-                    let _ = cancel.cancel();
-                }
-                stop_and_remove_agent(runtime.as_ref(), &handle)
-            });
             // Keep polling wait while the blocking runtime stop runs.
-            let (exit, stopped) = tokio::join!(&mut wait, stop);
-            if let Ok(Err(error)) = stopped {
-                tracing::warn!(%error, "cancel: stopping the agent failed");
+            let (exit, stopped) = tokio::join!(
+                &mut wait,
+                stop_cancelled_agent(runtime, handle, cancel_handle, None)
+            );
+            if let Err(error) = stopped {
+                frontend.stop_failed(&error);
             }
             (exit, true)
         }
@@ -73,6 +72,38 @@ pub async fn run(
     };
     frontend.finished(exit_code);
     Ok(SessionOutcome { exit, cancelled })
+}
+
+/// Stop an agent being cancelled: its graceful interrupt, then stop and
+/// remove its runtime resource. Runs off the async executor, so a hung
+/// runtime CLI never blocks it. With a `deadline` (automation's saved
+/// cancellation budget) it stops waiting there. Every cancellation path uses
+/// this one sequence; the caller shows a returned error to the user.
+pub async fn stop_cancelled_agent(
+    runtime: Arc<dyn AgentRuntimeEngine>,
+    handle: super::AgentHandle,
+    interrupt: Option<super::execution::CancelHandle>,
+    deadline: Option<tokio::time::Instant>,
+) -> Result<(), EngineError> {
+    let stop = tokio::task::spawn_blocking(move || {
+        if let Some(interrupt) = interrupt {
+            // A failed interrupt is followed by the hard stop below.
+            let _ = interrupt.cancel();
+        }
+        stop_and_remove_agent(runtime.as_ref(), &handle).map(drop)
+    });
+    let joined = match deadline {
+        Some(deadline) => match tokio::time::timeout_at(deadline, stop).await {
+            Ok(joined) => joined,
+            Err(_) => {
+                return Err(EngineError::Other(
+                    "stopping the agent did not finish before the cancellation deadline".into(),
+                ))
+            }
+        },
+        None => stop.await,
+    };
+    joined.map_err(|e| EngineError::Other(format!("the stop task failed: {e}")))?
 }
 
 /// Some runtimes remove on stop or do not support explicit removal. A failed

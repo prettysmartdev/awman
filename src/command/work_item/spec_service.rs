@@ -15,7 +15,6 @@ use super::edit::{prepare_draft_edit, wait_with_draft_sync};
 use super::{
     ResolvedWorkItem, WorkItemCreationTarget, WorkItemError, WorkItemOrigin, WorkItemResolver,
 };
-use crate::command::commands::agent_setup::AgentLaunchFrontend;
 use crate::command::commands::launch_policy::agent_session::{
     build_instance, run_agent_session, AgentSessionError, AgentSessionRequest,
 };
@@ -23,8 +22,9 @@ use crate::command::commands::launch_policy::LaunchPolicy;
 use crate::command::commands::prompt_templates::render_new_spec_prompt;
 use crate::command::dispatch::Engines;
 use crate::command::error::CommandError;
+use crate::command::launch::LaunchReportFrontend;
 use crate::data::issue::Issue;
-use crate::data::message::{MessageLevel, UserMessage, UserMessageSink};
+use crate::data::message::{MessageLevel, UserMessage};
 use crate::data::prompt::Prompt;
 use crate::data::session::{AgentName, Session};
 use crate::engine::agent::AgentRunOptions;
@@ -63,8 +63,8 @@ impl WorkItemKind {
     }
 }
 
-/// Questions used only by spec creation. Editing needs `AgentLaunchFrontend`.
-pub trait NewSpecFrontend: UserMessageSink + AgentLaunchFrontend + Send + Sync {
+/// Questions used only by spec creation. Editing needs `LaunchReportFrontend`.
+pub trait NewSpecFrontend: LaunchReportFrontend + Send + Sync {
     /// Prompt the user for the title of the new spec. Returns the title text.
     /// A frontend without an input surface must refuse to invent an answer.
     fn ask_spec_title(&mut self) -> Result<String, CommandError> {
@@ -126,7 +126,7 @@ pub async fn resolve_spec_edit_target(
     session: &Session,
     reference: &str,
     label: &str,
-    frontend: &mut dyn AgentLaunchFrontend,
+    frontend: &mut dyn LaunchReportFrontend,
 ) -> Result<SpecEditTarget, CommandError> {
     let resolver = WorkItemResolver::new(session.clone(), Arc::clone(&engines.git_engine));
     let item = resolver
@@ -540,7 +540,7 @@ pub async fn run_remote_spec_edit(
     session: &Session,
     edit: RemoteSpecEdit<'_>,
     cancel: &CancellationToken,
-    frontend: &mut dyn AgentLaunchFrontend,
+    frontend: &mut dyn LaunchReportFrontend,
 ) -> Result<RemoteSpecEditEnd, CommandError> {
     run_remote_spec_edit_with_overlays(engines, session, edit, Vec::new(), cancel, frontend).await
 }
@@ -554,7 +554,7 @@ pub async fn run_remote_spec_edit_with_overlays(
     edit: RemoteSpecEdit<'_>,
     overlays: Vec<crate::data::config::overlays::TypedOverlay>,
     cancel: &CancellationToken,
-    frontend: &mut dyn AgentLaunchFrontend,
+    frontend: &mut dyn LaunchReportFrontend,
 ) -> Result<RemoteSpecEditEnd, CommandError> {
     let RemoteSpecEdit {
         agent,
@@ -603,7 +603,7 @@ pub async fn run_remote_spec_edit_with_overlays(
     // the seed (a copy of the issue body), so a failure deletes it rather
     // than leaving private issue text in the context directory.
     let discard_draft = |draft: crate::data::fs::work_item_draft::WorkItemDraft,
-                         frontend: &mut dyn AgentLaunchFrontend,
+                         frontend: &mut dyn LaunchReportFrontend,
                          error: CommandError| {
         if let Err(e) = draft.remove() {
             frontend.write_message(UserMessage {
@@ -616,10 +616,6 @@ pub async fn run_remote_spec_edit_with_overlays(
         }
         error
     };
-    let facts =
-        crate::data::launch_metadata::LaunchFacts::agent(agent.clone(), run_opts.model.clone())
-            .on_runtime(engines.runtime.runtime_kind())
-            .via(run_opts.launch_mode);
     let instance = {
         // A named project's admitted plan declares the context access.
         let policy = LaunchPolicy::for_session(session).with_git(&engines.git_engine);
@@ -671,12 +667,7 @@ pub async fn run_remote_spec_edit_with_overlays(
             CommandError::Aborted,
         ));
     }
-    // Facts describe the instance that was built.
-    frontend.report_launch(facts);
-    frontend.write_message(UserMessage {
-        level: MessageLevel::Info,
-        text: "Launching agent container…".into(),
-    });
+    frontend.write_message(crate::command::launch::launching_message(engines));
     let cf = frontend.begin_agent_session();
     let mut execution = match instance.run_with_frontend(cf) {
         Ok(e) => e,
@@ -742,7 +733,7 @@ async fn run_remote_edit(
 }
 
 fn report(
-    frontend: &mut dyn AgentLaunchFrontend,
+    frontend: &mut dyn LaunchReportFrontend,
     label: &str,
     error: WorkItemError,
 ) -> CommandError {
@@ -754,7 +745,7 @@ fn report(
 }
 
 fn report_command(
-    frontend: &mut dyn AgentLaunchFrontend,
+    frontend: &mut dyn LaunchReportFrontend,
     label: &str,
     error: CommandError,
 ) -> CommandError {
@@ -766,7 +757,7 @@ fn report_command(
 }
 
 fn report_data(
-    frontend: &mut dyn AgentLaunchFrontend,
+    frontend: &mut dyn LaunchReportFrontend,
     label: &str,
     what: &str,
     error: crate::data::error::DataError,

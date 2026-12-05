@@ -3,9 +3,9 @@
 use tokio_util::sync::CancellationToken;
 
 use super::LaunchPolicy;
-use crate::command::commands::agent_setup::AgentLaunchFrontend;
 use crate::command::dispatch::Engines;
 use crate::command::error::CommandError;
+use crate::command::launch::LaunchReportFrontend;
 use crate::data::message::{MessageLevel, UserMessage};
 use crate::data::session::{AgentName, Session};
 use crate::engine::agent::AgentRunOptions;
@@ -33,7 +33,7 @@ pub fn build_instance(
     engines: &Engines,
     session: &Session,
     request: &AgentSessionRequest<'_>,
-    frontend: &mut dyn AgentLaunchFrontend,
+    frontend: &mut dyn LaunchReportFrontend,
 ) -> Result<Box<dyn AgentInstance>, CommandError> {
     let AgentSessionRequest {
         label,
@@ -61,10 +61,33 @@ pub fn build_instance(
             return Err(CommandError::from(e));
         }
     };
-    for note in LaunchPolicy::launch_notices(agent, run_opts) {
-        frontend.write_message(note);
-    }
-    engines.runtime.build(options).map_err(|e| {
+    // The build step every launch shares: notices, the read-only report, the
+    // build, then the facts of what was built.
+    crate::command::launch::build_agent(
+        engines,
+        crate::command::launch::BuildRequest {
+            agent,
+            run_opts,
+            resolved: options,
+            policy: None,
+            access: run_opts
+                .workspace_plan
+                .as_ref()
+                .map_or(crate::data::workspace::WorkspaceAccess::ReadWrite, |plan| {
+                    plan.access()
+                }),
+            step: None,
+            facts: crate::data::launch_metadata::LaunchFacts::agent(
+                (*agent).clone(),
+                run_opts.model.clone(),
+            )
+            .on_runtime(engines.runtime.runtime_kind())
+            .via(run_opts.launch_mode),
+            squad: None,
+        },
+        frontend,
+    )
+    .map_err(|e| {
         frontend.write_message(UserMessage {
             level: MessageLevel::Error,
             text: format!("{label}: failed to build container instance: {e}"),
@@ -77,7 +100,7 @@ pub fn resolve_agent(
     session: &Session,
     flag: &Option<String>,
     label: &str,
-    frontend: &mut dyn AgentLaunchFrontend,
+    frontend: &mut dyn LaunchReportFrontend,
 ) -> Result<AgentName, CommandError> {
     LaunchPolicy::for_session(session)
         .resolve_agent(flag)
@@ -94,18 +117,30 @@ pub fn resolve_credentials(
     session: &Session,
     agent: &AgentName,
     label: &str,
-    frontend: &mut dyn AgentLaunchFrontend,
+    frontend: &mut dyn LaunchReportFrontend,
 ) -> Result<AgentCredentials, CommandError> {
-    engines
-        .agent_engine
-        .resolve_launch_credentials(&engines.auth_engine, session, agent)
-        .map_err(|e| {
-            frontend.write_message(UserMessage {
-                level: MessageLevel::Error,
-                text: format!("{label}: failed to resolve agent auth: {e}"),
-            });
-            CommandError::from(e)
-        })
+    // The credentials step every launch shares (refreshed near expiry).
+    let resolved = crate::command::launch::credentials::launch_credentials(
+        engines,
+        &engines.agent_engine,
+        session,
+        None,
+        agent,
+    )
+    .map_err(|e| {
+        frontend.write_message(UserMessage {
+            level: MessageLevel::Error,
+            text: format!("{label}: failed to resolve agent auth: {e}"),
+        });
+        CommandError::from(e)
+    })?;
+    if let Some(warning) = resolved.warning {
+        frontend.write_message(UserMessage {
+            level: MessageLevel::Warning,
+            text: format!("{label}: {warning}"),
+        });
+    }
+    Ok(resolved.credentials)
 }
 
 /// Launch an agent, own its selected I/O until waiting and draining complete,
@@ -117,10 +152,10 @@ pub async fn run_agent_session(
     session: &Session,
     request: AgentSessionRequest<'_>,
     cancel: &CancellationToken,
-    frontend: &mut dyn AgentLaunchFrontend,
+    frontend: &mut dyn LaunchReportFrontend,
 ) -> Result<AgentExitInfo, AgentSessionError> {
     let label = request.label;
-    let launch_failed = |frontend: &mut dyn AgentLaunchFrontend, error: CommandError| {
+    let launch_failed = |frontend: &mut dyn LaunchReportFrontend, error: CommandError| {
         if !matches!(error, CommandError::Aborted) {
             frontend.write_message(UserMessage {
                 level: MessageLevel::Error,
@@ -145,19 +180,7 @@ pub async fn run_agent_session(
     if cancel.is_cancelled() {
         return Err(AgentSessionError::Launch(CommandError::Aborted));
     }
-    // Facts describe the instance that was built.
-    frontend.report_launch(
-        crate::data::launch_metadata::LaunchFacts::agent(
-            request.agent.clone(),
-            request.run_opts.model.clone(),
-        )
-        .on_runtime(engines.runtime.runtime_kind())
-        .via(request.run_opts.launch_mode),
-    );
-    frontend.write_message(UserMessage {
-        level: MessageLevel::Info,
-        text: "Launching agent container…".into(),
-    });
+    frontend.write_message(crate::command::launch::launching_message(engines));
     let io = frontend.begin_agent_session();
     let outcome = crate::engine::agent_runtime::session::run(
         instance,

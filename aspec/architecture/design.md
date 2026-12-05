@@ -345,101 +345,102 @@ A command owns its frontend for its whole lifetime. Commands that hand the same 
 
 ### Agent launch pipeline (WI 0165)
 
-Every agent container awman starts goes through one Layer 2 module,
-`command::launch`. That includes chat, prompt execution, workflow steps
-(static, generated, parallel, failure and merge-fix), dynamic leaders and
-repairs, authoring helpers (`new`/`edit`/spec), readiness and setup audits,
-squad leaders, and queued or remote jobs. No other command-layer code calls
-`AgentEngine::resolve_agent_options`, `AgentRuntimeEngine::build` or
-`agent_runtime::session::run`. A caller describes *what* it wants as a
-`LaunchIntent`. The pipeline owns *how*, and runs the same ordered stages for
-every caller:
+Every agent launch is assembled from the same Layer 2 steps in
+`command::launch`, in the same order, whoever the caller is:
 
-1. **Admit** (`LaunchIntent -> Admitted`). This stage has no side effects; the
-   only exceptions are the trust and mount-scope questions it may ask the
-   person. It:
-   - resolves the agent and its definition, then runs trust review;
-   - resolves the launch transport (stdio, ACP or native automation) and the
-     agent policy;
-   - computes workspace access and applies the mount scope;
-   - parses overlays;
-   - runs the single runtime-support check, `admission::check`, which returns
-     every capability refusal: project workspace, linked-worktree Git
-     directory, read-only, `--allow-docker`, kit runtimes, profiles, ACP and
-     strict-mode authorization.
+- **Policy** (`LaunchPolicy::resolve_agent_policy`): the native start mode,
+  effective yolo/auto, strict-mode authorization, modes the agent cannot
+  deliver, mount access and transport. It has no side effects and is the only
+  place those are decided.
+- **Credentials** (`launch::credentials::launch_credentials`): resolve the
+  agent's credentials; a file-delivered credential near expiry is refreshed
+  on the host first (bounded, advisory) and resolved again.
+- **Build** (`launch::build_agent`): from resolved options to a built
+  instance, with the same launch notices, read-only and native-mode reports
+  and squad identity stamp, and the launch facts only after the build (facts
+  describe what was built, never only what was requested). The frontend side
+  is one trait, `LaunchReportFrontend`.
+- **Run and stop** (`agent_runtime::session::run` for stdio,
+  `session::stop_cancelled_agent` for every cancellation): a cancelled agent
+  is interrupted, stopped and removed off the executor, and a failed stop is
+  shown to the user.
 
-   Any refusal at this stage happens before a worktree, lease, profile,
-   image, credential or container exists. Callers that launch several agents
-   (workflows, squad) admit every agent up front, during preflight.
-2. **Prepare** (`Admitted -> Prepared`). Side effects happen in this fixed
-   order, each owned by a guard that undoes it if a later stage fails:
-   1. workspace (worktree, project checkouts, launch plan and leases);
-   2. settings profile;
-   3. image readiness (one `ensure_image` for owned, leased and standard
-      images);
-   4. credentials (`resolve_launch_credentials`, including refresh near
-      expiry);
-   5. context overlays and system prompt;
-   6. the complete `AgentRunOptions`.
-3. **Start** (`Prepared -> Started`). Checks for cancellation, resolves the
-   paradigm options, builds the instance on the runtime the intent was
-   admitted against, then reports `LaunchFacts`. Facts describe what was
-   actually built, never what was only requested.
-4. **Run** (`Started -> Ran`). Starts the transport through the frontend's
-   `begin_agent_session`/`finish_agent_session` pair. Stdio, ACP, interactive
-   automation and headless automation all use the same session guard.
-   `finish` is called on every path, including launch errors. Agent
-   diagnostics, including ACP stderr, go to the frontend's message sink and
-   never to host stderr. Callers whose engine owns waiting (the workflow
-   engine) take the started execution instead, plus a `LaunchTail` they must
-   finish.
+`chat` and `exec prompt` (including queued project jobs) run the whole
+pipeline as one module. A caller describes *what* it wants as a
+`SessionLaunch`; the pipeline owns *how*:
+
+1. **Admit** (`SessionLaunch -> Admitted`). No side effects; the only
+   exceptions are the trust and mount-scope questions it may ask. It resolves
+   the agent and its definition after trust review, the transport and the
+   policy, workspace access and the mount scope, overlays and context scopes,
+   and a named project's launch plan, and refuses what the runtime cannot
+   host. Every refusal happens before a worktree, lease, profile, image,
+   credential or container exists.
+2. **Prepare** (`Admitted -> Prepared`). Side effects in this fixed order,
+   each owned by the tail or a guard that undoes it if a later stage fails:
+   outputs, workspace (worktree, project checkouts, launch plan and leases),
+   settings profile, image readiness (`ensure_image`; a queued job launches
+   the immutable image it was admitted with), credentials, context overlays
+   and system prompt, then the complete `AgentRunOptions`.
+3. **Start** (`Prepared -> Started`). Resolves the paradigm options,
+   re-checks a queued job against them, checks for cancellation, then builds.
+4. **Run** (`Started -> Ran`). Stdio and both automation routes take the
+   agent's terminal I/O through `begin_agent_session` and release it through
+   `finish_agent_session` after the output drained, on every path including
+   launch errors. ACP takes no terminal: its updates, permission requests and
+   diagnostics (including ACP stderr) go through the frontend's `AcpFrontend`
+   and never to host stderr.
 5. **Finish** (`LaunchTail`). Settles prelaunch worktrees, confirms the
-   native session, records the profile turn state (one rule for every caller)
-   and leaves the profile. The first error always wins. Later cleanup
-   failures are reported as warnings and attached to that error; they never
-   replace it.
+   native session, records the profile turn state by the one rule
+   (`launch::turn_state`, which workflow steps use too) and leaves the
+   profile. The first error always wins; later cleanup failures become
+   warnings attached to it.
 
-A `LaunchIntent` carries only what genuinely differs between callers:
+Callers that launch several agents admit all of them before any side effect
+and then assemble each launch's run options themselves, because what they
+mount genuinely differs:
 
-- the label;
-- the agent selection;
-- interaction (interactive, headless or automation);
-- the prompt and how it is delivered;
-- the requested modes, together with the authority that grants them;
-- overlays, workspace access, workspace target, settings profile and native
-  session;
-- outputs, grants and secrets;
-- an optional repository view (a workflow `repos` narrowing) and an image tag
-  override.
+- **Workflows** (`command::commands::workflow_admission`). A static workflow
+  is admitted once: runtime, mount access, transport, settings profiles, and
+  every step and `on_failure` agent through the policy step, by one agent
+  precedence (`Workflow::step_agent`: step, workflow, then the invocation's
+  configured agent). A dynamic run admits its leader and every agent offered
+  to it before the leader runs, then admits the generated workflow inside the
+  leader's repair loop, so the leader gets every refusal back to correct; a
+  resumed workflow is admitted the same way. The step factory resolves the
+  same policy again for its run options (where it can no longer refuse),
+  then uses the shared credentials and build steps.
+- **Authoring helpers** (`new`, `edit`, spec drafts) resolve their own
+  prompt and overlays, then use the shared credentials, image, build and run
+  steps.
+- **Engine-owned launches.** Readiness/setup audits run inside the init and
+  ready engines (Layer 1), which own those phases; they share
+  `session::run` and the stop step, resolve credentials from the invocation's
+  own environment, and use the definition's `auto` flags so the agent can edit
+  its Dockerfile. The squad leader is launched by the squad engine's
+  launcher with the shared credentials step.
 
 Strict-mode agents (OpenCode 2, Cursor) need an explicit `--yolo`; an implied
-yolo (API/worker defaults, `--dynamic`, squad) never authorizes them. Such a
-launch is refused at admission, before any side effect: a dynamic run with a
-strict leader is refused before its worktree exists.
-
-Workflow steps cannot run over ACP: the workflow engine owns each step's
-execution, which ACP's driver would need to own. When `agents.launchMode` is
-`acp`, a workflow with a step whose agent supports ACP is refused before any
-container starts; a step whose agent lacks ACP follows `agents.acpFallback`.
-A dynamic run applies the same rule to its offered agents and leader before
-the leader runs. `--automation` with an ACP launch is refused at admission.
-
-Every agent launch builds through one step, `command::launch::build_agent`:
-prompted sessions, workflow steps (with retries and `on_failure` agents) and
-the dynamic leader. Callers assemble their own run options, because what they
-mount differs; between resolved options and a built instance they share the
-same notices, read-only and native-mode reports, squad identity stamp, build
-and, only after the build, the launch facts. The frontend side is one trait,
-`LaunchReportFrontend`, that both `SessionLaunchFrontend` and
-`ExecWorkflowCommandFrontend` extend. A Default worktree run mounts the
-repository's common Git directory into every step (restricted by the step's
-access) and read-only into the dynamic leader.
+yolo (API/worker defaults, `--dynamic`, squad) never authorizes them. The
+policy step refuses such a launch at admission: for a workflow, before its
+worktree exists.
 
 A permission mode the agent has no flags for is never silently dropped: an
 explicit `--yolo`/`--auto` is refused at admission (and an explicit `--yolo`
-again in the engine, for paths without a policy step); a defaulted one
-launches without it and the launch notices warn. Strict agents keep refusing
-defaults too.
+again in the engine, for launches without a policy step). A defaulted one is
+not in effect: no flag is passed, ACP permissions are not auto-approved, and
+the user is warned.
+
+Workflow steps cannot run over ACP: the workflow engine owns each step's
+execution, which ACP's driver would need to own. When `agents.launchMode` is
+`acp`, workflow admission refuses a workflow with an agent that supports ACP
+before any container starts; an agent that lacks ACP follows
+`agents.acpFallback`. `--automation` with an ACP launch is refused at
+admission.
+
+A Default worktree run mounts the repository's common Git directory into
+every step (restricted by the step's access) and read-only into the dynamic
+leader.
 
 Agent settings, credentials and skills are mounted under the image's
 effective `HOME`, decided from the image alone on every runtime: a declared
@@ -447,11 +448,10 @@ absolute `HOME`, else `/root` for a root user. A non-root user without a
 declared `HOME` is refused (builtin may still read it from the image's
 `/etc/passwd`); awman never guesses it from a Dockerfile.
 
-A settings profile serves one container at a time. Workflow validation
+A settings profile serves one container at a time. Workflow admission
 (`Workflow::validate_concurrent_profiles`) refuses steps that may run at once
-with the same agent and profile: a static workflow before prerequisites or
-worktrees, a generated workflow through the leader's repair loop, with an
-error naming both steps and the `depends_on` fix.
+with the same agent and profile, with an error naming both steps and the
+`depends_on` fix.
 
 Runtime wrappers (`DeferredBackend`, `CommandOwnedRuntime`) implement every
 backend operation explicitly. Operations whose absence changes behavior have

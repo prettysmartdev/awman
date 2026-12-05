@@ -11,7 +11,6 @@ use crate::command::launch::{launch_session, SessionLaunch, SessionLaunchFronten
 use crate::data::session::Session;
 
 mod flags;
-pub(crate) mod project_launch;
 pub use flags::ChatCommandFlags;
 
 #[derive(Debug, Clone, Serialize)]
