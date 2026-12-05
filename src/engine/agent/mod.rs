@@ -1663,7 +1663,14 @@ impl AgentEngine {
         // two can diverge when the Dockerfile was changed but the image
         // hasn't been rebuilt yet, in which case mounting at the
         // Dockerfile-derived path silently breaks credential passthrough.
-        let image_home = self.runtime.image_home_dir(&image_tag).ok().flatten();
+        // A non-root image without a known HOME is refused rather than
+        // mounted at a guessed path (`ImageHomeUnknown`); a runtime that
+        // cannot inspect images mounts at `/root`.
+        let image_home = match self.runtime.image_home_dir(&image_tag) {
+            Err(e @ EngineError::ImageHomeUnknown { .. }) => return Err(e),
+            Err(_) => None,
+            Ok(home) => home,
+        };
         if self.runtime.capabilities().image_acquisition
             == crate::engine::agent_runtime::ImageAcquisition::Import
             && image_home
@@ -1675,16 +1682,7 @@ impl AgentEngine {
                  in its Dockerfile, or give its USER an absolute home directory in /etc/passwd"
             )));
         }
-        let container_home = image_home.or_else(|| {
-            let home = session.env().home_dir().unwrap_or_default();
-            // The definition root is the invoking checkout for session worktrees, so a
-            // branch or PR cannot pick the credential mount point via its Dockerfile.
-            crate::engine::overlay::detect_container_home(
-                &home,
-                agent.as_str(),
-                session.definition_root(),
-            )
-        });
+        let container_home = image_home;
         emit_read_only_workspace_env(
             &def,
             container_home.as_deref().unwrap_or("/root"),

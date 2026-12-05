@@ -152,16 +152,21 @@ fn opencode_v1_argv_is_pinned() {
         ),
         s(&["opencode", "acp"])
     );
-    // --yolo stays the historical silent no-op (strict_modes is false).
+    // OpenCode 1.x has no --yolo: an explicit one is refused, a default one
+    // launches without it (the launch notices warn).
+    let yolo = Shape {
+        yolo: true,
+        seed: true,
+        ..Default::default()
+    };
+    assert!(matches!(
+        refusal(a, yolo),
+        EngineError::AgentModeUnsupported { mode: "yolo", .. }
+    ));
+    let mut defaulted = run(yolo);
+    defaulted.yolo_authorized = false;
     assert_eq!(
-        argv(
-            a,
-            Shape {
-                yolo: true,
-                seed: true,
-                ..Default::default()
-            }
-        ),
+        launch(a, &defaulted).unwrap().0,
         s(&["opencode", "--prompt", SEED])
     );
     // WI 0070: the built-in Plan agent on both routes.

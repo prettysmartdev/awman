@@ -153,6 +153,10 @@ async fn target_enqueue_restart_dequeue_and_replay_checks_use_the_sealed_plan() 
         api.engines.clone(),
         Default::default(),
         api.paths.command_output_dir(&cmd.session_id, &cmd.id),
+        awman::command::dispatch::catalogue::FrontendKind::Daemon {
+            feature: awman::data::daemon_state::FeatureName::Worker,
+            listener: awman::data::daemon_state::CommandListener::Local,
+        },
     )
     .unwrap();
     let error = built
@@ -462,6 +466,10 @@ async fn a_skill_added_after_admission_never_reaches_a_queued_agent() {
         Default::default(),
         api.paths
             .command_output_dir(&commands[0].session_id, &commands[0].id),
+        awman::command::dispatch::catalogue::FrontendKind::Daemon {
+            feature: awman::data::daemon_state::FeatureName::Worker,
+            listener: awman::data::daemon_state::CommandListener::Local,
+        },
     )
     .unwrap();
     assert!(built
@@ -586,6 +594,10 @@ async fn a_sealed_prompt_job_cannot_be_reinterpreted_as_a_queued_workflow() {
         api.engines.clone(),
         Default::default(),
         s.work().join("outputs"),
+        awman::command::dispatch::catalogue::FrontendKind::Daemon {
+            feature: awman::data::daemon_state::FeatureName::Worker,
+            listener: awman::data::daemon_state::CommandListener::Local,
+        },
     )
     .err()
     .expect("a prompt-only admission cannot authorize a workflow");

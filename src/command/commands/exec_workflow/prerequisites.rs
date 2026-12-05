@@ -263,10 +263,12 @@ pub(crate) fn apply_grant_overlays(
     image_tag: &str,
     sink: &mut dyn UserMessageSink,
 ) -> (Vec<(usize, GrantOverlays)>, StepCommandOptionsByStep) {
+    // `resolve_phase_overlays` already looked up this image's home for every
+    // entry; an entry it refused is an `Err` in `resolved` and gets no grant.
     let container_home = engines
         .container_runtime
         .as_ref()
-        .and_then(|rt| rt.image_home_dir(image_tag));
+        .and_then(|rt| rt.image_home_dir(image_tag).ok().flatten());
     let mut keep = Vec::new();
     let mut options = Vec::new();
     // Match the session scope before granting a private in-container helper.

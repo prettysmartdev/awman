@@ -272,6 +272,16 @@ pub(crate) fn frontend_flag_defaults(frontend: FrontendKind) -> &'static [Fronte
     }
 }
 
+/// A boolean flag's default under `frontend`'s profile, for a command built
+/// without parsing (a queued project job), so it gets the same defaults the
+/// same request would get through ordinary dispatch.
+pub(crate) fn frontend_bool_default(frontend: FrontendKind, flag: &str) -> bool {
+    frontend_flag_defaults(frontend)
+        .iter()
+        .find(|d| d.flag == flag)
+        .is_some_and(|d| matches!(d.value, FlagDefault::Bool(true)))
+}
+
 fn flag_default_to_parsed(value: &FlagDefault) -> Option<ParsedFlag> {
     match value {
         FlagDefault::Bool(b) => Some(ParsedFlag::Bool(*b)),
@@ -1119,6 +1129,29 @@ mod misplaced_flag_tests {
             assert!(parsed.literal_tail());
             assert_eq!(parsed.arguments("prompt"), ["--model"]);
             assert_eq!(parsed.flag_strings("agent-flag"), ["--effort"]);
+        }
+    }
+}
+
+#[cfg(test)]
+mod frontend_bool_default_tests {
+    use super::*;
+    use crate::data::daemon_state::{CommandListener, FeatureName};
+
+    #[test]
+    fn a_queued_worker_job_gets_the_worker_yolo_default_and_local_frontends_do_not() {
+        let worker = FrontendKind::Daemon {
+            feature: FeatureName::Worker,
+            listener: CommandListener::Local,
+        };
+        assert!(frontend_bool_default(worker, "yolo"));
+        assert!(!frontend_bool_default(worker, "auto"));
+        for local in [
+            FrontendKind::Cli,
+            FrontendKind::Tui,
+            FrontendKind::ENGINE_LOCAL,
+        ] {
+            assert!(!frontend_bool_default(local, "yolo"));
         }
     }
 }

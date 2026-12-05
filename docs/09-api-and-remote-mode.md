@@ -686,7 +686,9 @@ response says `"effective": "next_checkpoint"`) but does not stop a running
 agent. A finished admission cannot be revoked.
 
 This supports only a single first-party, headless `exec prompt` job using a
-target-prepared immutable image, with credential delivery disabled. The target
+target-prepared immutable image, with credential delivery disabled. The job
+runs the agent the project was admitted for, with the same mode defaults as any
+other worker job (`--yolo` unless the agent has no equivalent). The target
 refuses workflows and workflow pools, custom agent definitions, API-key
 adoption, secrets or provider credentials, selected project skills or
 explicitly requested global skills, host agent settings or native host state,

@@ -333,9 +333,14 @@ impl ContainerRuntime {
     /// `Dockerfile.<agent>` has been changed but the image hasn't been
     /// rebuilt, the image's User/HOME is the authority, not the Dockerfile.
     /// Returns `None` when the image is missing or the runtime is
-    /// unreachable.
-    pub fn image_home_dir(&self, tag: &str) -> Option<String> {
-        self.backend.image_home_dir(tag).ok().flatten()
+    /// unreachable, and [`EngineError::ImageHomeUnknown`] for a non-root
+    /// image without an absolute `HOME`.
+    pub fn image_home_dir(&self, tag: &str) -> Result<Option<String>, EngineError> {
+        match self.backend.image_home_dir(tag) {
+            Err(e @ EngineError::ImageHomeUnknown { .. }) => Err(e),
+            Err(_) => Ok(None),
+            Ok(home) => Ok(home),
+        }
     }
 
     /// Best-effort check whether an image tag exists locally on the runtime.
@@ -705,7 +710,7 @@ impl AgentRuntimeEngine for ContainerRuntime {
     }
 
     fn image_home_dir(&self, tag: &str) -> Result<Option<String>, EngineError> {
-        Ok(ContainerRuntime::image_home_dir(self, tag))
+        ContainerRuntime::image_home_dir(self, tag)
     }
 
     fn probe_agent_cli_version(

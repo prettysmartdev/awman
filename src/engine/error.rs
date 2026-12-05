@@ -347,6 +347,14 @@ pub enum EngineError {
         operation: &'static str,
     },
 
+    /// The image runs as a non-root user and declares no absolute `HOME`, so
+    /// awman cannot know where the agent reads its settings and credentials.
+    #[error(
+        "image {image} has no absolute effective HOME for its non-root user: set \
+         `ENV HOME=/path` in its Dockerfile and rebuild it"
+    )]
+    ImageHomeUnknown { image: String },
+
     // ── Remote HTTP transport (WI 0114 F-28) ──────────────────────────────
     // The strings match `CommandError`'s twins exactly: Layer 2 maps these
     // onto them in `From<EngineError> for CommandError`, so a transport

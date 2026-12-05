@@ -137,7 +137,6 @@ impl OverlayEngine {
             include_all,
             names,
             container_home_override,
-            git_root,
         )
     }
 
@@ -150,7 +149,6 @@ impl OverlayEngine {
         include_all: bool,
         names: &[String],
         container_home_override: &Option<String>,
-        git_root: &Path,
     ) -> Result<Vec<OverlaySpec>, EngineError> {
         self.skill_overlays_for_with_env(
             &self.snapshot(),
@@ -159,7 +157,6 @@ impl OverlayEngine {
             include_all,
             names,
             container_home_override,
-            git_root,
         )
     }
 
@@ -176,7 +173,6 @@ impl OverlayEngine {
         include_all: bool,
         names: &[String],
         container_home_override: &Option<String>,
-        git_root: &Path,
     ) -> Result<Vec<OverlaySpec>, EngineError> {
         if !include_all && names.is_empty() {
             return Ok(vec![]);
@@ -190,10 +186,9 @@ impl OverlayEngine {
         };
         let dirs = crate::data::fs::skill_dirs::SkillDirs::from_env(env, None)
             .map_err(EngineError::Data)?;
-        let container_home = container_home_override.clone().unwrap_or_else(|| {
-            detect_container_home(self.auth_resolver.home(), agent.as_str(), git_root)
-                .unwrap_or_else(|| "/root".into())
-        });
+        let container_home = container_home_override
+            .clone()
+            .unwrap_or_else(|| "/root".into());
         let destination = PathBuf::from(format!(
             "{}/{}",
             container_home.trim_end_matches('/'),
@@ -284,7 +279,6 @@ impl OverlayEngine {
         include_all: bool,
         names: &[String],
         container_home_override: &Option<String>,
-        git_root: &Path,
     ) -> Result<Vec<OverlaySpec>, EngineError> {
         let resolved = dirs
             .resolve(include_all, names)
@@ -312,10 +306,9 @@ impl OverlayEngine {
                 "skill_delivery_unsupported: invalid native skill directory".into(),
             ));
         }
-        let container_home = container_home_override.clone().unwrap_or_else(|| {
-            detect_container_home(self.auth_resolver.home(), agent.as_str(), git_root)
-                .unwrap_or_else(|| "/root".into())
-        });
+        let container_home = container_home_override
+            .clone()
+            .unwrap_or_else(|| "/root".into());
         let tmp = tempfile::Builder::new()
             .prefix("awman-skills-")
             .tempdir()

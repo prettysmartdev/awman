@@ -685,11 +685,10 @@ impl CommandLayerFactory {
         // The step's native start mode and mount access, resolved by the same
         // pure rule as chat and exec prompt (WI 0070). The workflow preflight
         // already proved every step can deliver a requested --plan.
+        let step_def =
+            crate::engine::agent::AgentRegistry::resolve_for_session(session, &runtime.step_agent)?;
         let plan_kind = if self.flags.plan {
-            crate::engine::agent::AgentRegistry::resolve_for_session(session, &runtime.step_agent)?
-                .native_plan
-                .as_ref()
-                .map(|spec| spec.kind)
+            step_def.native_plan.as_ref().map(|spec| spec.kind)
         } else {
             None
         };
@@ -712,6 +711,8 @@ impl CommandLayerFactory {
                 runtime_name: self.engines.runtime.display_name(),
                 allow_docker: self.flags.allow_docker,
                 plan_kind,
+                yolo_gap: step_def.mode_gap("yolo"),
+                auto_gap: step_def.mode_gap("auto"),
                 launch: if run_opts.launch_mode == crate::data::config::agents::LaunchMode::Acp {
                     crate::command::commands::launch_policy::LaunchModeDecision::Acp
                 } else {

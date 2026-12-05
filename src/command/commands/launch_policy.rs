@@ -375,6 +375,27 @@ impl<'a> LaunchPolicy<'a> {
                 text: text.to_string(),
             });
         }
+        // A defaulted mode the agent has no flags for is not applied (an
+        // explicit one was refused at admission). Yolo wins over auto.
+        let yolo = matches!(
+            run.yolo,
+            Some(crate::engine::container::options::YoloMode::Enabled)
+        );
+        let auto = matches!(
+            run.auto,
+            Some(crate::engine::container::options::AutoMode::Enabled)
+        );
+        for (name, requested) in [("yolo", yolo), ("auto", auto && !yolo)] {
+            if requested && def.mode_gap(name).is_some() {
+                notes.push(UserMessage {
+                    level: MessageLevel::Warning,
+                    text: format!(
+                        "the default --{name} is not applied: agent '{agent}' has no \
+                         equivalent, so it runs with its own default approvals"
+                    ),
+                });
+            }
+        }
         // WI 0070: an inherited environment default that would select an
         // incompatible starting mode is not passed (the host is unchanged).
         for name in crate::engine::agent::plan_env_dropped(&def, run) {
@@ -792,7 +813,7 @@ pub struct AgentPolicyOutcome {
 }
 
 /// The plain facts the pure resolver needs: no session, no runtime.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub(crate) struct PureRequest<'r> {
     pub agent: &'r str,
     pub plan: bool,
@@ -805,6 +826,10 @@ pub(crate) struct PureRequest<'r> {
     pub allow_docker: bool,
     pub plan_kind: Option<crate::data::agent_policy::NativePlanKind>,
     pub launch: LaunchModeDecision,
+    /// Why the agent cannot deliver yolo / auto (it has no flags for it), or
+    /// `None` when it can. An explicit request it cannot deliver is refused.
+    pub yolo_gap: Option<String>,
+    pub auto_gap: Option<String>,
 }
 
 /// The pure core of [`LaunchPolicy::resolve_agent_policy`]. The native-mode
@@ -843,6 +868,25 @@ pub(crate) fn resolve_agent_policy_pure(
     } else {
         (req.yolo.value, req.auto.value)
     };
+    // A mode the agent has no flags for. Yolo wins over auto, so auto only
+    // matters on its own.
+    for (name, requested, mode, gap) in [
+        ("yolo", yolo, req.yolo, &req.yolo_gap),
+        ("auto", auto && !yolo, req.auto, &req.auto_gap),
+    ] {
+        let Some(reason) = gap.as_ref().filter(|_| requested) else {
+            continue;
+        };
+        // A default one launches without it; `launch_notices` warns on
+        // every launch path, including those that resolve no policy.
+        if mode.explicit {
+            return Err(CommandError::from(EngineError::AgentModeUnsupported {
+                agent: req.agent.to_string(),
+                mode: name,
+                reason: reason.clone(),
+            }));
+        }
+    }
     let native_start_mode = if !req.plan {
         NativeStartMode::Default
     } else {
@@ -900,11 +944,8 @@ impl LaunchPolicy<'_> {
         use crate::engine::agent::definition::RunParadigm;
         use crate::engine::container::options::PlanMode;
         let runtime = engine.runtime();
-        let def = if req.plan {
-            Some(AgentRegistry::resolve_for_session(self.session, req.agent)?)
-        } else {
-            None
-        };
+        let resolved = AgentRegistry::resolve_for_session(self.session, req.agent)?;
+        let def = req.plan.then_some(&resolved);
         let mut outcome = resolve_agent_policy_pure(&PureRequest {
             agent: req.agent.as_str(),
             plan: req.plan,
@@ -915,10 +956,10 @@ impl LaunchPolicy<'_> {
             runtime_supports_read_only: runtime.capabilities().read_only_workspace(),
             runtime_name: runtime.display_name(),
             allow_docker: req.allow_docker,
-            plan_kind: def
-                .as_ref()
-                .and_then(|d| d.native_plan.as_ref().map(|p| p.kind)),
+            plan_kind: def.and_then(|d| d.native_plan.as_ref().map(|p| p.kind)),
             launch: req.launch,
+            yolo_gap: resolved.mode_gap("yolo"),
+            auto_gap: resolved.mode_gap("auto"),
         })?;
         if let Some(def) = &def {
             let probe = crate::engine::agent::AgentRunOptions {
@@ -991,7 +1032,62 @@ mod agent_policy_tests {
             allow_docker: false,
             plan_kind: Some(NativePlanKind::Plan),
             launch: LaunchModeDecision::Stdio,
+            yolo_gap: None,
+            auto_gap: None,
         }
+    }
+
+    #[test]
+    fn an_explicit_mode_the_agent_cannot_deliver_is_refused_and_a_default_is_not() {
+        let gap = Some("agent 'agent' has no equivalent of --yolo".to_string());
+        let mut explicit = req(false, false);
+        explicit.yolo = ModeRequest {
+            value: true,
+            explicit: true,
+        };
+        explicit.yolo_gap = gap.clone();
+        let error = resolve_agent_policy_pure(&explicit)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("no equivalent of --yolo"), "{error}");
+        let mut default = req(false, false);
+        default.yolo = ModeRequest {
+            value: true,
+            explicit: false,
+        };
+        default.yolo_gap = gap;
+        assert!(resolve_agent_policy_pure(&default).unwrap().yolo);
+        // Yolo wins over auto: an undeliverable auto beside a yolo is moot.
+        let mut both = req(false, false);
+        both.yolo = ModeRequest {
+            value: true,
+            explicit: true,
+        };
+        both.auto = ModeRequest {
+            value: true,
+            explicit: true,
+        };
+        both.auto_gap = Some("no auto".into());
+        resolve_agent_policy_pure(&both).unwrap();
+    }
+
+    #[test]
+    fn a_defaulted_mode_the_agent_cannot_deliver_is_a_launch_warning() {
+        let run = crate::engine::agent::AgentRunOptions {
+            yolo: Some(crate::engine::container::options::YoloMode::Enabled),
+            ..Default::default()
+        };
+        let notes = LaunchPolicy::launch_notices(&AgentName::new("opencode").unwrap(), &run);
+        assert!(
+            notes.iter().any(|n| n.level == MessageLevel::Warning
+                && n.text.contains("default --yolo is not applied")),
+            "{notes:?}"
+        );
+        assert!(
+            LaunchPolicy::launch_notices(&AgentName::new("claude").unwrap(), &run)
+                .iter()
+                .all(|n| !n.text.contains("is not applied"))
+        );
     }
 
     #[test]

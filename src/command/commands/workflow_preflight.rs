@@ -135,6 +135,41 @@ pub(crate) fn validate_workflow_acp_preflight(
     Ok(modes)
 }
 
+/// An explicit `--yolo` reaches every step, so a step whose agent has no
+/// equivalent refuses the workflow before any container starts. (A default
+/// yolo is applied where it can be, with a launch warning where not.)
+pub(crate) fn validate_workflow_modes(
+    workflow: &Workflow,
+    session: &Session,
+    flags: &ExecWorkflowCommandFlags,
+) -> Result<(), CommandError> {
+    if !flags.yolo_authorized || flags.plan {
+        return Ok(());
+    }
+    let config =
+        crate::command::commands::exec_workflow::workflow_effective_config(session, flags)?;
+    let default_agent = flags.agent.clone().or_else(|| config.agent());
+    for step in &workflow.steps {
+        let Some(name) = step
+            .agent
+            .as_deref()
+            .or(workflow.agent.as_deref())
+            .or(default_agent.as_deref())
+        else {
+            continue;
+        };
+        let agent = crate::data::session::AgentName::new(name)?;
+        let def = crate::engine::agent::AgentRegistry::resolve_for_session(session, &agent)?;
+        if let Some(reason) = def.mode_gap("yolo") {
+            return Err(CommandError::Other(format!(
+                "exec workflow: step '{}': {reason}",
+                step.name
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// The dynamic-mode ACP check, before the leader runs: the generated steps
 /// can only use the offered agents, so if any of them would launch over ACP
 /// the run is refused before the worktree, images or leader exist.

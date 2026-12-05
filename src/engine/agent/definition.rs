@@ -708,6 +708,10 @@ impl AgentDefinition {
         // launching with weaker (or stronger) permissions than requested.
         // When both yolo and auto are requested yolo wins, as documented, so
         // auto is only checked on its own.
+        // An explicit --yolo is never silently dropped, on any launch path.
+        if yolo && run.yolo_authorized && self.yolo_flags.is_empty() {
+            return Err(self.mode_refusal("yolo"));
+        }
         if self.strict_modes {
             if yolo && self.yolo_flags.is_empty() {
                 return Err(self.mode_refusal("yolo"));
@@ -1012,6 +1016,17 @@ impl AgentDefinition {
             }
         }
         Ok(kept)
+    }
+
+    /// For a non-strict agent with no flags for `mode` ("yolo" or "auto"),
+    /// why it cannot be delivered; `None` when it can, or when the agent is
+    /// strict (strict agents refuse in [`Self::validate_run`] instead).
+    pub fn mode_gap(&self, mode: &'static str) -> Option<String> {
+        let flags = match mode {
+            "yolo" => &self.yolo_flags,
+            _ => &self.auto_flags,
+        };
+        (!self.strict_modes && flags.is_empty()).then(|| self.mode_refusal(mode).to_string())
     }
 
     fn mode_refusal(&self, mode: &'static str) -> EngineError {
@@ -1488,6 +1503,38 @@ mod native_plan_tests {
                     .is_empty());
             }
         }
+    }
+
+    #[test]
+    fn a_mode_without_flags_is_a_gap_only_for_non_strict_agents() {
+        assert!(def("copilot")
+            .mode_gap("auto")
+            .unwrap()
+            .contains("--yolo to approve"));
+        assert!(def("opencode")
+            .mode_gap("yolo")
+            .unwrap()
+            .contains("Use --auto"));
+        assert!(def("copilot").mode_gap("yolo").is_none());
+        assert!(def("opencode").mode_gap("auto").is_none());
+        // Strict agents refuse in validate_run instead.
+        assert!(def("cursor").mode_gap("auto").is_none());
+    }
+
+    #[test]
+    fn an_explicit_yolo_without_flags_is_refused_and_a_default_one_is_not() {
+        let mut run = AgentRunOptions {
+            yolo: Some(YoloMode::Enabled),
+            ..Default::default()
+        };
+        def("opencode")
+            .validate_run(&run, RunParadigm::Container)
+            .unwrap();
+        run.yolo_authorized = true;
+        assert!(matches!(
+            def("opencode").validate_run(&run, RunParadigm::Container),
+            Err(EngineError::AgentModeUnsupported { mode: "yolo", .. })
+        ));
     }
 
     #[test]

@@ -230,6 +230,13 @@ pub fn first_party(name: &str) -> Option<AgentDefinition> {
             non_interactive_flag: Some("run".into()),
             headless_prompt_in_argv: true,
             auto_flags: strings(&["--auto"]),
+            mode_refusals: vec![ModeRefusal {
+                mode: "yolo",
+                reason: "agent 'opencode' (OpenCode 1.x) has no equivalent of --yolo. Use \
+                         --auto, or launch without a mode flag and set permissions in \
+                         opencode.json."
+                    .into(),
+            }],
             // The built-in Plan agent on the TUI and `run`; ACP selects the
             // advertised `plan` session mode. Tab/agent switch to Build later
             // is the provider's own transition.
@@ -451,6 +458,13 @@ pub fn first_party(name: &str) -> Option<AgentDefinition> {
                 conflicting_switch(&["--allow-all"]),
             ],
             yolo_flags: strings(&["--yolo"]),
+            mode_refusals: vec![ModeRefusal {
+                mode: "auto",
+                reason: "agent 'copilot' has no equivalent of --auto. Launch without a mode \
+                         flag to use Copilot's own approvals, or use --yolo to approve \
+                         everything."
+                    .into(),
+            }],
             // TODO(acp): verify and wire up if/when copilot ships ACP support
             supports_acp: false,
             system_prompt_delivery: SystemPromptMode::EnvDir {

@@ -728,47 +728,54 @@ impl ContainerBackend for AppleBackend {
     }
 
     fn image_home_dir(&self, tag: &str) -> Result<Option<String>, EngineError> {
-        Ok(apple_image_home_dir(self.cli(), tag))
+        apple_image_home_dir(self.cli(), tag)
     }
 }
 
-/// Read `HOME` from `tag`'s image config via `container image inspect`. `None`
-/// when the image is missing, the CLI is unreachable, or no `HOME` is declared.
-fn apple_image_home_dir(cli: ContainerCli, tag: &str) -> Option<String> {
-    // `container image inspect` emits a JSON array of variants; the env
-    // list lives at `[0].variants[*].config.config.Env`. We pick the
-    // first variant whose env contains a non-empty `HOME=…` entry, which
-    // matches the runtime selection for single-platform images.
-    let output = cli
+/// `tag`'s effective home from `container image inspect`
+/// ([`super::backend::effective_image_home`]). `None` when the image is
+/// missing or the CLI is unreachable.
+fn apple_image_home_dir(cli: ContainerCli, tag: &str) -> Result<Option<String>, EngineError> {
+    // `container image inspect` emits a JSON array of variants; the config
+    // lives at `[0].variants[*].config.config`. The first variant with a
+    // config matches the runtime selection for single-platform images.
+    let Ok(output) = cli
         .command()
         .args(["image", "inspect", tag])
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .output()
-        .ok()?;
+    else {
+        return Ok(None);
+    };
     if !output.status.success() {
-        return None;
+        return Ok(None);
     }
     let stdout = String::from_utf8_lossy(&output.stdout);
-    let arr: serde_json::Value = serde_json::from_str(&stdout).ok()?;
-    let variants = arr.get(0)?.get("variants")?.as_array()?;
-    for variant in variants {
-        let env = variant
-            .get("config")
-            .and_then(|c| c.get("config"))
-            .and_then(|c| c.get("Env"))
-            .and_then(|v| v.as_array());
-        let Some(env) = env else { continue };
-        for entry in env {
-            if let Some(rest) = entry.as_str().and_then(|s| s.strip_prefix("HOME=")) {
-                let v = rest.trim();
-                if !v.is_empty() {
-                    return Some(v.to_string());
-                }
-            }
-        }
-    }
-    None
+    let Ok(arr) = serde_json::from_str::<serde_json::Value>(&stdout) else {
+        return Ok(None);
+    };
+    let Some(config) = arr
+        .get(0)
+        .and_then(|image| image.get("variants"))
+        .and_then(|v| v.as_array())
+        .and_then(|variants| {
+            variants
+                .iter()
+                .find_map(|v| v.get("config").and_then(|c| c.get("config")))
+        })
+    else {
+        return Ok(None);
+    };
+    let home = config
+        .get("Env")
+        .and_then(|v| v.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| entry.as_str()?.strip_prefix("HOME="))
+        .find(|v| !v.trim().is_empty());
+    let user = config.get("User").and_then(|v| v.as_str());
+    super::backend::effective_image_home(tag, home, user).map(Some)
 }
 
 /// Resize the PTY behind an attach client's resize request, guaranteeing the

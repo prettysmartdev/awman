@@ -435,6 +435,18 @@ and, only after the build, the launch facts. The frontend side is one trait,
 repository's common Git directory into every step (restricted by the step's
 access) and read-only into the dynamic leader.
 
+A permission mode the agent has no flags for is never silently dropped: an
+explicit `--yolo`/`--auto` is refused at admission (and an explicit `--yolo`
+again in the engine, for paths without a policy step); a defaulted one
+launches without it and the launch notices warn. Strict agents keep refusing
+defaults too.
+
+Agent settings, credentials and skills are mounted under the image's
+effective `HOME`, decided from the image alone on every runtime: a declared
+absolute `HOME`, else `/root` for a root user. A non-root user without a
+declared `HOME` is refused (builtin may still read it from the image's
+`/etc/passwd`); awman never guesses it from a Dockerfile.
+
 A settings profile serves one container at a time. Workflow validation
 (`Workflow::validate_concurrent_profiles`) refuses steps that may run at once
 with the same agent and profile: a static workflow before prerequisites or

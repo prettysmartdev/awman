@@ -463,7 +463,7 @@ Every agent-launching command (`chat`, `exec prompt`, `exec workflow`, and their
 
 When both `--yolo` and `--auto` are passed, `--yolo` wins. `--plan` together with an explicit `--yolo` or `--auto` is refused (`plan and yolo modes are mutually exclusive`).
 
-Not every agent implements every level. `--plan` on a custom agent with no native plan delivery is refused before launch, so a plan request never silently runs at the agent's default level. For `--auto` and `--yolo`, awman simply omits the flag where an agent has no equivalent — the session still launches, but at the agent's own default permission level rather than the one you asked for. **Under the container runtimes this is silent**, so check the tables below before relying on a mode. Docker Sandboxes (`sbx`) is experimental; see its [mode matrix](#docker-sandboxes-sbx).
+Not every agent implements every level. `--plan` on a custom agent with no native plan delivery is refused before launch, so a plan request never silently runs at the agent's default level. For `--auto` and `--yolo`, a mode you pass yourself that the agent has no equivalent for is refused before launch, naming the alternative. A mode that only comes from a default (for example the API and worker `--yolo` default) is not applied: the session launches at the agent's own default permission level and awman shows a warning saying so. Check the tables below before relying on a mode. Docker Sandboxes (`sbx`) is experimental; see its [mode matrix](#docker-sandboxes-sbx).
 
 ### `--plan`
 
@@ -554,7 +554,7 @@ Enable the agent's intermediate automatic approval mode. The exact permissions v
 | `opencode-v2` | *(not supported — refused)* |
 | `cursor` | *(not supported — refused)* |
 | `antigravity` | `--mode accept-edits` |
-| `copilot` | *(no equivalent — flag omitted)* |
+| `copilot` | *(no equivalent — explicit `--auto` refused; a default is not applied, with a warning)* |
 | `cline` | `--auto-approve true` |
 
 Combined with `exec workflow`, `--auto` implies `--worktree`, but it does **not** auto-advance stuck steps — that countdown is `--yolo`-only.
@@ -578,7 +578,7 @@ Yolo mode is a good fit when you have a well-specified work item you trust the a
 |-------|--------------|
 | `claude` | `--dangerously-skip-permissions` |
 | `codex` | `--dangerously-bypass-approvals-and-sandbox` |
-| `opencode` | *(no equivalent — flag omitted)* |
+| `opencode` | *(no equivalent — explicit `--yolo` refused; a default is not applied, with a warning)* |
 | `opencode-v2` | `--auto` |
 | `cursor` | `--force` |
 | `antigravity` | `--dangerously-skip-permissions` |
@@ -629,7 +629,7 @@ Commands submitted through the API (`POST /v1/worker/commands`) run with `--yolo
 - `--yolo` removes the human checkpoints that catch unintended agent actions. Only use it with agents and work items you trust.
 - `exec workflow --yolo` is the recommended autonomous pattern: isolated branch, structured phases, auto-advancing, easy to discard if the output isn't right.
 - Cursor's `--force` (what `--yolo` passes) runs commands unless Cursor explicitly denies them. awman passes `--force` only for `--yolo`; headless runs also pass `--trust` (workspace trust), which is a separate flag.
-- Copilot supports `--yolo` only — `--auto` has no equivalent and is dropped.
+- Copilot supports `--yolo` only — `--auto` has no equivalent and is refused when you pass it.
 - Cline's `--auto` enables tool auto-approval; its `--yolo` skips confirmations and exits after the turn.
 
 ---
@@ -673,7 +673,7 @@ A refusal reads like:
 
 ## Custom agents
 
-Any CLI coding agent that awman does not ship with can be added as a **custom agent**: a small TOML definition in `.awman/agents/` (this repo) or `~/.awman/agents/` (all repos). Once defined and approved, it works with `--agent`, `awman config set agent`, and workflow steps like a built-in agent. Capabilities such as plan, auto and yolo modes, `--model`, and non-interactive mode come from the flags in the definition, and are silently skipped (or rejected, for `--plan`) when the definition does not declare them. See [Custom Agents](15-custom-agents.md) for the full guide, including `awman new agent`.
+Any CLI coding agent that awman does not ship with can be added as a **custom agent**: a small TOML definition in `.awman/agents/` (this repo) or `~/.awman/agents/` (all repos). Once defined and approved, it works with `--agent`, `awman config set agent`, and workflow steps like a built-in agent. Capabilities such as plan, auto and yolo modes, `--model`, and non-interactive mode come from the flags in the definition, and a mode the definition does not declare is refused when you pass it yourself (a defaulted one is not applied, with a warning). See [Custom Agents](15-custom-agents.md) for the full guide, including `awman new agent`.
 
 ---
 
@@ -1203,7 +1203,7 @@ awman has two separate OpenCode agents. They are installed, selected, ready-chec
 
 Existing `--agent opencode` users keep OpenCode 1.x; adding `opencode-v2` never changes which version `opencode` runs. To try 2.x, run `awman chat --agent opencode-v2` (awman offers to download `Dockerfile.opencode-v2` and build it on first use) or `awman init --agent opencode-v2`.
 
-OpenCode readiness now checks the image only and skips the former host authentication ping. Both versions receive private configuration copies; OpenCode 1.x retains its historical `--yolo` no-op. Docker Sandboxes uses its own per-agent kit and readiness checks; see [Docker Sandboxes (`sbx`)](#docker-sandboxes-sbx).
+OpenCode readiness now checks the image only and skips the former host authentication ping. Both versions receive private configuration copies; OpenCode 1.x has no `--yolo`: an explicit one is refused (use `--auto`), and a defaulted one is not applied, with a warning. Docker Sandboxes uses its own per-agent kit and readiness checks; see [Docker Sandboxes (`sbx`)](#docker-sandboxes-sbx).
 
 OpenCode 2 and Cursor require an explicit `--yolo` to authorize their broad approval modes. API and worker defaults, dynamic mode and squad leaders do not grant this authorization. A launch with only an implied yolo mode is refused; dynamic workflows using these agents need an explicit `--yolo`. Squad evaluation leaders and their workflows currently cannot use these agents with their automatic yolo mode.
 

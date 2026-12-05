@@ -33,7 +33,6 @@ impl OverlayEngine {
             agent,
             definition.as_deref(),
             yolo,
-            git_root,
             container_home_override,
             false,
             false,
@@ -50,7 +49,6 @@ impl OverlayEngine {
         agent: &AgentName,
         definition: Option<&AgentDefinition>,
         yolo: bool,
-        git_root: &Path,
         container_home_override: Option<&str>,
         materialize_credentials: bool,
         project: bool,
@@ -61,7 +59,6 @@ impl OverlayEngine {
         let mut staged_credentials = Vec::new();
         let container_home = container_home_override
             .map(|s| s.to_string())
-            .or_else(|| detect_container_home(home, agent.as_str(), git_root))
             .unwrap_or_else(|| "/root".to_string());
 
         let Some(definition) = definition else {

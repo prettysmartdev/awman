@@ -1744,6 +1744,7 @@ impl<F: ApiCommandFrontendFactory> QueueWorker<F> {
                         engines,
                         cancel,
                         self.paths.command_output_dir(&session_id, &command_id),
+                        crate::command::dispatch::CommandFrontend::kind(&frontend),
                     )),
                     frontend,
                 )

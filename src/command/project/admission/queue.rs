@@ -24,6 +24,7 @@ pub fn build(
     engines: Engines,
     cancel: tokio_util::sync::CancellationToken,
     output: std::path::PathBuf,
+    frontend: crate::command::dispatch::catalogue::FrontendKind,
 ) -> Result<BuiltCommand, CommandError> {
     let args: Vec<String> =
         serde_json::from_str(&command.args).map_err(|_| refusal(AdmissionRefusal::JobMismatch))?;
@@ -42,7 +43,11 @@ pub fn build(
         non_interactive: true,
         plan: false,
         allow_docker: false,
-        yolo: false,
+        // The frontend's default, as ordinary dispatch applies it. A default
+        // never authorizes a strict-mode agent.
+        yolo: crate::command::dispatch::projections::raw_args::frontend_bool_default(
+            frontend, "yolo",
+        ),
         yolo_authorized: false,
         auto: false,
         auto_explicit: false,

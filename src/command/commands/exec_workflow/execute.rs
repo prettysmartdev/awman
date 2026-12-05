@@ -209,6 +209,11 @@ impl Command for ExecWorkflowCommand {
             Ok(modes) => modes,
             Err(e) => return Err(CommandError::from(e)),
         };
+        crate::command::commands::workflow_preflight::validate_workflow_modes(
+            &workflow,
+            &self.session,
+            &self.flags,
+        )?;
         if let Err(e) = crate::command::commands::workflow_preflight::validate_workflow_runtime(
             Some(&workflow),
             &self.session,

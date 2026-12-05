@@ -34,7 +34,6 @@ fn required_skills_refuse_an_agent_without_native_delivery() {
             true,
             &[],
             &Some("/home/agent".into()),
-            &s.work(),
         )
         .unwrap_err();
     assert!(err.to_string().contains("skill_delivery_unsupported"));
@@ -423,7 +422,6 @@ fn empty_selected_setup_still_masks_host_native_skills() {
             false,
             &[],
             &Some("/home/agent".into()),
-            repo.path(),
         )
         .unwrap();
     assert_eq!(mounts.len(), 1);

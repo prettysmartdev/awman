@@ -559,41 +559,45 @@ impl ContainerBackend for DockerBackend {
     }
 
     fn image_home_dir(&self, tag: &str) -> Result<Option<String>, EngineError> {
-        Ok(docker_image_home_dir(self.cli(), tag))
+        docker_image_home_dir(self.cli(), tag)
     }
 }
 
-/// Read `HOME` from `tag`'s image config via `docker image inspect`. `None` when
-/// the image is missing, the CLI is unreachable, or no `HOME` is declared.
-fn docker_image_home_dir(cli: ContainerCli, tag: &str) -> Option<String> {
-    // Print one env entry per line so we can scan for `HOME=…` without
-    // parsing JSON. `docker image inspect` exits 0 even when User/Env are
-    // empty; the format expansion just produces nothing then.
-    let output = cli
+/// The image config line that carries its user, after its env lines.
+const IMAGE_USER_MARKER: &str = "awman-image-user:";
+
+/// `tag`'s effective home from `docker image inspect`
+/// ([`super::backend::effective_image_home`]). `None` when the image is
+/// missing or the CLI is unreachable.
+fn docker_image_home_dir(cli: ContainerCli, tag: &str) -> Result<Option<String>, EngineError> {
+    // One env entry per line, then the user on a marked line, so neither
+    // needs JSON parsing. An unset User prints an empty marker line.
+    let format = format!(
+        "{{{{range .Config.Env}}}}{{{{println .}}}}{{{{end}}}}{IMAGE_USER_MARKER}{{{{.Config.User}}}}"
+    );
+    let Ok(output) = cli
         .command()
-        .args([
-            "image",
-            "inspect",
-            "--format",
-            "{{range .Config.Env}}{{println .}}{{end}}",
-            tag,
-        ])
+        .args(["image", "inspect", "--format", &format, tag])
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .output()
-        .ok()?;
+    else {
+        return Ok(None);
+    };
     if !output.status.success() {
-        return None;
+        return Ok(None);
     }
-    for line in String::from_utf8_lossy(&output.stdout).lines() {
-        if let Some(rest) = line.strip_prefix("HOME=") {
-            let v = rest.trim();
-            if !v.is_empty() {
-                return Some(v.to_string());
-            }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let mut home = None;
+    let mut user = None;
+    for line in stdout.lines() {
+        if let Some(rest) = line.strip_prefix(IMAGE_USER_MARKER) {
+            user = Some(rest.trim().to_string());
+        } else if let Some(rest) = line.strip_prefix("HOME=") {
+            home = Some(rest.trim().to_string());
         }
     }
-    None
+    super::backend::effective_image_home(tag, home.as_deref(), user.as_deref()).map(Some)
 }
 
 // ─── Attach (re-attach into a foreign, already-running container) ───────────

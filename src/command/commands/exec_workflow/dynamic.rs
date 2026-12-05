@@ -331,16 +331,21 @@ impl ExecWorkflowCommand {
         let (leader_agent, leader_model) = resolve_leader_model(flags, &self.session, &dynamic)?;
         // A strict-mode leader needs the explicit `--yolo` dynamic mode does
         // not imply. Refuse it now, before any worktree or image is prepared.
-        if !flags.yolo_authorized
-            && crate::engine::agent::AgentRegistry::resolve_for_session(
-                &self.session,
-                &leader_agent,
-            )?
-            .strict_modes
-        {
+        // An explicit --yolo the leader has no flags for is refused too.
+        let leader_def =
+            crate::engine::agent::AgentRegistry::resolve_for_session(&self.session, &leader_agent)?;
+        if !flags.yolo_authorized && leader_def.strict_modes {
             return Err(CommandError::Other(format!(
                 "exec workflow --dynamic: leader agent '{}' requires an explicit --yolo",
                 leader_agent.as_str()
+            )));
+        }
+        if let Some(reason) = leader_def
+            .mode_gap("yolo")
+            .filter(|_| flags.yolo_authorized)
+        {
+            return Err(CommandError::Other(format!(
+                "exec workflow --dynamic: {reason}"
             )));
         }
         frontend
@@ -1313,6 +1318,11 @@ impl ExecWorkflowCommand {
                 )
             })
             .map_err(CommandError::from)?;
+        crate::command::commands::workflow_preflight::validate_workflow_modes(
+            &workflow,
+            &base_session,
+            &effective_flags,
+        )?;
 
         // Build the CLI overlay list (includes the implied context(workflow)).
         let mut cli_typed = Vec::new();
@@ -1469,9 +1479,16 @@ impl ExecWorkflowCommand {
             self.session
                 .effective_config()
                 .collected_overlays(cli_overlays, None, None)?;
+        // The leader sees the same configured directories and skills as the
+        // steps it designs. SSH directories are left out: it only writes
+        // `workflow.toml` and never needs push credentials.
         let run_opts = AgentRunOptions {
             command_secrets: self.engines.command_secrets(),
-            env_passthrough: Some(collected.env_passthrough),
+            directory_overlays: collected.directories,
+            include_all_skills: collected.include_all_skills,
+            named_skills: collected.named_skills,
+            env_passthrough: (!collected.env_passthrough.is_empty())
+                .then_some(collected.env_passthrough),
             yolo: Some(YoloMode::Enabled),
             yolo_authorized: self.flags.yolo_authorized,
             initial_prompt: Some(prompt.to_string()),

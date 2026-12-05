@@ -111,7 +111,7 @@ A definition is a TOML file with `schema = 1`. Unknown keys are rejected, so a t
 
 ### `[modes]` and `[tools]`
 
-`[modes]` takes optional arrays of argv tokens: `yolo`, `auto` and `plan`. A missing `yolo` or `auto` is a silent no-op.
+`[modes]` takes optional arrays of argv tokens: `yolo`, `auto` and `plan`. Without a `yolo` or `auto` entry, passing that flag yourself is refused before launch; a defaulted one (such as the API and worker `--yolo` default) is not applied, and awman warns.
 
 Setup reviews (`ready --refresh`, the `init` audit, and `project setup --audit`)
 use your declared `auto` flags so the agent can edit the Dockerfile. Without
@@ -262,7 +262,7 @@ For multi-stage builds or unusual needs, point `image.dockerfile` at a Dockerfil
 dockerfile = "pi.Dockerfile"
 ```
 
-Start the file with `FROM {{AWMAN_BASE_IMAGE}}` to layer on top of your project's image; awman substitutes the placeholder when it copies the file into `.awman/`. If the line is missing, awman warns: `no FROM {{AWMAN_BASE_IMAGE}}; the project image will not be layered underneath`.
+Start the file with `FROM {{AWMAN_BASE_IMAGE}}` to layer on top of your project's image; awman substitutes the placeholder when it copies the file into `.awman/`. If the line is missing, awman warns: `no FROM {{AWMAN_BASE_IMAGE}}; the project image will not be layered underneath`. If the image switches to a non-root `USER`, also set `ENV HOME` for that user: on Docker and Apple Containers, awman refuses an image whose non-root user has no declared `HOME`, because it cannot otherwise know where the agent reads its settings and credentials.
 
 ### How images are rendered and rebuilt
 

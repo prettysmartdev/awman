@@ -210,10 +210,10 @@ pub(crate) fn build(
         token_destinations: [remote.redacted.clone()].into_iter().collect(),
         ..Default::default()
     };
-    let container_home = engines
-        .container_runtime
-        .as_ref()
-        .and_then(|rt| rt.image_home_dir(factory.image));
+    let container_home = match engines.container_runtime.as_ref() {
+        Some(rt) => rt.image_home_dir(factory.image)?,
+        None => None,
+    };
     let overlays = engines.overlay_engine.prerequisite_grant_overlays(
         &crate::engine::overlay::prerequisite_grants::GrantTarget {
             repo: Some(&repo.host_path),

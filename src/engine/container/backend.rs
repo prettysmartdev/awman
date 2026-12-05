@@ -264,3 +264,65 @@ pub(super) fn inspect_from_listing(
     detail.running = is_running;
     Ok(detail)
 }
+
+/// The home directory an image's agent runs with, decided from the image
+/// config alone, the same way for every container runtime. A declared
+/// absolute `HOME` wins; a root (or unset) user runs at `/root`; a non-root
+/// user without one is refused, because its home is only known from the
+/// image's `/etc/passwd` at run time and a wrong guess would mount the
+/// agent's settings and credentials where it never reads them.
+pub(super) fn effective_image_home(
+    tag: &str,
+    env_home: Option<&str>,
+    user: Option<&str>,
+) -> Result<String, EngineError> {
+    let refuse = || EngineError::ImageHomeUnknown {
+        image: tag.to_string(),
+    };
+    if let Some(home) = env_home.map(str::trim).filter(|h| !h.is_empty()) {
+        return if home.starts_with('/') {
+            Ok(home.to_string())
+        } else {
+            Err(refuse())
+        };
+    }
+    let name = user
+        .map(str::trim)
+        .unwrap_or_default()
+        .split(':')
+        .next()
+        .unwrap_or_default();
+    if name.is_empty() || name == "root" || name == "0" {
+        Ok("/root".into())
+    } else {
+        Err(refuse())
+    }
+}
+
+#[cfg(test)]
+mod effective_image_home_tests {
+    use super::effective_image_home;
+
+    #[test]
+    fn declared_home_wins_root_defaults_and_an_unknown_non_root_home_is_refused() {
+        let home = |env, user| effective_image_home("img", env, user);
+        assert_eq!(
+            home(Some("/home/awman"), Some("awman")).unwrap(),
+            "/home/awman"
+        );
+        assert_eq!(home(None, None).unwrap(), "/root");
+        assert_eq!(home(None, Some("root")).unwrap(), "/root");
+        assert_eq!(home(None, Some("0:0")).unwrap(), "/root");
+        for refused in [
+            home(None, Some("awman")),
+            home(None, Some("1000:1000")),
+            home(Some("rel"), None),
+        ] {
+            let error = refused.unwrap_err().to_string();
+            assert!(
+                error.contains("image img") && error.contains("ENV HOME=/path"),
+                "{error}"
+            );
+        }
+    }
+}

@@ -1967,28 +1967,10 @@ pub(crate) fn collect_single_entry_overlays(
     // diverge when the Dockerfile was changed but the image hasn't been
     // rebuilt yet, in which case mounting at the Dockerfile-derived path
     // silently breaks credential passthrough.
-    let dockerfile_path = session
-        .effective_config()
-        .dockerfile_path(session.git_root());
-    // detect_home_from_dockerfile silently returns None when the file is
-    // missing — surface that as a warning so a misconfigured `dockerfile`
-    // key doesn't cause overlays to fall back to a default container home
-    // without any signal to the user.
-    if !dockerfile_path.exists() && image_tag.is_none() {
-        tracing::warn!(
-            "configured Dockerfile {} not found; container home cannot be \
-             inferred from it (falling back to overlay engine defaults)",
-            dockerfile_path.display()
-        );
-    }
-    let container_home = image_tag
-        .and_then(|tag| {
-            engines
-                .container_runtime
-                .as_ref()
-                .and_then(|rt| rt.image_home_dir(tag))
-        })
-        .or_else(|| crate::engine::overlay::detect_home_from_dockerfile(&dockerfile_path));
+    let container_home = match (image_tag, engines.container_runtime.as_ref()) {
+        (Some(tag), Some(rt)) => rt.image_home_dir(tag)?,
+        _ => None,
+    };
     let request = crate::engine::overlay::OverlayRequest {
         directories: collected.directories,
         ssh_directories: collected.ssh_directories,

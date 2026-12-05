@@ -614,7 +614,6 @@ impl OverlayEngine {
                     agent,
                     definition.as_deref(),
                     request.yolo,
-                    session.git_root(),
                     request.container_home.as_deref(),
                     request.materialize_credentials,
                     session.project_membership().is_some(),
@@ -666,7 +665,6 @@ impl OverlayEngine {
                     request.include_all_skills,
                     &request.named_skills,
                     &request.container_home,
-                    session.git_root(),
                 )? {
                     self.prepare_nested_skill_mount(
                         &by_key,
@@ -685,7 +683,6 @@ impl OverlayEngine {
                     request.include_all_skills,
                     &request.named_skills,
                     &request.container_home,
-                    session.git_root(),
                 )? {
                     let key = OverlayPathResolver::conflict_key(&spec.host_path);
                     insert_or_merge(&mut by_key, key, spec);
@@ -802,30 +799,6 @@ impl OverlayEngine {
     }
 }
 
-/// Parse a Dockerfile for the last non-root `USER` directive and return
-/// `/home/<name>`. Returns `None` when the file doesn't exist, can't be read,
-/// or only uses root.
-pub(crate) fn detect_home_from_dockerfile(path: &Path) -> Option<String> {
-    let content = std::fs::read_to_string(path).ok()?;
-    let mut result: Option<String> = None;
-    for line in content.lines() {
-        let trimmed = line.trim();
-        let upper = trimmed.to_uppercase();
-        if let Some(rest) = upper.strip_prefix("USER ") {
-            let name = rest.split_whitespace().next().unwrap_or("").trim();
-            if !name.is_empty() && name != "ROOT" && name != "0" {
-                let orig_rest = &trimmed[5..]; // skip "USER "
-                let orig_name = orig_rest.split_whitespace().next().unwrap_or("root");
-                result = Some(format!("/home/{orig_name}"));
-            } else {
-                // Switched back to root — reset.
-                result = None;
-            }
-        }
-    }
-    result
-}
-
 /// Resolve `agent` for an overlay entry point that was not handed a
 /// definition. The overlay engine holds no `EnvSnapshot`, so this reads the
 /// process environment (which honours `AWMAN_HOME`). `None` when the
@@ -838,26 +811,6 @@ fn resolve_definition(
     AgentRegistry::resolve(env, agent, Some(git_root))
         .ok()
         .map(|resolved| resolved.definition())
-}
-
-/// Detect the container home directory by inspecting `Dockerfile.<agent>`.
-///
-/// Looks for a `USER <name>` directive (where `<name>` is not "root" or "0")
-/// in `Dockerfile.<agent>` files under `<git_root>/.awman/` and `<home>/.awman/`.
-/// Returns `Some("/home/<name>")` when found, `None` otherwise.
-pub(crate) fn detect_container_home(home: &Path, agent: &str, git_root: &Path) -> Option<String> {
-    let dockerfile_name = format!("Dockerfile.{agent}");
-    let search_dirs: Vec<PathBuf> = [git_root.join(".awman"), home.join(".awman")]
-        .into_iter()
-        .collect();
-
-    for dir in &search_dirs {
-        let path = dir.join(&dockerfile_name);
-        if let Some(home) = detect_home_from_dockerfile(&path) {
-            return Some(home);
-        }
-    }
-    None
 }
 
 /// Validate one segment of a `skill(...)` reference (a plain skill name, a

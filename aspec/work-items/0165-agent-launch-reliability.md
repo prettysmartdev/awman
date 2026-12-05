@@ -318,11 +318,12 @@ baseline shows):
 | W8 | `launch::build_agent` is the one build step for prompted sessions, workflow steps and the dynamic leader. Steps and the leader now report launch facts after the build, step policy reports carry the real yolo/auto, and the leader gets the worktree Git directory read-only. Helper (`new`/`edit`) launches show launch notices. Step run-option assembly stays in the workflow factory: its mounts (step views, squad workspace, per-step overlays) genuinely differ, and the factory boundary is synchronous. |
 | W4 | `Workflow::validate_concurrent_profiles` refuses steps with no dependency path between them that share an agent and settings profile (unless `maxConcurrentSteps` is 1). Static workflows are refused before prerequisites and worktrees; a dynamic or squad leader receives the error, naming both steps and the `depends_on` fix, through the repair loop. The leader's workflow guide states the rule. |
 | S1 | Queued project jobs run their admitted primary agent. |
+| S1 (modes) | Queued project jobs take the dispatching frontend's flag defaults (`frontend_bool_default`), as the same request through ordinary dispatch would. |
+| Image HOME | Docker and Apple use one rule with builtin's intent (`effective_image_home`): declared absolute `HOME`, else `/root` for a root user, else `ImageHomeUnknown`. The Dockerfile `USER` guess (`detect_container_home`) is removed; agent launches and workflow phase containers propagate the refusal (owner decision). |
+| Mode gaps | A non-strict agent without flags for a mode: explicit request refused at admission (policy) and in the engine (explicit `--yolo` on any path), including dynamic leaders and workflow steps in preflight; a defaulted one launches without it and `launch_notices` warns on every path (owner decision). Copilot `--auto` and OpenCode 1 `--yolo` carry specific refusal text. |
+| W8 (leader inputs) | The dynamic leader receives configured directory overlays and skills; SSH directories stay excluded because it only writes `workflow.toml`. |
 | S2 | Squad credential failures name the reason. |
 
 Open:
 
-- Queued jobs: take mode defaults the way ordinary dispatch does.
-- Docker/Apple: refuse an image with a non-root user and no HOME.
-- Copilot `--auto` and OpenCode 1 `--yolo` are dropped silently.
 - Registered gate evidence. The local gate needs `AWMAN_TEST_TMPROOT` at a path short enough for Unix sockets (about 20 bytes, for example `/tmp/awt`). Under the default macOS temp root every suite is `BLOCKED[tempdir]`.
