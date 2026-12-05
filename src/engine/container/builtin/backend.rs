@@ -823,8 +823,19 @@ impl ContainerBackend for BuiltinBackend {
     fn image_exists(&self, tag: &str) -> Result<bool, EngineError> {
         Ok(self.driver.image_config(tag)?.is_some())
     }
+    /// Builtin reads the image rootfs, so its home is the declared `HOME`
+    /// or else the image user's absolute home in `/etc/passwd`; an image with
+    /// neither is refused with the same error as every other runtime.
     fn image_home_dir(&self, tag: &str) -> Result<Option<String>, EngineError> {
-        Ok(self.driver.image_config(tag)?.and_then(|c| c.home))
+        let Some(config) = self.driver.image_config(tag)? else {
+            return Ok(None);
+        };
+        match config.home {
+            Some(home) if home.starts_with('/') => Ok(Some(home)),
+            _ => Err(EngineError::ImageHomeUnknown {
+                image: tag.to_string(),
+            }),
+        }
     }
     fn image_identity(&self, tag: &str) -> Result<Option<ImageIdentity>, EngineError> {
         Ok(self.identities()?.remove(tag).map(|record| record.identity))
@@ -1374,6 +1385,32 @@ mod workspace_access_tests {
             );
             assert_eq!(labels[REPO_LABEL], "example.test/repo");
         }
+    }
+
+    /// Builtin states the image-home rule itself: an image with neither a
+    /// declared `HOME` nor an `/etc/passwd` home is refused by the backend.
+    #[test]
+    fn builtin_refuses_an_image_without_an_absolute_home() {
+        let s = TestSandbox::for_test(TestCase::component("engine::container::builtin::backend::workspace_access_tests::builtin_refuses_an_image_without_an_absolute_home"));
+        let root = s.root().join("builtin");
+        let backend = BuiltinBackend {
+            driver: Arc::new(ImageOnlyDriver),
+            paths: BuiltinPaths { home: root.clone() },
+            settings: BuiltinRuntimeSettings {
+                state_dir: root,
+                ambient_overrides: Vec::new(),
+                test_isolation: true,
+            },
+            owner: "test-owner".into(),
+            background_env: Mutex::new(Default::default()),
+            notices: Mutex::new(Vec::new()),
+            cancel_grace: Duration::from_secs(1),
+        };
+        let error = backend.image_home_dir("image:latest").unwrap_err();
+        assert!(
+            matches!(&error, EngineError::ImageHomeUnknown { image } if image == "image:latest"),
+            "{error}"
+        );
     }
 
     #[test]

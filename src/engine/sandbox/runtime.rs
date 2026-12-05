@@ -217,11 +217,10 @@ impl AgentRuntimeEngine for SandboxRuntime {
         })
     }
 
+    /// Sandboxes run their own template, not a local image: no image home
+    /// is known, so the agent runs at the default home.
     fn image_home_dir(&self, _tag: &str) -> Result<Option<String>, EngineError> {
-        Err(EngineError::UnsupportedOnRuntime {
-            runtime: self.runtime_name(),
-            operation: "image HOME lookup",
-        })
+        Ok(None)
     }
 
     fn build_image(

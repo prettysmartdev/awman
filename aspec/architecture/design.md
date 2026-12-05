@@ -442,10 +442,14 @@ launches without it and the launch notices warn. Strict agents keep refusing
 defaults too.
 
 Agent settings, credentials and skills are mounted under the image's
-effective `HOME`, decided from the image alone on every runtime: a declared
-absolute `HOME`, else `/root` for a root user. A non-root user without a
-declared `HOME` is refused (builtin may still read it from the image's
-`/etc/passwd`); awman never guesses it from a Dockerfile.
+effective `HOME`, decided from the image alone, never guessed from a
+Dockerfile. Each backend returns it or refuses with `ImageHomeUnknown`:
+Docker and Apple read only the image config (a declared absolute `HOME`, else
+`/root` for a root user; a non-root user without a declared `HOME` is
+refused); builtin reads the image rootfs, so it also accepts the user's
+absolute home from `/etc/passwd` and refuses an image with neither.
+`ContainerRuntime::image_home_dir` is the one place other lookup failures
+become "unknown" (the agent runs at `/root`).
 
 A settings profile serves one container at a time. Workflow validation
 (`Workflow::validate_concurrent_profiles`) refuses steps that may run at once

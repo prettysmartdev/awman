@@ -1658,31 +1658,13 @@ impl AgentEngine {
         }
 
         // Overlays — agent settings + user-supplied dirs + skills.
-        // Prefer the running image's baked-in `$HOME` (the actual runtime
-        // authority) over what the local `Dockerfile.<agent>` says — the
-        // two can diverge when the Dockerfile was changed but the image
-        // hasn't been rebuilt yet, in which case mounting at the
-        // Dockerfile-derived path silently breaks credential passthrough.
-        // A non-root image without a known HOME is refused rather than
-        // mounted at a guessed path (`ImageHomeUnknown`); a runtime that
-        // cannot inspect images mounts at `/root`.
-        let image_home = match self.runtime.image_home_dir(&image_tag) {
-            Err(e @ EngineError::ImageHomeUnknown { .. }) => return Err(e),
-            Err(_) => None,
-            Ok(home) => home,
-        };
-        if self.runtime.capabilities().image_acquisition
-            == crate::engine::agent_runtime::ImageAcquisition::Import
-            && image_home
-                .as_deref()
-                .is_none_or(|home| !home.starts_with('/'))
-        {
-            return Err(EngineError::Config(format!(
-                "builtin image {image_tag} has no absolute effective HOME: set `ENV HOME=/path` \
-                 in its Dockerfile, or give its USER an absolute home directory in /etc/passwd"
-            )));
-        }
-        let container_home = image_home;
+        // Prefer the running image's `$HOME` (the actual runtime authority)
+        // over what the local `Dockerfile.<agent>` says — the two can diverge
+        // when the Dockerfile was changed but the image hasn't been rebuilt
+        // yet, in which case mounting at the Dockerfile-derived path silently
+        // breaks credential passthrough. An image whose home is unknown is
+        // refused (`ImageHomeUnknown`) rather than mounted at a guess.
+        let container_home = self.runtime.image_home_dir(&image_tag)?;
         emit_read_only_workspace_env(
             &def,
             container_home.as_deref().unwrap_or("/root"),

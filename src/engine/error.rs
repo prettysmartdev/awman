@@ -347,10 +347,11 @@ pub enum EngineError {
         operation: &'static str,
     },
 
-    /// The image runs as a non-root user and declares no absolute `HOME`, so
-    /// awman cannot know where the agent reads its settings and credentials.
+    /// The image's user has no home awman can know (a non-root user without
+    /// an absolute `HOME`; on builtin, also none in `/etc/passwd`), so awman
+    /// cannot know where the agent reads its settings and credentials.
     #[error(
-        "image {image} has no absolute effective HOME for its non-root user: set \
+        "image {image} has no absolute effective HOME for its user: set \
          `ENV HOME=/path` in its Dockerfile and rebuild it"
     )]
     ImageHomeUnknown { image: String },
