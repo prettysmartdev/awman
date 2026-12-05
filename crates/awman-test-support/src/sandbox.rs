@@ -808,9 +808,9 @@ fn make_sock_dir(root: &Path) -> (PathBuf, Option<tempfile::TempDir>) {
 /// Create an owned temporary directory with owner-only permissions at creation
 /// time, independent of the caller's umask. Used for sandbox and short VM roots.
 pub fn private_tempdir(prefix: &str, parent: &Path) -> tempfile::TempDir {
-    // Filesystem boundaries consume canonical owned roots. Tests of aliases
-    // construct those aliases explicitly rather than inheriting macOS /var
-    // from the runner and failing before reaching the behavior under test.
+    // Owned roots are canonical, as production resolves every trusted base
+    // (macOS `/var` is `/private/var`). Tests of aliases construct those
+    // aliases explicitly instead of inheriting one from the runner.
     let parent = std::fs::canonicalize(parent)
         .unwrap_or_else(|e| panic!("BLOCKED[tempdir]: cannot resolve {}: {e}", parent.display()));
     let mut builder = tempfile::Builder::new();
@@ -1007,6 +1007,8 @@ mod tests {
             .tmproot
             .clone()
             .unwrap_or_else(|| crate::runtime_env::get().system_temp.clone());
+        // Owned roots are canonical (`private_tempdir`); compare canonically.
+        let configured = std::fs::canonicalize(&configured).unwrap();
         assert!(
             sock.starts_with(configured),
             "socket fallback must honor the configured private temp root"

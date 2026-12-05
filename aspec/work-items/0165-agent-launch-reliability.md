@@ -324,6 +324,34 @@ baseline shows):
 | W8 (leader inputs) | The dynamic leader receives configured directory overlays and skills; SSH directories stay excluded because it only writes `workflow.toml`. |
 | S2 | Squad credential failures name the reason. |
 
+### Review pass (2026-12-05)
+
+Three independent reviews of the whole branch (launch pipeline and commands;
+engine and data layers; workflows, squad, projects and docs) found 37
+problems. Resolved:
+
+| Area | Resolution |
+|---|---|
+| Workflow admission | `command::commands::workflow_admission` admits every step and `on_failure` agent through the policy step before any side effect (static, resumed, and inside the leader/squad repair loops); a dynamic run admits its leader and offered agents where a fresh run is committed. Replaces four partial checks and the always-stdio launch-mode map. |
+| Effective modes | The policy step owns strict-mode admission and decides effective yolo/auto: a defaulted mode an agent cannot deliver is not in effect (no flag, no ACP auto-approval). `exec workflow` tracks `--auto` explicitness. |
+| Agent precedence | `Workflow::step_agent`/`remediation_agent`; `on_failure` defaults to the configured agent as documented, not `claude`. |
+| Shared steps | `launch::credentials` (refresh near expiry, then resolve) for every launch; helpers build through `build_agent`; `session::stop_cancelled_agent` for every cancellation, failures shown to the user; one launching message. |
+| Turn state | Workflow steps leave profiles by `launch::turn_state`; the workflow engine reports step success. |
+| Structure | Project launch helpers moved to `command::project::agent_launch`; route context in `run.rs`; typed refusals replace two panics; redundant queued-job recheck and image preparation removed; kept worktree reported once. |
+| Engine and data | Trusted bases (`TrustedBase`) produced once at the source; trust-classed readers (no pins in host-owned trees, precise refusals); one image-HOME rule per backend; shared host-CLI backend operations; injected image builder instead of test seams; side-effect-free project admission query; anchored repository mask walk; dead skill code removed. |
+| Tests | Runner-dependent failures were invocation errors (plain `cargo test` instead of the registered gate). The socket-dir test compares canonical roots; the project terminal matrix is one test per frontend kind; two test warnings fixed; recorded proptest seeds from shared-process runs were not kept. |
+
+Kept deliberately:
+
+- `AgentRuntimeEngine` keeps defaults for optional runtime capabilities, with
+  the forwarding test for `CommandOwnedRuntime`, its one production wrapper.
+  Removing the defaults would add ~2,000 lines of explicit bodies to test
+  doubles without changing production behavior.
+- Readiness/setup audits and the squad leader launch from their Layer 1
+  engines, which own those phases (design.md "Agent launch pipeline").
+- The unwired TUI ACP window (`AcpFeed`, `acp_view`) is the presentation half
+  of the documented, not-yet-available dedicated ACP view.
+
 Open:
 
 - Registered gate evidence. The local gate needs `AWMAN_TEST_TMPROOT` at a path short enough for Unix sockets (about 20 bytes, for example `/tmp/awt`). Under the default macOS temp root every suite is `BLOCKED[tempdir]`.

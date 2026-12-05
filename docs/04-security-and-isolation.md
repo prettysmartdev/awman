@@ -78,6 +78,8 @@ Claude Code's OAuth refresh token — the credential that could mint new access 
 
 While a Claude session is running, awman's credential-refresh monitor watches the access token's expiry. Shortly before it would expire, the monitor triggers a host-side refresh: it invokes the same sanctioned, hardcoded ready-check ping that `awman ready` uses to verify your local agent is authenticated (fixed prompt, no user input, no repository content, an empty private working directory; see [The host agent check](#the-host-agent-check)) — this causes your host's Claude Code installation to rotate its own Keychain entry. The monitor then atomically replaces the staged credential file for every live session with the new token, so a long-running container observes it on its next request without a restart.
 
+A launch whose credential is already close to expiry — a chat, a prompt, a workflow step, a dynamic or squad leader, or a `new`/`edit` helper — asks for that refresh first, waits at most 30 seconds, and starts with the refreshed token; if the refresh does not happen, it starts with the current one and warns.
+
 If the host can't refresh (asleep, logged out, offline), awman keeps the last-known-good token in place, warns loudly, and retries with backoff; it never leaves a container with no credential at all. This behavior is on by default and can be tuned or disabled — see [Control credential refresh](07-configuration.md#control-credential-refresh-agentsauthrefresh).
 
 Every runtime command awman runs is printed before it executes; see [Command transparency](#command-transparency).

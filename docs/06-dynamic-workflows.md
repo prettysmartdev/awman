@@ -321,7 +321,7 @@ Other WCB actions work identically to a regular step:
 
 ## Repair loop
 
-If the leader exits with a nonzero code before writing `workflow.toml`, awman reports a leader failure with that exit code and does not start a repair agent. Otherwise, if the leader's `workflow.toml` is missing, fails to parse, or references agents the project does not have, awman does not abort immediately. Instead, it launches a **repair agent**, using the leader's agent and model, with a prompt that includes the exact validation error and the workflow format documentation.
+If the leader exits with a nonzero code before writing `workflow.toml`, awman reports a leader failure with that exit code and does not start a repair agent. Otherwise, if the leader's `workflow.toml` is missing, fails to parse, references agents the project does not have, or would be refused before it starts (for example a `cursor` step without an explicit `--yolo`, a mode a step's agent cannot deliver, or parallel steps sharing a settings profile), awman does not abort immediately. Instead, it launches a **repair agent**, using the leader's agent and model, with a prompt that includes the exact validation error and the workflow format documentation.
 
 The repair loop runs up to **3 times** before giving up:
 

@@ -1382,27 +1382,108 @@ pub(crate) mod orchestration_tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn refresh_and_exec_prompt_share_the_project_agent_terminal() {
+    async fn refresh_and_exec_prompt_share_the_project_agent_terminal_tui() {
         assert_session_terminal(
-            "command::project::setup::orchestration_tests::refresh_and_exec_prompt_share_the_project_agent_terminal",
+            "command::project::setup::orchestration_tests::refresh_and_exec_prompt_share_the_project_agent_terminal_tui",
+            crate::command::dispatch::catalogue::FrontendKind::Tui,
             &[(0, false, None), (1, false, None)],
-        ).await;
+        )
+        .await;
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn refresh_and_exec_prompt_release_terminal_on_cancellation_and_runtime_errors() {
+    async fn refresh_and_exec_prompt_release_terminal_on_cancellation_and_runtime_errors_tui() {
         assert_session_terminal(
-            "command::project::setup::orchestration_tests::refresh_and_exec_prompt_release_terminal_on_cancellation_and_runtime_errors",
+            "command::project::setup::orchestration_tests::refresh_and_exec_prompt_release_terminal_on_cancellation_and_runtime_errors_tui",
+            crate::command::dispatch::catalogue::FrontendKind::Tui,
             &[
                 (130, true, None),
                 (1, false, Some(SessionFailure::Launch)),
                 (1, false, Some(SessionFailure::Wait)),
             ],
-        ).await;
+        )
+        .await;
     }
 
+    #[tokio::test(flavor = "multi_thread")]
+    async fn refresh_and_exec_prompt_share_the_project_agent_terminal_relayed_tui() {
+        assert_session_terminal(
+            "command::project::setup::orchestration_tests::refresh_and_exec_prompt_share_the_project_agent_terminal_relayed_tui",
+            crate::command::dispatch::catalogue::FrontendKind::RELAYED_TUI,
+            &[(0, false, None), (1, false, None)],
+        )
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn refresh_and_exec_prompt_release_terminal_on_cancellation_and_runtime_errors_relayed_tui(
+    ) {
+        assert_session_terminal(
+            "command::project::setup::orchestration_tests::refresh_and_exec_prompt_release_terminal_on_cancellation_and_runtime_errors_relayed_tui",
+            crate::command::dispatch::catalogue::FrontendKind::RELAYED_TUI,
+            &[
+                (130, true, None),
+                (1, false, Some(SessionFailure::Launch)),
+                (1, false, Some(SessionFailure::Wait)),
+            ],
+        )
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn refresh_and_exec_prompt_share_the_project_agent_terminal_cli() {
+        assert_session_terminal(
+            "command::project::setup::orchestration_tests::refresh_and_exec_prompt_share_the_project_agent_terminal_cli",
+            crate::command::dispatch::catalogue::FrontendKind::Cli,
+            &[(0, false, None), (1, false, None)],
+        )
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn refresh_and_exec_prompt_release_terminal_on_cancellation_and_runtime_errors_cli() {
+        assert_session_terminal(
+            "command::project::setup::orchestration_tests::refresh_and_exec_prompt_release_terminal_on_cancellation_and_runtime_errors_cli",
+            crate::command::dispatch::catalogue::FrontendKind::Cli,
+            &[
+                (130, true, None),
+                (1, false, Some(SessionFailure::Launch)),
+                (1, false, Some(SessionFailure::Wait)),
+            ],
+        )
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn refresh_and_exec_prompt_share_the_project_agent_terminal_relayed_cli() {
+        assert_session_terminal(
+            "command::project::setup::orchestration_tests::refresh_and_exec_prompt_share_the_project_agent_terminal_relayed_cli",
+            crate::command::dispatch::catalogue::FrontendKind::RELAYED_CLI,
+            &[(0, false, None), (1, false, None)],
+        )
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn refresh_and_exec_prompt_release_terminal_on_cancellation_and_runtime_errors_relayed_cli(
+    ) {
+        assert_session_terminal(
+            "command::project::setup::orchestration_tests::refresh_and_exec_prompt_release_terminal_on_cancellation_and_runtime_errors_relayed_cli",
+            crate::command::dispatch::catalogue::FrontendKind::RELAYED_CLI,
+            &[
+                (130, true, None),
+                (1, false, Some(SessionFailure::Launch)),
+                (1, false, Some(SessionFailure::Wait)),
+            ],
+        )
+        .await;
+    }
+
+    /// One frontend kind per test, so each stays well inside the per-test
+    /// deadline: the transport matrix is the set of these tests.
     async fn assert_session_terminal(
         name: &'static str,
+        kind: crate::command::dispatch::catalogue::FrontendKind,
         scenarios: &[(i32, bool, Option<SessionFailure>)],
     ) {
         use crate::command::dispatch::{catalogue::FrontendKind, Dispatch};
@@ -1410,12 +1491,7 @@ pub(crate) mod orchestration_tests {
             feeds::{ContainerSlotEvent, TabCommandFeeds},
             frontend::{DialogChannels, InstanceCommandFrontend},
         };
-        for kind in [
-            FrontendKind::Tui,
-            FrontendKind::RELAYED_TUI,
-            FrontendKind::Cli,
-            FrontendKind::RELAYED_CLI,
-        ] {
+        {
             for &(exit, cancel_on_start, failure) in scenarios {
                 // The transport matrix covers exits and cancellation. Exercise
                 // the shared runner's error boundaries once through a real tab.

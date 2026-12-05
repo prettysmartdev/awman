@@ -455,7 +455,7 @@ setup:
 | Field | Type | Required | Default | Description |
 |-------|------|----------|---------|-------------|
 | `prompt` | string | yes | — | The prompt sent to the remediation agent. Should include context about the failure and guidance for fixing it. |
-| `agent` | string | no | Inherited from workflow | The agent to use for remediation. If omitted, uses the workflow's default agent or the `--agent` flag value. |
+| `agent` | string | no | Inherited from workflow | The agent to use for remediation. If omitted, uses the workflow's `agent`, then the `--agent` flag or configured default agent, then `claude`. |
 | `model` | string | no | Inherited from workflow | The model to use for remediation. If omitted, uses the workflow's default model or the `--model` flag value. |
 | `max_attempts` | integer | yes | — | Maximum number of remediation and retry cycles before the step fails permanently. Must be ≥ 1. |
 
@@ -913,6 +913,14 @@ step with write access. An explicit `--plan` with `--auto` or `--yolo` is a conf
 a yolo or auto level that only came from defaults is dropped for `--plan` steps, with a
 notice. `--plan` is not allowed to mix with a step's own provider selector in
 `agents.flags`/`--agent-flag` that picks a different mode (`agent_mode_conflict`).
+
+Every agent a workflow can launch — each step and each `on_failure` agent — is
+checked against these rules before any setup, worktree or step runs, the same way
+`chat` checks one agent. That includes the permission modes: `cursor` and
+`opencode-v2` steps need an explicit `--yolo` (a defaulted one never authorizes them),
+and an `--auto` or `--yolo` you pass yourself is refused when a step's agent has no
+equivalent (see [Permission modes](03-agent-sessions.md#permission-modes)). A step
+whose agent cannot honour a *defaulted* mode runs without it, with a warning.
 
 `--settings-profile NAME` applies to every step, scoped separately per provider, so a
 Claude step and a Codex step each get their own profile named `NAME`. A step's
