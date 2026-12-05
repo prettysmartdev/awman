@@ -113,8 +113,7 @@ async fn a_stalled_consumer_holds_the_docker_bridge_within_the_acp_budgets() {
         .unwrap();
     let (frontend, transport) = AcpTransport::channel();
     let execution = instance.run_with_frontend(Box::new(frontend)).unwrap();
-    let mut acp =
-        AcpSession::from_transport(execution, transport, PermissionPolicy::Ask);
+    let mut acp = AcpSession::from_transport(execution, transport, PermissionPolicy::Ask);
     let handle = acp.cancel_handle();
     let budgets = AcpBudgets::default();
 
@@ -272,8 +271,7 @@ async fn the_docker_bridge_bounds_acp_stderr_at_ingress() {
         .unwrap();
     let (frontend, transport) = AcpTransport::channel();
     let execution = instance.run_with_frontend(Box::new(frontend)).unwrap();
-    let mut acp =
-        AcpSession::from_transport(execution, transport, PermissionPolicy::Ask);
+    let mut acp = AcpSession::from_transport(execution, transport, PermissionPolicy::Ask);
     let handle = acp.cancel_handle();
     awman_test_support::wait_for_async(
         "the fake agent to finish writing stderr",

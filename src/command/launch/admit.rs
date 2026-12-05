@@ -64,11 +64,7 @@ pub(crate) fn admit(
     // Read-only workspace (WI 0070/0152), with a read-only lease engine's.
     let requested_access =
         workspace_access::effective_access(intent.workspace_access, &engines.agent_engine);
-    workspace_access::preflight_workspace_access(
-        requested_access,
-        intent.allow_docker,
-        runtime,
-    )?;
+    workspace_access::preflight_workspace_access(requested_access, intent.allow_docker, runtime)?;
     crate::command::automation::launch::validate_request(
         intent.command,
         intent.automation,

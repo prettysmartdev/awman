@@ -1975,33 +1975,10 @@ impl AcpFrontend for ApiDispatchFrontend {
 impl ExecPromptCommandFrontend for ApiDispatchFrontend {}
 
 /// One prompted-session surface for `chat` and `exec prompt` over the API.
-impl crate::command::launch::SessionLaunchFrontend for ApiDispatchFrontend {
-    fn report_agent_policy(
-        &mut self,
-        policy: crate::data::agent_policy::ResolvedAgentPolicy,
-        step: Option<&str>,
-    ) {
-        emit_agent_policy(&self.event_bus, policy, step);
-    }
+impl crate::command::launch::SessionLaunchFrontend for ApiDispatchFrontend {}
 
-    fn report_workspace_access(
-        &mut self,
-        access: crate::data::workspace::WorkspaceAccess,
-        _step: Option<&str>,
-    ) {
-        if access.is_read_only() {
-            self.event_bus.emit(EventPayload::StatusMessage {
-                phase: "workspace_access".to_string(),
-                message:
-                    "Workspace mounted read-only; writable: /awman/output, mounted contexts, /tmp."
-                        .to_string(),
-            });
-        }
-    }
-}
-
-#[async_trait]
-impl ExecWorkflowCommandFrontend for ApiDispatchFrontend {
+/// Launch reports for every API command that starts an agent.
+impl crate::command::launch::LaunchReportFrontend for ApiDispatchFrontend {
     fn report_agent_policy(
         &mut self,
         policy: crate::data::agent_policy::ResolvedAgentPolicy,
@@ -2030,7 +2007,10 @@ impl ExecWorkflowCommandFrontend for ApiDispatchFrontend {
             message,
         });
     }
+}
 
+#[async_trait]
+impl ExecWorkflowCommandFrontend for ApiDispatchFrontend {
     fn record_cancel_cleanup(
         &mut self,
         cleanup: &crate::data::workflow_cleanup::WorkflowCleanup,

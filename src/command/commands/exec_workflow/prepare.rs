@@ -696,13 +696,9 @@ pub(crate) async fn execute_prepared_with_outputs(
             project_plan: project_plan.clone(),
             project_contexts,
             launched: launched.clone(),
-            worktree_git_mount: worktree_git_mount.as_ref().map(|m| {
-                crate::engine::overlay::DirectorySpec {
-                    host: m.host_path.to_string_lossy().into_owned(),
-                    container: m.container_path.to_string_lossy().into_owned(),
-                    permission: m.permission,
-                }
-            }),
+            worktree_git_mount: worktree_git_mount
+                .as_ref()
+                .map(crate::command::commands::worktree_overlay::agent_git_mount),
         };
         let publication_grants = match &project_plan {
             Some(plan) => super::publication::prepare_requests(

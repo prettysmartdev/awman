@@ -661,7 +661,7 @@ mod start_mode_tests {
             None,
         );
         let session = AcpSession::from_transport(execution, transport, PermissionPolicy::Ask)
-        .with_agent_name("cline");
+            .with_agent_name("cline");
         (session, seen)
     }
 

@@ -9,7 +9,6 @@
 //!
 //! [`EffectiveConfig`]: crate::data::config::effective::EffectiveConfig
 
-
 use crate::data::config::builtin_network::BuiltinNetworkSettings;
 use crate::data::config::builtin_runtime::{
     DEFAULT_MEMORY_MIB, DEFAULT_MOUNT_QUOTA_MIB, DEFAULT_ROOT_DISK_MIB, DEFAULT_VCPUS,

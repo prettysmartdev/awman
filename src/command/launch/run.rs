@@ -42,8 +42,10 @@ pub(crate) async fn run(
 ) -> Result<SessionLaunchOutcome, CommandError> {
     let ran = match (intent.automation, admitted.withhold_task) {
         (Some(mode), true) => {
-            interactive_automation(engines, intent, admitted, started, mode, tail, cancel, frontend)
-                .await?
+            interactive_automation(
+                engines, intent, admitted, started, mode, tail, cancel, frontend,
+            )
+            .await?
         }
         _ if admitted.launch == LaunchModeDecision::Acp => {
             acp(engines, intent, admitted, started, tail, cancel, frontend).await?
@@ -51,9 +53,10 @@ pub(crate) async fn run(
         (None, _) => stdio(engines, intent, admitted, started, tail, cancel, frontend).await?,
         (Some(mode), false) => {
             let io = frontend.begin_agent_session();
-            let ran =
-                headless_automation(engines, intent, admitted, started, mode, io, tail, cancel, frontend)
-                    .await;
+            let ran = headless_automation(
+                engines, intent, admitted, started, mode, io, tail, cancel, frontend,
+            )
+            .await;
             frontend.wait_output_drained().await;
             frontend.finish_agent_session(ran.as_ref().map_or(1, Ran::code));
             ran?
@@ -65,7 +68,10 @@ pub(crate) async fn run(
     }
     let exit_code = crate::command::dispatch::outcomes::agent_exit_code(ran.exit, ran.cancelled)?;
     Ok(SessionLaunchOutcome {
-        automation: tail.automation_finished.as_ref().map(|f| f.automation.clone()),
+        automation: tail
+            .automation_finished
+            .as_ref()
+            .map(|f| f.automation.clone()),
         automation_final_message: tail
             .automation_finished
             .as_ref()
@@ -86,6 +92,7 @@ impl Ran {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn start_request<'a>(
     engines: &Engines,
     intent: &'a SessionLaunch,
@@ -185,8 +192,9 @@ async fn acp(
     } else {
         crate::engine::acp::PermissionPolicy::Ask
     };
-    let mut session = crate::engine::acp::AcpSession::from_transport(execution, transport, permissions)
-        .with_agent_name(admitted.agent.as_str());
+    let mut session =
+        crate::engine::acp::AcpSession::from_transport(execution, transport, permissions)
+            .with_agent_name(admitted.agent.as_str());
     let (cwd, dirs) = &started.acp;
     let driven = tokio::select! {
         biased;
@@ -217,9 +225,10 @@ async fn acp(
                 text: format!("{}: cancelled; stopping the agent", intent.label),
             });
             let runtime = engines.runtime.clone();
-            let stopped =
-                tokio::task::spawn_blocking(move || stop_and_remove_agent(runtime.as_ref(), &handle))
-                    .await;
+            let stopped = tokio::task::spawn_blocking(move || {
+                stop_and_remove_agent(runtime.as_ref(), &handle)
+            })
+            .await;
             if let Ok(Err(error)) = stopped {
                 tracing::warn!(%error, "cancel: stopping the ACP agent failed");
             }
@@ -362,7 +371,11 @@ async fn headless_automation(
     tokio::spawn(async move {
         let _ = wait_tx.send(execution.wait().await);
     });
-    let dropped = || -> Exit { Err(EngineError::Other("agent wait task dropped unexpectedly".into())) };
+    let dropped = || -> Exit {
+        Err(EngineError::Other(
+            "agent wait task dropped unexpectedly".into(),
+        ))
+    };
     let startup_expiry: Pin<Box<dyn Future<Output = ()> + Send>> =
         Box::pin(run.startup_expiry(&tail.native_stream));
     let cancel_budget = run.cancel_timeout();
@@ -387,7 +400,9 @@ async fn headless_automation(
         Ok(exit) => exit,
         Err(why) => {
             let text = match why {
-                Interrupt::Storage => format!("{}: storage failed; stopping the agent", intent.label),
+                Interrupt::Storage => {
+                    format!("{}: storage failed; stopping the agent", intent.label)
+                }
                 Interrupt::Cancel => {
                     cancelled = true;
                     format!("{}: cancelled; stopping the agent", intent.label)
@@ -411,7 +426,9 @@ async fn headless_automation(
                 drop(tokio::time::timeout_at(deadline, interrupt).await);
             }
             let runtime = engines.runtime.clone();
-            let stop = tokio::task::spawn_blocking(move || stop_and_remove_agent(runtime.as_ref(), &handle));
+            let stop = tokio::task::spawn_blocking(move || {
+                stop_and_remove_agent(runtime.as_ref(), &handle)
+            });
             if let Ok(Ok(Err(error))) = tokio::time::timeout_at(deadline, stop).await {
                 tracing::warn!(%error, "cancel: stopping the automation agent failed");
             }

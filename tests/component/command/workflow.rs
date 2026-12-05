@@ -595,6 +595,57 @@ mod work_item_execution {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn dynamic_config_acp_is_refused_before_the_leader_runs() {
+        let s = support::sandbox("command::workflow::work_item_execution::dynamic_config_acp_is_refused_before_the_leader_runs");
+        let session = session(&s, "local", "https://tracker.example/items");
+        ConfigTree::new()
+            .global(json!({"agents":{"auth":{"refresh":{"enabled":false}}}}))
+            .repo(json!({
+                "agents":{"launchMode":"acp"},
+                "workItems":{"source":"local"},
+                "workflows":{"dynamic":{"agentsToModels":{"opencode":["model"]}}}
+            }))
+            .write(&s, Some(session.git_root()));
+        let session = Session::open_at_git_root(
+            session.git_root().to_path_buf(),
+            session.git_root().to_path_buf(),
+            SessionOpenOptions {
+                env: Some(support::env_snapshot(&s)),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        std::fs::write(
+            session.git_root().join(".awman/Dockerfile.opencode"),
+            "FROM scratch\n",
+        )
+        .unwrap();
+        let (engines, runtime) = engines(&s, &session);
+        let mut flags = workflow_flags("7", true);
+        flags.agent = Some("opencode".into());
+        let bus = EventBus::new(1024);
+        let frontend = ApiDispatchFrontend::new("exec workflow", &[], bus.sender());
+        let error = ExecWorkflowCommand::new(flags, engines.clone(), session.clone())
+            .run_with_frontend(Box::new(frontend))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("ACP launch mode is not yet supported for workflow steps"),
+            "{error}"
+        );
+        assert!(
+            runtime.prompts.lock().unwrap().is_empty(),
+            "leader launched"
+        );
+        assert!(
+            !session.git_root().join(".awman/worktrees").exists(),
+            "a worktree was prepared before the refusal"
+        );
+        s.finish();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn all_read_commands_resolve_local_github_and_http_before_launch() {
         let mut s=support::sandbox("command::workflow::work_item_execution::all_read_commands_resolve_local_github_and_http_before_launch");
         s.env_mut().set("TRACKER_TOKEN", "test-token");

@@ -134,9 +134,14 @@ impl Command for ChatCommand {
             prerequisites: Default::default(),
             admitted_project: self.admitted_project,
         };
-        let outcome =
-            launch_session(&self.engines, self.session, intent, self.cancel, frontend.as_mut())
-                .await?;
+        let outcome = launch_session(
+            &self.engines,
+            self.session,
+            intent,
+            self.cancel,
+            frontend.as_mut(),
+        )
+        .await?;
         Ok(ChatOutcome {
             automation: outcome.automation,
             automation_final_message: outcome.automation_final_message,

@@ -263,7 +263,13 @@ pub fn copy_run_tree(
     transform: &FileTransform<'_>,
 ) -> Result<(), EngineError> {
     let staging = source.parent().unwrap_or(source).to_path_buf();
-    copy_tree(source, dest, include, transform, TreeTrust::GuestWritable { staging })
+    copy_tree(
+        source,
+        dest,
+        include,
+        transform,
+        TreeTrust::GuestWritable { staging },
+    )
 }
 
 #[cfg(unix)]
@@ -589,7 +595,11 @@ mod tests {
             std::os::unix::fs::symlink(&locked, dir.path().join("alias")).unwrap();
             std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o555)).unwrap();
             let alias_home = dir.path().join("alias/home");
-            Self { _dir: dir, locked, alias_home }
+            Self {
+                _dir: dir,
+                locked,
+                alias_home,
+            }
         }
         fn entries(&self) -> Vec<std::ffi::OsString> {
             let mut names: Vec<_> = std::fs::read_dir(self.locked.join("home"))
@@ -619,7 +629,10 @@ mod tests {
         let before = home.entries();
         let dest = tempdir();
         seed_from_home(Some(&home.alias_home), ".config/opencode", dest.path()).unwrap();
-        assert_eq!(std::fs::read(dest.path().join("opencode.json")).unwrap(), b"{}");
+        assert_eq!(
+            std::fs::read(dest.path().join("opencode.json")).unwrap(),
+            b"{}"
+        );
 
         // Profile seeding copies from HOME itself, whose parent is locked.
         let tree = tempdir();
@@ -638,8 +651,7 @@ mod tests {
 
         // A single host file (Claude's global config) is read the same way.
         assert_eq!(
-            crate::data::fs::skill_dirs::read_skill_file(&home.alias_home, ".claude.json")
-                .unwrap(),
+            crate::data::fs::skill_dirs::read_skill_file(&home.alias_home, ".claude.json").unwrap(),
             b"{\"a\":1}"
         );
         // Reading creates nothing beside or inside the host tree.
@@ -654,13 +666,19 @@ mod tests {
         let cfg = home.path().join(".config/opencode");
         std::fs::create_dir_all(&cfg).unwrap();
         std::fs::write(other.path().join("opencode.json"), "{}").unwrap();
-        std::os::unix::fs::symlink(other.path().join("opencode.json"), cfg.join("opencode.json"))
-            .unwrap();
+        std::os::unix::fs::symlink(
+            other.path().join("opencode.json"),
+            cfg.join("opencode.json"),
+        )
+        .unwrap();
         let dest = tempdir();
         let err = seed_from_home(Some(home.path()), ".config/opencode", dest.path())
             .unwrap_err()
             .to_string();
-        assert!(err.contains("opencode.json") && err.contains("regular file"), "{err}");
+        assert!(
+            err.contains("opencode.json") && err.contains("regular file"),
+            "{err}"
+        );
     }
 
     #[cfg(unix)]

@@ -129,7 +129,10 @@ impl Drop for ProfileGuard {
         let runtime = self.runtime.clone();
         let leave = async move {
             if let Err(error) = profile
-                .leave(runtime, crate::data::fs::agent_profiles::TurnStateAtExit::Interrupted)
+                .leave(
+                    runtime,
+                    crate::data::fs::agent_profiles::TurnStateAtExit::Interrupted,
+                )
                 .await
             {
                 tracing::warn!(%error, "profile of a failed launch remains closing");

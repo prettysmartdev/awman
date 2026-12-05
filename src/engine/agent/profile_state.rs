@@ -215,21 +215,14 @@ impl ProfileStateSpec {
             return Err(EngineError::Config("output_incomplete".into()));
         }
         let tree = staging.join("tree");
-        super::session_seed::copy_run_tree(
-            run,
-            &tree,
-            &|p| self.selected(p),
-            &|p, b| {
-                let bytes = self.transform(p, b)?;
-                match redaction {
-                    Some(r) if r.is_retired() => {
-                        Err(EngineError::Config("output_incomplete".into()))
-                    }
-                    Some(r) => Ok(r.redact_bytes(&bytes)),
-                    None => Ok(bytes),
-                }
-            },
-        )?;
+        super::session_seed::copy_run_tree(run, &tree, &|p| self.selected(p), &|p, b| {
+            let bytes = self.transform(p, b)?;
+            match redaction {
+                Some(r) if r.is_retired() => Err(EngineError::Config("output_incomplete".into())),
+                Some(r) => Ok(r.redact_bytes(&bytes)),
+                None => Ok(bytes),
+            }
+        })?;
         if redaction.is_some_and(|r| r.is_retired()) {
             return Err(EngineError::Config("output_incomplete".into()));
         }

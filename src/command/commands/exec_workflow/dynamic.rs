@@ -332,8 +332,11 @@ impl ExecWorkflowCommand {
         // A strict-mode leader needs the explicit `--yolo` dynamic mode does
         // not imply. Refuse it now, before any worktree or image is prepared.
         if !flags.yolo_authorized
-            && crate::engine::agent::AgentRegistry::resolve_for_session(&self.session, &leader_agent)?
-                .strict_modes
+            && crate::engine::agent::AgentRegistry::resolve_for_session(
+                &self.session,
+                &leader_agent,
+            )?
+            .strict_modes
         {
             return Err(CommandError::Other(format!(
                 "exec workflow --dynamic: leader agent '{}' requires an explicit --yolo",
@@ -369,6 +372,11 @@ impl ExecWorkflowCommand {
         }
         agents.push(leader_agent.as_str().to_owned());
         let offered_agents = agents.clone();
+        crate::command::commands::workflow_preflight::validate_dynamic_acp_preflight(
+            &offered_agents,
+            &self.session,
+            flags,
+        )?;
         let preflight =
             crate::command::commands::workflow_prerequisites::WorkflowPreflightPlan::dynamic(
                 agents,
@@ -946,6 +954,7 @@ impl ExecWorkflowCommand {
                     &mut engine_rx,
                     leader_grant_env.clone(),
                     project_plan.as_ref(),
+                    worktree_git_mount.as_ref(),
                     &launched,
                 )
                 .await?;
@@ -1390,6 +1399,7 @@ impl ExecWorkflowCommand {
         engine_rx: &mut tokio::sync::mpsc::UnboundedReceiver<EngineRequest>,
         grant_env: Vec<(String, String)>,
         project_plan: Option<&Arc<crate::data::project::ResolvedProjectWorkspace>>,
+        worktree_git_mount: Option<&crate::engine::container::options::OverlaySpec>,
         launched: &LaunchMarker,
     ) -> Result<LeaderDriveOutcome, CommandError> {
         use crate::engine::agent_runtime::execution::{StuckEvent, KILLED_EXIT_CODE};
@@ -1399,6 +1409,17 @@ impl ExecWorkflowCommand {
         let mut command_mounts = Vec::new();
         if let Some(TypedOverlay::Directory(directory)) = work_item_overlay {
             command_mounts.push(directory.clone());
+        }
+        // A Default run's linked worktree needs its repository's Git
+        // directory, as every step gets. The leader only designs the
+        // workflow, so it may read history but never commit.
+        if let Some(mount) = worktree_git_mount {
+            let mut mount = crate::command::commands::worktree_overlay::agent_git_mount(mount);
+            crate::command::commands::workspace_access::restrict_to_access(
+                &mut mount,
+                crate::data::workspace::WorkspaceAccess::ReadOnly,
+            );
+            command_mounts.push(mount);
         }
         let system_prompt = match self
             .output_dir
@@ -1482,29 +1503,30 @@ impl ExecWorkflowCommand {
             &run_opts,
             &credentials,
         )?;
-        for note in
-            crate::command::commands::launch_policy::LaunchPolicy::launch_notices(agent, &run_opts)
-        {
-            shared.lock().unwrap().write_message(note);
-        }
-        // Stamp the squad identity on the dynamic leader too, when this is an
-        // squad-generated workflow, so its container carries the task's
-        // discoverable name and labels.
-        let resolved = match &self.squad_identity {
-            Some(identity) => identity.stamp(resolved)?,
-            None => resolved,
-        };
-        // The leader (or repair) launch as `resolve_leader_model` selected it
-        // (`--leader`, configured `defaultLeader`, else the agent), on the
-        // runtime it is about to be built on. `label` names the role.
-        shared.lock().unwrap().report_launch(leader_launch_facts(
-            agent,
-            model,
-            self.engines.runtime.runtime_kind(),
-            run_opts.launch_mode,
-            label,
-        ));
-        let instance = self.engines.runtime.build(resolved)?;
+        // The leader's native mode is fixed (yolo, authorized in preflight),
+        // so it reports no resolved policy. `label` names the role.
+        let instance = crate::command::launch::build_agent(
+            &self.engines,
+            crate::command::launch::BuildRequest {
+                agent,
+                run_opts: &run_opts,
+                resolved,
+                policy: None,
+                access: crate::data::workspace::WorkspaceAccess::from_read_only(
+                    self.engines.agent_engine.read_only_workspace(),
+                ),
+                step: None,
+                facts: leader_launch_facts(
+                    agent,
+                    model,
+                    self.engines.runtime.runtime_kind(),
+                    run_opts.launch_mode,
+                    label,
+                ),
+                squad: self.squad_identity.as_ref(),
+            },
+            shared.lock().unwrap().as_mut(),
+        )?;
 
         shared.lock().unwrap().write_message(UserMessage {
             level: MessageLevel::Info,

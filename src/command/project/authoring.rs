@@ -195,18 +195,13 @@ pub fn prepare_authoring(
     // Review a custom definition before anything resolves it, for every
     // session: a Default authoring launch prompts exactly as chat does.
     crate::command::commands::agent_trust::ensure_agent_trusted(session, &agent, frontend)?;
-    let project = admit_authoring(
-        engines,
-        session,
-        &agent,
-        request.other_guest_paths,
-    )
-    .inspect_err(|e| {
-        frontend.write_message(UserMessage {
-            level: MessageLevel::Error,
-            text: format!("{label}: project launch was not admitted: {e}"),
-        });
-    })?;
+    let project = admit_authoring(engines, session, &agent, request.other_guest_paths)
+        .inspect_err(|e| {
+            frontend.write_message(UserMessage {
+                level: MessageLevel::Error,
+                text: format!("{label}: project launch was not admitted: {e}"),
+            });
+        })?;
     let credentials = resolve_credentials(engines, session, &agent, label, frontend)?;
     Ok(PreparedAuthoring {
         agent,

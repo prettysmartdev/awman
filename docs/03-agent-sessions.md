@@ -42,6 +42,8 @@ In the TUI, the container window opens immediately and all keyboard input is for
 
 To work on several repositories at once, open the session in a [named project](#agent-sessions-in-a-project).
 
+**Starting in a subdirectory.** When you run `chat` or `exec prompt` from a subdirectory of a Git repository, awman asks what to mount: the repository root or only the current directory (in the CLI, `Mount [r]oot / [c]urrent dir / [a]bort?`; **Enter** picks the root). If you choose the current directory, only that directory is mounted as the workspace. The repository's `.git` directory lies outside it and is not mounted, so Git does not work inside the container: the agent sees plain files with no history, status or commits. Choose the root when the agent needs Git. Non-interactive runs (piped or `--headless`) mount the root without asking. Sessions in a named project and sessions started with `--branch`, `--pr` or `--worktree` do not ask.
+
 Press **Ctrl+C** to exit the agent session when you're done.
 
 `awman chat`'s own exit code is the agent's exit code — a session whose agent
@@ -177,6 +179,10 @@ ACP is **not yet available for `exec workflow` steps**. If a repository sets
 workflow fails before any step starts, directing you to run that agent over ACP
 with `awman chat` or `awman exec prompt` instead — or to set `agents.launchMode` to `stdio`
 for workflows.
+
+With `exec workflow --dynamic`, the same check runs before the leader starts: if the
+leader or any agent offered to it supports ACP, the run is refused before its worktree,
+images or leader exist.
 
 Workflow steps whose agents do **not** support ACP are governed by the global
 `agents.acpFallback` setting, which defaults to `error`:
@@ -1149,6 +1155,8 @@ The token value is never shown in displayed container commands; the mounted `~/.
 
 `env()` overlays pass named host variables into the agent container. Automatically delivered host settings use private copies; changes inside the container are discarded when the execution ends. Account credentials in those copies remain secrets. Explicit directory overlays have their own mount permissions.
 
+awman never follows or copies links when it makes these copies. If a selected entry in an agent's host settings directory is a symbolic link, a special file or a hard link, or the directory has too many entries or is too large, the launch is refused before the container starts. The error names the entry and the fix: replace a link with a regular file (for example, copy the link target in its place) or remove it, or remove unneeded files from an oversized directory, then retry. A settings file that the host agent rewrites while awman copies it, such as `~/.claude.json`, is read again a few times before awman gives up and asks you to retry once that program is idle.
+
 For Codex container launches, awman sets `CODEX_SQLITE_HOME` and a `sqlite_home` CLI override to the private directory, so a host `config.toml` setting cannot redirect the database outside that directory. The directory is removed after the container or microVM exits. File-backed `auth.json` is also copied separately for each execution; session changes do not update host credentials.
 
 ### Host settings injection
@@ -1157,7 +1165,7 @@ For Claude sessions, awman also mounts sanitized copies of your Claude Code sett
 
 | Host file | Container path | Notes |
 |-----------|----------------|-------|
-| `~/.claude.json` | `$HOME/.claude.json` | `oauthAccount` field stripped to prevent broken auth state |
+| `~/.claude.json` | `$HOME/.claude.json` | `oauthAccount` field stripped to prevent broken auth state. Your per-project history (the `projects` entries) is not copied; the container's `/workspace` starts out trusted instead |
 | `~/.claude/settings.json` | `$HOME/.claude/settings.json` | Model preferences and plugins in the staged settings directory |
 
 Your original files are never modified. The copies are created in a temporary directory before each launch and cleaned up when the container exits.

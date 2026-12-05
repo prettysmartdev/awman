@@ -230,12 +230,14 @@ impl AppleBackend {
 /// line), after the same validation the stop/clean paths apply.
 fn apple_listing_rows(stdout: &str) -> Result<Vec<serde_json::Value>, EngineError> {
     validate_apple_listing(stdout)?;
-    Ok(serde_json::from_str::<Vec<serde_json::Value>>(stdout).unwrap_or_else(|_| {
-        stdout
-            .lines()
-            .filter_map(|line| serde_json::from_str(line).ok())
-            .collect()
-    }))
+    Ok(
+        serde_json::from_str::<Vec<serde_json::Value>>(stdout).unwrap_or_else(|_| {
+            stdout
+                .lines()
+                .filter_map(|line| serde_json::from_str(line).ok())
+                .collect()
+        }),
+    )
 }
 
 /// Whether any listed container (running or stopped) carries `awman.project`.
@@ -309,7 +311,10 @@ impl ContainerBackend for AppleBackend {
         ))
     }
     /// A build backend records no content identity for its images.
-    fn image_identity(&self, _tag: &str) -> Result<Option<crate::data::oci_identity::ImageIdentity>, EngineError> {
+    fn image_identity(
+        &self,
+        _tag: &str,
+    ) -> Result<Option<crate::data::oci_identity::ImageIdentity>, EngineError> {
         Ok(None)
     }
     fn image_matches_source(&self, _request: &ImageImportRequest) -> Result<bool, EngineError> {

@@ -241,26 +241,26 @@ pub(super) fn inspect_from_listing(
     backend: &dyn ContainerBackend,
     handle: &AgentHandle,
 ) -> Result<AgentDetail, EngineError> {
-        let running = backend.list_running_all()?;
-        let current = running.iter().find(|h| h.id == handle.id);
-        let stopped = if current.is_none() {
-            backend.list_stopped()?
-        } else {
-            Vec::new()
-        };
-        let current = current
-            .or_else(|| stopped.iter().find(|h| h.id == handle.id))
-            .ok_or_else(|| EngineError::AgentNotFound {
-                id: handle.id.clone(),
-            })?;
-        let reports = backend.capabilities().reports_resource_stats;
-        let is_running = running.iter().any(|h| h.id == handle.id);
-        let stats = if reports && is_running {
-            backend.stats(current)
-        } else {
-            Err(EngineError::Other("resource metrics unavailable".into()))
-        };
-        let mut detail = default_detail(reports, current, stats);
-        detail.running = is_running;
-        Ok(detail)
-    }
+    let running = backend.list_running_all()?;
+    let current = running.iter().find(|h| h.id == handle.id);
+    let stopped = if current.is_none() {
+        backend.list_stopped()?
+    } else {
+        Vec::new()
+    };
+    let current = current
+        .or_else(|| stopped.iter().find(|h| h.id == handle.id))
+        .ok_or_else(|| EngineError::AgentNotFound {
+            id: handle.id.clone(),
+        })?;
+    let reports = backend.capabilities().reports_resource_stats;
+    let is_running = running.iter().any(|h| h.id == handle.id);
+    let stats = if reports && is_running {
+        backend.stats(current)
+    } else {
+        Err(EngineError::Other("resource metrics unavailable".into()))
+    };
+    let mut detail = default_detail(reports, current, stats);
+    detail.running = is_running;
+    Ok(detail)
+}

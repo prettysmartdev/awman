@@ -417,10 +417,23 @@ yolo (API/worker defaults, `--dynamic`, squad) never authorizes them. Such a
 launch is refused at admission, before any side effect: a dynamic run with a
 strict leader is refused before its worktree exists.
 
-Launch configuration ACP is a preference. Where the caller owns a terminal
-that cannot host ACP (workflow steps, automation), a config-sourced ACP setting
-falls back to stdio with a warning. An explicit `--launch-mode acp` that cannot
-be honoured is refused at admission.
+Workflow steps cannot run over ACP: the workflow engine owns each step's
+execution, which ACP's driver would need to own. When `agents.launchMode` is
+`acp`, a workflow with a step whose agent supports ACP is refused before any
+container starts; a step whose agent lacks ACP follows `agents.acpFallback`.
+A dynamic run applies the same rule to its offered agents and leader before
+the leader runs. `--automation` with an ACP launch is refused at admission.
+
+Every agent launch builds through one step, `command::launch::build_agent`:
+prompted sessions, workflow steps (with retries and `on_failure` agents) and
+the dynamic leader. Callers assemble their own run options, because what they
+mount differs; between resolved options and a built instance they share the
+same notices, read-only and native-mode reports, squad identity stamp, build
+and, only after the build, the launch facts. The frontend side is one trait,
+`LaunchReportFrontend`, that both `SessionLaunchFrontend` and
+`ExecWorkflowCommandFrontend` extend. A Default worktree run mounts the
+repository's common Git directory into every step (restricted by the step's
+access) and read-only into the dynamic leader.
 
 Runtime wrappers (`DeferredBackend`, `CommandOwnedRuntime`) implement every
 backend operation explicitly. Operations whose absence changes behavior have

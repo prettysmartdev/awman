@@ -606,18 +606,19 @@ impl CommandLayerFactory {
             agent_session: None,
         };
         let def = launch_engine.resolve_definition(session, &runtime.step_agent)?;
-        let mut profile = crate::command::commands::launch_policy::settings_profile::ProfileGuard::new(
-            crate::command::commands::launch_policy::settings_profile::enter_sync(
-                session,
-                &runtime.step_agent,
-                &request,
-                &run_opts,
-                &def,
+        let mut profile =
+            crate::command::commands::launch_policy::settings_profile::ProfileGuard::new(
+                crate::command::commands::launch_policy::settings_profile::enter_sync(
+                    session,
+                    &runtime.step_agent,
+                    &request,
+                    &run_opts,
+                    &def,
+                    self.engines.runtime.clone(),
+                )
+                .map_err(|e| EngineError::Other(e.to_string()))?,
                 self.engines.runtime.clone(),
-            )
-            .map_err(|e| EngineError::Other(e.to_string()))?,
-            self.engines.runtime.clone(),
-        );
+            );
         run_opts.profile_state = profile.get().map(|p| p.run_state());
         // Resolve keychain credentials so the agent can reach its backend.
         // Mirrors the same step in `chat` and `exec_prompt`. The centralized
@@ -681,25 +682,6 @@ impl CommandLayerFactory {
             &run_opts,
             &credentials,
         )?;
-        {
-            let mut frontend = self.shared.lock().unwrap();
-            for note in crate::command::commands::launch_policy::LaunchPolicy::launch_notices(
-                &runtime.step_agent,
-                &run_opts,
-            ) {
-                frontend.write_message(UserMessage {
-                    level: note.level,
-                    text: format!("workflow step '{}': {}", step.name, note.text),
-                });
-            }
-        }
-        // For a squad-generated workflow, stamp the task's squad name +
-        // labels so this step's container is discoverable by prefix, exactly as
-        // the evaluation leader is. A non-squad run leaves `resolved` untouched.
-        let resolved = match &self.squad_identity {
-            Some(identity) => identity.stamp(resolved)?,
-            None => resolved,
-        };
         // The step's native start mode and mount access, resolved by the same
         // pure rule as chat and exec prompt (WI 0070). The workflow preflight
         // already proved every step can deliver a requested --plan.
@@ -711,19 +693,22 @@ impl CommandLayerFactory {
         } else {
             None
         };
+        let caps = self.engines.runtime.capabilities();
         let policy = crate::command::commands::launch_policy::resolve_agent_policy_pure(
             &crate::command::commands::launch_policy::PureRequest {
                 agent: runtime.step_agent.as_str(),
                 plan: self.flags.plan,
-                yolo: Default::default(),
-                auto: Default::default(),
+                yolo: crate::command::commands::launch_policy::ModeRequest {
+                    value: self.flags.yolo,
+                    explicit: self.flags.yolo_authorized,
+                },
+                auto: crate::command::commands::launch_policy::ModeRequest {
+                    value: self.flags.auto,
+                    explicit: false,
+                },
                 requested_access: workspace_access,
                 engine_read_only: self.engines.agent_engine.read_only_workspace(),
-                runtime_supports_read_only: self
-                    .engines
-                    .runtime
-                    .capabilities()
-                    .read_only_workspace(),
+                runtime_supports_read_only: caps.read_only_workspace(),
                 runtime_name: self.engines.runtime.display_name(),
                 allow_docker: self.flags.allow_docker,
                 plan_kind,
@@ -736,38 +721,33 @@ impl CommandLayerFactory {
         )
         .map_err(|e| EngineError::Other(e.to_string()))?
         .policy;
-        {
-            let mut frontend = self.shared.lock().unwrap();
-            if let Some(message) =
-                LaunchPolicy::native_mode_message(&runtime.step_agent, &policy, Some(&step.name))
-            {
-                frontend.write_message(message);
-            }
-            frontend.report_agent_policy(policy, Some(&step.name));
-            // The launch's facts, as resolved for it: the step's agent (a
-            // custom agent under its own name), the runtime it is built on
-            // and its transport. A main step names its workflow step; an
-            // `on_failure`/merge-fix agent has none (its source carries no
-            // step), so it never keys a parallel slot.
-            let facts = crate::data::launch_metadata::LaunchFacts::agent(
-                runtime.step_agent.clone(),
-                runtime.step_model.clone(),
-            )
-            .on_runtime(self.engines.runtime.runtime_kind())
-            .via(run_opts.launch_mode);
-            frontend.report_launch(match runtime.source.step_name.clone() {
-                Some(step_name) => facts.for_step(step_name),
-                None => facts,
-            });
-        }
-        let instance = self.engines.runtime.build(resolved)?;
-        if workspace_access.is_read_only() {
-            let mut frontend = self.shared.lock().unwrap();
-            frontend.write_message(
-                crate::command::commands::workspace_access::read_only_message(Some(&step.name)),
-            );
-            frontend.report_workspace_access(workspace_access, Some(&step.name));
-        }
+        // A main step names its workflow step; an `on_failure`/merge-fix
+        // agent has none (its source carries no step), so it never keys a
+        // parallel slot.
+        let facts = crate::data::launch_metadata::LaunchFacts::agent(
+            runtime.step_agent.clone(),
+            runtime.step_model.clone(),
+        )
+        .on_runtime(self.engines.runtime.runtime_kind())
+        .via(run_opts.launch_mode);
+        let facts = match runtime.source.step_name.clone() {
+            Some(step_name) => facts.for_step(step_name),
+            None => facts,
+        };
+        let instance = crate::command::launch::build_agent(
+            &self.engines,
+            crate::command::launch::BuildRequest {
+                agent: &runtime.step_agent,
+                run_opts: &run_opts,
+                resolved,
+                policy: Some(&policy),
+                access: workspace_access,
+                step: Some(&step.name),
+                facts,
+                squad: self.squad_identity.as_ref(),
+            },
+            self.shared.lock().unwrap().as_mut(),
+        )?;
         let proxy = AgentFrontendProxy::new(
             self.shared.clone(),
             run_opts.launch_mode == crate::data::config::agents::LaunchMode::Acp,

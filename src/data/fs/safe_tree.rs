@@ -344,9 +344,9 @@ pub(crate) mod platform {
 // canonical-prefix check WI 0137 §3 specifies for "elsewhere".
 #[cfg(not(unix))]
 pub(crate) mod platform {
+    pub(crate) use super::portable::open_beneath as open_host_file;
     pub(crate) use super::portable::{open_beneath, walk};
     pub(crate) use super::portable::{open_beneath as open_context, walk as walk_context};
-    pub(crate) use super::portable::open_beneath as open_host_file;
 }
 
 /// The canonical-prefix fallback (WI 0137 §3) for platforms without

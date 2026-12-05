@@ -122,9 +122,8 @@ pub struct WorkflowSummary {
 /// Layer 2 trait that `ExecWorkflowCommand` calls during its lifecycle.
 #[async_trait]
 pub trait ExecWorkflowCommandFrontend:
-    UserMessageSink
+    crate::command::launch::LaunchReportFrontend
     + AgentFrontend
-    + crate::command::commands::agent_setup::AgentLaunchFrontend
     + WorkflowFrontend
     + WorktreeLifecycleFrontend
     + crate::command::commands::workflow_prerequisites::WorkflowPrerequisiteFrontend
@@ -144,28 +143,6 @@ pub trait ExecWorkflowCommandFrontend:
     fn report_workflow_summary(&mut self, summary: &WorkflowSummary);
 
     fn report_workflow_context_path(&mut self, _host_path: &std::path::Path) {}
-
-    /// A launch's workspace is mounted read-only (WI 0152). Called by the
-    /// command once per run with `step: None` when the command-level
-    /// `--read-only-workspace` is set. Each read-only step launch is reported
-    /// through the `Info` message `Step '<name>': workspace mounted
-    /// read-only; …` (the step factory talks to the shared frontend, which
-    /// reaches this method too, with `step: Some(name)`). Presentation only.
-    fn report_workspace_access(
-        &mut self,
-        _access: crate::data::workspace::WorkspaceAccess,
-        _step: Option<&str>,
-    ) {
-    }
-
-    /// The resolved native start mode, mount access and transport of one
-    /// agent step (WI 0070), with `step: Some(name)`. Presentation only.
-    fn report_agent_policy(
-        &mut self,
-        _policy: crate::data::agent_policy::ResolvedAgentPolicy,
-        _step: Option<&str>,
-    ) {
-    }
 
     /// Persist teardown inputs before starting work on a durable API command.
     fn record_cancel_cleanup(

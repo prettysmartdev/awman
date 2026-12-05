@@ -61,6 +61,9 @@ pub fn build_instance(
             return Err(CommandError::from(e));
         }
     };
+    for note in LaunchPolicy::launch_notices(agent, run_opts) {
+        frontend.write_message(note);
+    }
     engines.runtime.build(options).map_err(|e| {
         frontend.write_message(UserMessage {
             level: MessageLevel::Error,

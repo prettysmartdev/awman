@@ -337,7 +337,9 @@ fn dispatch_accepts_equal_effective_values_and_session_options_but_refuses_proce
 /// daemon (design.md "Process-scoped and session-scoped settings").
 #[test]
 fn repository_config_cannot_set_process_scoped_keys() {
-    let s = support::sandbox("daemon::process_config::repository_config_cannot_set_process_scoped_keys");
+    let s = support::sandbox(
+        "daemon::process_config::repository_config_cannot_set_process_scoped_keys",
+    );
     write_config(&s, "builtin");
     for (name, value, key) in [
         (
@@ -354,17 +356,17 @@ fn repository_config_cannot_set_process_scoped_keys() {
         let repo = awman_test_support::fixtures::RepoBuilder::new(&s, name)
             .file(".awman/config.json", serde_json::to_string(&value).unwrap())
             .init();
-        let err = Session::open_at_git_root(
+        let err = match Session::open_at_git_root(
             repo.path().to_path_buf(),
             repo.path().to_path_buf(),
             SessionOpenOptions {
                 env: Some(support::env_snapshot(&s)),
                 ..Default::default()
             },
-        )
-        .err()
-        .expect("a repository process-scoped key is refused")
-        .to_string();
+        ) {
+            Ok(_) => panic!("a repository process-scoped key is refused"),
+            Err(e) => e.to_string(),
+        };
         assert!(err.contains(key) && err.contains("global config"), "{err}");
     }
     s.finish();

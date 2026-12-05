@@ -665,7 +665,11 @@ pub async fn run_remote_spec_edit_with_overlays(
         Err(e) => return Err(discard_draft(prepared.draft, frontend, e)),
     };
     if cancel.is_cancelled() {
-        return Err(discard_draft(prepared.draft, frontend, CommandError::Aborted));
+        return Err(discard_draft(
+            prepared.draft,
+            frontend,
+            CommandError::Aborted,
+        ));
     }
     // Facts describe the instance that was built.
     frontend.report_launch(facts);
@@ -698,16 +702,15 @@ pub async fn run_remote_spec_edit_with_overlays(
         source,
         git_root,
     });
-    let outcome =
-        wait_with_draft_sync(
-            &mut execution,
-            engines.runtime.clone(),
-            running,
-            events,
-            cancel,
-            &mut *frontend,
-        )
-        .await;
+    let outcome = wait_with_draft_sync(
+        &mut execution,
+        engines.runtime.clone(),
+        running,
+        events,
+        cancel,
+        &mut *frontend,
+    )
+    .await;
     frontend.wait_output_drained().await;
     frontend.finish_agent_session(outcome.execution.as_ref().map_or(1, |info| info.exit_code));
 

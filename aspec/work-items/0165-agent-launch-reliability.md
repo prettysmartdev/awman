@@ -309,21 +309,20 @@ baseline shows):
 | C1–C5, C7 | `command::launch` pipeline (admit → prepare → start → run → tail). Chat and exec prompt are thin callers; `preflight_project_session` removed. One `SessionLaunchFrontend` per surface. ACP diagnostics go through `AcpFrontend::report_diagnostic`/`take_diagnostics`. Mount scope is honoured through `Session::scoped_to_directory`/`MountAuthority::narrowed_to`. Chat now receives granted fixed Git identities like exec prompt. |
 | Headless I/O regression | `begin_agent_session()` always takes the frontend's session I/O; the frontend decides headless versus PTY. |
 | A1–A5 | Authoring runs trust review for every session and makes the image ready; facts are reported after build; launch failures are reported once. Audits build on the invocation runtime. Remote spec edit gains image readiness, pre-launch cancel and stop/remove on cancel. |
-| W1 | Config ACP falls back to stdio for workflows, with a warning. |
+| W1 | Config ACP still refuses a workflow with an ACP-capable step (owner decision). A dynamic run now refuses before the leader runs, checking the offered agents and leader. |
 | W2 | Documented policy kept; a strict dynamic leader is refused in preflight. |
 | W3 | `ProfileGuard` leaves a failed step's profile; workflows reconcile profiles before steps. |
 | W5 | A leader that exits nonzero without a workflow is a leader failure. |
 | W6 | `validate_workflow_runtime` runs before discovery and worktrees. |
 | W7 | Default worktree steps mount the common Git directory, restricted by access. |
+| W8 | `launch::build_agent` is the one build step for prompted sessions, workflow steps and the dynamic leader. Steps and the leader now report launch facts after the build, step policy reports carry the real yolo/auto, and the leader gets the worktree Git directory read-only. Helper (`new`/`edit`) launches show launch notices. Step run-option assembly stays in the workflow factory: its mounts (step views, squad workspace, per-step overlays) genuinely differ, and the factory boundary is synchronous. |
 | S1 | Queued project jobs run their admitted primary agent. |
 | S2 | Squad credential failures name the reason. |
 
 Open:
 
 - W4: refuse parallel steps sharing an agent and settings profile.
-- W8: move workflow step and leader assembly onto the shared prepare/start stages. This needs a synchronous start entry for the workflow factory.
 - Queued jobs: take mode defaults the way ordinary dispatch does.
 - Docker/Apple: refuse an image with a non-root user and no HOME.
 - Copilot `--auto` and OpenCode 1 `--yolo` are dropped silently.
-- User docs for the changed behavior: docs/03 ACP-in-workflows and mount scope, docs/05.
 - Registered gate evidence. The local gate needs `AWMAN_TEST_TMPROOT` at a path short enough for Unix sockets (about 20 bytes, for example `/tmp/awt`). Under the default macOS temp root every suite is `BLOCKED[tempdir]`.

@@ -17,10 +17,13 @@
 //!    error wins; later cleanup failures become warnings.
 
 mod admit;
+mod build;
 mod prepare;
 mod run;
 mod tail;
 
+pub use build::LaunchReportFrontend;
+pub(crate) use build::{build_agent, BuildRequest};
 pub(crate) use prepare::ensure_image;
 
 use std::path::PathBuf;
@@ -29,40 +32,23 @@ use tokio_util::sync::CancellationToken;
 
 use crate::command::commands::launch_policy::settings_profile::ProfileRequest;
 use crate::command::commands::launch_policy::ModeRequest;
+use crate::command::dispatch::catalogue::SessionWorktreeTarget;
 use crate::command::dispatch::Engines;
 use crate::command::error::CommandError;
 use crate::command::worker::project::AdmittedProjectJob;
 use crate::data::config::LaunchMode;
-use crate::data::message::{MessageLevel, UserMessage, UserMessageSink};
+use crate::data::message::{MessageLevel, UserMessage};
 use crate::data::session::Session;
-use crate::command::dispatch::catalogue::SessionWorktreeTarget;
 use crate::data::workspace::WorkspaceAccess;
 
 /// What a frontend presents for a prompted-session launch. One
 /// implementation per surface serves both `chat` and `exec prompt`, so the
 /// two commands present identically everywhere.
 pub trait SessionLaunchFrontend:
-    UserMessageSink
-    + crate::command::commands::agent_setup::AgentLaunchFrontend
-    + crate::engine::acp::AcpFrontend
-    + Send
-    + Sync
+    LaunchReportFrontend + crate::engine::acp::AcpFrontend + Send + Sync
 {
     /// The linked worktree the launch runs in.
     fn report_session_worktree(&mut self, _path: &std::path::Path, _branch: Option<&str>) {}
-
-    /// The launch's workspace is mounted read-only. Called once, only for a
-    /// read-only launch, after the `Info` message the pipeline writes.
-    fn report_workspace_access(&mut self, _access: WorkspaceAccess, _step: Option<&str>) {}
-
-    /// The resolved native start mode, mount access and transport (WI 0070).
-    /// Presentation only: the decision is already made.
-    fn report_agent_policy(
-        &mut self,
-        _policy: crate::data::agent_policy::ResolvedAgentPolicy,
-        _step: Option<&str>,
-    ) {
-    }
 }
 
 /// A prompted-session launch as its command describes it. Everything here is
@@ -121,8 +107,13 @@ pub async fn launch_session(
     let outcome = async {
         let prepared =
             prepare::prepare(engines, &invoker, &intent, &admitted, &mut tail, frontend).await?;
-        let started = start(engines, &intent, &admitted, prepared, &mut tail, &cancel, frontend)?;
-        run::run(engines, &intent, &admitted, started, &mut tail, &cancel, frontend).await
+        let started = start(
+            engines, &intent, &admitted, prepared, &mut tail, &cancel, frontend,
+        )?;
+        run::run(
+            engines, &intent, &admitted, started, &mut tail, &cancel, frontend,
+        )
+        .await
     }
     .await
     .inspect_err(|e| report(frontend, intent.label, e));
@@ -149,8 +140,8 @@ pub(crate) struct Started {
     session: Session,
 }
 
-/// Stage 3: resolve the paradigm options and report the resolved policy,
-/// build on the admitted runtime, then report the facts of what was built.
+/// Stage 3: resolve the paradigm options, re-check a queued job against them,
+/// then [`build_agent`].
 fn start(
     engines: &Engines,
     intent: &SessionLaunch,
@@ -160,7 +151,6 @@ fn start(
     cancel: &CancellationToken,
     frontend: &mut dyn SessionLaunchFrontend,
 ) -> Result<Started, CommandError> {
-    use crate::command::commands::launch_policy::LaunchPolicy;
     let prepare::Prepared {
         session,
         run_opts,
@@ -168,10 +158,12 @@ fn start(
         acp,
         automation_channel,
     } = prepared;
-    let resolved =
-        admitted
-            .launch_engine
-            .resolve_agent_options(&session, &admitted.agent, &run_opts, &credentials)?;
+    let resolved = admitted.launch_engine.resolve_agent_options(
+        &session,
+        &admitted.agent,
+        &run_opts,
+        &credentials,
+    )?;
     if let Some(job) = &intent.admitted_project {
         job.recheck_launch(engines, &admitted.agent)?;
         job.validate_mount_union(&resolved)?;
@@ -181,31 +173,25 @@ fn start(
         return Err(CommandError::Aborted);
     }
 
-    for note in LaunchPolicy::launch_notices(&admitted.agent, &run_opts) {
-        frontend.write_message(note);
-    }
-    if admitted.workspace_access.is_read_only() {
-        frontend.write_message(
-            crate::command::commands::workspace_access::read_only_message(None),
-        );
-        frontend.report_workspace_access(admitted.workspace_access, None);
-    }
-    if let Some(message) =
-        LaunchPolicy::native_mode_message(&admitted.agent, &admitted.policy.policy, None)
-    {
-        frontend.write_message(message);
-    }
-    frontend.report_agent_policy(admitted.policy.policy.clone(), None);
-    let instance = engines.runtime.build(resolved)?;
-    // Facts describe the instance that was built, never only a request.
-    frontend.report_launch(
-        crate::data::launch_metadata::LaunchFacts::agent(
-            admitted.agent.clone(),
-            run_opts.model.clone(),
-        )
-        .on_runtime(engines.runtime.runtime_kind())
-        .via(run_opts.launch_mode),
-    );
+    let instance = build_agent(
+        engines,
+        BuildRequest {
+            agent: &admitted.agent,
+            run_opts: &run_opts,
+            resolved,
+            policy: Some(&admitted.policy.policy),
+            access: admitted.workspace_access,
+            step: None,
+            facts: crate::data::launch_metadata::LaunchFacts::agent(
+                admitted.agent.clone(),
+                run_opts.model.clone(),
+            )
+            .on_runtime(engines.runtime.runtime_kind())
+            .via(run_opts.launch_mode),
+            squad: None,
+        },
+        frontend,
+    )?;
     tail.bind_instance(instance.as_ref())?;
     frontend.write_message(UserMessage {
         level: MessageLevel::Info,

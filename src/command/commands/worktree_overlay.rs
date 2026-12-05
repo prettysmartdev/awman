@@ -25,3 +25,14 @@ pub(crate) fn worktree_git_overlay(
         permission: crate::engine::container::options::OverlayPermission::ReadWrite,
     }))
 }
+
+/// The worktree Git overlay as an agent container's command mount.
+pub(crate) fn agent_git_mount(
+    overlay: &crate::engine::container::options::OverlaySpec,
+) -> crate::engine::overlay::DirectorySpec {
+    crate::engine::overlay::DirectorySpec {
+        host: overlay.host_path.to_string_lossy().into_owned(),
+        container: overlay.container_path.to_string_lossy().into_owned(),
+        permission: overlay.permission,
+    }
+}

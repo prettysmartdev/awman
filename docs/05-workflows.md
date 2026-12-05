@@ -249,6 +249,8 @@ Workflows can include optional `setup` and `teardown` sections to prepare the en
 
 All setup and teardown steps execute inside the project's **base container image** — the same isolated Docker container used for agent steps. Workflow commands run in fresh containers; host prerequisite operations include Git metadata probes, an explicitly requested local identity write, fixed `gh auth` commands, and token acquisition. Repository acquisition commands require exact-executable approval; globally configured acquisition commands use the operator's existing authorization and are listed in every report. Each step container is built with only that step's overlays and is removed as soon as the step finishes. In the TUI and an interactive CLI session, steps use an attached terminal, including Git operations that use a granted SSH key. Runs holding token grants use filtered, streamed output instead — see [Container execution model](#container-execution-model).
 
+Docker Sandboxes (`sbx`) cannot run setup or teardown containers. A workflow with a `setup` or `teardown` section is refused on that runtime before any worktree, image, credential or step is prepared.
+
 ### Workflow prerequisite checks
 
 Before starting a workflow, awman checks its agent images, credentials, Git requirements and container tools together. Static workflows check their specific steps; dynamic workflows check all possible workflow requirements and all agents available to the leader. This single pass finishes before the leader or any workflow step starts. In an interactive run, awman shows a report and asks before using host credentials. In headless runs, it uses only credentials already available through the selected policy or explicit flags; `--yes` does not grant credentials. If requirements remain unresolved, a headless static workflow fails before launch by default; interactive, dynamic and squad runs warn by default. Set `--prerequisite-unresolved warn` to continue with a warning, or `fail` to stop when a requirement remains missing or needs consent.
@@ -1111,6 +1113,8 @@ value always wins.
 committed on it. If Git cannot delete the branch (for example, it is checked out
 in another worktree), the run stops with Git's error and the branch is left
 intact, together with the original checkout and its uncommitted files. Recreate also refuses a target that has been switched to a different branch.
+
+Every agent step in a `--worktree` run also gets the repository's shared Git directory mounted, because a linked worktree keeps its history there, so Git works inside the step. A step with a read-only workspace (`read_only_workspace = true` or `--read-only-workspace`) gets that Git directory read-only too. A runtime that cannot mount it, Docker Sandboxes, refuses `--worktree` outside a named project before the worktree is created or any step runs.
 
 Host-side Git operations disable repository hooks, fsmonitor, signing, automatic maintenance and configured external content drivers (filters, diff and merge drivers). Git commands run by agents inside their containers retain their usual repository configuration.
 

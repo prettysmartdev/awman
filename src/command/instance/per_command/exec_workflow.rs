@@ -8,6 +8,8 @@ use crate::command::instance::frontend::InstanceCommandFrontend;
 use crate::data::dialog::{DialogRequest, DialogResponse};
 use crate::data::message::UserMessageSink;
 
+impl crate::command::launch::LaunchReportFrontend for InstanceCommandFrontend {}
+
 impl ExecWorkflowCommandFrontend for InstanceCommandFrontend {
     fn report_workflow_context_path(&mut self, host_path: &std::path::Path) {
         self.workflow

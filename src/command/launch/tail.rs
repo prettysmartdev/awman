@@ -209,9 +209,21 @@ mod tests {
 
     #[test]
     fn interactive_success_is_complete_and_unconfirmed_headless_is_unknown() {
-        assert!(matches!(turn_state(false, true, true), TurnStateAtExit::Interrupted));
-        assert!(matches!(turn_state(true, false, false), TurnStateAtExit::Complete));
-        assert!(matches!(turn_state(true, true, true), TurnStateAtExit::Complete));
-        assert!(matches!(turn_state(true, false, true), TurnStateAtExit::Unknown));
+        assert!(matches!(
+            turn_state(false, true, true),
+            TurnStateAtExit::Interrupted
+        ));
+        assert!(matches!(
+            turn_state(true, false, false),
+            TurnStateAtExit::Complete
+        ));
+        assert!(matches!(
+            turn_state(true, true, true),
+            TurnStateAtExit::Complete
+        ));
+        assert!(matches!(
+            turn_state(true, false, true),
+            TurnStateAtExit::Unknown
+        ));
     }
 }

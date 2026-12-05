@@ -300,7 +300,11 @@ impl AgentRuntimeEngine for CommandOwnedRuntime {
         self.inner.reattach_after_owner_exit()
     }
 
-    fn remove_agent_checked(&self, handle: &AgentHandle, execution: &str) -> Result<(), EngineError> {
+    fn remove_agent_checked(
+        &self,
+        handle: &AgentHandle,
+        execution: &str,
+    ) -> Result<(), EngineError> {
         self.inner.remove_agent_checked(handle, execution)
     }
 

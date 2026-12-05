@@ -822,22 +822,21 @@ impl Session {
     /// its mount authority is narrowed through `MountAuthority::narrowed_to`.
     pub fn scoped_to_directory(&self, dir: &Path) -> Result<Self, DataError> {
         let mount_authority = match &self.mount_authority {
-            SessionMountAuthority::Granted(authority) => SessionMountAuthority::Granted(
-                authority
-                    .narrowed_to(dir)
-                    .map_err(|e| DataError::InvalidPath {
+            SessionMountAuthority::Granted(authority) => {
+                SessionMountAuthority::Granted(authority.narrowed_to(dir).map_err(|e| {
+                    DataError::InvalidPath {
                         path: dir.into(),
                         reason: e.to_string(),
-                    })?,
-            ),
+                    }
+                })?)
+            }
             other => other.clone(),
         };
-        let dir = crate::data::mount_authority::canonical(dir).map_err(|e| {
-            DataError::InvalidPath {
+        let dir =
+            crate::data::mount_authority::canonical(dir).map_err(|e| DataError::InvalidPath {
                 path: dir.into(),
                 reason: e.to_string(),
-            }
-        })?;
+            })?;
         let mut session = Self::open_worktree_with_invoker_config(dir.clone(), dir, self)?;
         session.is_git_repo = false;
         session.mount_authority = mount_authority;

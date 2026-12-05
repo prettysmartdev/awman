@@ -12,9 +12,9 @@ Dynamic workflows are useful when:
 - You want a custom workflow per work item rather than reusing a generic template
 - You're running in fully autonomous mode and want end-to-end execution from a single command
 
-When selecting `cursor` or `opencode-v2` for the leader or steps, pass `--yolo` explicitly: implied automation defaults do not authorize their broad approval modes, and such launches are refused.
+When selecting `cursor` or `opencode-v2` for the leader or steps, pass `--yolo` explicitly: implied automation defaults do not authorize their broad approval modes, and such launches are refused. A `cursor` or `opencode-v2` leader without an explicit `--yolo` is refused before the worktree is created.
 
-Dynamic mode always implies `--yolo`, `--worktree`, and a `context(workflow)` overlay. Local runs use an isolated Git worktree; remote sessions reuse their isolated clone. The leader and workflow steps share a context directory for coordination.
+Dynamic mode always implies `--yolo`, `--worktree`, and a `context(workflow)` overlay. Local runs use an isolated Git worktree; remote sessions reuse their isolated clone. The leader and workflow steps share a context directory for coordination. The leader can read the repository's Git history in its worktree, but its Git directory is mounted read-only: the leader designs the workflow and never commits.
 
 ---
 
@@ -321,7 +321,7 @@ Other WCB actions work identically to a regular step:
 
 ## Repair loop
 
-If the leader's `workflow.toml` is missing, fails to parse, or references agents the project does not have, awman does not abort immediately. Instead, it launches a **repair agent**, using the leader's agent and model, with a prompt that includes the exact validation error and the workflow format documentation.
+If the leader exits with a nonzero code before writing `workflow.toml`, awman reports a leader failure with that exit code and does not start a repair agent. Otherwise, if the leader's `workflow.toml` is missing, fails to parse, or references agents the project does not have, awman does not abort immediately. Instead, it launches a **repair agent**, using the leader's agent and model, with a prompt that includes the exact validation error and the workflow format documentation.
 
 The repair loop runs up to **3 times** before giving up:
 
@@ -449,13 +449,17 @@ Dynamic mode always enforces `--yolo`, `--worktree`, and `--overlay context(work
 | Situation | Behaviour |
 |-----------|-----------|
 | Work item file not found or unreadable | Hard error before any container work; the file is required for the leader prompt |
-| Leader writes nothing (no `workflow.toml`) | Repair loop: missing-file error passed to repair agent |
+| Leader exits with a nonzero code without writing `workflow.toml` | Leader failure reported with its exit code; repair loop is not entered |
+| Leader exits cleanly (or is stopped by the countdown) without writing `workflow.toml` | Repair loop: missing-file error passed to repair agent |
 | Leader writes invalid TOML | Repair loop: parse error passed to repair agent |
 | Leader references an unknown agent | Repair loop: agent validation error lists unknown agents and available ones |
 | Repair agent exhausts 3 attempts | Final error surfaced with the file path for manual inspection |
 | Repair agent deletes the file instead of fixing it | Treated as missing-file error on next validation pass; repair loop continues |
 | Leader references a valid agent with no built image | Image is built automatically before the workflow starts (not a repair-loop error) |
 | Agent image build fails | Hard error with build output; workflow does not start; repair loop is not entered |
+| `cursor` or `opencode-v2` leader without an explicit `--yolo` | Refused before the worktree is created |
+| `agents.launchMode` is `acp` and the leader or an offered agent supports ACP | Refused before the leader runs; see [Workflows and unsupported agents](03-agent-sessions.md#workflows-and-unsupported-agents) |
+| Runtime cannot mount the worktree's Git directory (Docker Sandboxes, outside a named project) | Refused before the worktree is created |
 | Leader modifies source files outside the context directory | Dynamic run aborts before executing the generated workflow; changed paths are reported |
 | User restarts the leader via WCB | Current leader container killed, `workflow.toml` deleted, fresh leader launched |
 | Esc during the leader yolo countdown | Countdown cancelled; leader stays running for further interaction |

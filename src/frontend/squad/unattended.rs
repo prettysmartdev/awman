@@ -756,6 +756,8 @@ impl WorktreeLifecycleFrontend for UnattendedFrontend {
     }
 }
 
+impl crate::command::launch::LaunchReportFrontend for UnattendedFrontend {}
+
 impl ExecWorkflowCommandFrontend for UnattendedFrontend {
     fn report_workflow_summary(&mut self, summary: &WorkflowSummary) {
         tracing::info!(

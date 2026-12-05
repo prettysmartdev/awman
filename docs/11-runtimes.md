@@ -391,7 +391,7 @@ Importing enforces safety limits: a total archive of up to 32 GiB, up to 8 GiB p
 
 | Key | Default | Meaning |
 |---|---|---|
-| `runtime.builtin.stateDir` | `<AWMAN_HOME>/builtin` | Private builtin runtime state root for imported images, VM/session state, catalog and control sockets. The directory is process-wide: every builtin session in the awman process uses it, and a repo `runtime.builtin.stateDir` that resolves to a different directory is rejected at launch with an error naming both paths. Must be an absolute path without `..`, owned by you with mode `0700`, and contain no symlinks. Keep it short: control sockets live below it and paths are limited to about 100 bytes (`socket path … is longer than the … limit; configure a shorter builtin state directory`). `AWMAN_BUILTIN_STATE_DIR` overrides config for the process. |
+| `runtime.builtin.stateDir` | `<AWMAN_HOME>/builtin` | Private builtin runtime state root for imported images, VM/session state, catalog and control sockets. The directory is process-wide: every builtin session in the awman process uses it, so the key is global-only, and a repository or project config file that sets it is a configuration error naming the key. Must be an absolute path without `..`, owned by you with mode `0700`, and contain no symlinks. Keep it short: control sockets live below it and paths are limited to about 100 bytes (`socket path … is longer than the … limit; configure a shorter builtin state directory`). `AWMAN_RUNTIME_BUILTIN_STATE_DIR` overrides config for the process. |
 | `runtime.builtin.vcpus` | `2` | Whole vCPUs per session VM, 1–255. Fractional values are rejected, never rounded. |
 | `runtime.builtin.memory` | `4GiB` | Requested guest RAM, 128MiB or more. Allow additional host memory for VM overhead. |
 | `runtime.builtin.rootDisk` | `30GiB` | Writable root disk per session VM, 256MiB or more: the space the agent has for everything outside its mounts (`/`, its home directory, installed packages). The disk file is sparse, so it only uses host space as the agent writes. |
@@ -402,7 +402,7 @@ Importing enforces safety limits: a total archive of up to 32 GiB, up to 8 GiB p
 | `runtime.builtin.registries` | `{}` | Per-registry settings. |
 | `runtime.builtin.network` | `{"mode":"public"}` | Guest network policy — see [Network](#network) below. |
 
-Builtin VM settings are resolved per session from that session's own repo, in the TUI, the API and squad alike. A repo's `vcpus`, `memory`, `rootDisk`, `mountQuota`, `registries` and `network` override the corresponding global values for the sessions launched in that repo (`network` subject to the ceiling below), so two repos served by one awman process can run with different limits. `runtime.builtin.stateDir` is the one process-wide setting: a repo value that resolves to a different directory than the one the process uses refuses the launch with an error naming both paths; remove it from the repo config or set it to the process's path. `vcpus`, `memory`, `rootDisk` and `mountQuota` can be changed with `awman config set` (for example `awman config set runtime.builtin.vcpus 4 --global`). The object-valued keys are shown read-only by `awman config show`; edit them in the JSON file. The `runtime.builtin` settings are only used when `runtime.kind` is `builtin`, and an invalid one is an error naming the bad key.
+Builtin VM settings are resolved per session from that session's own repo, in the TUI, the API and squad alike. A repo's `vcpus`, `memory`, `rootDisk`, `mountQuota`, `registries` and `network` override the corresponding global values for the sessions launched in that repo (`network` subject to the ceiling below), so two repos served by one awman process can run with different limits. `runtime.builtin.stateDir` is the one process-wide setting: it is global-only, and a repo config file that sets it is a configuration error; move the value to the global config (see [Settings fixed for an awman process](07-configuration.md#settings-fixed-for-an-awman-process)). `vcpus`, `memory`, `rootDisk` and `mountQuota` can be changed with `awman config set` (for example `awman config set runtime.builtin.vcpus 4 --global`). The object-valued keys are shown read-only by `awman config show`; edit them in the JSON file. The `runtime.builtin` settings are only used when `runtime.kind` is `builtin`, and an invalid one is an error naming the bad key.
 
 The builtin runtime refuses startup if any of these Microsandbox override variables is set: `MSB_PATH`, `MSB_LIBKRUNFW_PATH`, `MSB_AGENTD_PATH`, `MSB_HOME`, `MSB_BACKEND`, `MSB_CONFIG_PATH`, `MSB_PROFILE`, `MSB_CACHE_DIR`, `MSB_SANDBOXES_DIR`, `MSB_VOLUMES_DIR`, `MSB_SNAPSHOTS_DIR`, `MSB_LOGS_DIR`, or `MSB_SECRETS_DIR`. Unset the named variable and retry.
 
@@ -675,6 +675,9 @@ authentication.
   refused on `opencode`, `cline` and `antigravity`.
 - `cursor` and `opencode-v2` are refused (no per-execution isolation).
 - Named [projects](#projects-and-runtimes) are refused.
+- `exec workflow` refuses a workflow with `setup` or `teardown` steps, and
+  `--worktree` or `--dynamic` runs, before any worktree, image or step is
+  prepared.
 - awman never deletes a sandbox; removal is always your `sbx rm`.
 
 ---
