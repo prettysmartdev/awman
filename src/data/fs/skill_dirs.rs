@@ -235,27 +235,9 @@ impl SkillDirs {
                         reason: "skill_delivery_unsupported: invalid native skills path".into(),
                     });
                 }
-                let mut cursor = root.clone();
-                let mut exists = true;
-                for component in relative.components() {
-                    cursor.push(component);
-                    match std::fs::symlink_metadata(&cursor) {
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                            exists = false;
-                            break;
-                        }
-                        Err(e) => return Err(DataError::io(&cursor, e)),
-                        Ok(meta) if !meta.is_dir() || meta.file_type().is_symlink() => {
-                            return Err(DataError::InvalidPath {
-                                path: cursor,
-                                reason: "skill_delivery_unsupported: native skill paths must be real directories".into(),
-                            });
-                        }
-                        Ok(_) => {}
-                    }
-                }
-                if exists && !masks.contains(&cursor) {
-                    masks.push(cursor);
+                let path = root.join(relative);
+                if native_dir_exists(root, relative)? && !masks.contains(&path) {
+                    masks.push(path);
                 }
             }
         }
@@ -370,6 +352,59 @@ impl SkillDirs {
         }
         slugs.sort();
         slugs
+    }
+}
+
+/// Whether `<root>/<relative>` is an existing native skill directory, walked
+/// from a held descriptor with no-follow opens: the root is guest-writable,
+/// so a link or non-directory on the way refuses delivery rather than being
+/// followed (design.md "Host settings delivery").
+#[cfg(unix)]
+fn native_dir_exists(root: &Path, relative: &Path) -> Result<bool, DataError> {
+    use crate::data::fs::safe_tree::platform;
+    let classify = |path: PathBuf, error: std::io::Error| match error.raw_os_error() {
+        Some(libc::ENOENT) => Ok(false),
+        Some(libc::ELOOP | libc::ENOTDIR) => Err(not_a_real_directory(path)),
+        _ => Err(DataError::io(&path, error)),
+    };
+    let mut dir = match platform::context_root(root, false) {
+        Ok(dir) => dir,
+        Err(error) => return classify(root.to_path_buf(), error),
+    };
+    let mut cursor = root.to_path_buf();
+    for component in relative.components() {
+        cursor.push(component);
+        dir = match platform::open_dir_at(&dir, component.as_os_str()) {
+            Ok(child) => child,
+            Err(error) => return classify(cursor, error),
+        };
+    }
+    Ok(true)
+}
+
+/// Platforms without descriptor-relative no-follow opens check each
+/// component's own metadata.
+#[cfg(not(unix))]
+fn native_dir_exists(root: &Path, relative: &Path) -> Result<bool, DataError> {
+    let mut cursor = root.to_path_buf();
+    for component in relative.components() {
+        cursor.push(component);
+        match std::fs::symlink_metadata(&cursor) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(DataError::io(&cursor, e)),
+            Ok(meta) if !meta.is_dir() || meta.file_type().is_symlink() => {
+                return Err(not_a_real_directory(cursor))
+            }
+            Ok(_) => {}
+        }
+    }
+    Ok(true)
+}
+
+fn not_a_real_directory(path: PathBuf) -> DataError {
+    DataError::InvalidPath {
+        path,
+        reason: "skill_delivery_unsupported: native skill paths must be real directories".into(),
     }
 }
 

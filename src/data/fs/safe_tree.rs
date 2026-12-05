@@ -235,7 +235,7 @@ pub(crate) mod platform {
         OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC
     }
 
-    fn open_dir_at(dir: &OwnedFd, name: &std::ffi::OsStr) -> io::Result<OwnedFd> {
+    pub(crate) fn open_dir_at(dir: &OwnedFd, name: &std::ffi::OsStr) -> io::Result<OwnedFd> {
         Ok(openat(dir, name, dir_flags(), Mode::empty())?)
     }
 
