@@ -46,7 +46,16 @@ pub(super) async fn run(
         setup.path().to_path_buf()
     };
     // Admit the launch before the seed exists (WI 0118).
-    let prepared = prepare_new(command, LABEL, frontend)?;
+    let prepared = prepare_new(
+        command,
+        LABEL,
+        &super::NewSessionModes {
+            yolo: f.yolo,
+            yolo_authorized: f.yolo_authorized,
+            non_interactive: f.non_interactive,
+        },
+        frontend,
+    )?;
     require_destination(&prepared, f.global, &path, LABEL, frontend)?;
     let created_dirs = missing_dirs(&dir);
     write_seed(&root, &path, &seed)?;

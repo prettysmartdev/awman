@@ -17,14 +17,15 @@
 //!    error wins; later cleanup failures become warnings.
 
 mod admit;
+pub(crate) mod audit;
 mod build;
 pub(crate) mod credentials;
 mod prepare;
 mod run;
 mod tail;
 
-pub use build::LaunchReportFrontend;
-pub(crate) use build::{build_agent, BuildRequest};
+pub(crate) use build::{build_agent, build_agent_checked, BuildRequest};
+pub use build::{LaunchReportFrontend, LaunchReports};
 pub(crate) use prepare::ensure_image;
 pub(crate) use tail::turn_state;
 
@@ -150,8 +151,8 @@ pub(crate) struct Started {
     session: Session,
 }
 
-/// Stage 3: resolve the paradigm options, re-check a queued job against them,
-/// then [`build_agent`].
+/// Stage 3: check for cancellation, then [`build_agent_checked`]: resolve
+/// the paradigm options, re-check a queued job against them, build.
 fn start(
     engines: &Engines,
     intent: &SessionLaunch,
@@ -168,27 +169,18 @@ fn start(
         acp,
         automation_channel,
     } = prepared;
-    let resolved = admitted.launch_engine.resolve_agent_options(
-        &session,
-        &admitted.agent,
-        &run_opts,
-        &credentials,
-    )?;
-    if let Some(job) = &intent.admitted_project {
-        job.recheck_launch(engines, &admitted.agent)?;
-        job.validate_mount_union(&resolved)?;
-    }
     // Cancelled while preparing: start nothing, so unused worktrees go.
     if cancel.is_cancelled() {
         return Err(CommandError::Aborted);
     }
-
-    let instance = build_agent(
+    let instance = build_agent_checked(
         engines,
         BuildRequest {
             agent: &admitted.agent,
             run_opts: &run_opts,
-            resolved,
+            session: &session,
+            launch_engine: &admitted.launch_engine,
+            credentials: &credentials,
             policy: Some(&admitted.policy.policy),
             access: admitted.workspace_access,
             step: None,
@@ -199,6 +191,15 @@ fn start(
             .on_runtime(engines.runtime.runtime_kind())
             .via(run_opts.launch_mode),
             squad: None,
+        },
+        // A queued project job re-verifies its admission against exactly
+        // what is about to be built.
+        |resolved| match &intent.admitted_project {
+            Some(job) => {
+                job.recheck_launch(engines, &admitted.agent)?;
+                job.validate_mount_union(resolved)
+            }
+            None => Ok(()),
         },
         frontend,
     )?;

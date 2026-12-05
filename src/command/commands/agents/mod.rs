@@ -11,7 +11,6 @@ use async_trait::async_trait;
 use serde::Serialize;
 use tokio_util::sync::CancellationToken;
 
-use crate::command::commands::agent_setup::AgentLaunchFrontend;
 use crate::command::commands::Command;
 use crate::command::dispatch::BuildContext;
 use crate::command::error::CommandError;
@@ -45,7 +44,9 @@ pub use status::{AgentsStatusCommand, AgentsStatusFlags, AgentsStatusOutcome, WA
 /// The supertrait is what CLI, TUI and API already implement for `chat`; it
 /// supplies `container_frontend_for_pty()` and `set_pty_active()`, which
 /// `attach` uses to bind the agent's terminal.
-pub trait AgentsCommandFrontend: AgentLaunchFrontend + Send + Sync {
+pub trait AgentsCommandFrontend:
+    crate::command::launch::LaunchReportFrontend + Send + Sync
+{
     /// Live TUI tab data, re-read on every tick. See [`AgentsTuiContext`]
     /// for why this is a frontend hook rather than caller context.
     fn tui_context(&self) -> Option<AgentsTuiContext> {

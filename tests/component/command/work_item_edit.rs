@@ -131,7 +131,7 @@ impl AgentLaunchFrontend for Front {
         self.log.0.lock().unwrap().push(Event::StatusConnected);
     }
 }
-impl awman::command::launch::LaunchReportFrontend for Front {}
+impl awman::command::launch::LaunchReports for Front {}
 impl EditCommandFrontend for Front {}
 impl NewSpecFrontend for Front {
     fn ask_spec_title(&mut self) -> Result<String, CommandError> {
@@ -233,6 +233,7 @@ impl World {
                     yolo: false,
                     yolo_authorized: false,
                     auto: false,
+                    auto_explicit: false,
                     agent: None,
                     model: None,
                     overlays: vec![],
@@ -1167,6 +1168,7 @@ impl Remote {
                     yolo: false,
                     yolo_authorized: false,
                     auto: false,
+                    auto_explicit: false,
                     agent: None,
                     model: None,
                     overlays: vec![],
@@ -2047,11 +2049,10 @@ mod linear_edit {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn failed_launch_discards_the_unedited_private_draft() {
-        let mut r = LinearWorld::new("command::work_item_edit::linear_edit::failed_launch_discards_the_unedited_private_draft", json!({})).await;
-        // Remote drafts use writable context even with a read-only checkout.
-        // Exposing Docker in that launch is refused by build_instance, after
-        // draft allocation and before any agent can start.
+    async fn a_launch_refused_by_policy_allocates_no_private_draft() {
+        let mut r = LinearWorld::new("command::work_item_edit::linear_edit::a_launch_refused_by_policy_allocates_no_private_draft", json!({})).await;
+        // Exposing Docker to a read-only workspace is refused by the policy
+        // step at authoring admission, before a draft or container exists.
         r.w.engines.agent_engine = Arc::new(
             awman::engine::agent::AgentEngine::new(
                 r.w.engines.overlay_engine.clone(),
@@ -2069,10 +2070,7 @@ mod linear_edit {
             .await
             .unwrap_err();
         assert!(error.to_string().contains("--allow-docker"), "{error}");
-        let draft = log
-            .draft_path()
-            .expect("draft allocated before runtime preparation");
-        assert!(!draft.exists());
+        assert!(log.draft_path().is_none(), "no draft before admission");
         assert_updates(&r, &[]);
         assert!(r.w.drafts().is_empty());
         assert!(r.w.docker_runs().is_empty());

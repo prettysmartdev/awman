@@ -774,7 +774,41 @@ impl LocalTaskEvaluator {
             tracing::warn!(task = %task.name, "squad leader: {warning}");
         }
         let credentials = credentials.credentials;
-        let launcher = SquadAgentLauncher::new(launch_engine, Arc::clone(&self.engines.runtime));
+        // The policy step every launch uses. The leader runs under squad's
+        // implied yolo, which never authorizes a strict-mode agent and is
+        // not in effect for an agent with no yolo flags.
+        let leader_policy =
+            crate::command::commands::launch_policy::LaunchPolicy::for_session(&session)
+                .resolve_agent_policy(
+                    crate::command::commands::launch_policy::AgentPolicyRequest {
+                        agent: &agent,
+                        plan: false,
+                        yolo: crate::command::commands::launch_policy::ModeRequest {
+                            value: true,
+                            explicit: false,
+                        },
+                        auto: Default::default(),
+                        requested_access: workspace_access,
+                        launch: crate::command::commands::launch_policy::LaunchModeDecision::Stdio,
+                        allow_docker: false,
+                        non_interactive: interaction.is_headless(),
+                        model_requested: leader.model.is_some(),
+                    },
+                    &self.engines.agent_engine,
+                )
+                .map_err(|e| {
+                    crate::engine::error::EngineError::Other(format!(
+                        "squad leader '{}': {e}",
+                        agent.as_str()
+                    ))
+                })?;
+        for notice in &leader_policy.notices {
+            sink.write_message(notice.clone());
+        }
+        let identity = crate::engine::squad::launcher::SquadContainerIdentity::new(
+            task.name.clone(),
+            session.id().to_string(),
+        );
 
         let generated_path = request.task_dir.join("workflow.toml");
         let mut repair = WorkflowRepairLoop::new(generated_path.clone(), prompt);
@@ -819,27 +853,50 @@ impl LocalTaskEvaluator {
                         .clone(),
                 );
             }
-            let exit = launcher
-                .run_leader(
-                    LeaderRunSpec {
-                        session: session.clone(),
-                        agent: agent.clone(),
-                        run_options,
-                        credentials: credentials.clone(),
-                        task_name: task.name.clone(),
-                        task_dir: request.task_dir.clone(),
-                    },
-                    self.frontends.leader_frontend(
-                        &task.name,
-                        &request.run_id,
-                        &request.run_log_dir,
-                        &label,
-                        mount_scope_decision(task.mount_scope),
-                        interaction,
-                    )?,
-                )
-                .await
-                .map_err(CommandError::from)?;
+            run_options.yolo = leader_policy.yolo.then_some(YoloMode::Enabled);
+            run_options.auto = leader_policy
+                .auto
+                .then_some(crate::engine::container::options::AutoMode::Enabled);
+            // The shared build step: notices, the identity stamp, the build,
+            // then the facts of what was built.
+            let instance = crate::command::launch::build_agent(
+                &self.engines,
+                crate::command::launch::BuildRequest {
+                    agent: &agent,
+                    run_opts: &run_options,
+                    session: &session,
+                    launch_engine: &launch_engine,
+                    credentials: &credentials,
+                    policy: Some(&leader_policy.policy),
+                    access: workspace_access,
+                    step: None,
+                    facts: crate::data::launch_metadata::LaunchFacts::agent(
+                        agent.clone(),
+                        run_options.model.clone(),
+                    )
+                    .on_runtime(self.engines.runtime.runtime_kind())
+                    .via(run_options.launch_mode),
+                    squad: Some(&identity),
+                },
+                &mut sink,
+            )?;
+            let exit = SquadAgentLauncher::run_leader(
+                LeaderRunSpec {
+                    instance,
+                    task_name: task.name.clone(),
+                    task_dir: request.task_dir.clone(),
+                },
+                self.frontends.leader_frontend(
+                    &task.name,
+                    &request.run_id,
+                    &request.run_log_dir,
+                    &label,
+                    mount_scope_decision(task.mount_scope),
+                    interaction,
+                )?,
+            )
+            .await
+            .map_err(CommandError::from)?;
             // The leader precedes ExecWorkflowCommand's own preflight.
             // Reject redirected metadata before repair or workflow launches
             // can adopt it as their trusted baseline.
@@ -1559,6 +1616,9 @@ impl TracingSink {
         }
     }
 }
+
+/// The squad daemon has no agent windows: launch reports are its log lines.
+impl crate::command::launch::LaunchReports for TracingSink {}
 
 impl UserMessageSink for TracingSink {
     fn write_message(&mut self, message: UserMessage) {

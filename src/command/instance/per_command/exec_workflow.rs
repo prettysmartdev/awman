@@ -8,7 +8,12 @@ use crate::command::instance::frontend::InstanceCommandFrontend;
 use crate::data::dialog::{DialogRequest, DialogResponse};
 use crate::data::message::UserMessageSink;
 
-impl crate::command::launch::LaunchReportFrontend for InstanceCommandFrontend {}
+/// The TUI pairs every launch's facts with its agent window.
+impl crate::command::launch::LaunchReports for InstanceCommandFrontend {
+    fn report_launch(&mut self, facts: crate::data::launch_metadata::LaunchFacts) {
+        self.publish_launch(facts);
+    }
+}
 
 impl ExecWorkflowCommandFrontend for InstanceCommandFrontend {
     fn report_workflow_context_path(&mut self, host_path: &std::path::Path) {

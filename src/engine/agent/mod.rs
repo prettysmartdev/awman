@@ -27,7 +27,7 @@ use crate::engine::overlay::{ContextOverlay, DirectorySpec, OverlayEngine, Overl
 use crate::engine::sandbox::options::SandboxOption;
 use crate::engine::worker::lease_workspace::{read_only_unsupported, validate_workspace_mounts};
 
-pub(crate) mod audit;
+pub mod audit;
 pub mod automation;
 pub mod custom;
 pub mod definition;

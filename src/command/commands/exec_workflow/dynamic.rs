@@ -1489,6 +1489,28 @@ impl ExecWorkflowCommand {
         // The leader sees the same configured directories and skills as the
         // steps it designs. SSH directories are left out: it only writes
         // `workflow.toml` and never needs push credentials.
+        // The leader's modes by the policy step workflow admission already ran
+        // for it (`--dynamic` implies yolo; only an explicit one authorizes a
+        // strict agent, and an undeliverable default is not in effect).
+        let access = crate::command::commands::workspace_access::effective_access(
+            self.workspace_access,
+            &self.engines.agent_engine,
+        );
+        let mut leader_flags = self.flags.clone();
+        crate::command::commands::workflow_preflight::apply_dynamic_implied_flags(
+            &mut leader_flags,
+        );
+        let outcome = crate::command::commands::workflow_admission::workflow_agent_policy(
+            session,
+            &leader_flags,
+            &self.engines,
+            agent,
+            access,
+            model.is_some(),
+        )?;
+        for note in &outcome.notices {
+            shared.lock().unwrap().write_message(note.clone());
+        }
         let run_opts = AgentRunOptions {
             command_secrets: self.engines.command_secrets(),
             directory_overlays: collected.directories,
@@ -1496,7 +1518,10 @@ impl ExecWorkflowCommand {
             named_skills: collected.named_skills,
             env_passthrough: (!collected.env_passthrough.is_empty())
                 .then_some(collected.env_passthrough),
-            yolo: Some(YoloMode::Enabled),
+            yolo: outcome.yolo.then_some(YoloMode::Enabled),
+            auto: outcome
+                .auto
+                .then_some(crate::engine::container::options::AutoMode::Enabled),
             yolo_authorized: self.flags.yolo_authorized,
             initial_prompt: Some(prompt.to_string()),
             model: model.map(|m| m.to_string()),
@@ -1555,12 +1580,6 @@ impl ExecWorkflowCommand {
             });
         }
         let credentials = credentials.credentials;
-        let resolved = self.engines.agent_engine.resolve_agent_options(
-            session,
-            agent,
-            &run_opts,
-            &credentials,
-        )?;
         // The leader's native mode is fixed (yolo, authorized in preflight),
         // so it reports no resolved policy. `label` names the role.
         let instance = crate::command::launch::build_agent(
@@ -1568,11 +1587,11 @@ impl ExecWorkflowCommand {
             crate::command::launch::BuildRequest {
                 agent,
                 run_opts: &run_opts,
-                resolved,
-                policy: None,
-                access: crate::data::workspace::WorkspaceAccess::from_read_only(
-                    self.engines.agent_engine.read_only_workspace(),
-                ),
+                session,
+                launch_engine: &self.engines.agent_engine,
+                credentials: &credentials,
+                policy: Some(&outcome.policy),
+                access,
                 step: None,
                 facts: leader_launch_facts(
                     agent,

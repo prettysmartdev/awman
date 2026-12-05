@@ -156,6 +156,9 @@ pub struct PreparedAuthoring {
     pub agent: AgentName,
     pub credentials: AgentCredentials,
     pub project: Option<AdmittedAuthoring>,
+    /// The effective permission modes the policy step decided.
+    yolo: bool,
+    auto: bool,
 }
 
 impl PreparedAuthoring {
@@ -164,11 +167,18 @@ impl PreparedAuthoring {
         self.project.as_ref().map(AdmittedAuthoring::access)
     }
 
-    /// Bind run options to the admitted plan (no-op for Default sessions).
+    /// Bind run options to the admission: the admitted plan (a named
+    /// project) and the effective permission modes the policy step decided.
     pub fn apply(&self, run: &mut AgentRunOptions) {
         if let Some(project) = &self.project {
             project.apply(run);
         }
+        run.yolo = self
+            .yolo
+            .then_some(crate::engine::container::options::YoloMode::Enabled);
+        run.auto = self
+            .auto
+            .then_some(crate::engine::container::options::AutoMode::Enabled);
     }
 }
 
@@ -179,6 +189,18 @@ pub struct AuthoringRequest<'a> {
     pub agent: &'a Option<String>,
     /// Container destinations of directory overlays the launch adds.
     pub other_guest_paths: Vec<PathBuf>,
+    /// What the command asked for; the policy step decides what applies.
+    pub modes: AuthoringModes,
+}
+
+/// The permission modes and route facts an authoring command requests.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct AuthoringModes {
+    pub yolo: crate::command::commands::launch_policy::ModeRequest,
+    pub auto: crate::command::commands::launch_policy::ModeRequest,
+    pub allow_docker: bool,
+    pub non_interactive: bool,
+    pub model_requested: bool,
 }
 
 /// Resolve the agent, admit a named-project launch (see the module docs) and
@@ -202,11 +224,43 @@ pub fn prepare_authoring(
                 text: format!("{label}: project launch was not admitted: {e}"),
             });
         })?;
+    // The policy step every launch uses: strict modes, modes the agent
+    // cannot deliver, mount access. Still before anything exists on disk.
+    let access = project
+        .as_ref()
+        .map_or(WorkspaceAccess::ReadWrite, AdmittedAuthoring::access);
+    let modes = request.modes;
+    let outcome = crate::command::commands::launch_policy::LaunchPolicy::for_session(session)
+        .resolve_agent_policy(
+            crate::command::commands::launch_policy::AgentPolicyRequest {
+                agent: &agent,
+                plan: false,
+                yolo: modes.yolo,
+                auto: modes.auto,
+                requested_access: access,
+                launch: crate::command::commands::launch_policy::LaunchModeDecision::Stdio,
+                allow_docker: modes.allow_docker,
+                non_interactive: modes.non_interactive,
+                model_requested: modes.model_requested,
+            },
+            &engines.agent_engine,
+        )
+        .inspect_err(|e| {
+            frontend.write_message(UserMessage {
+                level: MessageLevel::Error,
+                text: format!("{label}: {e}"),
+            });
+        })?;
+    for notice in outcome.notices {
+        frontend.write_message(notice);
+    }
     let credentials = resolve_credentials(engines, session, &agent, label, frontend)?;
     Ok(PreparedAuthoring {
         agent,
         credentials,
         project,
+        yolo: outcome.yolo,
+        auto: outcome.auto,
     })
 }
 

@@ -154,6 +154,7 @@ fn engine_with(
             non_interactive: true,
             env_passthrough: None,
             preparation,
+            audit_launcher: Arc::new(NoAudits),
         },
     );
     engine.host_agent = pinger;
@@ -467,6 +468,7 @@ async fn ready_build_failure_is_still_a_failed_stage_not_an_image_stale_warning(
             non_interactive: true,
             env_passthrough: None,
             preparation: crate::data::preparation::PreparationPolicy::Full,
+            audit_launcher: Arc::new(NoAudits),
         },
     );
     engine.phase = ReadyPhase::BuildingBaseImage;
@@ -917,6 +919,7 @@ fn importing_engine(
             non_interactive: true,
             env_passthrough: None,
             preparation: PreparationPolicy::Full,
+            audit_launcher: Arc::new(NoAudits),
         },
     )
 }
@@ -983,4 +986,18 @@ async fn an_installed_image_without_a_source_stays_done() {
     assert_eq!(summary.image_source, Some(StepStatus::Done));
     assert!(store.imports.lock().unwrap().is_empty());
     sandbox.finish();
+}
+
+/// These contracts never reach an audit; a launch here is a test failure.
+struct NoAudits;
+impl crate::engine::agent::audit::AuditLauncher for NoAudits {
+    fn build(
+        &self,
+        _: &crate::data::session::Session,
+        agent: &crate::data::session::AgentName,
+        _: &crate::engine::agent::AgentRunOptions,
+        _: &mut dyn crate::engine::agent::AgentImageFrontend,
+    ) -> Result<crate::engine::agent::audit::BuiltAudit, crate::engine::error::EngineError> {
+        panic!("audit for {agent} must not launch in this contract")
+    }
 }

@@ -266,6 +266,7 @@ impl InitCommand {
             self.flags.aspec,
             session.git_root().to_path_buf(),
             crate::command::prompts::dockerfile_setup(),
+            crate::command::launch::audit::CommandAuditLauncher::shared(self.engines.clone()),
         );
         options.setup_root = crate::engine::image_prep::image_setup_root(&session);
         options.audit_non_interactive = self.headless.is_some();

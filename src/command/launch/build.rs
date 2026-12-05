@@ -17,10 +17,10 @@ use crate::engine::agent::AgentRunOptions;
 use crate::engine::agent_runtime::{AgentInstance, ResolvedAgentOptions};
 use crate::engine::error::EngineError;
 
-/// What a frontend presents about one agent launch.
-pub trait LaunchReportFrontend:
-    UserMessageSink + crate::command::commands::agent_setup::AgentLaunchFrontend
-{
+/// What a frontend presents about one agent launch: messages and the three
+/// launch reports. Every launcher reports through this, including those with
+/// no agent terminal of their own (the squad daemon's log, setup audits).
+pub trait LaunchReports: UserMessageSink {
     /// The launch's workspace is mounted read-only. Called once, only for a
     /// read-only launch, after the `Info` message [`build_agent`] writes.
     /// `step` names a workflow step.
@@ -29,13 +29,36 @@ pub trait LaunchReportFrontend:
     /// The resolved native start mode, mount access and transport (WI 0070).
     /// Presentation only: the decision is already made.
     fn report_agent_policy(&mut self, _policy: ResolvedAgentPolicy, _step: Option<&str>) {}
+
+    /// The launch that was built (WI 0113): the agent under its configured
+    /// name (or a setup/teardown step's title), its runtime, transport and
+    /// workflow step. Called once per launch, after the build. A frontend
+    /// with agent windows pairs the facts with the launch's I/O; frontends
+    /// without windows keep the no-op default.
+    fn report_launch(&mut self, _facts: LaunchFacts) {}
+}
+
+/// A frontend that reports a launch and also hosts the agent's terminal.
+pub trait LaunchReportFrontend:
+    LaunchReports + crate::command::commands::agent_setup::AgentLaunchFrontend
+{
+}
+
+impl<T> LaunchReportFrontend for T where
+    T: LaunchReports + crate::command::commands::agent_setup::AgentLaunchFrontend + ?Sized
+{
 }
 
 /// One resolved launch, ready to build.
 pub(crate) struct BuildRequest<'a> {
     pub agent: &'a AgentName,
     pub run_opts: &'a AgentRunOptions,
-    pub resolved: ResolvedAgentOptions,
+    /// The workspace session the agent runs in.
+    pub session: &'a crate::data::session::Session,
+    /// The agent engine enforcing the launch's workspace access.
+    pub launch_engine: &'a crate::engine::agent::AgentEngine,
+    /// From the shared credentials step ([`super::credentials`]).
+    pub credentials: &'a crate::engine::auth::AgentCredentials,
     /// Reported before the build. `None` for a launch whose native mode is
     /// fixed rather than resolved (the dynamic leader).
     pub policy: Option<&'a ResolvedAgentPolicy>,
@@ -48,26 +71,41 @@ pub(crate) struct BuildRequest<'a> {
     pub squad: Option<&'a crate::engine::squad::launcher::SquadContainerIdentity>,
 }
 
-/// Report, build, then report what was built.
+/// Resolve, report, build, then report what was built.
 pub(crate) fn build_agent(
     engines: &Engines,
     request: BuildRequest<'_>,
-    frontend: &mut dyn LaunchReportFrontend,
+    frontend: &mut dyn LaunchReports,
 ) -> Result<Box<dyn AgentInstance>, EngineError> {
+    build_agent_checked(engines, request, |_| Ok(()), frontend)
+}
+
+/// [`build_agent`] with a last check of the resolved options before anything
+/// is reported or built (a queued project job re-verifies its admission).
+pub(crate) fn build_agent_checked<E: From<EngineError>>(
+    engines: &Engines,
+    request: BuildRequest<'_>,
+    check: impl FnOnce(&ResolvedAgentOptions) -> Result<(), E>,
+    frontend: &mut dyn LaunchReports,
+) -> Result<Box<dyn AgentInstance>, E> {
     let BuildRequest {
         agent,
         run_opts,
-        resolved,
+        session,
+        launch_engine,
+        credentials,
         policy,
         access,
         step,
         facts,
         squad,
     } = request;
+    let resolved = launch_engine.resolve_agent_options(session, agent, run_opts, credentials)?;
     let resolved = match squad {
         Some(identity) => identity.stamp(resolved)?,
         None => resolved,
     };
+    check(&resolved)?;
     for note in LaunchPolicy::launch_notices(agent, run_opts) {
         frontend.write_message(match step {
             Some(step) => UserMessage {

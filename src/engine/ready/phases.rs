@@ -908,7 +908,7 @@ impl ReadyEngine {
                         ..Default::default()
                     };
                     self.summary.audit = match crate::engine::agent::audit::run(
-                        &self.agent_engine,
+                        self.options.audit_launcher.as_ref(),
                         &self.runtime,
                         &self.session,
                         &self.options.agent,

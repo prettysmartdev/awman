@@ -309,16 +309,22 @@ pub(crate) async fn create_new_spec(
                 .iter()
                 .map(|d| PathBuf::from(&d.container))
                 .collect(),
+            modes: crate::command::project::authoring::AuthoringModes {
+                yolo: crate::command::commands::launch_policy::ModeRequest {
+                    value: flags.yolo,
+                    explicit: flags.yolo_authorized,
+                },
+                non_interactive,
+                ..Default::default()
+            },
         },
         frontend,
     )?;
     let agent = prepared.agent.clone();
     let mut run_opts = AgentRunOptions {
         non_interactive,
+        // The effective yolo comes from the policy step (`apply`).
         yolo_authorized: flags.yolo_authorized,
-        yolo: flags
-            .yolo
-            .then_some(crate::engine::container::options::YoloMode::Enabled),
         command_secrets: engines.command_secrets(),
         ..Default::default()
     };

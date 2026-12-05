@@ -1,18 +1,50 @@
-//! Shared init/ready audit launch. No host-agent execution occurs here.
-use super::{AgentEngine, AgentImageFrontend, AgentRunOptions};
+//! Shared init/ready audit run. The init and ready engines own the audit
+//! phase; how its agent is launched is the command layer's (design.md "Agent
+//! launch pipeline"), handed down as an [`AuditLauncher`]. No host-agent
+//! execution occurs here.
+use super::{AgentImageFrontend, AgentRunOptions};
 use crate::{
     data::{
         launch_metadata::LaunchFacts,
         session::{AgentName, Session},
     },
-    engine::{auth::AuthEngine, init::AuditRunFailure},
+    engine::{agent_runtime::AgentInstance, error::EngineError, init::AuditRunFailure},
 };
+
+/// Launches an audit agent with the command layer's shared steps: the policy
+/// step (the definition's `auto` mode, so the agent can edit its Dockerfile;
+/// never yolo by default), credentials, resolve and build. Layer 1 cannot
+/// name those steps, so Layer 2 passes this down through the engine options,
+/// as it does the image builder.
+pub trait AuditLauncher: Send + Sync {
+    fn build(
+        &self,
+        session: &Session,
+        agent: &AgentName,
+        options: &AgentRunOptions,
+        frontend: &mut dyn AgentImageFrontend,
+    ) -> Result<BuiltAudit, EngineError>;
+}
+
+/// A built audit agent, not yet started, and the facts of what was built.
+pub struct BuiltAudit {
+    pub instance: Box<dyn AgentInstance>,
+    pub facts: LaunchFacts,
+    /// Whether the agent runs headless (no terminal of its own).
+    pub non_interactive: bool,
+}
+
+impl std::fmt::Debug for dyn AuditLauncher {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("AuditLauncher")
+    }
+}
 
 /// `runtime` is the invocation's own runtime handle (a daemon command's
 /// command-owned runtime), never the agent engine's base runtime: the audit
 /// container must be named, cancelled and cleaned up like every launch.
 pub(crate) async fn run(
-    engine: &AgentEngine,
+    launcher: &dyn AuditLauncher,
     runtime: &std::sync::Arc<dyn crate::engine::agent_runtime::AgentRuntimeEngine>,
     session: &Session,
     agent: &AgentName,
@@ -23,49 +55,22 @@ pub(crate) async fn run(
     if cancel.is_cancelled() {
         return Err(AuditRunFailure::Launch("refresh cancelled".into()));
     }
-    let launch_error =
-        |error: crate::engine::error::EngineError| AuditRunFailure::Launch(error.to_string());
-    // Resolve at launch time, after preparation/pings, from the invocation's
-    // private environment. The preview-only build_options has no credentials.
-    let auth = AuthEngine::new(session).map_err(launch_error)?;
-    let credentials = engine
-        .resolve_launch_credentials(&auth, session, agent)
-        .map_err(launch_error)?;
-    let mut options = options.clone();
-    // An audit must edit its Dockerfile. Use the definition's supported edit
-    // mode rather than inheriting a provider default (Codex's read-only
-    // default also rejects --add-dir). Never substitute yolo for an agent
-    // without auto support; runtime mounts still enforce repository access.
-    let definition = engine
-        .resolve_definition(session, agent)
-        .map_err(launch_error)?;
-    if !definition.auto_flags.is_empty()
-        && options.auto.is_none()
-        && options.yolo.is_none()
-        && options.plan.is_none()
-    {
-        options.auto = Some(crate::engine::container::options::AutoMode::Enabled);
-    }
-    let resolved = engine
-        .resolve_agent_options(session, agent, &options, &credentials)
-        .map_err(launch_error)?;
-    let instance = runtime.build(resolved).map_err(launch_error)?;
+    let built = launcher
+        .build(session, agent, options, frontend)
+        .map_err(|error| AuditRunFailure::Launch(error.to_string()))?;
     if cancel.is_cancelled() {
         return Err(AuditRunFailure::Launch("refresh cancelled".into()));
     }
-    let facts = LaunchFacts::agent(agent.clone(), options.model.clone())
-        .on_runtime(runtime.runtime_kind())
-        .via(options.launch_mode);
-    let io = frontend.audit_frontend(facts, !options.non_interactive);
+    let io = frontend.audit_frontend(built.facts, !built.non_interactive);
     let outcome = crate::engine::agent_runtime::session::run(
-        instance,
+        built.instance,
         runtime.clone(),
         io,
         cancel.cancelled(),
         &mut AuditSessionFrontend(frontend),
     )
     .await
-    .map_err(launch_error)?;
+    .map_err(|error| AuditRunFailure::Launch(error.to_string()))?;
     if outcome.cancelled {
         return Err(AuditRunFailure::Audit("refresh cancelled".into()));
     }

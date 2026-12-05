@@ -1120,7 +1120,6 @@ mod dynamic_flag_tests {
     /// model `--leader` or `defaultLeader` resolve to, never by `--agent`.
     #[test]
     fn a_resolved_leader_override_describes_the_submitted_leader_window() {
-        use crate::command::commands::agent_setup::HasAgentFrontend;
         use crate::command::commands::exec_workflow::dynamic::leader_launch_facts;
         use crate::command::dispatch::{catalogue::CommandCatalogue, parsed_input};
         use crate::command::instance::feeds::{ContainerSlotEvent, TabCommandFeeds};
@@ -1181,13 +1180,16 @@ mod dynamic_flag_tests {
                 },
                 feeds.clone(),
             );
-            frontend.report_launch(leader_launch_facts(
-                &agent,
-                model.as_deref(),
-                Some(RuntimeKind::Docker),
-                LaunchMode::Stdio,
-                "leader",
-            ));
+            crate::command::launch::LaunchReports::report_launch(
+                &mut frontend,
+                leader_launch_facts(
+                    &agent,
+                    model.as_deref(),
+                    Some(RuntimeKind::Docker),
+                    LaunchMode::Stdio,
+                    "leader",
+                ),
+            );
             let events: Vec<_> = feeds.container.events.lock().unwrap().drain(..).collect();
             let [ContainerSlotEvent::LaunchDescribed { launch }] = &events[..] else {
                 panic!("the submitted leader window is described in place");

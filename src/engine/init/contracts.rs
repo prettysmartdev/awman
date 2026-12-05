@@ -123,6 +123,7 @@ async fn run_init_with(
                 choices: Vec::new(),
                 default_on_dismiss: None,
             },
+            Arc::new(NoAudits),
         ),
     );
     if let Some(archive) = aspec_archive {
@@ -452,4 +453,18 @@ async fn an_unusable_existing_dockerfile_is_skipped_not_kept() {
         &summary.unwrap().project_dockerfile().unwrap().status,
         InitFileStatus::Skipped { reason } if reason.contains("directory")
     ));
+}
+
+/// These contracts never reach an audit; a launch here is a test failure.
+struct NoAudits;
+impl crate::engine::agent::audit::AuditLauncher for NoAudits {
+    fn build(
+        &self,
+        _: &crate::data::session::Session,
+        agent: &crate::data::session::AgentName,
+        _: &crate::engine::agent::AgentRunOptions,
+        _: &mut dyn crate::engine::agent::AgentImageFrontend,
+    ) -> Result<crate::engine::agent::audit::BuiltAudit, crate::engine::error::EngineError> {
+        panic!("audit for {agent} must not launch in this contract")
+    }
 }

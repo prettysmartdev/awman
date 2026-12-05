@@ -72,6 +72,7 @@ pub(super) async fn run(
                 .iter()
                 .map(|d| std::path::PathBuf::from(&d.container))
                 .collect(),
+            modes: flags.authoring_modes(),
         },
         frontend,
     )?;

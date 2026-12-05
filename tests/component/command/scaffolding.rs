@@ -62,7 +62,7 @@ impl AgentLaunchFrontend for Scaffolder {
         panic!("scaffolding must not acquire terminal IO")
     }
 }
-impl awman::command::launch::LaunchReportFrontend for Scaffolder {}
+impl awman::command::launch::LaunchReports for Scaffolder {}
 impl NewSpecFrontend for Scaffolder {}
 impl awman::command::commands::new::NewCommandFrontend for Scaffolder {}
 

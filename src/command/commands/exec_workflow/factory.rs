@@ -585,12 +585,6 @@ impl CommandLayerFactory {
             });
         }
         let credentials = credentials.credentials;
-        let resolved = launch_engine.resolve_agent_options(
-            session,
-            &runtime.step_agent,
-            &run_opts,
-            &credentials,
-        )?;
         // A main step names its workflow step; an `on_failure`/merge-fix
         // agent has none (its source carries no step), so it never keys a
         // parallel slot.
@@ -609,7 +603,9 @@ impl CommandLayerFactory {
             crate::command::launch::BuildRequest {
                 agent: &runtime.step_agent,
                 run_opts: &run_opts,
-                resolved,
+                session,
+                launch_engine: &launch_engine,
+                credentials: &credentials,
                 policy: Some(&policy),
                 access: workspace_access,
                 step: Some(&step.name),

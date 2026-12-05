@@ -1978,7 +1978,7 @@ impl ExecPromptCommandFrontend for ApiDispatchFrontend {}
 impl crate::command::launch::SessionLaunchFrontend for ApiDispatchFrontend {}
 
 /// Launch reports for every API command that starts an agent.
-impl crate::command::launch::LaunchReportFrontend for ApiDispatchFrontend {
+impl crate::command::launch::LaunchReports for ApiDispatchFrontend {
     fn report_agent_policy(
         &mut self,
         policy: crate::data::agent_policy::ResolvedAgentPolicy,

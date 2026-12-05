@@ -89,6 +89,7 @@ struct CreatedSeed {
 fn prepare_new(
     command: &NewCommand,
     label: &str,
+    session: &NewSessionModes,
     frontend: &mut dyn NewCommandFrontend,
 ) -> Result<PreparedAuthoring, CommandError> {
     let collected =
@@ -107,9 +108,24 @@ fn prepare_new(
                 .iter()
                 .map(|d| std::path::PathBuf::from(&d.container))
                 .collect(),
+            modes: crate::command::project::authoring::AuthoringModes {
+                yolo: crate::command::commands::launch_policy::ModeRequest {
+                    value: session.yolo,
+                    explicit: session.yolo_authorized,
+                },
+                non_interactive: session.non_interactive,
+                ..Default::default()
+            },
         },
         frontend,
     )
+}
+
+/// The permission request every `new` flavour carries.
+struct NewSessionModes {
+    yolo: bool,
+    yolo_authorized: bool,
+    non_interactive: bool,
 }
 
 /// A repository-scope destination must lie in the admitted setup source.

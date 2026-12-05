@@ -45,22 +45,6 @@ pub fn build_instance(
     // identity guard, session environment and credential delivery as chat,
     // workflow steps and audits. Preview option bags do not carry that guard.
     let empty_credentials = AgentCredentials::default();
-    let built = engines.agent_engine.resolve_agent_options(
-        session,
-        agent,
-        run_opts,
-        credentials.as_ref().unwrap_or(&empty_credentials),
-    );
-    let options = match built {
-        Ok(o) => o,
-        Err(e) => {
-            frontend.write_message(UserMessage {
-                level: MessageLevel::Error,
-                text: format!("{label}: failed to build agent options: {e}"),
-            });
-            return Err(CommandError::from(e));
-        }
-    };
     // The build step every launch shares: notices, the read-only report, the
     // build, then the facts of what was built.
     crate::command::launch::build_agent(
@@ -68,7 +52,9 @@ pub fn build_instance(
         crate::command::launch::BuildRequest {
             agent,
             run_opts,
-            resolved: options,
+            session,
+            launch_engine: &engines.agent_engine,
+            credentials: credentials.as_ref().unwrap_or(&empty_credentials),
             policy: None,
             access: run_opts
                 .workspace_plan

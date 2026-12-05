@@ -21,10 +21,32 @@ pub struct EditCommonFlags {
     pub yolo: bool,
     pub yolo_authorized: bool,
     pub auto: bool,
+    /// `--auto` was supplied by the caller, not a frontend default.
+    pub auto_explicit: bool,
     pub agent: Option<String>,
     pub model: Option<String>,
     pub overlays: Vec<String>,
     pub agent_flags: Option<Vec<String>>,
+}
+
+impl EditCommonFlags {
+    /// What this edit asks of the policy step.
+    pub(crate) fn authoring_modes(&self) -> crate::command::project::authoring::AuthoringModes {
+        use crate::command::commands::launch_policy::ModeRequest;
+        crate::command::project::authoring::AuthoringModes {
+            yolo: ModeRequest {
+                value: self.yolo,
+                explicit: self.yolo_authorized,
+            },
+            auto: ModeRequest {
+                value: self.auto,
+                explicit: self.auto_explicit,
+            },
+            allow_docker: self.allow_docker,
+            non_interactive: self.headless,
+            model_requested: self.model.is_some(),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -306,6 +328,7 @@ impl EditCommand {
             yolo: ctx.flags.bool("yolo"),
             yolo_authorized: ctx.flags.explicit("yolo"),
             auto: ctx.flags.bool("auto"),
+            auto_explicit: ctx.flags.explicit("auto"),
             agent: ctx.flags.string("agent"),
             model: ctx.flags.string("model"),
             overlays: ctx.flags.strs("overlay").to_vec(),
@@ -414,13 +437,9 @@ pub(crate) fn require_repository_mount(
 
 pub(crate) fn run_options(flags: &EditCommonFlags) -> AgentRunOptions {
     AgentRunOptions {
+        // The effective yolo/auto come from the policy step
+        // (`PreparedAuthoring::apply`).
         yolo_authorized: flags.yolo_authorized,
-        yolo: flags
-            .yolo
-            .then_some(crate::engine::container::options::YoloMode::Enabled),
-        auto: flags
-            .auto
-            .then_some(crate::engine::container::options::AutoMode::Enabled),
         allow_docker: flags.allow_docker,
         non_interactive: flags.headless,
         model: flags.model.clone(),

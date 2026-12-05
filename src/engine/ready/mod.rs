@@ -46,6 +46,8 @@ pub struct ReadyEngineOptions {
     /// (an explicit `ready --prepare-only`) prepares images and never
     /// runs either.
     pub preparation: PreparationPolicy,
+    /// Launches the audit agent with the command layer's shared steps.
+    pub audit_launcher: Arc<dyn crate::engine::agent::audit::AuditLauncher>,
 }
 
 pub struct ReadyEngine {

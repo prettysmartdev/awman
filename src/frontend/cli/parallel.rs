@@ -455,7 +455,7 @@ impl crate::command::commands::agent_setup::HasAgentFrontend for CliParallelFron
     }
 }
 
-impl crate::command::launch::LaunchReportFrontend for CliParallelFrontend {}
+impl crate::command::launch::LaunchReports for CliParallelFrontend {}
 
 impl ExecWorkflowCommandFrontend for CliParallelFrontend {
     fn report_workflow_summary(&mut self, summary: &WorkflowSummary) {

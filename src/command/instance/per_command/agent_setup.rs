@@ -89,10 +89,6 @@ impl HasAgentFrontend for InstanceCommandFrontend {
         })();
         crate::engine::agent_runtime::frontend::with_stuck_timeout(inner, self.agent_stuck_timeout)
     }
-
-    fn report_launch(&mut self, facts: crate::data::launch_metadata::LaunchFacts) {
-        self.publish_launch(facts);
-    }
 }
 
 /// One `AgentImageFrontend` for the TUI: `ReadyFrontend` and `InitFrontend`
@@ -105,7 +101,7 @@ impl crate::engine::agent::AgentImageFrontend for InstanceCommandFrontend {
         interactive: bool,
     ) -> Box<dyn AgentFrontend> {
         if interactive && !self.is_headless_cli() {
-            self.report_launch(facts);
+            crate::command::launch::LaunchReports::report_launch(self, facts);
         }
         self.begin_agent_session()
     }

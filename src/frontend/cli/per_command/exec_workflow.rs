@@ -16,7 +16,7 @@ use crate::data::workflow_state::PhaseKind;
 use crate::frontend::cli::command_frontend::CliFrontend;
 use crate::frontend::cli::CliParallelFrontend;
 
-impl crate::command::launch::LaunchReportFrontend for CliFrontend {}
+impl crate::command::launch::LaunchReports for CliFrontend {}
 
 impl ExecWorkflowCommandFrontend for CliFrontend {
     /// `exec workflow` runs under the status chrome for parallel steps.

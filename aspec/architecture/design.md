@@ -355,11 +355,15 @@ Every agent launch is assembled from the same Layer 2 steps in
 - **Credentials** (`launch::credentials::launch_credentials`): resolve the
   agent's credentials; a file-delivered credential near expiry is refreshed
   on the host first (bounded, advisory) and resolved again.
-- **Build** (`launch::build_agent`): from resolved options to a built
-  instance, with the same launch notices, read-only and native-mode reports
-  and squad identity stamp, and the launch facts only after the build (facts
-  describe what was built, never only what was requested). The frontend side
-  is one trait, `LaunchReportFrontend`.
+- **Build** (`launch::build_agent`): resolve the paradigm options from the
+  caller's run options and credentials, stamp a squad identity, then the same
+  launch notices, read-only and native-mode reports, the build, and the
+  launch facts only after the build (facts describe what was built, never
+  only what was requested). It is the only caller of
+  `AgentRuntimeEngine::build`. Its frontend side is `LaunchReports`
+  (messages and reports, no terminal), so launchers without an agent window
+  of their own (the squad daemon's log, setup audits) report the same way;
+  `LaunchReportFrontend` adds the agent terminal.
 - **Run and stop** (`agent_runtime::session::run` for stdio,
   `session::stop_cancelled_agent` for every cancellation): a cancelled agent
   is interrupted, stopped and removed off the executor, and a failed stop is
@@ -410,15 +414,24 @@ mount genuinely differs:
   resumed workflow is admitted the same way. The step factory resolves the
   same policy again for its run options (where it can no longer refuse),
   then uses the shared credentials and build steps.
-- **Authoring helpers** (`new`, `edit`, spec drafts) resolve their own
-  prompt and overlays, then use the shared credentials, image, build and run
+- **Authoring helpers** (`new`, `edit`, spec drafts) run the policy step in
+  their admission (`project::authoring::prepare_authoring`, before any seed
+  or draft exists), then use the shared credentials, image, build and run
   steps.
-- **Engine-owned launches.** Readiness/setup audits run inside the init and
-  ready engines (Layer 1), which own those phases; they share
-  `session::run` and the stop step, resolve credentials from the invocation's
-  own environment, and use the definition's `auto` flags so the agent can edit
-  its Dockerfile. The squad leader is launched by the squad engine's
-  launcher with the shared credentials step.
+- **Squad leaders** run the policy step (squad's implied yolo), then the
+  shared credentials and build steps in the squad evaluator; the squad
+  engine only seeds the task directory and drives the built leader
+  unattended.
+- **Readiness/setup audits.** The init and ready engines (Layer 1) own the
+  audit phase but not how its agent launches: Layer 2 hands them an
+  `AuditLauncher` (`launch::audit::CommandAuditLauncher`) through their
+  options, as it hands them the image builder. It runs the policy step (the
+  definition's `auto` mode as a default, so the agent can edit its
+  Dockerfile; never yolo), the credentials step and the build step; the
+  engine runs the built agent with `session::run`.
+
+Every agent launch therefore runs the same policy, credentials and build
+steps, and no code outside `launch::build_agent` builds an agent container.
 
 Strict-mode agents (OpenCode 2, Cursor) need an explicit `--yolo`; an implied
 yolo (API/worker defaults, `--dynamic`, squad) never authorizes them. The

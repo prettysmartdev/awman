@@ -818,6 +818,9 @@ impl SessionSetup {
             // Default session setup keeps its full checks; only an explicit
             // `ready --prepare-only` selects image-only preparation.
             preparation: crate::data::preparation::PreparationPolicy::Full,
+            audit_launcher: crate::command::launch::audit::CommandAuditLauncher::shared(
+                self.engines.clone(),
+            ),
         };
         let (resolved_builtin, data_home) = match ReadyEngine::builtin_inputs(
             &session_guard,

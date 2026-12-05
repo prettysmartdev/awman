@@ -425,6 +425,9 @@ impl Command for ReadyCommand {
             non_interactive: self.flags.non_interactive,
             env_passthrough: None,
             preparation: PreparationPolicy::from_prepare_only(self.flags.prepare_only),
+            audit_launcher: crate::command::launch::audit::CommandAuditLauncher::shared(
+                self.engines.clone(),
+            ),
         };
 
         frontend.write_message(UserMessage {

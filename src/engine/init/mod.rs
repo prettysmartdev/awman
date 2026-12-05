@@ -60,6 +60,8 @@ pub struct InitEngineOptions {
     pub audit_non_interactive: bool,
     /// Builds and imports builtin images; `None` uses the host builder.
     pub local_builder: Option<Arc<dyn crate::engine::image_prep::builder::LocalImageBuilder>>,
+    /// Launches the audit agent with the command layer's shared steps.
+    pub audit_launcher: Arc<dyn crate::engine::agent::audit::AuditLauncher>,
 }
 
 impl InitEngineOptions {
@@ -69,6 +71,7 @@ impl InitEngineOptions {
         run_aspec_setup: bool,
         git_root: PathBuf,
         dockerfile_setup_prompt: Prompt<DockerfileSetupChoice>,
+        audit_launcher: Arc<dyn crate::engine::agent::audit::AuditLauncher>,
     ) -> Self {
         Self {
             agent,
@@ -81,6 +84,7 @@ impl InitEngineOptions {
             audit: None,
             audit_non_interactive: false,
             local_builder: None,
+            audit_launcher,
         }
     }
 }
@@ -1031,7 +1035,7 @@ impl InitEngine {
                     ..Default::default()
                 };
                 match crate::engine::agent::audit::run(
-                    &self.agent_engine,
+                    self.options.audit_launcher.as_ref(),
                     &self.runtime,
                     &self.session,
                     &self.options.agent,

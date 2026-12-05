@@ -341,14 +341,22 @@ problems. Resolved:
 | Engine and data | Trusted bases (`TrustedBase`) produced once at the source; trust-classed readers (no pins in host-owned trees, precise refusals); one image-HOME rule per backend; shared host-CLI backend operations; injected image builder instead of test seams; side-effect-free project admission query; anchored repository mask walk; dead skill code removed. |
 | Tests | Runner-dependent failures were invocation errors (plain `cargo test` instead of the registered gate). The socket-dir test compares canonical roots; the project terminal matrix is one test per frontend kind; two test warnings fixed; recorded proptest seeds from shared-process runs were not kept. |
 
+Launch sweep (every launch on the common steps):
+
+| Launch | Now |
+|---|---|
+| Squad leader | Policy step (implied yolo) and the shared credentials and build steps in the evaluator; the squad engine only seeds the task directory and drives the built leader. |
+| Readiness/setup audits | `AuditLauncher` injected into the init/ready engines; `CommandAuditLauncher` runs the policy, credentials and build steps. The engine's private `AuthEngine` and hard-coded `--auto` are gone. |
+| Authoring helpers | The policy step runs in `prepare_authoring`; `edit` tracks `--auto` explicitness. A refused mode no longer allocates a draft first. |
+| Dynamic leader | Uses its policy outcome for its modes and reports it. |
+| Build step | `build_agent` resolves the paradigm options itself (queued jobs re-check through `build_agent_checked`); it is the only caller of `AgentRuntimeEngine::build`. `LaunchReports` carries `report_launch`, so launchers without an agent terminal report the same way. |
+
 Kept deliberately:
 
 - `AgentRuntimeEngine` keeps defaults for optional runtime capabilities, with
   the forwarding test for `CommandOwnedRuntime`, its one production wrapper.
   Removing the defaults would add ~2,000 lines of explicit bodies to test
   doubles without changing production behavior.
-- Readiness/setup audits and the squad leader launch from their Layer 1
-  engines, which own those phases (design.md "Agent launch pipeline").
 - The unwired TUI ACP window (`AcpFeed`, `acp_view`) is the presentation half
   of the documented, not-yet-available dedicated ACP view.
 

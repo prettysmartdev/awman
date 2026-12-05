@@ -80,7 +80,16 @@ pub(super) async fn run(
             .ok_or_else(|| CommandError::Other("no repository definition directory".into()))?,
     };
     // Admit the launch before any definition file exists (WI 0118).
-    let prepared = prepare_new(command, "new agent", frontend)?;
+    let prepared = prepare_new(
+        command,
+        "new agent",
+        &super::NewSessionModes {
+            yolo: f.yolo,
+            yolo_authorized: f.yolo_authorized,
+            non_interactive: f.non_interactive,
+        },
+        frontend,
+    )?;
     require_destination(&prepared, f.global, &destination, "new agent", frontend)?;
     let created_dirs = missing_dirs(&destination);
     let paths = dirs.publish(scope, &bodies)?;

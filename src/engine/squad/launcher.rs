@@ -13,20 +13,17 @@
 //! build → run → wait cycle.
 
 use std::path::Path;
-use std::sync::Arc;
 use std::time::Duration;
 
 use crate::data::dynamic_workflow_assets::WORKFLOW_USAGE_MD;
 use crate::data::program_status::EffectiveStatus;
-use crate::data::session::{AgentName, Session};
+use crate::data::session::AgentName;
 use crate::data::RepoDockerfilePaths;
-use crate::engine::agent::{AgentEngine, AgentRunOptions};
 use crate::engine::agent_runtime::execution::{
     AgentExecution, AgentExitInfo, AgentInstance, StuckEvent, KILLED_EXIT_CODE,
 };
 use crate::engine::agent_runtime::frontend::AgentFrontend;
-use crate::engine::agent_runtime::{AgentRuntimeEngine, ResolvedAgentOptions};
-use crate::engine::auth::AgentCredentials;
+use crate::engine::agent_runtime::ResolvedAgentOptions;
 use crate::engine::container::naming::{generate_squad_container_name, validate_task_slug};
 use crate::engine::container::options::ContainerName;
 use crate::engine::error::EngineError;
@@ -78,6 +75,11 @@ impl SquadContainerIdentity {
         &self,
         resolved: ResolvedAgentOptions,
     ) -> Result<ResolvedAgentOptions, EngineError> {
+        // `naming.rs` documents slug validation as the caller's
+        // responsibility. Checked here so every stamped container (leader or
+        // step) keeps the container-name guarantee whatever the insertion path.
+        validate_task_slug(&self.task_name)
+            .map_err(|error| EngineError::Config(error.to_string()))?;
         match resolved {
             ResolvedAgentOptions::Container(mut options) => {
                 let container_name = generate_squad_container_name(&self.task_name);
@@ -99,47 +101,21 @@ impl SquadContainerIdentity {
     }
 }
 
-/// Everything the launcher needs to run one task's leader agent.
-///
-/// The caller (Layer 2) has already opened `session` rooted at the repo's
-/// captured `mount_scope` and resolved `run_options` — including the task
-/// directory's context overlay and the assembled leader prompt. The launcher
-/// mounts nothing beyond what those two imply: the repo (via the session) and
-/// the task directory (via the run's context overlay), never a parent.
+/// A task's leader, built by Layer 2 through the shared launch steps
+/// (`command::launch`), with the squad identity stamped on it.
 pub struct LeaderRunSpec {
-    /// Session rooted at the repo mount scope captured when the task was
-    /// created. The repo is mounted from `session.git_root()`; the label's
-    /// session id is `session.id()`.
-    pub session: Session,
-    /// The leader agent to run.
-    pub agent: AgentName,
-    /// Fully-resolved run options (prompt, model, non-interactive, yolo,
-    /// task-directory context overlay, image tag override).
-    pub run_options: AgentRunOptions,
-    /// Resolved credential delivery. File delivery is staged by `AgentEngine`;
-    /// env values are never written into the persistent task directory.
-    pub credentials: AgentCredentials,
-    /// The task name; used both for the container name slug and for the
-    /// `awman.squad.task` label.
+    /// The built leader instance, not yet started.
+    pub instance: Box<dyn AgentInstance>,
+    /// The task name, for log lines and the countdown.
     pub task_name: String,
     /// The task's persistent context directory, seeded before launch.
     pub task_dir: std::path::PathBuf,
 }
 
 /// Runs a task's leader agent in a container.
-pub struct SquadAgentLauncher {
-    agent_engine: Arc<AgentEngine>,
-    runtime: Arc<dyn AgentRuntimeEngine>,
-}
+pub struct SquadAgentLauncher;
 
 impl SquadAgentLauncher {
-    pub fn new(agent_engine: Arc<AgentEngine>, runtime: Arc<dyn AgentRuntimeEngine>) -> Self {
-        Self {
-            agent_engine,
-            runtime,
-        }
-    }
-
     /// Scaffold a plain-directory task root so agent images can be resolved from
     /// it, exactly the way any other awman project root resolves them.
     ///
@@ -285,36 +261,11 @@ impl SquadAgentLauncher {
     /// including a prior `workflow.toml`, are preserved; only the static
     /// reference assets are rewritten before each launch.
     pub async fn run_leader(
-        &self,
         spec: LeaderRunSpec,
         frontend: Box<dyn AgentFrontend>,
     ) -> Result<LeaderExit, EngineError> {
-        // `naming.rs` documents slug validation as the caller's responsibility.
-        // Re-check it here so this primitive is self-defending: today the only
-        // insertion path validates at task creation, but a future second
-        // one must not be able to defeat the container-name guarantee.
-        validate_task_slug(&spec.task_name)
-            .map_err(|error| EngineError::Config(error.to_string()))?;
-
         Self::seed_task_dir(&spec.task_dir)?;
-
-        let resolved = self.agent_engine.resolve_agent_options(
-            &spec.session,
-            &spec.agent,
-            &spec.run_options,
-            &spec.credentials,
-        )?;
-
-        // Stamp squad's identity onto the resolved options: a deterministic,
-        // parseable container name and the two attribution labels. The same
-        // identity is applied to every generated-workflow step container, so it
-        // lives in exactly one place — [`SquadContainerIdentity::stamp`].
-        let identity =
-            SquadContainerIdentity::new(spec.task_name.clone(), spec.session.id().to_string());
-        let resolved = identity.stamp(resolved)?;
-
-        let instance: Box<dyn AgentInstance> = self.runtime.build(resolved)?;
-        let execution = instance.run_with_frontend(frontend)?;
+        let execution = spec.instance.run_with_frontend(frontend)?;
         let container_name = execution.handle().name.clone();
         // The leader runs interactively (PTY) under yolo, so its agent TUI
         // stays open after finishing its work rather than exiting. Drive it
