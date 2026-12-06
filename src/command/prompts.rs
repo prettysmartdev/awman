@@ -258,7 +258,7 @@ pub fn agent_trust_confirm(review: &AgentTrustReview) -> Prompt<TrustDecision> {
 
 /// `awman agents kill` / `rm`: stop and remove one agent.
 ///
-/// When the agent belongs to a squad task or a TUI tab the body says so,
+/// When the agent belongs to a squad task or an open tab the body says so,
 /// because killing it fails that run. `default_on_dismiss` is `Some(Keep)`:
 /// walking away from a confirmation is a refusal.
 pub fn agents_kill_confirm(agent: &AgentSnapshot) -> Prompt<KillChoice> {
@@ -268,7 +268,7 @@ pub fn agents_kill_confirm(agent: &AgentSnapshot) -> Prompt<KillChoice> {
             "\nThis agent belongs to squad task `{slug}`; the squad run will fail."
         ));
     } else if let Some(tab) = agent.tab_number {
-        body.push_str(&format!("\nThis agent belongs to TUI tab {tab}."));
+        body.push_str(&format!("\nThis agent belongs to open tab {tab}."));
     }
     Prompt::new(
         "Stop and remove agent",

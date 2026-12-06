@@ -87,8 +87,8 @@ impl ProjectSelector<'_> {
         if !local_frontend || !self.local_owner {
             return Err(refuse(
                 "project_binding_unauthorized",
-                "--project is a local-owner option: run the command from a shell or the TUI on \
-                 this machine, or open a tab in the project",
+                "--project is a local-owner option: run the `awman` command from a shell on the \
+                 machine that owns the project",
             ));
         }
         let store = ProjectStore::from_env(session.env())?;
@@ -142,7 +142,7 @@ pub fn resolve(store: &ProjectStore, selector: &str) -> Result<ProjectRecord, Co
                 name: selector.to_string(),
                 code: "project_name_conflict",
                 reason: format!(
-                    "more than one project is named {selector}; select it by ID (`project list` shows each ID)"
+                    "more than one project is named {selector}; select it by ID (see `awman project list`)"
                 ),
             }
         }

@@ -15,7 +15,7 @@ impl DaemonCommandFrontend for InstanceCommandFrontend {
         _set: crate::data::config::overrides::ConfigOverrides,
     ) -> Result<(), CommandError> {
         Err(CommandError::Other(
-            "an interactive instance cannot host the daemon; run `daemon start --background`"
+            "an interactive instance cannot host the daemon; run `awman daemon start --background`"
                 .into(),
         ))
     }

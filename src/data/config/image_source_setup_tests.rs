@@ -706,7 +706,7 @@ fn missing_message_names_tag_fields_files_and_values_on_one_line() {
         r#"{"type":"docker-local"}"#,
         r#"{"type":"archive","path":"<file>"}"#,
         "`runtime.builtin.builder.enabled`",
-        "`ready` again",
+        "awman ready",
     ] {
         assert!(unconfigured.contains(needle), "{needle}: {unconfigured}");
     }
@@ -726,7 +726,7 @@ fn missing_message_names_tag_fields_files_and_values_on_one_line() {
     );
     assert!(pinned.contains(&images_entry_field(CODEX)), "{pinned}");
     assert!(!pinned.contains("/r/.awman"), "{pinned}");
-    assert!(pinned.contains("`ready --build`"), "{pinned}");
+    assert!(pinned.contains("awman ready --build"), "{pinned}");
     for message in [&unconfigured, &pinned] {
         assert!(!message.chars().any(char::is_control), "{message}");
     }

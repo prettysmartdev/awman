@@ -70,9 +70,7 @@ pub struct NewProject {
 }
 #[derive(Debug, Clone, thiserror::Error)]
 pub enum ProjectStoreError {
-    #[error(
-        "project not found: {0}; it may have been renamed or deleted; choose an existing project"
-    )]
+    #[error("project not found: {0}; it may have been renamed or deleted; run `awman project list` to see the available projects")]
     NotFound(String),
     #[error(
         "project name already exists: {0}; choose a different name or open the existing project"

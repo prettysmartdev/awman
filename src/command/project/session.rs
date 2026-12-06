@@ -357,7 +357,7 @@ impl<'a> ProjectSessionBinder<'a> {
             return Err(CommandError::ProjectBindingUnavailable {
                 slug: primary.to_string(),
                 reason: format!(
-                    "project {name} no longer has this primary repository; open a new tab"
+                    "project {name} no longer has this primary repository; start a new session in the project"
                 ),
             });
         };

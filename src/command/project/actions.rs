@@ -2,7 +2,9 @@
 //! offered for a project, with contextual help (WI 0118, F11).
 //!
 //! The TUI and browser render exactly this projection (key hints, buttons,
-//! owner-shell guidance); they never decide availability themselves. The
+//! owner-shell guidance); they never decide availability themselves. Its help
+//! text names fixes only as `awman` commands; a frontend adds its own next
+//! step keyed by the action's unavailable reason. The
 //! projection is advisory presentation data: every operation re-checks
 //! authority when it runs.
 use crate::data::project::{
@@ -82,7 +84,7 @@ pub struct ProjectActions {
 
 /// The owner-shell guidance a browser or API-key caller sees.
 fn owner_shell(command: &str) -> String {
-    format!("Only the local owner can do this: run `awman project {command}` in a shell on this machine, or use the TUI.")
+    format!("Only the local owner can do this: run `awman project {command}` on the machine that owns the project.")
 }
 
 impl ProjectActions {
@@ -221,7 +223,7 @@ pub fn decide(
         "You can edit a draft now. Reviewing it before saving shows what is blocking the setup lease; finish active runs or follow the recovery steps shown there, then check again.".to_string()
     };
     let observer_hint = || {
-        "Read-only observers can view projects but not change them. Open an interactive owner session or ask the local owner to make the change.".to_string()
+        "Read-only observers can view projects but not change them. Ask the local owner to make the change.".to_string()
     };
     let mut actions = Vec::new();
 
@@ -361,7 +363,7 @@ pub fn decide(
             A::Delete,
             Some(U::InUse),
             "Delete",
-            "Close this project's tabs and wait for its jobs to finish before deleting it.".into(),
+            "Close this project's sessions and wait for its jobs to finish before deleting it.".into(),
         ),
         ActionCaller::LocalOwner => state(
             A::Delete,

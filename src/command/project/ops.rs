@@ -136,7 +136,7 @@ impl ProjectOpError {
     pub fn observer() -> Self {
         Self::new(
             "project_observer_forbidden",
-            "read-only observers cannot create, edit or select projects or open sessions in them; use an interactive owner session or ask the local owner to make the change",
+            "read-only observers cannot create, edit or select projects or open sessions in them; ask the local owner to make the change",
         )
     }
     /// An API-key frontend is never the local owner (WI 0045 §11.2).
@@ -402,7 +402,7 @@ pub struct ProjectOperations<'a> {
 pub(crate) fn not_local_owner(action: &str) -> ProjectOpError {
     ProjectOpError::new(
         "project_binding_unauthorized",
-        format!("only the local owner can {action} a project; make this change in a local owner session on the machine that owns the project"),
+        format!("only the local owner can {action} a project; ask the local owner to make this change on the machine that owns the project"),
     )
 }
 

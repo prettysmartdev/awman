@@ -686,7 +686,7 @@ impl EnvSnapshot {
 impl ConfigOverrides {
     /// Parse `--set key=value` arguments (the `key=value` text of each, in
     /// command-line order). Each key is resolved against the key table and its
-    /// value parsed by the key's type, exactly like `config set`: lists
+    /// value parsed by the key's type, exactly like `awman config set`: lists
     /// are comma-separated, maps are `k=v,k2=v2`, `null` resets the key to its
     /// default. When a key is given twice the last one wins (the pairs are
     /// applied in order).
@@ -735,7 +735,7 @@ impl ConfigOverrides {
                 continue;
             }
             let Some(resolved) = fields::resolve_env(&var, &known_names) else {
-                tracing::warn!("ignoring {var}: it names no config key (see `config show`)");
+                tracing::warn!("ignoring {var}: it names no config key (see `awman config show`)");
                 continue;
             };
             let value = fields::parse_input(resolved.key, &raw).map_err(|e| match e {

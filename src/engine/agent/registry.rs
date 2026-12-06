@@ -431,7 +431,7 @@ impl std::fmt::Display for SkippedAgentDockerfile {
         let name = &self.0;
         write!(
             f,
-            "skipped .awman/Dockerfile.{name}: no trusted agent definition named {name:?}; check the agent name, define a custom agent with `new agent NAME` if needed, then run `ready --agent NAME` to review its definition and prepare its image"
+            "skipped .awman/Dockerfile.{name}: no trusted agent definition named {name:?}; check the agent name, define a custom agent with `awman new agent NAME` if needed, then run `awman ready --agent NAME` to review its definition and prepare its image"
         )
     }
 }

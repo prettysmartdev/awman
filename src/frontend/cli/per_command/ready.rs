@@ -72,27 +72,7 @@ pub(crate) fn write_summary(
     width: usize,
     stderr: &mut impl std::io::Write,
 ) -> std::io::Result<()> {
-    let text = render_cli_summary(summary, width);
+    let text = crate::frontend::render_helpers::render_ready_summary_with_width(summary, width);
     writeln!(stderr, "\n{text}{}", summary.outcome_line())?;
     stderr.flush()
-}
-
-/// The ready summary box with its next step spelled as CLI commands.
-pub(crate) fn render_cli_summary(summary: &ReadySummary, width: usize) -> String {
-    let hint = summary.hint_with(|retry| format!("`awman {}`", retry.command_line()));
-    crate::frontend::render_helpers::render_ready_summary_with_hint(summary, width, hint.as_deref())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::data::step_status::StepStatus;
-
-    #[test]
-    fn the_cli_summary_spells_its_next_step_as_an_awman_command() {
-        let mut summary = ReadySummary::new("docker");
-        summary.audit = StepStatus::Failed("agent exited".into());
-        let text = render_cli_summary(&summary, 200);
-        assert!(text.contains("`awman ready --refresh`"), "{text}");
-    }
 }

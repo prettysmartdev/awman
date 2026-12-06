@@ -1,8 +1,8 @@
 //! TUI wording of what to do about a refused project operation.
 //!
-//! Layer 0/2 project messages state the problem and interface-neutral advice.
-//! The steps that name TUI places (the project list, a tab, Project settings)
-//! live here, keyed by the error's stable code.
+//! Core project messages state the problem and name fixes only as `awman`
+//! commands. The steps that name TUI places (the project list, a tab,
+//! Project settings) live here, keyed by the error's stable code.
 
 /// The TUI's next step for a project error code, if it has one.
 pub(crate) fn remediation(code: &str) -> Option<&'static str> {
@@ -10,6 +10,12 @@ pub(crate) fn remediation(code: &str) -> Option<&'static str> {
         "project_not_found" => Some("Refresh the project list and select an existing project."),
         "project_owner_only" => {
             Some("Ask the owner to open Project settings on the machine that owns the project.")
+        }
+        "project_revision_conflict" => {
+            Some("An open editor keeps your draft; review the latest changes before saving.")
+        }
+        "project_setup_not_project_owned" => {
+            Some("Or choose Project folder as Setup source in Project details.")
         }
         _ => None,
     }

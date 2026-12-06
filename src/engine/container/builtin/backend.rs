@@ -860,7 +860,7 @@ impl ContainerBackend for BuiltinBackend {
         _line: &mut dyn FnMut(&str),
     ) -> Result<(), EngineError> {
         Err(unsupported(
-            "image building; build externally and import with ready",
+            "image building; build externally and import with `awman ready`",
         ))
     }
     fn import_image(
