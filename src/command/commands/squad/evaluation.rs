@@ -787,8 +787,8 @@ impl LocalTaskEvaluator {
         )
         .await
         .map_err(|e| {
-            CommandError::Other(format!(
-                "squad leader '{}': cannot resolve agent credentials in the squad daemon: {e}",
+            e.context(format!(
+                "squad leader '{}': cannot resolve agent credentials in the squad daemon",
                 agent.as_str()
             ))
         })?;

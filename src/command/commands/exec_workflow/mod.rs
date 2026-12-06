@@ -660,7 +660,7 @@ pub(super) use prerequisites::*;
 pub(super) use project::*;
 // Named-project step launch selection (WI 0045 §12.1, WI 0119): one plan per
 // invocation, narrowed per entry; `repo` chooses the cwd, `repos` the mounts.
-pub use factory::{step_project_launch, step_project_view};
+pub use factory::step_project_view;
 pub use project::project_guest_path;
 
 // Q13: the preflight helpers live in `commands::workflow_preflight` so the

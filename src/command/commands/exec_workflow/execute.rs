@@ -23,15 +23,8 @@ impl Command for ExecWorkflowCommand {
         }
         // Early flag validation (Layer 2) — runs before any IO for both the
         // dynamic and non-dynamic paths. Surfaces an error message and aborts.
-        if let Err(e) =
-            validate_dynamic_flags(&self.flags, self.session.inline_work_item().is_some())
-        {
-            frontend.write_message(UserMessage {
-                level: MessageLevel::Error,
-                text: format!("exec workflow: {e}"),
-            });
-            return Err(e);
-        }
+        validate_dynamic_flags(&self.flags, self.session.inline_work_item().is_some())
+            .or_report(&mut *frontend, "")?;
         // Read-only workspace (WI 0152), command level: refused with
         // --dynamic or on a runtime that cannot enforce it, before any IO.
         // The per-step field is checked once the workflow file is loaded.
@@ -39,7 +32,7 @@ impl Command for ExecWorkflowCommand {
             self.workspace_access,
             &self.engines.agent_engine,
         );
-        if let Err(e) = crate::command::commands::workspace_access::check_workflow_flags(
+        crate::command::commands::workspace_access::check_workflow_flags(
             self.workspace_access,
             self.flags.dynamic,
         )
@@ -49,13 +42,8 @@ impl Command for ExecWorkflowCommand {
                 self.flags.allow_docker,
                 self.engines.runtime.as_ref(),
             )
-        }) {
-            frontend.write_message(UserMessage {
-                level: MessageLevel::Error,
-                text: format!("exec workflow: {e}"),
-            });
-            return Err(e);
-        }
+        })
+        .or_report(&mut *frontend, "")?;
         if self.workspace_access.is_read_only() {
             frontend.report_workspace_access(self.workspace_access, None);
         }
@@ -113,17 +101,9 @@ impl Command for ExecWorkflowCommand {
                 frontend,
             )
         })?;
-        let workflow = match Workflow::load(&workflow_path) {
-            Ok(w) => w,
-            Err(e) => {
-                let err = CommandError::Other(format!("loading workflow: {e}"));
-                frontend.write_message(UserMessage {
-                    level: MessageLevel::Error,
-                    text: format!("exec workflow: failed to load workflow: {e}"),
-                });
-                return Err(err);
-            }
-        };
+        let workflow = Workflow::load(&workflow_path)
+            .map_err(|e| CommandError::Other(format!("loading workflow: {e}")))
+            .or_report(&mut frontend, "")?;
 
         if !self.profile_owner
             && (self.settings_profile.is_some()
@@ -138,26 +118,13 @@ impl Command for ExecWorkflowCommand {
         // them where it always has).
         let named_project = self.session.project_membership().is_some();
         let early_cli = if named_project {
-            match parse_cli_overlays(&self.session, &self.flags.overlay) {
-                Ok(cli) => cli,
-                Err(e) => {
-                    frontend.write_message(UserMessage {
-                        level: MessageLevel::Error,
-                        text: format!("exec workflow: invalid overlay spec: {e}"),
-                    });
-                    return Err(e);
-                }
-            }
+            parse_cli_overlays(&self.session, &self.flags.overlay)
+                .or_report(&mut frontend, "invalid overlay spec: ")?
         } else {
             Vec::new()
         };
-        if let Err(e) = preflight_project_workflow(&workflow, &self.session, &early_cli) {
-            frontend.write_message(UserMessage {
-                level: MessageLevel::Error,
-                text: format!("exec workflow: {e}"),
-            });
-            return Err(e);
-        }
+        preflight_project_workflow(&workflow, &self.session, &early_cli)
+            .or_report(&mut frontend, "")?;
         if named_project && self.session.session_type().is_remote() {
             return Err(CommandError::ProjectRemoteMissing {
                 reason: "named-project workflows run on the daemon that owns the project bindings"
@@ -167,38 +134,29 @@ impl Command for ExecWorkflowCommand {
 
         // Custom agent definitions are reviewed once per distinct agent
         // before anything resolves them (the preflight below included).
-        if let Err(e) = frontend.with(|frontend| {
-            ensure_workflow_agents_approved(&workflow, &self.session, &self.flags, frontend)
-        }) {
-            frontend.write_message(UserMessage {
-                level: MessageLevel::Error,
-                text: format!("exec workflow: {e}"),
-            });
-            return Err(e);
-        }
+        frontend
+            .with(|frontend| {
+                ensure_workflow_agents_approved(&workflow, &self.session, &self.flags, frontend)
+            })
+            .or_report(&mut frontend, "")?;
 
         // Admission: every refusal this workflow can meet (runtime, mount
         // access, transport, settings profiles, every agent's modes), before
         // prerequisites, mount scope, worktrees, images or any step.
-        let launch_agents = match frontend.with(|frontend| {
-            crate::command::commands::workflow_admission::WorkflowAdmission::new(
-                &self.session,
-                &self.flags,
-                &self.engines,
-                self.settings_profile.as_ref(),
-                command_access,
-            )?
-            .check(&workflow, frontend)
-        }) {
-            Ok(agents) => workflow_launch_agents(&agents),
-            Err(e) => {
-                frontend.write_message(UserMessage {
-                    level: MessageLevel::Error,
-                    text: format!("exec workflow: {e}"),
-                });
-                return Err(e);
-            }
-        };
+        let launch_agents = workflow_launch_agents(
+            &frontend
+                .with(|frontend| {
+                    crate::command::commands::workflow_admission::WorkflowAdmission::new(
+                        &self.session,
+                        &self.flags,
+                        &self.engines,
+                        self.settings_profile.as_ref(),
+                        command_access,
+                    )?
+                    .check(&workflow, frontend)
+                })
+                .or_report(&mut frontend, "")?,
+        );
 
         // Collect the complete workflow scope before any worktree or agent starts.
         let preflight =
@@ -259,19 +217,12 @@ impl Command for ExecWorkflowCommand {
         let git_root_for_scope = self.session.git_root().to_path_buf();
         // A named project's scope was decided per binding when it was
         // created; its mounts come from the launch plan, never a mount scope.
-        let mount_path = match if named_project {
-            Ok(cwd.clone())
+        let mount_path = if named_project {
+            cwd.clone()
         } else {
-            frontend.with(|frontend| MountScope::resolve(&cwd, &git_root_for_scope, frontend))
-        } {
-            Ok(p) => p,
-            Err(e) => {
-                frontend.write_message(UserMessage {
-                    level: MessageLevel::Error,
-                    text: format!("exec workflow: mount scope resolution failed: {e}"),
-                });
-                return Err(e);
-            }
+            frontend
+                .with(|frontend| MountScope::resolve(&cwd, &git_root_for_scope, frontend))
+                .or_report(&mut frontend, "mount scope resolution failed: ")?
         };
 
         // Keep the frozen input alive through steps, teardown and cancellation.
@@ -309,42 +260,31 @@ impl Command for ExecWorkflowCommand {
         let isolate_bindings =
             named_project && self.flags.worktree && !self.session.session_type().is_remote();
         if isolate_bindings {
-            if let Err(e) = preflight_before_worktrees(
+            preflight_before_worktrees(
                 &self.engines,
                 &self.session,
                 plan_access,
                 &launch_agents,
                 &self.flags.overlay,
-            ) {
-                frontend.write_message(UserMessage {
-                    level: MessageLevel::Error,
-                    text: format!("exec workflow: {e}"),
-                });
-                return Err(e);
-            }
+            )
+            .or_report(&mut frontend, "")?;
         }
         let mut project_worktrees = if isolate_bindings {
             let pin = self
                 .session
                 .project()
                 .ok_or(CommandError::ProjectPlanMissing)?;
-            match crate::command::commands::worktree_lifecycle::ProjectWorktreeSet::plan(
-                Arc::clone(&self.engines.git_engine),
-                pin,
-                uuid::Uuid::new_v4(),
-                &WorktreeLifecycle::name_for(work_item.as_ref(), &workflow_path)
-                    .in_project(&pin.dir_name),
-                plan_access,
-            ) {
-                Ok(set) => Some(set),
-                Err(e) => {
-                    frontend.write_message(UserMessage {
-                        level: MessageLevel::Error,
-                        text: format!("exec workflow: {e}"),
-                    });
-                    return Err(e);
-                }
-            }
+            Some(
+                crate::command::commands::worktree_lifecycle::ProjectWorktreeSet::plan(
+                    Arc::clone(&self.engines.git_engine),
+                    pin,
+                    uuid::Uuid::new_v4(),
+                    &WorktreeLifecycle::name_for(work_item.as_ref(), &workflow_path)
+                        .in_project(&pin.dir_name),
+                    plan_access,
+                )
+                .or_report(&mut frontend, "")?,
+            )
         } else {
             None
         };
@@ -367,16 +307,7 @@ impl Command for ExecWorkflowCommand {
                     &worktree_name,
                 ),
             };
-            let lifecycle = match opened {
-                Ok(l) => l,
-                Err(e) => {
-                    frontend.write_message(UserMessage {
-                        level: MessageLevel::Error,
-                        text: format!("exec workflow: failed to create worktree: {e}"),
-                    });
-                    return Err(e);
-                }
-            };
+            let lifecycle = opened.or_report(&mut frontend, "failed to create worktree: ")?;
             // 4a. Ask the resume question *before* the worktree is prepared
             //     (WI-0115 §2), the same way the dynamic path asks before its
             //     leader phase. Cancelling is only a true cancellation if
@@ -425,7 +356,7 @@ impl Command for ExecWorkflowCommand {
                 .review_sources_for_primary(&mut project_worktrees, lifecycle)
                 .await?;
             primary_existed = lifecycle.worktree_path().exists();
-            let prepared_worktree = frontend
+            let (lifecycle, wt_path) = frontend
                 .prepare_worktree(
                     lifecycle,
                     // An accepted resume is an answer to the existing-worktree
@@ -435,17 +366,8 @@ impl Command for ExecWorkflowCommand {
                     // `--on-existing-worktree` still wins.
                     existing_worktree_choice(self.flags.on_existing_worktree, resumed),
                 )
-                .await;
-            let (lifecycle, wt_path) = match prepared_worktree {
-                Ok(prepared) => prepared,
-                Err(e) => {
-                    frontend.write_message(UserMessage {
-                        level: MessageLevel::Error,
-                        text: format!("exec workflow: worktree prepare failed: {e}"),
-                    });
-                    return Err(e);
-                }
-            };
+                .await
+                .or_report(&mut frontend, "worktree prepare failed: ")?;
             worktree_path = Some(wt_path);
             Some(lifecycle)
         } else {
@@ -470,26 +392,18 @@ impl Command for ExecWorkflowCommand {
                 created: lifecycle.created_worktree().cloned(),
                 resumed: resumed_run,
             };
-            match frontend.with(|frontend| set.after_primary_guarded(primary, frontend)) {
-                Ok((prepared, mut guard)) => {
-                    guard.report_to(frontend.prelaunch_reporter());
-                    checkouts = prepared;
-                    prelaunch = Some(guard);
-                }
-                Err(e) => {
-                    frontend.write_message(UserMessage {
-                        level: MessageLevel::Error,
-                        text: format!("exec workflow: project worktree prepare failed: {e}"),
-                    });
-                    return Err(e);
-                }
-            }
+            let (prepared, mut guard) = frontend
+                .with(|frontend| set.after_primary_guarded(primary, frontend))
+                .or_report(&mut frontend, "project worktree prepare failed: ")?;
+            guard.report_to(frontend.prelaunch_reporter());
+            checkouts = prepared;
+            prelaunch = Some(guard);
         }
         // One immutable plan for every container of this invocation.
         // The run holds the project's use (and, with a writable setup mount,
         // writable-setup) lease until it ends, so the project cannot be
         // deleted or its settings edited under a live container (M3/F06).
-        let (project_plan, project_leases) = match resolve_workflow_plan(
+        let (project_plan, project_leases) = resolve_workflow_plan(
             &self.engines,
             &self.session,
             plan_access,
@@ -507,16 +421,8 @@ impl Command for ExecWorkflowCommand {
                 None => Default::default(),
             };
             Ok((plan, (leases, contexts)))
-        }) {
-            Ok(admitted) => admitted,
-            Err(e) => {
-                frontend.write_message(UserMessage {
-                    level: MessageLevel::Error,
-                    text: format!("exec workflow: {e}"),
-                });
-                return Err(e);
-            }
-        };
+        })
+        .or_report(&mut frontend, "")?;
 
         // 4b. Override mount path when a worktree is active so setup/teardown
         // containers bind to the worktree checkout, not the main repo.
@@ -538,16 +444,8 @@ impl Command for ExecWorkflowCommand {
             };
 
         // 5. Parse CLI overlay specs early so errors surface before PTY is activated.
-        let cli_typed = match parse_cli_overlays(&self.session, &self.flags.overlay) {
-            Ok(cli) => cli,
-            Err(e) => {
-                frontend.write_message(UserMessage {
-                    level: MessageLevel::Error,
-                    text: format!("exec workflow: invalid overlay spec: {e}"),
-                });
-                return Err(e);
-            }
-        };
+        let cli_typed = parse_cli_overlays(&self.session, &self.flags.overlay)
+            .or_report(&mut frontend, "invalid overlay spec: ")?;
 
         let prepared = PreparedRun {
             invocation_id: None,
@@ -616,5 +514,33 @@ pub(crate) fn existing_worktree_choice(
         (Some(d), _) => ExistingWorktreeChoice::Explicit(d),
         (None, true) => ExistingWorktreeChoice::ResumeAccepted,
         (None, false) => ExistingWorktreeChoice::Ask,
+    }
+}
+
+/// Report-then-return for `exec workflow`'s refusals: a failure is shown as
+/// one `exec workflow: {stage}{error}` error message and handed back for `?`.
+trait OrReport<T> {
+    /// `stage` names what failed (`"worktree prepare failed: "`), or is empty
+    /// for an error that names itself.
+    fn or_report<S: UserMessageSink + ?Sized>(
+        self,
+        sink: &mut S,
+        stage: &str,
+    ) -> Result<T, CommandError>;
+}
+
+impl<T> OrReport<T> for Result<T, CommandError> {
+    fn or_report<S: UserMessageSink + ?Sized>(
+        self,
+        sink: &mut S,
+        stage: &str,
+    ) -> Result<T, CommandError> {
+        self.map_err(|e| {
+            sink.write_message(UserMessage {
+                level: MessageLevel::Error,
+                text: format!("exec workflow: {stage}{e}"),
+            });
+            e
+        })
     }
 }

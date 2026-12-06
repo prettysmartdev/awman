@@ -428,6 +428,15 @@ pub enum CommandError {
     #[error("not implemented: {0}")]
     NotImplemented(&'static str),
 
+    /// A failure with the context it happened in. It keeps the source's
+    /// type, exit code, HTTP status, stage and code; see [`Self::context`].
+    #[error("{context}: {source}")]
+    WithContext {
+        context: String,
+        #[source]
+        source: Box<CommandError>,
+    },
+
     #[error("{0}")]
     Other(String),
 }
@@ -578,6 +587,11 @@ impl From<EngineError> for CommandError {
             }
             EngineError::MalformedSseEvent(msg) => CommandError::MalformedSseEvent(msg),
             EngineError::RemoteTransport(msg) => CommandError::RemoteTransport(msg),
+            // A command error that crossed the engine comes back unchanged.
+            EngineError::Caller(e) => match e.downcast::<CommandError>() {
+                Ok(e) => *e,
+                Err(e) => CommandError::Engine(EngineError::Caller(e)),
+            },
             other => CommandError::Engine(other),
         }
     }
@@ -707,8 +721,18 @@ impl CommandError {
         | CommandError::CredentialsLost
         | CommandError::CommandSecretsLost => 1,
         CommandError::SettingsProfileBusy(_) | CommandError::NativeSessionNotFound | CommandError::ProfileOwnerRequired => 1,
+        CommandError::WithContext { source, .. } => source.exit_code(),
         CommandError::Other(_) => 1,
     }
+    }
+
+    /// Name where this failure happened, keeping its type
+    /// (`"{context}: {self}"`).
+    pub fn context(self, context: impl Into<String>) -> Self {
+        Self::WithContext {
+            context: context.into(),
+            source: Box::new(self),
+        }
     }
 
     /// The HTTP status class the API reports for this failure (as
@@ -721,6 +745,7 @@ impl CommandError {
     /// resource 404, anything else 500.
     pub fn http_status(&self) -> u16 {
         match self {
+            Self::WithContext { source, .. } => source.http_status(),
             Self::Project(e) => match e.code {
                 "project_not_found" => 404,
                 "project_name_conflict"
@@ -926,6 +951,7 @@ impl CommandError {
             | CommandError::RemoteSessionKillFailed { .. }
             | CommandError::AgentOwnerGone { .. }
             | CommandError::Other(_) => STEP,
+            CommandError::WithContext { source, .. } => source.stage(),
         }
     }
 
@@ -989,6 +1015,7 @@ impl CommandError {
             CommandError::Engine(_) | CommandError::Data(_) | CommandError::Other(_) => {
                 outcome_codes::INTERNAL
             }
+            CommandError::WithContext { source, .. } => source.code(),
 
             CommandError::ProcessScopedSetting { .. } => "process_scoped_setting",
             CommandError::RuntimeWaitFailed(_) => crate::data::agent_failure::RUNTIME_WAIT_FAILED,
@@ -1096,5 +1123,45 @@ impl From<crate::command::work_item::WorkItemError> for CommandError {
 impl From<crate::command::work_item::draft_sync::DraftSyncError> for CommandError {
     fn from(err: crate::command::work_item::draft_sync::DraftSyncError) -> Self {
         CommandError::DraftSync(err)
+    }
+}
+
+#[cfg(test)]
+mod context_tests {
+    use super::*;
+
+    #[test]
+    fn context_names_the_failure_and_keeps_its_classification() {
+        let busy = CommandError::SettingsProfileBusy("in use".into());
+        let expected = format!("squad leader 'claude': {busy}");
+        let classes = (
+            busy.code(),
+            busy.exit_code(),
+            busy.http_status(),
+            busy.stage(),
+        );
+        let wrapped = busy.context("squad leader 'claude'");
+        assert_eq!(wrapped.to_string(), expected);
+        assert_eq!(
+            (
+                wrapped.code(),
+                wrapped.exit_code(),
+                wrapped.http_status(),
+                wrapped.stage()
+            ),
+            classes
+        );
+    }
+
+    #[test]
+    fn a_command_error_crosses_the_engine_unchanged() {
+        let engine = crate::command::commands::workflow_admission::engine_refusal(
+            CommandError::ProfileOwnerRequired,
+        );
+        assert_eq!(engine.to_string(), "owner-local profile access required");
+        assert!(matches!(
+            CommandError::from(engine),
+            CommandError::ProfileOwnerRequired
+        ));
     }
 }

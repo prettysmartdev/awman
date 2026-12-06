@@ -139,15 +139,17 @@ fn two_writable_bindings_get_isolated_worktrees_at_stable_slug_paths() {
         plan.access(),
     )
     .unwrap();
-    let step = awman::command::commands::exec_workflow::step_project_launch(
+    let step = awman::command::commands::exec_workflow::step_project_view(
         Some(&plan),
         Some("web"),
+        None,
         WorkspaceAccess::ReadWrite,
     )
     .unwrap();
-    let retry = awman::command::commands::exec_workflow::step_project_launch(
+    let retry = awman::command::commands::exec_workflow::step_project_view(
         Some(&plan),
         Some("web"),
+        None,
         WorkspaceAccess::ReadWrite,
     )
     .unwrap();
@@ -421,9 +423,10 @@ fn every_view_of_an_invocation_shares_its_image_pins() {
         plan.access(),
     )
     .unwrap();
-    let (step, _) = awman::command::commands::exec_workflow::step_project_launch(
+    let (step, _) = awman::command::commands::exec_workflow::step_project_view(
         Some(&plan),
         Some("web"),
+        None,
         WorkspaceAccess::ReadOnly,
     )
     .unwrap();
