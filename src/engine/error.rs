@@ -1082,7 +1082,6 @@ impl EngineError {
             | EngineError::Config(..)
             | EngineError::SkillMaskRefused(..)
             | EngineError::HostSettings { .. }
-            | EngineError::HostEntryRefused { .. }
             | EngineError::AgentDockerfileDownloadFailed { .. }
             | EngineError::AgentImageBuildFailed { .. }
             | EngineError::ImageBuildExitNonzero { .. }
@@ -1140,6 +1139,8 @@ impl EngineError {
             | EngineError::AgentDefinitionInvalid { .. }
             | EngineError::Caller(..)
             | EngineError::Other(..) => 1,
+            #[cfg(unix)]
+            EngineError::HostEntryRefused { .. } => 1,
             // An image that did not become ready is an ordinary engine
             // failure: the runtime answered (a missing or failing runtime CLI
             // is `Container`/`ContainerRuntimeUnavailable`, 3).

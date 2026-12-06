@@ -973,13 +973,34 @@ mod contracts {
         let run = |admitted: Option<CallerAdmission>| {
             let (flags, engines, session) = (flags.clone(), engines.clone(), session.clone());
             async move {
-                let bus = crate::command::commands::api_server::event_bus::EventBus::new(1024);
-                let mut log = bus.subscribe_log();
-                let frontend = crate::frontend::api::command_frontend::ApiDispatchFrontend::new(
-                    "exec workflow",
-                    &[],
-                    bus.sender(),
-                );
+                use crate::command::instance::feeds::TabCommandFeeds;
+                use crate::command::instance::frontend::{DialogChannels, InstanceCommandFrontend};
+                let feeds = TabCommandFeeds::new();
+                let log = feeds.status_log.clone();
+                let (requests, _requests_rx) = std::sync::mpsc::channel();
+                let (_responses, responses_rx) = std::sync::mpsc::channel();
+                let (stdout, _stdout_rx) = tokio::sync::mpsc::unbounded_channel();
+                let (stdin_tx, stdin_rx) = tokio::sync::mpsc::unbounded_channel();
+                let frontend = InstanceCommandFrontend::new(
+                    crate::command::dispatch::parsed_input::parse(
+                        "exec workflow",
+                        crate::command::dispatch::catalogue::CommandCatalogue::get(),
+                    )
+                    .unwrap(),
+                    DialogChannels::new(requests, responses_rx),
+                    crate::engine::agent_runtime::frontend::AgentIo {
+                        stdout: stdout.clone(),
+                        stderr: stdout,
+                        stdin_tx,
+                        stdin_rx,
+                        resize: None,
+                        initial_size: None,
+                    },
+                    feeds,
+                )
+                // A headless CLI: questions take the headless answers.
+                .with_kind(crate::command::dispatch::catalogue::FrontendKind::Cli)
+                .with_input_available(false);
                 let mut command = ExecWorkflowCommand::new(flags, engines, session);
                 if let Some(admitted) = admitted {
                     command = command.with_caller_admission(admitted);
@@ -987,10 +1008,13 @@ mod contracts {
                 // The test runtime launches no agent: the run stops at its
                 // first step, after admission and image preparation.
                 let _ = command.run_with_frontend(Box::new(frontend)).await;
-                let mut output = String::new();
-                while let Ok(event) = log.try_recv() {
-                    output.push_str(&serde_json::to_string(&event).unwrap());
-                }
+                let output = log
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .map(|line| line.text.clone())
+                    .collect::<Vec<_>>()
+                    .join("\n");
                 output
             }
         };
@@ -1005,8 +1029,10 @@ mod contracts {
         .await;
         assert_eq!(output.matches("acpFallback").count(), 0, "admitted again");
         assert!(!output.contains("loading workflow"), "read again: {output}");
+        // The test runtime refuses every agent build ("no agents"), so
+        // reaching it means the admitted step launched.
         assert!(
-            output.contains(r#""step_name":"work""#),
+            output.contains("no agents"),
             "the admitted workflow ran: {output}"
         );
         assert!(runtime.built().is_empty(), "prepared again");
