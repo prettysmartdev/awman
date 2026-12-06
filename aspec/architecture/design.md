@@ -327,17 +327,26 @@ root: a repository's project image must already be installed
 folder's is built when missing; a launch rebuilds a stale image with the
 warn-and-keep fallback and builds a missing one, while a workflow step only
 builds missing images because its caller refreshed the pool's stale images
-once. An image whose metadata cannot be read fails closed for a run that pins
-image identity (a project-owned launch, a squad directory task) and is reused
-with a warning for a repository launch. An importing runtime prepares through
+once. Whether an image whose metadata cannot be read fails closed is decided
+by the pass's inputs, not by the caller's mode (`MissingImages::{Skip, Build,
+BuildMissingOnly}` only says what happens to a missing image): a project-owned
+setup root and a run that pins image identity (a squad directory task,
+`SessionImageInputs::pinned`) fail with `ImageUnverifiable` on every path
+(launch, workflow pool refresh, workflow step), while a repository reuses it
+with a warning (WI 0163). A building runtime always reports image metadata, so
+a typed metadata refusal there (a wrapper that did not forward
+`inspect_image`) is `ImageUnverifiable` too, never an unchecked build. An importing runtime prepares through
 the preparer of the root's image family (`with_setup_root`,
 `AgentImagePreparer::prepare_for_run`: the launch falls back to `CheckOnly`, a
 step to `ImportOnly`, and lost Apple Containers content is rebuilt once). Every
 failed or refused stage is a typed `EngineError` (`ImageStageFailed`,
 `ImageSourceMissing`, `ImageBuildFailed`, `ImageUnverifiable`; a custom
-definition's wrapped by `custom_build_error`); the command layer maps a
-project-owned session's stage failure to `ProjectAgentImageUnavailable` naming
-the project. The CLI inside the image is then checked against the
+definition's wrapped by `custom_build_error`); the command layer maps every
+image failure of a project-owned session to `ProjectAgentImageUnavailable`,
+which names the project and its `awman ready --project … --build` fix and
+keeps the engine error as its source (cancellation keeps its own form). A
+cancelled wait for an image build lease is `ImageAcquisitionCancelled`, and a
+lease or receipt file that cannot be used is `EngineError::Data`. The CLI inside the image is then checked against the
 definition's pinned major. Definition resolution, image lookups, builds and the
 CLI probe all run on the blocking pool. `AgentImagePreparer::installed` follows
 the same fail-closed rule: a failed existence lookup is `ImageUnverifiable`,
@@ -348,7 +357,14 @@ hashes and builds missing or stale images,
 even when an older copy is installed. Workflow prerequisite solves (static,
 dynamic and worker leases) and squad evaluation use the same decision.
 The prerequisite review reports pending builds and imports before preparation.
-`ready --build` forces a refresh. Launches without a usable enabled builder
+`ready --build` forces a refresh. The builtin local builder builds the base
+and agent exactly as the runtime pass does: `SessionImageInputs::stage_project`
+and `read_agent_recipe` → `agent_inputs` → `stage_agent` read, hash and stage
+each recipe once under the source-store leases, the staged request is
+retargeted to the source store and labelled from those inputs
+(`BuildRequest::with_inputs`), and the host builder refuses an unlabelled
+request and checks a project-owned context. No builder or runtime derives
+labels by reading a recipe again. Launches without a usable enabled builder
 retain their check-only behavior. Other sources retain their normal import behavior and
 never select a substitute builder. Build and import remain separate stages;
 successful build alone is not readiness. Source acquisition is not required

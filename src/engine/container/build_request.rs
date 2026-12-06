@@ -22,8 +22,9 @@ impl BuildTarget {
 
 #[derive(Debug, Clone)]
 pub struct BuildRequest {
-    /// Explicit labels supplied by image prep. Legacy runtime callers leave
-    /// this empty and image prep derives them before invoking the backend.
+    /// Labels the build applies. Image prep sets the inputs and repo labels
+    /// from the bytes it staged ([`Self::with_inputs`]); builders never
+    /// derive them by reading the recipe again.
     pub labels: std::collections::BTreeMap<String, String>,
     /// `Runtime` preserves the selected CLI's ordinary build defaults;
     /// explicit Docker/Apple sources belong to `HostLocalImageBuilder`.
@@ -133,40 +134,6 @@ impl BuildRequest {
             request.validate_setup_context()?;
         }
         Ok(request)
-    }
-
-    /// The recipe's bytes, for staging a bound copy. A project folder is
-    /// agent-writable, so its recipe must lie inside it and is read without
-    /// following any link.
-    pub(crate) fn read_recipe(&self) -> Result<Vec<u8>, crate::engine::error::EngineError> {
-        use crate::data::image_inputs::{BuildContext, ContextEntry, DirBuildContext};
-        use crate::data::project::SetupRoot;
-        use crate::engine::error::EngineError;
-        let unreadable = |e: std::io::Error| EngineError::io(&self.dockerfile, e);
-        let Some(SetupRoot::Project { root, .. }) = &self.setup_root else {
-            return std::fs::read(&self.dockerfile).map_err(unreadable);
-        };
-        self.validate_setup_context()?;
-        if self.staged_recipe.as_deref() == Some(self.dockerfile.as_path()) {
-            return std::fs::read(&self.dockerfile).map_err(unreadable);
-        }
-        let refused = || {
-            EngineError::Config(format!(
-                "project Dockerfile {} must be a regular file inside the project folder",
-                self.dockerfile.display()
-            ))
-        };
-        let relative = self
-            .dockerfile
-            .strip_prefix(root)
-            .ok()
-            .and_then(|path| path.to_str())
-            .ok_or_else(refused)?;
-        let context = DirBuildContext::new(root);
-        if !matches!(context.kind(relative), ContextEntry::File) {
-            return Err(refused());
-        }
-        context.read(relative).map_err(unreadable)
     }
 
     /// Build from `staged`, a private copy of this request's recipe.

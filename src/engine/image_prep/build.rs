@@ -1,4 +1,5 @@
 use super::*;
+use crate::data::error::DataError;
 
 pub(crate) struct BuildPreparation {
     /// The content the import must install, when it is known: the build's
@@ -36,21 +37,22 @@ impl BuildPreparation {
 impl AgentImagePreparer {
     /// Take the cross-process build lock on `reference` in `store`. When
     /// another awman process holds it (e.g. a running `awman ready --build`),
-    /// say so before waiting rather than block silently.
+    /// say so before waiting rather than block silently. A wait abandoned
+    /// because the preparation was cancelled is
+    /// [`EngineError::ImageAcquisitionCancelled`]; a lock file that cannot
+    /// be taken is [`EngineError::Data`].
     pub(crate) async fn build_lock(
         &self,
         store: BuildStoreKey,
         reference: String,
         frontend: &mut (impl crate::data::message::UserMessageSink + ?Sized),
-    ) -> Result<ImageBuildLease, String> {
+    ) -> Result<ImageBuildLease, EngineError> {
         let locks = self.build_locks.clone();
         let (try_locks, try_store, try_reference) =
             (locks.clone(), store.clone(), reference.clone());
         if let Some(lease) = self
             .blocking(move || try_locks.try_lock(&try_store, &try_reference))
-            .await
-            .map_err(|e| e.to_string())?
-            .map_err(|e| e.to_string())?
+            .await??
         {
             return Ok(lease);
         }
@@ -62,51 +64,29 @@ impl AgentImagePreparer {
             ),
         });
         let cancel = self.cancel.clone();
-        self.blocking(move || {
-            locks.lock(&store, &reference, || {
-                if cancel.is_cancelled() {
-                    Err(crate::data::error::DataError::Other(
-                        "image build cancelled".into(),
-                    ))
-                } else {
-                    Ok(())
-                }
-            })
-        })
-        .await
-        .map_err(|e| e.to_string())?
-        .map_err(|e| e.to_string())
+        let check = cancel.clone();
+        let lease = self
+            .blocking(move || locks.lock(&store, &reference, || cancelled_check(&check)))
+            .await?;
+        lease.map_err(|error| cancelled_or_data(&cancel, error))
     }
 
     pub(super) async fn load_receipt(
         &self,
         key: &PendingBuildKey,
-    ) -> Result<Option<PendingBuiltImage>, String> {
+    ) -> Result<Option<PendingBuiltImage>, EngineError> {
         let store = self.pending_builds.clone();
         let key = key.clone();
-        self.blocking(move || store.load(&key))
-            .await
-            .map_err(|e| e.to_string())?
-            .map_err(|e| e.to_string())
+        Ok(self.blocking(move || store.load(&key)).await??)
     }
 
-    async fn save_receipt(&self, receipt: PendingBuiltImage) -> Result<(), String> {
+    async fn save_receipt(&self, receipt: PendingBuiltImage) -> Result<(), EngineError> {
         let store = self.pending_builds.clone();
         let cancel = self.cancel.clone();
-        self.blocking(move || {
-            store.save(&receipt, || {
-                if cancel.is_cancelled() {
-                    Err(crate::data::error::DataError::Other(
-                        "image build cancelled".into(),
-                    ))
-                } else {
-                    Ok(())
-                }
-            })
-        })
-        .await
-        .map_err(|e| e.to_string())?
-        .map_err(|e| e.to_string())
+        let check = cancel.clone();
+        self.blocking(move || store.save(&receipt, || cancelled_check(&check)))
+            .await?
+            .map_err(|error| cancelled_or_data(&cancel, error))
     }
 
     /// Remove the receipt for `key` only if it still describes `installed`
@@ -158,7 +138,6 @@ impl AgentImagePreparer {
         let git_root_buf = self.context.git_root.clone();
         let git_root = git_root_buf.as_path();
         use crate::data::message::{MessageLevel, UserMessage};
-        use crate::data::repo_dockerfile_paths::RepoDockerfilePaths;
         use crate::engine::oci::SourceImage;
         let target = match selected {
             BuilderSelection::Local(target) => target.clone(),
@@ -199,37 +178,46 @@ impl AgentImagePreparer {
             platform: resolved.platform.clone(),
             install_tag: tag.to_string(),
         };
+        // The same image family, recipe rules and staging the runtime pass
+        // uses: every recipe is read once (a project-owned setup folder's
+        // without following a link), hashed, and built from a private
+        // staged copy of exactly those bytes.
+        let inputs = self.session_inputs();
+        let no_cache = policy.no_cache();
         // Leases first, base before agent in every process, held through
         // the import and the receipt update: no other awman process can
         // rebuild or retag either reference between inspection and import.
-        let mut leases = vec![
-            self.build_lock(store.clone(), project_ref.clone(), frontend)
-                .await?,
-        ];
+        let mut leases = vec![self
+            .build_lock(store.clone(), project_ref.clone(), frontend)
+            .await
+            .map_err(diagnostic)?];
         if agent_ref != project_ref {
             leases.push(
                 self.build_lock(store.clone(), agent_ref.clone(), frontend)
-                    .await?,
+                    .await
+                    .map_err(diagnostic)?,
             );
         }
-        // Check the working tree while both source leases are held. Registry
-        // and archive sources never reach this local-builder path.
-        let project_inputs =
-            super::project_inputs_from_disk(git_root, &self.context.project_dockerfile)
-                .map_err(diagnostic)?
-                .unwrap_or_else(|| {
-                    crate::data::image_inputs::project_inputs_at(
-                        None,
-                        &crate::data::image_inputs::DirBuildContext::new(git_root),
-                        &self
-                            .context
-                            .project_dockerfile
-                            .strip_prefix(git_root)
-                            .unwrap_or(&self.context.project_dockerfile)
-                            .to_string_lossy(),
-                    )
-                    .hash
-                });
+        // Read and stage the base recipe while both source leases are held.
+        // Registry and archive sources never reach this local-builder path.
+        let staged_base = {
+            let (inputs, project_tag) = (inputs.clone(), project_tag.clone());
+            self.blocking(move || {
+                let staged = inputs.stage_project(&project_tag, no_cache)?;
+                let hash = match &staged {
+                    Some(staged) => staged.inputs.clone(),
+                    // No recipe: an installed base is compared with the
+                    // default template's inputs; it cannot be built.
+                    None => inputs.default_project_inputs(),
+                };
+                let repo = inputs.repo_key();
+                Ok::<_, EngineError>((staged, hash, repo))
+            })
+            .await
+            .and_then(|staged| staged)
+            .map_err(diagnostic)?
+        };
+        let (staged_base, project_inputs, repo) = staged_base;
         let parent = self
             .source_freshness(target.clone(), project_tag.clone(), &project_inputs)
             .await
@@ -241,27 +229,37 @@ impl AgentImagePreparer {
             | ImageFreshness::Unlabelled(image) => Some(image.id.clone()),
             ImageFreshness::Missing => None,
         };
-        let agent_bytes =
-            std::fs::read(RepoDockerfilePaths::new(git_root).agent_dockerfile(agent)).ok();
-        let inputs_current = if let (Some(parent_id), Some(agent_bytes)) = (parent_id, agent_bytes)
-        {
-            let expected = crate::data::image_inputs::agent_inputs_hash_in(
-                git_root,
-                agent,
-                &agent_bytes,
-                &parent_id,
-            );
-            parent_current
-                && matches!(
-                    self.source_freshness(target.clone(), resolved.reference.clone(), &expected)
+        let installed_agent = {
+            let (inputs, agent) = (inputs.clone(), agent.to_string());
+            self.blocking(move || {
+                let Some(bytes) = inputs.read_agent_recipe(&agent)? else {
+                    return Ok(None);
+                };
+                Ok::<_, EngineError>(
+                    parent_id.map(|parent_id| inputs.agent_inputs(&agent, &bytes, &parent_id)),
+                )
+            })
+            .await
+            .and_then(|expected| expected)
+            .map_err(diagnostic)?
+        };
+        let inputs_current = match installed_agent {
+            Some(expected) => {
+                parent_current
+                    && matches!(
+                        self.source_freshness(
+                            target.clone(),
+                            resolved.reference.clone(),
+                            &expected
+                        )
                         .await
                         .map_err(diagnostic)?,
-                    ImageFreshness::Fresh(_)
-                )
-        } else {
-            false
+                        ImageFreshness::Fresh(_)
+                    )
+            }
+            None => false,
         };
-        let pending = self.load_receipt(&key).await?;
+        let pending = self.load_receipt(&key).await.map_err(diagnostic)?;
         if !policy.forces_build() && inputs_current {
             let installed = if self.runtime.image_exists(tag).unwrap_or(false) {
                 self.runtime.image_identity(tag).ok().flatten()
@@ -386,26 +384,12 @@ impl AgentImagePreparer {
         if !self.prepared_bases.contains_key(&base_key) {
             let base_exists = !policy.forces_build() && parent_current;
             if !base_exists {
-                let dockerfile = self.context.project_dockerfile.clone();
                 let step: SetupStep = ReadyStep::BuildBaseImageIn {
                     store: store.describe(),
                     tag: project_tag.clone(),
                 }
                 .into();
                 frontend.report_step(&step, StepStatus::Running);
-                let request = BuildRequest {
-                    labels: Default::default(),
-                    target: target.clone(),
-                    reference: project_tag.clone(),
-                    dockerfile,
-                    context: git_root.to_path_buf(),
-                    platform: resolved.platform.clone(),
-                    build_args: Vec::new(),
-                    no_cache: policy.no_cache(),
-                    cancel: Default::default(),
-                    setup_root: self.setup_root.clone(),
-                    staged_recipe: None,
-                };
                 self.last_installed_inputs = match &parent {
                     ImageFreshness::Fresh(image)
                     | ImageFreshness::Stale(image)
@@ -416,9 +400,23 @@ impl AgentImagePreparer {
                     ImageFreshness::Missing => None,
                 };
                 self.last_build_inputs = Some(project_inputs.clone());
-                let result = self
-                    .build_source(request, resolved.docker_endpoint.as_ref(), frontend)
-                    .await;
+                let result = match staged_base {
+                    Some(mut staged) => {
+                        staged.request.target = target.clone();
+                        staged.request.platform = resolved.platform.clone();
+                        self.build_source(
+                            staged,
+                            &repo,
+                            resolved.docker_endpoint.as_ref(),
+                            frontend,
+                        )
+                        .await
+                    }
+                    None => Err(EngineError::ProjectDockerfileMissing {
+                        path: self.context.project_dockerfile.clone(),
+                        tag: project_tag.clone(),
+                    }),
+                };
                 let result = match result {
                     Ok(receipt) => match self
                         .inspect_source(
@@ -467,16 +465,11 @@ impl AgentImagePreparer {
             }
             self.prepared_bases.insert(base_key, Ok(()));
         }
-        let dockerfile = RepoDockerfilePaths::new(git_root).agent_dockerfile(agent);
         self.provision_agent_dockerfile(frontend, git_root, agent)
             .await
             .map_err(diagnostic)?;
-        if !dockerfile.exists() {
-            return Err(format!(
-                "agent Dockerfile {} is unavailable",
-                dockerfile.display()
-            ));
-        }
+        // The base installed now (just built, or kept): the agent's inputs
+        // hash covers its id, and the staged recipe is pinned to its tag.
         let parent_id = match self
             .source_freshness(target.clone(), project_tag.clone(), &project_inputs)
             .await
@@ -484,46 +477,52 @@ impl AgentImagePreparer {
         {
             ImageFreshness::Fresh(image)
             | ImageFreshness::Stale(image)
-            | ImageFreshness::Unlabelled(image) => Some(image.id),
+            | ImageFreshness::Unlabelled(image) => image.id,
+            ImageFreshness::Missing => {
+                return Err(diagnostic(EngineError::AgentRequiresProjectImage {
+                    tag: project_tag,
+                }))
+            }
+        };
+        let mut staged = {
+            let (inputs, agent, reference, base) = (
+                inputs.clone(),
+                agent.to_string(),
+                resolved.reference.clone(),
+                project_tag.clone(),
+            );
+            self.blocking(move || {
+                let bytes = inputs.read_agent_recipe(&agent)?.ok_or_else(|| {
+                    EngineError::AgentDockerfileMissing {
+                        path: inputs.agent_dockerfile(&agent),
+                        agent: agent.clone(),
+                    }
+                })?;
+                let expected = inputs.agent_inputs(&agent, &bytes, &parent_id);
+                inputs.stage_agent(&agent, &reference, &bytes, &base, expected, no_cache)
+            })
+            .await
+            .and_then(|staged| staged)
+            .map_err(diagnostic)?
+        };
+        staged.request.target = target.clone();
+        staged.request.platform = resolved.platform.clone();
+        self.last_build_inputs = Some(staged.inputs.clone());
+        self.last_installed_inputs = match self
+            .source_freshness(target, resolved.reference.clone(), &staged.inputs)
+            .await
+            .map_err(diagnostic)?
+        {
+            ImageFreshness::Fresh(image)
+            | ImageFreshness::Stale(image)
+            | ImageFreshness::Unlabelled(image) => image
+                .labels
+                .get(crate::data::image_inputs::INPUTS_LABEL)
+                .cloned(),
             ImageFreshness::Missing => None,
         };
-        self.last_build_inputs = parent_id.and_then(|id| {
-            std::fs::read(&dockerfile).ok().map(|bytes| {
-                crate::data::image_inputs::agent_inputs_hash_in(git_root, agent, &bytes, &id)
-            })
-        });
-        self.last_installed_inputs = if let Some(expected) = self.last_build_inputs.clone() {
-            match self
-                .source_freshness(target.clone(), resolved.reference.clone(), &expected)
-                .await
-                .map_err(diagnostic)?
-            {
-                ImageFreshness::Fresh(image)
-                | ImageFreshness::Stale(image)
-                | ImageFreshness::Unlabelled(image) => image
-                    .labels
-                    .get(crate::data::image_inputs::INPUTS_LABEL)
-                    .cloned(),
-                ImageFreshness::Missing => None,
-            }
-        } else {
-            None
-        };
-        let request = BuildRequest {
-            labels: Default::default(),
-            target,
-            reference: resolved.reference.clone(),
-            dockerfile,
-            context: git_root.to_path_buf(),
-            platform: resolved.platform.clone(),
-            build_args: Vec::new(),
-            no_cache: policy.no_cache(),
-            cancel: Default::default(),
-            setup_root: self.setup_root.clone(),
-            staged_recipe: None,
-        };
         let receipt = self
-            .build_source(request, resolved.docker_endpoint.as_ref(), frontend)
+            .build_source(staged, &repo, resolved.docker_endpoint.as_ref(), frontend)
             .await
             .map_err(|e| match self.definitions.get(agent) {
                 Some(def)
@@ -552,5 +551,24 @@ impl AgentImagePreparer {
             warning: None,
             blocked,
         })
+    }
+}
+
+/// Abandon a lock wait (or a receipt write) once `cancel` has fired.
+fn cancelled_check(cancel: &crate::engine::oci::CancelToken) -> Result<(), DataError> {
+    if cancel.is_cancelled() {
+        Err(DataError::Other("image preparation cancelled".into()))
+    } else {
+        Ok(())
+    }
+}
+
+/// The typed error for a lock or receipt operation that failed: a
+/// cancellation abandoned it, or its private file could not be used.
+fn cancelled_or_data(cancel: &crate::engine::oci::CancelToken, error: DataError) -> EngineError {
+    if cancel.is_cancelled() {
+        EngineError::ImageAcquisitionCancelled
+    } else {
+        EngineError::Data(error)
     }
 }

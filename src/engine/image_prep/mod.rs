@@ -25,10 +25,10 @@ use std::sync::Arc;
 pub(crate) mod bridge;
 mod build;
 mod readiness;
+#[cfg(test)]
 pub(crate) use readiness::project_inputs_from_disk;
 pub(crate) use readiness::workflow_image_preparation;
 pub(crate) mod freshness;
-pub(crate) use freshness::label_runtime_build;
 pub use freshness::{
     repo_key, setup_repo_key, ImageBuildOutcome, ImageBuildSpec, ImageFreshness,
     PreparedSourceImage,
@@ -195,7 +195,6 @@ pub struct AgentImagePreparer {
     image_importer: Arc<dyn ImageImporter>,
     build_locks: ImageBuildLockStore,
     pending_builds: PendingBuiltImageStore,
-    recipe_root: PathBuf,
     data_home: PathBuf,
     prepared_bases: HashMap<(BuildStoreKey, String), Result<(), String>>,
     base_results: Vec<ReadyBaseImageResult>,
@@ -274,7 +273,6 @@ impl AgentImagePreparer {
             local_builder: None,
             build_locks: ImageBuildLockStore::under_data_home(&data_home),
             pending_builds: PendingBuiltImageStore::under_data_home(&data_home),
-            recipe_root: data_home.join("image-recipes"),
             data_home,
             prepared_bases: HashMap::new(),
             base_results: Vec::new(),
@@ -362,6 +360,8 @@ impl AgentImagePreparer {
             env: self.definition_env.clone(),
             data_home: self.data_home.clone(),
             setup_root: self.setup_root.clone(),
+            confine_recipes: false,
+            pin_identity: false,
         }
     }
     fn builder(&mut self) -> Arc<dyn LocalImageBuilder> {

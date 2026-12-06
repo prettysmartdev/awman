@@ -146,14 +146,29 @@ pub async fn provision_agent_dockerfile(
     project_tag: &str,
 ) -> Result<DockerfilePreview, EngineError> {
     let path = paths.agent_dockerfile(&def.name);
-    let preview = preview_agent_dockerfile(def, paths, project_tag)?;
-    if preview.action == DockerfileSync::Written {
-        if let Some(content) = &preview.rendered {
-            download::publish_in_repo(paths.git_root(), &path, content.as_bytes())?;
-        } else {
-            download::download_agent_dockerfile(&def.name, paths.git_root(), &path, project_tag)
-                .await?;
-        }
+    // Reading the recipe and publishing a rendered one are file I/O: they
+    // run on the blocking pool. Only the download is asynchronous.
+    let preview = {
+        let (def, paths, path, project_tag) = (
+            def.clone(),
+            paths.clone(),
+            path.clone(),
+            project_tag.to_string(),
+        );
+        on_blocking_pool(move || {
+            let preview = preview_agent_dockerfile(&def, &paths, &project_tag)?;
+            if preview.action == DockerfileSync::Written {
+                if let Some(content) = &preview.rendered {
+                    download::publish_in_repo(paths.git_root(), &path, content.as_bytes())?;
+                }
+            }
+            Ok::<_, EngineError>(preview)
+        })
+        .await??
+    };
+    if preview.action == DockerfileSync::Written && preview.rendered.is_none() {
+        download::download_agent_dockerfile(&def.name, paths.git_root(), &path, project_tag)
+            .await?;
     }
     Ok(preview)
 }
@@ -1390,13 +1405,11 @@ impl AgentEngine {
         }
         let inputs =
             image_freshness::SessionImageInputs::for_setup_root(root, &session.effective_config())?;
+        // Whether an image that cannot be inspected fails closed follows
+        // from the inputs: a project-owned root pins the image identity it
+        // runs (F02) on every path; a repository keeps it with a warning.
         let missing = match readiness {
-            // A project-owned launch pins the image identity it runs (F02),
-            // so an image it cannot inspect fails closed.
-            ImageReadiness::Launch if root.is_project_owned() => {
-                image_freshness::MissingImages::Build
-            }
-            ImageReadiness::Launch => image_freshness::MissingImages::BuildTrustingInstalled,
+            ImageReadiness::Launch => image_freshness::MissingImages::Build,
             ImageReadiness::WorkflowStep => image_freshness::MissingImages::BuildMissingOnly,
         };
         image_freshness::prepare_session_images(

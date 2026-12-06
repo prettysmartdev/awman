@@ -73,6 +73,12 @@ impl AgentImagePreparer {
     /// Recheck *after* acquiring the existing cross-process build lease.
     /// The lease stays held through the build and final label verification.
     /// A failed build is returned unchanged; no warn-and-continue policy here.
+    ///
+    /// Only a runtime that builds its own images reaches this, and every
+    /// such runtime reports image metadata: an image it cannot inspect
+    /// (including a typed refusal from a wrapper that did not forward
+    /// `inspect_image`) is [`EngineError::ImageUnverifiable`], never an
+    /// unchecked build.
     pub async fn build_if_needed(
         &self,
         build: ImageBuildSpec,
@@ -80,20 +86,14 @@ impl AgentImagePreparer {
     ) -> Result<ImageBuildOutcome, EngineError> {
         build.request.require_runtime_build()?;
         let reference = Self::normalize_build_reference(&build.request.reference);
-        let lease = self
-            .build_lock(build.store, reference, sink)
-            .await
-            .map_err(EngineError::Other)?;
+        let lease = self.build_lock(build.store, reference, sink).await?;
         let runtime = self.runtime.clone();
         let tag = build.request.reference.clone();
         let expected = build.inputs.clone();
         let check_tag = tag.clone();
         let check_runtime = runtime.clone();
         let expected_repo = build.repo.as_str().to_string();
-        // A runtime that cannot report image metadata (it says so with a
-        // typed refusal) has no labels to reuse or verify: it builds, and
-        // the build's own success is the result.
-        let fresh = match self
+        let fresh = self
             .blocking(move || {
                 check_runtime.inspect_image(&check_tag).map(|image| {
                     let same_repo = image
@@ -106,12 +106,8 @@ impl AgentImagePreparer {
                 })
             })
             .await?
-        {
-            Ok(fresh) => Some(fresh),
-            Err(error) if metadata_unsupported(&error) => None,
-            Err(error) => return Err(error),
-        };
-        if !build.force && matches!(fresh, Some(ImageFreshness::Fresh(_))) {
+            .map_err(|source| unverifiable(&tag, source))?;
+        if !build.force && matches!(fresh, ImageFreshness::Fresh(_)) {
             return Ok(ImageBuildOutcome::Reused);
         }
         let mut request = build.request.with_inputs(&build.inputs, &build.repo);
@@ -136,14 +132,14 @@ impl AgentImagePreparer {
             result.as_ref().err().map(ToString::to_string).as_deref(),
         );
         let _lease = result?;
-        if fresh.is_none() {
-            return Ok(ImageBuildOutcome::Built);
-        }
         let runtime = self.runtime.clone();
         let expected = build.inputs;
         self.blocking(move || {
+            let image = runtime
+                .inspect_image(&tag)
+                .map_err(|source| unverifiable(&tag, source))?;
             if matches!(
-                ImageFreshness::from_image(runtime.inspect_image(&tag)?, &expected),
+                ImageFreshness::from_image(image, &expected),
                 ImageFreshness::Fresh(_)
             ) {
                 Ok(ImageBuildOutcome::Built)
@@ -199,8 +195,7 @@ impl AgentImagePreparer {
                 Self::normalize_build_reference(&spec.request.reference),
                 sink,
             )
-            .await
-            .map_err(EngineError::Other)?;
+            .await?;
         let cached = if spec.force {
             None
         } else {
@@ -303,13 +298,13 @@ impl AgentImagePreparer {
     }
 }
 
-/// Whether `error` is a runtime's typed refusal to report image metadata
-/// (a runtime, or test double, without an image metadata query).
-pub(crate) fn metadata_unsupported(error: &EngineError) -> bool {
-    matches!(
-        error,
-        EngineError::UnsupportedOnRuntime { .. } | EngineError::NotImplemented(_)
-    )
+/// An image under `tag` whose metadata could not be read: neither absent
+/// nor safely reusable.
+pub(crate) fn unverifiable(tag: &str, source: EngineError) -> EngineError {
+    EngineError::ImageUnverifiable {
+        tag: tag.to_string(),
+        source: Box::new(source),
+    }
 }
 
 /// Resolve the store used by the runtime CLI, including Docker's persistent
@@ -392,92 +387,4 @@ pub fn repo_key(root: &std::path::Path, env: &crate::data::config::env::EnvSnaps
         .remote_url(root, "origin")
         .ok();
     RepoKey::for_repo(origin.as_deref(), root)
-}
-
-/// Label compatibility calls into ContainerRuntime as well as the new shared
-/// build entry point. Explicit hashes always take precedence (lease tags need
-/// not resemble the legacy project/agent tags).
-pub(crate) fn label_runtime_build(
-    runtime: &crate::engine::container::ContainerRuntime,
-    request: &BuildRequest,
-) -> Result<BuildRequest, EngineError> {
-    label_build(request, runtime.env(), |reference| {
-        Ok(runtime.image_id(reference))
-    })
-}
-
-pub(crate) fn label_build(
-    request: &BuildRequest,
-    env: &crate::data::config::env::EnvSnapshot,
-    mut image_id: impl FnMut(&str) -> Result<Option<String>, EngineError>,
-) -> Result<BuildRequest, EngineError> {
-    let mut labelled = request.clone();
-    if !labelled.labels.contains_key(REPO_LABEL) {
-        labelled.labels.insert(
-            REPO_LABEL.into(),
-            match &request.setup_root {
-                Some(root) => setup_repo_key(root, env),
-                None => repo_key(&request.context, env),
-            }
-            .as_str()
-            .into(),
-        );
-    }
-    if labelled.labels.contains_key(INPUTS_LABEL) {
-        return Ok(labelled);
-    }
-    let bytes = match std::fs::read(&request.dockerfile) {
-        Ok(bytes) => Some(bytes),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-        Err(e) => return Err(EngineError::io(&request.dockerfile, e)),
-    };
-    let agent_file = request.reference != request.base_image_tag()
-        && request
-            .dockerfile
-            .parent()
-            .and_then(std::path::Path::file_name)
-            .is_some_and(|name| name == ".awman")
-        && request
-            .dockerfile
-            .file_name()
-            .is_some_and(|name| name.to_string_lossy().starts_with("Dockerfile."));
-    let inputs = if agent_file {
-        let bytes = bytes.ok_or_else(|| {
-            EngineError::Config(format!(
-                "agent Dockerfile {} is unavailable",
-                request.dockerfile.display()
-            ))
-        })?;
-        let project_tag = request.base_image_tag();
-        let project_id = image_id(&project_tag)?.ok_or_else(|| {
-            EngineError::Container(format!(
-                "project image {project_tag} is unavailable for agent input hashing"
-            ))
-        })?;
-        crate::data::image_inputs::agent_inputs_hash_at(
-            &bytes,
-            &project_id,
-            &crate::data::image_inputs::DirBuildContext::new(&request.context),
-            &request
-                .dockerfile
-                .strip_prefix(&request.context)
-                .unwrap_or(&request.dockerfile)
-                .to_string_lossy(),
-        )
-    } else {
-        crate::data::image_inputs::project_inputs_at(
-            bytes.as_deref(),
-            &crate::data::image_inputs::DirBuildContext::new(&request.context),
-            &request
-                .dockerfile
-                .strip_prefix(&request.context)
-                .unwrap_or(&request.dockerfile)
-                .to_string_lossy(),
-        )
-        .hash
-    };
-    labelled
-        .labels
-        .insert(INPUTS_LABEL.into(), inputs.as_str().into());
-    Ok(labelled)
 }

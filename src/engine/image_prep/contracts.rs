@@ -940,6 +940,43 @@ impl ImagePreparationSink for WaitSink {
 }
 
 #[tokio::test]
+async fn a_cancelled_lease_wait_is_an_acquisition_cancellation() {
+    let s = TestSandbox::for_test(TestCase::component(
+        "engine::image_prep::contracts::a_cancelled_lease_wait_is_an_acquisition_cancellation",
+    ));
+    let store = Arc::new(Store::default());
+    let prep = preparer(&s, store.clone(), false, None);
+    let cancel = prep.cancel_token();
+    let spec = build_spec(&s, "held:latest", "inputs");
+    // Another process holds the image's build lease.
+    let _held = prep
+        .build_locks
+        .try_lock(&spec.store, "held:latest")
+        .unwrap()
+        .unwrap();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let build = tokio::spawn(async move { prep.build_if_needed(spec, &mut WaitSink(tx)).await });
+    tokio::time::timeout(std::time::Duration::from_secs(3), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    cancel.cancel();
+    let error = tokio::time::timeout(std::time::Duration::from_secs(5), build)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap_err();
+    // Typed, so a rebuild reports cancellation (exit 130), never an
+    // `image_stale` warning or a build failure.
+    assert!(
+        matches!(error, EngineError::ImageAcquisitionCancelled),
+        "{error:?}"
+    );
+    assert!(store.built.lock().unwrap().is_empty());
+    s.finish();
+}
+
+#[tokio::test]
 async fn concurrent_runtime_builds_recheck_inputs_after_the_existing_lease() {
     let s = TestSandbox::for_test(TestCase::component("engine::image_prep::contracts::concurrent_runtime_builds_recheck_inputs_after_the_existing_lease"));
     let store = Arc::new(Store::default());
@@ -1247,6 +1284,33 @@ async fn builtin_local_builders_use_the_project_tag_for_agent_images() {
         {
             let recipes = store.source_build_recipes.lock().unwrap();
             assert_eq!(recipes.len(), 2, "{source:?}");
+            {
+                // Base and agent alike build a private staged copy of the
+                // bytes their inputs label hashes, never the live recipe.
+                let requests = store.source_build_requests.lock().unwrap();
+                for request in requests.iter() {
+                    assert_eq!(
+                        request.dockerfile.parent(),
+                        Some(s.root().join("data/image-recipes").as_path()),
+                        "{} must build a staged copy",
+                        request.reference
+                    );
+                    assert_eq!(
+                        request.staged_recipe.as_deref(),
+                        Some(request.dockerfile.as_path())
+                    );
+                }
+                assert_eq!(
+                    requests[0].labels[crate::data::image_inputs::INPUTS_LABEL],
+                    crate::data::image_inputs::project_inputs(
+                        Some(b"FROM scratch\n"),
+                        &crate::data::image_inputs::DirBuildContext::new(&root),
+                    )
+                    .hash
+                    .as_str(),
+                    "the base label hashes the staged bytes"
+                );
+            }
             assert_eq!(recipes[0].1, "FROM scratch\n");
             assert_eq!(recipes[1].1, format!("FROM {project_tag}\nRUN true\n"));
             assert_eq!(
@@ -1318,57 +1382,4 @@ async fn builtin_local_builders_use_the_project_tag_for_agent_images() {
         assert_eq!(store.imports.lock().unwrap().len(), 1);
         s.finish();
     }
-}
-
-#[test]
-fn build_labels_use_layer_zero_hashes_and_explicit_lease_inputs() {
-    use crate::data::image_inputs::*;
-    let s = TestSandbox::for_test(TestCase::component("engine::image_prep::contracts::build_labels_use_layer_zero_hashes_and_explicit_lease_inputs"));
-    std::fs::write(
-        s.work().join("Dockerfile.dev"),
-        "FROM scratch\nCOPY tool /tool\n",
-    )
-    .unwrap();
-    std::fs::write(s.work().join("tool"), "one").unwrap();
-    let env = crate::data::config::env::EnvSnapshot::from_full_env(Default::default());
-    let request = BuildRequest::runtime(
-        "project:latest",
-        &s.work().join("Dockerfile.dev"),
-        &s.work(),
-        false,
-    );
-    let first =
-        super::freshness::label_build(&request, &env, |_| panic!("project has no base lookup"))
-            .unwrap();
-    let expected = project_inputs(
-        Some(b"FROM scratch\nCOPY tool /tool\n"),
-        &DirBuildContext::new(s.work()),
-    )
-    .hash;
-    assert_eq!(first.labels[INPUTS_LABEL], expected.as_str());
-    assert_eq!(first.labels[REPO_LABEL], RepoKey::local(&s.work()).as_str());
-    std::fs::write(s.work().join("tool"), "two").unwrap();
-    let changed = super::freshness::label_build(&request, &env, |_| Ok(None)).unwrap();
-    assert_ne!(first.labels[INPUTS_LABEL], changed.labels[INPUTS_LABEL]);
-    std::fs::create_dir_all(s.work().join(".awman")).unwrap();
-    let agent_file = s.work().join(".awman/Dockerfile.claude");
-    std::fs::write(&agent_file, "FROM project:latest\n").unwrap();
-    let request = BuildRequest::runtime("agent:latest", &agent_file, &s.work(), false);
-    let labels = super::freshness::label_build(&request, &env, |_| Ok(Some("project-id".into())))
-        .unwrap()
-        .labels;
-    assert_eq!(
-        labels[INPUTS_LABEL],
-        agent_inputs_hash(b"FROM project:latest\n", "project-id").as_str()
-    );
-    let request = request.with_inputs(
-        &InputsHash::from_label("lease-inputs"),
-        &RepoKey::from_label("example.test/repo"),
-    );
-    let labels = super::freshness::label_build(&request, &env, |_| panic!("explicit lease hash"))
-        .unwrap()
-        .labels;
-    assert_eq!(labels[INPUTS_LABEL], "lease-inputs");
-    assert_eq!(labels[REPO_LABEL], "example.test/repo");
-    s.finish();
 }
