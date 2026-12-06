@@ -792,12 +792,20 @@ async fn bound_lease_preflight_reuses_prepared_agents_and_refuses_unbound_agents
     let engines = engines(&session, runtime.clone());
     let mut sink = CleanSink(Default::default());
     crate::command::commands::workflow_preflight::ensure_agent_image(
-        &engines, "claude", &session, &mut sink,
+        &engines,
+        "claude",
+        &session,
+        &Default::default(),
+        &mut sink,
     )
     .await
     .unwrap();
     let error = crate::command::commands::workflow_preflight::ensure_agent_image(
-        &engines, "codex", &session, &mut sink,
+        &engines,
+        "codex",
+        &session,
+        &Default::default(),
+        &mut sink,
     )
     .await
     .unwrap_err();

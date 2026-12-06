@@ -65,8 +65,8 @@ pub struct CreateTask {
     #[serde(default)]
     pub overlays: Vec<String>,
     /// The task's own agent pool, written to `tasks/<name>/config.json` as a
-    /// `squad.agentsToModels` block (WI 0110). Empty means "no task config":
-    /// the task inherits the global `squad` block whole.
+    /// `workflows.dynamic.agentsToModels` block (WI 0110). Empty means "no
+    /// task config": the task inherits the configured pool whole.
     #[serde(default)]
     pub agents_to_models: BTreeMap<String, Vec<String>>,
     /// The task's workflow prerequisite policy (WI 0149): decisions only, never

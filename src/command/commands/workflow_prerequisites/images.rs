@@ -91,6 +91,7 @@ mod contracts {
             session,
             headless,
             false,
+            &Default::default(),
             frontend,
         )
         .await?;
@@ -1056,7 +1057,11 @@ mod contracts {
 
         // A workflow step.
         let error = crate::command::commands::workflow_preflight::ensure_agent_image(
-            &engines, "claude", &session, &mut sink,
+            &engines,
+            "claude",
+            &session,
+            &Default::default(),
+            &mut sink,
         )
         .await
         .unwrap_err();
@@ -1091,7 +1096,11 @@ mod contracts {
             std::fs::remove_file(&recipe).unwrap();
             std::os::unix::fs::symlink(&outside, &recipe).unwrap();
             let error = crate::command::commands::workflow_preflight::ensure_agent_image(
-                &engines, "claude", &session, &mut sink,
+                &engines,
+                "claude",
+                &session,
+                &Default::default(),
+                &mut sink,
             )
             .await
             .unwrap_err();

@@ -1010,14 +1010,16 @@ fn collect_task_interview(
 ///
 /// Asked in three steps, and only the ones that can matter:
 ///
-/// 1. When a global `squad` block already exists, the user is asked whether to
-///    use it. Answering yes returns an empty map — "no task config" — so the
-///    task inherits that block whole, exactly as every task did before task
-///    configs existed. With no global block there is nothing to inherit, so the
-///    question is skipped rather than offered as a choice between one option.
+/// 1. When the global config already sets `workflows.dynamic` agents or a
+///    leader, the user is asked whether to use them. Answering yes returns an
+///    empty map — "no task config" — so the task inherits them whole, exactly
+///    as every task did before task configs existed. With none there is
+///    nothing to inherit, so the question is skipped rather than offered as a
+///    choice between one option.
 /// 2. Extra models for the leader agent, whichever agent the task chose (or the
-///    one `squad.defaultLeader` names when the task chose none). This is the
-///    "additional model options for the default agent" half.
+///    one the global `workflows.dynamic.defaultLeader` names when the task
+///    chose none). This is the "additional model options for the default
+///    agent" half.
 /// 3. Extra agents, each followed by its own models.
 ///
 /// A run of "no" answers yields an empty map and no file is written, so the
@@ -1036,18 +1038,16 @@ fn collect_agent_pool(
 
     let mut pool: BTreeMap<String, Vec<String>> = BTreeMap::new();
     // Which agent the "default agent" questions are about: the task's own, else
-    // whatever `squad.defaultLeader` names. With neither, there is no agent to
-    // add models *to*, so step 2 is skipped and only extra agents are asked for.
+    // the agent the global `workflows.dynamic.defaultLeader` names (by the one
+    // `agent::model` parse). With neither, or a value that does not parse,
+    // there is no agent to add models *to*, so step 2 is skipped and only
+    // extra agents are asked for.
     let leader = task_agent.map(str::to_string).or_else(|| {
         global
             .as_ref()
             .and_then(|cfg| cfg.default_leader.as_deref())
-            .map(|spec| {
-                spec.split_once("::")
-                    .map(|(agent, _)| agent)
-                    .unwrap_or(spec)
-                    .to_string()
-            })
+            .and_then(|spec| crate::data::config::leader_spec::LeaderSpec::parse(spec).ok())
+            .map(|spec| spec.agent)
     });
     if let Some(leader) = leader {
         let models = collect_models_for_agent(frontend, &leader)?;

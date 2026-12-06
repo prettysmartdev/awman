@@ -91,17 +91,20 @@ pub enum CommandError {
         agents: Vec<String>,
         available: Vec<String>,
     },
-    /// A configured default leader (`key`, read from `origin`) is not
-    /// `agent::model`.
-    #[error("{origin}: invalid value {value:?} ({reason}); expected agent::model; set it with `awman config set {key} <agent::model>`")]
+    /// A configured default leader (read from `origin`, the key and the
+    /// layer that set it) is not `agent::model`; `fix` is the command that
+    /// rewrites the value the run reads.
+    #[error("{origin}: invalid value {value:?} ({reason}); expected agent::model; {fix}")]
     DefaultLeaderInvalid {
-        key: &'static str,
         origin: String,
         value: String,
         reason: String,
+        fix: String,
     },
-    /// A squad task names no leader agent and nothing configures one.
-    #[error("squad task {task} has no leader agent; set the task's agent with `awman squad edit {task}`, or configure one with `awman config set workflows.dynamic.defaultLeader <agent::model>` or `awman config set agents.default <agent>`")]
+    /// A squad task names no leader agent and nothing configures one. The
+    /// fixes write the task's own config file, which the run always reads
+    /// (`--global` sets it for every task).
+    #[error("squad task {task} has no leader agent; set the task's agent with `awman squad edit {task}`, or configure one with `awman config set workflows.dynamic.defaultLeader <agent::model> --task {task}` or `awman config set agents.default <agent> --task {task}` (`--global` instead of `--task {task}` sets it for every task)")]
     SquadLeaderMissing { task: String },
     /// A squad task's own agent is not a valid agent name.
     #[error("squad task {task} names agent {agent:?}, which is invalid ({reason}); set a valid agent with `awman squad edit {task}`")]
@@ -132,7 +135,7 @@ pub enum CommandError {
     },
     /// A squad directory task's run uses an agent whose image was not
     /// prepared from its task-owned recipes before the leader ran.
-    #[error("agent '{agent}' has no image prepared for this run: add its recipe at {} (or add the agent with `awman config set workflows.dynamic.agentsToModels.{agent} <model>`) and run the task again with `awman squad trigger {task}`", recipe.display())]
+    #[error("agent '{agent}' has no image prepared for this run: add its recipe at {} (or add the agent to the task's pool with `awman config set workflows.dynamic.agentsToModels.{agent} <model> --task {task}`) and run the task again with `awman squad trigger {task}`", recipe.display())]
     SquadAgentImageNotPrepared {
         task: String,
         agent: String,
@@ -148,15 +151,29 @@ pub enum CommandError {
     },
     /// The configured `workflows.dynamic.defaultLeader` (named by `origin`)
     /// is unavailable; `error` is the refusal, whose class and code this
-    /// error reports.
-    #[error("{error}\nThe leader is set by {origin}; choose another for this run with `awman exec workflow --dynamic --leader <agent::model>`.")]
+    /// error reports, and `fix` how to choose another leader (for the run,
+    /// or for a squad task).
+    #[error("{error}\nThe leader is set by {origin}; {fix}.")]
     LeaderConfigured {
         origin: String,
+        fix: String,
         error: Box<CommandError>,
     },
     /// A squad task in a named project cannot run its generated workflow.
     #[error("squad task {task} belongs to a named project, and squad cannot run a project task's generated workflow; remove it with `awman squad remove {task}` and add it again outside the project with `awman squad add`")]
     SquadProjectWorkflowUnsupported { task: String },
+    /// The user aborted a dynamic workflow at its leader step (the
+    /// leader's Workflow Control Board `[a]`).
+    #[error("dynamic workflow aborted during the leader step")]
+    DynamicLeaderAborted,
+    /// The dynamic leader reported a problem (`blocked`/`error`) it did not
+    /// recover from, or awman could not wait for it.
+    #[error("dynamic workflow leader failed: {reason}; choose another leader for this run with `awman exec workflow --dynamic --leader <agent::model>`")]
+    DynamicLeaderFailed { reason: String },
+    /// The dynamic leader exited with `code` without writing its workflow
+    /// (bad credentials, a refused flag).
+    #[error("dynamic workflow leader agent exited with code {code} without writing its workflow; choose another leader for this run with `awman exec workflow --dynamic --leader <agent::model>`")]
+    DynamicLeaderExited { code: i32 },
     #[error("project prompt cannot be delivered to {agent}: {reason}; select an agent with project support, such as Claude, Codex or Copilot")]
     ProjectPromptUndeliverable { agent: String, reason: String },
     #[error("agent {agent} cannot access the required project directories; select an agent with project support, such as Claude, Codex or Copilot")]
@@ -963,6 +980,9 @@ impl CommandError {
         | CommandError::SquadLegacyRecipesRefused { .. }
         | CommandError::SquadAgentImageNotPrepared { .. }
         | CommandError::SquadProjectWorkflowUnsupported { .. } => 1,
+        CommandError::DynamicLeaderAborted
+        | CommandError::DynamicLeaderFailed { .. }
+        | CommandError::DynamicLeaderExited { .. } => 1,
         CommandError::WorkflowRepairExhausted { error, .. }
         | CommandError::LeaderConfigured { error, .. }
         | CommandError::SquadImagePreparationFailed { error, .. } => error.exit_code(),
@@ -1117,6 +1137,10 @@ impl CommandError {
             | CommandError::SquadLegacyRecipesRefused { .. }
             | CommandError::SquadAgentImageNotPrepared { .. }
             | CommandError::SquadProjectWorkflowUnsupported { .. } => PREFLIGHT,
+            // The leader ran: its failures belong to the command's work.
+            CommandError::DynamicLeaderAborted
+            | CommandError::DynamicLeaderFailed { .. }
+            | CommandError::DynamicLeaderExited { .. } => STEP,
             CommandError::WorkflowRepairExhausted { error, .. }
             | CommandError::LeaderConfigured { error, .. }
             | CommandError::SquadImagePreparationFailed { error, .. } => error.stage(),
@@ -1318,6 +1342,9 @@ impl CommandError {
             CommandError::SquadProjectWorkflowUnsupported { .. } => {
                 "squad_project_workflow_unsupported"
             }
+            CommandError::DynamicLeaderAborted => "dynamic_leader_aborted",
+            CommandError::DynamicLeaderFailed { .. } => "dynamic_leader_failed",
+            CommandError::DynamicLeaderExited { .. } => "dynamic_leader_exited",
             CommandError::WorkflowRepairExhausted { error, .. }
             | CommandError::LeaderConfigured { error, .. }
             | CommandError::SquadImagePreparationFailed { error, .. } => error.code(),
@@ -1490,6 +1517,7 @@ mod http_status_tests {
             image(),
             CommandError::LeaderConfigured {
                 origin: "config".into(),
+                fix: "pass --leader".into(),
                 error: Box::new(image()),
             },
             CommandError::InvalidRequest("bad".into()),

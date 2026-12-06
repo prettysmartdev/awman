@@ -25,7 +25,7 @@
         "Use Sonnet 5.1 and Luna 6 evenly for simpler, well-scoped tasks like writing pre-designed functions and modules",
         "Use Opus 5.5 and Sol 6.1 evenly for more complex tasks like building large modules from scratch or complex refactors",
         "Use Fable 5.2 and Astra 6 evenly and sparingly - only when there is truly complex or multi-part work that needs to be done, extremely difficult research, important security or architecture issues, or coordination/planning for large groups of sub-agents.",
-        "Emulate the BMAD method's 'adverserial review' strategy when configuring the workflow for complex implementations (docs.bmad-method.org/explanation/adversarial-review/)"
+        "Emulate the BMAD method's 'adverserial review' strategy when configuring the workflow: (docs.bmad-method.org/explanation/adversarial-review/), executed in an audit loop. Any review step should execute a looped adverserial audit where it repeats: [readonly audit, triage findings, fix valid findings] with max of 5 repetitions, or stop when a round ends up with no findings. Minimum 1 adverserial review loop step for any given workflow. Use an Opus/Sol-class model or higher, following point 1's guidance."
       ]
     }
   },
