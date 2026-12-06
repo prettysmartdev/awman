@@ -1775,7 +1775,7 @@ impl UserMessageSink for TracingSink {
         tracing::warn!(
             task = %self.task,
             image = %warning.image,
-            expected_inputs = %warning.expected_inputs,
+            expected_inputs = ?warning.expected_inputs,
             installed_inputs = ?warning.installed_inputs,
             reason = %warning.reason,
             "image is stale: {} failed; this run keeps the previously installed image",

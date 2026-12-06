@@ -318,17 +318,36 @@ on the blocking pool. No file read, image lookup or build blocks the executor.
 `image_freshness::RecipeReader` is the one reader of a root's recipes
 (`Dockerfile.dev` or `runtime.dockerfile`, `.awman/Dockerfile.<agent>` and
 their `.dockerignore` files): the generated-recipe preview and provisioning,
-the readiness review's hashes, every refresh and every staged build read
-through it, so what is hashed is what is built. Agent-writable setup (a
-project-owned setup folder, a worker lease's checkout:
-`SessionImageInputs::recipes` when `setup_root` is set or the inputs are
-`confined`) is read confined: through `DirBuildContext::open_file` (a held
-root, every component no-follow, reparse points refused on Windows), regular
-files only, bounded, never opening a FIFO; anything else is
-`ImageRecipeUnusable { path, source }`. A repository's recipes are the user's
-own files and are read as ordinary files. A downloaded recipe is fetched
-asynchronously and published (`AgentRecipeUnwritable` on refusal) on the
-blocking pool. An
+the readiness review's hashes, every refresh, every staged build and `ready
+--refresh`'s customised-Dockerfile check read through it, so what is hashed is
+what is built. Every root is agent-writable (a repository is mounted
+read-write into its containers), so every read goes through
+`DirBuildContext::open_file` (a held root, every component no-follow, reparse
+points refused on Windows), regular files only, at most `MAX_RECIPE_BYTES`
+(1 MiB), never opening a FIFO; anything else is
+`ImageRecipeUnusable { path, source }`. A project-owned setup folder or a
+worker lease's checkout (`SessionImageInputs::recipes` when `setup_root` is
+set or the inputs are `confined`) follows no link. A repository follows a
+link only when it resolves lexically to a path inside the canonical root
+(`resolve_in_root`), which is then opened no-follow; a link or configured
+path out of the root is refused. `RecipeReader::read_recipe` returns a
+`Recipe`: the recipe bytes and both ignore files (`IgnorePolicies`: the root
+`.dockerignore` and `<recipe>.dockerignore`), read once. The inputs hash
+covers exactly those policy bytes (`project_inputs_with`,
+`agent_inputs_hash_with`, which answer the two ignore paths from the read
+bytes instead of the live tree; a recipe without local `COPY`/`ADD` sources
+keeps its old hash), and staging always writes the effective policy
+(recipe-specific, else root, else empty) beside the copy as
+`<staged>.dockerignore`, so the builder never reads a live ignore file. A
+downloaded recipe is fetched asynchronously, read in chunks up to the same
+1 MiB bound (an oversize body is a failed download: the bundled template, else
+`AgentDockerfileDownloadFailed`), and published (`AgentRecipeUnwritable` on
+refusal) on the blocking pool. `AgentImagePreparer::prepare` asks whether a
+tag is installed only through `installed()` on the blocking pool (a failed
+lookup is `ImageUnverifiable`, never "absent"), and its stale-image warning's
+expected inputs are only the inputs this request staged (reset per request;
+omitted when the build failed before staging), never a re-read of the recipe.
+An
 importing runtime prepares each agent image through
 `AgentImagePreparer::prepare`. The pass returns each agent's outcome
 (prepared, failed with its typed `EngineError`, or skipped as untrusted;

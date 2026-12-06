@@ -182,9 +182,11 @@ as `[image] warning: …`):
 }
 ```
 
-`kind` is `project` or `agent`. `agent` is present only for agent images, and
-`installed_inputs` is omitted when the kept image has no inputs label. `reason`
-is one redacted line of at most 300 characters.
+`kind` is `project` or `agent`. `agent` is present only for agent images,
+`installed_inputs` is omitted when the kept image has no inputs label, and
+`expected_inputs` is omitted when the build failed before its inputs were read
+(for example, a Dockerfile that cannot be used). `reason` is one redacted line
+of at most 300 characters.
 
 The `listeners.network` object is keyed by listener name. Browser linking is
 available through the built-in loopback listener when it serves the engine and

@@ -99,15 +99,12 @@ impl AgentImagePreparer {
                     )));
                 }
             }
-            let Some(bytes) = self.preview_recipe(agent, &project_tag)? else {
+            let Some(recipe) = self.preview_recipe(agent, &project_tag)? else {
                 return Ok(Some(format!("image {tag} requires its agent Dockerfile to be downloaded before freshness can be checked")));
             };
-            let expected = crate::data::image_inputs::agent_inputs_hash_in(
-                &self.context.git_root,
-                agent,
-                &bytes,
-                &project.id,
-            );
+            let expected = self
+                .session_inputs()
+                .agent_inputs(agent, &recipe, &project.id);
             return Ok(self.freshness(tag, &expected)?.preparation_reason(tag));
         }
 
@@ -161,15 +158,12 @@ impl AgentImagePreparer {
             let ImageFreshness::Fresh(parent) = parent else {
                 unreachable!()
             };
-            let Some(bytes) = self.preview_recipe(agent, &project_tag)? else {
+            let Some(recipe) = self.preview_recipe(agent, &project_tag)? else {
                 return Ok(Some(format!("image {tag} requires its agent Dockerfile before source freshness can be checked")));
             };
-            let expected = crate::data::image_inputs::agent_inputs_hash_in(
-                &self.context.git_root,
-                agent,
-                &bytes,
-                &parent.id,
-            );
+            let expected = self
+                .session_inputs()
+                .agent_inputs(agent, &recipe, &parent.id);
             let image = ImageFreshness::from_image(
                 builder.inspect_metadata(&target, &source.reference, &control)?,
                 &expected,
@@ -201,15 +195,24 @@ impl AgentImagePreparer {
             .then(|| format!("image {tag} must be imported from the configured source")))
     }
 
+    /// The agent recipe a build would use (the one on disk, or the one
+    /// provisioning would write) with its ignore policies, read through the
+    /// root's recipe reader.
     fn preview_recipe(
         &mut self,
         agent: &str,
         project_tag: &str,
-    ) -> Result<Option<Vec<u8>>, EngineError> {
+    ) -> Result<Option<crate::engine::agent::image_freshness::Recipe>, EngineError> {
         let definition = self.definition(agent)?;
-        Ok(
-            preview_agent_dockerfile(&definition, &self.session_inputs().recipes(), project_tag)?
-                .effective_bytes(),
-        )
+        let inputs = self.session_inputs();
+        let recipes = inputs.recipes();
+        let Some(bytes) =
+            preview_agent_dockerfile(&definition, &recipes, project_tag)?.effective_bytes()
+        else {
+            return Ok(None);
+        };
+        recipes
+            .with_ignores(&inputs.agent_dockerfile(agent), bytes)
+            .map(Some)
     }
 }

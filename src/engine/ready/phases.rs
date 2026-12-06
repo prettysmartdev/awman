@@ -366,7 +366,9 @@ impl ReadyEngine {
                 }
 
                 let dockerfile_path = self.preparer.project_dockerfile().to_path_buf();
-                if dockerfile_path.exists() {
+                // Whether anything is at the path, without following a link
+                // (the recipe reader decides whether a link may be used).
+                if tokio::fs::symlink_metadata(&dockerfile_path).await.is_ok() {
                     self.summary.dockerfile = StepStatus::Done;
                     frontend.report_step_status(
                         &ReadyStep::CheckDockerfile(dockerfile_path.clone()).into(),
@@ -613,11 +615,24 @@ impl ReadyEngine {
                 }
                 let dockerfile_path = self.preparer.project_dockerfile().to_path_buf();
                 // The configured project Dockerfile (`runtime.dockerfile`),
-                // read without blocking the executor. Only a missing file is
-                // not a customisation; an unreadable one is not the template.
-                let customised = match tokio::fs::read_to_string(&dockerfile_path).await {
-                    Ok(content) => !templates::dockerfile_matches_template(&content),
-                    Err(error) => error.kind() != std::io::ErrorKind::NotFound,
+                // read on the blocking pool through the recipe reader builds
+                // use (bounded, never through a link out of the root, never
+                // opening a FIFO). Only a missing file is not a
+                // customisation; an unusable one is not the template.
+                let recipes = self.preparer.session_inputs().recipes();
+                let read = dockerfile_path.clone();
+                let customised = match self.preparer.blocking(move || recipes.read(&read)).await? {
+                    Ok(Some(bytes)) => {
+                        !templates::dockerfile_matches_template(&String::from_utf8_lossy(&bytes))
+                    }
+                    Ok(None) => false,
+                    Err(error) => {
+                        frontend.write_message(crate::data::message::UserMessage {
+                            level: crate::data::message::MessageLevel::Warning,
+                            text: error.to_string(),
+                        });
+                        true
+                    }
                 };
                 if customised {
                     frontend.write_message(crate::data::message::UserMessage {

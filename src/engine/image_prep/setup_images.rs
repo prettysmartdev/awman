@@ -498,7 +498,7 @@ async fn build_agent(
         if keeps_installed(preparer, images, &tag, forced).await? {
             return Ok(PassImage::Kept);
         }
-        let bytes = {
+        let recipe = {
             let (inputs, agent) = (inputs.clone(), agent.to_string());
             preparer
                 .blocking(move || inputs.read_agent_recipe(&agent))
@@ -541,8 +541,8 @@ async fn build_agent(
             );
             preparer
                 .blocking(move || {
-                    let expected = inputs.agent_inputs(&agent, &bytes, &base_id);
-                    inputs.stage_agent(&agent, &tag, &bytes, &base, expected, no_cache)
+                    let expected = inputs.agent_inputs(&agent, &recipe, &base_id);
+                    inputs.stage_agent(&agent, &tag, &recipe, &base, expected, no_cache)
                 })
                 .await??
         };

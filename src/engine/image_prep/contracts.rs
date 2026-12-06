@@ -1388,3 +1388,65 @@ async fn an_unreadable_installed_image_fails_local_preparation_closed() {
     );
     s.finish();
 }
+
+/// Round 7 finding 3: a session-setup build that fails before staging (here
+/// a base recipe that is a FIFO, which the recipe reader refuses) keeps the
+/// installed image with an `image_stale` warning whose expected inputs are
+/// unknown. Nothing re-reads the recipe to fill them in, so nothing blocks
+/// on the FIFO, and an earlier request's inputs are never reported.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_build_that_fails_before_staging_warns_without_reading_the_recipe() {
+    use crate::data::config::image_source::ImageSourceSpec;
+    #[derive(Default)]
+    struct StaleSink(Vec<crate::data::execution_event::ImageStaleWarning>);
+    impl UserMessageSink for StaleSink {
+        fn write_message(&mut self, _: UserMessage) {}
+        fn replay_queued(&mut self) {}
+        fn report_image_stale(
+            &mut self,
+            warning: &crate::data::execution_event::ImageStaleWarning,
+        ) {
+            self.0.push(warning.clone());
+        }
+    }
+    impl ImagePreparationSink for StaleSink {
+        fn report_step(&mut self, _: &SetupStep, _: StepStatus) {}
+    }
+    let s = TestSandbox::for_test(TestCase::component(
+        "engine::image_prep::contracts::a_build_that_fails_before_staging_warns_without_reading_the_recipe",
+    ));
+    let store = Arc::new(Store::default());
+    let source = Some(ImageSourceSpec::AppleStore { reference: None });
+    let tag = crate::data::image_tags::agent_image_tag(&s.work(), "claude");
+    let request = AgentImageRequest {
+        tag: &tag,
+        agent: "claude",
+        policy: BuildPolicy::SessionSetup,
+    };
+    let mut prep = preparer(&s, store.clone(), true, source);
+    prep.prepare(&request, &mut StaleSink::default())
+        .await
+        .unwrap();
+    let dockerfile = s.work().join("Dockerfile.dev");
+    std::fs::remove_file(&dockerfile).unwrap();
+    nix::unistd::mkfifo(&dockerfile, nix::sys::stat::Mode::from_bits_truncate(0o600)).unwrap();
+    let mut sink = StaleSink::default();
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        prep.prepare(&request, &mut sink),
+    )
+    .await
+    .expect("a FIFO recipe must not block preparation")
+    .unwrap();
+    assert!(matches!(result.build, StepStatus::Warn(_)), "{result:?}");
+    assert_eq!(result.import, StepStatus::Done);
+    assert_eq!(sink.0.len(), 1, "{:?}", sink.0);
+    assert_eq!(sink.0[0].expected_inputs, None);
+    assert!(
+        sink.0[0].reason.contains("cannot be used"),
+        "{:?}",
+        sink.0[0]
+    );
+    s.finish();
+}

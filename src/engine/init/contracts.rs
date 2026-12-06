@@ -314,9 +314,10 @@ async fn custom_agent_whose_dockerfile_cannot_render_fails_init() {
     // The typed error names the Dockerfile it could not read.
     let error = result.unwrap_err();
     assert!(
-        matches!(error, EngineError::Io { ref path, .. } if path.ends_with(".awman/Dockerfile.localonly")),
+        matches!(error, EngineError::ImageRecipeUnusable { ref path, .. } if path.ends_with(".awman/Dockerfile.localonly")),
         "unexpected error: {error}"
     );
+    assert!(error.to_string().contains("regular file"), "{error}");
 }
 
 #[tokio::test]

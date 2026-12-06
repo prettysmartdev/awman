@@ -84,15 +84,45 @@ pub async fn download_agent_dockerfile(
                 if !resp.status().is_success() {
                     Err(format!("HTTP {} when downloading {}", resp.status(), url))
                 } else {
-                    resp.bytes()
-                        .await
-                        .map(|b| b.to_vec())
-                        .map_err(|e| format!("read body for {url}: {e}"))
+                    read_capped(resp, &url).await
                 }
             }
         },
     };
+    finish_download(agent, project_base_tag, download_attempt)
+}
 
+/// The body of `resp`, read in chunks and refused once it exceeds
+/// [`MAX_RECIPE_BYTES`](super::image_freshness::MAX_RECIPE_BYTES), the bound
+/// every recipe read has. An oversize body is a failed download.
+async fn read_capped(mut resp: reqwest::Response, url: &str) -> Result<Vec<u8>, String> {
+    let limit = super::image_freshness::MAX_RECIPE_BYTES;
+    let too_large = || format!("{url} is larger than {limit} bytes");
+    if resp.content_length().is_some_and(|len| len > limit) {
+        return Err(too_large());
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| format!("read body for {url}: {e}"))?
+    {
+        if (body.len() + chunk.len()) as u64 > limit {
+            return Err(too_large());
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
+/// The recipe for `agent` from a download attempt: its body, or on any
+/// failure (network, HTTP status, oversize body) the bundled template when
+/// one exists, else [`EngineError::AgentDockerfileDownloadFailed`].
+fn finish_download(
+    agent: &str,
+    project_base_tag: &str,
+    download_attempt: Result<Vec<u8>, String>,
+) -> Result<Vec<u8>, EngineError> {
     let body = match download_attempt {
         Ok(body) => String::from_utf8_lossy(&body).into_owned(),
         // Fall back to the bundled template when one exists.
@@ -109,4 +139,50 @@ pub async fn download_agent_dockerfile(
     Ok(body
         .replace("{{AWMAN_BASE_IMAGE}}", project_base_tag)
         .into_bytes())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn response(body: Vec<u8>) -> reqwest::Response {
+        reqwest::Response::from(axum::http::Response::new(body))
+    }
+
+    /// Round 7 finding 6: a body over the recipe bound is read only up to
+    /// the bound and then treated as a failed download: the bundled template
+    /// stands in for a first-party agent, any other agent fails.
+    #[tokio::test]
+    async fn an_oversize_download_falls_back_like_a_network_failure() {
+        let limit = super::super::image_freshness::MAX_RECIPE_BYTES as usize;
+        let small = read_capped(response(b"FROM {{AWMAN_BASE_IMAGE}}\n".to_vec()), "u")
+            .await
+            .unwrap();
+        assert_eq!(
+            finish_download("claude", "base", Ok(small)).unwrap(),
+            b"FROM base\n"
+        );
+        let oversize = read_capped(response(vec![b'#'; limit + 1]), "u").await;
+        assert!(oversize.as_ref().unwrap_err().contains("larger than"));
+        let bundled = finish_download("claude", "base", oversize.clone()).unwrap();
+        assert_eq!(
+            bundled,
+            crate::data::templates::agent_dockerfile_for("claude")
+                .unwrap()
+                .replace("{{AWMAN_BASE_IMAGE}}", "base")
+                .into_bytes()
+        );
+        assert!(matches!(
+            finish_download("unknown", "base", oversize),
+            Err(EngineError::AgentDockerfileDownloadFailed { .. })
+        ));
+        // Exactly the bound is accepted.
+        assert_eq!(
+            read_capped(response(vec![b'#'; limit]), "u")
+                .await
+                .unwrap()
+                .len(),
+            limit
+        );
+    }
 }

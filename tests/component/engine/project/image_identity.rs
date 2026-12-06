@@ -430,9 +430,11 @@ async fn a_staged_agent_recipe_keeps_its_ignore_rules_beside_it() {
     let builds = runtime.builds.lock().unwrap().clone();
     assert_eq!(builds.len(), 2, "{builds:?}");
     assert_eq!(builds[1].1, root.path());
+    // Every staged build carries its effective policy (empty for a base
+    // without one), so the builder never reads a live ignore file.
     assert_eq!(
         *runtime.ignores.lock().unwrap(),
-        [None, Some("private-notes\n".to_string())]
+        [Some(String::new()), Some("private-notes\n".to_string())]
     );
 }
 

@@ -124,7 +124,10 @@ async fn local_builder_preflight_refreshes_inputs_and_preserves_installed_image_
         crate::data::execution_event::StaleImageKind::Project
     );
     assert_eq!(sink.warnings[0].image, base);
-    assert_eq!(sink.warnings[0].expected_inputs, expected.as_str());
+    assert_eq!(
+        sink.warnings[0].expected_inputs.as_deref(),
+        Some(expected.as_str())
+    );
     assert_eq!(
         sink.warnings[0].installed_inputs.as_deref(),
         Some(installed_inputs.as_str())
@@ -676,7 +679,10 @@ mod stale_images {
         assert_eq!(warning.image, repo.project_tag());
         assert!(warning.build.contains(&repo.project_tag()));
         assert_eq!(warning.agent, None);
-        assert_eq!(warning.expected_inputs, repo.project_hash());
+        assert_eq!(
+            warning.expected_inputs.as_deref(),
+            Some(repo.project_hash().as_ref())
+        );
         assert_eq!(warning.installed_inputs, old_label);
         assert_eq!(
             warning.reason,
