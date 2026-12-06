@@ -50,8 +50,7 @@ impl WorkflowPreflightPlan {
         for (_, remediation) in workflow.remediations() {
             agents.push(
                 workflow
-                    .agent_for(remediation.agent.as_deref(), default.as_deref())
-                    .unwrap_or(crate::data::session::FALLBACK_AGENT)
+                    .remediation_agent(remediation, default.as_deref())
                     .to_owned(),
             );
         }
@@ -117,6 +116,20 @@ impl WorkflowPreflightPlan {
             needs,
             default_agent,
         }
+    }
+
+    /// Every agent whose image this plan reviews.
+    pub fn image_agents(&self) -> Result<Vec<crate::data::session::AgentName>, CommandError> {
+        self.needs
+            .needs
+            .iter()
+            .filter_map(|need| match &need.prerequisite {
+                WorkflowPrerequisite::AgentImage { agent, .. } => {
+                    Some(crate::data::session::AgentName::new(agent).map_err(CommandError::from))
+                }
+                _ => None,
+            })
+            .collect()
     }
 
     /// Prepare missing and stale images advertised by the collected report.

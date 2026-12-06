@@ -33,21 +33,11 @@ pub(crate) fn ensure_workflow_agents_approved(
     flags: &ExecWorkflowCommandFlags,
     frontend: &mut dyn crate::command::commands::agent_trust::AgentTrustFrontend,
 ) -> Result<(), CommandError> {
-    let plan =
+    let agents =
         crate::command::commands::workflow_prerequisites::WorkflowPreflightPlan::for_workflow(
             workflow, session, flags,
-        )?;
-    let agents = plan
-        .needs
-        .needs
-        .iter()
-        .filter_map(|need| match &need.prerequisite {
-            crate::data::workflow_prerequisites::WorkflowPrerequisite::AgentImage {
-                agent, ..
-            } => Some(crate::data::session::AgentName::new(agent)),
-            _ => None,
-        })
-        .collect::<Result<Vec<_>, _>>()?;
+        )?
+        .image_agents()?;
     crate::command::commands::agent_trust::ensure_workflow_agents_trusted(
         session, &agents, frontend,
     )
@@ -181,11 +171,6 @@ pub(crate) fn attribute_leader_error(
     }
 }
 
-/// Validate the `workflow.toml` produced by the leader agent: checks file
-/// presence, TOML parse, and agent-definition resolution. Returns the
-/// parsed [`Workflow`] on success or a human-readable error string that is
-/// passed to the repair loop (WI-0092 §9). Missing project Dockerfiles are
-/// setup failures, checked outside the repair loop: a leader cannot fix them.
 /// Where a workflow's Dockerfiles and image identity come from: the pinned
 /// setup root in a named project (the primary repository or the project
 /// folder, never a sibling repo), otherwise the session's Git root.
@@ -200,6 +185,8 @@ pub(crate) fn workflow_setup_root(session: &Session) -> std::path::PathBuf {
 /// leader's repair loop, so the leader can correct what it got wrong:
 /// repository selectors, unknown agents, and everything [`WorkflowAdmission`]
 /// refuses (runtime, access, transport, settings profiles, agent modes).
+/// Missing project Dockerfiles are setup failures, checked outside the
+/// repair loop: a leader cannot fix them.
 ///
 /// [`WorkflowAdmission`]: crate::command::commands::workflow_admission::WorkflowAdmission
 pub(crate) fn validate_generated_workflow(

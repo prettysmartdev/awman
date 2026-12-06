@@ -275,23 +275,6 @@ pub(crate) enum LeaderDriveOutcome {
     Failed(String),
 }
 
-/// Outcome of the Workflow Control Board while it is driven from the dynamic
-/// leader phase (there is no `WorkflowEngine` yet, so the leader loop maps the
-/// returned [`NextAction`] onto these leader-scoped choices).
-pub(crate) enum LeaderControlOutcome {
-    /// Right arrow — kill the leader and start the generated workflow.
-    StartWorkflow,
-    /// Up arrow — restart the leader agent from scratch.
-    Restart,
-    /// Ctrl-C / `[a]` — abort the dynamic invocation with an error.
-    Abort,
-    /// `[p]` — kill the leader and stop cleanly; resumable by re-running.
-    Pause,
-    /// Esc, or any action that is not meaningful before a workflow exists —
-    /// close the board and keep waiting on the leader.
-    Dismiss,
-}
-
 /// The leader a fresh dynamic run launches, and what it is shown.
 struct LeaderSelection {
     dynamic: crate::data::config::ResolvedDynamicWorkflows,
@@ -303,10 +286,30 @@ struct LeaderSelection {
 struct DynamicPreflight {
     plan: crate::command::commands::workflow_prerequisites::WorkflowPreflightPlan,
     leader: LeaderSelection,
-    agents: Vec<String>,
     /// The leader and every offered agent, admitted once the run is known to
     /// start fresh (not resume), whatever form the work item reference took.
     admit: Vec<crate::command::commands::workflow_admission::WorkflowAgent>,
+}
+
+/// What every leader attempt of one dynamic run launches with. Only the
+/// prompt and the role label (`leader`, `repair N`) change between attempts.
+pub(crate) struct LeaderLaunch<'a> {
+    /// The run's admission; the leader's policy is resolved against it.
+    admission: &'a crate::command::commands::workflow_admission::WorkflowAdmission<'a>,
+    /// The worktree session the leader runs in.
+    session: &'a Session,
+    agent: &'a crate::data::session::AgentName,
+    model: Option<&'a str>,
+    /// The original repository root, which names a Default run's image.
+    image_git_root: &'a Path,
+    context_overlays: Vec<crate::engine::overlay::ContextOverlay>,
+    system_prompt: Option<String>,
+    work_item_overlay: Option<&'a TypedOverlay>,
+    /// The run's fixed commit identity, as every step gets it.
+    grant_env: Vec<(String, String)>,
+    project_plan: Option<&'a Arc<crate::data::project::ResolvedProjectWorkspace>>,
+    worktree_git_mount: Option<&'a crate::engine::container::options::OverlaySpec>,
+    launched: &'a LaunchMarker,
 }
 
 impl ExecWorkflowCommand {
@@ -316,12 +319,7 @@ impl ExecWorkflowCommand {
         access: crate::data::workspace::WorkspaceAccess,
         frontend: &mut SharedWorkflowFrontend,
     ) -> Result<DynamicPreflight, CommandError> {
-        let paths = crate::data::RepoDockerfilePaths::new(
-            self.session
-                .project()
-                .map(|pin| pin.setup_root.path())
-                .unwrap_or(self.session.git_root()),
-        );
+        let paths = crate::data::RepoDockerfilePaths::new(workflow_setup_root(&self.session));
         let dynamic = resolve_dynamic_workflows(&self.session, flags)?;
         // Check project setup before the unified review can prepare images
         // or acquire credentials. Diagnostic mode only reports prerequisites.
@@ -356,49 +354,18 @@ impl ExecWorkflowCommand {
                 text,
             });
         }
-        agents.push(leader_agent.as_str().to_owned());
-        let offered_agents = agents.clone();
-        let preflight =
-            crate::command::commands::workflow_prerequisites::WorkflowPreflightPlan::dynamic(
-                agents,
-                &self.session,
-                flags,
-            )?;
-        let names = preflight
-            .needs
-            .needs
-            .iter()
-            .filter_map(|need| match &need.prerequisite {
-                crate::data::workflow_prerequisites::WorkflowPrerequisite::AgentImage {
-                    agent,
-                    ..
-                } => Some(crate::data::session::AgentName::new(agent)),
-                _ => None,
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        frontend.with(|f| {
-            crate::command::commands::agent_trust::ensure_workflow_agents_trusted(
-                &self.session,
-                &names,
-                f,
-            )
-        })?;
-
         // The leader and every agent it may choose, for the admission a fresh
         // run makes before the leader runs (`run_dynamic`). The generated
         // workflow is admitted again inside the repair loop.
-        let mut admitted = vec![
+        let mut admit = vec![
             crate::command::commands::workflow_admission::WorkflowAgent::named(
                 "leader",
                 leader_agent.clone(),
                 access,
             ),
         ];
-        for name in offered_agents
-            .iter()
-            .filter(|a| *a != leader_agent.as_str())
-        {
-            admitted.push(
+        for name in agents.iter().filter(|a| *a != leader_agent.as_str()) {
+            admit.push(
                 crate::command::commands::workflow_admission::WorkflowAgent::named(
                     format!("agent '{name}' offered to the leader"),
                     crate::data::session::AgentName::new(name)?,
@@ -406,6 +373,21 @@ impl ExecWorkflowCommand {
                 ),
             );
         }
+        agents.push(leader_agent.as_str().to_owned());
+        let preflight =
+            crate::command::commands::workflow_prerequisites::WorkflowPreflightPlan::dynamic(
+                agents,
+                &self.session,
+                flags,
+            )?;
+        let names = preflight.image_agents()?;
+        frontend.with(|f| {
+            crate::command::commands::agent_trust::ensure_workflow_agents_trusted(
+                &self.session,
+                &names,
+                f,
+            )
+        })?;
         Ok(DynamicPreflight {
             plan: preflight,
             leader: LeaderSelection {
@@ -414,8 +396,7 @@ impl ExecWorkflowCommand {
                 model: leader_model,
                 agents_section,
             },
-            agents: offered_agents,
-            admit: admitted,
+            admit,
         })
     }
 
@@ -573,13 +554,10 @@ impl ExecWorkflowCommand {
         // Agent Dockerfiles come from the selected setup source (the primary
         // repository, or the project folder in project-owned mode).
 
-        let paths = crate::data::RepoDockerfilePaths::new(
-            base_session
-                .project()
-                .map(|pin| pin.setup_root.path())
-                .unwrap_or(&git_root_for_scope),
-        );
-        let offered_agents: Vec<String>;
+        let paths = crate::data::RepoDockerfilePaths::new(workflow_setup_root(&base_session));
+        // Every agent this run may launch, deduplicated: the project plan
+        // and its pre-worktree checks cover each of them.
+        let project_launch_agents;
         let (preflight, leader_plan) = if let Some(plan) = &resume_plan {
             preflight_project_workflow(
                 &plan.workflow,
@@ -597,15 +575,8 @@ impl ExecWorkflowCommand {
             })?;
             // A resumed workflow skips the repair loop; it is admitted the
             // same way a freshly generated one is.
-            offered_agents =
-                frontend
-                    .with(|f| admission.check(&plan.workflow, f))
-                    .map(|agents| {
-                        workflow_launch_agents(&agents)
-                            .into_iter()
-                            .map(|a| a.as_str().to_string())
-                            .collect()
-                    })?;
+            project_launch_agents =
+                workflow_launch_agents(&frontend.with(|f| admission.check(&plan.workflow, f))?);
             (crate::command::commands::workflow_prerequisites::WorkflowPreflightPlan::for_workflow(
                 &plan.workflow, &base_session, &effective_flags)?, None)
         } else {
@@ -616,7 +587,7 @@ impl ExecWorkflowCommand {
             // A fresh run: admit the leader and every agent it may choose
             // before the worktree, images or leader exist.
             frontend.with(|f| admission.check_dynamic(&fresh.admit, f))?;
-            offered_agents = fresh.agents;
+            project_launch_agents = workflow_launch_agents(&fresh.admit);
             (fresh.plan, Some(fresh.leader))
         };
         let mut prerequisites = match self
@@ -633,10 +604,6 @@ impl ExecWorkflowCommand {
             PrerequisiteStart::CheckOnly(outcome) => return Ok(outcome),
         };
 
-        let project_launch_agents = offered_agents
-            .iter()
-            .map(crate::data::session::AgentName::new)
-            .collect::<Result<Vec<_>, _>>()?;
         // Refused before a named project allocates any worktree.
         if project_worktrees.is_some() {
             preflight_before_worktrees(
@@ -946,8 +913,22 @@ impl ExecWorkflowCommand {
         // leader container (stuck → yolo countdown → control board) is specific
         // to this interactive caller.
         // The leader commits as every step will: the run's fixed identity.
-        let leader_grant_env =
-            crate::engine::overlay::prerequisite_grants::agent_container_env(&prerequisites.grants);
+        let leader = LeaderLaunch {
+            admission: &admission,
+            session: &leader_session,
+            agent: &leader_agent,
+            model: leader_model.as_deref(),
+            image_git_root: &git_root_for_scope,
+            context_overlays: leader_context_overlays,
+            system_prompt: leader_system_prompt,
+            work_item_overlay: prepared_input.overlay.as_ref(),
+            grant_env: crate::engine::overlay::prerequisite_grants::agent_container_env(
+                &prerequisites.grants,
+            ),
+            project_plan: project_plan.as_ref(),
+            worktree_git_mount: worktree_git_mount.as_ref(),
+            launched: &launched,
+        };
         // The generated workflow is admitted inside the repair loop, so the
         // leader gets every refusal back to correct.
         let mut repair = WorkflowRepairLoop::new(generated_path.clone(), leader_prompt.clone());
@@ -962,22 +943,11 @@ impl ExecWorkflowCommand {
             let before = std::fs::read(&generated_path).ok();
             let drive = self
                 .drive_leader_agent(
-                    &admission,
+                    &leader,
                     shared.clone(),
-                    &leader_session,
-                    &leader_agent,
-                    leader_model.as_deref(),
                     &current_prompt,
-                    &git_root_for_scope,
-                    leader_context_overlays.clone(),
-                    leader_system_prompt.clone(),
-                    prepared_input.overlay.as_ref(),
                     &label,
                     &mut engine_rx,
-                    leader_grant_env.clone(),
-                    project_plan.as_ref(),
-                    worktree_git_mount.as_ref(),
-                    &launched,
                 )
                 .await?;
             match drive {
@@ -1321,19 +1291,8 @@ impl ExecWorkflowCommand {
         })?;
         self.record_prerequisite_report(&prerequisites.report).await;
 
-        // Build the CLI overlay list (includes the implied context(workflow)).
-        let mut cli_typed = Vec::new();
-        for s in &effective_flags.overlay {
-            match parse_overlay_list_with_env(s, self.session.env()) {
-                Ok(parsed) => cli_typed.extend(parsed),
-                Err(reason) => {
-                    return Err(CommandError::InvalidOverlaySpec {
-                        spec: s.clone(),
-                        reason,
-                    });
-                }
-            }
-        }
+        // The CLI overlay list (includes the implied context(workflow)).
+        let cli_typed = parse_cli_overlays(&self.session, &effective_flags.overlay)?;
 
         let prepared = PreparedRun {
             invocation_id,
@@ -1401,27 +1360,27 @@ impl ExecWorkflowCommand {
     /// Launch a single leader/repair agent container and drive it through the
     /// same stuck → yolo countdown → auto-advance pipeline a workflow step
     /// uses. The container is killed when the countdown advances (WI-0092 §8).
-    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn drive_leader_agent(
         &self,
-        admission: &crate::command::commands::workflow_admission::WorkflowAdmission<'_>,
+        leader: &LeaderLaunch<'_>,
         shared: SharedWorkflowFrontend,
-        session: &Session,
-        agent: &crate::data::session::AgentName,
-        model: Option<&str>,
         prompt: &str,
-        image_git_root: &std::path::Path,
-        context_overlays: Vec<crate::engine::overlay::ContextOverlay>,
-        system_prompt: Option<String>,
-        work_item_overlay: Option<&TypedOverlay>,
         label: &str,
         engine_rx: &mut tokio::sync::mpsc::UnboundedReceiver<EngineRequest>,
-        grant_env: Vec<(String, String)>,
-        project_plan: Option<&Arc<crate::data::project::ResolvedProjectWorkspace>>,
-        worktree_git_mount: Option<&crate::engine::container::options::OverlaySpec>,
-        launched: &LaunchMarker,
     ) -> Result<LeaderDriveOutcome, CommandError> {
         use crate::engine::agent_runtime::execution::{StuckEvent, KILLED_EXIT_CODE};
+        let LeaderLaunch {
+            admission,
+            session,
+            agent,
+            model,
+            image_git_root,
+            work_item_overlay,
+            project_plan,
+            worktree_git_mount,
+            launched,
+            ..
+        } = *leader;
 
         // The leader shares the command's outputs directory with the steps it
         // designs (WI 0137 §3); it is created here, never cleared.
@@ -1454,28 +1413,18 @@ impl ExecWorkflowCommand {
                 })?;
                 command_mounts.push(crate::data::fs::command_outputs::output_dir_overlay(dir));
                 Some(crate::engine::context_prompt::with_outputs_section(
-                    system_prompt,
+                    leader.system_prompt.clone(),
                     crate::engine::context_prompt::OutputsPromptRole::Leader,
                 ))
             }
-            None => system_prompt,
+            None => leader.system_prompt.clone(),
         };
 
-        let mut cli_overlays = Vec::new();
-        for overlay in &self.flags.overlay {
-            cli_overlays.extend(
-                parse_overlay_list_with_env(overlay, self.session.env()).map_err(|reason| {
-                    CommandError::InvalidOverlaySpec {
-                        spec: overlay.clone(),
-                        reason,
-                    }
-                })?,
-            );
-        }
-        let collected =
-            self.session
-                .effective_config()
-                .collected_overlays(cli_overlays, None, None)?;
+        let collected = self.session.effective_config().collected_overlays(
+            parse_cli_overlays(&self.session, &self.flags.overlay)?,
+            None,
+            None,
+        )?;
         // The leader sees the same configured directories and skills as the
         // steps it designs. SSH directories are left out: it only writes
         // `workflow.toml` and never needs push credentials.
@@ -1517,7 +1466,7 @@ impl ExecWorkflowCommand {
             workspace_plan: project_plan.cloned(),
             command_mounts,
             system_prompt,
-            context_overlays,
+            context_overlays: leader.context_overlays.clone(),
             // From the invoking session, not the worktree `session` (see
             // `workflow_agent_flags`). `--agent-flag` reaches the leader only
             // when it is the selected agent (`--agent`, else config).
@@ -1529,7 +1478,7 @@ impl ExecWorkflowCommand {
                 )
                 .agent_flags(agent.as_str()),
             ),
-            grant_env,
+            grant_env: leader.grant_env.clone(),
             ..Default::default()
         };
         outcome.apply_modes(&mut run_opts);
@@ -1631,9 +1580,7 @@ impl ExecWorkflowCommand {
                 None => LeaderDriveOutcome::Exited(code),
             })
         };
-        let control_board = || {
-            leader_control_outcome(show_leader_control_board(&shared, label)).map(LeaderEnd::Stop)
-        };
+        let control_board = || show_leader_control_board(&shared, label).map(LeaderEnd::Stop);
         // WI 0141: the leader's last reported problem (`blocked`/`error`),
         // and a report a countdown handed back for a fresh decision.
         let mut reported_problem: Option<EffectiveStatus> = None;
@@ -1832,15 +1779,17 @@ pub(crate) fn leader_launch_facts(
         .for_step(label)
 }
 
-/// Build a leader-scoped Workflow Control Board, present it, and map the user's
-/// choice onto a [`LeaderControlOutcome`]. Because the leader phase has no
+/// Build a leader-scoped Workflow Control Board, present it, and return the
+/// drive outcome the user's choice ends the leader with; `None` (Esc) keeps
+/// the leader running. Every terminal choice stops the leader through the
+/// shared stop step. Because the leader phase has no
 /// `WorkflowEngine`/`WorkflowState`, a synthetic single-step state is
 /// constructed so the shared `show_workflow_control_board` renderer has a
 /// running step to name.
 pub(crate) fn show_leader_control_board(
     shared: &SharedWorkflowFrontend,
     label: &str,
-) -> LeaderControlOutcome {
+) -> Option<LeaderDriveOutcome> {
     use crate::data::workflow_state::{StepState, WorkflowState};
 
     let mut state = WorkflowState::new(label.to_string(), &[], String::new(), None);
@@ -1866,26 +1815,17 @@ pub(crate) fn show_leader_control_board(
         .show_workflow_control_board(&state, &available);
 
     match action {
-        Ok(NextAction::LaunchNext) => LeaderControlOutcome::StartWorkflow,
-        Ok(NextAction::RestartCurrentStep) => LeaderControlOutcome::Restart,
-        Ok(NextAction::Abort) => LeaderControlOutcome::Abort,
-        Ok(NextAction::Pause) => LeaderControlOutcome::Pause,
+        // Right arrow: stop the leader and start the generated workflow.
+        Ok(NextAction::LaunchNext) => Some(LeaderDriveOutcome::Advanced),
+        // Up arrow: restart the leader agent from scratch.
+        Ok(NextAction::RestartCurrentStep) => Some(LeaderDriveOutcome::Restart),
+        // Ctrl-C / `[a]`: abort the dynamic invocation with an error.
+        Ok(NextAction::Abort) => Some(LeaderDriveOutcome::Aborted),
+        // `[p]`: stop cleanly; resumable by re-running.
+        Ok(NextAction::Pause) => Some(LeaderDriveOutcome::Paused),
         // Dismiss, or any action not valid before a workflow exists
         // (Continue/CancelToPrevious/Finish), just closes the board.
-        Ok(_) | Err(_) => LeaderControlOutcome::Dismiss,
-    }
-}
-
-/// The drive outcome a leader-phase WCB choice ends the leader with; `None`
-/// means Dismiss (keep the leader running). Every terminal choice stops the
-/// leader through the shared stop step.
-pub(crate) fn leader_control_outcome(outcome: LeaderControlOutcome) -> Option<LeaderDriveOutcome> {
-    match outcome {
-        LeaderControlOutcome::StartWorkflow => Some(LeaderDriveOutcome::Advanced),
-        LeaderControlOutcome::Restart => Some(LeaderDriveOutcome::Restart),
-        LeaderControlOutcome::Abort => Some(LeaderDriveOutcome::Aborted),
-        LeaderControlOutcome::Pause => Some(LeaderDriveOutcome::Paused),
-        LeaderControlOutcome::Dismiss => None,
+        Ok(_) | Err(_) => None,
     }
 }
 

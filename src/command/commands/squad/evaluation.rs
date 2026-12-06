@@ -32,7 +32,7 @@ use crate::command::commands::workflow_preflight::{
     validate_generated_workflow, BuildOutputTarget, MissingDockerfilePolicy,
 };
 use crate::command::commands::workflow_prerequisites::TaskPrerequisitePlan;
-use crate::command::commands::{parse_overlay_list_with_env, CollectedOverlays, Command};
+use crate::command::commands::{CollectedOverlays, Command};
 use crate::command::dispatch::Engines;
 use crate::command::error::CommandError;
 use crate::command::interaction::{resolve_interaction, InteractionDecision, InteractionSlot};
@@ -618,31 +618,24 @@ impl LocalTaskEvaluator {
             session.default_agent().map(|a| a.as_str()),
         )?;
         let agent = AgentName::new(leader.agent.clone()).map_err(CommandError::Data)?;
+        let generated_path = request.task_dir.join("workflow.toml");
+        // The flags the generated workflow runs with: squad's implied yolo,
+        // which never authorizes a strict-mode agent and is not in effect for
+        // an agent with no yolo flags.
+        let run_flags = squad_workflow_flags(&generated_path, task, interaction);
         // The policy step every launch uses, before any image, overlay or
-        // credential work. The leader runs under squad's implied yolo, which
-        // never authorizes a strict-mode agent and is not in effect for an
-        // agent with no yolo flags.
-        let leader_policy = crate::command::commands::LaunchPolicy::for_session(&session)
-            .resolve_agent_policy(
-                crate::command::commands::launch_policy::AgentPolicyRequest {
-                    agent: &agent,
-                    plan: false,
-                    yolo: crate::command::commands::launch_policy::ModeRequest {
-                        value: true,
-                        explicit: false,
-                    },
-                    auto: Default::default(),
-                    requested_access: workspace_access,
-                    launch: crate::command::commands::launch_policy::LaunchModeDecision::Stdio,
-                    allow_docker: false,
-                    non_interactive: interaction.is_headless(),
-                    model_requested: leader.model.is_some(),
-                },
-                &self.engines.agent_engine,
-            )
-            .map_err(|e| {
-                crate::command::commands::workflow_admission::name_refusal(e, "squad leader")
-            })?;
+        // credential work, fed the same flags as the workflow's agents.
+        let leader_policy = crate::command::commands::workflow_admission::workflow_agent_policy(
+            &session,
+            &run_flags,
+            &self.engines,
+            &agent,
+            workspace_access,
+            leader.model.is_some(),
+        )
+        .map_err(|e| {
+            crate::command::commands::workflow_admission::name_refusal(e, "squad leader")
+        })?;
         for notice in &leader_policy.notices {
             sink.write_message(notice.clone());
         }
@@ -808,10 +801,8 @@ impl LocalTaskEvaluator {
             session.id().to_string(),
         );
 
-        let generated_path = request.task_dir.join("workflow.toml");
         // Each generated workflow is admitted with the flags it will run
         // with, so the leader repairs every refusal before the run starts.
-        let run_flags = squad_workflow_flags(&generated_path, task, interaction);
         let admission = crate::command::commands::workflow_admission::WorkflowAdmission::new(
             &session,
             &run_flags,
@@ -1386,17 +1377,8 @@ fn collect_task_overlays(
     session: &Session,
     task: &Task,
 ) -> Result<CollectedOverlays, CommandError> {
-    let mut cli_typed = Vec::new();
-    for spec in &task.overlays {
-        cli_typed.extend(
-            parse_overlay_list_with_env(spec, session.env()).map_err(|reason| {
-                CommandError::InvalidOverlaySpec {
-                    spec: spec.clone(),
-                    reason,
-                }
-            })?,
-        );
-    }
+    let cli_typed =
+        crate::command::commands::exec_workflow::parse_cli_overlays(session, &task.overlays)?;
     session
         .effective_config()
         .collected_overlays(cli_typed, None, None)

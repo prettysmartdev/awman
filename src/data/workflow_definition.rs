@@ -437,6 +437,17 @@ impl Workflow {
         own.or(self.agent.as_deref()).or(default)
     }
 
+    /// The agent an `on_failure` remediation runs: [`Self::agent_for`], else
+    /// the fallback agent, so a remediation always has one.
+    pub fn remediation_agent<'a>(
+        &'a self,
+        remediation: &'a RemediationConfig,
+        default: Option<&'a str>,
+    ) -> &'a str {
+        self.agent_for(remediation.agent.as_deref(), default)
+            .unwrap_or(crate::data::session::FALLBACK_AGENT)
+    }
+
     /// Every `on_failure` remediation of a setup or teardown entry, with the
     /// entry it belongs to (`setup step 0`).
     pub fn remediations(&self) -> impl Iterator<Item = (String, &RemediationConfig)> {

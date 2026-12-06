@@ -803,8 +803,7 @@ impl WorkflowEngine {
         let default = self.effective_config.agent();
         let agent_name_str = self
             .workflow
-            .agent_for(config.agent.as_deref(), default.as_deref())
-            .unwrap_or(crate::data::session::FALLBACK_AGENT)
+            .remediation_agent(config, default.as_deref())
             .to_string();
         let model = config
             .model

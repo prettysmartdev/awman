@@ -369,6 +369,8 @@ pub struct WorktreeLifecycle {
     branch: String,
     /// Set when the last preparation added the worktree (it did not reuse one).
     created: Option<CreatedWorktree>,
+    /// The source checkout's uncommitted files were already reviewed for
+    /// this run, so neither preparation nor the secondaries ask again.
     source_status_resolved: bool,
     /// The whole project run's checkout set, verified together before recreation.
     project_recreation: Vec<RecreateCheckout>,
