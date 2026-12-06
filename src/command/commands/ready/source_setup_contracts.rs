@@ -96,6 +96,12 @@ impl crate::engine::agent::AgentImageFrontend for Scripted {
     ) -> Box<dyn crate::engine::agent_runtime::frontend::AgentFrontend> {
         panic!("source setup must not launch a container")
     }
+    fn audit_session(
+        &mut self,
+        _: crate::data::launch_metadata::LaunchFacts,
+    ) -> crate::engine::agent::AuditSession<'_> {
+        panic!("source setup must not run an audit")
+    }
 }
 
 impl ReadyFrontend for Scripted {

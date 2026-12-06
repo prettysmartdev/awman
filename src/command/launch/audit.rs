@@ -110,7 +110,7 @@ impl AuditLauncher for CommandAuditLauncher {
 }
 
 /// The audit frontend's message sink. Its facts reach the frontend through
-/// `AgentImageFrontend::audit_frontend`, which pairs them with the agent's
+/// `AgentImageFrontend::audit_session`, which pairs them with the agent's
 /// terminal once the build succeeded.
 struct Reports<'a>(&'a mut dyn AgentImageFrontend);
 

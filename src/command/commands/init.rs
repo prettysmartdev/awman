@@ -367,25 +367,11 @@ impl UserMessageSink for HeadlessInitFrontend<'_> {
 }
 
 impl AgentImageFrontend for HeadlessInitFrontend<'_> {
-    fn audit_frontend(
+    fn audit_session(
         &mut self,
         facts: crate::data::launch_metadata::LaunchFacts,
-    ) -> Box<dyn crate::engine::agent_runtime::frontend::AgentFrontend> {
-        self.inner.audit_frontend(facts)
-    }
-    fn audit_started(
-        &mut self,
-        execution: &crate::engine::agent_runtime::execution::AgentExecution,
-    ) {
-        self.inner.audit_started(execution);
-    }
-    fn audit_finished(&mut self, exit_code: i32) {
-        self.inner.audit_finished(exit_code);
-    }
-    fn drain_audit_output(
-        &mut self,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
-        self.inner.drain_audit_output()
+    ) -> crate::engine::agent::AuditSession<'_> {
+        self.inner.audit_session(facts)
     }
 
     fn report_step_status(&mut self, step: &SetupStep, status: StepStatus) {
@@ -469,6 +455,12 @@ mod tests {
             &mut self,
         ) -> Box<dyn crate::engine::agent_runtime::frontend::AgentFrontend> {
             unreachable!()
+        }
+        fn audit_session(
+            &mut self,
+            _: crate::data::launch_metadata::LaunchFacts,
+        ) -> crate::engine::agent::AuditSession<'_> {
+            panic!("NeverAsk is never asked to run an audit")
         }
     }
     impl InitFrontend for NeverAsk {

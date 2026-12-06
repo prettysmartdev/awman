@@ -37,6 +37,7 @@ pub mod builder;
 #[cfg(test)]
 pub(crate) mod contracts;
 pub(crate) mod helpers;
+pub(crate) mod setup_images;
 pub use bridge::ImageImporter;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

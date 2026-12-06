@@ -64,7 +64,10 @@ async fn json_refresh_keeps_agent_output_off_result_stdout() {
         .try_get_matches_from(["awman", "ready", "--refresh", "--json"])
         .unwrap();
     let mut frontend = CliFrontend::new(matches);
-    let mut agent = frontend.audit_frontend(Default::default());
+    let crate::engine::agent::AuditSession {
+        io: mut agent,
+        mut lifecycle,
+    } = frontend.audit_session(Default::default());
     let io = agent.take_io();
     assert!(
         io.stdout.same_channel(&io.stderr),
@@ -73,8 +76,8 @@ async fn json_refresh_keeps_agent_output_off_result_stdout() {
     assert!(io.initial_size.is_none());
     drop(io);
     drop(agent);
-    frontend.drain_audit_output().await;
-    frontend.audit_finished(1);
+    lifecycle.drain_output().await;
+    lifecycle.finished(1);
 }
 
 struct Ping;
@@ -131,6 +134,12 @@ impl AgentImageFrontend for Recording {
         &mut self,
     ) -> Box<dyn crate::engine::agent_runtime::frontend::AgentFrontend> {
         panic!("ready must not execute an agent container");
+    }
+    fn audit_session(
+        &mut self,
+        _: crate::data::launch_metadata::LaunchFacts,
+    ) -> crate::engine::agent::AuditSession<'_> {
+        panic!("ready must not run an audit")
     }
 }
 impl crate::command::commands::agent_trust::AgentTrustFrontend for Recording {}

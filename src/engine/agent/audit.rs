@@ -115,13 +115,13 @@ pub(crate) async fn run(
     if cancel.is_cancelled() {
         return Err(AuditRunFailure::Cancelled);
     }
-    let io = frontend.audit_frontend(built.facts);
+    let mut bound = frontend.audit_session(built.facts);
     let outcome = crate::engine::agent_runtime::session::run(
         built.instance,
         runtime.clone(),
-        io,
+        bound.io,
         cancel.cancelled(),
-        &mut AuditSessionFrontend(frontend),
+        bound.lifecycle.as_mut(),
     )
     .await
     .map_err(|error| AuditRunFailure::Launch(Arc::new(error)))?;
@@ -132,31 +132,6 @@ pub(crate) async fn run(
         Ok(exit) if exit.exit_code == 0 => Ok(()),
         Ok(exit) => Err(AuditRunFailure::Exited(exit.exit_code)),
         Err(error) => Err(AuditRunFailure::Lost(Arc::new(error))),
-    }
-}
-
-struct AuditSessionFrontend<'a>(&'a mut dyn AgentImageFrontend);
-
-impl crate::engine::agent_runtime::session::SessionFrontend for AuditSessionFrontend<'_> {
-    fn started(&mut self, execution: &crate::engine::agent_runtime::AgentExecution) {
-        self.0.audit_started(execution);
-    }
-
-    fn stop_failed(&mut self, error: &EngineError) {
-        self.0.write_message(crate::data::message::UserMessage {
-            level: crate::data::message::MessageLevel::Warning,
-            text: format!("audit: stopping the cancelled agent failed: {error}"),
-        });
-    }
-
-    fn drain_output(
-        &mut self,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
-        self.0.drain_audit_output()
-    }
-
-    fn finished(&mut self, exit_code: i32) {
-        self.0.audit_finished(exit_code);
     }
 }
 

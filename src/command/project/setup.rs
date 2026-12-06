@@ -15,7 +15,6 @@ use crate::{
         project::launch_plan::{preflight_project_agent, resolve_launch_plan, LaunchPlanRequest},
     },
     data::{
-        config::env::EnvSnapshot,
         config::work_items::WorkItemsConfig,
         fs::repo_tree::{RepoRelPath, RepoTree},
         init_files::{create_project_dockerfile, InitFileStatus},
@@ -65,10 +64,7 @@ const SETUP_DIRS: [&str; 4] = [
 /// never writes outside `project_dir`, never touches a bound repo. Pure host
 /// file work (no image build, no agent). The root `config.json` is the
 /// project record and is written only by the project store.
-pub fn scaffold_project_setup(
-    project_dir: &Path,
-    _env: &EnvSnapshot,
-) -> Result<SetupScaffoldReport, CommandError> {
+pub fn scaffold_project_setup(project_dir: &Path) -> Result<SetupScaffoldReport, CommandError> {
     let mut report = SetupScaffoldReport::default();
     match scaffold_into(project_dir, &mut report) {
         Ok(()) => Ok(report),
@@ -564,14 +560,25 @@ impl ProjectSetupCommand {
                 summary.image_build = images.base;
                 summary.agent_image_build = images.agents;
             } else {
-                build_project_images(
-                    runtime.as_ref(),
-                    &setup_root,
-                    engine.session(),
-                    agent.as_str(),
-                    &mut summary,
+                let dockerfile = engine
+                    .session()
+                    .effective_config()
+                    .dockerfile_path(setup_root.path());
+                let images = crate::engine::image_prep::setup_images::build_setup_images(
+                    crate::engine::image_prep::setup_images::SetupImageBuild {
+                        runtime: runtime.as_ref(),
+                        session: engine.session(),
+                        setup: &setup_root,
+                        dockerfile: &dockerfile,
+                        selected: agent.as_str(),
+                        no_cache: false,
+                        steps: None,
+                    },
                     frontend,
-                );
+                )
+                .await;
+                summary.image_build = images.base;
+                summary.agent_image_build = images.agents;
             }
         }
         frontend.report_summary(&summary);
@@ -581,61 +588,6 @@ impl ProjectSetupCommand {
             summary,
             audit,
         })
-    }
-}
-
-/// Build the project base image and every agent image with a Dockerfile in
-/// the project folder, with the project folder as the build context.
-pub fn build_project_images(
-    runtime: &dyn crate::engine::agent_runtime::AgentRuntimeEngine,
-    setup_root: &SetupRoot,
-    session: &Session,
-    agent: &str,
-    summary: &mut InitSummary,
-    sink: &mut dyn InitFrontend,
-) {
-    use crate::data::image_tags::{setup_agent_image_tag, setup_project_image_tag};
-    use crate::engine::container::BuildRequest;
-    let dockerfile = session
-        .effective_config()
-        .dockerfile_path(setup_root.path());
-    let base = setup_project_image_tag(setup_root);
-    let mut out =
-        |line: &str| sink.report_step_status(&SetupStep::output(line), StepStatus::Running);
-    let built = BuildRequest::for_setup_root(&base, &dockerfile, setup_root, false)
-        .and_then(|request| runtime.build_image(&request, &mut out));
-    summary.image_build = match built {
-        Ok(()) => StepStatus::Done,
-        Err(e) => StepStatus::Failed(e.to_string()),
-    };
-    summary.agent_image_build = StepStatus::Skipped;
-    if !matches!(summary.image_build, StepStatus::Done) {
-        return;
-    }
-    let paths = setup_root.dockerfiles(None);
-    // Only Dockerfiles of known, trusted agent definitions are built (M7).
-    let (mut agents, skipped) =
-        crate::engine::agent::registry::AgentRegistry::buildable_agent_dockerfiles(
-            session,
-            paths.discover_agent_dockerfiles(),
-        );
-    for skip in skipped {
-        sink.write_message(skip.warning());
-    }
-    agents.sort_by_key(|(name, _)| name != agent);
-    for (name, file) in agents {
-        let tag = setup_agent_image_tag(setup_root, &name);
-        let mut out =
-            |line: &str| sink.report_step_status(&SetupStep::output(line), StepStatus::Running);
-        let result = BuildRequest::for_setup_root(&tag, &file, setup_root, false)
-            .and_then(|request| runtime.build_image(&request, &mut out));
-        summary.agent_image_build = match result {
-            Ok(()) if !matches!(summary.agent_image_build, StepStatus::Failed(_)) => {
-                StepStatus::Done
-            }
-            Ok(()) => summary.agent_image_build.clone(),
-            Err(e) => StepStatus::Failed(format!("{name}: {e}")),
-        };
     }
 }
 
@@ -658,25 +610,11 @@ impl UserMessageSink for ProjectSetupFrontend<'_> {
 }
 
 impl AgentImageFrontend for ProjectSetupFrontend<'_> {
-    fn audit_frontend(
+    fn audit_session(
         &mut self,
         facts: crate::data::launch_metadata::LaunchFacts,
-    ) -> Box<dyn crate::engine::agent_runtime::frontend::AgentFrontend> {
-        self.inner.audit_frontend(facts)
-    }
-    fn audit_started(
-        &mut self,
-        execution: &crate::engine::agent_runtime::execution::AgentExecution,
-    ) {
-        self.inner.audit_started(execution);
-    }
-    fn audit_finished(&mut self, exit_code: i32) {
-        self.inner.audit_finished(exit_code);
-    }
-    fn drain_audit_output(
-        &mut self,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
-        self.inner.drain_audit_output()
+    ) -> crate::engine::agent::AuditSession<'_> {
+        self.inner.audit_session(facts)
     }
 
     fn report_step_status(&mut self, step: &SetupStep, status: StepStatus) {

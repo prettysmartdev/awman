@@ -1,5 +1,6 @@
 //! Ready's host-auth phase against a recording pinger: no host agents run.
 use super::*;
+use crate::data::setup_step::SetupStep;
 use crate::data::{
     config::env::EnvSnapshot,
     fs::AuthPathResolver,
@@ -76,6 +77,12 @@ impl crate::engine::agent::AgentImageFrontend for Frontend {
         &mut self,
     ) -> Box<dyn crate::engine::agent_runtime::frontend::AgentFrontend> {
         panic!("host-auth checks must not launch a container")
+    }
+    fn audit_session(
+        &mut self,
+        _: crate::data::launch_metadata::LaunchFacts,
+    ) -> crate::engine::agent::AuditSession<'_> {
+        panic!("host-auth checks must not run an audit")
     }
 }
 impl ReadyFrontend for Frontend {

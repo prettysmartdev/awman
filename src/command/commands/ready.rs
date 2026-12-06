@@ -599,25 +599,11 @@ impl crate::data::message::UserMessageSink for HeadlessReadyFrontend<'_> {
 }
 
 impl crate::engine::agent::AgentImageFrontend for HeadlessReadyFrontend<'_> {
-    fn audit_frontend(
+    fn audit_session(
         &mut self,
         facts: crate::data::launch_metadata::LaunchFacts,
-    ) -> Box<dyn crate::engine::agent_runtime::frontend::AgentFrontend> {
-        self.inner.audit_frontend(facts)
-    }
-    fn audit_started(
-        &mut self,
-        execution: &crate::engine::agent_runtime::execution::AgentExecution,
-    ) {
-        self.inner.audit_started(execution);
-    }
-    fn audit_finished(&mut self, exit_code: i32) {
-        self.inner.audit_finished(exit_code);
-    }
-    fn drain_audit_output(
-        &mut self,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
-        self.inner.drain_audit_output()
+    ) -> crate::engine::agent::AuditSession<'_> {
+        self.inner.audit_session(facts)
     }
     fn report_step_status(
         &mut self,

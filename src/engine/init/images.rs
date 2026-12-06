@@ -3,39 +3,22 @@
 //! source store; only agent images are installed into the runtime.
 use super::*;
 use crate::engine::agent::AgentRegistry;
+use crate::engine::image_prep::setup_images::SetupImageStatus;
 use crate::engine::image_prep::{
     AgentImagePreparer, AgentImageRequest, BuildPolicy, ImageBuildContext,
 };
-
-/// The result of preparing imported images: the base image (built in the
-/// source store) and every agent image, whose failures are all kept.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct ImportImageStatus {
-    pub base: StepStatus,
-    pub agents: StepStatus,
-}
-
-impl ImportImageStatus {
-    /// The first failure, base image first.
-    pub fn failure(&self) -> Option<&str> {
-        match (&self.base, &self.agents) {
-            (StepStatus::Failed(error), _) | (_, StepStatus::Failed(error)) => Some(error),
-            _ => None,
-        }
-    }
-}
 
 impl InitEngine {
     pub(super) async fn rebuild_import_images(
         &mut self,
         frontend: &mut dyn InitFrontend,
-    ) -> ImportImageStatus {
+    ) -> SetupImageStatus {
         if !self
             .image_preparer
             .as_mut()
             .is_some_and(AgentImagePreparer::can_rebuild_default)
         {
-            return ImportImageStatus {
+            return SetupImageStatus {
                 base: StepStatus::Failed("the Dockerfile audit finished, but images cannot be rebuilt with this source; enable runtime.builtin.builder.enabled and select apple-local or docker-local, or rebuild and import the changed images externally".into()),
                 agents: StepStatus::Skipped,
             };
@@ -78,14 +61,14 @@ impl InitEngine {
         &mut self,
         all_agents: bool,
         frontend: &mut dyn InitFrontend,
-    ) -> ImportImageStatus {
+    ) -> SetupImageStatus {
         if self.image_preparer.is_none() {
             match self.import_preparer() {
                 Ok(preparer) => self.image_preparer = Some(preparer),
                 Err(error) => {
                     let status = StepStatus::Failed(error.to_string());
                     frontend.report_step_status(&InitStep::BuildAgentImage.into(), status.clone());
-                    return ImportImageStatus {
+                    return SetupImageStatus {
                         base: StepStatus::Skipped,
                         agents: status,
                     };
@@ -162,18 +145,14 @@ impl InitEngine {
                 }
             }
         }
-        let agents = if failures.is_empty() {
-            StepStatus::Done
-        } else {
-            StepStatus::Failed(failures.join("; "))
-        };
+        let agents = SetupImageStatus::agents_from(failures);
         let mut base_status = StepStatus::Skipped;
         for result in preparer.take_base_results() {
             if !matches!(base_status, StepStatus::Failed(_)) {
                 base_status = result.build;
             }
         }
-        ImportImageStatus {
+        SetupImageStatus {
             base: base_status,
             agents,
         }
