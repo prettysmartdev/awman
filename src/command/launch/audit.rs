@@ -5,8 +5,8 @@ use super::{build_agent, credentials, BuildRequest, LaunchReports};
 use crate::command::commands::launch_policy::{
     AgentPolicyRequest, LaunchModeDecision, LaunchPolicy, ModeRequest,
 };
+use crate::command::commands::workflow_admission::engine_refusal;
 use crate::command::dispatch::Engines;
-use crate::command::error::CommandError;
 use crate::data::launch_metadata::LaunchFacts;
 use crate::data::message::{MessageLevel, UserMessage, UserMessageSink};
 use crate::data::session::{AgentName, Session};
@@ -62,10 +62,7 @@ impl AuditLauncher for CommandAuditLauncher {
                 },
                 &engines.agent_engine,
             )
-            .map_err(|error| match error {
-                CommandError::Engine(error) => error,
-                other => EngineError::Other(other.to_string()),
-            })?;
+            .map_err(engine_refusal)?;
         let mut reports = Reports(frontend);
         for notice in outcome.notices {
             reports.write_message(notice);
@@ -75,25 +72,15 @@ impl AuditLauncher for CommandAuditLauncher {
         options.auto = outcome.auto.then_some(AutoMode::Enabled);
         // Resolving may refresh a near-expiry credential on the host: a
         // blocking step, kept off the async executor.
-        let resolved_credentials = {
-            let (engines, session, plan, agent) = (
-                engines.clone(),
-                session.clone(),
-                options.workspace_plan.clone(),
-                agent.clone(),
-            );
-            tokio::task::spawn_blocking(move || {
-                credentials::launch_credentials(
-                    &engines,
-                    &engines.agent_engine,
-                    &session,
-                    plan.as_deref(),
-                    &agent,
-                )
-            })
-            .await
-            .map_err(|error| EngineError::Other(format!("the credential task failed: {error}")))??
-        };
+        let resolved_credentials = credentials::launch_credentials_async(
+            engines,
+            &engines.agent_engine,
+            session,
+            options.workspace_plan.as_ref(),
+            agent,
+        )
+        .await
+        .map_err(engine_refusal)?;
         if let Some(warning) = resolved_credentials.warning {
             reports.write_message(UserMessage {
                 level: MessageLevel::Warning,

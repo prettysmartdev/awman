@@ -428,7 +428,7 @@ impl InitEngine {
                 edit(doc);
                 Ok(())
             })
-            .map_err(|error| EngineError::Config(error.to_string()))?;
+            .map_err(crate::data::error::DataError::from)?;
         let mut updated = pin;
         updated.config_revision = record.revision.clone();
         let mut session = (*self.session).clone();
@@ -457,7 +457,7 @@ impl InitEngine {
         if let Some(pin) = session.project().cloned() {
             let record = crate::data::project::ProjectStore::from_env(session.env())?
                 .find(pin.project_id)
-                .map_err(|error| EngineError::Config(error.to_string()))?;
+                .map_err(crate::data::error::DataError::from)?;
             // Retain the authorized bindings and revision: a concurrent
             // project edit must be admitted by a fresh invocation.
             session.pin_project(pin, &record)?;
@@ -1041,20 +1041,8 @@ impl InitEngine {
                     }
                 };
                 let run_opts = AgentRunOptions {
-                    yolo: None,
-                    auto: None,
-                    plan: None,
-                    allowed_tools: vec![],
-                    disallowed_tools: vec![],
                     initial_prompt: Some(initial_prompt),
-                    allow_docker: false,
                     non_interactive: self.options.audit_non_interactive,
-                    model: None,
-                    env_passthrough: None,
-                    directory_overlays: vec![],
-                    include_all_skills: false,
-                    named_skills: vec![],
-                    image_tag_override: None,
                     workspace_plan,
                     ..Default::default()
                 };

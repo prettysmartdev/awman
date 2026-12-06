@@ -1819,15 +1819,13 @@ impl AgentEngine {
                 def.repo_skill_discovery.as_deref(),
                 Path::new(native),
             )?;
-            if !masks.is_empty() {
-                let temp_dir = session.env().temp_dir();
-                for source in masks {
-                    options.push(ContainerOption::ProjectSkillMask(
-                        crate::engine::container::options::ProjectSkillMask::prepare(
-                            view, &source, &temp_dir,
-                        )?,
-                    ));
-                }
+            let temp_dir = session.env().temp_dir();
+            for source in masks {
+                options.push(ContainerOption::ProjectSkillMask(
+                    crate::engine::container::options::ProjectSkillMask::prepare(
+                        view, &source, &temp_dir,
+                    )?,
+                ));
             }
         }
         let request = OverlayRequest {

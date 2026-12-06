@@ -543,10 +543,9 @@ impl ProjectSetupCommand {
                 // Nothing to audit with: the bootstrap builds are skipped too.
                 Err(error) => engine.abandon_audit(
                     &mut setup,
-                    AuditRunFailure::Launch(std::sync::Arc::new(match error {
-                        CommandError::Engine(error) => error,
-                        other => EngineError::Other(other.to_string()),
-                    })),
+                    AuditRunFailure::Launch(std::sync::Arc::new(
+                        crate::command::commands::workflow_admission::engine_refusal(error),
+                    )),
                 ),
             }
         }
@@ -603,11 +602,10 @@ pub fn build_project_images(
         Ok(()) => StepStatus::Done,
         Err(e) => StepStatus::Failed(e.to_string()),
     };
+    summary.agent_image_build = StepStatus::Skipped;
     if !matches!(summary.image_build, StepStatus::Done) {
-        summary.agent_image_build = StepStatus::Skipped;
         return;
     }
-    summary.agent_image_build = StepStatus::Skipped;
     let paths = setup_root.dockerfiles(None);
     // Only Dockerfiles of known, trusted agent definitions are built (M7).
     let (mut agents, skipped) =

@@ -854,9 +854,7 @@ impl ReadyEngine {
                 {
                     self.summary.audit = crate::engine::agent::audit::report_launch_failure(
                         frontend,
-                        &crate::engine::init::AuditRunFailure::launch(
-                            "the audit agent image could not be prepared",
-                        ),
+                        &AuditRunFailure::launch("the audit agent image could not be prepared"),
                     );
                     self.phase = ReadyPhase::RebuildingAfterAudit;
                     return Ok(self.phase.clone());
@@ -873,49 +871,43 @@ impl ReadyEngine {
                         });
                     }
                 }
-                {
-                    // --refresh is the explicit request to run the audit.
-                    use crate::engine::agent::AgentRunOptions;
-
-                    let (prompt, workspace_plan) = crate::engine::init::AuditScope::request(
-                        self.audit_scope.as_ref(),
-                        &dockerfile_path,
-                        self.session.setup_root().path(),
-                    )?;
-
-                    let run_opts = AgentRunOptions {
-                        yolo: None,
-                        auto: None,
-                        plan: None,
-                        allowed_tools: vec![],
-                        disallowed_tools: vec![],
-                        initial_prompt: Some(prompt),
-                        workspace_plan,
-                        allow_docker: self.options.allow_docker,
-                        non_interactive: self.options.non_interactive,
-                        model: None,
-                        env_passthrough: self.options.env_passthrough.clone(),
-                        directory_overlays: vec![],
-                        include_all_skills: false,
-                        named_skills: vec![],
-                        image_tag_override: None,
-                        ..Default::default()
-                    };
-                    self.summary.audit = match crate::engine::agent::audit::run(
-                        self.options.audit_launcher.as_ref(),
-                        &self.runtime,
-                        &self.session,
-                        &self.options.agent,
-                        &run_opts,
-                        &self.options.audit_cancel,
-                        frontend,
-                    )
-                    .await
-                    {
-                        Ok(()) => StepStatus::Done,
-                        Err(failure) => failure.status(),
-                    };
-                }
+                // --refresh is the explicit request to run the audit. A
+                // launch failure (an unscoped Dockerfile included) is
+                // reported as init reports it.
+                let result = match crate::engine::init::AuditScope::request(
+                    self.audit_scope.as_ref(),
+                    &dockerfile_path,
+                    self.session.setup_root().path(),
+                ) {
+                    Err(error) => Err(AuditRunFailure::Launch(Arc::new(error))),
+                    Ok((prompt, workspace_plan)) => {
+                        let run_opts = crate::engine::agent::AgentRunOptions {
+                            initial_prompt: Some(prompt),
+                            workspace_plan,
+                            allow_docker: self.options.allow_docker,
+                            non_interactive: self.options.non_interactive,
+                            env_passthrough: self.options.env_passthrough.clone(),
+                            ..Default::default()
+                        };
+                        crate::engine::agent::audit::run(
+                            self.options.audit_launcher.as_ref(),
+                            &self.runtime,
+                            &self.session,
+                            &self.options.agent,
+                            &run_opts,
+                            &self.options.audit_cancel,
+                            frontend,
+                        )
+                        .await
+                    }
+                };
+                self.summary.audit = match result {
+                    Ok(()) => StepStatus::Done,
+                    Err(failure @ AuditRunFailure::Launch(_)) => {
+                        crate::engine::agent::audit::report_launch_failure(frontend, &failure)
+                    }
+                    Err(failure) => failure.status(),
+                };
                 ReadyPhase::RebuildingAfterAudit
             }
             ReadyPhase::RebuildingAfterAudit => {
