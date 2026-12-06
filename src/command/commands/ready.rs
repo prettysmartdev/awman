@@ -36,6 +36,24 @@ pub struct ReadyCommandFlags {
     pub agent: Option<String>,
 }
 
+impl ReadyCommandFlags {
+    /// Refuse flags that contradict each other, as invalid usage (exit 2):
+    /// `--refresh` runs an agent audit, and preparation-only runs no agent.
+    /// The catalogue declares the conflict; this keeps every route that
+    /// builds the command directly honest too.
+    fn check_conflicts(&self) -> Result<(), CommandError> {
+        if self.prepare_only && self.refresh {
+            return Err(CommandError::InvalidFlagValue {
+                command: vec!["ready".into()],
+                flag: "prepare-only".into(),
+                reason: "--prepare-only runs no agent audit and cannot be combined with --refresh"
+                    .into(),
+            });
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct ReadyOutcome {
     pub runtime: String,
@@ -333,17 +351,7 @@ impl ReadyCommand {
             prepare_only: ctx.flags.bool("prepare-only"),
             agent: ctx.flags.string("agent"),
         };
-        // `--refresh` runs an agent audit; preparation-only runs no agent.
-        // The catalogue declares the conflict; this keeps every route that
-        // builds the command directly honest too.
-        if flags.prepare_only && flags.refresh {
-            return Err(CommandError::InvalidFlagValue {
-                command: vec!["ready".into()],
-                flag: "prepare-only".into(),
-                reason: "--prepare-only runs no agent audit and cannot be combined with --refresh"
-                    .into(),
-            });
-        }
+        flags.check_conflicts()?;
         if flags.refresh && Self::headless_for(ctx.caller.frontend()).is_some() {
             return Err(CommandError::InvalidFlagValue {
                 command: vec!["ready".into()],
@@ -388,6 +396,9 @@ impl Command for ReadyCommand {
         self,
         mut frontend: Self::Frontend,
     ) -> Result<Self::Outcome, CommandError> {
+        // A hand-built command (an API or test route) is refused here as the
+        // catalogue refuses the flags, before any work.
+        self.flags.check_conflicts()?;
         frontend.write_message(UserMessage {
             level: MessageLevel::Info,
             text: "ready: checking environment…".into(),

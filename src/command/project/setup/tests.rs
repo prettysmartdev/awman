@@ -944,15 +944,27 @@ async fn choosing_an_existing_recipe_updates_the_plan_before_leasing_and_buildin
         record.settings.runtime.unwrap().dockerfile.as_deref(),
         Some("custom.dev")
     );
-    assert!(w
-        .runtime
-        .builds
-        .lock()
-        .unwrap()
+    // Every base build ran from a staged copy of exactly the chosen recipe:
+    // its inputs label is the hash of custom.dev's bytes.
+    let chosen = crate::engine::image_prep::project_inputs_from_disk(
+        &w.record.dir,
+        &w.record.dir.join("custom.dev"),
+    )
+    .unwrap()
+    .unwrap();
+    let builds = w.runtime.builds.lock().unwrap();
+    let base: Vec<_> = builds
         .iter()
-        .filter(|r| r.reference
-            == crate::data::image_tags::setup_project_image_tag(&w.session.setup_root()))
-        .all(|r| r.dockerfile == w.record.dir.join("custom.dev")));
+        .filter(|r| {
+            r.reference == crate::data::image_tags::setup_project_image_tag(&w.session.setup_root())
+        })
+        .collect();
+    assert!(!base.is_empty());
+    assert!(base.iter().all(|r| {
+        r.staged_recipe.as_deref() == Some(r.dockerfile.as_path())
+            && r.labels.get(crate::data::image_inputs::INPUTS_LABEL)
+                == Some(&chosen.as_str().to_string())
+    }));
 }
 
 #[tokio::test(flavor = "multi_thread")]

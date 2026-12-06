@@ -4,7 +4,6 @@
 //! The refresh is bounded and advisory: a stale host credential never makes
 //! an otherwise runnable launch fail.
 
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -92,26 +91,8 @@ fn near_expiry(engines: &Engines, session: &Session, agent: &AgentName) -> bool 
 }
 
 /// Roots the host-agent credential ping must never resolve an executable
-/// in: the session's working directory, Git root and definition root, and in
-/// a named project every pinned binding root and every checkout and Git
-/// directory the plan mounts (security review M2).
-pub(crate) fn ping_excluded_roots(
-    session: &Session,
-    plan: Option<&ResolvedProjectWorkspace>,
-) -> Vec<PathBuf> {
-    let mut roots = vec![
-        session.working_dir().to_path_buf(),
-        session.git_root().to_path_buf(),
-        session.definition_root().to_path_buf(),
-    ];
-    if let Some(pin) = session.project() {
-        roots.extend(pin.host_roots());
-    }
-    if let Some(plan) = plan {
-        roots.extend(plan.host_roots());
-    }
-    roots
-}
+/// in: the one set `ready` uses too.
+pub(crate) use crate::engine::ready::host_agent::ping_excluded_roots;
 
 pub(crate) fn refresh_warning(outcome: &RefreshOutcome) -> Option<String> {
     match outcome {

@@ -81,6 +81,30 @@ pub const GREETINGS: [&str; 50] = [
     "Glad you're here",
 ];
 
+/// Roots the host-agent ping must never resolve an executable in: the
+/// session's working directory, Git root and definition root, in a named
+/// project every pinned binding root and the setup folder, and every
+/// checkout and Git directory a launch's workspace `plan` mounts (security
+/// review M2). `ready` and every launch's credential monitor use this one
+/// set.
+pub(crate) fn ping_excluded_roots(
+    session: &crate::data::session::Session,
+    plan: Option<&crate::data::project::ResolvedProjectWorkspace>,
+) -> Vec<std::path::PathBuf> {
+    let mut roots = vec![
+        session.working_dir().to_path_buf(),
+        session.git_root().to_path_buf(),
+        session.definition_root().to_path_buf(),
+    ];
+    if let Some(pin) = session.project() {
+        roots.extend(pin.host_roots());
+    }
+    if let Some(plan) = plan {
+        roots.extend(plan.host_roots());
+    }
+    roots
+}
+
 pub fn select_random_greeting() -> &'static str {
     let secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

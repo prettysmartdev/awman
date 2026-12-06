@@ -95,14 +95,10 @@ impl AgentImagePreparer {
                 }
             });
         }
-        // Import mode keeps the runtime's concrete reason (e.g. /dev/kvm
-        // permission, test isolation) instead of a bare "not available".
-        if let Err(error) = self.runtime.availability() {
-            return Err(EngineError::Other(format!(
-                "{} is not available: {error}",
-                self.runtime.display_name()
-            )));
-        }
+        // Import mode keeps the runtime's typed, concrete reason (e.g.
+        // /dev/kvm permission, test isolation), asked on the blocking pool.
+        let runtime = self.runtime.clone();
+        self.blocking(move || runtime.availability()).await??;
 
         // A fixed default source cannot represent another agent. Decide
         // before opening a progress row, just as ready's old skip path did.

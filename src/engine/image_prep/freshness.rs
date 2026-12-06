@@ -51,71 +51,6 @@ pub struct PreparedSourceImage {
 }
 
 impl AgentImagePreparer {
-    /// Runtime builds share the session/lease lock and pin an agent's parent
-    /// while that parent's tag is locked. The worker owns locks and temporary
-    /// recipes until the actual CLI exits, even if its awaiting task is dropped.
-    pub(crate) async fn build_runtime_coordinated(
-        &self,
-        request: crate::engine::container::BuildRequest,
-        sink: &mut (impl ImagePreparationSink + ?Sized),
-    ) -> Result<(), EngineError> {
-        let store = crate::engine::agent::image_freshness::runtime_build_store(
-            self.runtime.as_ref(),
-            &self.definition_env,
-        );
-        let locks = self.build_locks.clone();
-        let runtime = self.runtime.clone();
-        let env = self.definition_env.clone();
-        let parent = request.base_image_tag();
-        let reference = crate::engine::image_prep::AgentImagePreparer::normalize_build_reference(
-            &request.reference,
-        );
-        let parent_ref =
-            crate::engine::image_prep::AgentImagePreparer::normalize_build_reference(&parent);
-        let cancel = self.cancel.clone();
-        let recipes = self.recipe_root.clone();
-        crate::engine::image_prep::bridge::stream(
-            cancel.clone(),
-            move |tx| {
-                let check = || {
-                    cancel
-                        .check()
-                        .map_err(|e| crate::data::error::DataError::Other(e.to_string()))
-                };
-                let _parent_lease = locks.lock(&store, &parent_ref, check)?;
-                let _agent_lease = if reference != parent_ref {
-                    Some(locks.lock(&store, &reference, check)?)
-                } else {
-                    None
-                };
-                let mut request =
-                    crate::engine::image_prep::freshness::label_build(&request, &env, |tag| {
-                        Ok(runtime.inspect_image(tag)?.map(|image| image.id))
-                    })?;
-                let mut recipe = None;
-                if reference != parent_ref && runtime.inspect_image(&parent)?.is_some() {
-                    // The parent lease above keeps this tag fixed during the build.
-                    let pinned = crate::engine::agent::image_freshness::PinnedRecipe::stage(
-                        &recipes,
-                        &request.context,
-                        &request.dockerfile,
-                        &request.read_recipe()?,
-                        &parent,
-                    )?;
-                    request.use_staged_recipe(pinned.path());
-                    recipe = Some(pinned);
-                }
-                let result = runtime.build_image(&request, &mut |line| {
-                    let _ = tx.blocking_send(line.to_string());
-                });
-                drop(recipe);
-                result
-            },
-            |line: String| sink.build_output(&line),
-        )
-        .await
-    }
-
     pub fn for_runtime(
         runtime: Arc<dyn AgentRuntimeEngine>,
         data_home: PathBuf,
@@ -155,7 +90,10 @@ impl AgentImagePreparer {
         let check_tag = tag.clone();
         let check_runtime = runtime.clone();
         let expected_repo = build.repo.as_str().to_string();
-        let fresh = self
+        // A runtime that cannot report image metadata (it says so with a
+        // typed refusal) has no labels to reuse or verify: it builds, and
+        // the build's own success is the result.
+        let fresh = match self
             .blocking(move || {
                 check_runtime.inspect_image(&check_tag).map(|image| {
                     let same_repo = image
@@ -167,8 +105,13 @@ impl AgentImagePreparer {
                     }
                 })
             })
-            .await??;
-        if !build.force && matches!(fresh, ImageFreshness::Fresh(_)) {
+            .await?
+        {
+            Ok(fresh) => Some(fresh),
+            Err(error) if metadata_unsupported(&error) => None,
+            Err(error) => return Err(error),
+        };
+        if !build.force && matches!(fresh, Some(ImageFreshness::Fresh(_))) {
             return Ok(ImageBuildOutcome::Reused);
         }
         let mut request = build.request.with_inputs(&build.inputs, &build.repo);
@@ -193,6 +136,9 @@ impl AgentImagePreparer {
             result.as_ref().err().map(ToString::to_string).as_deref(),
         );
         let _lease = result?;
+        if fresh.is_none() {
+            return Ok(ImageBuildOutcome::Built);
+        }
         let runtime = self.runtime.clone();
         let expected = build.inputs;
         self.blocking(move || {
@@ -355,6 +301,15 @@ impl AgentImagePreparer {
     pub(super) fn repo_labels(&self) -> std::collections::BTreeMap<String, String> {
         [(REPO_LABEL.into(), self.repo_key().as_str().into())].into()
     }
+}
+
+/// Whether `error` is a runtime's typed refusal to report image metadata
+/// (a runtime, or test double, without an image metadata query).
+pub(crate) fn metadata_unsupported(error: &EngineError) -> bool {
+    matches!(
+        error,
+        EngineError::UnsupportedOnRuntime { .. } | EngineError::NotImplemented(_)
+    )
 }
 
 /// Resolve the store used by the runtime CLI, including Docker's persistent

@@ -196,6 +196,7 @@ pub struct AgentImagePreparer {
     build_locks: ImageBuildLockStore,
     pending_builds: PendingBuiltImageStore,
     recipe_root: PathBuf,
+    data_home: PathBuf,
     prepared_bases: HashMap<(BuildStoreKey, String), Result<(), String>>,
     base_results: Vec<ReadyBaseImageResult>,
     prevalidation_failures: HashMap<String, String>,
@@ -220,14 +221,14 @@ impl AgentImagePreparer {
     /// On-demand preparation shared by launches and workflow prerequisites.
     /// An enabled local builder checks installed images' source inputs too.
     /// Disabled/unusable builders retain the caller's check/import policy.
-    pub fn missing_image_policy(
+    pub async fn missing_image_policy(
         &mut self,
         tag: &str,
         agent: &str,
         fallback: BuildPolicy,
     ) -> Result<BuildPolicy, EngineError> {
         if self.builder_enabled
-            && (!self.runtime.image_exists(tag)?
+            && (!self.installed(tag).await?
                 || matches!(self.plan(tag, agent).selection, BuilderSelection::Local(_)))
             && matches!(
                 self.missing_image_plan(tag, agent),
@@ -274,6 +275,7 @@ impl AgentImagePreparer {
             build_locks: ImageBuildLockStore::under_data_home(&data_home),
             pending_builds: PendingBuiltImageStore::under_data_home(&data_home),
             recipe_root: data_home.join("image-recipes"),
+            data_home,
             prepared_bases: HashMap::new(),
             base_results: Vec::new(),
             prevalidation_failures: HashMap::new(),
@@ -334,13 +336,33 @@ impl AgentImagePreparer {
         &self.context.project_dockerfile
     }
     /// Whether `tag` is in the runtime's image store, asked on the blocking
-    /// pool. A failed lookup counts as absent.
-    pub(crate) async fn installed(&self, tag: &str) -> bool {
+    /// pool. A failed lookup fails closed with
+    /// [`EngineError::ImageUnverifiable`], the same rule a run's image
+    /// decision uses: treating it as absent would start a build (or report
+    /// a missing image) the runtime never confirmed, and treating it as
+    /// present would reuse an image nobody checked.
+    pub(crate) async fn installed(&self, tag: &str) -> Result<bool, EngineError> {
         let runtime = self.runtime.clone();
-        let tag = tag.to_string();
-        self.blocking(move || runtime.image_exists(&tag).unwrap_or(false))
-            .await
-            .unwrap_or(false)
+        let lookup = tag.to_string();
+        self.blocking(move || runtime.image_exists(&lookup))
+            .await?
+            .map_err(|source| EngineError::ImageUnverifiable {
+                tag: tag.to_string(),
+                source: Box::new(source),
+            })
+    }
+    /// This preparer's image family as session image inputs: its root,
+    /// project Dockerfile, environment, data home and setup root.
+    pub(crate) fn session_inputs(
+        &self,
+    ) -> crate::engine::agent::image_freshness::SessionImageInputs {
+        crate::engine::agent::image_freshness::SessionImageInputs {
+            git_root: self.context.git_root.clone(),
+            project_dockerfile: self.context.project_dockerfile.clone(),
+            env: self.definition_env.clone(),
+            data_home: self.data_home.clone(),
+            setup_root: self.setup_root.clone(),
+        }
     }
     fn builder(&mut self) -> Arc<dyn LocalImageBuilder> {
         self.local_builder
@@ -535,6 +557,8 @@ impl AgentImagePreparer {
     }
 }
 
+mod on_demand;
+pub(crate) use on_demand::stage_error;
 mod prepare;
 
 /// The setup root a session's images are built from and named after.

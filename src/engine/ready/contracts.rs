@@ -742,10 +742,12 @@ async fn prepare_only_never_reaches_the_template_audit() {
     assert_no_agent_ran(&pinger, &frontend);
 }
 
+/// `ready` refuses `--prepare-only --refresh` as invalid usage (Layer 2);
+/// an engine handed both anyway still never pings or audits.
 #[tokio::test]
-async fn prepare_only_rejects_an_audit_request() {
+async fn prepare_only_never_audits_even_with_an_audit_request() {
     let sandbox = TestSandbox::for_test(TestCase::component(
-        "engine::ready::prepare_only_rejects_an_audit_request",
+        "engine::ready::prepare_only_never_audits_even_with_an_audit_request",
     ));
     let pinger = Arc::new(Pinger::default());
     let mut engine = images_only(&sandbox, "claude", pinger.clone());
@@ -755,12 +757,17 @@ async fn prepare_only_rejects_an_audit_request() {
         allow_docker: false,
         non_interactive: true,
     });
+    engine.phase = ReadyPhase::CheckingNonDefaultAgents;
     let mut frontend = Frontend::default();
-    let error = engine.step(&mut frontend).await.unwrap_err().to_string();
-    assert!(
-        error.contains("--prepare-only") && error.contains("--refresh"),
-        "{error}"
+    assert_eq!(
+        engine.step(&mut frontend).await.unwrap(),
+        ReadyPhase::RebuildingAfterAudit
     );
+    assert_eq!(
+        engine.step(&mut frontend).await.unwrap(),
+        ReadyPhase::Complete
+    );
+    assert_eq!(engine.summary().audit, StepStatus::Skipped);
     assert_no_agent_ran(&pinger, &frontend);
 }
 
@@ -1072,4 +1079,171 @@ async fn ready_build_reports_an_untrusted_other_agent_once() {
         "the base and the selected agent: {:?}",
         runtime.built()
     );
+}
+
+/// A building-runtime `ReadyEngine` over `runtime` for `sandbox`'s work
+/// directory with `policy` (and the `refresh` audit request, if any).
+fn building_engine(
+    sandbox: &TestSandbox,
+    runtime: Arc<crate::engine::agent::image_freshness::test_runtime::BuildRuntime>,
+    policy: crate::engine::image_prep::BuildPolicy,
+    refresh: Option<super::RefreshAudit>,
+) -> ReadyEngine {
+    let env = EnvSnapshot::from_full_env(
+        sandbox
+            .env()
+            .iter()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.to_string_lossy().into_owned(),
+                )
+            })
+            .collect(),
+    );
+    let session = Arc::new(
+        Session::open_at_directory_root(
+            sandbox.work(),
+            SessionOpenOptions {
+                env: Some(env),
+                ..Default::default()
+            },
+        )
+        .unwrap(),
+    );
+    let overlay = Arc::new(OverlayEngine::with_auth_resolver(
+        AuthPathResolver::at_home(sandbox.home()),
+    ));
+    ReadyEngine::new(
+        None,
+        sandbox.awman_home(),
+        session,
+        runtime.clone(),
+        Arc::new(AgentEngine::new(overlay, runtime)),
+        ReadyEngineOptions {
+            agent: AgentName::new("claude").unwrap(),
+            refresh,
+            image_policy: policy,
+            preparation: crate::data::preparation::PreparationPolicy::Full,
+            cancel: Default::default(),
+        },
+    )
+}
+
+/// Round-4 F3: API session setup is one setup-image pass. Stale installed
+/// images are rebuilt by the pass itself (its own progress rows, no
+/// separate refresh before it), each recipe read once and built from a
+/// private staged copy of exactly the bytes its inputs label hashes.
+#[tokio::test]
+async fn session_setup_is_one_pass_that_builds_exactly_the_hashed_recipe_bytes() {
+    use crate::engine::agent::image_freshness::test_runtime::BuildRuntime;
+    let sandbox = TestSandbox::for_test(TestCase::component(
+        "engine::ready::session_setup_is_one_pass_that_builds_exactly_the_hashed_recipe_bytes",
+    ));
+    let recipe = "FROM scratch\nRUN echo v2\n";
+    std::fs::write(sandbox.work().join("Dockerfile.dev"), recipe).unwrap();
+    dockerfiles(&sandbox, &["claude"]);
+    let runtime = Arc::new(BuildRuntime::default());
+    let base = crate::data::image_tags::project_image_tag(&sandbox.work());
+    let agent = crate::data::image_tags::agent_image_tag(&sandbox.work(), "claude");
+    runtime.install(&base, Some("stale-base"));
+    runtime.install(&agent, Some("stale-agent"));
+    let mut engine = building_engine(
+        &sandbox,
+        runtime.clone(),
+        crate::engine::image_prep::BuildPolicy::SessionSetup,
+        None,
+    );
+    engine.phase = ReadyPhase::BuildingBaseImage;
+    let mut frontend = Frontend::default();
+    assert_eq!(
+        engine.step(&mut frontend).await.unwrap(),
+        ReadyPhase::BuildingAgentImage
+    );
+    // One pass: each stale image rebuilt once, on the pass's own rows.
+    assert_eq!(runtime.built(), vec![base.clone(), agent.clone()]);
+    for step in [ReadyStep::BuildBaseImage, ReadyStep::BuildAgentImage] {
+        let step: SetupStep = step.into();
+        assert!(
+            frontend
+                .steps
+                .iter()
+                .any(|(s, status)| *s == step && *status == StepStatus::Done),
+            "{step}: {:?}",
+            frontend.steps
+        );
+    }
+    assert_eq!(engine.summary().base_image, StepStatus::Done);
+    assert_eq!(engine.summary().agent_image, StepStatus::Done);
+    // The base built exactly the bytes its label hashes, from a private
+    // copy rather than the live recipe.
+    let built = runtime.recipes.lock().unwrap().clone();
+    let paths = runtime.recipe_paths.lock().unwrap().clone();
+    assert_eq!(built[0], recipe);
+    let hashed = crate::data::image_inputs::project_inputs_at(
+        Some(built[0].as_bytes()),
+        &crate::data::image_inputs::DirBuildContext::new(sandbox.work()),
+        "Dockerfile.dev",
+    )
+    .hash;
+    assert_eq!(runtime.label(&base).as_deref(), Some(hashed.as_str()));
+    assert_ne!(paths[0], sandbox.work().join("Dockerfile.dev"));
+    assert!(paths[0].starts_with(sandbox.awman_home()), "{:?}", paths[0]);
+    // The agent built a staged copy of its recipe bytes.
+    assert_eq!(built[1], "FROM scratch\n");
+    assert_ne!(paths[1], sandbox.work().join(".awman/Dockerfile.claude"));
+    // A second setup finds both current and builds nothing.
+    engine.phase = ReadyPhase::BuildingBaseImage;
+    engine.step(&mut frontend).await.unwrap();
+    assert_eq!(runtime.built().len(), 2);
+}
+
+/// Round-4 F4: `ready --refresh` reports the audit image's typed failure
+/// (here the base image's build failure), never a generic stand-in.
+#[tokio::test]
+async fn refresh_audit_reports_the_typed_image_failure() {
+    use crate::engine::agent::image_freshness::test_runtime::BuildRuntime;
+    let sandbox = TestSandbox::for_test(TestCase::component(
+        "engine::ready::refresh_audit_reports_the_typed_image_failure",
+    ));
+    std::fs::write(
+        sandbox.work().join("Dockerfile.dev"),
+        "FROM scratch\nRUN false\n",
+    )
+    .unwrap();
+    dockerfiles(&sandbox, &["claude"]);
+    let runtime = Arc::new(BuildRuntime::default());
+    let base = crate::data::image_tags::project_image_tag(&sandbox.work());
+    runtime.fail(&base, true);
+    let mut engine = building_engine(
+        &sandbox,
+        runtime,
+        ready_policy(false),
+        Some(super::RefreshAudit {
+            launcher: Arc::new(NoAudits),
+            scope: None,
+            allow_docker: false,
+            non_interactive: true,
+        }),
+    );
+    engine.phase = ReadyPhase::BuildingBaseImage;
+    let mut frontend = Frontend::default();
+    engine.step(&mut frontend).await.unwrap();
+    assert!(matches!(
+        engine.image_error.as_deref(),
+        Some(EngineError::BaseImageBuildFailed { tag, .. }) if *tag == base
+    ));
+    engine.phase = ReadyPhase::RunningAudit;
+    assert_eq!(
+        engine.step(&mut frontend).await.unwrap(),
+        ReadyPhase::RebuildingAfterAudit
+    );
+    let StepStatus::Failed(audit) = engine.summary().audit else {
+        panic!("{:?}", engine.summary().audit)
+    };
+    assert!(
+        audit.contains(&base) && audit.contains("RUN false"),
+        "{audit}"
+    );
+    assert!(!audit.contains("could not be prepared"), "{audit}");
 }

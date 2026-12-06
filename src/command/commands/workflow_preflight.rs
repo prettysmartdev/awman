@@ -628,51 +628,43 @@ pub(crate) async fn prepare_workflow_images_at(
     )
 }
 
-/// Ensure a Dockerfile-backed agent image is available for a container runtime,
-/// building it from `.awman/Dockerfile.<agent>` when missing (WI-0092 §9b).
-/// A missing Dockerfile is a hard error; a build failure is a hard error and
-/// is never routed through the repair loop.
+/// Make `agent`'s image ready for a workflow step through the one engine
+/// entry ([`crate::engine::agent::AgentEngine::ensure_agent_image`]): a
+/// missing image is built (or imported), an installed one kept, since the
+/// caller refreshed the pool's stale images once
+/// ([`refresh_stale_workflow_images`]). A missing Dockerfile or a failed
+/// build is a hard error and is never routed through the repair loop.
 pub(crate) async fn ensure_agent_image(
     engines: &Engines,
-    git_root: &std::path::Path,
-    paths: &crate::data::RepoDockerfilePaths,
     agent: &str,
     session: &crate::data::session::Session,
     sink: &mut dyn UserMessageSink,
 ) -> Result<(), CommandError> {
-    ensure_agent_image_with_build_output(engines, git_root, paths, agent, session, sink, None).await
+    ensure_agent_image_with_build_output(engines, agent, session, sink, None).await
 }
 
-/// Import the image a workflow or squad step needs. If Apple Containers has
-/// lost image content and the matching builtin builder is enabled, rebuild
-/// once and retry before starting the step.
-async fn import_agent_image_for_step(
-    runtime: std::sync::Arc<dyn crate::engine::agent_runtime::AgentRuntimeEngine>,
-    git_root: &std::path::Path,
+/// [`ensure_agent_image`] with the raw build output optionally redirected to a
+/// [`BuildOutputTarget`] instead of streaming through `sink`. Lifecycle
+/// messages still go to `sink` either way.
+pub(crate) async fn ensure_agent_image_with_build_output(
+    engines: &Engines,
     agent: &str,
     session: &crate::data::session::Session,
-    definition: crate::engine::agent::ResolvedAgent,
     sink: &mut dyn UserMessageSink,
     build_output: Option<&mut dyn BuildOutputTarget>,
 ) -> Result<(), CommandError> {
-    // The context's default agent is the session's configured one, not the
-    // agent being prepared: a non-default agent must not reuse a
-    // single-image default source, exactly as `ready` refuses it.
-    let context = crate::engine::image_prep::ImageBuildContext::for_repo(
-        git_root,
-        &session.effective_config(),
-        session.configured_agent().as_str(),
-    );
-    import_agent_image_in(
-        runtime,
-        context,
-        agent,
-        session,
-        definition,
-        sink,
-        build_output,
-    )
-    .await
+    let name = crate::data::session::AgentName::new(agent).map_err(EngineError::Data)?;
+    let mut sink = StepImageSink { sink, build_output };
+    engines
+        .agent_engine
+        .ensure_agent_image(
+            session,
+            &name,
+            crate::engine::agent::ImageReadiness::WorkflowStep,
+            &mut sink,
+        )
+        .await
+        .map_err(CommandError::from)
 }
 
 /// Prepare one agent image on an importing runtime for a squad directory task:
@@ -688,8 +680,12 @@ pub(crate) async fn import_task_agent_image(
     sink: &mut dyn UserMessageSink,
     build_output: Option<&mut dyn BuildOutputTarget>,
 ) -> Result<Vec<crate::data::execution_event::ImageStaleWarning>, CommandError> {
+    use crate::engine::image_prep::{AgentImagePreparer, BuildPolicy};
     let name = crate::data::session::AgentName::new(agent).map_err(EngineError::Data)?;
     let definition = engines.agent_engine.resolve_definition(session, &name)?;
+    // The context's default agent is the session's configured one, not the
+    // agent being prepared: a non-default agent must not reuse a
+    // single-image default source, exactly as `ready` refuses it.
     let context = crate::engine::image_prep::ImageBuildContext {
         git_root: root.to_path_buf(),
         project_dockerfile: project_dockerfile.to_path_buf(),
@@ -699,16 +695,29 @@ pub(crate) async fn import_task_agent_image(
         sink,
         warnings: Vec::new(),
     };
-    import_agent_image_in(
+    let mut preparer = AgentImagePreparer::new(
+        session.effective_config().builtin_settings()?,
         engines.runtime.clone(),
+        crate::data::fs::data_paths::data_home(session.effective_config().env())?.into(),
         context,
-        agent,
-        session,
-        definition,
-        &mut collecting,
-        build_output,
     )
-    .await?;
+    .with_definition_env(session.env().clone())
+    .with_definition(definition);
+    let tag = if session.project().is_some() {
+        // The pinned setup root names the family the launch will ask for; a
+        // project-owned folder never takes a repository-style identity.
+        preparer = preparer.with_setup_root(session.setup_root());
+        session.agent_image_tag(agent)
+    } else {
+        crate::data::image_tags::agent_image_tag(root, agent)
+    };
+    let mut step_sink = StepImageSink {
+        sink: &mut collecting,
+        build_output,
+    };
+    preparer
+        .prepare_for_run(&tag, agent, BuildPolicy::ImportOnly, &mut step_sink)
+        .await?;
     Ok(collecting.warnings)
 }
 
@@ -728,232 +737,6 @@ impl UserMessageSink for CollectStale<'_> {
         self.warnings.push(warning.clone());
         self.sink.report_image_stale(warning);
     }
-}
-
-async fn import_agent_image_in(
-    runtime: std::sync::Arc<dyn crate::engine::agent_runtime::AgentRuntimeEngine>,
-    context: crate::engine::image_prep::ImageBuildContext,
-    agent: &str,
-    session: &crate::data::session::Session,
-    definition: crate::engine::agent::ResolvedAgent,
-    sink: &mut dyn UserMessageSink,
-    build_output: Option<&mut dyn BuildOutputTarget>,
-) -> Result<(), CommandError> {
-    use crate::engine::image_prep::AgentImagePreparer;
-    let git_root = context.git_root.clone();
-    let git_root = git_root.as_path();
-    let mut preparer = AgentImagePreparer::new(
-        session.effective_config().builtin_settings()?,
-        runtime,
-        crate::data::fs::data_paths::data_home(session.effective_config().env())?.into(),
-        context,
-    )
-    .with_definition_env(session.env().clone())
-    .with_definition(definition);
-    let tag = if session.project().is_some() {
-        // The pinned setup root names the family the launch will ask for; a
-        // project-owned folder never takes a repository-style identity.
-        preparer = preparer.with_setup_root(session.setup_root());
-        session.agent_image_tag(agent)
-    } else {
-        crate::data::image_tags::agent_image_tag(git_root, agent)
-    };
-    prepare_importing_step_with_recovery(preparer, &tag, agent, sink, build_output).await
-}
-
-async fn prepare_importing_step_with_recovery(
-    mut preparer: crate::engine::image_prep::AgentImagePreparer,
-    tag: &str,
-    agent: &str,
-    sink: &mut dyn UserMessageSink,
-    build_output: Option<&mut dyn BuildOutputTarget>,
-) -> Result<(), CommandError> {
-    use crate::engine::image_prep::{AgentImageRequest, BuildPolicy};
-    let policy = preparer.missing_image_policy(tag, agent, BuildPolicy::ImportOnly)?;
-    let mut sink = StepImageSink { sink, build_output };
-    let result = preparer
-        .prepare(&AgentImageRequest { tag, agent, policy }, &mut sink)
-        .await?;
-    if let crate::data::step_status::StepStatus::Failed(error) = &result.build {
-        return Err(CommandError::Other(format!(
-            "failed to build image for agent '{agent}': {error}"
-        )));
-    }
-    if result.import_failure
-        == Some(crate::data::ready_image::ReadyImageImportFailure::AppleContentMissing)
-        && preparer.missing_image_plan(tag, agent)
-            == crate::data::ready_image::ReadyImagePlan::BuildAndImport
-    {
-        sink.write_message(UserMessage {
-            level: MessageLevel::Warning,
-            text: format!(
-                "Apple Containers is missing content for agent '{agent}'; rebuilding its image before starting the step"
-            ),
-        });
-        let repaired = preparer
-            .prepare(
-                &AgentImageRequest {
-                    tag,
-                    agent,
-                    policy: BuildPolicy::Ready {
-                        build: true,
-                        no_cache: true,
-                        refresh: false,
-                    },
-                },
-                &mut sink,
-            )
-            .await?;
-        if let crate::data::step_status::StepStatus::Failed(error) = repaired.build {
-            return Err(CommandError::Other(format!(
-                "failed to rebuild image for agent '{agent}': {error}"
-            )));
-        }
-        if let crate::data::step_status::StepStatus::Failed(error) = repaired.import {
-            return Err(CommandError::Other(format!(
-                "failed to import rebuilt image for agent '{agent}': {error}"
-            )));
-        }
-        return Ok(());
-    }
-    match result.import {
-        crate::data::step_status::StepStatus::Failed(error) => {
-            Err(CommandError::Other(if result.source_kind.is_some() {
-                format!("failed to import image for agent '{agent}': {error}")
-            } else {
-                error
-            }))
-        }
-        // A step needs this agent's image. `ready` may skip a non-default
-        // agent whose default source names a single image (it is optional
-        // there); a workflow step running that agent cannot.
-        crate::data::step_status::StepStatus::Warn(reason) => Err(CommandError::Other(format!(
-            "cannot import image for agent '{agent}': {reason}"
-        ))),
-        _ => Ok(()),
-    }
-}
-
-/// [`ensure_agent_image`] with the raw build output optionally redirected to a
-/// [`BuildOutputTarget`] instead of streaming through `sink`. Lifecycle
-/// messages still go to `sink` either way.
-pub(crate) async fn ensure_agent_image_with_build_output(
-    engines: &Engines,
-    git_root: &std::path::Path,
-    paths: &crate::data::RepoDockerfilePaths,
-    agent: &str,
-    session: &crate::data::session::Session,
-    sink: &mut dyn UserMessageSink,
-    mut build_output: Option<&mut dyn BuildOutputTarget>,
-) -> Result<(), CommandError> {
-    if let Some(images) = session.lease_images() {
-        return if images.agents.contains_key(agent) {
-            Ok(())
-        } else {
-            Err(CommandError::Other(format!("agent '{agent}' was not provisioned for this lease; include it in the workflow agent pool")))
-        };
-    }
-    let name = crate::data::session::AgentName::new(agent).map_err(EngineError::Data)?;
-    let definition = engines.agent_engine.resolve_definition(session, &name)?;
-    if engines.runtime.capabilities().image_acquisition
-        == crate::engine::agent_runtime::ImageAcquisition::Import
-    {
-        let runtime = engines.runtime.clone();
-        return import_agent_image_for_step(
-            runtime,
-            git_root,
-            agent,
-            session,
-            definition,
-            sink,
-            build_output,
-        )
-        .await;
-    }
-    let runtime = engines
-        .require_container_runtime()
-        .map_err(CommandError::from)?;
-    let dockerfile = paths.agent_dockerfile(agent);
-    let named = session.project().is_some();
-    let project_tag = if named {
-        session.project_image_tag()
-    } else {
-        crate::data::image_tags::project_image_tag(git_root)
-    };
-    let sync =
-        crate::engine::agent::provision_agent_dockerfile(&definition, paths, &project_tag).await?;
-    for warning in &sync.warnings {
-        sink.write_message(UserMessage {
-            level: MessageLevel::Warning,
-            text: warning.clone(),
-        });
-    }
-    if !dockerfile.exists() {
-        return Err(CommandError::Other(format!(
-            "agent '{agent}' has no Dockerfile (expected {})",
-            dockerfile.display()
-        )));
-    }
-    let tag = if named {
-        session.agent_image_tag(agent)
-    } else {
-        crate::data::image_tags::agent_image_tag(git_root, agent)
-    };
-    if runtime.image_exists(&tag) {
-        if sync.definition_changed() && definition.is_custom() {
-            sink.write_message(UserMessage { level: MessageLevel::Warning, text: format!("agent definition '{agent}' changed since its image was built; run 'awman ready --agent {agent} --build'") });
-        }
-        return Ok(());
-    }
-    sink.write_message(UserMessage {
-        level: MessageLevel::Info,
-        text: format!("Building image for agent '{agent}' ({tag})…"),
-    });
-    if let Some(target) = build_output.as_mut() {
-        target.begin(&tag);
-    }
-    let request = if named {
-        // Project-owned setup builds with exactly the project folder as context.
-        crate::engine::container::BuildRequest::for_setup_root(
-            &tag,
-            &dockerfile,
-            &session.setup_root(),
-            false,
-        )?
-    } else {
-        crate::engine::container::BuildRequest::runtime(&tag, &dockerfile, git_root, false)
-    };
-    let build_result = runtime
-        .build_image(&request, &mut |line: &str| match build_output.as_mut() {
-            Some(target) => target.line(line),
-            None => sink.write_message(UserMessage {
-                level: MessageLevel::Info,
-                text: line.to_string(),
-            }),
-        })
-        .map_err(|e| {
-            let reason = crate::engine::agent::custom_build_failure(&definition, e);
-            CommandError::Other(format!(
-                "failed to build image for agent '{agent}' from {}: {reason}",
-                dockerfile.display()
-            ))
-        });
-    if let Some(target) = build_output.as_mut() {
-        target.finish(
-            &tag,
-            build_result
-                .as_ref()
-                .err()
-                .map(|e| e.to_string())
-                .as_deref(),
-        );
-    }
-    build_result?;
-    sink.write_message(UserMessage {
-        level: MessageLevel::Info,
-        text: format!("Built image for agent '{agent}'."),
-    });
-    Ok(())
 }
 
 #[cfg(test)]

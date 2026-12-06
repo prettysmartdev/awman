@@ -26,6 +26,21 @@ pub struct MergeFailedDetail {
     pub output: String,
 }
 
+/// The stage of an image preparation that [`EngineError::ImageStageFailed`]
+/// names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImageStage {
+    /// Building the image into its source store.
+    Build,
+    /// Acquiring the image from its source and installing it.
+    Import,
+    /// The image cannot be imported as configured (a single-image default
+    /// source asked for another agent's image, say).
+    Refused,
+    /// Preparation finished, but the runtime has no image under the tag.
+    Missing,
+}
+
 /// Retry classification assigned by an image source before diagnostics are formatted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ImageRetryClass {
@@ -347,6 +362,79 @@ pub enum EngineError {
         tag: String,
         source: Box<EngineError>,
     },
+
+    /// A session image that was not installed could not be built, so there
+    /// is no image to fall back to. `agent` is `None` for the project base.
+    /// The text is one bounded line naming why (the last build output line).
+    #[error(
+        "failed to build {}: {}",
+        match agent {
+            Some(agent) => format!("agent image {tag} for '{agent}'"),
+            None => format!("project image {tag}"),
+        },
+        crate::engine::agent::image_freshness::failure_reason(source)
+    )]
+    ImageBuildFailed {
+        tag: String,
+        agent: Option<String>,
+        source: Box<EngineError>,
+    },
+
+    /// Preparing a run could not establish what is installed under `tag`:
+    /// an unreadable image is neither fresh nor safely reusable, so the run
+    /// fails closed rather than treating it as absent or current.
+    #[error(
+        "could not verify image {tag} for this run ({source}); check that the container runtime \
+         is reachable and try again"
+    )]
+    ImageUnverifiable {
+        tag: String,
+        source: Box<EngineError>,
+    },
+
+    /// A stage of preparing `agent`'s image (`tag`; the base image of the
+    /// family when `agent` is `None`) failed or was refused. `reason` is
+    /// that stage's one-line diagnostic, as its progress row showed it.
+    #[error(
+        "{} {}: {reason}",
+        match stage {
+            ImageStage::Build => "failed to build",
+            ImageStage::Import => "failed to import",
+            ImageStage::Refused => "cannot import",
+            ImageStage::Missing => "cannot use",
+        },
+        match agent {
+            Some(agent) => format!("image for agent '{agent}' ({tag})"),
+            None => format!("base image {tag}"),
+        }
+    )]
+    ImageStageFailed {
+        agent: Option<String>,
+        tag: String,
+        stage: ImageStage,
+        reason: String,
+    },
+
+    /// `agent`'s image (`tag`) has no usable source in configuration. The
+    /// text names the configuration keys and files that give it one.
+    #[error("{guidance}")]
+    ImageSourceMissing {
+        agent: String,
+        tag: String,
+        guidance: String,
+    },
+
+    /// Building a session's images needs its project Dockerfile.
+    #[error("no project Dockerfile at {}; cannot build {tag}", path.display())]
+    ProjectDockerfileMissing { path: PathBuf, tag: String },
+
+    /// A Dockerfile-backed agent has no recipe to build its image from.
+    #[error(
+        "agent '{agent}' has no Dockerfile (expected {}); run `awman ready --agent {agent}` to \
+         generate it",
+        path.display()
+    )]
+    AgentDockerfileMissing { agent: String, path: PathBuf },
 
     /// A write or read below a setup root refused or failed.
     #[error(transparent)]
@@ -930,6 +1018,15 @@ impl EngineError {
             | EngineError::MergeRefConflict { .. } => 1,
             // A failed policy apply is an engine failure of this launch.
             EngineError::SbxPolicyApplyFailed { .. } => 1,
+            // An image that did not become ready is an ordinary engine
+            // failure: the runtime answered (a missing or failing runtime CLI
+            // is `Container`/`ContainerRuntimeUnavailable`, 3).
+            EngineError::ImageBuildFailed { .. }
+            | EngineError::ImageUnverifiable { .. }
+            | EngineError::ImageStageFailed { .. }
+            | EngineError::ImageSourceMissing { .. }
+            | EngineError::ProjectDockerfileMissing { .. }
+            | EngineError::AgentDockerfileMissing { .. } => 1,
             _ => 1,
         }
     }

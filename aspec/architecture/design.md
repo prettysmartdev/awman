@@ -245,14 +245,23 @@ Each agent's definition is resolved again (an audit may have edited setup
 files) and its generated Dockerfile synchronized first. A building runtime
 keeps an installed image unless the `BuildPolicy` forces a build
 (`forces_build`: `ready --build`, `init`, `project setup` and every post-audit
-pass) or a custom definition's recipe was rewritten, and builds through the
-preparer's coordinated build (the blocking pool, the cross-process base and
-agent build leases and the pinned parent recipe), so no build or image lookup
-blocks the executor and the invocation's cancel is seen between builds; an
+pass) or a custom definition's recipe was rewritten; API session setup
+(`SessionSetup`) also rebuilds a stale or unlabeled installed image in this
+same pass (a failed rebuild keeps it and reports `image_stale`), so session
+setup is one pass with no separate refresh before it. Every image is built as
+a staged `ImageBuildSpec` through `AgentImagePreparer::build_if_needed`: its
+recipe read once (project-owned setup without following a link), hashed, and
+built from a private copy of exactly those bytes (an agent's pinned to the
+base tag) with that hash as its inputs label, under the cross-process build
+lease (an agent's build also holds the base's lease, keeping the parent it is
+hashed on fixed), with the preparer's child cancel token, and verified
+afterwards. No file read, image lookup or build blocks the executor. An
 importing runtime prepares each agent image through
 `AgentImagePreparer::prepare`. The pass returns each agent's outcome
-(prepared, failed with its typed `EngineError`, or skipped as untrusted);
-errors become text only in step statuses. Callers differ only in the progress
+(prepared, failed with its typed `EngineError`, or skipped as untrusted;
+an importing stage failure is `ImageStageFailed`, an image without a usable
+source `ImageSourceMissing`); errors become text only in step statuses, where a
+stage failure shows its own reason. Callers differ only in the progress
 steps they report, the build policy and how they read the outcomes (`ready
 --build` counts an untrusted or failed other agent as a required failure on
 the pass's row, and its other-agent check does not decide those agents again;
@@ -265,6 +274,40 @@ after the audit unless a successful audit already prepared every image, in
 the same Ctrl-C-cancellable run. The invocation's cancel reaches the preparer
 as a child token: a cancelled invocation stops builds and imports, and a
 dropped preparation never cancels the invocation.
+
+Making one agent's image ready to run has one Layer 1 entry,
+`AgentEngine::ensure_agent_image` (launches through
+`ensure_available_for_session`; workflow prerequisites and squad steps
+through `workflow_preflight::ensure_agent_image`, a thin caller whose build
+output target maps onto `ImagePreparationSink::build_started`/`build_output`/
+`build_finished`). It is keyed on the session's image setup root
+(`image_prep::image_setup_root`). A kit runtime is skipped (the kit `awman
+ready` prepared runs); a lease session runs its provisioned content-keyed
+images and refuses an agent outside them. Otherwise the agent's generated
+Dockerfile is synchronized (a changed custom definition whose image was
+already installed warns, naming `awman ready --agent <name> --build`). A
+building runtime runs `image_freshness::prepare_session_images` for the setup
+root: a repository's project image must already be installed
+(`AgentRequiresProjectImage`, naming `awman ready --build`), a project-owned
+folder's is built when missing; a launch rebuilds a stale image with the
+warn-and-keep fallback and builds a missing one, while a workflow step only
+builds missing images because its caller refreshed the pool's stale images
+once. An image whose metadata cannot be read fails closed for a run that pins
+image identity (a project-owned launch, a squad directory task) and is reused
+with a warning for a repository launch. An importing runtime prepares through
+the preparer of the root's image family (`with_setup_root`,
+`AgentImagePreparer::prepare_for_run`: the launch falls back to `CheckOnly`, a
+step to `ImportOnly`, and lost Apple Containers content is rebuilt once). Every
+failed or refused stage is a typed `EngineError` (`ImageStageFailed`,
+`ImageSourceMissing`, `ImageBuildFailed`, `ImageUnverifiable`; a custom
+definition's wrapped by `custom_build_error`); the command layer maps a
+project-owned session's stage failure to `ProjectAgentImageUnavailable` naming
+the project. The CLI inside the image is then checked against the
+definition's pinned major. Definition resolution, image lookups, builds and the
+CLI probe all run on the blocking pool. `AgentImagePreparer::installed` follows
+the same fail-closed rule: a failed existence lookup is `ImageUnverifiable`,
+never "absent" (which would start a build or advise one) or "present".
+
 With an enabled compatible local builder, `SessionSetup` checks source input
 hashes and builds missing or stale images,
 even when an older copy is installed. Workflow prerequisite solves (static,

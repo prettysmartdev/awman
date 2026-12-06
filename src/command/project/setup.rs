@@ -341,7 +341,9 @@ impl AuditOutcome {
             (StepStatus::Done, _, StepStatus::Failed(e)) => Self::RebuildFailed(e.clone()),
             (StepStatus::Done, _, _) => Self::Completed,
             (StepStatus::Failed(e), _, _) => Self::AuditFailed(e.clone()),
-            (other, _, _) => Self::LaunchFailed(format!("the audit did not run ({other:?})")),
+            (other, _, _) => {
+                Self::LaunchFailed(format!("the audit did not run ({})", other.label()))
+            }
         }
     }
 }
