@@ -218,6 +218,17 @@ pub struct EditSessionFailure {
 pub enum EditError {
     #[error("{0}")]
     Target(String),
+    /// The current-directory mount was chosen for a command that writes
+    /// through the repository mount.
+    #[error(
+        "{command} needs the repository mount, but the current-directory mount was selected; \
+         run it again and choose to mount the Git root {}, or run it from there",
+        git_root.display()
+    )]
+    RepositoryMountRequired {
+        command: String,
+        git_root: std::path::PathBuf,
+    },
     #[error("{}", render_session_failure(.0))]
     Session(Box<EditSessionFailure>),
 }
@@ -435,7 +446,6 @@ pub(crate) fn require_repository_mount(
     session: &Session,
     frontend: &mut dyn LaunchReportFrontend,
     label: &str,
-    what: &str,
 ) -> Result<(), CommandError> {
     if session.project_membership().is_some() {
         return Ok(());
@@ -446,14 +456,16 @@ pub(crate) fn require_repository_mount(
         frontend,
     )?;
     if mount.current_dir_only().is_some() {
-        let message = format!(
-            "editing {what} requires the repository mount; the selected current-directory mount cannot be used"
-        );
+        let error = EditError::RepositoryMountRequired {
+            command: label.to_string(),
+            git_root: session.git_root().to_path_buf(),
+        };
+        // The message starts with the command, so it carries no prefix.
         frontend.write_message(UserMessage {
             level: MessageLevel::Error,
-            text: format!("{label}: {message}"),
+            text: error.to_string(),
         });
-        return Err(EditError::Target(message).into());
+        return Err(error.into());
     }
     Ok(())
 }

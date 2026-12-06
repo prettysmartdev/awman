@@ -573,7 +573,7 @@ impl ExecWorkflowCommand {
 
         let flags_arc = Arc::new(flags.clone());
 
-        // `agentFlags` come from the invoking session, captured before it is
+        // `agents.flags` come from the invoking session, captured before it is
         // swapped for the worktree session below. `--agent-flag` targets the
         // workflow's default agent: the workflow `agent` field, else `--agent`,
         // else config — the agent a step runs when it names none.

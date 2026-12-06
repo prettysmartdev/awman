@@ -264,7 +264,7 @@ pub(super) const AGENT_RUN_FLAGS_NO_WORKTREE: [FlagSpec; 9] = [
     FlagSpec {
         long: "agent-flag",
         short: None,
-        help: "Repeatable extra argument for the agent command, replacing its agentFlags \
+        help: "Repeatable extra argument for the agent command, replacing its agents.flags \
                entry (pass as --agent-flag=--verbose).",
         kind: FlagKind::AgentArg,
         default: FlagDefault::EmptyVec,

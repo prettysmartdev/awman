@@ -51,6 +51,16 @@ impl crate::command::launch::SessionLaunchFrontend for CliFrontend {}
 /// One `AgentLaunchFrontend` for the CLI: `chat`, `exec prompt`,
 /// `exec workflow` and `new spec` all gated host stdio the same way before F-35.
 impl crate::command::commands::agent_setup::AgentLaunchFrontend for CliFrontend {
+    /// Runs in the invoking process: an intentional foreground run.
+    fn automation_host(
+        &self,
+    ) -> Result<
+        crate::command::automation::launch::AutomationHosting,
+        crate::command::error::CommandError,
+    > {
+        Ok(crate::command::automation::launch::AutomationHosting::Foreground)
+    }
+
     fn finish_agent_session(&mut self, _exit_code: i32) {
         self.unbind_container_stdio();
         self.container_stdin_tx = None;

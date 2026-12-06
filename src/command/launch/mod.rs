@@ -13,14 +13,18 @@
 //! 3. [`start`](self::start) — check for cancellation, resolve paradigm
 //!    options (a queued job's mount union is checked against them) and
 //!    build, then report what was built.
-//!
-//! Git and filesystem reads in admission and preparation (launch plans, a
-//! job's re-verification, context directories) run off the executor through
-//! [`off_executor`].
 //! 4. [`run`] — one transport (stdio, ACP or native automation); the agent's
 //!    I/O is always released through `finish_agent_session`.
 //! 5. [`tail`] — settle worktrees, native identity and the profile. The first
 //!    error wins; later cleanup failures become warnings.
+//!
+//! Git and filesystem reads in admission and preparation (launch plans, a
+//! job's re-verification, context directories, credentials) run off the
+//! executor through [`off_executor`].
+//!
+//! Credentials ([`credentials`]) are only ever resolved by a launch. The one
+//! host refresh, `security.md` trigger (c), belongs to workflow steps alone
+//! ([`credentials::workflow_step_guard`]).
 
 mod admit;
 pub(crate) mod audit;

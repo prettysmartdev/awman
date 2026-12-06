@@ -633,7 +633,9 @@ impl ProjectSetupCommand {
             }
             Ok::<_, EngineError>(summary)
         };
-        let summary = crate::command::launch::audit::cancel_on_ctrl_c(&self.cancel, run).await?;
+        // A cancel (Ctrl-C in the CLI) stops the run, which still stops and
+        // removes its audit agent before it returns.
+        let summary = run.await?;
         let frontend = setup.inner;
         let audit = AuditOutcome::from_run(decision, &summary, engine.audit_failure());
         frontend.report_summary(&summary);

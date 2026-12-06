@@ -315,8 +315,9 @@ impl InitCommand {
             Vec::new()
         };
         let run = engine.run_to_completion(frontend);
-        let summary = match crate::command::launch::audit::cancel_on_ctrl_c(&self.cancel, run).await
-        {
+        // A cancel (Ctrl-C in the CLI) stops the run, which still stops and
+        // removes its audit agent before it returns.
+        let summary = match run.await {
             Ok(s) => s,
             Err(e) => {
                 let cmd_err = CommandError::from(e);

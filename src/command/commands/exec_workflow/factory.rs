@@ -207,7 +207,7 @@ pub(crate) struct CommandLayerFactory {
     /// The squad task's durable workspace, overriding the `context(workflow)`
     /// host directory for every step. `None` for an ordinary `exec workflow`.
     pub(crate) task_workspace: Option<PathBuf>,
-    /// Resolves each step's `agentFlags`; see [`workflow_agent_flags`].
+    /// Resolves each step's `agents.flags`; see [`workflow_agent_flags`].
     pub(crate) agent_flags: EffectiveConfig,
     /// Mounted read-write at `/awman/output` into every step container
     /// (WI 0137 §3). `None` outside the API.
@@ -310,7 +310,7 @@ pub(crate) fn workflow_agent_image_tag(
     }
 }
 
-/// The `agentFlags` resolver for every agent a workflow run launches.
+/// The `agents.flags` resolver for every agent a workflow run launches.
 ///
 /// Built from the *invoking* session, never the re-rooted worktree session:
 /// that one re-reads `.awman/config.json` from the worktree checkout (which
@@ -553,7 +553,8 @@ impl CommandLayerFactory {
             .await
             .map_err(|e| EngineError::Other(format!("preparing workflow step failed: {e}")))??
         };
-        let credentials = crate::command::launch::credentials::launch_credentials(
+        // `security.md` trigger (c): the workflow pre-step guard.
+        let credentials = crate::command::launch::credentials::workflow_step_guard(
             &self.engines,
             &launch_engine,
             session,

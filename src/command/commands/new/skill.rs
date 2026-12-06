@@ -130,6 +130,9 @@ pub(super) async fn run(
             })
         } else {
             require_authoring_runtime(&command.engines, "new skill", frontend)?;
+            // Admit the launch before any question, and before the seed
+            // exists (WI 0118): nothing it decides depends on the answers.
+            let prepared = prepare_new(command, "new skill", f.global, frontend).await?;
             let headless = command.modes.non_interactive;
             let title = f.input.title(headless, || frontend.ask_skill_name())?;
             let summary = f.input.summary(headless, || frontend.ask_skill_summary())?;
@@ -161,8 +164,6 @@ pub(super) async fn run(
             } else {
                 setup.path().to_path_buf()
             };
-            // Admit the launch before the seed exists (WI 0118).
-            let prepared = prepare_new(command, "new skill", f.global, frontend).await?;
             require_destination(&prepared, f.global, &path, "new skill", frontend)?;
             let created_dirs = missing_dirs(&dir);
             write_seed(&root, &path, &seed)?;

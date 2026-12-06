@@ -141,21 +141,8 @@ pub(crate) async fn prepare(
         level: MessageLevel::Info,
         text: "Resolving agent credentials…".into(),
     });
-    let credentials = super::credentials::launch_credentials(
-        engines,
-        &admitted.launch_engine,
-        &session,
-        plan.as_ref(),
-        agent,
-    )
-    .await?;
-    if let Some(warning) = credentials.warning {
-        frontend.write_message(UserMessage {
-            level: MessageLevel::Warning,
-            text: warning,
-        });
-    }
-    let credentials = credentials.credentials;
+    let credentials =
+        super::credentials::resolve(engines, &admitted.launch_engine, &session, agent).await?;
 
     // Context, outputs and the read-only section, in that order. Context
     // resolution reads Git and creates directories, so it runs off the

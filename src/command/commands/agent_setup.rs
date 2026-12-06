@@ -23,11 +23,9 @@ pub trait HasAgentFrontend: UserMessageSink + Send {
     /// Build/pull/probe paths keep using `container_frontend` so the io stays
     /// reserved for the actual interactive launch.
     ///
-    /// Default impl falls back to `container_frontend` — appropriate for CLI
-    /// frontends that already inherit a real host terminal.
-    fn container_frontend_for_pty(&mut self) -> Box<dyn AgentFrontend> {
-        self.container_frontend()
-    }
+    /// **Required, with no default**: each frontend says which I/O path an
+    /// agent session takes, in its own impl.
+    fn container_frontend_for_pty(&mut self) -> Box<dyn AgentFrontend>;
 }
 
 /// Adapter that wraps any per-command frontend implementing
@@ -137,16 +135,15 @@ pub trait AgentLaunchFrontend:
     }
 
     /// Where an automation execution launched through this frontend is
-    /// hosted (WI 0070). Frontends that run commands in the invoking
-    /// process keep the default, an intentional foreground run that records
-    /// itself in the shared data-home store. A daemon-hosted frontend
-    /// returns its command's shared host, or an error when that host cannot
-    /// be bound; a storage failure is never reported as `Foreground`.
+    /// hosted (WI 0070). **Required, with no default.** A frontend that runs
+    /// commands in the invoking process answers `Foreground`, an intentional
+    /// foreground run that records itself in the shared data-home store. A
+    /// daemon-hosted frontend returns its command's shared host, or an error
+    /// when that host cannot be bound; a storage failure is never reported
+    /// as `Foreground`.
     fn automation_host(
         &self,
-    ) -> Result<crate::command::automation::launch::AutomationHosting, CommandError> {
-        Ok(crate::command::automation::launch::AutomationHosting::Foreground)
-    }
+    ) -> Result<crate::command::automation::launch::AutomationHosting, CommandError>;
 
     /// Wait for a relayed command's stdout and stderr readers before releasing
     /// the status text queued while the agent owned the terminal.

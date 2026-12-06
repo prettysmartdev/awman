@@ -3,7 +3,8 @@
 use async_trait::async_trait;
 use serde::Serialize;
 
-use crate::command::commands::launch_policy::{ensure_agent_trusted, LaunchPolicy};
+use crate::command::commands::agent_trust::ensure_agent_trusted;
+use crate::command::commands::launch_policy::LaunchPolicy;
 use crate::command::commands::Command;
 use crate::command::dispatch::{BuildContext, BuiltCommand, Engines};
 use crate::command::error::CommandError;
@@ -507,11 +508,9 @@ impl Command for ReadyCommand {
             inner: frontend.as_mut(),
             defaults: self.headless.clone(),
         };
-        let result = crate::command::launch::audit::cancel_on_ctrl_c(
-            &self.cancel,
-            engine.run_to_completion(&mut answering),
-        )
-        .await;
+        // A cancel (Ctrl-C in the CLI) stops the run, which still stops and
+        // removes its audit agent before it returns.
+        let result = engine.run_to_completion(&mut answering).await;
         let summary = match result {
             Ok(s) => s,
             Err(e) => {

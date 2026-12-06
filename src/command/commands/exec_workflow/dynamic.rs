@@ -1410,29 +1410,21 @@ impl ExecWorkflowCommand {
             session,
             agent,
             model,
-            project_plan,
             launched,
             ..
         } = *leader;
 
         let mut run_opts = prepared.options.clone();
         run_opts.initial_prompt = Some(prompt.to_string());
-        // The credentials step every launch shares (refreshed near expiry).
-        let credentials = crate::command::launch::credentials::launch_credentials(
+        // The credentials step every launch shares (never a host refresh:
+        // only a workflow step runs the pre-step guard).
+        let credentials = crate::command::launch::credentials::resolve(
             &self.engines,
             &self.engines.agent_engine,
             session,
-            project_plan,
             agent,
         )
         .await?;
-        if let Some(warning) = credentials.warning {
-            shared.lock().unwrap().write_message(UserMessage {
-                level: MessageLevel::Warning,
-                text: format!("leader: {warning}"),
-            });
-        }
-        let credentials = credentials.credentials;
         // The leader's modes come from the policy step above, which the
         // build step reports. `label` names the role.
         let mut reports = crate::command::launch::BufferedLaunchReports::default();

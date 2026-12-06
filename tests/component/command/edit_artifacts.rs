@@ -3,7 +3,7 @@
 //! fake run is held, then releases it to exercise real save/validation paths.
 use crate::support;
 use awman::command::commands::edit::{
-    EditArtifactFlags, EditCommand, EditCommandFrontend, EditCommonFlags, EditSubcommand,
+    EditArtifactFlags, EditCommand, EditCommandFrontend, EditCommonFlags, EditError, EditSubcommand,
 };
 use awman::command::commands::{
     agent_auth::*, agent_setup::*, agent_trust::AgentTrustFrontend, mount_scope::*, Command,
@@ -59,10 +59,21 @@ impl HasAgentFrontend for Front {
     fn container_frontend(&mut self) -> Box<dyn AgentFrontend> {
         Box::new(Piped)
     }
+    fn container_frontend_for_pty(&mut self) -> Box<dyn AgentFrontend> {
+        Box::new(Piped)
+    }
 }
 impl AgentTrustFrontend for Front {}
 impl AgentLaunchFrontend for Front {
     fn set_pty_active(&mut self, _: bool) {}
+    fn automation_host(
+        &self,
+    ) -> Result<
+        awman::command::automation::launch::AutomationHosting,
+        awman::command::error::CommandError,
+    > {
+        Ok(awman::command::automation::launch::AutomationHosting::Foreground)
+    }
     /// The frontend decides piped versus PTY I/O; record that the launch
     /// took its session I/O.
     fn begin_agent_session(&mut self) -> Box<dyn AgentFrontend> {
@@ -860,7 +871,11 @@ fn nested_cwd_asks_for_mount_scope_and_never_widens_a_narrower_choice() {
                     assert!(matches!(error, CommandError::Aborted), "{error}")
                 }
                 _ => assert!(
-                    error.to_string().contains("requires the repository mount"),
+                    matches!(
+                        &error,
+                        CommandError::Edit(EditError::RepositoryMountRequired { command, .. })
+                            if command == "edit workflow"
+                    ),
                     "{error}"
                 ),
             }

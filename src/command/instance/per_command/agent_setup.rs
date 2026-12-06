@@ -87,6 +87,17 @@ impl crate::engine::agent::AgentImageFrontend for InstanceCommandFrontend {
 /// `exec workflow` and `new spec` all shared these two methods with identical
 /// bodies before F-35.
 impl crate::command::commands::agent_setup::AgentLaunchFrontend for InstanceCommandFrontend {
+    /// An instance command runs in the engine process that serves its tab:
+    /// an intentional foreground run, recorded in the shared data-home store.
+    fn automation_host(
+        &self,
+    ) -> Result<
+        crate::command::automation::launch::AutomationHosting,
+        crate::command::error::CommandError,
+    > {
+        Ok(crate::command::automation::launch::AutomationHosting::Foreground)
+    }
+
     fn finish_agent_session(&mut self, exit_code: i32) {
         self.set_pty_active(false);
         self.container.exited(exit_code);

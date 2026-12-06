@@ -607,9 +607,10 @@ pub struct BuildContext<'a> {
     /// `GatewayNeed`, if any.
     pub gateway: Option<Arc<dyn TaskGateway>>,
     pub caller: CallerContext,
-    /// Fired by an external cancel request. Commands that can be cancelled
-    /// (`exec workflow`, `exec prompt`) observe it; a never-fired token unless
-    /// the caller used `Dispatch::with_cancellation` (only the API worker does).
+    /// Fired by an external cancel request: Ctrl-C in the CLI, a closed tab,
+    /// or an API cancel. Commands that can be cancelled (`exec workflow`,
+    /// `exec prompt`, the `init`/`ready`/`project setup` audits) observe it; a
+    /// never-fired token unless the caller used `Dispatch::with_cancellation`.
     pub cancel: tokio_util::sync::CancellationToken,
     /// The host directory to mount read-write at `/awman/output` into every
     /// agent container the command launches (WI 0137 §3). Set only by the
