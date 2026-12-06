@@ -231,9 +231,14 @@ impl ExecWorkflowCommand {
                 &self.session,
                 (!can_ask).then_some(prepared.flow.options().headless.clone()),
                 images_prepared,
+                &self.cancel,
                 &mut frontend.clone(),
             )
             .await;
+        // A cancelled run ends here: nothing was decided to report.
+        if let Err(CommandError::Aborted) = image_result {
+            return Err(CommandError::Aborted);
+        }
         if !can_ask {
             frontend.with(|f| {
                 f.show_workflow_prerequisites(&prepared.report, PrerequisiteReportNext::Decided)

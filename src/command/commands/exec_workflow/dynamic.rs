@@ -972,9 +972,7 @@ impl ExecWorkflowCommand {
                 LeaderDriveOutcome::Exited(code)
                     if std::fs::read(&generated_path).ok() == before =>
                 {
-                    return Err(CommandError::Other(format!(
-                        "dynamic workflow leader agent exited with code {code} without writing its workflow"
-                    )));
+                    return Err(CommandError::DynamicLeaderExited { code });
                 }
                 LeaderDriveOutcome::Exited(_) => {}
                 LeaderDriveOutcome::Cancelled => {
@@ -985,14 +983,10 @@ impl ExecWorkflowCommand {
                     ));
                 }
                 LeaderDriveOutcome::Aborted => {
-                    return Err(CommandError::Other(
-                        "dynamic workflow aborted during the leader step".into(),
-                    ));
+                    return Err(CommandError::DynamicLeaderAborted);
                 }
                 LeaderDriveOutcome::Failed(reason) => {
-                    return Err(CommandError::Other(format!(
-                        "dynamic workflow leader failed: {reason}"
-                    )));
+                    return Err(CommandError::DynamicLeaderFailed { reason });
                 }
                 LeaderDriveOutcome::Paused => {
                     // Clean stop at the leader step — no error, worktree left in
@@ -1556,9 +1550,11 @@ impl ExecWorkflowCommand {
         // through the stop step every cancellation shares, below. The
         // container window never closes on a stuck state or while a countdown
         // is still running: those paths `continue`.
+        // A board that could not be read (Ctrl-C answers `Aborted`) stops
+        // the leader too: the error ends the drive once the leader is reaped.
         enum LeaderEnd {
             Ran(LeaderDriveOutcome),
-            Stop(LeaderDriveOutcome),
+            Stop(Result<LeaderDriveOutcome, CommandError>),
         }
         let exited = |exit: LeaderExit, problem: &Option<EffectiveStatus>| {
             shared
@@ -1575,7 +1571,11 @@ impl ExecWorkflowCommand {
                 }
             })
         };
-        let control_board = || show_leader_control_board(&shared, label).map(LeaderEnd::Stop);
+        let control_board = || {
+            show_leader_control_board(&shared, label)
+                .transpose()
+                .map(LeaderEnd::Stop)
+        };
         // WI 0141: the leader's last reported problem (`blocked`/`error`),
         // and a report a countdown handed back for a fresh decision.
         let mut reported_problem: Option<EffectiveStatus> = None;
@@ -1608,7 +1608,7 @@ impl ExecWorkflowCommand {
                     exit = &mut wait_rx => break exited(leader_exit(exit), &reported_problem),
                     // After `wait_rx` (the loop is biased): a leader that
                     // already exited is reported first.
-                    _ = self.cancel.cancelled() => break LeaderEnd::Stop(LeaderDriveOutcome::Cancelled),
+                    _ = self.cancel.cancelled() => break LeaderEnd::Stop(Ok(LeaderDriveOutcome::Cancelled)),
                     ev = stuck_rx.recv() => {
                         match ev {
                             Ok(StuckEvent::Stuck) => LeaderCountdownCause::Silence,
@@ -1660,7 +1660,7 @@ impl ExecWorkflowCommand {
                 self.cancel.is_cancelled(),
                 &mut reported_problem,
             ) {
-                AfterLeaderCountdown::Stop(outcome) => break LeaderEnd::Stop(outcome),
+                AfterLeaderCountdown::Stop(outcome) => break LeaderEnd::Stop(Ok(outcome)),
                 AfterLeaderCountdown::Exited(exit) => break exited(exit, &reported_problem),
                 AfterLeaderCountdown::Continue => continue,
                 AfterLeaderCountdown::Report(next) => {
@@ -1674,7 +1674,7 @@ impl ExecWorkflowCommand {
             }
         };
         let outcome = match end {
-            LeaderEnd::Ran(outcome) => outcome,
+            LeaderEnd::Ran(outcome) => Ok(outcome),
             LeaderEnd::Stop(outcome) => {
                 if let Err(e) = crate::engine::agent_runtime::session::stop_cancelled_agent(
                     Arc::clone(&self.engines.runtime),
@@ -1703,7 +1703,7 @@ impl ExecWorkflowCommand {
         g.set_pty_active(false);
         g.replay_queued();
         waited.map_err(|error| CommandError::Other(format!("leader wait task failed: {error}")))?;
-        Ok(outcome)
+        outcome
     }
 }
 
@@ -1726,15 +1726,16 @@ pub(crate) fn leader_launch_facts(
 
 /// Build a leader-scoped Workflow Control Board, present it, and return the
 /// drive outcome the user's choice ends the leader with; `None` (Esc) keeps
-/// the leader running. Every terminal choice stops the leader through the
-/// shared stop step. Because the leader phase has no
+/// the leader running, and the frontend rebinds its PTY. Every terminal
+/// choice — and a board that could not be read, Ctrl-C included — stops the
+/// leader through the shared stop step. Because the leader phase has no
 /// `WorkflowEngine`/`WorkflowState`, a synthetic single-step state is
 /// constructed so the shared `show_workflow_control_board` renderer has a
 /// running step to name.
 pub(crate) fn show_leader_control_board(
     shared: &SharedWorkflowFrontend,
     label: &str,
-) -> Option<LeaderDriveOutcome> {
+) -> Result<Option<LeaderDriveOutcome>, CommandError> {
     use crate::data::workflow_state::{StepState, WorkflowState};
 
     let mut state = WorkflowState::new(label.to_string(), &[], String::new(), None);
@@ -1758,20 +1759,29 @@ pub(crate) fn show_leader_control_board(
         .lock()
         .unwrap()
         .show_workflow_control_board(&state, &available);
+    leader_board_outcome(action)
+}
 
-    match action {
+/// What the leader board's answer does to the leader. Ctrl-C at the board
+/// (the CLI answers `Aborted`) and any other failed read are errors: the
+/// caller stops the leader and ends the run with them (Ctrl-C exits 130), as
+/// the static engine's board does.
+fn leader_board_outcome(
+    action: Result<NextAction, crate::engine::error::EngineError>,
+) -> Result<Option<LeaderDriveOutcome>, CommandError> {
+    Ok(match action.map_err(CommandError::from)? {
         // Right arrow: stop the leader and start the generated workflow.
-        Ok(NextAction::LaunchNext) => Some(LeaderDriveOutcome::Advanced),
+        NextAction::LaunchNext => Some(LeaderDriveOutcome::Advanced),
         // Up arrow: restart the leader agent from scratch.
-        Ok(NextAction::RestartCurrentStep) => Some(LeaderDriveOutcome::Restart),
-        // Ctrl-C / `[a]`: abort the dynamic invocation with an error.
-        Ok(NextAction::Abort) => Some(LeaderDriveOutcome::Aborted),
+        NextAction::RestartCurrentStep => Some(LeaderDriveOutcome::Restart),
+        // `[a]`: abort the dynamic invocation with an error.
+        NextAction::Abort => Some(LeaderDriveOutcome::Aborted),
         // `[p]`: stop cleanly; resumable by re-running.
-        Ok(NextAction::Pause) => Some(LeaderDriveOutcome::Paused),
+        NextAction::Pause => Some(LeaderDriveOutcome::Paused),
         // Dismiss, or any action not valid before a workflow exists
         // (Continue/CancelToPrevious/Finish), just closes the board.
-        Ok(_) | Err(_) => None,
-    }
+        _ => None,
+    })
 }
 
 /// How the leader's wait ended: its exit code, or why waiting failed.
@@ -2280,5 +2290,49 @@ mod leader_countdown_tests {
                 AfterLeaderCountdown::Report(problem(ProgramState::Done))
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod leader_board_tests {
+    use super::*;
+    use crate::engine::error::EngineError;
+
+    #[test]
+    fn ctrl_c_at_the_leader_board_aborts_the_run_with_exit_130() {
+        // The CLI board answers Ctrl-C with `Aborted`, which crosses the
+        // engine as a caller error.
+        let error = leader_board_outcome(Err(EngineError::from(CommandError::Aborted)))
+            .expect_err("Ctrl-C must not read as Esc");
+        assert!(matches!(error, CommandError::Aborted), "{error:?}");
+        assert_eq!(error.exit_code(), 130);
+    }
+
+    #[test]
+    fn a_failed_board_read_propagates_instead_of_keeping_the_leader() {
+        let error = leader_board_outcome(Err(EngineError::from(CommandError::Other(
+            "stdin closed".into(),
+        ))))
+        .expect_err("a failed read is not a dismissal");
+        assert!(error.to_string().contains("stdin closed"), "{error}");
+    }
+
+    #[test]
+    fn the_board_choices_keep_their_meaning() {
+        let outcome = |action| leader_board_outcome(Ok(action)).unwrap();
+        assert_eq!(outcome(NextAction::Dismiss), None);
+        assert_eq!(
+            outcome(NextAction::LaunchNext),
+            Some(LeaderDriveOutcome::Advanced)
+        );
+        assert_eq!(
+            outcome(NextAction::RestartCurrentStep),
+            Some(LeaderDriveOutcome::Restart)
+        );
+        assert_eq!(outcome(NextAction::Pause), Some(LeaderDriveOutcome::Paused));
+        assert_eq!(
+            outcome(NextAction::Abort),
+            Some(LeaderDriveOutcome::Aborted)
+        );
     }
 }

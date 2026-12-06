@@ -919,10 +919,12 @@ async fn workflow_removes_a_new_secondary_but_keeps_the_preexisting_primary() {
     assert_eq!((linked(&git, &f, 0), linked(&git, &f, 1)), (1, 0));
 }
 
+/// A cancelled run stops at its image preparation (which takes the run's
+/// token), before any worktree is made: nothing is built or left behind.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_cancelled_workflow_removes_its_unused_worktrees() {
+async fn a_cancelled_workflow_leaves_no_worktrees() {
     let s = crate::support::sandbox(
-        "command::project::prelaunch_worktrees::a_cancelled_workflow_removes_its_unused_worktrees",
+        "command::project::prelaunch_worktrees::a_cancelled_workflow_leaves_no_worktrees",
     );
     let f = project(&s);
     let git = GitEngine::with_env(f.env.clone());
@@ -944,11 +946,11 @@ async fn a_cancelled_workflow_removes_its_unused_worktrees() {
     .await;
     let output = drain(&mut log);
 
-    assert_eq!(runtime.builds.load(Ordering::SeqCst), 0);
     assert!(
-        output.contains("removed the unused worktree"),
+        matches!(outcome, Err(CommandError::Aborted)),
         "{outcome:?}\n{output}"
     );
+    assert_eq!(runtime.builds.load(Ordering::SeqCst), 0);
     for binding in [0, 1] {
         assert_eq!(linked(&git, &f, binding), 0);
         assert_eq!(branches(&git, &f, binding).len(), 1);

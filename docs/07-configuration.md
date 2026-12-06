@@ -793,7 +793,7 @@ It is a normal config file that may hold **task-scope** keys only (`workflows.*`
 { "workflows": { "dynamic": { "agentsToModels": { "claude": ["claude-opus-4-8"] } } } }
 ```
 
-A key the task sets wins for that task; keys it omits are inherited from the repo and global files, so a task can narrow its agent pool while keeping the standing `guidance` every task gets. Edit it with `awman config set <key> <value> --task <name>`. Daemon-wide keys such as `daemon.features.squad.maxConcurrentEvaluations` and `envPersistence` are rejected in a task file.
+A key the task sets wins for that task. The leader, agents and models it omits come from the `.awman/config.json` of the repository or directory the task runs in, then the global file. `workflows.dynamic.guidance` is read from the global file and the task file only, the task's entries added to the global ones, so a task can narrow its agent pool while keeping the standing `guidance` every task gets; a repository file's guidance does not reach squad runs. Edit the task's file with `awman config set <key> <value> --task <name>`: it always wins for that task, whereas a plain `awman config set` inside a repository writes that repository's file. Daemon-wide keys such as `daemon.features.squad.maxConcurrentEvaluations` and `envPersistence` are rejected in a task file.
 
 awman writes the file for you when you answer the agent and model questions during `awman squad add` — see [Choosing a task's agents and models](12-squad.md#choosing-a-tasks-agents-and-models). Edits take effect on the daemon's next scheduling tick. A task file that does not parse fails that one task's next run with an error naming the file, rather than being silently ignored.
 

@@ -322,6 +322,9 @@ pub(crate) async fn prepare_task_images(
                 &inputs,
                 agents,
                 MissingImages::Build,
+                // `squad cancel` drops the evaluation's future, which stops
+                // these builds; a run carries no token of its own to fire.
+                &tokio_util::sync::CancellationToken::new(),
                 sink,
                 build_output,
             )

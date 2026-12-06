@@ -347,7 +347,7 @@ fn a_configured_leaders_admission_refusal_names_its_origin() {
             )
             .unwrap_err();
         assert!(
-            matches!(&error, CommandError::LeaderConfigured { origin, error }
+            matches!(&error, CommandError::LeaderConfigured { origin, error, .. }
                 if origin.contains("workflows.dynamic.defaultLeader")
                     && matches!(**error, CommandError::WorkflowAcpFallbackRefused { .. })),
             "{error:?}"

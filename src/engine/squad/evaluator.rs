@@ -13,7 +13,6 @@
 //! [`EvaluationOutcome`], which keeps Layer-1 store ownership intact and makes
 //! the scheduler trivially testable against a mocked evaluator.
 
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -76,11 +75,11 @@ impl RunProgress for NoRunProgress {
 
 /// Everything the Layer-2 evaluator needs to evaluate one due task.
 ///
-/// The `guidance` / `agents_to_models` / `default_leader` fields are read from
-/// `squad` config *at the top of the tick that produced this request*, so a
-/// config edit takes effect on the next tick without a daemon restart. They
-/// are the effective *defaults*; the task's own `agent`/`model` columns
-/// (carried on `task`) still win where present.
+/// `guidance` is read from the squad config *at the top of the tick that
+/// produced this request*, so a config edit takes effect on the next tick
+/// without a daemon restart. The leader and its agent pool are not carried
+/// here: the evaluator reads them from the task's session, as a dynamic run
+/// does.
 pub struct EvaluationRequest {
     /// The due task, exactly as selected by `due_for_evaluation`.
     pub task: Task,
@@ -94,13 +93,9 @@ pub struct EvaluationRequest {
     /// synchronously after reserving `run_id`, before it dispatches this
     /// evaluation. Each container writes `<container-name>.log` beneath it.
     pub run_log_dir: PathBuf,
-    /// `squad.guidance`, always additive to the leader prompt, never overridden
-    /// by a task.
+    /// `workflows.dynamic.guidance` (the global file's, then the task's),
+    /// always additive to the leader prompt, never overridden by a task.
     pub guidance: Option<Vec<String>>,
-    /// `squad.agentsToModels`: the default agent/model pool.
-    pub agents_to_models: Option<HashMap<String, Vec<String>>>,
-    /// `squad.defaultLeader`: the fallback leader spec (`agent::model`).
-    pub default_leader: Option<String>,
     /// Where the evaluator reports that the generated workflow has started.
     pub progress: Arc<dyn RunProgress>,
 }

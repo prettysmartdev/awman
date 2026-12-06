@@ -712,6 +712,67 @@ mod stale_images {
         s.finish();
     }
 
+    /// A cancelled run (an API cancel fires the run's token and waits for
+    /// the command) stops a workflow's image preparation promptly with
+    /// `Aborted`: a stale-image refresh mid-build, and a missing image's
+    /// build, which never starts.
+    #[tokio::test]
+    async fn a_cancelled_run_stops_workflow_image_preparation_with_aborted() {
+        let s = TestSandbox::for_test(TestCase::component("command::commands::workflow_preflight::image_contracts::stale_images::a_cancelled_run_stops_workflow_image_preparation_with_aborted"));
+        let repo = repo(&s);
+        repo.install_fresh();
+        std::fs::write(s.work().join("tool.sh"), "echo v2\n").unwrap();
+        repo.runtime.hold.store(true, Ordering::SeqCst);
+        let engines = repo.engines(&s);
+
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let (refresh_engines, session, token) =
+            (engines.clone(), repo.session.clone(), cancel.clone());
+        let refresh = tokio::spawn(async move {
+            refresh_stale_workflow_images(
+                &refresh_engines,
+                &session,
+                &["claude".to_string()],
+                &token,
+                &mut Seen::default(),
+                None,
+            )
+            .await
+        });
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            repo.runtime.build_entered.notified(),
+        )
+        .await
+        .unwrap();
+        cancel.cancel();
+        let result = tokio::time::timeout(std::time::Duration::from_secs(5), refresh)
+            .await
+            .expect("a cancel ends the refresh while its build is held")
+            .unwrap();
+        assert!(matches!(result, Err(CommandError::Aborted)), "{result:?}");
+        repo.runtime.release();
+
+        // A missing image is not built for a cancelled run.
+        repo.runtime
+            .images
+            .lock()
+            .unwrap()
+            .remove(&repo.agent_tag());
+        let builds = repo.runtime.built().len();
+        let result = ensure_agent_image(
+            &engines,
+            "claude",
+            &repo.session,
+            &cancel,
+            &mut Seen::default(),
+        )
+        .await;
+        assert!(matches!(result, Err(CommandError::Aborted)), "{result:?}");
+        assert_eq!(repo.runtime.built().len(), builds);
+        s.finish();
+    }
+
     #[tokio::test]
     async fn concurrent_preflights_with_a_changed_dockerfile_build_once() {
         let s = TestSandbox::for_test(TestCase::component("command::commands::workflow_preflight::image_contracts::stale_images::concurrent_preflights_with_a_changed_dockerfile_build_once"));
@@ -735,6 +796,7 @@ mod stale_images {
                 &first_engines,
                 &first_session,
                 &first_agents,
+                &Default::default(),
                 &mut first_seen,
                 None,
             )
@@ -759,6 +821,7 @@ mod stale_images {
                 &second_engines,
                 &second_session,
                 &agents,
+                &Default::default(),
                 &mut second_seen,
                 None,
             )
@@ -813,6 +876,7 @@ mod stale_images {
             &engines,
             &repo.session,
             &["claude".into(), "claude".into()],
+            &Default::default(),
             &mut seen,
             Some(&mut output),
         )

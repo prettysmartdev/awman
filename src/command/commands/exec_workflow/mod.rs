@@ -342,9 +342,6 @@ pub enum WorkflowResumeDecision {
     Cancel,
 }
 
-/// Offered resume points, named: the step the previous run stopped on, the step
-/// before it, and the step after it. Empty when that run has nothing left to do
-/// — every step succeeded or was skipped.
 /// A workflow admitted by the caller that runs it ([`ExecWorkflowCommand::with_caller_admission`]).
 #[derive(Debug, Clone)]
 pub(crate) struct CallerAdmission {

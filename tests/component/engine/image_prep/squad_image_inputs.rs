@@ -177,7 +177,9 @@ async fn prepare_with(f: &Fixture, task: &Task, context: &TaskImageContext) -> R
     prepare_pool(f, task, context, None).await
 }
 
-/// [`prepare_with`] for a task with a configured `squad.agentsToModels`.
+/// [`prepare_with`] for a task whose own config file sets
+/// `workflows.dynamic.agentsToModels`, read from its session as a run reads
+/// it.
 async fn prepare_pool(
     f: &Fixture,
     task: &Task,
@@ -194,14 +196,23 @@ async fn prepare_pool(
         task_dir: f.paths.task_dir(&task.name).unwrap(),
         run_log_dir,
         guidance: None,
-        agents_to_models,
-        default_leader: None,
         progress: recorder.clone(),
     };
     let mut session =
         awman::command::commands::workflow_prerequisites::TaskPrerequisitePlan::for_task(task)
             .open_session(&f.engines, Some(f.env.clone()))
             .unwrap();
+    if let Some(pool) = agents_to_models {
+        let path = f.paths.task_config_file(&task.name).unwrap();
+        let text = serde_json::json!({"workflows": {"dynamic": {"agentsToModels": pool}}});
+        let file = awman::data::config::ConfigFile::parse(
+            &text.to_string(),
+            awman::data::config::FileKind::Task,
+            &path,
+        )
+        .unwrap();
+        session.set_task_config(file).unwrap();
+    }
     let evaluator =
         LocalTaskEvaluator::new(f.engines.clone(), f.env.clone(), Arc::new(NoFrontends));
     let mut sink = Messages::default();
@@ -654,20 +665,20 @@ async fn an_image_that_cannot_be_inspected_fails_preparation_instead_of_being_re
 }
 
 /// Round 5 finding 2: a directory task's pool is computed once. A configured
-/// `squad.agentsToModels` is checked by definition, not by recipe, so the
-/// first run (no recipes yet) is not refused; its keys are matched
-/// case-insensitively; and a recipe in the context that the pool does not
-/// offer is not built.
+/// `workflows.dynamic.agentsToModels` (read from the task's own config file,
+/// which validates its keys as agent names) is checked by definition, not by
+/// recipe, so the first run (no recipes yet) is not refused; and a recipe in
+/// the context that the pool does not offer is not built.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_configured_pool_prepares_its_agents_case_folded_from_the_first_run() {
-    let f = fixture("engine::image_prep::squad_image_inputs::a_configured_pool_prepares_its_agents_case_folded_from_the_first_run");
+async fn a_configured_pool_prepares_its_agents_from_the_first_run() {
+    let f = fixture("engine::image_prep::squad_image_inputs::a_configured_pool_prepares_its_agents_from_the_first_run");
     let root = f.paths.task_dir("pool").unwrap();
     std::fs::create_dir_all(&root).unwrap();
     let task = task("pool", &root);
     let context = f.paths.task_image_context(&task.name).unwrap();
     let pool = std::collections::HashMap::from([
-        ("Claude".to_string(), vec!["m".to_string()]),
-        ("Codex".to_string(), vec!["m".to_string()]),
+        ("claude".to_string(), vec!["m".to_string()]),
+        ("codex".to_string(), vec!["m".to_string()]),
     ]);
     let first = prepare_pool(&f, &task, &context, Some(pool.clone())).await;
     let prepared = first
@@ -686,11 +697,6 @@ async fn a_configured_pool_prepares_its_agents_case_folded_from_the_first_run() 
             "{agent}'s recipe is written by preparation"
         );
     }
-    assert!(
-        first.messages.iter().any(|m| m.contains("case folding")),
-        "{:?}",
-        first.messages
-    );
 
     // A recipe the pool does not offer is neither offered nor built.
     std::fs::write(root.join(".awman/Dockerfile.opencode"), RECIPE).unwrap();

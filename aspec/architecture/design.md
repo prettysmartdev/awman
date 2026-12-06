@@ -359,7 +359,11 @@ after the pool's one stale refresh they call that entry for every image
 check (keeping only the headless agent-setup gate, the import provenance
 re-check and the source guidance of their report), so a workflow prepares
 exactly what `chat` would, and every lookup they make runs on the blocking
-pool. It is keyed on the session's image setup root
+pool. The refresh and that entry take the run's cancellation token (an API
+cancel fires it and waits for the command): a fired token stops the builds
+and ends preparation with `Aborted`, never an unresolved prerequisite or
+an image failure. Squad passes a fresh token, because `squad cancel` drops
+the evaluation's future. It is keyed on the session's image setup root
 (`image_prep::image_setup_root`), the one rule every recipe read, provision,
 hash and build uses (the Dockerfile checks and the workflow refresh
 included): recipes are read from the root the image is built from. A kit runtime is skipped (the kit `awman
@@ -757,6 +761,15 @@ mount genuinely differs:
   It uses the same image and credentials steps, launching message,
   terminal hand-off and cancellation stop (`session::stop_cancelled_agent`)
   as every launch.
+- **The dynamic leader's Workflow Control Board** (Ctrl-W, or a countdown's
+  board) maps its answer by one rule (`leader_board_outcome`): Esc keeps the
+  leader running and the frontend rebinds its PTY; advance, restart, pause
+  and abort stop it through the shared stop step; a board that could not be
+  read (Ctrl-C answers `Aborted`) stops the leader the same way and ends the
+  run with that error (130), as the static engine's board does. A leader
+  that the user aborted, that failed, or that exited without writing its
+  workflow ends the run typed (`DynamicLeaderAborted`, `DynamicLeaderFailed`,
+  `DynamicLeaderExited`, the last two naming `--leader`).
 - **Squad leaders** are admitted with their pool by the same
   `WorkflowAdmission::check_dynamic` (squad's implied yolo), together with
   the task's context scopes and a project job's agent, before any lease,
@@ -768,18 +781,28 @@ mount genuinely differs:
   constructor, `ExecWorkflowCommand::admission`, with the command's flags,
   profiles and access), so the leader, its pool and the generated workflow
   are admitted with exactly what the command runs with. A run's leader is
-  resolved by one rule (`resolve_leader`): the task's agent (a typed
-  `SquadTaskAgentInvalid` names `awman squad edit`), then
-  `workflows.dynamic.defaultLeader` (the task's file over the global one) parsed once by the dynamic run's parser
-  (`workflow_preflight::parse_default_leader`, a malformed value is
-  `DefaultLeaderInvalid` naming the key), then the session's default agent,
-  else `SquadLeaderMissing` naming the `awman config set` fixes; its model
-  comes from the task, the default leader, or `workflows.dynamic.agentsToModels`
-  matched case-insensitively. A run's pool is computed once
-  (`LocalTaskEvaluator::run_pool`): the leader, then the agents offered to
-  it (`offered_agents` over `workflows.dynamic.agentsToModels`, matched
-  case-insensitively, or discovery, which reads recipes and definitions on
-  the blocking pool). A Git-backed task's pool agents need
+  resolved by one rule (`resolve_leader`, which also returns where the
+  leader came from: the task, `defaultLeader` or the session default): the
+  task's agent (a typed `SquadTaskAgentInvalid` names `awman squad edit`),
+  then `workflows.dynamic.defaultLeader`, then the session's default agent,
+  else `SquadLeaderMissing` naming `awman squad edit` and the
+  `awman config set … --task <task>` fixes; its model comes from the task,
+  the default leader, or `workflows.dynamic.agentsToModels` matched
+  case-insensitively. Both settings come from the task session's effective
+  config (the task's own file over a Git-backed task's repository file and
+  the global file, under env), read by the dynamic run's rules: the default
+  leader by `configured_default_leader` (one parse; a malformed value is
+  `DefaultLeaderInvalid` naming the layer and the command that rewrites it,
+  `--task <task>` for a squad task) and the pool by
+  `agents_section_for_leader` (a global map skips an agent with no recipe
+  with a warning, any other map fails). A leader chosen by `defaultLeader`
+  carries its `LeaderOrigin`, so `check_dynamic` attributes its refusal to
+  the setting (`LeaderConfigured`, naming the `--task`/`squad edit` fixes).
+  A run's pool is computed once (`LocalTaskEvaluator::run_pool`): the
+  leader, then the agents offered to it (that map, or discovery, which reads
+  recipes and definitions on the blocking pool). The task directory and its
+  image context are compared off the executor, and a path that does not
+  resolve is `SquadTaskContextMismatch`. A Git-backed task's pool agents need
   their repository Dockerfile; a directory task's recipes are task-owned and
   written by its image preparation, so its configured agents (and, without
   a pool, its leader candidates) are checked by definition, and that one
@@ -860,8 +883,9 @@ admission.
 
 A dynamic run whose leader comes from `workflows.dynamic.defaultLeader`
 reports a leader that is unavailable as `LeaderConfigured`, naming the key
-and file and the `--leader` override; it keeps the refusal's class, stage and
-code. The leader's origin travels with it (`LeaderChoice`/`LeaderOrigin`,
+and file and the `--leader` override (a squad run names the task's
+`--task` and `squad edit` fixes instead); it keeps the refusal's class,
+stage and code. The leader's origin travels with it (`LeaderChoice`/`LeaderOrigin`,
 carried in `LeaderSelection` and in the dynamic `WorkflowPreflightPlan`), and
 each of the leader's own failures is attributed where it arises: its trust
 review, its missing Dockerfile, its admission (`check_dynamic` admits the

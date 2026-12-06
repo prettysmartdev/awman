@@ -1265,8 +1265,6 @@ abort_on_failure = false
             task_dir: root.clone(),
             run_log_dir: run_dir.clone(),
             guidance: None,
-            agents_to_models: None,
-            default_leader: None,
             progress: Arc::new(NoRunProgress),
         };
         if index == 3 {
@@ -1276,8 +1274,12 @@ abort_on_failure = false
             interaction: Interaction::Headless,
             pty_size: None,
         };
+        // The hand-over a run makes: the task's workflow command, run
+        // against its workflow frontend.
+        let command =
+            evaluator.workflow_command(&request, session.clone(), &workflow_path, interaction);
         let outcome = evaluator
-            .execute_generated_workflow(&request, session, &workflow_path, interaction)
+            .run_workflow_command(&request, &session, command, interaction)
             .await;
         let mut output = String::new();
         while let Ok(event) = events.try_recv() {

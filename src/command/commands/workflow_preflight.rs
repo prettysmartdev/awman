@@ -124,16 +124,8 @@ pub(crate) fn resolve_leader_model(
     // 2. The configured default leader. Already validated at config load;
     //    re-parsed here to construct the leader selection. Errors name the key
     //    and file the user wrote.
-    if let Some(leader) = &resolved.default_leader {
-        let label = leader.source.describe("defaultLeader");
-        let (agent, model) =
-            parse_default_leader("workflows.dynamic.defaultLeader", &label, &leader.value)?;
-        let origin = LeaderOrigin((leader.source != DynamicWorkflowsSource::Flag).then_some(label));
-        return Ok(LeaderChoice {
-            agent,
-            model: Some(model),
-            origin,
-        });
+    if let Some(leader) = configured_default_leader(resolved, LeaderScope::Dynamic)? {
+        return Ok(leader);
     }
     // 3 & 4. `--model` + default-agent fallback (WI-0092 behavior).
     let agent = LaunchPolicy::for_session(session).resolve_agent(&flags.agent)?;
@@ -144,22 +136,101 @@ pub(crate) fn resolve_leader_model(
     })
 }
 
-/// The one parse of a configured default leader (`agent::model`), for a
-/// dynamic run's `workflows.dynamic.defaultLeader` and a squad run's
-/// default leader (both `workflows.dynamic.defaultLeader`, a squad task's
-/// from its own config file or the global one). A malformed value or agent name is refused as
-/// [`CommandError::DefaultLeaderInvalid`], naming the `key` to set and the
-/// `origin` it was read from.
-pub(crate) fn parse_default_leader(
-    key: &'static str,
+/// Who a configured default leader is chosen for, which decides the command
+/// that changes it: a dynamic run, or one squad task (whose own config file
+/// outranks every other file for it).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LeaderScope<'a> {
+    Dynamic,
+    SquadTask(&'a str),
+}
+
+const DEFAULT_LEADER_KEY: &str = "workflows.dynamic.defaultLeader";
+
+impl LeaderScope<'_> {
+    /// The fix for a `defaultLeader` set in `source` that cannot be used,
+    /// as the full command that changes the value this run reads.
+    fn rewrite(self, source: DynamicWorkflowsSource) -> String {
+        use DynamicWorkflowsSource as Layer;
+        let set =
+            |scope: &str| format!("`awman config set {DEFAULT_LEADER_KEY} <agent::model> {scope}`");
+        match (source, self) {
+            (Layer::Env, _) => {
+                "change the `AWMAN_WORKFLOWS_DYNAMIC_DEFAULT_LEADER` environment variable".into()
+            }
+            (Layer::Set, _) => format!("change the `--set {DEFAULT_LEADER_KEY}=…` you passed"),
+            (Layer::Flag, _) => "pass a valid `--leader <agent::model>`".into(),
+            // A task's own file always wins for that task.
+            (_, Self::SquadTask(task)) => format!(
+                "set it for this task with {}",
+                set(&format!("--task {task}"))
+            ),
+            (Layer::Global, Self::Dynamic) => format!("fix it with {}", set("--global")),
+            (Layer::Project, Self::Dynamic) => {
+                format!("fix it with {}", set("--project <name>"))
+            }
+            (_, Self::Dynamic) => format!("fix it with {}", set("--repo")),
+        }
+    }
+
+    /// The fix for a configured leader that was refused: choose another.
+    fn choose_another(self) -> String {
+        match self {
+            Self::Dynamic => "choose another for this run with \
+                              `awman exec workflow --dynamic --leader <agent::model>`"
+                .into(),
+            Self::SquadTask(task) => format!(
+                "choose another for this task with `awman config set {DEFAULT_LEADER_KEY} \
+                 <agent::model> --task {task}`, or set the task's own agent with \
+                 `awman squad edit {task}`"
+            ),
+        }
+    }
+}
+
+/// The configured `workflows.dynamic.defaultLeader` in `resolved`, parsed by
+/// the one default-leader rule, for a dynamic run or a squad task (`scope`),
+/// with where it was set. A malformed value or agent name is refused as
+/// [`CommandError::DefaultLeaderInvalid`], naming the layer it was read from
+/// and the command that rewrites it there.
+pub(crate) fn configured_default_leader(
+    resolved: &ResolvedDynamicWorkflows,
+    scope: LeaderScope<'_>,
+) -> Result<Option<LeaderChoice>, CommandError> {
+    let Some(leader) = &resolved.default_leader else {
+        return Ok(None);
+    };
+    let label = leader.source.describe("defaultLeader");
+    let (agent, model) =
+        parse_default_leader(&label, &scope.rewrite(leader.source), &leader.value)?;
+    // `--leader` is the user's own choice for this run: nothing to attribute.
+    let origin = LeaderOrigin((leader.source != DynamicWorkflowsSource::Flag).then(|| {
+        ConfiguredLeaderOrigin {
+            origin: label,
+            fix: scope.choose_another(),
+        }
+    }));
+    Ok(Some(LeaderChoice {
+        agent,
+        model: Some(model),
+        origin,
+    }))
+}
+
+/// The one parse of a configured default leader (`agent::model`). A
+/// malformed value or agent name is refused as
+/// [`CommandError::DefaultLeaderInvalid`], naming the `origin` it was read
+/// from and the `fix` that rewrites it.
+fn parse_default_leader(
     origin: &str,
+    fix: &str,
     value: &str,
 ) -> Result<(crate::data::session::AgentName, String), CommandError> {
     let invalid = |reason: String| CommandError::DefaultLeaderInvalid {
-        key,
         origin: origin.to_string(),
         value: value.to_string(),
         reason,
+        fix: fix.to_string(),
     };
     let spec = crate::data::config::leader_spec::LeaderSpec::parse(value)
         .map_err(|_| invalid("not two non-empty parts separated by `::`".into()))?;
@@ -176,21 +247,30 @@ pub(crate) struct LeaderChoice {
     pub origin: LeaderOrigin,
 }
 
-/// Where a dynamic run's leader came from: the configured `defaultLeader`'s
-/// key and file, or nothing for `--leader` and the default agent.
+/// Where a leader came from: the configured `defaultLeader`'s key and file
+/// with the command that chooses another, or nothing for `--leader`, a squad
+/// task's own agent and the default agent.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) struct LeaderOrigin(Option<String>);
+pub(crate) struct LeaderOrigin(Option<ConfiguredLeaderOrigin>);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ConfiguredLeaderOrigin {
+    origin: String,
+    fix: String,
+}
 
 impl LeaderOrigin {
     /// Name the configured leader's key and file on an error that arose for
     /// the leader itself (its trust review, Dockerfile, admission or image),
     /// so a user whose global `defaultLeader` names an agent this repo lacks
-    /// sees where it came from. The error keeps its class, stage and code. A
-    /// `--leader` (or no configured leader) leaves the error as is.
+    /// sees where it came from and how to choose another. The error keeps
+    /// its class, stage and code. A `--leader` (or no configured leader)
+    /// leaves the error as is.
     pub(crate) fn attribute(&self, error: CommandError) -> CommandError {
         match &self.0 {
-            Some(origin) => CommandError::LeaderConfigured {
-                origin: origin.clone(),
+            Some(configured) => CommandError::LeaderConfigured {
+                origin: configured.origin.clone(),
+                fix: configured.fix.clone(),
                 error: Box::new(error),
             },
             None => error,
@@ -336,8 +416,7 @@ pub(crate) enum MissingDockerfilePolicy {
 /// Dockerfile. Under [`MissingDockerfilePolicy::SkipWithWarning`] such agents
 /// are dropped with one warning each, and the returned map may be EMPTY,
 /// which the caller treats as "fall back to discovery". `key_label` is what
-/// messages call the map (`workflows.dynamic.agentsToModels`,
-/// `dynamicWorkflows.agentsToModels`, `squad.agentsToModels`). Case-folded
+/// messages call the map (`workflows.dynamic.agentsToModels`). Case-folded
 /// matches and skips are appended to `warnings` for the caller to surface.
 pub(crate) fn build_effective_agents_to_models(
     configured: &std::collections::HashMap<String, Vec<String>>,
@@ -647,11 +726,28 @@ impl crate::engine::image_prep::ImagePreparationSink for StepImageSink<'_, '_> {
 /// previous image and is reported through
 /// [`UserMessageSink::report_image_stale`]; missing images are left to
 /// [`ensure_agent_image`]. Squad task workspaces use their `squad-<slug>`
-/// stem through the ordinary named tags.
+/// stem through the ordinary named tags. A fired `cancel` stops the builds
+/// and ends the refresh with [`CommandError::Aborted`].
 pub(crate) async fn refresh_stale_workflow_images(
     engines: &Engines,
     session: &Session,
     agents: &[String],
+    cancel: &tokio_util::sync::CancellationToken,
+    sink: &mut dyn UserMessageSink,
+    build_output: Option<&mut dyn BuildOutputTarget>,
+) -> Result<crate::engine::agent::image_freshness::StaleImageRefresh, CommandError> {
+    until_cancelled(
+        cancel,
+        refresh_stale_images(engines, session, agents, cancel, sink, build_output),
+    )
+    .await
+}
+
+async fn refresh_stale_images(
+    engines: &Engines,
+    session: &Session,
+    agents: &[String],
+    cancel: &tokio_util::sync::CancellationToken,
     sink: &mut dyn UserMessageSink,
     build_output: Option<&mut dyn BuildOutputTarget>,
 ) -> Result<crate::engine::agent::image_freshness::StaleImageRefresh, CommandError> {
@@ -692,10 +788,32 @@ pub(crate) async fn refresh_stale_workflow_images(
         &inputs,
         &agents,
         crate::engine::agent::image_freshness::MissingImages::Skip,
+        cancel,
         sink,
         build_output,
     )
     .await
+}
+
+/// Run an image preparation step until `cancel` fires. A fired cancel ends
+/// it with [`CommandError::Aborted`] (the token has already stopped its
+/// builds), never an image failure; an unfired one changes nothing.
+async fn until_cancelled<T>(
+    cancel: &tokio_util::sync::CancellationToken,
+    work: impl std::future::Future<Output = Result<T, CommandError>>,
+) -> Result<T, CommandError> {
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => Err(CommandError::Aborted),
+        result = work => match result {
+            Err(CommandError::Engine(EngineError::ImageAcquisitionCancelled))
+                if cancel.is_cancelled() =>
+            {
+                Err(CommandError::Aborted)
+            }
+            result => result,
+        },
+    }
 }
 
 /// The root-explicit form of [`refresh_stale_workflow_images`] (WI 0105):
@@ -713,16 +831,18 @@ pub(crate) async fn prepare_workflow_images_at(
     inputs: &crate::engine::agent::image_freshness::SessionImageInputs,
     agents: &[String],
     missing: crate::engine::agent::image_freshness::MissingImages,
+    cancel: &tokio_util::sync::CancellationToken,
     sink: &mut dyn UserMessageSink,
     build_output: Option<&mut dyn BuildOutputTarget>,
 ) -> Result<crate::engine::agent::image_freshness::StaleImageRefresh, CommandError> {
     let mut sink = StepImageSink { sink, build_output };
     Ok(
-        crate::engine::agent::image_freshness::prepare_session_images(
+        crate::engine::agent::image_freshness::prepare_session_images_until(
             engines.runtime.clone(),
             inputs,
             agents,
             missing,
+            cancel,
             &mut sink,
         )
         .await?,
@@ -736,14 +856,16 @@ pub(crate) async fn prepare_workflow_images_at(
 /// ([`refresh_stale_workflow_images`]). A missing Dockerfile or a failed
 /// build is a hard error and is never routed through the repair loop. On a
 /// project-owned setup an image failure is mapped exactly as a launch maps
-/// it ([`crate::command::project::agent_launch::image_error`]).
+/// it ([`crate::command::project::agent_launch::image_error`]); a fired
+/// `cancel` stops the build and ends with [`CommandError::Aborted`].
 pub(crate) async fn ensure_agent_image(
     engines: &Engines,
     agent: &str,
     session: &crate::data::session::Session,
+    cancel: &tokio_util::sync::CancellationToken,
     sink: &mut dyn UserMessageSink,
 ) -> Result<(), CommandError> {
-    ensure_agent_image_with_build_output(engines, agent, session, sink, None).await
+    ensure_agent_image_with_build_output(engines, agent, session, cancel, sink, None).await
 }
 
 /// [`ensure_agent_image`] with the raw build output optionally redirected to a
@@ -753,24 +875,26 @@ pub(crate) async fn ensure_agent_image_with_build_output(
     engines: &Engines,
     agent: &str,
     session: &crate::data::session::Session,
+    cancel: &tokio_util::sync::CancellationToken,
     sink: &mut dyn UserMessageSink,
     build_output: Option<&mut dyn BuildOutputTarget>,
 ) -> Result<(), CommandError> {
     let name = crate::data::session::AgentName::new(agent).map_err(EngineError::Data)?;
     let mut sink = StepImageSink { sink, build_output };
-    engines
-        .agent_engine
-        .ensure_agent_image(
-            session,
-            &name,
-            crate::engine::agent::ImageReadiness::WorkflowStep,
-            // A step's preparation is dropped (and its builds stopped) when
-            // its run is cancelled.
-            &tokio_util::sync::CancellationToken::new(),
-            &mut sink,
-        )
-        .await
-        .map_err(|error| crate::command::project::agent_launch::image_error(session, error))
+    let ready = async {
+        engines
+            .agent_engine
+            .ensure_agent_image(
+                session,
+                &name,
+                crate::engine::agent::ImageReadiness::WorkflowStep,
+                cancel,
+                &mut sink,
+            )
+            .await
+            .map_err(|error| crate::command::project::agent_launch::image_error(session, error))
+    };
+    until_cancelled(cancel, ready).await
 }
 
 /// Prepare one agent image on an importing runtime for a squad directory task:

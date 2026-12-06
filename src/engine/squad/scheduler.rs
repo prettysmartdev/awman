@@ -595,8 +595,6 @@ impl SquadScheduler {
             let status = Arc::clone(&self.status);
             let failures = Arc::clone(&self.failure_counts);
             let guidance = effective.guidance.clone();
-            let agents_to_models = effective.agents_to_models.clone();
-            let default_leader = effective.default_leader.clone();
             let clock = self.clock.clone();
             tasks.spawn(async move {
                 let _permit = permit;
@@ -611,8 +609,6 @@ impl SquadScheduler {
                     run_log_dir,
                     run_id,
                     guidance,
-                    agents_to_models,
-                    default_leader,
                     cancel,
                     runtime,
                     resolved_leaders,
@@ -736,8 +732,6 @@ struct EvaluateArgs {
     /// The `running` row the tick already committed for this evaluation.
     run_id: RunId,
     guidance: Option<Vec<String>>,
-    agents_to_models: Option<HashMap<String, Vec<String>>>,
-    default_leader: Option<String>,
     /// Fired by `squad cancel`; also registered in `status.cancellations`.
     cancel: CancellationToken,
     /// Used to stop the task's containers when the run is cancelled.
@@ -761,8 +755,6 @@ async fn evaluate_task(args: EvaluateArgs) {
         run_log_dir,
         run_id,
         guidance,
-        agents_to_models,
-        default_leader,
         cancel,
         runtime,
         resolved_leaders,
@@ -783,8 +775,6 @@ async fn evaluate_task(args: EvaluateArgs) {
         task_dir,
         run_log_dir: run_log_dir.clone(),
         guidance,
-        agents_to_models,
-        default_leader,
         progress: Arc::new(StoreRunProgress {
             store: Arc::clone(&store),
             resolved_leaders: Arc::clone(&resolved_leaders),

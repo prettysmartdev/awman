@@ -136,7 +136,10 @@ impl WorkflowPreflightPlan {
     /// runs use the same agent-setup mode defaults as other launch commands.
     /// `images_prepared`: the caller already made every image ready (a squad
     /// run), so each is only reported. Every image lookup runs on the
-    /// blocking pool.
+    /// blocking pool. A fired `cancel` (the run's) stops the builds and ends
+    /// preparation with [`CommandError::Aborted`], never an unresolved
+    /// prerequisite.
+    #[allow(clippy::too_many_arguments)]
     pub async fn prepare_images(
         &self,
         report: &mut WorkflowPrerequisiteReport,
@@ -144,6 +147,7 @@ impl WorkflowPreflightPlan {
         session: &Session,
         headless: Option<HeadlessDefaults>,
         images_prepared: bool,
+        cancel: &tokio_util::sync::CancellationToken,
         sink: &mut dyn UserMessageSink,
     ) -> Result<(), CommandError> {
         let acquisition = engines.runtime.capabilities().image_acquisition;
@@ -166,7 +170,7 @@ impl WorkflowPreflightPlan {
             .collect();
         if !agents.is_empty() {
             crate::command::commands::workflow_preflight::refresh_stale_workflow_images(
-                engines, session, &agents, sink, None,
+                engines, session, &agents, cancel, sink, None,
             )
             .await?;
         }
@@ -177,6 +181,9 @@ impl WorkflowPreflightPlan {
             else {
                 continue;
             };
+            if cancel.is_cancelled() {
+                return Err(CommandError::Aborted);
+            }
             // A stale installed image is not a missing image. In particular,
             // headless missing-image policy must not block refresh or retry a
             // failed refresh that deliberately retained the old image.
@@ -212,10 +219,14 @@ impl WorkflowPreflightPlan {
             // project base must already be installed, a project-owned setup
             // folder's is built when missing; the image's CLI is checked.
             if let Err(error) = crate::command::commands::workflow_preflight::ensure_agent_image(
-                engines, &agent, session, sink,
+                engines, &agent, session, cancel, sink,
             )
             .await
             {
+                // A cancelled run is not an unresolved prerequisite.
+                if matches!(error, CommandError::Aborted) {
+                    return Err(error);
+                }
                 let check = &mut report.checks[index];
                 check.status = PrerequisiteStatus::Missing;
                 check.explanation = error.to_string();

@@ -276,26 +276,43 @@ awman squad add --name issue-triage --description "…" \
 
 Answering "no more" to everything writes no file at all.
 
-Keys the task file omits are inherited from the repo and global files, so a task can
-narrow its agent pool while keeping the standing `guidance` every task gets; see
+A key the task file sets wins for that task. The agents, models and leader
+it omits come from the `.awman/config.json` of the repository or directory the
+task runs in, then the global file. `workflows.dynamic.guidance` is read from
+the global file and the task file only (the task's entries add to the global
+ones), so a task can narrow its agent pool while keeping the standing
+`guidance` every task gets; see
 [Configuration: Per-task squad settings](07-configuration.md#per-task-squad-settings).
+To change a setting for one task, write it to the task's file, which always
+wins for that task:
+
+```sh
+awman config set workflows.dynamic.defaultLeader claude::claude-opus-4-8 --task issue-triage
+```
 
 The leader is the task's own agent, else the effective
-`workflows.dynamic.defaultLeader` (the task's file over the global one), else
-your default agent (`agents.default`). Its model is the task's own, else the
-default leader's, else the first model the pool lists for that agent (again
-regardless of case). A `defaultLeader` that is not `agent::model` fails the
-run naming the key and the `awman config set workflows.dynamic.defaultLeader
-<agent::model>` that fixes it; a task with no leader at all fails naming
-`awman squad edit <task>` and the two `awman config set` keys that would
-supply one. If an image build fails while a run prepares its images, the run
+`workflows.dynamic.defaultLeader`, else your default agent (`agents.default`).
+Its model is the task's own, else the default leader's, else the first model
+the pool lists for that agent (again regardless of case). A `defaultLeader`
+that is not `agent::model` fails the run naming the file (or environment
+variable) it came from and the command that fixes it for the task,
+`awman config set workflows.dynamic.defaultLeader <agent::model> --task <task>`;
+a task with no leader at all fails naming `awman squad edit <task>` and the
+two `awman config set … --task <task>` commands that would supply one (use
+`--global` instead to set it for every task). When the leader that
+`defaultLeader` chose cannot run (its definition is refused, or its agent
+cannot be admitted), the error says the leader is set by that key and file,
+and names the `--task` and `squad edit` commands that choose another. If an image build fails while a run prepares its images, the run
 fails with the build's own error and the path of its build log.
 
-The leader is offered exactly the agents in the task's effective pool (pool
-names match agents regardless of case, so `Claude` is `claude`), or, when
-there is no pool, every agent with a Dockerfile in the task's repository or
-image context. In a repository task every pool agent needs its
-`.awman/Dockerfile.<agent>` (`awman init --agent <agent>` creates it). A
+The leader is offered exactly the agents in the task's effective pool, or,
+when there is no pool, every agent with a Dockerfile in the task's repository
+or image context. In a repository task every agent in a pool from the task or
+repository file needs its `.awman/Dockerfile.<agent>` (`awman init --agent
+<agent>` creates it); an agent in the global pool with no Dockerfile in the
+repository is skipped with a warning, and when the global pool lists none the
+leader is offered every agent with a Dockerfile, as a dynamic workflow
+does. A
 directory task writes its own recipes, so its pool only needs agents awman
 knows: the first run with a pool prepares every pool agent, and a recipe in
 the task context that the pool does not list is neither offered nor built.
