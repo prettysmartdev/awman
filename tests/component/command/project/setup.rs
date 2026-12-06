@@ -127,15 +127,26 @@ impl AgentRuntimeEngine for Recorder {
     }
     fn inspect_image(
         &self,
-        _: &str,
+        tag: &str,
     ) -> Result<Option<awman::engine::container::runtime::ImageMetadata>, EngineError> {
         self.image_probes
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        // As a real runtime does, an image carries the labels it was last
+        // built with.
+        let labels = self
+            .builds
+            .lock()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|build| build.reference == tag && !self.fail_builds)
+            .map(|build| build.labels.clone())
+            .unwrap_or_default();
         Ok(Some(awman::engine::container::runtime::ImageMetadata {
             id: format!("sha256:{}", "a".repeat(64)),
             manifest_digest: None,
             tags: vec![],
-            labels: Default::default(),
+            labels,
             size_bytes: 0,
         }))
     }
@@ -706,13 +717,11 @@ async fn builds_use_the_project_folder_as_context_and_project_image_names() {
             .as_ref()
             .is_some_and(SetupRoot::is_project_owned));
         assert!(!build.context.starts_with(&w.api) && !build.context.starts_with(&w.web));
-        // An agent recipe is built from a private copy pinned to the base
-        // image under its build lease (gone once the build finished); the
-        // base recipe is the project's own.
-        if build.reference == base {
-            assert!(build.dockerfile.starts_with(w.project_dir()));
-            build.validate_setup_context().unwrap();
-        }
+        // Every recipe is read once and built from a private copy of those
+        // bytes (an agent's pinned to the base image), staged outside the
+        // project folder and gone once the build finished.
+        assert!(!build.dockerfile.starts_with(w.project_dir()));
+        assert!(!build.dockerfile.exists());
     }
     assert_eq!(outcome.summary.image_build, StepStatus::Done);
 }

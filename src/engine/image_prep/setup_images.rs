@@ -1,13 +1,18 @@
 //! A setup root's images: the project base image, then its agent images (the
 //! selected agent first). `ready`'s own images, `init`'s bootstrap, the
 //! post-audit passes of `init`, `ready --refresh` and `project setup`, and
-//! `project setup --build` all run this one pass. A building runtime builds
-//! each image through the preparer's coordinated build (blocking pool,
-//! cross-process build leases, pinned parent recipe), keeping an installed
-//! image unless the policy forces a build; an importing runtime prepares each
-//! agent image through [`AgentImagePreparer::prepare`].
+//! `project setup --build` all run this one pass. A building runtime reads
+//! each recipe once, hashes those bytes and builds a staged copy of them
+//! through [`AgentImagePreparer::build_if_needed`] (blocking pool,
+//! cross-process build leases, the base pinned for its agents), keeping an
+//! installed image unless the policy forces a build or a session setup finds
+//! it stale; an importing runtime prepares each agent image through
+//! [`AgentImagePreparer::prepare`].
 use std::sync::Arc;
 
+use crate::data::execution_event::StaleImageKind;
+use crate::data::image_build_lock::BuildStoreKey;
+use crate::data::image_inputs::RepoKey;
 use crate::data::message::{MessageLevel, UserMessage, UserMessageSink};
 use crate::data::project::SetupRoot;
 use crate::data::ready_image::{ReadyBaseImageResult, ReadyImageResult};
@@ -15,13 +20,16 @@ use crate::data::session::{AgentName, Session};
 use crate::data::setup_step::SetupStep;
 use crate::data::step_status::StepStatus;
 use crate::data::RepoDockerfilePaths;
+use crate::engine::agent::image_freshness::{
+    announce_rebuild, inspect, installed_image, stale_warning, InstalledImage, SessionImageInputs,
+    StagedBuild,
+};
 use crate::engine::agent::registry::SkippedAgentDockerfile;
 use crate::engine::agent::{
     AgentImageFrontend, AgentRegistry, DockerfilePreview, DockerfileSync, ResolvedAgent,
 };
 use crate::engine::agent_runtime::ImageAcquisition;
-use crate::engine::container::BuildRequest;
-use crate::engine::error::EngineError;
+use crate::engine::error::{EngineError, ImageStage};
 
 use super::{AgentImagePreparer, AgentImageRequest, BuildPolicy};
 
@@ -118,7 +126,7 @@ impl SetupImageStatus {
     pub fn base_status(&self) -> StepStatus {
         match &self.base {
             Ok(status) => status.clone(),
-            Err(error) => StepStatus::Failed(error.to_string()),
+            Err(error) => StepStatus::Failed(status_text(error)),
         }
     }
 
@@ -127,7 +135,9 @@ impl SetupImageStatus {
         self.agents
             .iter()
             .filter_map(|(agent, outcome)| match outcome {
-                AgentImageOutcome::Failed(error) => Some(format!("{agent}: {error}")),
+                AgentImageOutcome::Failed(error) => {
+                    Some(format!("{agent}: {}", status_text(error)))
+                }
                 _ => None,
             })
             .collect()
@@ -153,7 +163,7 @@ impl SetupImageStatus {
     /// The base failure, else every agent failure joined.
     pub fn failure(&self) -> Option<String> {
         if let Err(error) = &self.base {
-            return Some(error.to_string());
+            return Some(status_text(error));
         }
         let failures = self.agent_failures();
         (!failures.is_empty()).then(|| failures.join("; "))
@@ -177,6 +187,16 @@ impl SetupImageStatus {
             }
             _ => None,
         }
+    }
+}
+
+/// The text a pass's progress row and summary show for `error`. A stage
+/// failure shows its own one-line reason, since the row already names the
+/// image and its stage; every other error shows in full.
+pub(crate) fn status_text(error: &EngineError) -> String {
+    match error {
+        EngineError::ImageStageFailed { reason, .. } => reason.clone(),
+        other => other.to_string(),
     }
 }
 
@@ -261,22 +281,59 @@ pub(crate) async fn sync_agent_dockerfile(
     Ok(sync)
 }
 
+/// What a building pass did with one image.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PassImage {
+    Built,
+    /// The installed image was kept.
+    Kept,
+    /// A session setup's rebuild of a stale installed image failed; the
+    /// image was kept and `image_stale` reported with this reason.
+    KeptStale(String),
+}
+
 async fn build_setup_images(
     preparer: &AgentImagePreparer,
     images: &SetupImages<'_>,
     frontend: &mut dyn AgentImageFrontend,
 ) -> SetupImageStatus {
     let base_tag = crate::data::image_tags::setup_project_image_tag(images.setup);
+    let inputs = preparer.session_inputs();
     let mut status = SetupImageStatus::new();
-    let base = build_image(
-        preparer,
-        images,
-        &images.steps.base,
-        &base_tag,
-        preparer.project_dockerfile(),
-        images.policy.forces_build(),
-        frontend,
-    )
+    let base = async {
+        let (store, repo) = {
+            let (inputs, runtime) = (inputs.clone(), preparer.runtime.clone());
+            preparer
+                .blocking(move || inputs.build_identity(runtime.as_ref()))
+                .await?
+        };
+        if keeps_installed(preparer, images, &base_tag, images.policy.forces_build()).await? {
+            return Ok((PassImage::Kept, store, repo));
+        }
+        let staged = {
+            let (inputs, tag, no_cache) =
+                (inputs.clone(), base_tag.clone(), images.policy.no_cache());
+            preparer
+                .blocking(move || inputs.stage_project(&tag, no_cache))
+                .await??
+        }
+        .ok_or_else(|| EngineError::ProjectDockerfileMissing {
+            path: inputs.project_dockerfile.clone(),
+            tag: base_tag.clone(),
+        })?;
+        let built = build_staged(
+            preparer,
+            images,
+            &images.steps.base,
+            None,
+            staged,
+            (&store, &repo),
+            images.policy.forces_build(),
+            frontend,
+        )
+        .await?;
+        Ok::<_, EngineError>((built, store, repo))
+    }
     .await
     .map_err(|error| {
         Arc::new(EngineError::BaseImageBuildFailed {
@@ -284,11 +341,15 @@ async fn build_setup_images(
             source: Box::new(error),
         })
     });
-    report_built(&images.steps.base, &base, frontend);
-    if let Err(error) = base {
-        status.base = Err(error);
-        return status;
-    }
+    let (built, store, repo) = match base {
+        Ok(base) => base,
+        Err(error) => {
+            report_built(&images.steps.base, &Err(error.clone()), frontend);
+            status.base = Err(error);
+            return status;
+        }
+    };
+    report_built(&images.steps.base, &Ok(built), frontend);
     status.base = Ok(StepStatus::Done);
     let (agents, untrusted) = pass_agents(images, frontend);
     status.agents = untrusted;
@@ -298,7 +359,18 @@ async fn build_setup_images(
             break;
         }
         let step = images.step(&agent);
-        let built = build_agent(preparer, images, &paths, &base_tag, &agent, &step, frontend).await;
+        let built = build_agent(
+            preparer,
+            images,
+            &inputs,
+            (&store, &repo),
+            &paths,
+            &base_tag,
+            &agent,
+            &step,
+            frontend,
+        )
+        .await;
         report_built(&step, &built, frontend);
         let outcome = match built {
             Ok(_) => AgentImageOutcome::Prepared(StepStatus::Done),
@@ -309,64 +381,185 @@ async fn build_setup_images(
     status
 }
 
-/// Build `tag` from `dockerfile`, unless it is installed and the build is
-/// not `forced`. Reports `step` running before a build; returns whether it
-/// built.
-async fn build_image(
+/// Whether the installed `tag` is kept without reading its recipe: it is
+/// installed, the build is not `forced`, and the policy does not check
+/// freshness (only a session setup rebuilds a stale image).
+async fn keeps_installed(
+    preparer: &AgentImagePreparer,
+    images: &SetupImages<'_>,
+    tag: &str,
+    forced: bool,
+) -> Result<bool, EngineError> {
+    if forced || images.policy == BuildPolicy::SessionSetup {
+        return Ok(false);
+    }
+    preparer.installed(tag).await
+}
+
+/// Build `staged` (the image of `agent`, or the base when `None`) unless
+/// the installed image is kept. An installed image is kept unless the build
+/// is `forced`, except that a session setup rebuilds a stale or unlabeled
+/// one (and a failed rebuild keeps it, reporting `image_stale`). Reports
+/// `step` running before a build. The build runs from the staged copy of
+/// the recipe bytes its inputs label hashes, under the image's build lease.
+#[allow(clippy::too_many_arguments)]
+async fn build_staged(
     preparer: &AgentImagePreparer,
     images: &SetupImages<'_>,
     step: &SetupStep,
-    tag: &str,
-    dockerfile: &std::path::Path,
+    agent: Option<&str>,
+    staged: StagedBuild,
+    (store, repo): (&BuildStoreKey, &RepoKey),
     forced: bool,
     frontend: &mut dyn AgentImageFrontend,
-) -> Result<bool, EngineError> {
-    if !forced && preparer.installed(tag).await {
-        return Ok(false);
-    }
+) -> Result<PassImage, EngineError> {
+    let tag = staged.request.reference.clone();
+    let kept_stale = if forced {
+        None
+    } else {
+        let image = installed_image(preparer, &preparer.runtime, &tag, &staged.inputs).await?;
+        match (&image, image.outdated()) {
+            (InstalledImage::Missing, _) => None,
+            (_, Some(installed)) if images.policy == BuildPolicy::SessionSetup => {
+                announce_rebuild(&tag, &image, frontend);
+                Some(installed)
+            }
+            _ => return Ok(PassImage::Kept),
+        }
+    };
     frontend.report_step_status(step, StepStatus::Running);
-    let request =
-        BuildRequest::for_setup_root(tag, dockerfile, images.setup, images.policy.no_cache())?;
-    preparer
-        .build_runtime_coordinated(request, frontend)
-        .await?;
-    Ok(true)
+    match preparer
+        .build_if_needed(staged.spec(store, repo, forced), frontend)
+        .await
+    {
+        Ok(_) => Ok(PassImage::Built),
+        Err(error @ EngineError::ImageAcquisitionCancelled) => Err(error),
+        Err(error) => match kept_stale {
+            Some(installed) => {
+                let kind = match agent {
+                    Some(_) => StaleImageKind::Agent,
+                    None => StaleImageKind::Project,
+                };
+                let warning = stale_warning(
+                    kind,
+                    agent.map(str::to_string),
+                    &tag,
+                    &staged.inputs,
+                    installed,
+                    &error,
+                );
+                frontend.report_image_stale(&warning);
+                Ok(PassImage::KeptStale(warning.reason))
+            }
+            None => Err(error),
+        },
+    }
 }
 
-/// Report a finished image under `step`: done when it was built, its
-/// failure when it failed. A kept installed image is not reported.
+/// Report a finished image under `step`: done when it was built, a warning
+/// when a failed rebuild kept it, its failure when it failed. A kept
+/// installed image is not reported.
 fn report_built(
     step: &SetupStep,
-    built: &Result<bool, Arc<EngineError>>,
+    built: &Result<PassImage, Arc<EngineError>>,
     frontend: &mut dyn AgentImageFrontend,
 ) {
     match built {
-        Ok(true) => frontend.report_step_status(step, StepStatus::Done),
-        Ok(false) => {}
-        Err(error) => frontend.report_step_status(step, StepStatus::Failed(error.to_string())),
+        Ok(PassImage::Built) => frontend.report_step_status(step, StepStatus::Done),
+        Ok(PassImage::KeptStale(reason)) => {
+            frontend.report_step_status(step, StepStatus::Warn(reason.clone()))
+        }
+        Ok(PassImage::Kept) => {}
+        Err(error) => frontend.report_step_status(step, StepStatus::Failed(status_text(error))),
     }
 }
 
 /// Synchronize `agent`'s generated Dockerfile with its definition, resolved
-/// again, then build it. A rewritten custom recipe is built even when an
-/// image is installed.
+/// again, then build it: its recipe read once, hashed on the base image
+/// installed now (held fixed by the base's build lease) and built from a
+/// staged copy pinned to the base tag. A rewritten custom recipe is built
+/// even when an image is installed.
+#[allow(clippy::too_many_arguments)]
 async fn build_agent(
     preparer: &AgentImagePreparer,
     images: &SetupImages<'_>,
+    inputs: &SessionImageInputs,
+    (store, repo): (&BuildStoreKey, &RepoKey),
     paths: &RepoDockerfilePaths,
     base_tag: &str,
     agent: &str,
     step: &SetupStep,
     frontend: &mut dyn AgentImageFrontend,
-) -> Result<bool, Arc<EngineError>> {
+) -> Result<PassImage, Arc<EngineError>> {
     let definition = resolve(images, agent).map_err(Arc::new)?;
     let built = async {
         let sync = sync_agent_dockerfile(&definition, paths, base_tag, frontend).await?;
         let forced = images.policy.forces_build()
             || definition.is_custom() && sync == DockerfileSync::Written;
         let tag = crate::data::image_tags::setup_agent_image_tag(images.setup, agent);
-        let dockerfile = paths.agent_dockerfile(agent);
-        build_image(preparer, images, step, &tag, &dockerfile, forced, frontend).await
+        if keeps_installed(preparer, images, &tag, forced).await? {
+            return Ok(PassImage::Kept);
+        }
+        let bytes = {
+            let (inputs, agent) = (inputs.clone(), agent.to_string());
+            preparer
+                .blocking(move || inputs.read_agent_recipe(&agent))
+                .await??
+        }
+        .ok_or_else(|| EngineError::AgentDockerfileMissing {
+            agent: agent.to_string(),
+            path: inputs.agent_dockerfile(agent),
+        })?;
+        // Keep the base tag fixed while its id is hashed and the agent
+        // image is built on it.
+        let _base_lease = preparer
+            .build_lock(
+                store.clone(),
+                AgentImagePreparer::normalize_build_reference(base_tag),
+                frontend,
+            )
+            .await
+            .map_err(EngineError::Other)?;
+        let base_id = match inspect(preparer, &preparer.runtime, base_tag).await? {
+            Ok(Some(image)) => image.id,
+            Ok(None) => {
+                return Err(EngineError::AgentRequiresProjectImage {
+                    tag: base_tag.to_string(),
+                })
+            }
+            Err(source) => {
+                return Err(EngineError::ImageUnverifiable {
+                    tag: base_tag.to_string(),
+                    source: Box::new(source),
+                })
+            }
+        };
+        let staged = {
+            let (inputs, agent, tag, base, no_cache) = (
+                inputs.clone(),
+                agent.to_string(),
+                tag.clone(),
+                base_tag.to_string(),
+                images.policy.no_cache(),
+            );
+            preparer
+                .blocking(move || {
+                    let expected = inputs.agent_inputs(&agent, &bytes, &base_id);
+                    inputs.stage_agent(&agent, &tag, &bytes, &base, expected, no_cache)
+                })
+                .await??
+        };
+        build_staged(
+            preparer,
+            images,
+            step,
+            Some(agent),
+            staged,
+            (store, repo),
+            forced,
+            frontend,
+        )
+        .await
     }
     .await;
     built.map_err(|error| Arc::new(crate::engine::agent::custom_build_error(&definition, error)))
@@ -405,7 +598,7 @@ async fn import_setup_images(
         // The preparer owns progress; only a failure or warning is added.
         match &prepared {
             Err(error) => frontend
-                .report_step_status(&images.step(&agent), StepStatus::Failed(error.to_string())),
+                .report_step_status(&images.step(&agent), StepStatus::Failed(status_text(error))),
             Ok(warning @ StepStatus::Warn(_)) => {
                 frontend.report_step_status(&images.step(&agent), warning.clone())
             }
@@ -421,7 +614,12 @@ async fn import_setup_images(
     for result in &status.base_results {
         if status.base.is_ok() {
             status.base = match &result.build {
-                StepStatus::Failed(error) => Err(Arc::new(EngineError::Other(error.clone()))),
+                StepStatus::Failed(reason) => Err(Arc::new(EngineError::ImageStageFailed {
+                    agent: None,
+                    tag: result.tag.clone(),
+                    stage: ImageStage::Build,
+                    reason: reason.clone(),
+                })),
                 other => Ok(other.clone()),
             };
         }
@@ -432,8 +630,10 @@ async fn import_setup_images(
 /// Prepare `agent`'s image on an importing runtime with its cached
 /// definition, keeping its result in `results` when it is worth reporting.
 /// `Ok` carries the import status. A failure keeps the preparer's error (a
-/// local Docker source condition out of its I/O carrier); a failed stage or
-/// a missing source is its one-line message.
+/// local Docker source condition out of its I/O carrier); a failed stage is
+/// its typed [`EngineError::ImageStageFailed`], and an image with no usable
+/// source the typed [`EngineError::ImageSourceMissing`] naming the
+/// configuration that gives it one.
 async fn prepare_agent_image(
     preparer: &mut AgentImagePreparer,
     session: &Session,
@@ -464,7 +664,11 @@ async fn prepare_agent_image(
     let mut result = match (prepared, &missing) {
         (Ok(result), _) => result,
         (Err(EngineError::ImageSourceUnconfigured { .. }), Some(message)) => {
-            return Err(Arc::new(EngineError::Other(message.clone())))
+            return Err(Arc::new(EngineError::ImageSourceMissing {
+                agent: agent.to_string(),
+                tag,
+                guidance: message.clone(),
+            }))
         }
         (Err(e), _) => {
             return Err(Arc::new(
@@ -482,12 +686,21 @@ async fn prepare_agent_image(
             }
         }
     }
-    let error = [&result.build, &result.import]
-        .into_iter()
-        .find_map(|status| match status {
-            StepStatus::Failed(text) => Some(text.clone()),
-            _ => None,
-        });
+    // A failed stage is this agent's typed failure; a warning (a pinned
+    // single-image default for another agent) stays the import status.
+    let error = match (&result.build, &result.import) {
+        (StepStatus::Failed(_), _) | (_, StepStatus::Failed(_)) => {
+            match (&missing, super::stage_error(&result)) {
+                (Some(guidance), _) => Some(EngineError::ImageSourceMissing {
+                    agent: agent.to_string(),
+                    tag: tag.clone(),
+                    guidance: guidance.clone(),
+                }),
+                (None, error) => error,
+            }
+        }
+        _ => None,
+    };
     let status = result.import.clone();
     if !matches!(status, StepStatus::Warn(_)) && result.source_kind.is_some()
         || result.has_failure()
@@ -495,7 +708,7 @@ async fn prepare_agent_image(
         results.push(result);
     }
     match error {
-        Some(error) => Err(Arc::new(EngineError::Other(error))),
+        Some(error) => Err(Arc::new(error)),
         None => Ok(status),
     }
 }

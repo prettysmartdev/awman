@@ -47,7 +47,10 @@ impl World {
         docker_cli_baseline(&docker);
         // The home-directory probe prints environment lines; the metadata
         // query returns JSON. No input labels, so every image looks stale and
-        // is rebuilt, which shows each build's Dockerfile and context.
+        // is rebuilt, which shows each build's Dockerfile and context. A
+        // built image then carries the labels it was built with, as a real
+        // engine's does, so a build's inputs label can be verified.
+        docker.enable_docker_image_store();
         docker
             .on(&["image", "inspect"])
             .stdout(r#"[{"Id":"sha256:journey","Config":{"Labels":{}},"Size":1}]"#);
@@ -1115,11 +1118,12 @@ async fn changing_the_primary_keeps_project_owned_setup_and_its_build_context() 
     );
     let record = w.create("Pinned setup", SetupSource::Project);
     let session = shared(w.tab(record.metadata.id, None, None));
-    let ran = w
+    let first = w
         .run(&session, "exec prompt", &["--agent", "codex", "go"])
         .await;
-    ran.succeeded();
+    first.succeeded();
     let before = session.read().await.agent_image_tag("codex");
+    assert!(!first.builds.is_empty(), "{}", first.output);
 
     let (git, store) = (w.git(), w.store());
     let web = record.metadata.binding_by_slug("web").unwrap().id;
@@ -1145,8 +1149,9 @@ async fn changing_the_primary_keeps_project_owned_setup_and_its_build_context() 
     assert_eq!(launch.host("/awman/project"), record.dir);
     assert_eq!(session.read().await.setup_root().path(), record.dir);
     assert_eq!(session.read().await.agent_image_tag("codex"), before);
-    assert!(!ran.builds.is_empty(), "{}", ran.output);
-    for build in &ran.builds {
+    // The same setup folder builds the same images: the new primary reuses
+    // them, and any build uses the project folder as its context.
+    for build in first.builds.iter().chain(&ran.builds) {
         assert_eq!(Path::new(build.last().unwrap()), record.dir, "{build:?}");
     }
 }

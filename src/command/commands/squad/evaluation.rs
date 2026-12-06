@@ -735,8 +735,6 @@ impl LocalTaskEvaluator {
                 for pool_agent in &pool_agents {
                     ensure_agent_image_with_build_output(
                         &self.engines,
-                        &image_root,
-                        &dockerfiles,
                         pool_agent,
                         &session,
                         &mut sink,
@@ -1083,8 +1081,6 @@ impl LocalTaskEvaluator {
                 for step_agent in &workflow_agents {
                     ensure_agent_image_with_build_output(
                         &self.engines,
-                        &image_root,
-                        &dockerfiles,
                         step_agent,
                         &session,
                         &mut sink,

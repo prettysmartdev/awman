@@ -544,6 +544,7 @@ async fn repeated_launch_ready_and_preflight_reuse_current_images_without_import
     let mut first = preparer(&s, store.clone(), true, source.clone());
     let policy = first
         .missing_image_policy(&tag, "claude", BuildPolicy::CheckOnly)
+        .await
         .unwrap();
     assert_eq!(policy, BuildPolicy::SessionSetup);
     let mut initial = ProgressSink::default();
@@ -594,6 +595,7 @@ async fn repeated_launch_ready_and_preflight_reuse_current_images_without_import
             let mut prep = preparer(&s, store.clone(), true, source.clone());
             assert_eq!(
                 prep.missing_image_policy(&tag, "claude", BuildPolicy::CheckOnly)
+                    .await
                     .unwrap(),
                 BuildPolicy::SessionSetup
             );
@@ -836,8 +838,8 @@ async fn reuse_never_hides_changed_sources_content_receipts_or_explicit_refresh(
     s.finish();
 }
 
-#[test]
-fn missing_image_policy_preserves_installed_disabled_and_unconfigured_behavior() {
+#[tokio::test]
+async fn missing_image_policy_preserves_installed_disabled_and_unconfigured_behavior() {
     use crate::data::config::image_source::ImageSourceSpec;
     let s = TestSandbox::for_test(TestCase::component("engine::image_prep::contracts::missing_image_policy_preserves_installed_disabled_and_unconfigured_behavior"));
     let store = Arc::new(Store::default());
@@ -863,7 +865,7 @@ fn missing_image_policy_preserves_installed_disabled_and_unconfigured_behavior()
                 let mut prep = preparer(&s, store.clone(), enabled, source.clone());
                 for fallback in [BuildPolicy::CheckOnly, BuildPolicy::ImportOnly] {
                     assert_eq!(
-                        prep.missing_image_policy(&tag, "claude", fallback).unwrap(),
+                        prep.missing_image_policy(&tag, "claude", fallback).await.unwrap(),
                         if enabled && source.is_some() && (!installed || matches!(source, Some(crate::data::config::image_source::ImageSourceSpec::AppleStore { .. }) | Some(crate::data::config::image_source::ImageSourceSpec::DockerStore { .. }))) {
                             BuildPolicy::SessionSetup
                         } else {

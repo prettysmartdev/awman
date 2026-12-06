@@ -1,15 +1,17 @@
 //! Named-project pieces every agent launch shares: the mount access a project
-//! session grants, its leases, ACP paths and owned images. A Default session
-//! keeps its own policy (each helper is a no-op or identity there).
+//! session grants, its leases, ACP paths and its image errors. A Default
+//! session keeps its own policy (each helper is a no-op or identity there).
 use crate::{
     command::error::CommandError,
     data::{
         project::{
             ProjectLaunchView, ProjectLeaseStore, ProjectUseLease, ResolvedProjectWorkspace,
+            SetupSource,
         },
         session::{AgentName, Session},
         workspace::{WorkspaceAccess, WORKSPACE_GUEST_PATH},
     },
+    engine::error::EngineError,
 };
 use std::{path::PathBuf, sync::Arc};
 
@@ -99,7 +101,7 @@ pub(crate) fn acp_paths(
                 plan.primary_cwd(),
                 plan.access(),
             )
-            .map_err(crate::engine::error::EngineError::from)?;
+            .map_err(EngineError::from)?;
             Ok(AcpPaths {
                 cwd: view.cwd().into(),
                 dirs: view
@@ -112,100 +114,26 @@ pub(crate) fn acp_paths(
     }
 }
 
-/// Project-owned preparation uses the selected setup family throughout. The
-/// legacy agent availability helper still assumes Dockerfiles live in a repo.
-pub(crate) async fn ensure_owned_images(
-    engine: &crate::engine::agent::AgentEngine,
-    session: &Session,
-    agent: &AgentName,
-    sink: &mut dyn crate::data::message::UserMessageSink,
-) -> Result<bool, CommandError> {
-    use crate::data::{project::SetupSource, step_status::StepStatus};
-    use crate::engine::{agent::image_freshness, agent_runtime::ImageAcquisition, image_prep::*};
-    if session
+/// The command error for `error` from making `session`'s agent image ready
+/// ([`crate::engine::agent::AgentEngine::ensure_agent_image`]). A session on
+/// project-owned setup names its project when an image stage failed or has
+/// no source, so the fix points at that project; every other error keeps
+/// its own typed form.
+pub(crate) fn image_error(session: &Session, error: EngineError) -> CommandError {
+    let owned = session
         .project()
-        .is_none_or(|p| p.setup_source != SetupSource::Project)
-        || session.lease_images().is_some()
-    {
-        return Ok(false);
-    }
-    let root = image_setup_root(session);
-    let definition = engine.resolve_definition(session, agent)?;
-    let paths = crate::data::RepoDockerfilePaths::new(root.path());
-    let synced = crate::engine::agent::provision_agent_dockerfile(
-        &definition,
-        &paths,
-        &session.project_image_tag(),
-    )
-    .await?;
-    for text in synced.warnings {
-        sink.write_message(crate::data::message::UserMessage {
-            level: crate::data::message::MessageLevel::Warning,
-            text,
-        });
-    }
-    let runtime = engine.runtime().clone();
-    let mut output = MessageSink(sink);
-    match runtime.capabilities().image_acquisition {
-        ImageAcquisition::Build => {
-            let inputs = image_freshness::SessionImageInputs::for_session(session)?;
-            image_freshness::prepare_session_images(
-                runtime.clone(),
-                &inputs,
-                &[agent.as_str().into()],
-                image_freshness::MissingImages::Build,
-                &mut output,
-            )
-            .await?;
-        }
-        ImageAcquisition::Import => {
-            let config = session.effective_config();
-            let mut preparer = AgentImagePreparer::new(
-                config.builtin_settings()?,
-                runtime.clone(),
-                crate::data::fs::data_paths::data_home(session.env())?.into(),
-                ImageBuildContext::for_session(session, session.configured_agent().as_str()),
-            )
-            .with_setup_root(root)
-            .with_definition_env(session.env().clone())
-            .with_definition(definition);
-            let tag = session.agent_image_tag(agent.as_str());
-            let policy =
-                preparer.missing_image_policy(&tag, agent.as_str(), BuildPolicy::CheckOnly)?;
-            let prepared = preparer
-                .prepare(
-                    &AgentImageRequest {
-                        tag: &tag,
-                        agent: agent.as_str(),
-                        policy,
-                    },
-                    &mut output,
-                )
-                .await?;
-            for status in [prepared.build, prepared.import] {
-                if let StepStatus::Failed(reason) | StepStatus::Warn(reason) = status {
-                    return Err(image_unavailable(session, reason));
-                }
-            }
-        }
-        _ => {
-            return Err(CommandError::ProjectRuntimeUnsupported {
-                runtime: runtime.display_name().into(),
-            })
-        }
-    }
-    if !runtime.image_exists(&session.agent_image_tag(agent.as_str()))? {
-        return Err(image_unavailable(session, "it was not prepared".into()));
-    }
-    Ok(true)
-}
-
-fn image_unavailable(session: &Session, reason: String) -> CommandError {
-    CommandError::ProjectAgentImageUnavailable {
-        name: session
-            .project()
-            .map(|pin| pin.name.to_string())
-            .unwrap_or_default(),
-        reason,
+        .is_some_and(|pin| pin.setup_source == SetupSource::Project);
+    match error {
+        EngineError::ImageStageFailed { reason, .. }
+        | EngineError::ImageSourceMissing {
+            guidance: reason, ..
+        } if owned => CommandError::ProjectAgentImageUnavailable {
+            name: session
+                .project()
+                .map(|pin| pin.name.to_string())
+                .unwrap_or_default(),
+            reason,
+        },
+        error => error.into(),
     }
 }

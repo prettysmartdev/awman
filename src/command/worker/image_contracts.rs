@@ -787,25 +787,14 @@ async fn bound_lease_preflight_reuses_prepared_agents_and_refuses_unbound_agents
     let mut session = session(&s, "bound-checkout", Some("FROM scratch\n"));
     provision(&s, &mut session, runtime.clone(), db, &lease).await;
     let engines = engines(&session, runtime.clone());
-    let paths = crate::data::RepoDockerfilePaths::new(session.git_root());
     let mut sink = CleanSink(Default::default());
     crate::command::commands::workflow_preflight::ensure_agent_image(
-        &engines,
-        session.git_root(),
-        &paths,
-        "claude",
-        &session,
-        &mut sink,
+        &engines, "claude", &session, &mut sink,
     )
     .await
     .unwrap();
     let error = crate::command::commands::workflow_preflight::ensure_agent_image(
-        &engines,
-        session.git_root(),
-        &paths,
-        "codex",
-        &session,
-        &mut sink,
+        &engines, "codex", &session, &mut sink,
     )
     .await
     .unwrap_err();

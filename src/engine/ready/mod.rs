@@ -82,6 +82,10 @@ pub struct ReadyEngine {
     /// untrusted). Their rows and failures are the pass's; the other-agent
     /// check does not decide or report them again.
     settled: Vec<String>,
+    /// Why the selected agent's image is not ready (its base, its own
+    /// preparation or its CLI), from the last image pass: the typed launch
+    /// failure an audit reports instead of starting.
+    image_error: Option<Arc<EngineError>>,
 }
 
 impl ReadyEngine {
@@ -147,17 +151,8 @@ impl ReadyEngine {
             };
         // The ping must never run inside any bound checkout or the project
         // setup folder, so every pinned binding root is excluded as well.
-        let mut checkout_roots = vec![
-            session.git_root().to_path_buf(),
-            session.working_dir().to_path_buf(),
-            session.definition_root().to_path_buf(),
-        ];
-        if let Some(pin) = session.project() {
-            checkout_roots.extend(pin.bindings.iter().map(|b| b.host_root.clone()));
-            checkout_roots.push(pin.setup_root.path().to_path_buf());
-        }
-        let host_agent =
-            HostAgentPinger::with_env(session.env().clone()).with_checkout_roots(checkout_roots);
+        let host_agent = HostAgentPinger::with_env(session.env().clone())
+            .with_checkout_roots(host_agent::ping_excluded_roots(&session, None));
         Self {
             session,
             runtime: runtime.clone(),
@@ -169,6 +164,7 @@ impl ReadyEngine {
             definition: None,
             preparer,
             settled: Vec::new(),
+            image_error: None,
         }
     }
 

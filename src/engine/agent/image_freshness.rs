@@ -114,12 +114,6 @@ impl SessionImageInputs {
         }
     }
 
-    fn runtime_request(&self, tag: &str, dockerfile: &Path) -> BuildRequest {
-        let mut request = BuildRequest::runtime(tag, dockerfile, &self.git_root, false);
-        request.setup_root = self.setup_root.clone();
-        request
-    }
-
     pub fn at(
         image_root: &Path,
         project_dockerfile: &Path,
@@ -133,6 +127,151 @@ impl SessionImageInputs {
             setup_root: None,
         })
     }
+
+    /// The build-lease store and the `dev.awman.repo` label of these
+    /// images. Reads the Docker context configuration and asks Git for the
+    /// origin remote: call it on the blocking pool.
+    pub(crate) fn build_identity(
+        &self,
+        runtime: &dyn AgentRuntimeEngine,
+    ) -> (BuildStoreKey, crate::data::image_inputs::RepoKey) {
+        let store = runtime_build_store(runtime, &self.env);
+        let repo = match &self.setup_root {
+            Some(root) => crate::engine::image_prep::setup_repo_key(root, &self.env),
+            None => crate::engine::image_prep::repo_key(&self.git_root, &self.env),
+        };
+        (store, repo)
+    }
+
+    /// Read the project recipe once, hash exactly those bytes and stage a
+    /// private copy of them for the build, so what is built is what the
+    /// inputs label records (security review M8/M9). `Ok(None)` when there
+    /// is no recipe. File I/O: call it on the blocking pool.
+    pub(crate) fn stage_project(
+        &self,
+        tag: &str,
+        no_cache: bool,
+    ) -> Result<Option<StagedBuild>, EngineError> {
+        let owned = self.setup_root.is_some();
+        let Some(staged) = stage_project_recipe(
+            &self.data_home,
+            &self.git_root,
+            &self.project_dockerfile,
+            owned,
+        )?
+        else {
+            return Ok(None);
+        };
+        let request =
+            self.staged_request(tag, &self.project_dockerfile, staged.file.path(), no_cache)?;
+        Ok(Some(StagedBuild {
+            request,
+            inputs: staged.hash.clone(),
+            _recipe: StagedCopy::Project { _copy: staged },
+        }))
+    }
+
+    /// `agent`'s recipe bytes, read once. A project-owned setup folder is
+    /// agent-writable, so its recipe is read without following any link.
+    /// `Ok(None)` when there is no recipe. File I/O: call it on the
+    /// blocking pool.
+    pub(crate) fn read_agent_recipe(&self, agent: &str) -> Result<Option<Vec<u8>>, EngineError> {
+        match &self.setup_root {
+            Some(_) => read_setup_recipe(&self.git_root, agent),
+            None => read_optional(&self.agent_dockerfile(agent)),
+        }
+    }
+
+    /// `agent`'s recipe path in these images' root.
+    pub(crate) fn agent_dockerfile(&self, agent: &str) -> PathBuf {
+        RepoDockerfilePaths::new(&self.git_root).agent_dockerfile(agent)
+    }
+
+    /// The inputs hash of `agent`'s image built from `bytes` on the project
+    /// image `project_id`. Reads the recipe's build inputs: call it on the
+    /// blocking pool.
+    pub(crate) fn agent_inputs(&self, agent: &str, bytes: &[u8], project_id: &str) -> InputsHash {
+        crate::data::image_inputs::agent_inputs_hash_in(&self.git_root, agent, bytes, project_id)
+    }
+
+    /// Stage `bytes` (the recipe [`Self::read_agent_recipe`] returned and
+    /// [`Self::agent_inputs`] hashed as `inputs`) for a build of `tag`, with
+    /// its `FROM` pinned to `base` (BuildKit cannot use a local image ID
+    /// there). File I/O: call it on the blocking pool.
+    pub(crate) fn stage_agent(
+        &self,
+        agent: &str,
+        tag: &str,
+        bytes: &[u8],
+        base: &str,
+        inputs: InputsHash,
+        no_cache: bool,
+    ) -> Result<StagedBuild, EngineError> {
+        let dockerfile = self.agent_dockerfile(agent);
+        let pinned = PinnedRecipe::stage(
+            &self.data_home.join("image-recipes"),
+            &self.git_root,
+            &dockerfile,
+            bytes,
+            base,
+        )?;
+        let request = self.staged_request(tag, &dockerfile, pinned.path(), no_cache)?;
+        Ok(StagedBuild {
+            request,
+            inputs,
+            _recipe: StagedCopy::Agent { _copy: pinned },
+        })
+    }
+
+    /// A runtime build of `tag` from `dockerfile`'s staged copy `staged`.
+    fn staged_request(
+        &self,
+        tag: &str,
+        dockerfile: &Path,
+        staged: &Path,
+        no_cache: bool,
+    ) -> Result<BuildRequest, EngineError> {
+        let mut request = match &self.setup_root {
+            Some(root) => BuildRequest::for_setup_root(tag, dockerfile, root, no_cache)?,
+            None => BuildRequest::runtime(tag, dockerfile, &self.git_root, no_cache),
+        };
+        request.use_staged_recipe(staged);
+        Ok(request)
+    }
+}
+
+/// A build whose recipe was read once and staged privately: the request
+/// builds only the staged copy, and `inputs` is the hash of those bytes.
+/// The copy is removed when this is dropped, so keep it alive until the
+/// build finishes.
+pub(crate) struct StagedBuild {
+    pub request: BuildRequest,
+    pub inputs: InputsHash,
+    _recipe: StagedCopy,
+}
+
+impl StagedBuild {
+    /// The build specification for this staged build.
+    pub(crate) fn spec(
+        &self,
+        store: &BuildStoreKey,
+        repo: &crate::data::image_inputs::RepoKey,
+        force: bool,
+    ) -> ImageBuildSpec {
+        ImageBuildSpec {
+            request: self.request.clone(),
+            store: store.clone(),
+            inputs: self.inputs.clone(),
+            repo: repo.clone(),
+            force,
+        }
+    }
+}
+
+/// The private recipe copy a [`StagedBuild`] keeps alive.
+enum StagedCopy {
+    Project { _copy: StagedProjectRecipe },
+    Agent { _copy: PinnedRecipe },
 }
 
 /// What a freshness pass does with an image that is not installed at all.
@@ -141,8 +280,33 @@ pub enum MissingImages {
     /// Leave it to the caller's own missing-image path (the WI 0163 refresh).
     Skip,
     /// Build it under the same lease and labels as a refresh. There is no
-    /// installed image to fall back to, so a failed build is an error.
+    /// installed image to fall back to, so a failed build is an error. An
+    /// installed image whose metadata cannot be read fails closed: a run
+    /// that pins image identity (a squad directory task, a launch from a
+    /// project-owned setup folder) must establish what it runs.
     Build,
+    /// [`Self::Build`] for a launch from a repository: an installed image
+    /// whose metadata cannot be read is reused with a warning, as a refresh
+    /// reuses it; only an image whose existence cannot be established fails.
+    BuildTrustingInstalled,
+    /// Build a missing image as [`Self::Build`] does, but keep every
+    /// installed image as it is (only its existence is asked): the caller
+    /// already ran one refresh pass for its whole agent pool (a workflow or
+    /// squad step), so a failed refresh is not attempted again per agent.
+    BuildMissingOnly,
+}
+
+impl MissingImages {
+    /// Whether a missing image is built (and its failure is an error).
+    fn builds(self) -> bool {
+        !matches!(self, Self::Skip)
+    }
+
+    /// Whether an installed image whose metadata cannot be read fails the
+    /// pass instead of being reused with a warning.
+    fn fails_closed(self) -> bool {
+        matches!(self, Self::Build)
+    }
 }
 
 /// What one refresh did. Warnings have already been reported to the sink.
@@ -180,6 +344,10 @@ where
 /// skipped). The project image is decided before the agents, whose hash
 /// covers the project image id actually installed afterwards, so a changed
 /// base refreshes every dependent agent and an unchanged one reuses them.
+///
+/// Every recipe is read once, hashed, and built from a private staged copy
+/// of exactly those bytes. Every file read, image lookup and build runs on
+/// the blocking pool.
 pub async fn prepare_session_images<S>(
     runtime: Arc<dyn AgentRuntimeEngine>,
     inputs: &SessionImageInputs,
@@ -203,85 +371,69 @@ where
             default_agent: String::new(),
         },
     );
-    let store = runtime_build_store(runtime.as_ref(), &inputs.env);
     let preparer = match &inputs.setup_root {
         Some(root) => preparer.with_setup_root(root.clone()),
         None => preparer,
     };
-    let repo = match &inputs.setup_root {
-        Some(root) => crate::engine::image_prep::setup_repo_key(root, &inputs.env),
-        None => crate::engine::image_prep::repo_key(&inputs.git_root, &inputs.env),
+    let (store, repo) = {
+        let (inputs, runtime) = (inputs.clone(), runtime.clone());
+        preparer
+            .blocking(move || inputs.build_identity(runtime.as_ref()))
+            .await?
     };
-    let root = inputs.git_root.as_path();
 
     // Project image first: every agent image is layered on it and keyed on
     // its id.
     let project_tag = inputs.project_tag();
-    // A project-owned recipe is agent-writable: read it once (bounded, no
-    // link, regular file), hash those bytes and build exactly them from a
-    // private copy, so a concurrent swap cannot change what is built under
-    // the recorded inputs label (security review M8/M9).
-    let staged_project = match &inputs.setup_root {
-        Some(_) => stage_project_recipe(&inputs.data_home, root, &inputs.project_dockerfile)?,
-        None => None,
+    let staged = {
+        let (inputs, tag) = (inputs.clone(), project_tag.clone());
+        preparer
+            .blocking(move || inputs.stage_project(&tag, false))
+            .await??
     };
-    let project_expected = match (&inputs.setup_root, &staged_project) {
-        (Some(_), staged) => staged.as_ref().map(|s| s.hash.clone()),
-        (None, _) => {
-            crate::engine::image_prep::project_inputs_from_disk(root, &inputs.project_dockerfile)?
-        }
-    };
-    if let Some(expected) = project_expected {
-        if let Some(installed) = image_decision(
-            &preparer,
-            runtime.as_ref(),
-            &project_tag,
-            &expected,
-            missing,
-            sink,
-        )? {
-            let request = match &staged_project {
-                Some(staged) => {
-                    let mut request = inputs.runtime_request(&project_tag, staged.file.path());
-                    request.use_staged_recipe(staged.file.path());
-                    request
-                }
-                None => inputs.runtime_request(&project_tag, &inputs.project_dockerfile),
-            };
-            rebuild(
+    match staged {
+        Some(staged) => {
+            if let Some(installed) = image_decision(
                 &preparer,
-                ImageBuildSpec {
-                    request,
-                    store: store.clone(),
-                    inputs: expected,
-                    repo: repo.clone(),
-                    force: false,
-                },
-                StaleTarget {
-                    kind: StaleImageKind::Project,
-                    agent: None,
-                    installed,
-                },
-                &mut refresh,
+                &runtime,
+                &project_tag,
+                &staged.inputs,
+                missing,
                 sink,
             )
-            .await?;
+            .await?
+            {
+                rebuild(
+                    &preparer,
+                    staged.spec(&store, &repo, false),
+                    StaleTarget {
+                        kind: StaleImageKind::Project,
+                        agent: None,
+                        installed,
+                    },
+                    &mut refresh,
+                    sink,
+                )
+                .await?;
+            }
         }
-    } else if missing == MissingImages::Build {
-        return Err(EngineError::Other(format!(
-            "no project Dockerfile at {}; cannot build {project_tag}",
-            inputs.project_dockerfile.display()
-        )));
+        // Without a recipe an installed project image is used as it is; a
+        // missing one cannot be built.
+        None if missing.builds() && !is_installed(&preparer, &runtime, &project_tag).await? => {
+            return Err(EngineError::ProjectDockerfileMissing {
+                path: inputs.project_dockerfile.clone(),
+                tag: project_tag,
+            });
+        }
+        None => {}
     }
 
-    let paths = RepoDockerfilePaths::new(root);
     for agent in agents {
-        let dockerfile = paths.agent_dockerfile(agent);
-        // A project folder is agent-writable: never copy what a linked
-        // recipe points at into a build.
-        let recipe = match &inputs.setup_root {
-            Some(_) => read_setup_recipe(root, agent)?,
-            None => read_optional(&dockerfile)?,
+        let recipe = {
+            let (inputs, agent) = (inputs.clone(), agent.clone());
+            preparer
+                .blocking(move || inputs.read_agent_recipe(&agent))
+                .await??
         };
         let Some(bytes) = recipe else {
             continue;
@@ -298,11 +450,17 @@ where
             .map_err(EngineError::Other)?;
         // The project image actually installed now: rebuilt above, or the
         // previous one kept after a failed rebuild.
-        let project_id = match runtime.inspect_image(&project_tag) {
+        // A runtime without image metadata cannot hash (or verify) an agent
+        // build: its agent images are left as they are, and a caller that
+        // needs one checks that it is installed.
+        let project_id = match inspect(&preparer, &runtime, &project_tag).await? {
             Ok(Some(image)) => image.id,
             Ok(None) => break,
-            Err(error) if missing == MissingImages::Build => {
-                return Err(unverifiable(&project_tag, &error))
+            Err(error) if missing.fails_closed() && !metadata_unsupported(&error) => {
+                return Err(EngineError::ImageUnverifiable {
+                    tag: project_tag,
+                    source: Box::new(error),
+                })
             }
             Err(error) => {
                 skip_unreadable(&project_tag, &error, sink);
@@ -310,31 +468,34 @@ where
             }
         };
         let tag = inputs.agent_tag(agent);
-        let expected =
-            crate::data::image_inputs::agent_inputs_hash_in(root, agent, &bytes, &project_id);
+        let (bytes, expected) = {
+            let (inputs, agent) = (inputs.clone(), agent.clone());
+            preparer
+                .blocking(move || {
+                    let expected = inputs.agent_inputs(&agent, &bytes, &project_id);
+                    (bytes, expected)
+                })
+                .await?
+        };
         let Some(installed) =
-            image_decision(&preparer, runtime.as_ref(), &tag, &expected, missing, sink)?
+            image_decision(&preparer, &runtime, &tag, &expected, missing, sink).await?
         else {
             continue;
         };
-        let pinned = PinnedRecipe::stage(
-            &inputs.data_home.join("image-recipes"),
-            root,
-            &dockerfile,
-            &bytes,
-            &project_tag,
-        )?;
-        let mut request = inputs.runtime_request(&tag, pinned.path());
-        request.use_staged_recipe(pinned.path());
+        let staged = {
+            let (inputs, agent, tag, base) = (
+                inputs.clone(),
+                agent.clone(),
+                tag.clone(),
+                project_tag.clone(),
+            );
+            preparer
+                .blocking(move || inputs.stage_agent(&agent, &tag, &bytes, &base, expected, false))
+                .await??
+        };
         rebuild(
             &preparer,
-            ImageBuildSpec {
-                request,
-                store: store.clone(),
-                inputs: expected,
-                repo: repo.clone(),
-                force: false,
-            },
+            staged.spec(&store, &repo, false),
             StaleTarget {
                 kind: StaleImageKind::Agent,
                 agent: Some(agent.clone()),
@@ -346,6 +507,28 @@ where
         .await?;
     }
     Ok(refresh)
+}
+
+/// The installed image under `tag`, looked up on the blocking pool. The
+/// outer error is the blocking pool's; the inner one the runtime's.
+pub(crate) async fn inspect(
+    preparer: &AgentImagePreparer,
+    runtime: &Arc<dyn AgentRuntimeEngine>,
+    tag: &str,
+) -> Result<Result<Option<ImageMetadata>, EngineError>, EngineError> {
+    let (runtime, tag) = (runtime.clone(), tag.to_string());
+    preparer.blocking(move || runtime.inspect_image(&tag)).await
+}
+
+/// Whether `tag` is installed, for a runtime that cannot report image
+/// metadata, looked up on the blocking pool.
+async fn exists(
+    preparer: &AgentImagePreparer,
+    runtime: &Arc<dyn AgentRuntimeEngine>,
+    tag: &str,
+) -> Result<Result<bool, EngineError>, EngineError> {
+    let (runtime, tag) = (runtime.clone(), tag.to_string());
+    preparer.blocking(move || runtime.image_exists(&tag)).await
 }
 
 /// A project base recipe read once and copied privately (M8/M9).
@@ -397,12 +580,25 @@ pub(crate) fn read_setup_file_bounded(
     Ok(Some(bytes))
 }
 
+/// Read the project recipe at `dockerfile` once, hash those bytes and copy
+/// them privately (with any recipe-specific ignore policy beside the copy).
+/// A project-owned (`owned`) recipe is agent-writable setup: it is read
+/// bounded, as a regular file, without following a link. A repository
+/// recipe keeps the ordinary read the project hash has always used.
 fn stage_project_recipe(
     data_home: &std::path::Path,
     root: &std::path::Path,
     dockerfile: &std::path::Path,
+    owned: bool,
 ) -> Result<Option<StagedProjectRecipe>, EngineError> {
-    let Some(bytes) = read_setup_file_bounded(dockerfile, MAX_PROJECT_RECIPE_BYTES)? else {
+    let read = |path: &std::path::Path| {
+        if owned {
+            read_setup_file_bounded(path, MAX_PROJECT_RECIPE_BYTES)
+        } else {
+            read_optional(path)
+        }
+    };
+    let Some(bytes) = read(dockerfile)? else {
         return Ok(None);
     };
     let rel = dockerfile
@@ -424,10 +620,7 @@ fn stage_project_recipe(
     // Keep a recipe-specific ignore policy beside the private copy.
     let mut ignore_name = dockerfile.as_os_str().to_owned();
     ignore_name.push(".dockerignore");
-    let ignore = match read_setup_file_bounded(
-        std::path::Path::new(&ignore_name),
-        MAX_PROJECT_RECIPE_BYTES,
-    )? {
+    let ignore = match read(std::path::Path::new(&ignore_name))? {
         Some(policy) => {
             let mut target = file.path().as_os_str().to_owned();
             target.push(".dockerignore");
@@ -555,95 +748,184 @@ enum Installed {
     Nothing,
 }
 
-/// `Some(what is installed)` when `tag` must be built: stale or unlabeled,
-/// or missing under [`MissingImages::Build`]. `None` reuses (or skips) it.
-fn image_decision<S: ImagePreparationSink + ?Sized>(
+/// What is installed under a tag, against the inputs it should carry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum InstalledImage {
+    Missing,
+    /// Its inputs label matches.
+    Fresh,
+    /// Installed with another inputs label (carried here).
+    Stale(String),
+    /// Installed without an inputs label (built by an older awman).
+    Unlabelled,
+    /// Installed on a runtime that cannot report image metadata.
+    Unchecked,
+}
+
+impl InstalledImage {
+    /// The installed inputs label a failed rebuild keeps, when the image is
+    /// stale or unlabeled.
+    pub(crate) fn outdated(&self) -> Option<Option<String>> {
+        match self {
+            Self::Stale(label) => Some(Some(label.clone())),
+            Self::Unlabelled => Some(None),
+            _ => None,
+        }
+    }
+}
+
+/// Look up what is installed under `tag` on the blocking pool. One rule
+/// for every caller that prepares a run: a runtime that cannot report image
+/// metadata still answers existence, and any other failed lookup fails
+/// closed with [`EngineError::ImageUnverifiable`] (an unreadable image is
+/// neither absent nor safely reusable).
+pub(crate) async fn installed_image(
     preparer: &AgentImagePreparer,
-    runtime: &dyn AgentRuntimeEngine,
+    runtime: &Arc<dyn AgentRuntimeEngine>,
+    tag: &str,
+    expected: &InputsHash,
+) -> Result<InstalledImage, EngineError> {
+    let unverifiable = |source| EngineError::ImageUnverifiable {
+        tag: tag.to_string(),
+        source: Box::new(source),
+    };
+    match inspect(preparer, runtime, tag).await? {
+        Ok(image) => Ok(match ImageFreshness::from_image(image, expected) {
+            ImageFreshness::Missing => InstalledImage::Missing,
+            ImageFreshness::Fresh(_) => InstalledImage::Fresh,
+            ImageFreshness::Stale(image) => {
+                InstalledImage::Stale(image.labels.get(INPUTS_LABEL).cloned().unwrap_or_default())
+            }
+            ImageFreshness::Unlabelled(_) => InstalledImage::Unlabelled,
+        }),
+        Err(error) if metadata_unsupported(&error) => {
+            match exists(preparer, runtime, tag)
+                .await?
+                .map_err(unverifiable)?
+            {
+                true => Ok(InstalledImage::Unchecked),
+                false => Ok(InstalledImage::Missing),
+            }
+        }
+        Err(error) => Err(unverifiable(error)),
+    }
+}
+
+/// Say why an outdated installed `image` is about to be rebuilt.
+pub(crate) fn announce_rebuild<S: ImagePreparationSink + ?Sized>(
+    tag: &str,
+    image: &InstalledImage,
+    sink: &mut S,
+) {
+    let text = match image {
+        InstalledImage::Stale(_) => {
+            format!("Image {tag} is out of date with its Dockerfile; rebuilding…")
+        }
+        InstalledImage::Unlabelled => {
+            format!("Image {tag} has no inputs label (built by an older awman); rebuilding…")
+        }
+        _ => return,
+    };
+    sink.write_message(UserMessage {
+        level: MessageLevel::Info,
+        text,
+    });
+}
+
+/// `Some(what is installed)` when `tag` must be built: stale or unlabeled
+/// (unless the caller keeps installed images), or missing when the caller
+/// builds missing images. `None` reuses (or skips) it. An installed image
+/// whose metadata cannot be read is reused with a warning unless the mode
+/// fails closed ([`MissingImages::Build`]).
+async fn image_decision<S: ImagePreparationSink + ?Sized>(
+    preparer: &AgentImagePreparer,
+    runtime: &Arc<dyn AgentRuntimeEngine>,
     tag: &str,
     expected: &InputsHash,
     missing: MissingImages,
     sink: &mut S,
 ) -> Result<Option<Installed>, EngineError> {
-    if missing == MissingImages::Build {
-        match preparer.freshness(tag, expected) {
-            Ok(ImageFreshness::Missing) => return Ok(Some(Installed::Nothing)),
-            // A runtime that cannot report metadata still answers existence.
-            Err(error) if metadata_unsupported(&error) => match runtime.image_exists(tag) {
-                Ok(false) => return Ok(Some(Installed::Nothing)),
-                Ok(true) => {}
-                Err(error) => return Err(unverifiable(tag, &error)),
-            },
-            // Preparing a run must establish what it runs: an unreadable
-            // image is neither fresh nor safely reusable.
-            Err(error) => return Err(unverifiable(tag, &error)),
-            Ok(_) => {}
-        }
+    if missing == MissingImages::BuildMissingOnly {
+        let present = is_installed(preparer, runtime, tag).await?;
+        return Ok((!present).then_some(Installed::Nothing));
     }
-    Ok(stale_image(preparer, tag, expected, sink).map(Installed::Kept))
+    let image = match installed_image(preparer, runtime, tag, expected).await {
+        Ok(image) => image,
+        Err(EngineError::ImageUnverifiable { source, .. }) if !missing.fails_closed() => {
+            if missing.builds() && !is_installed(preparer, runtime, tag).await? {
+                return Ok(Some(Installed::Nothing));
+            }
+            skip_unreadable(tag, &source, sink);
+            return Ok(None);
+        }
+        Err(error) => return Err(error),
+    };
+    if image == InstalledImage::Missing {
+        return Ok(missing.builds().then_some(Installed::Nothing));
+    }
+    let Some(installed) = image.outdated() else {
+        return Ok(None);
+    };
+    announce_rebuild(tag, &image, sink);
+    Ok(Some(Installed::Kept(installed)))
 }
 
-fn metadata_unsupported(error: &EngineError) -> bool {
-    matches!(
-        error,
-        EngineError::UnsupportedOnRuntime { .. } | EngineError::NotImplemented(_)
-    )
-}
-
-fn unverifiable(tag: &str, error: &EngineError) -> EngineError {
-    EngineError::Other(format!(
-        "could not verify image {tag} for this run ({error}); \
-         check that the container runtime is reachable and try again"
-    ))
-}
-
-/// `Some(installed label)` when `tag` is installed but stale or unlabeled.
-fn stale_image<S: ImagePreparationSink + ?Sized>(
+/// Whether `tag` is installed, asked on the blocking pool; a failed lookup
+/// fails closed with [`EngineError::ImageUnverifiable`].
+async fn is_installed(
     preparer: &AgentImagePreparer,
+    runtime: &Arc<dyn AgentRuntimeEngine>,
     tag: &str,
-    expected: &InputsHash,
-    sink: &mut S,
-) -> Option<Option<String>> {
-    let label = |image: &ImageMetadata| image.labels.get(INPUTS_LABEL).cloned();
-    match preparer.freshness(tag, expected) {
-        Ok(ImageFreshness::Fresh(_) | ImageFreshness::Missing) => None,
-        Ok(ImageFreshness::Stale(image)) => {
-            sink.write_message(UserMessage {
-                level: MessageLevel::Info,
-                text: format!("Image {tag} is out of date with its Dockerfile; rebuilding…"),
-            });
-            Some(label(&image))
-        }
-        Ok(ImageFreshness::Unlabelled(_)) => {
-            sink.write_message(UserMessage {
-                level: MessageLevel::Info,
-                text: format!(
-                    "Image {tag} has no inputs label (built by an older awman); rebuilding…"
-                ),
-            });
-            Some(None)
-        }
-        Err(error) => {
-            skip_unreadable(tag, &error, sink);
-            None
-        }
-    }
+) -> Result<bool, EngineError> {
+    exists(preparer, runtime, tag)
+        .await?
+        .map_err(|source| EngineError::ImageUnverifiable {
+            tag: tag.to_string(),
+            source: Box::new(source),
+        })
 }
+
+use crate::engine::image_prep::freshness::metadata_unsupported;
 
 /// A runtime (or test double) without image metadata is not checked; any
 /// other inspection failure is reported once and the session carries on with
 /// the installed image, as it did before labels existed.
 fn skip_unreadable<S: ImagePreparationSink + ?Sized>(tag: &str, error: &EngineError, sink: &mut S) {
-    if matches!(
-        error,
-        EngineError::UnsupportedOnRuntime { .. } | EngineError::NotImplemented(_)
-    ) {
+    if metadata_unsupported(error) {
         return;
     }
     sink.write_message(UserMessage {
         level: MessageLevel::Warning,
         text: format!("could not check whether image {tag} is up to date: {error}"),
     });
+}
+
+/// The structured warning for a failed rebuild of an installed image that
+/// is kept: `installed` is its inputs label, if any.
+pub(crate) fn stale_warning(
+    kind: StaleImageKind,
+    agent: Option<String>,
+    tag: &str,
+    expected: &InputsHash,
+    installed: Option<String>,
+    error: &EngineError,
+) -> ImageStaleWarning {
+    let build = match kind {
+        StaleImageKind::Project => format!("build project image {tag}"),
+        StaleImageKind::Agent => format!(
+            "build agent image {tag} for '{}'",
+            agent.as_deref().unwrap_or_default()
+        ),
+    };
+    ImageStaleWarning {
+        build,
+        image: tag.to_string(),
+        kind,
+        agent,
+        expected_inputs: expected.as_str().to_string(),
+        installed_inputs: installed,
+        reason: failure_reason(error),
+    }
 }
 
 async fn rebuild<S: ImagePreparationSink + ?Sized>(
@@ -664,43 +946,26 @@ async fn rebuild<S: ImagePreparationSink + ?Sized>(
         Ok(ImageBuildOutcome::Reused) => Ok(()),
         // Cancellation is not a build failure to warn about.
         Err(error @ EngineError::ImageAcquisitionCancelled) => Err(error),
-        Err(error) if target.installed == Installed::Nothing => {
-            let what = match target.kind {
-                StaleImageKind::Project => format!("project image {tag}"),
-                StaleImageKind::Agent => format!(
-                    "agent image {tag} for '{}'",
-                    target.agent.as_deref().unwrap_or_default()
-                ),
-            };
-            Err(EngineError::Other(format!(
-                "failed to build {what}: {}",
-                failure_reason(&error)
-            )))
-        }
-        Err(error) => {
-            let Installed::Kept(installed) = target.installed else {
-                unreachable!("a missing image is handled by the arm above")
-            };
-            let build = match target.kind {
-                StaleImageKind::Project => format!("build project image {tag}"),
-                StaleImageKind::Agent => format!(
-                    "build agent image {tag} for '{}'",
-                    target.agent.as_deref().unwrap_or_default()
-                ),
-            };
-            let warning = ImageStaleWarning {
-                build,
-                image: tag,
-                kind: target.kind,
+        Err(error) => match target.installed {
+            Installed::Nothing => Err(EngineError::ImageBuildFailed {
+                tag,
                 agent: target.agent,
-                expected_inputs: expected.as_str().to_string(),
-                installed_inputs: installed,
-                reason: failure_reason(&error),
-            };
-            sink.report_image_stale(&warning);
-            refresh.warnings.push(warning);
-            Ok(())
-        }
+                source: Box::new(error),
+            }),
+            Installed::Kept(installed) => {
+                let warning = stale_warning(
+                    target.kind,
+                    target.agent,
+                    &tag,
+                    &expected,
+                    installed,
+                    &error,
+                );
+                sink.report_image_stale(&warning);
+                refresh.warnings.push(warning);
+                Ok(())
+            }
+        },
     }
 }
 
@@ -811,16 +1076,19 @@ mod project_tag_tests {
         .unwrap()
         .unwrap();
         runtime.install(&project_tag, Some(project_inputs.as_str()));
-        let tag = agent_image_tag(&root, "claude");
-        let context = ImageBuildContext {
+        let inputs = SessionImageInputs {
             git_root: root.clone(),
             project_dockerfile: root.join("Dockerfile.dev"),
-            default_agent: "claude".into(),
+            env,
+            data_home: s.root().join("data"),
+            setup_root: None,
         };
-        let data_home = s.root().join("data");
-        let prep = AgentImagePreparer::for_runtime(runtime.clone(), data_home.clone(), context);
-        prep.build_runtime_coordinated(
-            BuildRequest::runtime(&tag, &agent_file, &root, false),
+        // A missing agent image is built from its staged, pinned recipe.
+        prepare_session_images(
+            runtime.clone(),
+            &inputs,
+            &["claude".into()],
+            MissingImages::Build,
             &mut crate::engine::image_prep::contracts::Sink::default(),
         )
         .await
@@ -834,13 +1102,7 @@ mod project_tag_tests {
         .unwrap();
         refresh_stale_images(
             runtime.clone(),
-            &SessionImageInputs {
-                git_root: root.clone(),
-                project_dockerfile: root.join("Dockerfile.dev"),
-                env,
-                data_home,
-                setup_root: None,
-            },
+            &inputs,
             &["claude".into()],
             &mut crate::engine::image_prep::contracts::Sink::default(),
         )
@@ -874,6 +1136,8 @@ pub(crate) mod test_runtime {
         pub images: Mutex<HashMap<String, ImageMetadata>>,
         pub builds: Mutex<Vec<String>>,
         pub recipes: Mutex<Vec<String>>,
+        /// The recipe path each build read.
+        pub recipe_paths: Mutex<Vec<PathBuf>>,
         /// The recipe-specific ignore policy beside each built recipe, as
         /// Docker would read it (`<recipe>.dockerignore`).
         pub recipe_ignores: Mutex<Vec<Option<String>>>,
@@ -1028,6 +1292,10 @@ pub(crate) mod test_runtime {
                 .lock()
                 .unwrap()
                 .push(std::fs::read_to_string(&request.dockerfile).unwrap());
+            self.recipe_paths
+                .lock()
+                .unwrap()
+                .push(request.dockerfile.clone());
             let mut ignore = request.dockerfile.as_os_str().to_owned();
             ignore.push(".dockerignore");
             self.recipe_ignores
@@ -1206,7 +1474,12 @@ mod prepare_tests {
         assert!(!refresh.rebuilt.contains(&a));
 
         c.runtime.images.lock().unwrap().remove(&project);
-        let error = c.prepare().await.unwrap_err().to_string();
+        let error = c.prepare().await.unwrap_err();
+        assert!(
+            matches!(&error, EngineError::ImageBuildFailed { tag, agent: None, .. } if *tag == project),
+            "{error:?}"
+        );
+        let error = error.to_string();
         assert!(error.contains("failed to build project image"), "{error}");
     }
 
@@ -1269,7 +1542,12 @@ mod prepare_tests {
         let c = case("engine::agent::image_freshness::prepare_tests::unreadable");
         c.prepare().await.unwrap();
         *c.runtime.inspection_error.lock().unwrap() = Some("metadata endpoint down".into());
-        let error = c.prepare().await.unwrap_err().to_string();
+        let error = c.prepare().await.unwrap_err();
+        assert!(
+            matches!(error, EngineError::ImageUnverifiable { .. }),
+            "{error:?}"
+        );
+        let error = error.to_string();
         assert!(error.contains("could not verify image"), "{error}");
         assert!(c.runtime.built().is_empty());
         // Once the runtime answers again, the same inputs are reused.

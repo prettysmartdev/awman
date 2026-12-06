@@ -305,12 +305,17 @@ async fn prepare_only_with_an_audit_request_is_rejected_before_any_work() {
         "command::prepare_only::prepare_only_with_an_audit_request_is_rejected_before_any_work",
         true,
     );
-    // Direct construction bypasses the catalogue conflict; the engine still
-    // refuses an audit request under preparation-only.
+    // Direct construction bypasses the catalogue conflict; the command
+    // still refuses it as invalid usage before any work.
     let mut combined = flags(true, false);
     combined.refresh = true;
     let error = run(&f, combined).await.unwrap_err();
     assert!(error.to_string().contains("--prepare-only"), "{error}");
+    assert!(
+        matches!(error, CommandError::InvalidFlagValue { .. }),
+        "{error:?}"
+    );
+    assert_eq!(error.exit_code(), 2);
     assert!(f.runtime.builds.lock().unwrap().is_empty());
     assert!(!f.marker.exists());
 }

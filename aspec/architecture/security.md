@@ -111,6 +111,7 @@ failure tails, and protects secrets spanning byte chunks.
     **Executable selection (first-party pings).** A scratch working directory does not constrain which program runs, so first-party pings resolve their executable through a dedicated installed-program resolver, never the general host-CLI lookup:
     - PATH entries that are empty, relative, or not absolute after snapshot resolution are skipped; they are never resolved against the invoking checkout or cwd.
     - Each remaining candidate is canonicalized (symlinks resolved). A candidate whose canonical path lies inside the session's canonical Git root or working directory, or inside any linked worktree of that repository, is refused; so is a symlink alias outside the checkout that resolves into it. Lookup continues with later PATH entries; only a validated installed candidate may execute.
+    - The excluded roots are one set for every trigger (`ready::host_agent::ping_excluded_roots`): the session's working directory, Git root and definition root, in a named project every pinned binding root and the project setup folder, and every checkout and Git directory a launch's workspace plan mounts. `ready` and every launch's credential monitor use that one helper.
     - The canonical path chosen by the resolver is the path that is spawned (argv-only, cleared environment plus the snapshot's spawn environment). There is no fallback to an unchecked name, relative path or `cwd`-joined path.
     - A missing program and a refused program are distinct, truthful results (`not installed` / `refused: resolves inside the checkout`); neither is reported as authenticated, and neither blocks container work.
     - Custom-definition `[ping]` commands keep their own trust rule (approval of the exact definition hash and resolved path, above). First-party lookup never inherits a custom approval, and the resolver does not widen or bypass custom trust.
@@ -176,6 +177,11 @@ The following rules refine the project contract below:
   Check-then-open is insufficient. Refuse multiply linked protected setup inputs and special files.
   Configuration validation, approval and hashing use the same bytes. Builds consume the verified
   recipe/context snapshot; a secure hash followed by a fresh unsafe path read is insufficient.
+  On Docker and Apple Containers, every image build of a session image pass
+  (`prepare_session_images`: launches, workflow steps, squad tasks) and of a setup-image pass
+  (`ready`, `init`, `project setup`) reads its project and agent recipes once, hashes those
+  bytes and builds a private staged copy of exactly them (`StagedBuild`), labelled with that
+  hash; neither pass hashes one read and hands the build CLI the live recipe.
   Guest links do not grant host access; host readers never follow a link out of the setup root.
 - Approval binds UUID, canonical folder identity, metadata digest and authorizing principal/scope.
   Every typed edit requires an approved base and reauthorizes the entire result; a rename cannot

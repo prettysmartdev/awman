@@ -128,8 +128,6 @@ impl WorkflowPreflightPlan {
         headless: Option<HeadlessDefaults>,
         sink: &mut dyn UserMessageSink,
     ) -> Result<(), CommandError> {
-        let setup_root = crate::command::commands::workflow_preflight::workflow_setup_root(session);
-        let paths = crate::data::RepoDockerfilePaths::new(&setup_root);
         // WI 0163: installed images whose inputs label no longer matches the
         // working tree are rebuilt before the run (warn-and-continue on a
         // failed rebuild); the missing ones are prepared below.
@@ -194,12 +192,7 @@ impl WorkflowPreflightPlan {
             if runtime.capabilities().image_acquisition != ImageAcquisition::Kit {
                 if let Err(error) =
                     crate::command::commands::workflow_preflight::ensure_agent_image(
-                        engines,
-                        &setup_root,
-                        &paths,
-                        agent,
-                        session,
-                        sink,
+                        engines, agent, session, sink,
                     )
                     .await
                 {

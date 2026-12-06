@@ -98,8 +98,9 @@ During API session setup, before `chat`, `exec prompt` and squad tasks launch, a
 
 - A **stale** image (the label differs) is rebuilt: the project image first, then each agent image.
 - An **unlabelled** image, built by an earlier awman, is rebuilt once and is labelled from then on.
-- A **missing** image behaves as before: a missing agent image is built, and a missing project image tells you to run `awman ready`.
+- A **missing** image behaves as before: a missing agent image is built, and a missing project image tells you to run `awman ready --build` (a project's own setup folder builds its missing project image too).
 - Concurrent awman processes share one rebuild: a second process waits for the first and reuses its image.
+- Each Dockerfile is read once: awman hashes exactly those bytes and builds a private copy of them, so an edit made while a build runs never ends up in an image labelled with the earlier hash.
 
 The workflow prerequisite review checks freshness as well as existence. An image
 that needs rebuilding is shown as requiring preparation, with the reason. This
@@ -111,7 +112,7 @@ retains that warning instead of declaring the image satisfied.
 
 Image tags are named after the repository folder, so alternating between branches whose Dockerfiles or copied files differ rebuilds the image each time you switch.
 
-If a rebuild of an installed image fails, awman **warns and continues** with the image it already has. API clients receive an `image_stale` event. If awman cannot inspect an installed image to establish its freshness, a launch that requires freshness fails instead of silently reusing an unverified image. `awman ready --build` still fails when its build fails. Plain `awman ready` does not rebuild stale images. With an enabled Docker-local or Apple-local builder, builtin session setup can also rebuild stale source images before import; a failed rebuild keeps the installed image. Registry/archive sources and disabled builders retain their import behavior.
+If a rebuild of an installed image fails, awman **warns and continues** with the image it already has. API clients receive an `image_stale` event. If awman cannot inspect an installed image to establish its freshness, a run that records the exact image it uses (a launch from a project's own setup folder, a squad directory task) fails instead of silently reusing an unverified image; a launch from a repository warns and uses the installed image. If awman cannot even tell whether an image is installed, preparation fails. `awman ready --build` still fails when its build fails. Plain `awman ready` does not rebuild stale images; API session setup does, in the same pass that prepares missing ones. With an enabled Docker-local or Apple-local builder, builtin session setup can also rebuild stale source images before import; a failed rebuild keeps the installed image. Registry/archive sources and disabled builders retain their import behavior.
 
 ### Content awman cannot see
 

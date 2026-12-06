@@ -275,9 +275,10 @@ pub(crate) async fn prepare(
     })
 }
 
-/// Image readiness for a container-class runtime: a project's owned images,
-/// otherwise the repository's agent image, built when missing or stale. A
-/// kit runtime launches the kit `awman ready` prepared.
+/// Image readiness for a container-class runtime: the session's image setup
+/// root's agent image (a repository's, or a project's owned family), built
+/// or imported when missing or stale, through the one engine entry. A kit
+/// runtime launches the kit `awman ready` prepared.
 pub(crate) async fn ensure_image(
     engines: &Engines,
     image_session: &Session,
@@ -298,13 +299,10 @@ pub(crate) async fn ensure_image(
         level: MessageLevel::Info,
         text: "Checking agent availability…".into(),
     });
-    let engine = engines.agent_engine.as_ref();
-    if agent_launch::ensure_owned_images(engine, image_session, agent, frontend).await? {
-        return Ok(());
-    }
     let mut adapter = crate::command::commands::agent_setup::AgentFrontendAdapter::new(frontend);
-    engine
+    engines
+        .agent_engine
         .ensure_available_for_session(image_session, agent, &mut adapter)
         .await
-        .map_err(CommandError::from)
+        .map_err(|error| agent_launch::image_error(image_session, error))
 }

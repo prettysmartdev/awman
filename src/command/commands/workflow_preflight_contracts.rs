@@ -10,6 +10,27 @@ use std::sync::{atomic::Ordering, Arc, Mutex};
 fn local() -> Option<ImageSourceSpec> {
     Some(ImageSourceSpec::AppleStore { reference: None })
 }
+
+/// A workflow step's import through the production preparer path
+/// (`prepare_for_run` with `ImportOnly`), with the step's sink routing.
+async fn prepare_importing_step_with_recovery(
+    mut preparer: crate::engine::image_prep::AgentImagePreparer,
+    tag: &str,
+    agent: &str,
+    sink: &mut dyn UserMessageSink,
+    build_output: Option<&mut dyn BuildOutputTarget>,
+) -> Result<(), CommandError> {
+    let mut sink = StepImageSink { sink, build_output };
+    preparer
+        .prepare_for_run(
+            tag,
+            agent,
+            crate::engine::image_prep::BuildPolicy::ImportOnly,
+            &mut sink,
+        )
+        .await
+        .map_err(CommandError::from)
+}
 #[derive(Default)]
 struct Output {
     begins: Vec<String>,
@@ -174,6 +195,19 @@ async fn failed_build_keeps_diagnostics_and_never_imports_and_apple_recovery_sti
     assert!(error
         .to_string()
         .contains("builder stderr: invalid Dockerfile"));
+    // The failed stage reaches the caller typed, naming its agent and tag.
+    assert!(
+        matches!(
+            &error,
+            CommandError::Engine(EngineError::ImageStageFailed {
+                agent: Some(agent),
+                tag: failed,
+                stage: crate::engine::error::ImageStage::Build,
+                ..
+            }) if agent == "claude" && *failed == tag
+        ),
+        "{error:?}"
+    );
     assert!(output.finishes[0]
         .1
         .as_ref()
@@ -881,23 +915,23 @@ async fn a_project_owned_step_imports_the_identity_its_launch_uses() {
     binder
         .pin_for_invocation(&mut session, &BindingAuthorizer::LocalOwner)
         .unwrap();
-    let definition = crate::engine::agent::AgentRegistry::resolve_for_session(
-        &session,
-        &AgentName::new("claude").unwrap(),
-    )
-    .unwrap();
     let store = Arc::new(Store::default());
-    import_agent_image_for_step(
+    // The one engine entry a workflow step uses.
+    let agents = crate::engine::agent::AgentEngine::new(
+        Arc::new(crate::engine::overlay::OverlayEngine::with_auth_resolver(
+            crate::data::fs::AuthPathResolver::at_home(s.home()),
+        )),
         store.clone(),
-        &record.dir,
-        "claude",
-        &session,
-        definition,
-        &mut Sink::default(),
-        None,
-    )
-    .await
-    .unwrap();
+    );
+    agents
+        .ensure_agent_image(
+            &session,
+            &AgentName::new("claude").unwrap(),
+            crate::engine::agent::ImageReadiness::WorkflowStep,
+            &mut Sink::default(),
+        )
+        .await
+        .unwrap();
     let wanted = session.agent_image_tag("claude");
     assert_ne!(wanted, agent_image_tag(&record.dir, "claude"));
     assert_eq!(*store.imports.lock().unwrap(), [wanted]);
