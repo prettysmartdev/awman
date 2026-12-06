@@ -641,11 +641,18 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_foreign_owned_host_file_is_refused_with_the_ownership_fix() {
-        if nix::unistd::geteuid().is_root() {
-            return;
-        }
-        let etc = TrustedBase::resolve(Path::new("/etc"));
-        let err = crate::data::fs::skill_dirs::read_host_file(&etc, "hosts")
+        // A file another user owns: `/etc/hosts` (root's) for an ordinary
+        // user; as root, a private file handed to `nobody`.
+        let private = tempdir();
+        let base = if nix::unistd::geteuid().is_root() {
+            let file = private.path().join("hosts");
+            std::fs::write(&file, "127.0.0.1 localhost\n").unwrap();
+            nix::unistd::chown(&file, Some(nix::unistd::Uid::from_raw(65534)), None).unwrap();
+            TrustedBase::resolve(private.path())
+        } else {
+            TrustedBase::resolve(Path::new("/etc"))
+        };
+        let err = crate::data::fs::skill_dirs::read_host_file(&base, "hosts")
             .unwrap_err()
             .to_string();
         assert!(
