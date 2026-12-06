@@ -747,18 +747,25 @@ impl TabRelay {
                     requests,
                     stuck,
                 } => {
+                    // The workflow request sender belongs to the command, not
+                    // to the launch it was attached under: this event queue
+                    // is already per command. A workflow engine is often
+                    // built after that launch's window closed (a dynamic
+                    // run's engine starts once the leader has exited), and
+                    // dropping its sender here left Ctrl-W on a channel
+                    // nobody reads. A later stuck-only handover must not
+                    // erase it either.
+                    if let Some(requests) = requests {
+                        self.engine_requests = Some(requests);
+                    }
+                    // Agent reports are scoped to a launch: only a window
+                    // that still shows it may take its stuck receiver.
                     if !self
                         .slots
                         .iter()
                         .any(|s| s.key == SlotKey::Sequential(launch_id))
                     {
                         continue;
-                    }
-                    // The workflow request sender arrives before the step's
-                    // stuck receiver. A later stuck-only handover must not
-                    // erase the sender used for Ctrl-W in daemon mode.
-                    if let Some(requests) = requests {
-                        self.engine_requests = Some(requests);
                     }
                     if let Some(stuck) = stuck {
                         self.stuck_launch = Some(launch_id);

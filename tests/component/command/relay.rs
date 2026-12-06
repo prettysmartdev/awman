@@ -362,6 +362,91 @@ async fn attaching_stuck_events_preserves_workflow_requests_and_parallel_backbon
     s.finish();
 }
 
+/// The daemon relay's half of Ctrl-W after a dynamic run's end board was
+/// dismissed. The leader's request channel is attached first; the generated
+/// workflow's engine attaches its own only after the leader's window closed.
+/// Ctrl-W must reach the engine, never the leader's unread channel, including
+/// once the last step's window has closed too.
+#[tokio::test]
+async fn workflow_requests_reach_an_engine_attached_after_its_launch_window_closed() {
+    use awman::data::launch_metadata::{LaunchFacts, LaunchId, LaunchMetadata};
+    use awman::engine::workflow::frontend::EngineHandles;
+    let s = crate::support::sandbox(
+        "command::relay::workflow_requests_reach_an_engine_attached_after_its_launch_window_closed",
+    );
+    let session = Session::open_at_directory_root(
+        s.work(),
+        SessionOpenOptions {
+            env: Some(crate::support::env_snapshot(&s)),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut feeds = TabCommandFeeds::new();
+    let mut relay = TabRelay::new(
+        TabId::new(),
+        &session,
+        TabKindWire::Normal,
+        feeds.clone(),
+        None,
+        (80, 24),
+    );
+    let launch = |feeds: &mut TabCommandFeeds, title: &str| {
+        let (_stdout, stdout_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (stdin_tx, _stdin) = tokio::sync::mpsc::unbounded_channel();
+        let (resize_tx, _resize) = tokio::sync::mpsc::unbounded_channel();
+        feeds.container.launch(
+            LaunchMetadata::new(LaunchId::new(), LaunchFacts::phase(title)),
+            ContainerSlotIo {
+                stdout_rx: stdout_rx.into(),
+                stdin_tx,
+                resize_tx,
+            },
+        );
+    };
+
+    // The dynamic leader: its own request channel, then its container.
+    let (leader_tx, mut leader_rx) = tokio::sync::mpsc::unbounded_channel();
+    feeds
+        .container
+        .attach_engine(EngineHandles::requests(leader_tx));
+    launch(&mut feeds, "leader");
+    relay.pump(Some(&session));
+    feeds.container.exited(0);
+    relay.pump(Some(&session));
+
+    // The generated workflow's engine attaches under the closed leader launch.
+    let (engine_tx, mut engine_rx) = tokio::sync::mpsc::unbounded_channel();
+    feeds
+        .container
+        .attach_engine(EngineHandles::requests(engine_tx));
+    relay.pump(Some(&session));
+
+    // The final step runs and exits; its end board is dismissed.
+    launch(&mut feeds, "final step");
+    relay.pump(Some(&session));
+    feeds.container.exited(0);
+    relay.pump(Some(&session));
+    assert!(
+        relay.snapshot().slots.is_empty(),
+        "no window is left to scope the request to"
+    );
+
+    relay.request_workflow(WorkflowRequestWire::OpenControlBoard {
+        step_name: "final step".into(),
+    });
+    assert!(matches!(
+        engine_rx.try_recv(),
+        Ok(EngineRequest::OpenControlBoard { step_name }) if step_name == "final step"
+    ));
+    assert!(
+        leader_rx.try_recv().is_err(),
+        "Ctrl-W went to the finished leader"
+    );
+    drop(relay);
+    s.finish();
+}
+
 #[test]
 fn workflow_progress_is_relayed_even_when_the_phase_does_not_change() {
     let s = crate::support::sandbox(
