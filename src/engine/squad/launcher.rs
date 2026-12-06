@@ -108,8 +108,6 @@ pub struct LeaderRunSpec {
     pub instance: Box<dyn AgentInstance>,
     /// The task name, for log lines and the countdown.
     pub task_name: String,
-    /// The task's persistent context directory, seeded before launch.
-    pub task_dir: std::path::PathBuf,
 }
 
 /// Runs a task's leader agent in a container.
@@ -252,19 +250,15 @@ impl SquadAgentLauncher {
         drive_unattended_agent_with(execution, task, label, CountdownDurations::current()).await
     }
 
-    /// Seed, launch, and await the leader agent, returning its exit, the
+    /// Launch and await the built leader agent, returning its exit, the
     /// container name it ran as, and whether the yolo countdown killed it
-    /// (WI 0112 Part 6: a countdown kill is never a failed run).
-    ///
-    /// Seeding is idempotent: the task directory is created once and never
-    /// recreated per run (`context(global)` semantics). Leader-written files,
-    /// including a prior `workflow.toml`, are preserved; only the static
-    /// reference assets are rewritten before each launch.
+    /// (WI 0112 Part 6: a countdown kill is never a failed run). The caller
+    /// seeds the task directory ([`Self::seed_task_dir`]) before it builds
+    /// the leader that mounts it.
     pub async fn run_leader(
         spec: LeaderRunSpec,
         frontend: Box<dyn AgentFrontend>,
     ) -> Result<LeaderExit, EngineError> {
-        Self::seed_task_dir(&spec.task_dir)?;
         let execution = spec.instance.run_with_frontend(frontend)?;
         let container_name = execution.handle().name.clone();
         // The leader runs interactively (PTY) under yolo, so its agent TUI
@@ -301,7 +295,7 @@ impl SquadAgentLauncher {
     /// What remains is idempotently rewriting the *static* workflow reference.
     /// It is documentation shipped with the binary, not task state, so
     /// rewriting it cannot lose anything.
-    fn seed_task_dir(dir: &Path) -> Result<(), EngineError> {
+    pub fn seed_task_dir(dir: &Path) -> Result<(), EngineError> {
         std::fs::create_dir_all(dir).map_err(|e| EngineError::io(dir, e))?;
         let usage = dir.join("workflow-usage.md");
         std::fs::write(&usage, WORKFLOW_USAGE_MD).map_err(|e| EngineError::io(&usage, e))?;

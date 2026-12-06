@@ -59,10 +59,9 @@ pub(crate) struct BuildRequest<'a> {
     pub launch_engine: &'a crate::engine::agent::AgentEngine,
     /// From the shared credentials step ([`super::credentials`]).
     pub credentials: &'a crate::engine::auth::AgentCredentials,
-    /// Reported before the build. `None` for a launch whose native mode is
-    /// fixed rather than resolved (the dynamic leader).
-    pub policy: Option<&'a ResolvedAgentPolicy>,
-    pub access: WorkspaceAccess,
+    /// The policy step's decision: reported before the build, and its
+    /// mount access is the one the launch reports.
+    pub policy: &'a ResolvedAgentPolicy,
     /// The workflow step that names messages and reports.
     pub step: Option<&'a str>,
     /// What was launched. Reported only once the instance exists.
@@ -95,7 +94,6 @@ pub(crate) fn build_agent_checked<E: From<EngineError>>(
         launch_engine,
         credentials,
         policy,
-        access,
         step,
         facts,
         squad,
@@ -115,16 +113,15 @@ pub(crate) fn build_agent_checked<E: From<EngineError>>(
             None => note,
         });
     }
+    let access = policy.workspace_access;
     if access.is_read_only() {
         frontend.write_message(crate::command::commands::workspace_access::read_only_message(step));
         frontend.report_workspace_access(access, step);
     }
-    if let Some(policy) = policy {
-        if let Some(message) = LaunchPolicy::native_mode_message(agent, policy, step) {
-            frontend.write_message(message);
-        }
-        frontend.report_agent_policy(*policy, step);
+    if let Some(message) = LaunchPolicy::native_mode_message(agent, policy, step) {
+        frontend.write_message(message);
     }
+    frontend.report_agent_policy(*policy, step);
     let instance = engines.runtime.build(resolved)?;
     frontend.report_launch(facts);
     Ok(instance)

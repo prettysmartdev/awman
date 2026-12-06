@@ -190,8 +190,7 @@ fn start(
             session: &session,
             launch_engine: &admitted.launch_engine,
             credentials: &credentials,
-            policy: Some(&admitted.policy.policy),
-            access: admitted.workspace_access(),
+            policy: &admitted.policy.policy,
             step: None,
             facts: crate::data::launch_metadata::LaunchFacts::agent(
                 admitted.agent.clone(),

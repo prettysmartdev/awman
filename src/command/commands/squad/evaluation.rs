@@ -819,6 +819,10 @@ impl LocalTaskEvaluator {
             None,
             workspace_access,
         )?;
+        // Seeded once, before the leader that mounts it is built. Idempotent:
+        // leader-written files, including a prior `workflow.toml`, are kept;
+        // only the static reference assets are rewritten.
+        SquadAgentLauncher::seed_task_dir(&request.task_dir)?;
         let mut repair = WorkflowRepairLoop::new(generated_path.clone(), prompt);
 
         // The first attempt's verdict reason, kept for the run row once the
@@ -872,8 +876,7 @@ impl LocalTaskEvaluator {
                     session: &session,
                     launch_engine: &launch_engine,
                     credentials: &credentials,
-                    policy: Some(&leader_policy.policy),
-                    access: workspace_access,
+                    policy: &leader_policy.policy,
                     step: None,
                     facts: crate::data::launch_metadata::LaunchFacts::agent(
                         agent.clone(),
@@ -889,7 +892,6 @@ impl LocalTaskEvaluator {
                 LeaderRunSpec {
                     instance,
                     task_name: task.name.clone(),
-                    task_dir: request.task_dir.clone(),
                 },
                 self.frontends.leader_frontend(
                     &task.name,

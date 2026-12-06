@@ -235,8 +235,7 @@ pub(crate) fn validate_generated_workflow(
                 slugs.as_ref().map(|(_, p)| p.as_str()),
             )
             .map_err(|e| e.to_string())?;
-            let agents =
-                resolve_workflow_agents(&wf, admission.default_agent().as_deref(), paths)?;
+            let agents = resolve_workflow_agents(&wf, admission.default_agent().as_deref(), paths)?;
             validate_workflow_agent_definitions(&agents, session)?;
             admission.check(&wf, sink).map_err(|e| e.to_string())?;
             Ok(wf)

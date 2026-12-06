@@ -58,8 +58,7 @@ pub fn build_instance(
             session,
             launch_engine: &engines.agent_engine,
             credentials,
-            policy: Some(policy),
-            access: policy.workspace_access,
+            policy,
             step: None,
             facts: crate::data::launch_metadata::LaunchFacts::agent(
                 (*agent).clone(),

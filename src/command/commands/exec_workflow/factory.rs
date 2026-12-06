@@ -31,7 +31,10 @@ pub(crate) struct BufferedLaunchReports(Vec<BufferedReport>);
 enum BufferedReport {
     Message(UserMessage),
     WorkspaceAccess(crate::data::workspace::WorkspaceAccess, Option<String>),
-    AgentPolicy(crate::data::agent_policy::ResolvedAgentPolicy, Option<String>),
+    AgentPolicy(
+        crate::data::agent_policy::ResolvedAgentPolicy,
+        Option<String>,
+    ),
     Launch(crate::data::launch_metadata::LaunchFacts),
 }
 
@@ -67,8 +70,10 @@ impl crate::command::launch::LaunchReports for BufferedLaunchReports {
         access: crate::data::workspace::WorkspaceAccess,
         step: Option<&str>,
     ) {
-        self.0
-            .push(BufferedReport::WorkspaceAccess(access, step.map(str::to_owned)));
+        self.0.push(BufferedReport::WorkspaceAccess(
+            access,
+            step.map(str::to_owned),
+        ));
     }
     fn report_agent_policy(
         &mut self,
@@ -663,8 +668,7 @@ impl CommandLayerFactory {
                 session,
                 launch_engine: &launch_engine,
                 credentials: &credentials,
-                policy: Some(&policy),
-                access: workspace_access,
+                policy: &policy,
                 step: Some(&step.name),
                 facts,
                 squad: self.squad_identity.as_ref(),
@@ -673,7 +677,8 @@ impl CommandLayerFactory {
         );
         reports.replay(&self.shared);
         let instance = instance?;
-        let proxy = AgentFrontendProxy::new(self.shared.clone()).with_source(runtime.source.clone());
+        let proxy =
+            AgentFrontendProxy::new(self.shared.clone()).with_source(runtime.source.clone());
         if let Some(profile) = profile.get_mut() {
             let redaction = instance.output_redaction();
             redaction.absorb(&proxy.output_redaction());

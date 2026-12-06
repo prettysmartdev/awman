@@ -597,14 +597,15 @@ impl ExecWorkflowCommand {
             })?;
             // A resumed workflow skips the repair loop; it is admitted the
             // same way a freshly generated one is.
-            offered_agents = frontend
-                .with(|f| admission.check(&plan.workflow, f))
-                .map(|agents| {
-                    workflow_launch_agents(&agents)
-                        .into_iter()
-                        .map(|a| a.as_str().to_string())
-                        .collect()
-                })?;
+            offered_agents =
+                frontend
+                    .with(|f| admission.check(&plan.workflow, f))
+                    .map(|agents| {
+                        workflow_launch_agents(&agents)
+                            .into_iter()
+                            .map(|a| a.as_str().to_string())
+                            .collect()
+                    })?;
             (crate::command::commands::workflow_prerequisites::WorkflowPreflightPlan::for_workflow(
                 &plan.workflow, &base_session, &effective_flags)?, None)
         } else {
@@ -1559,8 +1560,7 @@ impl ExecWorkflowCommand {
                 session,
                 launch_engine: &self.engines.agent_engine,
                 credentials: &credentials,
-                policy: Some(&outcome.policy),
-                access,
+                policy: &outcome.policy,
                 step: None,
                 facts: leader_launch_facts(
                     agent,

@@ -1827,7 +1827,6 @@ pub(crate) fn finalize_policy(
     }
 }
 
-
 /// Resolve the base image tag for setup/teardown containers.
 /// Checks effective config, falls back to the project image tag convention.
 pub(crate) fn resolve_base_image(session: &Session, git_root: &std::path::Path) -> String {
