@@ -1,19 +1,26 @@
 //! `WorkflowFrontend` impl for the CLI.
 //!
-//! The CLI prompts on stdin (when it is a TTY) and falls back to the safe
-//! headless defaults otherwise. The
-//! prompt presents only the actions in `AvailableActions` whose `can_*`
-//! flags are true; excluded actions are skipped (with their
-//! `*_unavailable_reason` printed as a parenthetical note).
+//! The CLI asks on a terminal and answers from the CLI headless profile
+//! otherwise. The Workflow Control Board, the step-complete question, the
+//! countdown's keys and the resume questions are Layer 2's
+//! (`command::prompts`): the CLI prints their labels under each choice's
+//! `WorkflowChoice::key` (unavailable choices with their reasons) and
+//! decodes an answer exactly as the TUI and a relayed CLI do.
 
 use std::time::Duration;
 
+use crate::command::error::CommandError;
+use crate::command::prompts;
+use crate::data::dialog::{
+    workflow_choice_for_key, DialogResponse, WorkflowChoiceOption, WorkflowControlBoardState,
+};
+use crate::data::prompt::Prompt;
 use crate::data::workflow_definition::WorkflowStep;
 use crate::data::workflow_state::{PhaseKind, WorkflowState};
 use crate::engine::error::EngineError;
 use crate::engine::workflow::actions::{
-    AvailableActions, NextAction, ResumeMismatch, StepOutput, WorkflowOutcome,
-    WorkflowStepProgressInfo, WorkflowStepStatus, YoloTickOutcome,
+    AvailableActions, NextAction, ParallelGroupDecision, ResumeMismatch, StepOutput,
+    WorkflowOutcome, WorkflowStepProgressInfo, WorkflowStepStatus, YoloTickOutcome,
 };
 use crate::engine::workflow::frontend::WorkflowFrontend;
 
@@ -66,46 +73,49 @@ impl WorkflowFrontend for CliFrontend {
 
         // If stdio is currently bound to a container PTY (e.g. the dialog
         // was triggered by the container becoming stuck), release it before
-        // printing the menu so the user's keystrokes reach `read_line`
+        // printing the menu so the user's keystrokes reach the prompt
         // instead of being forwarded into the container. The container is
-        // left running; we rebind below if the user picks Resume/Continue.
+        // left running; we rebind below if the user keeps it running.
         let was_bound = self.unbind_container_stdio();
-        let resume_available = was_bound && available.can_dismiss;
-
-        let menu = control_board_lines(available, resume_available);
-        for line in &menu {
-            eprintln!("{line}");
+        let step_name = available.focused_step_label().to_string();
+        let mut lines_printed = 0;
+        let mut action = None;
+        if let Some(advance) = &available.simple_advance {
+            let confirm = prompts::workflow_step_confirm(
+                advance.completed_step.clone(),
+                advance.next_step.clone(),
+            );
+            eprintln!("awman: {}", confirm.question);
+            let (response, lines) = read_workflow_choice(&confirm.choices, &confirm.dismiss_label)?;
+            lines_printed += lines + 1;
+            action = prompts::step_confirm_action(&response, available);
         }
-        let mut lines_printed = menu.len();
-
-        let mut buf = String::new();
-        if std::io::stdin().read_line(&mut buf).is_err() {
-            return Ok(NextAction::Pause);
-        }
-        // The echoed user input + Enter advances the terminal one line.
-        lines_printed += 1;
-
-        let action = match buf.trim() {
-            "s" | "S" if resume_available => NextAction::Dismiss,
-            "n" | "N" if available.can_launch_next => NextAction::LaunchNext,
-            "c" | "C" if available.can_continue_in_current_container => {
-                NextAction::ContinueInCurrentContainer {
-                    prompt: available.continue_prompt.clone().unwrap_or_default(),
+        let action = match action {
+            Some(action) => action,
+            None => {
+                let board = prompts::workflow_control_board(
+                    &step_name,
+                    available,
+                    available
+                        .reported_status
+                        .as_ref()
+                        .map(crate::frontend::program_status_text::status_line),
+                );
+                let heading = control_board_heading(&board);
+                for line in &heading {
+                    eprintln!("{line}");
                 }
+                let (response, lines) = read_workflow_choice(&board.choices, &board.dismiss_label)?;
+                lines_printed += heading.len() + lines;
+                prompts::board_action(response, available)
             }
-            "r" | "R" if available.can_restart_current_step => NextAction::RestartCurrentStep,
-            "b" | "B" if available.can_cancel_to_previous_step => NextAction::CancelToPreviousStep,
-            "p" | "P" if available.can_pause => NextAction::Pause,
-            "a" | "A" if available.can_abort => NextAction::Abort,
-            "f" | "F" if available.can_finish_workflow => NextAction::FinishWorkflow,
-            _ => NextAction::Pause,
         };
 
-        // If the user chose to resume the still-running container (Dismiss
-        // here, or Continue which injects a prompt and keeps the container
-        // alive), erase the menu we printed and rebind stdio. For any other
-        // action, the engine will cancel the container or transition to a
-        // new step, so leaving stdio unbound is correct.
+        // If the user chose to keep the still-running container (Dismiss, or
+        // Continue which injects a prompt and keeps the container alive),
+        // erase the menu we printed and rebind stdio. For any other action,
+        // the engine will cancel the container or transition to a new step,
+        // so leaving stdio unbound is correct.
         let resumes_container = matches!(
             &action,
             NextAction::Dismiss | NextAction::ContinueInCurrentContainer { .. }
@@ -116,6 +126,15 @@ impl WorkflowFrontend for CliFrontend {
         }
 
         Ok(action)
+    }
+
+    /// The engine's follow-up about a running parallel group. Its wording,
+    /// choices and dismissal answer are all `prompt`'s.
+    fn ask_parallel_group(
+        &mut self,
+        prompt: &Prompt<ParallelGroupDecision>,
+    ) -> Result<ParallelGroupDecision, EngineError> {
+        Ok(self.pick_from_prompt(prompt)?)
     }
 
     fn yolo_countdown_started(
@@ -188,11 +207,17 @@ impl WorkflowFrontend for CliFrontend {
             return Ok(YoloTickOutcome::Continue);
         }
 
+        let keys = prompts::yolo_countdown();
         if should_emit {
-            let secs = remaining.as_secs();
+            let hints: Vec<String> = keys
+                .choices
+                .iter()
+                .map(|c| format!("[{}] {}", c.key, c.label))
+                .collect();
             eprint!(
-                "\r\x1b[2K  {}  [n] now  [a] abort  [p] pause",
-                self.countdown_text(secs)
+                "\r\x1b[2K  {}  {}",
+                self.countdown_text(remaining.as_secs()),
+                hints.join("  ")
             );
             let _ = std::io::stderr().flush();
             self.last_sink_message_time = Some(std::time::Instant::now());
@@ -202,42 +227,14 @@ impl WorkflowFrontend for CliFrontend {
             return Ok(self.headless.yolo_tick());
         }
 
-        if self.yolo_stdin_rx.is_none() {
-            let (tx, rx) = std::sync::mpsc::channel::<String>();
-            std::thread::spawn(move || {
-                use std::io::BufRead as _;
-                let stdin = std::io::stdin();
-                for line in stdin.lock().lines() {
-                    match line {
-                        Ok(l) => {
-                            if tx.send(l).is_err() {
-                                break;
-                            }
-                        }
-                        Err(_) => break,
-                    }
-                }
-            });
-            self.yolo_stdin_rx = Some(std::sync::Mutex::new(rx));
-        }
-
-        if let Some(m) = &self.yolo_stdin_rx {
-            if let Ok(rx) = m.try_lock() {
-                match rx.try_recv() {
-                    Ok(line) => {
-                        return Ok(match line.trim() {
-                            "n" | "N" => YoloTickOutcome::AdvanceNow,
-                            "a" | "A" | "p" | "P" => YoloTickOutcome::Cancel,
-                            _ => YoloTickOutcome::Continue,
-                        });
-                    }
-                    Err(std::sync::mpsc::TryRecvError::Empty) => {}
-                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {}
-                }
-            }
-        }
-
-        Ok(YoloTickOutcome::Continue)
+        // The countdown keeps running while it listens: a key pressed since
+        // the last tick, read through the same key source as every prompt
+        // (Ctrl-C included), with nothing left reading stdin afterwards.
+        let pressed = super::helpers::pending_key()?;
+        Ok(pressed
+            .and_then(|key| keys.answer_for_key(key))
+            .or(keys.default_on_dismiss)
+            .unwrap_or(YoloTickOutcome::Continue))
     }
 
     fn yolo_countdown_finished(&mut self, _step_name: &str) {
@@ -298,16 +295,11 @@ impl WorkflowFrontend for CliFrontend {
 
     fn report_step_output(&mut self, _step: &WorkflowStep, _output: StepOutput) {}
 
-    fn confirm_resume(&mut self, _mismatch: &ResumeMismatch) -> Result<bool, EngineError> {
+    fn confirm_resume(&mut self, mismatch: &ResumeMismatch) -> Result<bool, EngineError> {
         if self.non_interactive {
             return Ok(self.headless.confirm_resume());
         }
-        eprintln!("awman: workflow file changed since last run; resume anyway? [y/n]");
-        let mut buf = String::new();
-        if std::io::stdin().read_line(&mut buf).is_err() {
-            return Ok(false);
-        }
-        Ok(matches!(buf.trim(), "y" | "Y"))
+        Ok(self.pick_from_prompt(&prompts::confirm_resume(mismatch))?)
     }
 
     /// A CLI on a TTY can ask; `--headless` cannot, and falls to the
@@ -448,63 +440,52 @@ impl WorkflowFrontend for CliFrontend {
     }
 }
 
-/// The Workflow Control Board menu, one terminal line per entry.
+/// The lines printed above the board's choices: its title and step, the
+/// failure that opened it, and the focused agent's report.
 ///
 /// Kept separate from the printing so the board's copy — in particular the
 /// failure banner (WI-0115 §1) — can be asserted on without a TTY. The caller
 /// erases exactly `len()` lines when it rewinds the menu, so every returned
 /// string must be one printed line.
-fn control_board_lines(available: &AvailableActions, resume_available: bool) -> Vec<String> {
-    let mut lines = Vec::new();
-    if let Some(failure) = &available.step_failure {
-        lines.push(format!("awman: step '{}' failed.", failure.step_name));
-        for line in &failure.detail_lines {
-            lines.push(format!("  {line}"));
-        }
-        lines.push("awman: choose how to recover:".to_string());
-    } else {
-        lines.push("awman: workflow paused — choose next action:".to_string());
-    }
-    if resume_available {
-        lines.push("  [s] Resume final step (return to running container)".to_string());
-    }
-    if available.can_launch_next {
-        let label = available
-            .launch_next_label
-            .as_deref()
-            .unwrap_or("Launch next step (new container)");
-        lines.push(format!("  [n] {label}"));
-    }
-    if available.can_continue_in_current_container {
-        lines.push("  [c] Continue in current container".to_string());
-    } else if let Some(reason) = &available.continue_unavailable_reason {
-        lines.push(format!("  (continue unavailable: {reason})"));
-    }
-    if available.can_restart_current_step {
-        let label = if available.step_failure.is_some() {
-            "  [r] Restart failed step"
-        } else {
-            "  [r] Restart current step"
-        };
-        lines.push(label.to_string());
-    }
-    if available.can_cancel_to_previous_step {
-        lines.push("  [b] Back to previous step".to_string());
-    } else if let Some(reason) = &available.cancel_to_previous_unavailable_reason {
-        lines.push(format!("  (back unavailable: {reason})"));
-    }
-    if available.can_pause {
-        lines.push("  [p] Pause workflow".to_string());
-    }
-    if available.can_abort {
-        lines.push("  [a] Abort workflow".to_string());
-    }
-    if available.can_finish_workflow {
-        lines.push("  [f] Finish workflow".to_string());
-    } else if let Some(reason) = &available.finish_workflow_unavailable_reason {
-        lines.push(format!("  (finish unavailable: {reason})"));
-    }
+fn control_board_heading(board: &WorkflowControlBoardState) -> Vec<String> {
+    let mut lines = vec![format!("awman: {}: {}", board.title, board.step_name)];
+    lines.extend(board.failure_lines.iter().map(|line| format!("  {line}")));
+    lines.extend(board.status_line.iter().map(|line| format!("  {line}")));
     lines
+}
+
+/// Show a workflow question's choices under their Layer 2 keys and read
+/// one. Unavailable choices are listed with their reasons and cannot be
+/// typed. Returns the answer as the dialog response the TUI would send
+/// (`Workflow` or `Dismissed`) and the number of lines printed. Shared with
+/// the relayed CLI.
+pub(super) fn read_workflow_choice(
+    choices: &[WorkflowChoiceOption],
+    dismiss_label: &str,
+) -> Result<(DialogResponse, usize), CommandError> {
+    use super::helpers::{read_key_choice, KeyAnswer};
+    let mut lines = 0;
+    for option in choices.iter().filter(|option| !option.available) {
+        match &option.unavailable_reason {
+            Some(reason) => eprintln!("  ({} unavailable: {reason})", option.label),
+            None => eprintln!("  ({} unavailable)", option.label),
+        }
+        lines += 1;
+    }
+    let keys: Vec<(char, String)> = choices
+        .iter()
+        .filter(|option| option.available)
+        .map(|option| (option.choice.key(), option.label.clone()))
+        .collect();
+    // The keys, the Esc line and the answer line.
+    lines += keys.len() + 2;
+    let response = match read_key_choice(&keys, Some(dismiss_label))? {
+        KeyAnswer::Key(key) => workflow_choice_for_key(choices, key)
+            .map(DialogResponse::Workflow)
+            .unwrap_or(DialogResponse::Dismissed),
+        KeyAnswer::Dismissed | KeyAnswer::Eof => DialogResponse::Dismissed,
+    };
+    Ok((response, lines))
 }
 
 /// Erase `n` lines above the current cursor position (stderr).

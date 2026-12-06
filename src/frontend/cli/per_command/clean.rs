@@ -5,8 +5,6 @@
 //! not a TTY and `--yes` was not passed, the command aborts so scripted
 //! invocations never silently delete or hang.
 
-use std::io::Write;
-
 use crate::command::commands::clean::{CleanCommandFrontend, CleanSummary};
 use crate::command::error::CommandError;
 use crate::frontend::cli::command_frontend::CliFrontend;
@@ -26,12 +24,8 @@ impl CleanCommandFrontend for CliFrontend {
             });
         }
 
-        print!("Delete the above? [y/N]: ");
-        let _ = std::io::stdout().flush();
-        let mut buf = String::new();
-        if super::helpers::read_input_line(&mut buf).is_err() {
-            return Ok(false);
-        }
-        Ok(matches!(buf.trim(), "y" | "Y"))
+        // Esc or a closed stdin deletes nothing; Ctrl-C stops the command.
+        Ok(super::helpers::read_line("Delete the above? [y/N]")?
+            .is_some_and(|answer| matches!(answer.as_str(), "y" | "Y")))
     }
 }

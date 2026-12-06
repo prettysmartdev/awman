@@ -18,8 +18,6 @@ pub const APP_NAME: &str = "awman";
 pub enum AwmanState {
     /// A dialog is waiting on the user → `blocked`, `kind=question`.
     DialogWaiting,
-    /// An agent-auth dialog → `blocked`, `kind=auth`.
-    AuthDialog,
     /// A command is running → `working`.
     CommandRunning,
     /// The command finished → `done`.
@@ -196,10 +194,6 @@ fn resolve_slot(slot: &EmitSlot) -> Option<ResolvedSlot> {
         Some(AwmanState::DialogWaiting) => Some(ResolvedSlot {
             msg: None,
             ..fixed(ProgramState::Blocked, Some(BlockedKind::Question))
-        }),
-        Some(AwmanState::AuthDialog) => Some(ResolvedSlot {
-            msg: None,
-            ..fixed(ProgramState::Blocked, Some(BlockedKind::Auth))
         }),
         Some(AwmanState::CommandDone) => Some(fixed(ProgramState::Done, None)),
         Some(AwmanState::CommandFailed) => Some(fixed(ProgramState::Error, None)),

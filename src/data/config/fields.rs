@@ -1286,11 +1286,7 @@ pub const MOVED_KEYS: &[(&str, &str, Option<&str>)] = &[
     ),
     ("worker.servers", "workServers", None),
     ("remote.savedDirs", "(removed)", None),
-    (
-        "auto_agent_auth_accepted",
-        "(state, not config: <AWMAN_HOME>/data/repos/<hash>/state.json)",
-        None,
-    ),
+    ("auto_agent_auth_accepted", "(removed)", None),
     ("envPassthrough", "overlays (env(VAR) entries)", None),
 ];
 

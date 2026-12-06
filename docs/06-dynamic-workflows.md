@@ -301,7 +301,7 @@ The leader agent runs like a regular workflow step:
 - **Stuck detection** fires after 30 seconds of inactivity
 - **60-second yolo countdown** starts automatically (dynamic mode always enforces `--yolo`)
 - **Auto-advance** kills the container when the countdown expires and reads the generated file
-- **`[n] now`** (CLI) or `→` (WCB) advances immediately without waiting for the countdown
+- **`n`** (CLI, `[n] advance now`) or `→` (WCB) advances immediately without waiting for the countdown; **`c`** (CLI, `[c] cancel the countdown`) or Esc (TUI) cancels it
 - **Ctrl+W** opens the Workflow Control Board at any time
 
 In the Workflow Control Board, the right-arrow action is labelled **"Start dynamic workflow"** instead of the usual "Next: new container", reflecting that advancing past the leader step starts the generated workflow.
@@ -380,8 +380,9 @@ awman exec workflow --dynamic --work-item 42
 │  [2] Resume from 'design' (the step before it)             │
 │  [3] Resume from 'review' (the step after it)              │
 │  [f] Start a fresh dynamic workflow                        │
+│  [q] Cancel — leave the saved run alone and do nothing     │
 │                                                            │
-│  [Esc] cancel                                              │
+│  [Esc] Cancel — leave the saved run alone and do nothing   │
 ╰────────────────────────────────────────────────────────────╯
 ```
 

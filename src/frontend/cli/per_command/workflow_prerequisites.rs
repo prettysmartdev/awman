@@ -48,7 +48,7 @@ impl WorkflowPrerequisiteFrontend for CliFrontend {
                 let prompt = crate::command::prompts::prerequisite_report(report, next);
                 eprintln!();
                 eprintln!("{}", prompt.body);
-                if !helpers::read_prerequisite_report(&prompt)? {
+                if !helpers::press_key(&prompt)? {
                     return Err(CommandError::Aborted);
                 }
             }
@@ -79,7 +79,7 @@ impl WorkflowPrerequisiteFrontend for CliFrontend {
             Some(default) => format!("{} [{default}]", prompt.body),
             None => prompt.body.clone(),
         };
-        Ok(helpers::read_line(&question).and_then(|typed| {
+        Ok(helpers::read_line(&question)?.and_then(|typed| {
             if typed.is_empty() {
                 prompt.default.clone()
             } else {
@@ -126,7 +126,7 @@ impl WorkflowPrerequisiteFrontend for CliFrontend {
             });
         }
         eprintln!("awman: {}", prompt.title);
-        Ok(helpers::read_secret_line(&prompt.body).unwrap_or(None))
+        helpers::read_secret_line(&prompt.body)
     }
 
     fn ask_prerequisite_tool(

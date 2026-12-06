@@ -29,8 +29,8 @@ use crate::engine::auth::host_secret_command::{
 };
 
 impl InstanceCommandFrontend {
-    /// Ask one of the command's questions; Esc and Ctrl-C answer its
-    /// `default_on_dismiss`.
+    /// Ask one of the command's questions; Esc answers its
+    /// `default_on_dismiss` and an interrupt aborts (`ask_dialog`).
     fn ask_prerequisite_prompt<D: Clone + PartialEq>(
         &self,
         prompt: &Prompt<D>,
@@ -76,13 +76,9 @@ impl WorkflowPrerequisiteFrontend for InstanceCommandFrontend {
             return Ok(());
         }
         let prompt = crate::command::prompts::prerequisite_report(report, next);
-        let mut state = ReviewRequest::question(&prompt, ReviewBody::Prerequisites(report.clone()))
+        let state = ReviewRequest::question(&prompt, ReviewBody::Prerequisites(report.clone()))
             .with_note(prompt.body.clone());
-        if matches!(next, PrerequisiteReportNext::Questions { .. }) {
-            state.dismiss_label = Some("Cancel".into());
-        }
         match self.ask_dialog(DialogRequest::Review(state))? {
-            DialogResponse::Interrupted => Err(CommandError::Aborted),
             DialogResponse::Dismissed
                 if matches!(next, PrerequisiteReportNext::Questions { .. }) =>
             {

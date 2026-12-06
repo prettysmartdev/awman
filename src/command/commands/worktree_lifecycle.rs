@@ -55,33 +55,6 @@ pub enum ExistingWorktreeChoice {
     ResumeAccepted,
 }
 
-pub const EXISTING_WORKTREE_TITLE: &str = "Existing worktree";
-pub const EXISTING_WORKTREE_KEYS: &[(char, &str)] = &[
-    ('r', "Resume"),
-    ('n', "Recreate (discard branch and commits)"),
-];
-
-/// Body of the existing-worktree dialog. The frontend only renders it.
-pub fn existing_worktree_body(path: &Path, branch: &str) -> String {
-    format!(
-        "Worktree exists at {path} (branch: {branch}).\n\nResume keeps it as it is. \
-         Recreate deletes the worktree and the branch '{branch}' with all of its commits, \
-         then starts from the current HEAD. For a named project, Recreate applies to this \
-         run's worktrees and branches in every bound repository.",
-        path = path.display(),
-    )
-}
-
-/// One-line existing-worktree prompt for line-oriented frontends.
-pub fn existing_worktree_prompt_line(path: &Path, branch: &str) -> String {
-    format!(
-        "awman: worktree {} already exists for branch {branch}. \
-         [r]esume / [R]ecreate (deletes the branch and its commits; for a named project, \
-         applies to this run's worktrees in every bound repository)?",
-        path.display(),
-    )
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PostWorkflowWorktreeAction {
     Merge,
@@ -122,52 +95,50 @@ pub struct FinalizePolicy {
     pub on_merge_failure: Option<OnMergeFailure>,
 }
 
-/// Title of the dirty-merge-target dialog. Dialog copy lives here so the
-/// frontends only render it.
-pub const DIRTY_MERGE_TARGET_TITLE: &str = "Merge target has uncommitted changes";
+/// An answer to the uncommitted-files question asked before a worktree is
+/// created (`command::prompts::pre_worktree_uncommitted`). `Commit` asks for
+/// the commit message next.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PreWorktreeChoice {
+    Commit,
+    UseLastCommit,
+    Abort,
+}
 
-/// Shared choice and text-input copy for every interactive host.
-pub const DIRTY_MERGE_TARGET_KEYS: &[(char, &str)] =
-    &[('c', "Commit first"), ('s', "Stash"), ('a', "Abort")];
-pub const DIRTY_COMMIT_TITLE: &str = "Commit message";
-pub const DIRTY_COMMIT_PROMPT: &str = "Commit message (empty keeps the suggestion):";
-
-/// Only a submitted text response authorizes a commit; cancellation aborts.
-pub fn dirty_target_commit_message(
-    submitted: Option<&str>,
-    suggested: &str,
-) -> DirtyMergeTargetDecision {
-    match submitted {
-        Some(text) => DirtyMergeTargetDecision::Commit {
-            message: if text.trim().is_empty() {
-                suggested.into()
-            } else {
-                text.trim().into()
-            },
-        },
-        None => DirtyMergeTargetDecision::Abort,
+impl PreWorktreeChoice {
+    /// The decision, given the answer to the commit-message question
+    /// (`None` when it was dismissed). Only a submitted message authorizes a
+    /// commit; a dismissed one aborts.
+    pub fn decide(self, message: Option<String>) -> PreWorktreeDecision {
+        match (self, message) {
+            (Self::Commit, Some(message)) => PreWorktreeDecision::Commit { message },
+            (Self::UseLastCommit, _) => PreWorktreeDecision::UseLastCommit,
+            (Self::Commit, None) | (Self::Abort, _) => PreWorktreeDecision::Abort,
+        }
     }
 }
 
-/// Body of the dirty-merge-target dialog: the target branch and a listing of
-/// the dirty files (at most ten, then a count of the rest).
-pub fn dirty_merge_target_body(target_branch: &str, files: &[String]) -> String {
-    let mut body = format!(
-        "'{target_branch}' has {} uncommitted file(s); merging into it now could overwrite or mix in your edits:\n\n",
-        files.len()
-    );
-    body.push_str(
-        &files
-            .iter()
-            .take(10)
-            .cloned()
-            .collect::<Vec<_>>()
-            .join("\n"),
-    );
-    if files.len() > 10 {
-        body.push_str(&format!("\n... and {} more", files.len() - 10));
+/// An answer to the dirty-merge-target question
+/// (`command::prompts::dirty_merge_target`). `Commit` asks for the commit
+/// message next.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DirtyMergeTargetChoice {
+    Commit,
+    Stash,
+    Abort,
+}
+
+impl DirtyMergeTargetChoice {
+    /// The decision, given the answer to the commit-message question
+    /// (`None` when it was dismissed). Only a submitted message authorizes a
+    /// commit; a dismissed one aborts the merge.
+    pub fn decide(self, message: Option<String>) -> DirtyMergeTargetDecision {
+        match (self, message) {
+            (Self::Commit, Some(message)) => DirtyMergeTargetDecision::Commit { message },
+            (Self::Stash, _) => DirtyMergeTargetDecision::Stash,
+            (Self::Commit, None) | (Self::Abort, _) => DirtyMergeTargetDecision::Abort,
+        }
     }
-    body
 }
 
 /// Everything a frontend and the merge-fix prompt need about a failed
@@ -206,13 +177,6 @@ impl MergeFailure {
     /// than failing before it started (retry the command instead).
     pub fn merge_started(&self) -> bool {
         self.merge_in_progress || !self.unmerged_paths.is_empty()
-    }
-
-    /// Title of the launch-merge-fix-agent dialog. Dialog copy is built here
-    /// so TUI, CLI and API render the same words; each frontend adds its own
-    /// keys (the CLI's `[y/N]`, the TUI's `y`/`n`, the web's buttons).
-    pub fn prompt_title(&self) -> String {
-        "Launch an agent to fix the merge?".to_string()
     }
 
     /// Body of the launch-merge-fix-agent dialog: the failed command, its
@@ -348,8 +312,7 @@ pub trait WorktreeLifecycleFrontend: GitFrontend + Send + Sync {
 
     /// A merge-back failed (and `report_merge_conflict` has been called).
     /// `true` launches an agent to fix it; `false` keeps the worktree and
-    /// leaves the merge for the user. Render `failure.prompt_title()` and
-    /// `failure.prompt_body(..)`.
+    /// leaves the merge for the user. Ask `command::prompts::merge_fix_launch`.
     fn ask_launch_merge_fix_agent(&mut self, failure: &MergeFailure) -> Result<bool, CommandError>;
 
     fn confirm_worktree_cleanup(&mut self, branch: &str, path: &Path)

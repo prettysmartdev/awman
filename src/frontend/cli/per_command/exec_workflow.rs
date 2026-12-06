@@ -1,8 +1,7 @@
 //! `ExecWorkflowCommandFrontend` impl for the CLI.
 //!
 //! All supertraits (`UserMessageSink`, `AgentFrontend`, `WorkflowFrontend`,
-//! `MountScopeFrontend`, `AgentAuthFrontend`,
-//! `WorktreeLifecycleFrontend`) are implemented elsewhere in
+//! `MountScopeFrontend`, `WorktreeLifecycleFrontend`) are implemented elsewhere in
 //! `src/frontend/cli/`; this file only carries the trait's own methods
 //! (PTY gating, the summary, and the resume prompts).
 
@@ -52,21 +51,7 @@ impl ExecWorkflowCommandFrontend for CliFrontend {
         if self.non_interactive {
             return Ok(self.headless.workflow_resume(prompt));
         }
-        eprintln!("awman: {}", prompt.title);
-        for line in prompt.body.lines() {
-            eprintln!("  {line}");
-        }
-        for (i, label) in prompt.choice_labels().iter().enumerate() {
-            eprintln!("  [{}] {label}", i + 1);
-        }
-        eprintln!("  [f] {}", prompt.fresh_label);
-        eprintln!("  [q] Cancel — leave the saved run alone and do nothing");
-
-        let mut buf = String::new();
-        if std::io::stdin().read_line(&mut buf).is_err() {
-            return Ok(WorkflowResumeDecision::Cancel);
-        }
-        Ok(parse_resume_answer(&buf, prompt))
+        self.pick_from_prompt(&crate::command::prompts::workflow_resume(prompt))
     }
 
     fn notify_dynamic_workflow_resume_unavailable(
@@ -74,36 +59,11 @@ impl ExecWorkflowCommandFrontend for CliFrontend {
         work_item: &str,
         reason: &str,
     ) -> Result<(), CommandError> {
-        eprintln!(
-            "awman: the worktree for work item {work_item} is still on disk, but the previous \
-             dynamic workflow cannot be resumed: {reason}"
-        );
+        let prompt = crate::command::prompts::dynamic_resume_unavailable(work_item, reason);
         if self.non_interactive {
+            eprintln!("awman: {}", prompt.body.replace("\n\n", " "));
             return Ok(());
         }
-        eprintln!("awman: press Enter to start a fresh dynamic workflow.");
-        let mut buf = String::new();
-        let _ = std::io::stdin().read_line(&mut buf);
-        Ok(())
+        self.pick_from_prompt(&prompt)
     }
-}
-
-/// Map a typed line to a resume decision.
-///
-/// Only an explicit `f` discards the previous run — that deletes progress
-/// which cannot be got back, and in dynamic mode a leader design with it — so
-/// everything ambiguous (an empty line, EOF, a typo, a number nobody offered)
-/// cancels the command instead, leaving the saved run exactly as it was.
-fn parse_resume_answer(input: &str, prompt: &WorkflowResumePrompt) -> WorkflowResumeDecision {
-    let answer = input.trim();
-    if answer.eq_ignore_ascii_case("f") {
-        return WorkflowResumeDecision::Fresh;
-    }
-    answer
-        .parse::<usize>()
-        .ok()
-        .filter(|n| *n >= 1)
-        .and_then(|n| prompt.start_points.get(n - 1))
-        .map(|p| WorkflowResumeDecision::ResumeFrom(p.name.clone()))
-        .unwrap_or(WorkflowResumeDecision::Cancel)
 }

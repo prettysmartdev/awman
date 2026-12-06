@@ -50,7 +50,6 @@ pub enum DialogRequest {
     WorkflowControlBoard(WorkflowControlBoardState),
     WorkflowStepConfirm(WorkflowStepConfirmState),
     MountScope(MountScopeState),
-    AgentAuth(AgentAuthState),
     ConfigShow {
         rows: Vec<ConfigShowRow>,
         /// Initially selected row, so the dialog can reopen on the field the
@@ -61,10 +60,17 @@ pub enum DialogRequest {
         /// and the reason displayed.
         rejected: Option<ConfigShowRejectedEdit>,
     },
+    /// A keyed question. Built from a Layer 2 `Prompt<D>` by
+    /// `InstanceCommandFrontend::pick_from_keyed_prompt`, which also decodes
+    /// the answer, so every word and key here is the prompt's.
     Custom {
         title: String,
         body: String,
         keys: Vec<(char, String)>,
+        /// What Esc (`Dismissed`) is called: the label of the prompt's
+        /// `default_on_dismiss` choice. `None` when dismissal aborts.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        dismiss_label: Option<String>,
     },
     /// A keyed question whose body scrolls under a footer that is always on
     /// screen (the note, the keys and the Esc hint). Used for the trust
@@ -103,8 +109,6 @@ pub enum DialogResponse {
     Workflow(WorkflowChoice),
     /// The answer to a `MountScope` question: one of its prompt's values.
     MountScope(MountScopeDecision),
-    /// The answer to an `AgentAuth` question: one of its prompt's values.
-    AgentAuth(AgentAuthDecision),
 }
 
 /// How much of the repository a launch below the Git root mounts.
@@ -114,18 +118,6 @@ pub enum MountScopeDecision {
     MountGitRoot,
     MountCurrentDirOnly,
     Abort,
-}
-
-/// Whether an agent's host credentials are injected into its container.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum AgentAuthDecision {
-    /// Inject them, and remember the consent.
-    Accept,
-    /// Do not inject them, and remember the refusal.
-    Decline,
-    /// Do not inject them this time; ask again at the next launch.
-    DeclineOnce,
 }
 
 /// One answer to the Workflow Control Board or the step-complete question.
@@ -230,7 +222,7 @@ pub fn offers_choice(choices: &[WorkflowChoiceOption], choice: WorkflowChoice) -
 
 /// The Workflow Control Board, as Layer 2 words it.
 ///
-/// Layer 2 (`control_board_state_with`) builds the whole table: which
+/// Layer 2 (`command::prompts::workflow_control_board`) builds the whole table: which
 /// choices the board shows, their labels, which are available and why the
 /// others are not, its title and what Esc is called. Frontends render it and
 /// send the chosen [`WorkflowChoice`]; they keep only their keys, glyphs and
@@ -290,7 +282,7 @@ impl WorkflowControlBoardState {
 }
 
 /// The lighter question asked when a step completes and the next one is
-/// known.
+/// known. `command::prompts::workflow_step_confirm` words it.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct WorkflowStepConfirmState {
     pub completed_step: String,
@@ -303,28 +295,8 @@ pub struct WorkflowStepConfirmState {
     pub dismiss_label: String,
 }
 
+/// Built by `command::prompts::workflow_step_confirm`, which owns its words.
 impl WorkflowStepConfirmState {
-    pub fn new(completed_step: impl Into<String>, next_step: impl Into<String>) -> Self {
-        let (completed_step, next_step) = (completed_step.into(), next_step.into());
-        Self {
-            title: "Step Complete".into(),
-            question: format!("Step '{completed_step}' done. Advance to '{next_step}'?"),
-            choices: vec![
-                WorkflowChoiceOption::offered(
-                    WorkflowChoice::LaunchNext,
-                    format!("Advance to '{next_step}'"),
-                ),
-                WorkflowChoiceOption::offered(
-                    WorkflowChoice::OpenControlBoard,
-                    "Workflow control board",
-                ),
-            ],
-            dismiss_label: "Pause".into(),
-            completed_step,
-            next_step,
-        }
-    }
-
     /// The option for `choice`, when the question shows it.
     pub fn option(&self, choice: WorkflowChoice) -> Option<&WorkflowChoiceOption> {
         self.choices.iter().find(|o| o.choice == choice)
@@ -339,16 +311,6 @@ pub struct MountScopeState {
     pub git_root: String,
     pub cwd: String,
     pub prompt: Prompt<MountScopeDecision>,
-}
-
-/// The first-run question about injecting an agent's host credentials.
-/// `prompt` (`command::prompts::agent_auth`) holds its wording, its choices
-/// and what a dismissal answers.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct AgentAuthState {
-    pub agent_name: String,
-    pub env_vars: Vec<String>,
-    pub prompt: Prompt<AgentAuthDecision>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -378,7 +340,6 @@ impl DialogRequest {
             Self::WorkflowControlBoard(_) => "workflow_control_board",
             Self::WorkflowStepConfirm(_) => "workflow_step_confirm",
             Self::MountScope(_) => "mount_scope",
-            Self::AgentAuth(_) => "agent_auth",
             Self::ConfigShow { .. } => "config_show",
             Self::Custom { .. } => "custom",
             Self::Review(_) => "review",
@@ -429,10 +390,6 @@ impl DialogRequest {
             }
             Self::MountScope(state) => {
                 matches!(response, R::MountScope(d) if state.prompt.choices.iter().any(|c| c.value == *d))
-                    || matches!(response, R::Cancel | R::Dismissed)
-            }
-            Self::AgentAuth(state) => {
-                matches!(response, R::AgentAuth(d) if state.prompt.choices.iter().any(|c| c.value == *d))
                     || matches!(response, R::Cancel | R::Dismissed)
             }
         }
@@ -508,39 +465,136 @@ impl ReviewRequest {
     }
 }
 
+impl DialogResponse {
+    /// The wire `kind` of this answer.
+    pub fn kind_name(&self) -> &'static str {
+        match self {
+            Self::Interrupted => "interrupted",
+            Self::Yes => "yes",
+            Self::No => "no",
+            Self::Cancel => "cancel",
+            Self::Text(_) => "text",
+            Self::Secret(_) => "secret",
+            Self::Index(_) => "index",
+            Self::Char(_) => "char",
+            Self::Dismissed => "dismissed",
+            Self::ConfigEdit(_) => "config_edit",
+            Self::Workflow(_) => "workflow",
+            Self::MountScope(_) => "mount_scope",
+        }
+    }
+}
+
 #[cfg(test)]
 mod web_fixture_tests {
     use super::*;
+    use std::collections::BTreeSet;
 
-    /// The web's dialog fixtures are the wire Rust speaks: every request
-    /// and answer decodes, and a request encodes back to the same JSON.
+    /// Every request kind. A new variant fails to compile in `kind_name` and
+    /// in `listed` below until it is named here, and then fails the test
+    /// until the web has a fixture for it.
+    const REQUEST_KINDS: &[&str] = &[
+        "yes_no",
+        "text_input",
+        "secret_input",
+        "terminal_release",
+        "terminal_restore",
+        "multiline_input",
+        "list_picker",
+        "kind_select",
+        "workflow_control_board",
+        "workflow_step_confirm",
+        "mount_scope",
+        "config_show",
+        "custom",
+        "review",
+    ];
+
+    /// Every answer kind; see [`REQUEST_KINDS`].
+    const RESPONSE_KINDS: &[&str] = &[
+        "interrupted",
+        "yes",
+        "no",
+        "cancel",
+        "text",
+        "secret",
+        "index",
+        "char",
+        "dismissed",
+        "config_edit",
+        "workflow",
+        "mount_scope",
+    ];
+
+    /// A new variant breaks this match until it is added to the lists.
+    #[allow(dead_code)]
+    fn listed(request: &DialogRequest, response: &DialogResponse) {
+        match request {
+            DialogRequest::YesNo { .. }
+            | DialogRequest::TextInput { .. }
+            | DialogRequest::SecretInput { .. }
+            | DialogRequest::TerminalRelease { .. }
+            | DialogRequest::TerminalRestore
+            | DialogRequest::MultilineInput { .. }
+            | DialogRequest::ListPicker { .. }
+            | DialogRequest::KindSelect { .. }
+            | DialogRequest::WorkflowControlBoard(_)
+            | DialogRequest::WorkflowStepConfirm(_)
+            | DialogRequest::MountScope(_)
+            | DialogRequest::ConfigShow { .. }
+            | DialogRequest::Custom { .. }
+            | DialogRequest::Review(_) => {}
+        }
+        match response {
+            DialogResponse::Interrupted
+            | DialogResponse::Yes
+            | DialogResponse::No
+            | DialogResponse::Cancel
+            | DialogResponse::Text(_)
+            | DialogResponse::Secret(_)
+            | DialogResponse::Index(_)
+            | DialogResponse::Char(_)
+            | DialogResponse::Dismissed
+            | DialogResponse::ConfigEdit(_)
+            | DialogResponse::Workflow(_)
+            | DialogResponse::MountScope(_) => {}
+        }
+    }
+
+    fn fixtures(text: &str) -> Vec<serde_json::Value> {
+        serde_json::from_str(text).unwrap()
+    }
+
+    /// The web's dialog fixtures are the wire Rust speaks: every request and
+    /// answer decodes and encodes back to the same JSON, and together they
+    /// cover every kind there is.
     #[test]
-    fn the_web_dialog_fixtures_round_trip() {
-        let requests: Vec<serde_json::Value> = serde_json::from_str(include_str!(
+    fn the_web_dialog_fixtures_round_trip_every_kind() {
+        let mut seen = BTreeSet::new();
+        for value in fixtures(include_str!(
             "../../web/test/lib/fixtures/dialog-requests.json"
-        ))
-        .unwrap();
-        for value in requests {
+        )) {
             let request: DialogRequest =
                 serde_json::from_value(value.clone()).unwrap_or_else(|e| panic!("{e}: {value}"));
-            // The Layer 2 tables the web renders are exactly the wire.
-            if matches!(
-                request,
-                DialogRequest::WorkflowControlBoard(_)
-                    | DialogRequest::WorkflowStepConfirm(_)
-                    | DialogRequest::MountScope(_)
-                    | DialogRequest::AgentAuth(_)
-            ) {
-                assert_eq!(serde_json::to_value(&request).unwrap(), value);
-            }
+            assert_eq!(serde_json::to_value(&request).unwrap(), value);
+            assert_eq!(value["kind"], request.kind_name());
+            seen.insert(request.kind_name());
         }
-        let responses: Vec<serde_json::Value> = serde_json::from_str(include_str!(
+        assert_eq!(seen, REQUEST_KINDS.iter().copied().collect::<BTreeSet<_>>());
+
+        let mut seen = BTreeSet::new();
+        for value in fixtures(include_str!(
             "../../web/test/lib/fixtures/dialog-responses.json"
-        ))
-        .unwrap();
-        for value in responses {
-            serde_json::from_value::<DialogResponse>(value.clone())
-                .unwrap_or_else(|e| panic!("{e}: {value}"));
+        )) {
+            let response: DialogResponse =
+                serde_json::from_value(value.clone()).unwrap_or_else(|e| panic!("{e}: {value}"));
+            assert_eq!(serde_json::to_value(&response).unwrap(), value);
+            assert_eq!(value["kind"], response.kind_name());
+            seen.insert(response.kind_name());
         }
+        assert_eq!(
+            seen,
+            RESPONSE_KINDS.iter().copied().collect::<BTreeSet<_>>()
+        );
     }
 }

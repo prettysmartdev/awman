@@ -31,7 +31,6 @@ pub(crate) mod relay;
 
 // Engine-level frontend trait impls used by multiple commands.
 mod acp_frontend;
-mod agent_auth;
 mod agent_trust;
 mod container_frontend_marker;
 mod mount_scope;
@@ -40,3 +39,6 @@ pub(crate) mod workflow_prerequisites;
 mod worktree_lifecycle_marker;
 
 pub mod link;
+
+#[cfg(test)]
+pub(crate) mod prompt_contracts;

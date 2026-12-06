@@ -4,9 +4,8 @@ use std::time::Duration;
 
 use crate::command::instance::feeds::{ContainerSlotEvent, StepViewStatus, WorkflowStepKind};
 use crate::command::instance::frontend::InstanceCommandFrontend;
-use crate::data::dialog::{
-    DialogRequest, DialogResponse, WorkflowChoice, WorkflowControlBoardState,
-};
+use crate::command::prompts;
+use crate::data::dialog::DialogRequest;
 use crate::data::message::UserMessageSink;
 use crate::data::program_status::{EffectiveStatus, ProgramState};
 use crate::data::prompt::Prompt;
@@ -99,34 +98,32 @@ impl WorkflowFrontend for InstanceCommandFrontend {
             }
         };
 
+        let board = || {
+            prompts::workflow_control_board(
+                &step_name,
+                available,
+                available
+                    .reported_status
+                    .as_ref()
+                    .map(|s| presentation.status_line(s)),
+            )
+        };
         if let Some(advance) = &available.simple_advance {
             let response = ask(DialogRequest::WorkflowStepConfirm(
-                crate::data::dialog::WorkflowStepConfirmState::new(
+                prompts::workflow_step_confirm(
                     advance.completed_step.clone(),
                     advance.next_step.clone(),
                 ),
             ))?;
-            return Ok(match response {
-                DialogResponse::Workflow(WorkflowChoice::LaunchNext) => NextAction::LaunchNext,
-                DialogResponse::Workflow(WorkflowChoice::OpenControlBoard) => {
-                    let response2 = self.ask_dialog(DialogRequest::WorkflowControlBoard(
-                        control_board_state_with(&step_name, available, self.presentation.as_ref()),
-                    ))?;
-                    wcb_response_to_action(response2, available)
-                }
-                // Esc on a board opened by the agent's own done/idle report
-                // keeps the agent running instead of stopping it.
-                DialogResponse::Dismissed if reported_done && available.can_dismiss => {
-                    NextAction::Dismiss
-                }
-                _ => NextAction::Pause,
-            });
+            if let Some(action) = prompts::step_confirm_action(&response, available) {
+                return Ok(action);
+            }
+            let response = self.ask_dialog(DialogRequest::WorkflowControlBoard(board()))?;
+            return Ok(prompts::board_action(response, available));
         }
 
-        let response = ask(DialogRequest::WorkflowControlBoard(
-            control_board_state_with(&step_name, available, presentation.as_ref()),
-        ))?;
-        Ok(wcb_response_to_action(response, available))
+        let response = ask(DialogRequest::WorkflowControlBoard(board()))?;
+        Ok(prompts::board_action(response, available))
     }
 
     /// The engine's follow-up about a running parallel group. Its wording,
@@ -359,14 +356,7 @@ impl WorkflowFrontend for InstanceCommandFrontend {
         if let Some(defaults) = self.cli_defaults() {
             return Ok(defaults.confirm_resume());
         }
-        let response = self.ask_dialog(DialogRequest::YesNo {
-            title: "Resume workflow?".into(),
-            body: format!(
-                "Workflow '{}' has changed since last run.\n{}\n\nResume anyway?",
-                mismatch.workflow_name, mismatch.message
-            ),
-        })?;
-        Ok(matches!(response, DialogResponse::Yes))
+        Ok(self.pick_from_keyed_prompt(&prompts::confirm_resume(mismatch))?)
     }
 
     /// A TUI always has a user in front of it.
@@ -566,135 +556,6 @@ impl InstanceCommandFrontend {
     }
 }
 
-/// Project an engine [`AvailableActions`] onto the Workflow Control Board,
-/// worded by Layer 2: which choices it shows, their labels, availability and
-/// reasons. One place, so the escalated-from-step-confirm board and the
-/// direct board never drift.
-fn control_board_state_with(
-    step_name: &str,
-    available: &AvailableActions,
-    presentation: &dyn crate::command::instance::frontend::InstancePresentation,
-) -> WorkflowControlBoardState {
-    use crate::data::dialog::WorkflowChoiceOption as O;
-    use WorkflowChoice as C;
-    let failure_lines = available
-        .step_failure
-        .as_ref()
-        .map(|f| f.detail_lines.clone())
-        .unwrap_or_default();
-    // A failure board belongs to an exited container; a dismissible board's
-    // step is still live, whatever its report says.
-    let failed = available.step_failure.is_some() && !available.can_dismiss;
-    let group = available.acts_on_parallel_group;
-    let mut choices = vec![
-        O::when(
-            C::LaunchNext,
-            available
-                .launch_next_label
-                .clone()
-                .unwrap_or_else(|| match group {
-                    true => "Next (cancel group)".into(),
-                    false => "Next: new container".into(),
-                }),
-            available.can_launch_next,
-            None,
-        ),
-        O::when(
-            C::ContinueCurrent,
-            "Next: same container",
-            available.can_continue_in_current_container,
-            available.continue_unavailable_reason.clone(),
-        ),
-        O::when(
-            C::RestartCurrent,
-            match (failed, group) {
-                (true, _) => "Restart failed step",
-                (false, true) => "Restart group / agent",
-                (false, false) => "Restart current step",
-            },
-            available.can_restart_current_step && available.restart_unavailable_reason.is_none(),
-            available.restart_unavailable_reason.clone(),
-        ),
-        O::when(
-            C::CancelToPrevious,
-            match group {
-                true => "Back (cancel group)",
-                false => "Cancel to previous step",
-            },
-            available.can_cancel_to_previous_step,
-            available.cancel_to_previous_unavailable_reason.clone(),
-        ),
-        O::when(
-            C::FinishWorkflow,
-            "Finish workflow",
-            available.can_finish_workflow,
-            available.finish_workflow_unavailable_reason.clone(),
-        ),
-    ];
-    if let Some(step) = &available.retry_failed_step {
-        choices.push(O::offered(
-            C::RetryFailedStep,
-            format!("Retry failed step '{step}'"),
-        ));
-    }
-    choices.push(O::offered(C::Pause, "Pause"));
-    choices.push(O::offered(
-        C::Abort,
-        if failed { "Cancel workflow" } else { "Abort" },
-    ));
-    WorkflowControlBoardState {
-        title: if failed {
-            "Workflow Control — step failed".into()
-        } else {
-            "Workflow Control".into()
-        },
-        step_name: step_name.to_string(),
-        failed,
-        choices,
-        can_dismiss: available.can_dismiss,
-        dismiss_label: if available.can_dismiss {
-            "Dismiss".into()
-        } else {
-            "Pause".into()
-        },
-        focused_step_name: step_name.to_string(),
-        parallel_peer_count: available.parallel_peer_count,
-        parallel_peers_running: available.parallel_peers_running,
-        failure_lines,
-        status_line: available
-            .reported_status
-            .as_ref()
-            .map(|s| presentation.status_line(s)),
-        in_parallel_group: group,
-    }
-}
-
-/// Map a Workflow Control Board answer to a `NextAction`.
-fn wcb_response_to_action(response: DialogResponse, available: &AvailableActions) -> NextAction {
-    use WorkflowChoice as C;
-    match response {
-        DialogResponse::Workflow(C::LaunchNext) => NextAction::LaunchNext,
-        DialogResponse::Workflow(C::ContinueCurrent) => {
-            let prompt = available.continue_prompt.clone().unwrap_or_default();
-            NextAction::ContinueInCurrentContainer { prompt }
-        }
-        DialogResponse::Workflow(C::RestartCurrent) => NextAction::RestartCurrentStep,
-        DialogResponse::Workflow(C::CancelToPrevious) => NextAction::CancelToPreviousStep,
-        DialogResponse::Workflow(C::FinishWorkflow) if available.can_finish_workflow => {
-            NextAction::FinishWorkflow
-        }
-        DialogResponse::Workflow(C::Abort) => NextAction::Abort,
-        DialogResponse::Workflow(C::RetryFailedStep) => match &available.retry_failed_step {
-            Some(step_name) => NextAction::RetryFailedStep {
-                step_name: step_name.clone(),
-            },
-            None => NextAction::Pause,
-        },
-        DialogResponse::Dismissed if available.can_dismiss => NextAction::Dismiss,
-        _ => NextAction::Pause,
-    }
-}
-
 /// How an engine step status reads in the Workflow Overview. The third such
 /// conversion, alongside `StepViewStatus::of_step_state` /
 /// `of_phase_step_status`; all three are exhaustive (WI 0114 F-22).
@@ -724,6 +585,24 @@ fn workflow_step_status_text(status: &WorkflowStepStatus) -> String {
 #[cfg(test)]
 mod control_board_contracts {
     use super::*;
+    use crate::command::prompts::board_action as wcb_response_to_action;
+    use crate::data::dialog::{DialogResponse, WorkflowChoice, WorkflowControlBoardState};
+
+    /// The board the instance frontend sends for `available`.
+    fn control_board_state_with(
+        step_name: &str,
+        available: &AvailableActions,
+        presentation: &dyn crate::command::instance::frontend::InstancePresentation,
+    ) -> WorkflowControlBoardState {
+        prompts::workflow_control_board(
+            step_name,
+            available,
+            available
+                .reported_status
+                .as_ref()
+                .map(|s| presentation.status_line(s)),
+        )
+    }
     use crate::command::instance::frontend::PlainPresentation;
     use crate::data::program_status::BlockedKind;
     use crate::engine::workflow::actions::StepFailureContext;
@@ -940,7 +819,7 @@ mod control_board_contracts {
         assert!(!bare.accepts(&DialogResponse::Workflow(WorkflowChoice::LaunchNext)));
         assert!(!bare.accepts(&DialogResponse::Char('n')));
 
-        let confirm = crate::data::dialog::WorkflowStepConfirmState::new("plan", "build");
+        let confirm = prompts::workflow_step_confirm("plan", "build");
         let confirm_choices = confirm.choices.clone();
         let confirm = DialogRequest::WorkflowStepConfirm(confirm);
         for (key, choice) in [

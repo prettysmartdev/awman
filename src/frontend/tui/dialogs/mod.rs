@@ -58,7 +58,6 @@ pub enum Dialog {
     WorkflowYoloCountdown(WorkflowYoloCountdownState),
     WorkflowStepConfirm(WorkflowStepConfirmState),
     MountScope(MountScopeState),
-    AgentAuth(AgentAuthState),
     /// The `Ctrl-Q` work-queue panel and its item body view (WI 0143).
     QueuePanel(crate::frontend::tui::queue::QueuePanelState),
     /// Release or cancel the lease of a work-item tab being closed mid-run.
@@ -105,6 +104,8 @@ pub enum Dialog {
         title: String,
         body: String,
         keys: Vec<(char, String)>,
+        /// What Esc answers, from the prompt's dismissal default.
+        dismiss_label: Option<String>,
     },
     Review(ReviewState),
     /// Unrecoverable startup error (e.g. an invalid `runtime:` value in the

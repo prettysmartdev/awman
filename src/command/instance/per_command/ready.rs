@@ -2,7 +2,6 @@
 
 use crate::command::instance::frontend::InstanceCommandFrontend;
 use crate::data::config::image_source_prompt::{ImageSourceAnswer, ImageSourcePrompt};
-use crate::data::dialog::{DialogRequest, DialogResponse};
 use crate::data::message::UserMessageSink;
 use crate::data::ready_phase::ReadyPhase;
 use crate::data::ready_summary::ReadySummary;
@@ -17,14 +16,8 @@ impl ReadyFrontend for InstanceCommandFrontend {
         if let Some(defaults) = self.cli_defaults() {
             return Ok(defaults.create_dockerfile());
         }
-        let response = self.ask_dialog(DialogRequest::YesNo {
-            title: "Create Dockerfile?".into(),
-            body: format!(
-                "No Dockerfile found at {}. Create one from the default template?",
-                dockerfile_path.display()
-            ),
-        })?;
-        Ok(matches!(response, DialogResponse::Yes))
+        Ok(self
+            .pick_from_keyed_prompt(&crate::command::prompts::create_dockerfile(dockerfile_path))?)
     }
 
     fn ask_image_source(&mut self, prompt: &ImageSourcePrompt) -> ImageSourceAnswer {

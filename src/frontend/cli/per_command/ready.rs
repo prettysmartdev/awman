@@ -1,7 +1,7 @@
 //! `ReadyFrontend` impl for the CLI.
 //!
-//! Prompts on stdin for the Dockerfile creation decision when stdin is a TTY;
-//! otherwise returns the CLI profile's answers from
+//! Asks Layer 2's Dockerfile question (`command::prompts::create_dockerfile`)
+//! on a terminal; otherwise returns the CLI profile's answers from
 //! `src/command/headless.rs`.
 
 use crate::data::config::image_source_prompt::{ImageSourceAnswer, ImageSourcePrompt};
@@ -9,8 +9,6 @@ use crate::engine::error::EngineError;
 use crate::engine::ready::{ReadyFrontend, ReadyPhase, ReadySummary};
 
 use crate::frontend::cli::command_frontend::CliFrontend;
-
-use super::helpers::yes_no;
 
 impl ReadyFrontend for CliFrontend {
     fn ask_create_dockerfile(
@@ -20,14 +18,7 @@ impl ReadyFrontend for CliFrontend {
         if self.non_interactive {
             return Ok(self.headless.create_dockerfile());
         }
-        Ok(yes_no(
-            &format!(
-                "No Dockerfile found at {}. Create one from the default template?",
-                dockerfile_path.display()
-            ),
-            self.headless.create_dockerfile(),
-        )
-        .unwrap_or_else(|| self.headless.create_dockerfile()))
+        Ok(self.pick_from_prompt(&crate::command::prompts::create_dockerfile(dockerfile_path))?)
     }
 
     fn ask_image_source(&mut self, prompt: &ImageSourcePrompt) -> ImageSourceAnswer {

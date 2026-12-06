@@ -43,7 +43,7 @@ export type WebAction =
   | 'nav.up' | 'nav.down' | 'nav.left' | 'nav.right' | 'nav.pageUp' | 'nav.pageDown'
   // dialogs
   | 'dialog.submit' | 'dialog.dismiss' | 'dialog.yes' | 'dialog.no'
-  | 'dialog.quit' | 'dialog.closeTab' | 'newTab.squad' | 'mountScope.gitRoot' | 'mountScope.cwd'
+  | 'dialog.quit' | 'dialog.closeTab' | 'newTab.squad'
   | 'config.newEntry'
   // workflow control board
   | 'wfc.nextNewContainer' | 'wfc.nextSameContainer' | 'wfc.restart' | 'wfc.back' | 'wfc.finish'
@@ -120,8 +120,6 @@ const notInText = (o: MapOptions) => !o.textInput;
 // Tier 1 = dialog-scope bindings, tier 2 = context bindings, tier 3 = global.
 const DIALOG_BINDINGS: readonly Binding[] = [
   { action: 'newTab.squad', label: 'Open the squad tab', keys: ['Ctrl+S'], contexts: ['dialog'], dialogScopes: ['new_tab'], matrix: ['repo.new_tab_squad'], group: 'Dialogs' },
-  { action: 'mountScope.gitRoot', label: 'Mount the Git root', keys: ['g'], contexts: ['dialog'], dialogScopes: ['mount_scope'], matrix: ['repo.mount_scope', 'dialog.mount_scope'], group: 'Dialogs' },
-  { action: 'mountScope.cwd', label: 'Mount the current directory', keys: ['c'], contexts: ['dialog'], dialogScopes: ['mount_scope'], matrix: ['repo.mount_scope', 'dialog.mount_scope'], group: 'Dialogs' },
   { action: 'dialog.yes', label: 'Yes', keys: ['y'], contexts: ['dialog'], dialogScopes: ['yes_no'], matrix: ['dialog.yes_no', 'dialog.workflow_cancel_confirm'], group: 'Dialogs' },
   { action: 'dialog.no', label: 'No', keys: ['n'], contexts: ['dialog'], dialogScopes: ['yes_no'], matrix: ['dialog.yes_no', 'dialog.workflow_cancel_confirm'], group: 'Dialogs' },
   { action: 'dialog.submit', label: 'Submit (multi-line)', keys: ['Ctrl+Enter', 'Shift+Enter'], alternates: ['Ctrl+S'], contexts: ['dialog'], dialogScopes: ['multiline'], matrix: ['dialog.multiline_input'], group: 'Dialogs' },
@@ -366,9 +364,17 @@ export interface ShortcutSheetEntry {
 }
 
 /** Data for the in-app shortcut list (matrix keys.shortcut_list / keys.reserved). */
-export function shortcutSheet(): ShortcutSheetEntry[] {
+/** One of an engine question's own keys (a Layer 2 prompt's choice). */
+export interface PromptKey { key: string; label: string }
+
+/**
+ * The shortcut sheet. `promptKeys` are the open question's own keys: they
+ * come from the request (its prompt's choices), never from this map, and are
+ * listed first.
+ */
+export function shortcutSheet(promptKeys: readonly PromptKey[] = []): ShortcutSheetEntry[] {
   const seen = new Set<string>();
-  const out: ShortcutSheetEntry[] = [];
+  const out: ShortcutSheetEntry[] = promptKeys.map(k => ({ group: 'Dialogs', label: k.label, keys: [k.key], alternates: [], reserved: [], buttonOnly: false }));
   for (const binding of [...GLOBAL_BINDINGS, ...CONTEXT_BINDINGS, ...DIALOG_BINDINGS]) {
     const id = `${binding.group}|${binding.label}|${binding.keys.join(',')}`;
     if (seen.has(id)) continue;

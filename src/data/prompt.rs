@@ -67,7 +67,17 @@ pub struct Prompt<D> {
     /// | `prompts::agent_trust_confirm` | `Decline` | Walking away from an approval is a refusal; a dismissal must never trust a definition. |
     /// | `prompts::dockerfile_setup` | `CreateNew` | The only choice that leaves `init` able to finish, it matches every headless profile, and it writes a file the user can replace or delete. |
     /// | `prompts::mount_scope` | `Abort` | Walking away mounts nothing. |
-    /// | `prompts::agent_auth` | `DeclineOnce` | Walking away injects no credential and records no answer, so the question is asked again. |
+    /// | `prompts::pre_worktree_uncommitted`, `dirty_merge_target` | `Abort` | Walking away creates, commits and merges nothing. |
+    /// | `prompts::existing_worktree` | `Resume` | Walking away keeps the worktree and its branch. |
+    /// | `prompts::post_workflow_action`, `merge_mode` | `Keep`, `LeaveBranch` | Walking away leaves the branch as it is. |
+    /// | `prompts::worktree_commit_before_merge`, `merge_fix_launch`, `worktree_cleanup` | `false` | Walking away commits, launches and deletes nothing. |
+    /// | `prompts::workflow_resume` | `Cancel` | Starting over deletes the saved run; walking away must not. |
+    /// | `prompts::dynamic_resume_unavailable` | `()` | An acknowledgement; there is nothing else to do. |
+    /// | `prompts::confirm_resume` | `false` | A changed workflow is not run on old state unasked. |
+    /// | `prompts::replace_aspec`, `run_audit`, `create_dockerfile` | `false` | Walking away keeps files and starts no agent. |
+    /// | `prompts::queue_checkout` | `FreshClone` | A fresh clone never touches the user's checkout. |
+    /// | `prompts::engine_capacity` | `Cancel` | Walking away starts nothing and changes no setting. |
+    /// | `prompts::yolo_countdown` | `Continue` | Typing nothing lets the countdown run on. |
     ///
     /// | `prompts::prerequisite_identity`, `_identity_persist` | `Continue`, `RunOnly` | Dismissal grants or persists nothing. |
     /// | `prompts::prerequisite_ssh`, `_token_consent`, `_token_source`, `_acquire_approval` | Decline | Credentials and host commands require explicit consent. |

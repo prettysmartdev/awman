@@ -7,7 +7,7 @@
 //! 1. The first cancels the invocation token Dispatch hands the command. A
 //!    command that owns an agent stops it and removes its container before
 //!    it returns; a relayed command forwards `Cancel` to the daemon; a local
-//!    prompt returns at once (see `per_command::helpers::read_input_line`).
+//!    prompt is aborted at once (see `per_command::helpers`).
 //! 2. The second forces. A command that finishes its own forced stop (the
 //!    foreground daemon's `StopMode::Now`) claims this stage with
 //!    [`CliInterrupt::claim_force`] and is left to finish it; otherwise the

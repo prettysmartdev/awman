@@ -101,23 +101,6 @@
     }
   },
   {
-    "kind": "agent_auth",
-    "agent_name": "claude",
-    "env_vars": [
-      "ANTHROPIC_API_KEY"
-    ],
-    "prompt": {
-      "title": "Agent credentials?",
-      "body": "Inject host credentials (ANTHROPIC_API_KEY) into the claude container?",
-      "choices": [
-        { "key": "y", "label": "Accept", "value": "accept" },
-        { "key": "n", "label": "Decline", "value": "decline" },
-        { "key": "o", "label": "Decline once", "value": "decline_once" }
-      ],
-      "default_on_dismiss": "decline_once"
-    }
-  },
-  {
     "kind": "config_show",
     "rows": [
       {
@@ -128,6 +111,8 @@
         "read_only": false,
         "global_writable": true,
         "repo_writable": true,
+        "project": "",
+        "project_writable": false,
         "value_hint": null,
         "shape": "scalar"
       },
@@ -139,6 +124,8 @@
         "read_only": false,
         "global_writable": true,
         "repo_writable": true,
+        "project": "",
+        "project_writable": false,
         "value_hint": null,
         "shape": {
           "map_header": {
@@ -154,6 +141,8 @@
         "read_only": false,
         "global_writable": true,
         "repo_writable": true,
+        "project": "",
+        "project_writable": false,
         "value_hint": "text",
         "shape": "map_entry"
       }
@@ -183,7 +172,8 @@
         "k",
         "Keep"
       ]
-    ]
+    ],
+    "dismiss_label": "Keep"
   },
   {
     "kind": "review",

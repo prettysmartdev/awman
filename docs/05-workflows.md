@@ -1052,19 +1052,22 @@ When a step completes, a confirmation dialog appears. Press **Enter** or **y** t
 awman exec workflow aspec/workflows/implement-hard.toml --work-item 0027
 ```
 
-Between steps, awman prints the control board as a menu on stderr and reads your choice. Only the actions that apply are listed:
+Between steps, awman prints the same Workflow Control Board the TUI shows, with the same labels, as a menu on stderr. Each choice has its own key (`>` next step in a new container, `v` next step in the same container, `^` restart, `<` back, `f` finish, `r` retry a failed parallel peer, `p` pause, `a` abort); a choice that cannot be taken now is listed with the reason instead of a key:
 
 ```
-awman: workflow paused — choose next action:
-  [n] Launch next step (new container)
-  [c] Continue in current container
-  [r] Restart current step
-  [b] Back to previous step
-  [p] Pause workflow
-  [a] Abort workflow
+awman: Workflow Control: implement
+  (Next: same container unavailable: next step uses a different agent)
+  (Finish workflow unavailable: steps remain)
+  [>] Next: new container
+  [^] Restart current step
+  [<] Cancel to previous step
+  [p] Pause
+  [a] Abort
+  [Esc] Pause
+choice [>/^/</p/a]:
 ```
 
-A failed step prints `awman: step '<name>' failed.` with its exit code and run time, then the same menu headed `choose how to recover:` (see [When a step fails](#when-a-step-fails)). Anything awman can't read as a choice pauses the workflow.
+Type a key, or its number in the list. Enter or Esc gives the board's dismissal: it keeps a still-running step running (`Dismiss`) and pauses otherwise. Anything else is asked again. Ctrl-C stops the command (exit 130) instead of choosing. When the next step is the only one left, awman first asks the short step-complete question (`[>] Advance to '<step>'`, `[W] Workflow control board`). A failed step's board is titled `Workflow Control — step failed` and lists the exit code and run time above the choices (see [When a step fails](#when-a-step-fails)).
 
 ### Flags
 
@@ -1115,6 +1118,10 @@ choose what happens with `--on-existing-worktree`:
 | `recreate` | Delete the worktree, delete its branch **and every commit on that branch**, then start fresh from `HEAD`. |
 | `fail` | Stop with an error naming the worktree path and branch. Nothing is changed. |
 
+The question is the same in the TUI, the web and the CLI: `r` resumes and `n`
+recreates; Esc (or an empty answer in the CLI) resumes, and Ctrl-C in the CLI
+stops the command (exit 130).
+
 When the flag is absent, the TUI and an interactive CLI ask, unless you have
 accepted a workflow or dynamic-workflow resume, in which case the existing
 worktree is reused without a second question. A piped or `--headless` CLI
@@ -1140,7 +1147,8 @@ unstaged, and untracked changes before merging the worktree branch back. Choose
 what to do with a dirty target using `--on-dirty-merge-target` or
 `worktree.onDirtyMergeTarget`:
 
-- `ask` prompts you; a headless host uses its own default (API: `fail`).
+- `ask` prompts you (`c` commit first, `s` stash, `a` or Esc abort); a headless
+  host uses its own default (API: `fail`).
 - `commit` commits all target changes before the merge.
 - `stash` stashes tracked and untracked changes, then merges. awman reports the
   created `stash@{0}`; it does not automatically pop the stash.
@@ -1171,6 +1179,22 @@ API's existing headless preparation policy automatically commits a checkout
 that is already dirty, even with `--on-dirty-merge-target fail`. Changes made
 during the run are subject to the final dirty-target policy. Start with a clean
 server checkout if you need to avoid the initial automatic commit.
+
+Every merge-back question has the same keys in the TUI, the web and the CLI,
+and Esc (or an empty answer in the CLI) gives the answer that changes the
+least:
+
+| Question | Keys | Esc |
+|---|---|---|
+| What to do with the worktree | `m` merge, `d` discard, `k` keep | keep |
+| Merge mode | `m` merge, `s` squash, `l` leave the branch | leave the branch |
+| Uncommitted files in the worktree | `y` commit them first, `n` merge without them | merge without them |
+| Commit message | the message; an empty answer keeps the suggestion | commit nothing |
+| Launch a merge-fix agent | `y` launch, `n` keep the worktree | keep the worktree |
+| Clean up the worktree | `y` delete the worktree and branch, `n` keep them | keep them |
+
+In the CLI, Ctrl-C at any question stops the command (exit 130); it never
+answers with the default.
 
 Repair uses the last successfully launched step's agent and model, with
 `--agent` and `--model` taking precedence. For a parallel group, the last member
@@ -1756,8 +1780,9 @@ If a saved state file exists when you run `exec workflow`, awman offers to resum
 │  [2] Resume from 'design' (the step before it)             │
 │  [3] Resume from 'review' (the step after it)              │
 │  [f] Discard the saved state and start over                │
+│  [q] Cancel — leave the saved run alone and do nothing     │
 │                                                            │
-│  [Esc] cancel                                              │
+│  [Esc] Cancel — leave the saved run alone and do nothing   │
 ╰────────────────────────────────────────────────────────────╯
 ```
 
@@ -1765,7 +1790,7 @@ This is the same prompt, with the same three start points, that [`--dynamic`](06
 
 The first start point is named after what actually stopped the run: *the step that failed*, *the step that was cancelled*, or *the step the run stopped on* when the run was interrupted rather than failed.
 
-**`f` is the only way to discard the saved run**, and it is not undoable — the state file goes, and in `--dynamic` mode the generated workflow goes with it. **Esc cancels the command instead**: nothing runs, nothing is created, nothing is deleted, and the same prompt is waiting the next time you run it. In command mode the same applies, with `[q]` alongside Esc; anything awman cannot read as an answer (a blank line, EOF, a typo) cancels rather than discards.
+**`f` is the only way to discard the saved run**, and it is not undoable — the state file goes, and in `--dynamic` mode the generated workflow goes with it. **Esc (or `q`) cancels the command instead**: nothing runs, nothing is created, nothing is deleted, and the same prompt is waiting the next time you run it. In command mode a blank line or the end of input cancels too, a typo is asked again, and Ctrl-C stops the command (exit 130); none of them discards.
 
 The question is asked before the worktree is prepared, so cancelling really does leave the disk untouched.
 

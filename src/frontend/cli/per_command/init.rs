@@ -1,9 +1,8 @@
 //! `InitFrontend` impl for the CLI.
 //!
-//! The CLI prompts on stdin (when it is a TTY) for aspec replacement, audit,
-//! and work-items config. The answer it falls back to on a non-TTY — which is
-//! also the answer an empty line accepts on a TTY — comes from the CLI profile
-//! in `src/command/headless.rs`.
+//! The questions are Layer 2's (`command::prompts`), read through
+//! `pick_from_prompt` like every other CLI question. A run that cannot ask
+//! answers from the CLI profile in `src/command/headless.rs`.
 
 use crate::data::config::work_items::WorkItemsConfig;
 use crate::data::prompt::Prompt;
@@ -13,67 +12,36 @@ use crate::engine::init::{InitFrontend, InitPhase, InitSummary};
 
 use crate::frontend::cli::command_frontend::CliFrontend;
 
-use super::helpers::{read_line, yes_no};
+use super::helpers::read_line;
 impl InitFrontend for CliFrontend {
     fn ask_replace_aspec(&mut self) -> Result<bool, EngineError> {
         if self.non_interactive {
             return Ok(self.headless.replace_aspec());
         }
-        eprintln!();
-        eprintln!("awman: The aspec/ folder contains your project specification files —");
-        eprintln!("awman: architecture docs, design decisions, and work item templates.");
-        eprintln!("awman: Replacing it will overwrite any customisations you've made.");
-        eprintln!();
-        Ok(yes_no(
-            "An aspec/ folder already exists. Replace it with fresh templates?",
-            self.headless.replace_aspec(),
-        )
-        .unwrap_or_else(|| self.headless.replace_aspec()))
+        Ok(self.pick_from_prompt(&crate::command::prompts::replace_aspec())?)
     }
 
     fn ask_run_audit(&mut self) -> Result<bool, EngineError> {
         if self.non_interactive {
             return Ok(self.headless.run_audit());
         }
-        eprintln!();
-        eprintln!("awman: The agent audit scans your repository and tailors the");
-        eprintln!("awman: Dockerfile.dev for your project's language, build tools,");
-        eprintln!("awman: and dependencies. It runs inside a container and does not");
-        eprintln!("awman: modify your repository — only the generated Dockerfile.");
-        eprintln!();
-        Ok(yes_no(
-            "Run the agent audit container to scan and customise the Dockerfile?",
-            self.headless.run_audit(),
-        )
-        .unwrap_or_else(|| self.headless.run_audit()))
+        Ok(self.pick_from_prompt(&crate::command::prompts::run_audit())?)
     }
 
     fn ask_work_items_setup(&mut self) -> Result<Option<WorkItemsConfig>, EngineError> {
         if self.non_interactive {
             return Ok(self.headless.work_items_setup());
         }
-        eprintln!(
-            "awman: Configure a work items directory? (path relative to repo root, empty to skip)"
-        );
-        let mut buf = String::new();
-        if std::io::stdin().read_line(&mut buf).is_err() {
+        let Some(dir) = read_line(
+            "Configure a work items directory? (path relative to repo root, empty to skip)",
+        )?
+        .filter(|dir| !dir.is_empty()) else {
             return Ok(None);
-        }
-        let dir = buf.trim();
-        if dir.is_empty() {
-            return Ok(None);
-        }
-        eprintln!("awman: Work item template path (empty for none):");
-        let mut buf2 = String::new();
-        let _ = std::io::stdin().read_line(&mut buf2);
-        let template_str = buf2.trim();
-        let template = if template_str.is_empty() {
-            None
-        } else {
-            Some(template_str.to_string())
         };
+        let template =
+            read_line("Work item template path (empty for none):")?.filter(|t| !t.is_empty());
         Ok(Some(WorkItemsConfig {
-            dir: Some(dir.to_string()),
+            dir: Some(dir),
             template,
             ..WorkItemsConfig::default()
         }))
@@ -92,11 +60,9 @@ impl InitFrontend for CliFrontend {
             return Ok(self.headless.dockerfile_setup());
         }
         eprintln!("awman: looked for a Dockerfile at {display_path}");
-        let choice = self
-            .pick_from_prompt(prompt)
-            .map_err(|e| EngineError::Other(e.to_string()))?;
+        let choice = self.pick_from_prompt(prompt)?;
         let path = if choice == DockerfileSetupChoice::UseExisting {
-            read_line("Enter the path to your Dockerfile (relative to repo root):").map(|p| {
+            read_line("Enter the path to your Dockerfile (relative to repo root):")?.map(|p| {
                 if !p.is_empty() {
                     let resolved = git_root.join(&p);
                     if !resolved.exists() {

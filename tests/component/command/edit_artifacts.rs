@@ -6,7 +6,7 @@ use awman::command::commands::edit::{
     EditArtifactFlags, EditCommand, EditCommandFrontend, EditCommonFlags, EditError, EditSubcommand,
 };
 use awman::command::commands::{
-    agent_auth::*, agent_setup::*, agent_trust::AgentTrustFrontend, mount_scope::*, Command,
+    agent_setup::*, agent_trust::AgentTrustFrontend, mount_scope::*, Command,
 };
 use awman::command::dispatch::Engines;
 use awman::command::error::CommandError;
@@ -44,15 +44,6 @@ impl MountScopeFrontend for Front {
     fn ask_mount_scope(&mut self, _: &Path, _: &Path) -> Result<MountScopeDecision, CommandError> {
         *self.0 .2.lock().unwrap() += 1;
         Ok(self.0 .1.unwrap_or(MountScopeDecision::MountGitRoot))
-    }
-}
-impl AgentAuthFrontend for Front {
-    fn ask_agent_auth_consent(
-        &mut self,
-        _: &AgentName,
-        _: &[&str],
-    ) -> Result<AgentAuthDecision, CommandError> {
-        Ok(AgentAuthDecision::DeclineOnce)
     }
 }
 impl HasAgentFrontend for Front {

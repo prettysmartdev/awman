@@ -155,9 +155,12 @@ versions. Existing files are not deleted or renamed by path resolution.
   its choices with labels, availability and reasons; frontends add only
   keys, glyphs and layout)
 - Validate unsupplied flags
-- Answer a typed dialog with a character: the mount-scope and
-  agent-credentials questions carry their `Prompt<D>` and are answered with
-  its decision
+- Answer a typed dialog with a character: the mount-scope question carries
+  its `Prompt<D>` and is answered with its decision
+- Hold a key, label or dismissal answer of their own: every keyed question
+  is a Layer 2 `command::prompts` constructor, rendered by the instance
+  frontend's `pick_from_keyed_prompt` (TUI, web, relayed CLI) or the CLI's
+  `pick_from_prompt`, which both decode the key through the prompt
 
 **Interrupts.** Process signals belong to Layer 3; Layers 0–2 never read
 them. A frontend hands a command the invocation's cancellation token
@@ -172,9 +175,16 @@ claimed it (`CliInterrupt::claim_force`) to finish its own forced stop, as
 the foreground daemon does (`DaemonStop { drain, force }`: drain, then
 `StopMode::Now`); any later one exits. CLI prompts on a terminal read keys
 in raw mode with the same token in scope (`InputInterruptGuard`), so Ctrl-C
-at a prompt is the first stage and the question is aborted, never answered
-with its default. The daemon itself reads only SIGTERM, from a service
-manager.
+at a prompt is the first stage and the question is aborted
+(`CommandError::Aborted`, exit 130), never answered with its default. Every
+CLI prompt, picker, secret, countdown key and relayed question reads keys
+through one source (`per_command::helpers`), so Ctrl-C means the same
+everywhere; Esc is the prompt's dismissal answer and Ctrl-D the end of input.
+A command that waits on its own (`attach`, `agents --watch`) ends on a child of
+the same token and reads no SIGINT of its own; it may still read SIGTERM and
+SIGHUP. An instance dialog answered `Interrupted` (a relayed Ctrl-C) is
+`Aborted` too (`InstanceCommandFrontend::ask_dialog`). The daemon itself reads
+only SIGTERM, from a service manager.
 
 ### Layer 4: Binary (`src/main.rs`)
 - Single entry point

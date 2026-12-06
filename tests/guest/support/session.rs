@@ -133,14 +133,14 @@ pub fn previous_schema(
     std::fs::write(
         &repo_config,
         serde_json::to_vec(&serde_json::json!({
-            "agent":"claude", "auth":"none", "autoAgentAuthAccepted":true,
+            "agent":"claude", "auth":"none",
             "overlays":current["overlays"]
         }))
         .unwrap(),
     )
     .unwrap();
     std::fs::write(s.awman_home().join("config.json"), serde_json::to_vec(&serde_json::json!({
-        "runtime":runtime, "default_agent":"claude", "auth":"none", "autoAgentAuthAccepted":true,
+        "runtime":runtime, "default_agent":"claude", "auth":"none",
         "builtin":{"stateDir":state(s), "imageSource":{"type":"archive", "path":archive}, "network":{"mode":"none"}}
     })).unwrap()).unwrap();
     Some(saved)

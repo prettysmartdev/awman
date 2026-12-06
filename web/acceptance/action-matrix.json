@@ -877,8 +877,8 @@
       },
       "browser": {
         "availability": "available",
-        "control": "dialog with the prompt's buttons (the web key for Git root is g; the TUI key is r)",
-        "shortcut": "g / c / Esc",
+        "control": "dialog with the prompt's buttons; the prompt's own keys (r = Git root, c = current directory, a = abort), as in the TUI",
+        "shortcut": "the prompt's keys / Esc",
         "alt_shortcut": null,
         "reason": null
       },
@@ -5522,44 +5522,12 @@
       },
       "browser": {
         "availability": "available",
-        "control": "the prompt's buttons (web key g picks the Git root; the TUI key is r)",
-        "shortcut": "g / c / Esc",
+        "control": "the prompt's buttons and the prompt's own keys (r / c / a), as in the TUI",
+        "shortcut": "the prompt's keys / Esc",
         "alt_shortcut": null,
         "reason": null
       },
       "goal": "Choose the directory the agent can see",
-      "web_entry": {
-        "surface": "dialog",
-        "location": "Dialog sheet",
-        "also": [],
-        "state": "present",
-        "gap": null
-      },
-      "capability": "frontend_protocol",
-      "feature": "engine",
-      "status": "required",
-      "parity": "wire_frame"
-    },
-    {
-      "id": "dialog.agent_auth",
-      "screen": "dialogs",
-      "title": "DialogRequest::agent_auth",
-      "tui": {
-        "key": "the prompt's keys: y / n / o, Esc = decline once",
-        "interaction": "rendered from the request; wording from the engine"
-      },
-      "daemon": {
-        "kind": "frontend_frame",
-        "detail": "DialogRequest{kind: agent_auth} ⇒ AgentAuth(accept | decline | decline_once) | Dismissed (= decline_once)"
-      },
-      "browser": {
-        "availability": "available",
-        "control": "the prompt's buttons",
-        "shortcut": "the prompt's keys",
-        "alt_shortcut": null,
-        "reason": null
-      },
-      "goal": "Choose how the agent authenticates",
       "web_entry": {
         "surface": "dialog",
         "location": "Dialog sheet",
@@ -5705,7 +5673,7 @@
       "screen": "dialogs",
       "title": "DialogRequest::custom",
       "tui": {
-        "key": "offered keys / Enter (single key) / Esc",
+        "key": "offered keys / Enter (single key) / Esc (named after the prompt's dismissal answer)",
         "interaction": "rendered from the request; wording from the engine"
       },
       "daemon": {
@@ -5714,7 +5682,7 @@
       },
       "browser": {
         "availability": "available",
-        "control": "one button per key",
+        "control": "one button per key, and a dismiss button named after the prompt's dismissal answer",
         "shortcut": "keys / Esc",
         "alt_shortcut": null,
         "reason": null

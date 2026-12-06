@@ -31,7 +31,6 @@ use crate::data::config::config_json::{config_field_value, remove_config_field, 
 use crate::data::config::effective::{mask, Layer};
 use crate::data::config::fields::{self, ConfigKey, KeyError, KeyScope, ValueKind, CONFIG_KEYS};
 use crate::data::config::file::{global_config_path, repo_config_path, ConfigFile, FileKind};
-use crate::data::config::state::RepoState;
 use crate::data::message::{MessageLevel, UserMessage, UserMessageSink};
 use crate::data::session::Session;
 
@@ -120,16 +119,6 @@ pub enum ConfigSubcommand {
     Unset(ConfigUnsetFlags),
 }
 
-/// The per-repo state `config show` prints under its own heading. It is
-/// state, not config: nothing here can be set with `config set`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct ConfigStateSection {
-    /// The `state.json` file the values come from.
-    pub path: String,
-    #[serde(rename = "autoAgentAuthAccepted")]
-    pub auto_agent_auth_accepted: Option<bool>,
-}
-
 /// `runtime.kind` maturity, stated by `config show` (never in the value).
 pub const RUNTIME_MATURITY_NOTE: &str =
     "runtime.kind: docker and apple are stable; builtin and sbx are experimental.";
@@ -140,8 +129,6 @@ pub struct ConfigShowOutcome {
     pub setup_source: Option<crate::data::project::SetupSource>,
     pub project_file: Option<String>,
     pub rows: Vec<ConfigFieldRow>,
-    /// `None` outside a Git repository (state is per repository).
-    pub state: Option<ConfigStateSection>,
     /// The selected TUI backend, described with the hand-off's shared wording.
     pub resolved_backend: String,
     pub notes: Vec<String>,
@@ -457,21 +444,6 @@ fn session_rows(session: &Session) -> Vec<ConfigFieldRow> {
         backend.source = config.source_of("tui.backend");
     }
     rows
-}
-
-/// The `state` section: the per-repo `state.json` and what it holds.
-fn state_section(session: &Session) -> Option<ConfigStateSection> {
-    if !session.is_git_repo() {
-        return None;
-    }
-    let data = crate::data::fs::DataPaths::from_env(session.env()).ok()?;
-    let git_root = session.git_root();
-    Some(ConfigStateSection {
-        path: RepoState::path(&data, git_root).display().to_string(),
-        auto_agent_auth_accepted: RepoState::load(&data, git_root)
-            .unwrap_or_default()
-            .auto_agent_auth_accepted,
-    })
 }
 
 /// A key (or a whole named map entry, for `unset`) resolved to the row whose
@@ -912,7 +884,6 @@ impl Command for ConfigCommand {
                                     .as_ref()
                                     .map(|p| p.path.display().to_string()),
                                 rows,
-                                state: state_section(&session),
                                 resolved_backend: resolved_backend(&session).await,
                                 notes: {
                                     let mut notes = vec![RUNTIME_MATURITY_NOTE.to_string()];

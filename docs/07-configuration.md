@@ -624,7 +624,7 @@ awman config set <key> <value> --project <name>  # a named project's file
 awman config unset <key> [--global|--repo|--task <name>|--project <name>]
 ```
 
-- `show` prints one row per key in a fixed order. `Source` names the layer that won: `default`, `global`, `project`, `repo`, `task`, `env` or `set`. `--task <name>` adds the task column. `--project <name>` reads a [named project's](#managing-projects) configuration. A `state` block at the end shows per-repository state (see [state.json](#statejson)), and a note says which runtimes are experimental.
+- `show` prints one row per key in a fixed order. `Source` names the layer that won: `default`, `global`, `project`, `repo`, `task`, `env` or `set`. `--task <name>` adds the task column. `--project <name>` reads a [named project's](#managing-projects) configuration. A note at the end says which runtimes are experimental.
 - `config set` picks the file by scope: a `global` key goes to the global file; a `repo` or `task` key goes to the repository file inside a Git repository and to the global file outside one. `--global`, `--repo` and `--task <name>` force a file. `--repo` outside a repository, and `--task` for a key that isn't task scope, are errors that name the files the key may live in. The command prints `wrote <path>`.
 - Values are parsed by the key's type: lists are comma-separated (`a,b,c`), maps are `k=v,k2=v2`, durations look like `500ms`, `30s`, `15m`, `2h`, and sizes look like `512MiB` or `4GiB`. A value that doesn't parse is rejected before anything is written.
 - Registry hosts and image tags are map names that may contain dots (`runtime.builtin.registries.ghcr.io`): everything after the map's prefix is one name, so `get`, `set` and `unset` address it as written. Once a named entry such as `workServers.prod` exists, `show` and `get` report the table default for each of its missing settings (source `default`).
@@ -688,7 +688,7 @@ $AWMAN_HOME/
   project-approvals.json           which project definitions are approved
   project-instance-state/          each instance's selected project
   data/awman.db                    sessions, commands, runs and squad tasks
-  data/repos/<repo-hash>/state.json
+  data/repos/<repo-hash>/          per-repository agent profiles
   daemon/                          Daemon log, named API key hashes, TLS material, sessions
   squad/                           squad storage: task workspaces and config, builds, logs
   attach/                          attach sockets
@@ -701,10 +701,6 @@ $AWMAN_HOME/
 - The XDG variables are independent — if only one is set, the other falls back to `~/.awman/`. An empty XDG variable counts as unset.
 - awman does **not** move existing data when you change these variables; move the directory yourself if needed.
 - Your approvals of [custom agent](15-custom-agents.md) definitions are recorded in `<home>/trusted-agents.json`, and global agent definitions live in `<home>/agents/<name>.toml`; both follow the relocated home.
-
-### `state.json`
-
-Facts awman remembers about a repository that are not settings live outside the config files, in `<AWMAN_HOME>/data/repos/<repo-hash>/state.json`. Today it records `autoAgentAuthAccepted` (consent for automatic agent authentication), which `awman config show` prints under its `state` heading together with the file's path. Delete the file to clear it. It is never read as configuration, so it cannot be set with `config set` or `--set`.
 
 ---
 

@@ -424,13 +424,21 @@ code-keyed table to the relayed code and message.
   did not offer. Esc dismisses a running step's board and pauses otherwise.
   The TUI keeps its arrows, Enter and Ctrl-C for the same choices; the web
   keeps its buttons and glyphs; the CLI prints the keys and labels.
-- Every other typed question raised as a dialog — the mount-scope question
-  and the agent-credentials consent — carries its Layer 2 `Prompt<D>` and is
-  answered with the prompt's own decision (`mount_scope`:
-  `mount_git_root` / `mount_current_dir_only` / `abort`; `agent_auth`:
-  `accept` / `decline` / `decline_once`), never a character. Esc answers the
-  prompt's dismissal default (abort, decline once). A headless CLI answers
-  from its profile without asking.
+- The mount-scope question is raised as a typed dialog carrying its Layer 2
+  `Prompt<D>` and is answered with the prompt's own decision
+  (`mount_git_root` / `mount_current_dir_only` / `abort`), never a
+  character; its keys come from the prompt in every frontend (the web holds
+  none of its own). Esc answers the prompt's dismissal default (abort). A
+  headless CLI answers from its profile without asking.
+- Every other keyed question (worktree, merge-back, resume, capacity, init
+  and ready questions, queue checkout) is a Layer 2 `Prompt<D>` sent as a
+  `custom` dialog whose `dismiss_label` names what Esc answers, and decoded
+  through the same prompt, so a key means the same answer in the TUI, the
+  web, a relayed CLI and a local CLI. The CLI reads a typed key or its
+  number; an empty answer is the dismissal (or a `'\n'` choice when the
+  prompt has one), and anything else is asked again. Ctrl-C aborts the
+  command (exit 130) and is never an answer. A commit message dismissed with
+  Esc commits nothing.
   Workflow-control routing belongs to the command lifetime: replacing a
   container must neither invalidate its sender nor discard queued Ctrl-W
   requests. Container-specific status feeds remain scoped to their launch.

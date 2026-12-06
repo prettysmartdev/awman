@@ -932,10 +932,13 @@ export interface ConfigShowRow {
   field: string;
   global: string;
   repo: string;
+  /** The named project's value, when a project supplies this key. */
+  project: string;
   effective: string;
   read_only: boolean;
   global_writable: boolean;
   repo_writable: boolean;
+  project_writable: boolean;
   value_hint: string | null;
   shape: ConfigRowKind;
 }
@@ -1004,21 +1007,12 @@ export interface PromptOf<V extends string> {
 
 // Rust: data::dialog::MountScopeDecision (rename_all = snake_case)
 export type MountScopeDecision = 'mount_git_root' | 'mount_current_dir_only' | 'abort';
-// Rust: data::dialog::AgentAuthDecision (rename_all = snake_case)
-export type AgentAuthDecision = 'accept' | 'decline' | 'decline_once';
 
 // Rust: data::dialog::MountScopeState
 export interface MountScopeState {
   git_root: string;
   cwd: string;
   prompt: PromptOf<MountScopeDecision>;
-}
-
-// Rust: data::dialog::AgentAuthState
-export interface AgentAuthState {
-  agent_name: string;
-  env_vars: string[];
-  prompt: PromptOf<AgentAuthDecision>;
 }
 
 /* workflow prerequisite report (ReviewBody::Prerequisites) */
@@ -1162,9 +1156,9 @@ export type DialogRequest =
   | ({ kind: 'workflow_control_board' } & WorkflowControlBoardState)
   | ({ kind: 'workflow_step_confirm' } & WorkflowStepConfirmState)
   | ({ kind: 'mount_scope' } & MountScopeState)
-  | ({ kind: 'agent_auth' } & AgentAuthState)
   | { kind: 'config_show'; rows: ConfigShowRow[]; selected: number; rejected: ConfigShowRejectedEdit | null }
-  | { kind: 'custom'; title: string; body: string; keys: KeyChoice[] }
+  /** A Layer 2 prompt flattened to its keys; dismiss_label names what Esc answers (absent: Esc aborts). */
+  | { kind: 'custom'; title: string; body: string; keys: KeyChoice[]; dismiss_label?: string }
   | ({ kind: 'review' } & ReviewRequest);
 
 export type DialogRequestKind = DialogRequest['kind'];
@@ -1187,9 +1181,7 @@ export type DialogResponse =
   /** The answer to a workflow control board or step-complete question. */
   | { kind: 'workflow'; value: WorkflowChoice }
   /** The answer to a mount_scope question: one of its prompt's values. */
-  | { kind: 'mount_scope'; value: MountScopeDecision }
-  /** The answer to an agent_auth question: one of its prompt's values. */
-  | { kind: 'agent_auth'; value: AgentAuthDecision };
+  | { kind: 'mount_scope'; value: MountScopeDecision };
 
 // Rust: data::dialog::WorkflowChoice (rename_all = snake_case)
 export type WorkflowChoice =
@@ -1901,7 +1893,6 @@ export const DIALOG_REQUEST_TYPES = [
   'workflow_control_board',
   'workflow_step_confirm',
   'mount_scope',
-  'agent_auth',
   'config_show',
   'custom',
   'review',
@@ -1920,7 +1911,6 @@ export const DIALOG_RESPONSE_KINDS = [
   'config_edit',
   'workflow',
   'mount_scope',
-  'agent_auth',
 ] as const;
 
 export const UI_REQUEST_NAMES = [

@@ -45,9 +45,5 @@
   {
     "kind": "mount_scope",
     "value": "mount_current_dir_only"
-  },
-  {
-    "kind": "agent_auth",
-    "value": "decline_once"
   }
 ]

@@ -1122,7 +1122,6 @@ impl App {
                 DialogRequest::WorkflowControlBoard(state) => Dialog::WorkflowControlBoard(state),
                 DialogRequest::WorkflowStepConfirm(state) => Dialog::WorkflowStepConfirm(state),
                 DialogRequest::MountScope(state) => Dialog::MountScope(state),
-                DialogRequest::AgentAuth(state) => Dialog::AgentAuth(state),
                 DialogRequest::ConfigShow {
                     rows,
                     selected,
@@ -1178,7 +1177,17 @@ impl App {
                     }
                     Dialog::ConfigShow(state)
                 }
-                DialogRequest::Custom { title, body, keys } => Dialog::Custom { title, body, keys },
+                DialogRequest::Custom {
+                    title,
+                    body,
+                    keys,
+                    dismiss_label,
+                } => Dialog::Custom {
+                    title,
+                    body,
+                    keys,
+                    dismiss_label,
+                },
                 DialogRequest::Review(state) => Dialog::Review(state.into()),
             };
             self.active_dialog = Some(dialog);
