@@ -122,16 +122,15 @@ impl OverlayEngine {
         Ok((out, staged_credentials))
     }
 
-    /// Whether launching `definition` would deliver any host settings or
-    /// secret files into its private settings directories. A pure inspection
-    /// of the selection [`Self::agent_settings_overlays`] copies: nothing is
-    /// staged and no mount is taken. Claude always receives a generated
-    /// global config.
-    pub fn delivers_host_settings(
+    /// Whether a named-project launch of `definition` would deliver any host
+    /// settings or secret files into its private settings directories. A
+    /// pure inspection of the selection [`Self::agent_settings_overlays`]
+    /// copies: nothing is staged and no mount is taken. Claude always
+    /// receives a generated global config.
+    pub fn delivers_project_host_settings(
         &self,
         agent: &AgentName,
         definition: &AgentDefinition,
-        project: bool,
     ) -> Result<bool, EngineError> {
         let home = self.auth_resolver.home();
         let data_home = crate::data::fs::data_paths::data_home(&self.snapshot()).ok();
@@ -141,7 +140,7 @@ impl OverlayEngine {
                 Some(home),
                 data_home.as_deref(),
                 relative,
-                project,
+                true,
             )
         };
         match &definition.settings_mount {

@@ -483,11 +483,11 @@ fn delivery_query_matches_the_project_selection_and_stages_nothing() {
     };
     let before = entries();
     assert!(!engine
-        .delivers_host_settings(&agent, &definition, true)
+        .delivers_project_host_settings(&agent, &definition)
         .unwrap());
     fs::write(codex.join("config.toml"), "model = 'test-model'\n").unwrap();
     assert!(engine
-        .delivers_host_settings(&agent, &definition, true)
+        .delivers_project_host_settings(&agent, &definition)
         .unwrap());
     assert_eq!(entries(), before, "the query staged files");
 }

@@ -352,7 +352,7 @@ fn supported_delivery(
         // configuration. Any seeded content still needs frozen delivery.
         if engines
             .overlay_engine
-            .delivers_host_settings(agent, &definition, true)?
+            .delivers_project_host_settings(agent, &definition)?
         {
             return Err(CommandError::Project(ProjectOpErrorData {
                 code: "project_admission_unsupported",

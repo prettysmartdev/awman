@@ -820,23 +820,19 @@ impl Session {
     /// and provenance stay this session's. The narrowed root is a plain
     /// directory, because the repository's Git directory lies outside it, and
     /// its mount authority is narrowed through `MountAuthority::narrowed_to`.
+    /// `dir` is resolved exactly once: the session roots at the narrowed
+    /// authority's own root.
     pub fn scoped_to_directory(&self, dir: &Path) -> Result<Self, DataError> {
-        let mount_authority = match &self.mount_authority {
+        let (dir, mount_authority) = match &self.mount_authority {
             SessionMountAuthority::Granted(authority) => {
-                SessionMountAuthority::Granted(authority.narrowed_to(dir).map_err(|e| {
-                    DataError::InvalidPath {
-                        path: dir.into(),
-                        reason: e.to_string(),
-                    }
-                })?)
+                let narrowed = authority.narrowed_to(dir)?;
+                (
+                    narrowed.root().to_path_buf(),
+                    SessionMountAuthority::Granted(narrowed),
+                )
             }
-            other => other.clone(),
+            other => (crate::data::mount_authority::canonical(dir)?, other.clone()),
         };
-        let dir =
-            crate::data::mount_authority::canonical(dir).map_err(|e| DataError::InvalidPath {
-                path: dir.into(),
-                reason: e.to_string(),
-            })?;
         let mut session = Self::open_worktree_with_invoker_config(dir.clone(), dir, self)?;
         session.is_git_repo = false;
         session.mount_authority = mount_authority;

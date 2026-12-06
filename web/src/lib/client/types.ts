@@ -1029,6 +1029,8 @@ export interface ReviewRequest {
   note: string;
   keys: KeyChoice[];
   gated_keys: string[];
+  /** Keys whose labels the body already lists; offered as compact shortcuts. */
+  compact_keys: string[];
   dismiss_label: string | null;
 }
 

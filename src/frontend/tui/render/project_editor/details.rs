@@ -14,27 +14,6 @@ fn panel(title: impl Into<Line<'static>>, focused: bool) -> Block<'static> {
         .title(title)
 }
 
-/// Clip by terminal columns, so long paths never change the list's row heights.
-fn clipped(text: &str, width: u16) -> String {
-    if unicode_width::UnicodeWidthStr::width(text) <= width as usize {
-        return text.into();
-    }
-    let mut result = String::new();
-    let mut used = 0;
-    for ch in text.chars() {
-        let next = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
-        if used + next > width.saturating_sub(1) as usize {
-            break;
-        }
-        result.push(ch);
-        used += next;
-    }
-    if width > 0 {
-        result.push('…');
-    }
-    result
-}
-
 fn row(editor: &ProjectEditor, row: DetailRow, width: u16) -> ListItem<'static> {
     let (label, value) = match row {
         DetailRow::Name => ("Project name".into(), editor.draft.metadata.name.clone()),
@@ -60,10 +39,13 @@ fn row(editor: &ProjectEditor, row: DetailRow, width: u16) -> ListItem<'static> 
     };
     ListItem::new(vec![
         Line::styled(
-            clipped(&label, width),
+            crate::frontend::tui::render::truncate_to_width(&label, width.into()),
             Style::default().add_modifier(Modifier::BOLD),
         ),
-        Line::from(clipped(&value, width)),
+        Line::from(crate::frontend::tui::render::truncate_to_width(
+            &value,
+            width.into(),
+        )),
         Line::from(""),
     ])
 }
@@ -315,13 +297,15 @@ pub(super) fn render(editor: &ProjectEditor, busy: bool, area: Rect, frame: &mut
     });
     let footer = Layout::vertical([Constraint::Length(1), Constraint::Min(1)]).split(layout[2]);
     frame.render_widget(
-        Paragraph::new(clipped(&status, footer[0].width)).style(Style::default().fg(
-            if editor.notice.is_some() {
-                Color::Yellow
-            } else {
-                Color::DarkGray
-            },
-        )),
+        Paragraph::new(crate::frontend::tui::render::truncate_to_width(
+            &status,
+            footer[0].width.into(),
+        ))
+        .style(Style::default().fg(if editor.notice.is_some() {
+            Color::Yellow
+        } else {
+            Color::DarkGray
+        })),
         footer[0],
     );
     frame.render_widget(Paragraph::new(help).wrap(Wrap { trim: false }), footer[1]);

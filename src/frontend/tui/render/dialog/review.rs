@@ -311,12 +311,7 @@ pub(crate) fn render_review(state: &ReviewState, area: Rect, frame: &mut Frame) 
             .collect()
     };
     let mut keys: Vec<Line<'static>> = Vec::new();
-    let selection_keys: Vec<_> = state
-        .keys
-        .iter()
-        .filter(|(_, label)| label.is_empty())
-        .map(|(key, _)| key.to_string())
-        .collect();
+    let selection_keys: Vec<_> = state.compact_keys.iter().map(char::to_string).collect();
     if !selection_keys.is_empty() {
         keys.extend(
             wrap_words(
@@ -330,7 +325,7 @@ pub(crate) fn render_review(state: &ReviewState, area: Rect, frame: &mut Frame) 
         );
     }
     for (ch, label) in &state.keys {
-        if label.is_empty() {
+        if state.compact_keys.contains(ch) {
             continue;
         }
         let (text, style) = if state.accepts(*ch) {

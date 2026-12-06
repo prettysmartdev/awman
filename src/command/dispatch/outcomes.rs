@@ -80,33 +80,20 @@ impl CommandOutcome {
             Self::Ready(outcome) if !outcome.ready => 1,
             // A requested refresh agent that did not finish its work is not
             // successful preparation (WI 0045 §3a).
-            Self::ProjectSetup(outcome)
-                if outcome.audit.is_failure()
-                    || [
-                        &outcome.summary.image_build,
-                        &outcome.summary.agent_image_build,
-                        &outcome.summary.image_rebuild,
-                    ]
-                    .into_iter()
-                    .any(|status| {
-                        matches!(status, crate::data::step_status::StepStatus::Failed(_))
-                    }) =>
-            {
-                1
+            Self::ProjectSetup(outcome) => {
+                let s = &outcome.summary;
+                let images = [&s.image_build, &s.agent_image_build, &s.image_rebuild];
+                i32::from(outcome.audit.is_failure() || any_failed(images))
             }
-            Self::Init(outcome)
-                if [
-                    &outcome.summary.audit,
-                    &outcome.summary.image_build,
-                    &outcome.summary.agent_image_build,
-                    &outcome.summary.image_rebuild,
-                ]
-                .into_iter()
-                .any(|status| {
-                    matches!(status, crate::data::step_status::StepStatus::Failed(_))
-                }) =>
-            {
-                1
+            Self::Init(outcome) => {
+                let s = &outcome.summary;
+                let steps = [
+                    &s.audit,
+                    &s.image_build,
+                    &s.agent_image_build,
+                    &s.image_rebuild,
+                ];
+                i32::from(any_failed(steps))
             }
             _ if self.is_partial_failure() => 1,
             _ => 0,
@@ -121,6 +108,13 @@ impl CommandOutcome {
 
 /// A failed runtime wait is never an absent, successful exit. Cancellation is
 /// synthetic only when no provider failure is already known.
+/// Whether any of an init or setup run's steps failed.
+fn any_failed<const N: usize>(steps: [&crate::data::step_status::StepStatus; N]) -> bool {
+    steps
+        .into_iter()
+        .any(crate::data::step_status::StepStatus::is_failed)
+}
+
 pub(crate) fn agent_exit_code(
     exit: Result<crate::engine::agent_runtime::AgentExitInfo, crate::engine::error::EngineError>,
     cancelled: bool,

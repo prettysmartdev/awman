@@ -1032,7 +1032,7 @@ impl<'a> ProjectOperations<'a> {
             return Err(ProjectOpError::new(
                 "project_needs_approval",
                 format!(
-                    "project {} changed outside awman; open its approval review in the owner's TUI and check the bindings and setup source before approving, then retry the edit",
+                    "project {} changed outside awman; the local owner must open its approval review and check the bindings and setup source before approving, then retry the edit",
                     record.metadata.name
                 ),
             ));

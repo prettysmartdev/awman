@@ -20,7 +20,7 @@ pub const LIBRARY_SUBDIR: &str = ".library";
 /// Repository-relative skill directories that coding-agent CLIs discover in
 /// a working tree (and its ancestors), by any first-party agent's convention.
 /// Named-project launches refuse a competing one in a bound repository; see
-/// [`SkillDirs::check_repository_discovery`].
+/// [`SkillDirs::repository_discovery`].
 pub const REPOSITORY_SKILL_DISCOVERY_PATHS: &[&str] = &[
     ".claude/skills",
     ".agents/skills",
@@ -111,9 +111,11 @@ impl SkillDirs {
 
     /// Where reads of the guest-writable setup source pin files on hosts
     /// without `O_PATH`: awman's own `<data home>/tmp`, never a directory a
-    /// container can write.
+    /// container can write. Linux pins through `O_PATH` and never stages, so
+    /// the directory is only created where it is used.
     fn pin_staging(&self) -> Result<PathBuf, DataError> {
         let staging = self.global_home.join("tmp");
+        #[cfg(not(target_os = "linux"))]
         crate::data::fs::private_files::create_private_dir(&staging)?;
         Ok(staging)
     }
@@ -138,16 +140,7 @@ impl SkillDirs {
         roots: impl IntoIterator<Item = &'a Path>,
         native_relative: &Path,
     ) -> Result<(), DataError> {
-        if native_relative.as_os_str().is_empty()
-            || !native_relative
-                .components()
-                .all(|c| matches!(c, std::path::Component::Normal(_)))
-        {
-            return Err(DataError::InvalidPath {
-                path: native_relative.into(),
-                reason: "skill_delivery_unsupported: invalid native skills path".into(),
-            });
-        }
+        validate_native_relative(native_relative)?;
         for root in roots {
             let candidate = root.join(native_relative);
             if self.selected_dir.as_ref() == Some(&candidate) {
@@ -177,23 +170,26 @@ impl SkillDirs {
         Ok(())
     }
 
-    /// Refuse a named-project launch when any bound repository (or any
-    /// directory between a repository root and the launch's working
-    /// directory) exposes a skill directory that an agent CLI could discover
-    /// there and that is not the selected setup source.
+    /// Repository skill discovery for a named-project launch across
+    /// `directories` (every bound repository root, and each directory between
+    /// a root and the launch's working directory).
     ///
     /// The agent's home skills path (`native_home`, where awman delivers
-    /// skills) says nothing about where a CLI looks *inside a repository*.
-    /// `discovery` is the agent definition's repository discovery paths;
-    /// when it is unknown (`None`), every known convention is checked. The
-    /// native path is always checked too. A competing directory under any of
-    /// them is refused rather than allowed to shadow the selected source.
-    pub fn check_repository_discovery(
+    /// skills) says nothing about where a CLI looks *inside a repository*, so
+    /// it is always covered in addition to `discovery`:
+    ///
+    /// - a known adapter (`discovery` is the agent definition's repository
+    ///   discovery paths) gets the existing native directories back, to hide
+    ///   with private, read-only mounts;
+    /// - an unknown adapter (`None`) cannot mask, so a competing directory
+    ///   under any known convention that is not the selected setup source
+    ///   refuses the launch, and no masks are returned.
+    pub fn repository_discovery(
         &self,
         directories: &[PathBuf],
         discovery: Option<&[String]>,
         native_home: &Path,
-    ) -> Result<(), DataError> {
+    ) -> Result<Vec<PathBuf>, DataError> {
         let mut paths: Vec<&Path> = match discovery {
             Some(known) => known.iter().map(Path::new).collect(),
             None => REPOSITORY_SKILL_DISCOVERY_PATHS
@@ -204,37 +200,19 @@ impl SkillDirs {
         if !paths.contains(&native_home) {
             paths.push(native_home);
         }
-        for path in paths {
-            self.check_native_repo_sources(directories.iter().map(PathBuf::as_path), path)?;
+        if discovery.is_none() {
+            for path in paths {
+                self.check_native_repo_sources(directories.iter().map(PathBuf::as_path), path)?;
+            }
+            return Ok(Vec::new());
         }
-        Ok(())
-    }
-
-    /// Existing native directories that a known adapter can hide with private,
-    /// read-only mounts. Never follow links while deriving mount destinations.
-    pub fn repository_masks(
-        &self,
-        directories: &[PathBuf],
-        discovery: &[String],
-        native_home: &Path,
-    ) -> Result<Vec<PathBuf>, DataError> {
-        let mut paths: Vec<&Path> = discovery.iter().map(Path::new).collect();
-        if !paths.contains(&native_home) {
-            paths.push(native_home);
+        for relative in &paths {
+            validate_native_relative(relative)?;
         }
+        // Never follow links while deriving mount destinations.
         let mut masks = Vec::new();
         for root in directories {
             for relative in &paths {
-                if relative.as_os_str().is_empty()
-                    || !relative
-                        .components()
-                        .all(|c| matches!(c, std::path::Component::Normal(_)))
-                {
-                    return Err(DataError::InvalidPath {
-                        path: relative.to_path_buf(),
-                        reason: "skill_delivery_unsupported: invalid native skills path".into(),
-                    });
-                }
                 let path = root.join(relative);
                 if native_dir_exists(root, relative)? && !masks.contains(&path) {
                     masks.push(path);
@@ -399,6 +377,22 @@ fn native_dir_exists(root: &Path, relative: &Path) -> Result<bool, DataError> {
         }
     }
     Ok(true)
+}
+
+/// A native skills path must be a non-empty run of normal components: it is
+/// joined onto guest-writable roots and becomes a mount destination.
+fn validate_native_relative(relative: &Path) -> Result<(), DataError> {
+    if relative.as_os_str().is_empty()
+        || !relative
+            .components()
+            .all(|c| matches!(c, std::path::Component::Normal(_)))
+    {
+        return Err(DataError::InvalidPath {
+            path: relative.to_path_buf(),
+            reason: "skill_delivery_unsupported: invalid native skills path".into(),
+        });
+    }
+    Ok(())
 }
 
 fn not_a_real_directory(path: PathBuf) -> DataError {

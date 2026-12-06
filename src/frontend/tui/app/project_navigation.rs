@@ -8,8 +8,28 @@ use crate::data::project::{ProjectBatchSave, ProjectManagementAction};
 use crate::frontend::tui::dialogs::project_editor::{
     DeleteAction, EditorAction, ProjectDeleteConfirm, ProjectEditor,
 };
-use crate::frontend::tui::dialogs::project_wizard::{Page, ProjectWizard, WizardAction};
+use crate::frontend::tui::dialogs::project_wizard::{self, Page, ProjectWizard, WizardAction};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+/// A failed project operation's message, then each issue on its own line;
+/// `labelled` names the wizard input each issue is about.
+fn operation_error(
+    code: &str,
+    message: &str,
+    issues: &[ProjectIssueWire],
+    labelled: bool,
+) -> String {
+    let mut error = format!("{message} ({code})");
+    for issue in issues {
+        error.push('\n');
+        if labelled {
+            error.push_str(&project_wizard::field_label(issue.field));
+            error.push_str(": ");
+        }
+        error.push_str(&issue.message);
+    }
+    error
+}
 
 pub struct ProjectNavigation {
     pub projection: ProjectsProjection,
@@ -645,37 +665,33 @@ impl App {
                     issues,
                 },
             ) => {
-                let error = format!(
-                    "{message} ({code}){}",
-                    issues
-                        .iter()
-                        .map(|i| format!("\n{}", i.message))
-                        .collect::<String>()
-                );
                 if op == PendingOp::Delete {
                     if let Some(dialog) = self.projects.delete.as_mut() {
-                        dialog.error = Some(error);
+                        dialog.error = Some(operation_error(&code, &message, &issues, false));
                         return None;
                     }
                 } else if let Some(editor) = self.projects.editor.as_mut() {
                     // A failed operation needs the scrollable review, not a
-                    // clipped one-line notice. Keep the entire draft intact.
-                    editor.refused(
-                        vec![crate::data::project::ProjectEditorIssue {
+                    // clipped one-line notice. Keep the entire draft intact,
+                    // and mark each issue on its own field.
+                    let refused =
+                        std::iter::once(crate::data::project::ProjectEditorIssue {
                             code,
                             field: crate::data::project::ProjectEditorField::General,
-                            message: format!(
-                                "{message}{}",
-                                issues
-                                    .iter()
-                                    .map(|i| format!("\n{}", i.message))
-                                    .collect::<String>()
-                            ),
-                        }],
-                        None,
-                    );
+                            message,
+                        })
+                        .chain(issues.into_iter().map(|i| {
+                            crate::data::project::ProjectEditorIssue {
+                                code: i.code,
+                                field: project_wizard::editor_field(i.field),
+                                message: i.message,
+                            }
+                        }))
+                        .collect();
+                    editor.refused(refused, None);
                     return None;
                 }
+                let error = operation_error(&code, &message, &issues, false);
                 self.status_bar.text = error.clone();
                 self.projects.error = Some(error);
                 None
@@ -788,28 +804,7 @@ impl App {
                 message,
                 issues,
             }) => {
-                let error = format!(
-                    "{message} ({code}){}",
-                    issues
-                        .iter()
-                        .map(|i| {
-                            let field = match i.field {
-                                ProjectFieldWire::Name => "Name".into(),
-                                ProjectFieldWire::Repo(index) => {
-                                    format!("Repository {}", index + 1)
-                                }
-                                ProjectFieldWire::Slug(index) => {
-                                    format!("Repository {} slug", index + 1)
-                                }
-                                ProjectFieldWire::Primary => "Primary repository".into(),
-                                ProjectFieldWire::SetupSource => "Setup source".into(),
-                                ProjectFieldWire::DefaultAgent => "Default agent".into(),
-                                ProjectFieldWire::General => "Project".into(),
-                            };
-                            format!("\n{field}: {}", i.message)
-                        })
-                        .collect::<String>()
-                );
+                let error = operation_error(&code, &message, &issues, true);
                 if let Some(wizard) = self.projects.wizard.as_mut() {
                     wizard.error = Some(error);
                 } else {

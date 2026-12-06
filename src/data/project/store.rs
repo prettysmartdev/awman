@@ -97,7 +97,7 @@ pub enum ProjectStoreError {
     Io { path: PathBuf, reason: String },
     #[error("project needs explicit authorization: {0}; ask the local owner to review the repository bindings and setup source, then approve the project")]
     NeedsApproval(String),
-    #[error("project is in use: {0}; finish its active runs and check again from the owner's TUI or shell; deletion also requires closing its idle tabs")]
+    #[error("project is in use: {0}; finish its active runs, then check again; deletion also requires closing its idle tabs")]
     InUse(String),
 }
 impl ProjectStoreError {

@@ -349,6 +349,14 @@ impl Drop for RawModeGuard {
 }
 
 impl CliFrontend {
+    /// Track an output consumer for `wait_output_drained`. Finished ones are
+    /// dropped first, so steps that are never drained (workflow and parallel
+    /// steps) cannot grow the list without bound.
+    pub(crate) fn track_output_drain(&mut self, drain: tokio::task::JoinHandle<()>) {
+        self.output_drains.retain(|drain| !drain.is_finished());
+        self.output_drains.push(drain);
+    }
+
     pub fn with_argv(mut self, argv: &[String]) -> Result<Self, CommandError> {
         self.parsed_tail = CommandCatalogue::get().parse_cli_tail(argv)?;
         if self.parsed_tail.is_none() && self.command_path.as_slice() == ["exec", "prompt"] {

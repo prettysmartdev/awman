@@ -1806,21 +1806,20 @@ impl AgentEngine {
                     .map(|repo| repo.host_path.as_path()),
                 cwd.as_deref(),
             );
-            match def.repo_skill_discovery.as_deref() {
-                Some(discovery) => {
-                    for source in
-                        dirs.repository_masks(&directories, discovery, Path::new(native))?
-                    {
-                        options.push(ContainerOption::ProjectSkillMask(
-                            crate::engine::container::options::ProjectSkillMask::prepare(
-                                view,
-                                &source,
-                                &session.env().temp_dir(),
-                            )?,
-                        ));
-                    }
+            let masks = dirs.repository_discovery(
+                &directories,
+                def.repo_skill_discovery.as_deref(),
+                Path::new(native),
+            )?;
+            if !masks.is_empty() {
+                let temp_dir = session.env().temp_dir();
+                for source in masks {
+                    options.push(ContainerOption::ProjectSkillMask(
+                        crate::engine::container::options::ProjectSkillMask::prepare(
+                            view, &source, &temp_dir,
+                        )?,
+                    ));
                 }
-                None => dirs.check_repository_discovery(&directories, None, Path::new(native))?,
             }
         }
         let request = OverlayRequest {
