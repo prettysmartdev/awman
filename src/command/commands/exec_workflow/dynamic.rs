@@ -365,7 +365,7 @@ pub(crate) struct LeaderLaunch<'a> {
 }
 
 impl ExecWorkflowCommand {
-    fn fresh_dynamic_preflight(
+    async fn fresh_dynamic_preflight(
         &self,
         flags: &ExecWorkflowCommandFlags,
         access: crate::data::workspace::WorkspaceAccess,
@@ -391,10 +391,15 @@ impl ExecWorkflowCommand {
                 )
             })
             .map_err(|e| choice.origin.attribute(e))?;
-        let (available, warnings) = self
-            .engines
-            .agent_engine
-            .filter_available_agents(&self.session, paths.discover_agent_dockerfiles());
+        // Discovery reads the recipe folder and every definition: on the
+        // blocking pool.
+        let (available, warnings) = {
+            let (engine, session) = (Arc::clone(&self.engines.agent_engine), self.session.clone());
+            crate::command::launch::off_executor(move || {
+                Ok(engine.filter_available_agents(&session, paths.discover_agent_dockerfiles()))
+            })
+            .await?
+        };
         for text in warnings {
             frontend.write_message(UserMessage {
                 level: MessageLevel::Warning,
@@ -496,7 +501,9 @@ impl ExecWorkflowCommand {
             discovery,
             crate::command::work_item::WorkItemDiscovery::Ambiguous { .. }
         ) {
-            let fresh = self.fresh_dynamic_preflight(&effective_flags, access, &mut frontend)?;
+            let fresh = self
+                .fresh_dynamic_preflight(&effective_flags, access, &mut frontend)
+                .await?;
             let review = frontend.with(|f| self.review_work_item(&fresh.plan, discovery, f))?;
             (Some(fresh), review)
         } else {
@@ -506,9 +513,11 @@ impl ExecWorkflowCommand {
         let frozen = work_item.ok_or(crate::command::work_item::WorkItemError::MissingInput)?;
         let item = &frozen.item;
         let cwd = base_session.working_dir().to_path_buf();
-        let prepared_input =
-            crate::command::work_item::prepare_frozen_work_item_input(&frozen, &base_session)?;
-        let work_item_context = prepared_input.context.clone();
+        // What the resume question and the saved state are keyed on. The
+        // input itself is staged only once the run is admitted (and never
+        // under `--check-prerequisites`), as a static run stages it.
+        let work_item_context =
+            crate::command::work_item::frozen_work_item_context(&frozen, &base_session)?;
         let wi_key = item.key.clone();
 
         frontend.with(|frontend| LaunchPolicy::for_session(&self.session).warn_config(frontend));
@@ -613,20 +622,33 @@ impl ExecWorkflowCommand {
             })?;
             // A resumed workflow skips the repair loop; it is admitted the
             // same way a freshly generated one is.
-            let admitted = frontend.with(|f| admission.check(&plan.workflow, &launched, f))?;
+            let mut definitions = admission.launched_definitions(&launched).await?;
+            let admitted = frontend
+                .with(|f| admission.check(&plan.workflow, &launched, &mut definitions, f))?;
             (preflight, None, workflow_launch_agents(&admitted))
         } else {
             let fresh = match fresh {
                 Some(fresh) => fresh,
-                None => self.fresh_dynamic_preflight(&effective_flags, access, &mut frontend)?,
+                None => {
+                    self.fresh_dynamic_preflight(&effective_flags, access, &mut frontend)
+                        .await?
+                }
             };
             // A fresh run: admit the leader and every agent it may choose
             // before the worktree, images or leader exist.
+            let mut definitions = admission
+                .definitions(
+                    std::iter::once(&fresh.leader.admitted)
+                        .chain(&fresh.offered)
+                        .map(|agent| agent.agent.clone()),
+                )
+                .await?;
             frontend.with(|f| {
                 admission.check_dynamic(
                     &fresh.leader.admitted,
                     &fresh.offered,
                     &fresh.leader.origin,
+                    &mut definitions,
                     f,
                 )
             })?;
@@ -656,6 +678,10 @@ impl ExecWorkflowCommand {
             PrerequisiteStart::Run(prepared) => prepared,
             PrerequisiteStart::CheckOnly(outcome) => return Ok(outcome),
         };
+        // Admitted and running: stage the frozen work item, kept alive
+        // through the leader, every step, teardown and cancellation.
+        let prepared_input =
+            crate::command::work_item::prepare_frozen_work_item_input(&frozen, &base_session)?;
 
         // The worktrees, and one immutable plan for the leader, its repairs,
         // every generated step, retry and remediation agent (§12.1). The
@@ -909,7 +935,14 @@ impl ExecWorkflowCommand {
         };
         // The generated workflow is admitted inside the repair loop, so the
         // leader gets every refusal back to correct.
-        let prepared_leader = self.prepare_leader(&leader, &shared)?;
+        // The leader's definition for its worktree session, resolved on the
+        // blocking pool: its policy is decided from it.
+        let leader_definition = self
+            .engines
+            .agent_engine
+            .resolve_definition_off_executor(leader.session, leader.agent)
+            .await?;
+        let prepared_leader = self.prepare_leader(&leader, &leader_definition, &shared)?;
         let mut repair = WorkflowRepairLoop::new(generated_path.clone(), leader_prompt.clone());
         let validated_workflow = loop {
             if self.cancel.is_cancelled() {
@@ -1013,10 +1046,14 @@ impl ExecWorkflowCommand {
                 )));
             }
 
-            // Validate: file present → parse → agent validation.
-            let result = frontend
-                .with(|f| validate_generated_workflow(&generated_path, &admission, f))
-                .map(|(workflow, _)| workflow);
+            // Validate: file present → parse → agent validation. The file
+            // and definitions are read off the executor, then admitted.
+            let result = match load_generated_workflow(&generated_path, &admission).await {
+                Ok(generated) => frontend
+                    .with(|f| admit_generated_workflow(generated, &admission, f))
+                    .map(|(workflow, _)| workflow),
+                Err(error) => Err(error),
+            };
 
             match repair.record(result) {
                 RepairDecision::Accepted(wf) => break *wf,
@@ -1308,6 +1345,7 @@ impl ExecWorkflowCommand {
     fn prepare_leader(
         &self,
         leader: &LeaderLaunch<'_>,
+        definition: &crate::engine::agent::ResolvedAgent,
         shared: &SharedWorkflowFrontend,
     ) -> Result<PreparedLeader, CommandError> {
         let LeaderLaunch {
@@ -1367,7 +1405,7 @@ impl ExecWorkflowCommand {
         // The leader's modes by the policy step workflow admission already ran
         // for it (`--dynamic` implies yolo; only an explicit one authorizes a
         // strict agent, and an undeliverable default is not in effect).
-        let outcome = admission.policy(session, admitted)?;
+        let outcome = admission.policy(definition, admitted)?;
         for note in &outcome.notices {
             shared.lock().unwrap().write_message(note.clone());
         }

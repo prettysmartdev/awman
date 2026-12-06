@@ -52,29 +52,8 @@ pub fn prepare_work_item_input(
     item: &ResolvedWorkItem,
     session: &Session,
 ) -> Result<PreparedWorkItemInput, WorkItemError> {
-    if !is_valid_work_item_key(&item.key) {
-        return Err(DataError::Other(format!("invalid work item key {:?}", item.key)).into());
-    }
+    let context = work_item_context(item, session)?;
     let git_root = session.git_root();
-    let context = WorkItemContext {
-        number: item.number,
-        identifier: item
-            .issue
-            .as_ref()
-            .and_then(|issue| issue.display_identifier())
-            .map(str::to_owned),
-        key: item.key.clone(),
-        title: item.title.clone(),
-        // Persisted in workflow state inside the checkout and shown to the
-        // agent: a remote URL never carries its query, fragment or userinfo.
-        // The key still tells two URLs apart.
-        source_id: match &item.origin {
-            WorkItemOrigin::Remote { .. } => display_url(&item.source_id(git_root)),
-            WorkItemOrigin::Local { .. } => item.source_id(git_root),
-        },
-        content_hash: crate::data::fs::hash::sha256_hex(item.content.as_bytes()),
-        content: item.content.clone(),
-    };
     match &item.origin {
         WorkItemOrigin::Local { path } => Ok(PreparedWorkItemInput {
             container_path: PathBuf::from(format!(
@@ -105,24 +84,72 @@ pub fn prepare_work_item_input(
     }
 }
 
+/// [`prepare_work_item_input`]'s prompt context alone, with nothing staged.
+fn work_item_context(
+    item: &ResolvedWorkItem,
+    session: &Session,
+) -> Result<WorkItemContext, WorkItemError> {
+    if !is_valid_work_item_key(&item.key) {
+        return Err(DataError::Other(format!("invalid work item key {:?}", item.key)).into());
+    }
+    let git_root = session.git_root();
+    Ok(WorkItemContext {
+        number: item.number,
+        identifier: item
+            .issue
+            .as_ref()
+            .and_then(|issue| issue.display_identifier())
+            .map(str::to_owned),
+        key: item.key.clone(),
+        title: item.title.clone(),
+        // Persisted in workflow state inside the checkout and shown to the
+        // agent: a remote URL never carries its query, fragment or userinfo.
+        // The key still tells two URLs apart.
+        source_id: match &item.origin {
+            WorkItemOrigin::Remote { .. } => display_url(&item.source_id(git_root)),
+            WorkItemOrigin::Local { .. } => item.source_id(git_root),
+        },
+        content_hash: crate::data::fs::hash::sha256_hex(item.content.as_bytes()),
+        content: item.content.clone(),
+    })
+}
+
 /// Named-project workflows always deliver the selected snapshot independently
 /// of worktree HEAD and the entry's repository mount selection.
 pub fn prepare_frozen_work_item_input(
     frozen: &super::FrozenWorkItem,
     session: &Session,
 ) -> Result<PreparedWorkItemInput, WorkItemError> {
-    if session.project().is_none() {
-        return prepare_work_item_input(&frozen.item, session);
-    }
-    // Reuse the bounded private staging path for local snapshots as well.
-    let mut staged = frozen.item.clone();
-    staged.origin = WorkItemOrigin::Remote {
-        source_id: frozen.source_id.clone(),
-        provider: "frozen".into(),
-    };
-    let mut input = prepare_work_item_input(&staged, session)?;
-    input.context.source_id = frozen.source_id.clone();
+    let mut input = prepare_work_item_input(&frozen_delivery(frozen, session), session)?;
+    input.context = frozen_work_item_context(frozen, session)?;
     Ok(input)
+}
+
+/// The prompt context [`prepare_frozen_work_item_input`] delivers, with
+/// nothing staged: what a run's resume question and saved state are keyed
+/// on before (or without, under `--check-prerequisites`) staging the input.
+pub fn frozen_work_item_context(
+    frozen: &super::FrozenWorkItem,
+    session: &Session,
+) -> Result<WorkItemContext, WorkItemError> {
+    let mut context = work_item_context(&frozen_delivery(frozen, session), session)?;
+    if session.project().is_some() {
+        context.source_id = frozen.source_id.clone();
+    }
+    Ok(context)
+}
+
+/// The item as a frozen snapshot is delivered: a named project reuses the
+/// bounded private staging path for local snapshots as well.
+fn frozen_delivery(frozen: &super::FrozenWorkItem, session: &Session) -> ResolvedWorkItem {
+    let mut staged = frozen.item.clone();
+    if session.project().is_some() {
+        staged.origin = WorkItemOrigin::Remote {
+            source_id: frozen.source_id.clone(),
+            provider: "frozen".into(),
+        };
+    }
+    staged
 }
 
 /// Recreate a cancellation input after its invocation's private file expired.

@@ -57,11 +57,50 @@ struct Checkouts {
 
 type LateFault = Box<dyn Fn(&Checkouts) + Send + Sync>;
 
+/// Holds image preparation: the first image lookup cancels the invocation
+/// and then blocks until the test releases it, so a launch that waits for
+/// image readiness instead of its cancel would not return.
+struct ImageGate {
+    cancel: tokio_util::sync::CancellationToken,
+    /// Whether the test released the lookups, and how many are held now.
+    state: Mutex<(bool, usize)>,
+    release: std::sync::Condvar,
+}
+
+impl ImageGate {
+    fn new(cancel: tokio_util::sync::CancellationToken) -> Self {
+        Self {
+            cancel,
+            state: Mutex::new((false, 0)),
+            release: std::sync::Condvar::new(),
+        }
+    }
+    /// Cancel, then wait (bounded) for the test to release the lookup.
+    fn hold(&self) {
+        self.cancel.cancel();
+        let mut state = self.state.lock().unwrap();
+        state.1 += 1;
+        let (mut state, _) = self
+            .release
+            .wait_timeout_while(state, std::time::Duration::from_secs(30), |state| !state.0)
+            .unwrap();
+        state.1 -= 1;
+    }
+    /// Release every held lookup; whether one was still being held.
+    fn release(&self) -> bool {
+        let mut state = self.state.lock().unwrap();
+        state.0 = true;
+        self.release.notify_all();
+        state.1 > 0
+    }
+}
+
 /// Fails at the last prelaunch stage (building the instance), or earlier at
 /// image inspection, after running an optional fault against the checkouts.
 struct FailingRuntime {
     capabilities: Capabilities,
     images_fail: bool,
+    image_gate: Option<Arc<ImageGate>>,
     fault: Option<LateFault>,
     builds: AtomicUsize,
     seen: Mutex<Option<(PathBuf, PathBuf)>>,
@@ -79,6 +118,7 @@ impl FailingRuntime {
                 reports_resource_stats: false,
             },
             images_fail: false,
+            image_gate: None,
             fault: None,
             builds: AtomicUsize::new(0),
             seen: Mutex::new(None),
@@ -157,6 +197,9 @@ impl AgentRuntimeEngine for FailingRuntime {
         panic!("unexpected ready")
     }
     fn image_exists(&self, _: &str) -> Result<bool, EngineError> {
+        if let Some(gate) = &self.image_gate {
+            gate.hold();
+        }
         if self.images_fail {
             return Err(EngineError::Other("injected image failure".into()));
         }
@@ -166,6 +209,9 @@ impl AgentRuntimeEngine for FailingRuntime {
         Ok(Some("/home/awman".into()))
     }
     fn inspect_image(&self, _: &str) -> Result<Option<ImageMetadata>, EngineError> {
+        if let Some(gate) = &self.image_gate {
+            gate.hold();
+        }
         if self.images_fail {
             return Err(EngineError::Other("injected image failure".into()));
         }
@@ -570,6 +616,41 @@ async fn a_cancelled_launch_starts_nothing_and_leaves_no_worktrees() {
     assert!(matches!(error, CommandError::Aborted), "{error:?}");
 
     assert_eq!(runtime.builds.load(Ordering::SeqCst), 0);
+    // Cancelled before preparation: no worktree is ever created.
+    assert_eq!(output.matches("chat: cancelled").count(), 1, "{output}");
+    assert!(!output.contains("worktree"), "{output}");
+    assert_eq!((linked(&git, &f, 0), linked(&git, &f, 1)), (0, 0));
+    assert!(!git.branch_exists(&root(&f, 0), "topic"));
+}
+
+#[tokio::test]
+async fn a_launch_cancelled_during_image_preparation_stops_at_once_and_undoes_its_worktrees() {
+    let s = crate::support::sandbox(
+        "command::project::prelaunch_worktrees::a_launch_cancelled_during_image_preparation_stops_at_once_and_undoes_its_worktrees",
+    );
+    let f = unprepared_project(&s);
+    let git = GitEngine::with_env(f.env.clone());
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let gate = Arc::new(ImageGate::new(cancel.clone()));
+    let runtime = Arc::new(FailingRuntime {
+        image_gate: Some(gate.clone()),
+        ..FailingRuntime::new()
+    });
+
+    let (error, output) = run_chat(&f, engines(&s, &f, runtime.clone()), |flags| {
+        flags.cancel = cancel.clone();
+    })
+    .await;
+    // Returned while image preparation is still held: the launch followed
+    // its cancel, not the image lookup.
+    let held = gate.release();
+
+    assert!(held);
+    assert!(matches!(error, CommandError::Aborted), "{error:?}");
+    assert_eq!(error.exit_code(), 130);
+    assert_eq!(runtime.builds.load(Ordering::SeqCst), 0);
+    assert_eq!(output.matches("chat: cancelled").count(), 1, "{output}");
+    assert!(!output.contains("Resolving agent credentials"), "{output}");
     assert!(output.contains("removed the unused worktree"), "{output}");
     assert_eq!((linked(&git, &f, 0), linked(&git, &f, 1)), (0, 0));
     assert!(!git.branch_exists(&root(&f, 0), "topic"));

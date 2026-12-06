@@ -29,9 +29,62 @@ use crate::data::session::{AgentName, Session};
 use crate::data::settings_profile::SettingsProfileName;
 use crate::data::workflow_definition::{AgentSource, LaunchedAgent, Workflow, WorkflowStep};
 use crate::data::workspace::WorkspaceAccess;
+use crate::engine::agent::ResolvedAgent;
 use crate::engine::error::EngineError;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, OnceLock};
+
+/// The agent definitions one admission check reads, resolved together on
+/// the blocking pool ([`WorkflowAdmission::definitions`]): definition and
+/// trust files are never read on the executor. A definition that failed to
+/// resolve keeps its error until the check that needs it reports it.
+pub(crate) struct AgentDefinitions(HashMap<AgentName, Result<ResolvedAgent, EngineError>>);
+
+impl AgentDefinitions {
+    /// Resolve `agents` against `session` on the blocking pool. Names that
+    /// are not valid agent names are skipped: admission refuses them first.
+    pub(crate) async fn resolve(
+        engines: &Engines,
+        session: &Session,
+        agents: impl IntoIterator<Item = AgentName>,
+    ) -> Result<Self, CommandError> {
+        let mut names: Vec<AgentName> = agents.into_iter().collect();
+        names.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+        names.dedup();
+        let (engine, session) = (
+            std::sync::Arc::clone(&engines.agent_engine),
+            session.clone(),
+        );
+        crate::command::launch::off_executor(move || {
+            Ok(Self(
+                names
+                    .into_iter()
+                    .map(|agent| {
+                        let resolved = engine.resolve_definition(&session, &agent);
+                        (agent, resolved)
+                    })
+                    .collect(),
+            ))
+        })
+        .await
+    }
+
+    /// `agent`'s definition, or the error resolving it gave. Each error is
+    /// reported once: a check stops at its first refusal.
+    pub(crate) fn take(&mut self, agent: &AgentName) -> Result<ResolvedAgent, CommandError> {
+        match self.0.get(agent) {
+            Some(Ok(resolved)) => Ok(resolved.clone()),
+            Some(Err(_)) => match self.0.remove(agent) {
+                Some(Err(error)) => Err(error.into()),
+                _ => unreachable!("the entry was just read as an error"),
+            },
+            None => Err(CommandError::Other(format!(
+                "agent '{agent}' was admitted without resolving its definition; report this \
+                 error with the awman version"
+            ))),
+        }
+    }
+}
 
 /// Whether the caller may use owner-local settings profiles, and the
 /// command's own profile when it may.
@@ -293,16 +346,43 @@ impl<'a> WorkflowAdmission<'a> {
             .collect()
     }
 
+    /// The definitions of `agents`, resolved against the invocation's
+    /// session on the blocking pool: what [`check`](Self::check) and
+    /// [`check_dynamic`](Self::check_dynamic) admit from.
+    pub(crate) async fn definitions(
+        &self,
+        agents: impl IntoIterator<Item = AgentName>,
+    ) -> Result<AgentDefinitions, CommandError> {
+        AgentDefinitions::resolve(self.engines, self.session, agents).await
+    }
+
+    /// The definitions of every agent `launched` names
+    /// ([`definitions`](Self::definitions)).
+    pub(crate) async fn launched_definitions(
+        &self,
+        launched: &[LaunchedAgent<'_>],
+    ) -> Result<AgentDefinitions, CommandError> {
+        let names = launched
+            .iter()
+            .filter_map(|launched| AgentName::new(launched.agent).ok())
+            .collect::<Vec<_>>();
+        self.definitions(names).await
+    }
+
     /// Admit a workflow file: runtime (phases and a lease's workflow policy
     /// included), settings profiles, a named project's selectors, scopes and
     /// plan, and every agent it launches (transport, modes, access, profile).
     /// `launched` is the workflow's [`launched`](Self::launched) list, which
-    /// the caller has already built for its other checks. Returns the
+    /// the caller has already built for its other checks, and `definitions`
+    /// its agents' definitions ([`launched_definitions`]). Returns the
     /// admitted agents.
+    ///
+    /// [`launched_definitions`]: Self::launched_definitions
     pub(crate) fn check(
         &self,
         workflow: &Workflow,
         launched: &[LaunchedAgent<'_>],
+        definitions: &mut AgentDefinitions,
         sink: &mut dyn UserMessageSink,
     ) -> Result<Vec<WorkflowAgent>, CommandError> {
         self.check_runtime(Some(workflow))?;
@@ -321,7 +401,7 @@ impl<'a> WorkflowAdmission<'a> {
             self.profiles.command_profile(),
             self.config.max_concurrent_steps(),
         )?;
-        self.check_agents(&agents, sink)?;
+        self.check_agents(&agents, definitions, sink)?;
         self.check_project(&agents)?;
         Ok(agents)
     }
@@ -339,14 +419,15 @@ impl<'a> WorkflowAdmission<'a> {
         leader: &WorkflowAgent,
         offered: &[WorkflowAgent],
         origin: &crate::command::commands::workflow_preflight::LeaderOrigin,
+        definitions: &mut AgentDefinitions,
         sink: &mut dyn UserMessageSink,
     ) -> Result<(), CommandError> {
         self.check_runtime(None)?;
         LaunchPolicy::for_session(self.session)
             .require_context_scopes(&self.collected_overlays()?.context_overlays)?;
-        self.check_agents(std::slice::from_ref(leader), sink)
+        self.check_agents(std::slice::from_ref(leader), definitions, sink)
             .map_err(|error| origin.attribute(error))?;
-        self.check_agents(offered, sink)?;
+        self.check_agents(offered, definitions, sink)?;
         if self.session.project_membership().is_none() {
             return Ok(());
         }
@@ -373,19 +454,17 @@ impl<'a> WorkflowAdmission<'a> {
         offered.iter().try_for_each(preflight)
     }
 
-    /// The policy of one admitted agent, resolved for `session` (a leader's
-    /// worktree session): what its launch applies. It cannot refuse what
-    /// admission accepted.
+    /// The policy of one admitted agent from its `definition`, resolved off
+    /// the executor for the session it launches in (a leader's worktree
+    /// session): what its launch applies. It cannot refuse what admission
+    /// accepted.
     pub(crate) fn policy(
         &self,
-        session: &Session,
+        definition: &ResolvedAgent,
         agent: &WorkflowAgent,
     ) -> Result<AgentPolicyOutcome, CommandError> {
         workflow_agent_policy(
-            &self
-                .engines
-                .agent_engine
-                .resolve_definition(session, &agent.agent)?,
+            definition,
             self.flags,
             self.engines,
             &agent.agent,
@@ -468,12 +547,13 @@ impl<'a> WorkflowAdmission<'a> {
     fn check_agents(
         &self,
         agents: &[WorkflowAgent],
+        definitions: &mut AgentDefinitions,
         sink: &mut dyn UserMessageSink,
     ) -> Result<(), CommandError> {
         let engine = &self.engines.agent_engine;
         for a in agents {
-            let admit = || -> Result<LaunchModeDecision, CommandError> {
-                let resolved = engine.resolve_definition(self.session, &a.agent)?;
+            let mut admit = || -> Result<LaunchModeDecision, CommandError> {
+                let resolved = definitions.take(&a.agent)?;
                 let launch = match LaunchPolicy::resolve_launch_mode(
                     &self.config,
                     &a.agent,

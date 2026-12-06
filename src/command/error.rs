@@ -91,16 +91,48 @@ pub enum CommandError {
         agents: Vec<String>,
         available: Vec<String>,
     },
-    /// A configured `defaultLeader` (named by `origin`) is not `agent::model`.
-    #[error("{origin}: invalid value {value:?} ({reason}); expected agent::model; set it with `awman config set workflows.dynamic.defaultLeader <agent::model>`")]
+    /// A configured default leader (`key`, read from `origin`) is not
+    /// `agent::model`.
+    #[error("{origin}: invalid value {value:?} ({reason}); expected agent::model; set it with `awman config set {key} <agent::model>`")]
     DefaultLeaderInvalid {
+        key: &'static str,
         origin: String,
         value: String,
         reason: String,
     },
+    /// A squad task names no leader agent and nothing configures one.
+    #[error("squad task {task} has no leader agent; set the task's agent with `awman squad edit {task}`, or configure one with `awman config set workflows.dynamic.defaultLeader <agent::model>` or `awman config set agents.default <agent>`")]
+    SquadLeaderMissing { task: String },
+    /// A squad task's own agent is not a valid agent name.
+    #[error("squad task {task} names agent {agent:?}, which is invalid ({reason}); set a valid agent with `awman squad edit {task}`")]
+    SquadTaskAgentInvalid {
+        task: String,
+        agent: String,
+        reason: String,
+    },
+    /// A squad directory task's workspace is not the image context its
+    /// images are built from.
+    #[error("squad task {task}: its workspace {} is not its image context {}; remove the task with `awman squad remove {task}` and add it again with `awman squad add`", workspace.display(), context.display())]
+    SquadTaskContextMismatch {
+        task: String,
+        workspace: PathBuf,
+        context: PathBuf,
+    },
+    /// A custom non-Git squad task's legacy recipes cannot be moved into its
+    /// task image context safely; `detail` names the recipe and what to copy.
+    #[error("{detail} Run the task again with `awman squad trigger {task}`.")]
+    SquadLegacyRecipesRefused { task: String, detail: String },
+    /// A squad run's image preparation failed with a build whose output is
+    /// in `build_log`; `error` is the failure, whose class, code and stage
+    /// this error reports.
+    #[error("{error} (build log: {})", build_log.display())]
+    SquadImagePreparationFailed {
+        error: Box<CommandError>,
+        build_log: PathBuf,
+    },
     /// A squad directory task's run uses an agent whose image was not
     /// prepared from its task-owned recipes before the leader ran.
-    #[error("agent '{agent}' has no image prepared for this run: add its recipe at {} (or add the agent with `awman config set squad.agentsToModels.{agent} <model>`) and run the task again with `awman squad trigger {task}`", recipe.display())]
+    #[error("agent '{agent}' has no image prepared for this run: add its recipe at {} (or add the agent with `awman config set workflows.dynamic.agentsToModels.{agent} <model>`) and run the task again with `awman squad trigger {task}`", recipe.display())]
     SquadAgentImageNotPrepared {
         task: String,
         agent: String,
@@ -925,10 +957,15 @@ impl CommandError {
         | CommandError::AgentPoolKeysCollide { .. }
         | CommandError::AgentPoolDockerfilesMissing { .. }
         | CommandError::DefaultLeaderInvalid { .. }
+        | CommandError::SquadLeaderMissing { .. }
+        | CommandError::SquadTaskAgentInvalid { .. }
+        | CommandError::SquadTaskContextMismatch { .. }
+        | CommandError::SquadLegacyRecipesRefused { .. }
         | CommandError::SquadAgentImageNotPrepared { .. }
         | CommandError::SquadProjectWorkflowUnsupported { .. } => 1,
         CommandError::WorkflowRepairExhausted { error, .. }
-        | CommandError::LeaderConfigured { error, .. } => error.exit_code(),
+        | CommandError::LeaderConfigured { error, .. }
+        | CommandError::SquadImagePreparationFailed { error, .. } => error.exit_code(),
         CommandError::ProjectAgentImageUnavailable { .. } => 1,
         CommandError::AgentDefinitionDeclined { .. } => 1,
         CommandError::AuthoringWorkspaceReadOnly { .. } | CommandError::SeedExists { .. } => 2,
@@ -954,7 +991,8 @@ impl CommandError {
         }
         match self {
             CommandError::WorkflowRepairExhausted { error, .. }
-            | CommandError::LeaderConfigured { error, .. } => error.http_status(),
+            | CommandError::LeaderConfigured { error, .. }
+            | CommandError::SquadImagePreparationFailed { error, .. } => error.http_status(),
             // The agent supports ACP, which workflow steps cannot use: a
             // conflict with the configured launch mode.
             CommandError::WorkflowAcpUnsupported { .. } => 409,
@@ -1073,10 +1111,15 @@ impl CommandError {
             | CommandError::AgentPoolKeysCollide { .. }
             | CommandError::AgentPoolDockerfilesMissing { .. }
             | CommandError::DefaultLeaderInvalid { .. }
+            | CommandError::SquadLeaderMissing { .. }
+            | CommandError::SquadTaskAgentInvalid { .. }
+            | CommandError::SquadTaskContextMismatch { .. }
+            | CommandError::SquadLegacyRecipesRefused { .. }
             | CommandError::SquadAgentImageNotPrepared { .. }
             | CommandError::SquadProjectWorkflowUnsupported { .. } => PREFLIGHT,
             CommandError::WorkflowRepairExhausted { error, .. }
-            | CommandError::LeaderConfigured { error, .. } => error.stage(),
+            | CommandError::LeaderConfigured { error, .. }
+            | CommandError::SquadImagePreparationFailed { error, .. } => error.stage(),
             CommandError::AgentDefinitionDeclined { .. }
             | CommandError::AuthoringWorkspaceReadOnly { .. }
             | CommandError::SeedExists { .. } => PREFLIGHT,
@@ -1265,12 +1308,17 @@ impl CommandError {
             CommandError::AgentPoolKeysCollide { .. } => "agent_pool_keys_collide",
             CommandError::AgentPoolDockerfilesMissing { .. } => "agent_pool_dockerfiles_missing",
             CommandError::DefaultLeaderInvalid { .. } => "default_leader_invalid",
+            CommandError::SquadLeaderMissing { .. } => "squad_leader_missing",
+            CommandError::SquadTaskAgentInvalid { .. } => "squad_task_agent_invalid",
+            CommandError::SquadTaskContextMismatch { .. } => "squad_task_context_mismatch",
+            CommandError::SquadLegacyRecipesRefused { .. } => "squad_legacy_recipes_refused",
             CommandError::SquadAgentImageNotPrepared { .. } => "squad_agent_image_not_prepared",
             CommandError::SquadProjectWorkflowUnsupported { .. } => {
                 "squad_project_workflow_unsupported"
             }
             CommandError::WorkflowRepairExhausted { error, .. }
-            | CommandError::LeaderConfigured { error, .. } => error.code(),
+            | CommandError::LeaderConfigured { error, .. }
+            | CommandError::SquadImagePreparationFailed { error, .. } => error.code(),
             CommandError::ProjectAgentImageUnavailable { .. } => "project_agent_image_unavailable",
             CommandError::AgentDefinitionDeclined { .. } => "agent_definition_declined",
             CommandError::AuthoringWorkspaceReadOnly { .. } => "authoring_workspace_read_only",

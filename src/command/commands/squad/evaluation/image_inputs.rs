@@ -164,8 +164,11 @@ pub fn migrate_legacy_recipes(
     let plan = context
         .plan_legacy_migration(legacy, agents)
         .map_err(CommandError::Data)?;
-    if let Some(message) = plan.refusal_message(&task.name, legacy, context.root()) {
-        return Err(CommandError::Other(message));
+    if let Some(detail) = plan.refusal_message(&task.name, legacy, context.root()) {
+        return Err(CommandError::SquadLegacyRecipesRefused {
+            task: task.name.clone(),
+            detail,
+        });
     }
     context
         .apply_legacy_migration(legacy, &plan)
@@ -219,13 +222,15 @@ pub(crate) async fn prepare_task_images(
     mut build_output: Option<&mut dyn BuildOutputTarget>,
 ) -> Result<Option<PreparedImages>, CommandError> {
     // Trust and paradigm before any recipe is written (definition files are
-    // read on the blocking pool).
+    // read on the blocking pool), once: an import prepares from these.
+    let mut definitions = BTreeMap::new();
     for name in agents {
         let agent = AgentName::new(name.clone()).map_err(CommandError::Data)?;
-        engines
+        let definition = engines
             .agent_engine
             .resolve_definition_off_executor(session, &agent)
             .await?;
+        definitions.insert(name.clone(), definition);
     }
     migrate_legacy_recipes(task, context, agents, sink)?;
     let warnings = crate::engine::squad::launcher::ensure_task_image_context(
@@ -261,6 +266,7 @@ pub(crate) async fn prepare_task_images(
                     &root,
                     &project_dockerfile,
                     agent,
+                    definitions[agent].clone(),
                     session,
                     sink,
                     match build_output.as_mut() {

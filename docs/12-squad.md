@@ -280,6 +280,17 @@ Keys the task file omits are inherited from the repo and global files, so a task
 narrow its agent pool while keeping the standing `guidance` every task gets; see
 [Configuration: Per-task squad settings](07-configuration.md#per-task-squad-settings).
 
+The leader is the task's own agent, else the effective
+`workflows.dynamic.defaultLeader` (the task's file over the global one), else
+your default agent (`agents.default`). Its model is the task's own, else the
+default leader's, else the first model the pool lists for that agent (again
+regardless of case). A `defaultLeader` that is not `agent::model` fails the
+run naming the key and the `awman config set workflows.dynamic.defaultLeader
+<agent::model>` that fixes it; a task with no leader at all fails naming
+`awman squad edit <task>` and the two `awman config set` keys that would
+supply one. If an image build fails while a run prepares its images, the run
+fails with the build's own error and the path of its build log.
+
 The leader is offered exactly the agents in the task's effective pool (pool
 names match agents regardless of case, so `Claude` is `claude`), or, when
 there is no pool, every agent with a Dockerfile in the task's repository or

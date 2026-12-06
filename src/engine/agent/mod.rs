@@ -1281,12 +1281,13 @@ impl AgentEngine {
         &self,
         session: &Session,
         agent: &AgentName,
+        cancel: &tokio_util::sync::CancellationToken,
         sink: &mut S,
     ) -> Result<(), EngineError>
     where
         S: crate::engine::image_prep::ImagePreparationSink + ?Sized,
     {
-        self.ensure_agent_image(session, agent, ImageReadiness::Launch, sink)
+        self.ensure_agent_image(session, agent, ImageReadiness::Launch, cancel, sink)
             .await
     }
 
@@ -1308,12 +1309,15 @@ impl AgentEngine {
     /// image must be the definition's pinned major.
     ///
     /// Errors are typed: a custom definition's build failure is wrapped
-    /// with its `[image]` install steps ([`custom_build_error`]).
+    /// with its `[image]` install steps ([`custom_build_error`]). A fired
+    /// `cancel` (the invocation's) stops builds and imports and fails with
+    /// [`EngineError::ImageAcquisitionCancelled`].
     pub async fn ensure_agent_image<S>(
         &self,
         session: &Session,
         agent: &AgentName,
         readiness: ImageReadiness,
+        cancel: &tokio_util::sync::CancellationToken,
         sink: &mut S,
     ) -> Result<(), EngineError>
     where
@@ -1323,6 +1327,9 @@ impl AgentEngine {
         let acquisition = self.runtime.capabilities().image_acquisition;
         if acquisition == ImageAcquisition::Kit {
             return Ok(());
+        }
+        if cancel.is_cancelled() {
+            return Err(EngineError::ImageAcquisitionCancelled);
         }
         let def = self.resolve_definition_off_executor(session, agent).await?;
         if let Some(images) = session.lease_images() {
@@ -1352,11 +1359,11 @@ impl AgentEngine {
         use crate::data::message::UserMessageSink as _;
         let prepared = match acquisition {
             ImageAcquisition::Import => {
-                self.import_agent_image(session, &root, &def, &tag, readiness, &mut sink)
+                self.import_agent_image(session, &root, &def, &tag, readiness, cancel, &mut sink)
                     .await
             }
             _ => {
-                self.build_agent_image(session, &root, agent, readiness, &mut sink)
+                self.build_agent_image(session, &root, agent, readiness, cancel, &mut sink)
                     .await
             }
         };
@@ -1401,6 +1408,7 @@ impl AgentEngine {
         root: &crate::data::project::SetupRoot,
         agent: &AgentName,
         readiness: ImageReadiness,
+        cancel: &tokio_util::sync::CancellationToken,
         sink: &mut (impl crate::engine::image_prep::ImagePreparationSink + ?Sized),
     ) -> Result<(), EngineError> {
         // Agent images are layered FROM the project image. A repository's is
@@ -1419,11 +1427,12 @@ impl AgentEngine {
             ImageReadiness::Launch => image_freshness::MissingImages::Build,
             ImageReadiness::WorkflowStep => image_freshness::MissingImages::BuildMissingOnly,
         };
-        image_freshness::prepare_session_images(
+        image_freshness::prepare_session_images_until(
             self.runtime.clone(),
             &inputs,
             &[agent.to_string()],
             missing,
+            cancel,
             sink,
         )
         .await?;
@@ -1432,6 +1441,7 @@ impl AgentEngine {
 
     /// An importing runtime: `agent`'s image prepared by the preparer of the
     /// setup root's image family with the session's builtin settings.
+    #[allow(clippy::too_many_arguments)]
     async fn import_agent_image(
         &self,
         session: &Session,
@@ -1439,6 +1449,7 @@ impl AgentEngine {
         def: &ResolvedAgent,
         tag: &str,
         readiness: ImageReadiness,
+        cancel: &tokio_util::sync::CancellationToken,
         sink: &mut (impl crate::engine::image_prep::ImagePreparationSink + ?Sized),
     ) -> Result<(), EngineError> {
         use crate::engine::image_prep::{AgentImagePreparer, BuildPolicy, ImageBuildContext};
@@ -1454,7 +1465,8 @@ impl AgentEngine {
         )
         .with_setup_root(root.clone())
         .with_definition_env(session.env().clone())
-        .with_definition(def.clone());
+        .with_definition(def.clone())
+        .with_cancel(cancel);
         let fallback = match readiness {
             ImageReadiness::Launch => BuildPolicy::CheckOnly,
             ImageReadiness::WorkflowStep => BuildPolicy::ImportOnly,

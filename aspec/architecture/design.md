@@ -136,7 +136,11 @@ versions. Existing files are not deleted or renamed by path resolution.
   (`automation::launch::automation_exit_code`): the provider's nonzero exit
   first, then a cancellation (130), and a failed automation is never 0 — for
   a foreground run's profile completion (which reads the exit the run's
-  finish left) and for the daemon's crash recovery (exit unknown) alike.
+  finish left) and for the daemon's crash recovery (exit unknown) alike. A
+  cancelled queued command follows the one session rule
+  (`session::session_exit_code_of`): an agent's own nonzero exit is kept,
+  anything else is 130, with `outcome: cancelled` and `failure.code:
+  cancelled`; a command cancelled before it ran is seeded as `Aborted`.
   Project failures carry a typed
   `ProjectErrorCode` (`src/data/project/error_code.rs`), whose wire spelling
   and HTTP status are decided there once.
@@ -609,7 +613,14 @@ pipeline as one module. A caller describes *what* it wants as a
    outputs, workspace (worktree, project checkouts, launch plan and leases),
    settings profile, image readiness (`ensure_image`; a queued job launches
    the immutable image it was admitted with), credentials, context overlays
-   and system prompt, then the complete `AgentRunOptions`.
+   and system prompt, then the complete `AgentRunOptions`. The invocation's
+   cancel is checked before the first step and between steps, and both slow
+   steps race it: image readiness receives the token
+   (`AgentEngine::ensure_agent_image` hands it to the preparer and to
+   `prepare_session_images_until`, so a build or import in progress stops)
+   and is dropped when it fires, and credential resolution is raced against
+   it. A cancel shows the shared `cancelled_message` once and is `Aborted`
+   (130); the tail undoes the worktrees, leases and profile already made.
 3. **Start** (`Prepared -> Started`). Checks for cancellation (a launch
    cancelled while preparing starts nothing), then resolves the paradigm
    options, checks a queued job's mount union against them, and builds.
@@ -696,8 +707,19 @@ mount genuinely differs:
   Default run's one worktree, both on the blocking pool; then
   `ProjectRun::open` for the one immutable project plan and its leases). The
   step factory resolves the same policy again for its run options (where it
-  can no longer refuse), then uses the shared credentials and build steps;
-  its authentication recovery and agent stop are async, so neither blocks
+  can no longer refuse), then uses the shared credentials and build steps.
+  Every agent definition admission reads is resolved on the blocking pool
+  first (`WorkflowAdmission::definitions`, `AgentDefinitions`) and handed to
+  `check`, `check_dynamic` and `policy`, as the step factory resolves its
+  step's; a leader's `workflow.toml` is read off the executor too
+  (`load_generated_workflow`), and leader discovery
+  (`filter_available_agents`) and a squad import reuse resolved
+  definitions or run on the blocking pool. A run's frozen work item is
+  staged in one place for static and dynamic runs: after admission and the
+  prerequisite step, never under `--check-prerequisites`; the resume
+  question is keyed on its unstaged context (`frozen_work_item_context`).
+  The step factory's authentication recovery and agent stop are async, so
+  neither blocks
   the executor.
 - **Authoring helpers** (`new`, `edit`, spec drafts) check the runtime rule
   (`project::authoring::require_authoring_runtime`: a container-class
@@ -730,20 +752,41 @@ mount genuinely differs:
   the task's context scopes and a project job's agent, before any lease,
   image, credential or container; then the shared credentials and build
   steps run in the squad evaluator, and each generated workflow is admitted
-  inside the repair loop. A run's pool is computed once
+  inside the repair loop. The run's admission is the workflow command's own:
+  the evaluator builds the `ExecWorkflowCommand` its generated workflow runs
+  as first and admits through `ExecWorkflowCommand::run_admission` (the one
+  constructor, `ExecWorkflowCommand::admission`, with the command's flags,
+  profiles and access), so the leader, its pool and the generated workflow
+  are admitted with exactly what the command runs with. A run's leader is
+  resolved by one rule (`resolve_leader`): the task's agent (a typed
+  `SquadTaskAgentInvalid` names `awman squad edit`), then
+  `workflows.dynamic.defaultLeader` (the task's file over the global one) parsed once by the dynamic run's parser
+  (`workflow_preflight::parse_default_leader`, a malformed value is
+  `DefaultLeaderInvalid` naming the key), then the session's default agent,
+  else `SquadLeaderMissing` naming the `awman config set` fixes; its model
+  comes from the task, the default leader, or `workflows.dynamic.agentsToModels`
+  matched case-insensitively. A run's pool is computed once
   (`LocalTaskEvaluator::run_pool`): the leader, then the agents offered to
-  it (`offered_agents` over `squad.agentsToModels`, matched
-  case-insensitively, or discovery). A Git-backed task's pool agents need
+  it (`offered_agents` over `workflows.dynamic.agentsToModels`, matched
+  case-insensitively, or discovery, which reads recipes and definitions on
+  the blocking pool). A Git-backed task's pool agents need
   their repository Dockerfile; a directory task's recipes are task-owned and
   written by its image preparation, so its configured agents (and, without
   a pool, its leader candidates) are checked by definition, and that one
   list is what `prepare_run_images` prepares: a recipe the pool does not
-  offer is not built. The evaluator makes the generated workflow's images
-  ready (refreshing a stale one once, reported against the run) and hands
-  the workflow to `ExecWorkflowCommand` with its admission
+  offer is not built. A preparation failure keeps its type
+  (`SquadImagePreparationFailed` only adds the build log and reports the
+  wrapped failure's class, code, exit and stage), and the task-context and
+  legacy-recipe refusals are typed (`SquadTaskContextMismatch`,
+  `SquadLegacyRecipesRefused`). The evaluator makes the generated workflow's
+  images ready (refreshing a stale one once, reported against the run) and
+  hands the workflow to that command with its admission
   (`with_caller_admission`: the workflow as admitted, its agents and whether
-  its images are prepared); the command uses it only while the file still
-  holds that workflow, so the run is neither admitted nor prepared twice. A named-project task's leader may decide its
+  its images are prepared). The command runs that workflow: it never reads
+  `workflow.toml` again (the path only names the run's worktree and state)
+  and never admits it twice, so the run is neither admitted nor prepared
+  twice. A directory task's pinned images are handed over too
+  (`with_lease_images`) and keep their CLI check. A named-project task's leader may decide its
   verdict, but a triggered project task is refused
   (`SquadProjectWorkflowUnsupported`) before its workflow is validated or
   any step image is built. The squad engine only seeds the task directory

@@ -191,7 +191,8 @@ pub async fn run_agent_session(
         return Err(AgentSessionError::Launch(CommandError::Aborted));
     }
     if let Err(error) =
-        crate::command::launch::ensure_image(engines, session, request.agent, frontend).await
+        crate::command::launch::ensure_image(engines, session, request.agent, cancel, frontend)
+            .await
     {
         return Err(launch_failed(frontend, error));
     }

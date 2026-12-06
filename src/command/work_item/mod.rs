@@ -8,8 +8,8 @@ pub mod resolver;
 pub mod spec_service;
 
 pub use input::{
-    prepare_frozen_work_item_input, prepare_work_item_input, restore_work_item_input,
-    PreparedWorkItemInput,
+    frozen_work_item_context, prepare_frozen_work_item_input, prepare_work_item_input,
+    restore_work_item_input, PreparedWorkItemInput,
 };
 pub use resolver::{
     canonical_source_id, find_work_item_file, is_local_reference, is_valid_work_item_key,

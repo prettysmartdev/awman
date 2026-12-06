@@ -497,6 +497,7 @@ mod stale_images {
                 .ensure_available_for_session(
                     &self.session,
                     &AgentName::new("claude").unwrap(),
+                    &Default::default(),
                     seen,
                 )
                 .await
@@ -928,6 +929,7 @@ async fn a_project_owned_step_imports_the_identity_its_launch_uses() {
             &session,
             &AgentName::new("claude").unwrap(),
             crate::engine::agent::ImageReadiness::WorkflowStep,
+            &Default::default(),
             &mut Sink::default(),
         )
         .await

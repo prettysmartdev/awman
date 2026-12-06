@@ -19,7 +19,7 @@ use async_trait::async_trait;
 
 use crate::command::commands::dynamic_repair::{RepairDecision, WorkflowRepairLoop};
 use crate::command::commands::exec_workflow::{
-    parse_leader_flag, ExecWorkflowCommand, ExecWorkflowCommandFlags, ExecWorkflowCommandFrontend,
+    ExecWorkflowCommand, ExecWorkflowCommandFlags, ExecWorkflowCommandFrontend,
 };
 // Decision Q13 (WI 0114 F-51): the shared preflight helpers are their own
 // module, so the evaluator no longer reaches into `exec_workflow` for them.
@@ -249,52 +249,92 @@ pub fn with_verdict_reason_on_failure(
     }
 }
 
+/// The task's effective `workflows.dynamic.defaultLeader` (its own config
+/// file over the global one), parsed once per run: the leader agent and model a
+/// task without its own agent runs. A malformed value is refused as
+/// [`CommandError::DefaultLeaderInvalid`] naming the key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SquadDefaultLeader {
+    pub agent: AgentName,
+    pub model: String,
+}
+
+impl SquadDefaultLeader {
+    pub const KEY: &'static str = "workflows.dynamic.defaultLeader";
+
+    /// Parse the configured value, if any, by the one default-leader rule.
+    pub fn parse(raw: Option<&str>) -> Result<Option<Self>, CommandError> {
+        raw.map(|raw| {
+            crate::command::commands::workflow_preflight::parse_default_leader(
+                Self::KEY,
+                Self::KEY,
+                raw,
+            )
+            .map(|(agent, model)| Self { agent, model })
+        })
+        .transpose()
+    }
+}
+
 /// Resolve the leader agent/model for one task.
 ///
 /// Precedence, highest first:
 /// 1. the task's own `agent` / `model` columns;
-/// 2. `squad.defaultLeader` (`agent::model`) and `squad.agentsToModels`;
+/// 2. `workflows.dynamic.defaultLeader` (`agent::model`, already parsed)
+///    and `workflows.dynamic.agentsToModels`;
 /// 3. the session's resolved `default_agent` (flags → repo → global config).
 ///
 /// `agentsToModels` is a default *pool*, not an allowlist: a task-level
 /// agent that is absent from it still wins. When an agent is chosen without a
-/// model, `agentsToModels` supplies that agent's first configured model.
+/// model, `agentsToModels` supplies that agent's first configured model,
+/// matched case-insensitively as the run's pool is. A task agent that is not
+/// a valid agent name, or no agent at all, is a typed refusal naming the
+/// command that fixes it.
 pub fn resolve_leader(
     task: &Task,
-    default_leader: Option<&str>,
+    default_leader: Option<&SquadDefaultLeader>,
     agents_to_models: Option<&std::collections::HashMap<String, Vec<String>>>,
-    session_default_agent: Option<&str>,
+    session_default_agent: Option<&AgentName>,
 ) -> Result<ResolvedLeader, CommandError> {
-    let fallback = default_leader.map(parse_leader_flag).transpose()?;
-
-    let agent = task
-        .agent
-        .clone()
-        .or_else(|| fallback.as_ref().map(|spec| spec.agent.clone()))
-        .or_else(|| session_default_agent.map(str::to_string))
-        .ok_or_else(|| {
-            CommandError::Other(format!(
-                "task {:?} has no agent: set the task's agent, \
-                 squad.defaultLeader, or a global defaultAgent",
-                task.name
-            ))
-        })?;
+    let agent = match &task.agent {
+        Some(agent) => {
+            AgentName::new(agent.as_str()).map_err(|error| CommandError::SquadTaskAgentInvalid {
+                task: task.name.clone(),
+                agent: agent.clone(),
+                reason: match error {
+                    crate::data::error::DataError::InvalidAgentName { reason, .. } => reason,
+                    error => error.to_string(),
+                },
+            })?
+        }
+        None => default_leader
+            .map(|leader| leader.agent.clone())
+            .or_else(|| session_default_agent.cloned())
+            .ok_or_else(|| CommandError::SquadLeaderMissing {
+                task: task.name.clone(),
+            })?,
+    };
 
     // The model follows whichever level supplied it, then the configured pool
     // for the chosen agent.
     let model = task.model.clone().or_else(|| {
-        fallback
-            .as_ref()
-            .filter(|spec| spec.agent == agent)
-            .map(|spec| spec.model.clone())
+        default_leader
+            .filter(|leader| leader.agent == agent)
+            .map(|leader| leader.model.clone())
             .or_else(|| {
                 agents_to_models
-                    .and_then(|map| map.get(&agent))
-                    .and_then(|models| models.first().cloned())
+                    .and_then(|map| {
+                        map.iter()
+                            .find(|(name, _)| name.eq_ignore_ascii_case(agent.as_str()))
+                    })
+                    .and_then(|(_, models)| models.first().cloned())
             })
     });
 
-    Ok(ResolvedLeader { agent, model })
+    Ok(ResolvedLeader {
+        agent: agent.as_str().to_owned(),
+        model,
+    })
 }
 
 /// Evaluates one task end to end.
@@ -389,8 +429,8 @@ impl LocalTaskEvaluator {
     }
 
     /// The run's agent pool, computed once before admission: the leader
-    /// (task, then `squad.defaultLeader`, then the session default), and the
-    /// agents it is offered, from `squad.agentsToModels` where one is set
+    /// (task, then `workflows.dynamic.defaultLeader`, then the session default), and the
+    /// agents it is offered, from `workflows.dynamic.agentsToModels` where one is set
     /// (matched case-insensitively), else every usable recipe in the image
     /// root. What the leader is shown, what is admitted and what is prepared
     /// are this one list.
@@ -409,17 +449,28 @@ impl LocalTaskEvaluator {
         sink: &mut dyn UserMessageSink,
     ) -> Result<RunPool, CommandError> {
         let task = &request.task;
+        let configured = SquadDefaultLeader::parse(request.default_leader.as_deref())?;
         let leader = resolve_leader(
             task,
-            request.default_leader.as_deref(),
+            configured.as_ref(),
             request.agents_to_models.as_ref(),
-            session.default_agent().map(|a| a.as_str()),
+            session.default_agent(),
         )?;
         let dockerfiles = crate::data::RepoDockerfilePaths::new(image_source.root());
-        let (mut available, warnings) = self
-            .engines
-            .agent_engine
-            .filter_available_agents(session, dockerfiles.discover_agent_dockerfiles());
+        // Discovery reads the recipe folder and every definition: on the
+        // blocking pool.
+        let (mut available, warnings) = {
+            let (engine, session, dockerfiles) = (
+                Arc::clone(&self.engines.agent_engine),
+                session.clone(),
+                dockerfiles.clone(),
+            );
+            crate::command::launch::off_executor(move || {
+                Ok(engine
+                    .filter_available_agents(&session, dockerfiles.discover_agent_dockerfiles()))
+            })
+            .await?
+        };
         for warning in warnings {
             sink.write_message(UserMessage {
                 level: MessageLevel::Warning,
@@ -435,17 +486,16 @@ impl LocalTaskEvaluator {
             match pool {
                 Some(pool) => candidates.extend(pool.keys().map(|k| k.to_ascii_lowercase())),
                 None => candidates.extend(
-                    request
-                        .default_leader
-                        .as_deref()
-                        .map(|spec| spec.split_once("::").map_or(spec, |(agent, _)| agent))
+                    configured
+                        .as_ref()
+                        .map(|leader| &leader.agent)
                         .into_iter()
-                        .chain(session.default_agent().map(|a| a.as_str()))
-                        .map(str::to_string),
+                        .chain(session.default_agent())
+                        .map(|agent| agent.as_str().to_owned()),
                 ),
             }
-            candidates.sort();
-            candidates.dedup();
+            candidates.sort_by_key(|name| name.to_ascii_lowercase());
+            candidates.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
             for name in candidates {
                 if available.iter().any(|(known, _)| *known == name) {
                     continue;
@@ -462,7 +512,7 @@ impl LocalTaskEvaluator {
         }
         let offered = offered_agents(
             pool,
-            "squad.agentsToModels",
+            "workflows.dynamic.agentsToModels",
             MissingDockerfilePolicy::Fail,
             &available,
         )?;
@@ -474,7 +524,7 @@ impl LocalTaskEvaluator {
         }
         let mut agents = vec![leader.agent.clone()];
         for name in offered.agents {
-            if !agents.contains(&name) {
+            if !agents.iter().any(|known| known.eq_ignore_ascii_case(&name)) {
                 agents.push(name);
             }
         }
@@ -509,12 +559,11 @@ impl LocalTaskEvaluator {
         if std::fs::canonicalize(&request.task_dir).ok()
             != std::fs::canonicalize(context.root()).ok()
         {
-            return Err(CommandError::Other(format!(
-                "task {:?}: its workspace {} is not its image context {}",
-                task.name,
-                request.task_dir.display(),
-                context.root().display()
-            )));
+            return Err(CommandError::SquadTaskContextMismatch {
+                task: task.name.clone(),
+                workspace: request.task_dir.clone(),
+                context: context.root().to_path_buf(),
+            });
         }
         let _preparation = PreparationGuard::new(&request.progress, &request.run_id);
         let prepared = prepare_task_images(
@@ -528,7 +577,13 @@ impl LocalTaskEvaluator {
         )
         .await
         .map_err(|error| match build_logs.last_failure() {
-            Some(path) => CommandError::Other(format!("{error} (build log: {})", path.display())),
+            // The failure keeps its type (a failed build, a cancelled or
+            // unverifiable acquisition, an unavailable project image); the
+            // wrapper only names the build's log.
+            Some(path) => CommandError::SquadImagePreparationFailed {
+                error: Box::new(error),
+                build_log: path.to_path_buf(),
+            },
             None => error,
         })?;
         if let Some(prepared) = &prepared {
@@ -628,10 +683,6 @@ impl LocalTaskEvaluator {
         let leader = pool.leader.clone();
         let agent = AgentName::new(leader.agent.clone()).map_err(CommandError::Data)?;
         let generated_path = request.task_dir.join("workflow.toml");
-        // The flags the generated workflow runs with: squad's implied yolo,
-        // which never authorizes a strict-mode agent and is not in effect for
-        // an agent with no yolo flags.
-        let run_flags = squad_workflow_flags(&generated_path, task, interaction);
         // WI 0110: every agent the leader is offered, the leader's first. The
         // leader picks its generated workflow's step agents from the listing
         // it was shown, so each is admitted and has its image before the
@@ -646,16 +697,25 @@ impl LocalTaskEvaluator {
             .with_git(&self.engines.git_engine)
             .with_workspace_access(workspace_access);
 
+        // The command the generated workflow runs as, built now: the run's
+        // one admission is its own ([`ExecWorkflowCommand::run_admission`]),
+        // so the leader, its pool and the generated workflow are admitted
+        // with exactly the flags (squad's implied yolo, which never
+        // authorizes a strict-mode agent), profiles and access the command
+        // runs with, and the command is handed the admitted workflow.
+        let mut command = self
+            .workflow_command(
+                request,
+                admission_session.clone(),
+                &generated_path,
+                interaction,
+            )
+            .with_workspace_access(workspace_access);
+
         // Admission, before any lease, image, credential or container: the
         // leader and every pool agent, by the same policy step as every
-        // launch (squad's implied yolo), and a named project's plan.
-        let admission = crate::command::commands::workflow_admission::WorkflowAdmission::new(
-            &admission_session,
-            &run_flags,
-            &self.engines,
-            crate::command::commands::workflow_admission::ProfileScope::Owner(None),
-            workspace_access,
-        )?;
+        // launch, and a named project's plan.
+        let admission = command.run_admission()?;
         let access = admission.access().agent();
         let mut admit = vec![
             crate::command::commands::workflow_admission::WorkflowAgent::named(
@@ -683,15 +743,20 @@ impl LocalTaskEvaluator {
         // its container is started with, not a second resolution that could
         // drift from it (WI 0117).
         // A squad leader is chosen by the task and `squad.*` settings, never
-        // by `workflows.dynamic.defaultLeader`: nothing to attribute.
+        // by `workflows.dynamic.defaultLeader`: nothing to attribute. Every
+        // definition is read off the executor, once.
+        let mut definitions = admission
+            .definitions(admit.iter().map(|agent| agent.agent.clone()))
+            .await?;
         admission.check_dynamic(
             &admit[0],
             &admit[1..],
             &crate::command::commands::workflow_preflight::LeaderOrigin::default(),
+            &mut definitions,
             &mut sink,
         )?;
         let collected = admission.collected_overlays()?;
-        let leader_policy = admission.policy(&session, &admit[0])?;
+        let leader_policy = admission.policy(&definitions.take(&agent)?, &admit[0])?;
         for notice in &leader_policy.notices {
             sink.write_message(notice.clone());
         }
@@ -1059,6 +1124,7 @@ impl LocalTaskEvaluator {
             }
 
             let validation = validate_generated_workflow(&generated_path, &admission, &mut sink)
+                .await
                 .map(|(workflow, agents)| {
                     admitted_agents = agents;
                     workflow
@@ -1156,14 +1222,19 @@ impl LocalTaskEvaluator {
                     )
                     .await?;
                 }
-                admitted.is_none()
+                true
             }
         };
-        let caller_admission = crate::command::commands::exec_workflow::CallerAdmission {
-            workflow: workflow.clone(),
-            agents: admitted_agents,
-            images_prepared,
-        };
+        // The command runs the workflow admitted above, as admitted: it
+        // neither reads `workflow.toml` again nor admits it twice.
+        drop(admission);
+        command = command.with_caller_admission(
+            crate::command::commands::exec_workflow::CallerAdmission {
+                workflow: workflow.clone(),
+                agents: admitted_agents,
+                images_prepared,
+            },
+        );
 
         // Record the engine's own state file on the run row *before* the
         // workflow starts, so the daemon's workflow route can serve live state.
@@ -1186,14 +1257,17 @@ impl LocalTaskEvaluator {
             "squad workflow starting"
         );
 
+        if let Some(prepared) = &prepared {
+            // WI 0105: the steps run the images prepared from the task
+            // context, and setup/teardown its project image.
+            // `prepare_run_images` checked that the context is `task_dir`.
+            command = command.with_lease_images(prepared.binding());
+            if task.mount_scope == MountScope::Directory {
+                command = command.with_image_root(request.task_dir.clone());
+            }
+        }
         let outcome = self
-            .execute_admitted_workflow(
-                request,
-                session,
-                &generated_path,
-                interaction,
-                Some(caller_admission),
-            )
+            .run_workflow_command(request, &session, command, interaction)
             .await?;
 
         tracing::info!(
@@ -1213,7 +1287,8 @@ impl LocalTaskEvaluator {
 
     /// Execute the validated leader output through the ordinary workflow
     /// command, retaining the task's captured scope, policy and overlays.
-    /// The workflow command admits it and prepares its images itself.
+    /// The workflow command reads and admits it and prepares its images
+    /// itself.
     pub async fn execute_generated_workflow(
         &self,
         request: &EvaluationRequest,
@@ -1221,24 +1296,29 @@ impl LocalTaskEvaluator {
         generated_path: &Path,
         interaction: InteractionDecision,
     ) -> Result<crate::command::commands::exec_workflow::ExecWorkflowOutcome, CommandError> {
-        self.execute_admitted_workflow(request, session, generated_path, interaction, None)
+        let mut command =
+            self.workflow_command(request, session.clone(), generated_path, interaction);
+        if request.task.mount_scope == MountScope::Directory && session.lease_images().is_some() {
+            // WI 0105: setup/teardown containers use the project image
+            // prepared from the task context, like the leader and the steps.
+            command = command.with_image_root(request.task_dir.clone());
+        }
+        self.run_workflow_command(request, &session, command, interaction)
             .await
     }
 
-    /// [`Self::execute_generated_workflow`] for a workflow this run already
-    /// admitted (and, with `images_prepared`, made the images of): the
-    /// workflow command neither admits it nor prepares its images again.
-    async fn execute_admitted_workflow(
+    /// The command a task's generated workflow runs as: squad's flags
+    /// ([`squad_workflow_flags`]), the task's container identity, durable
+    /// workspace, prerequisite scope and (without a worktree) a run-scoped
+    /// workflow-state root.
+    fn workflow_command(
         &self,
         request: &EvaluationRequest,
         session: Session,
         generated_path: &Path,
         interaction: InteractionDecision,
-        admitted: Option<crate::command::commands::exec_workflow::CallerAdmission>,
-    ) -> Result<crate::command::commands::exec_workflow::ExecWorkflowOutcome, CommandError> {
-        let session_has_prepared_images = session.lease_images().is_some();
+    ) -> ExecWorkflowCommand {
         let task = &request.task;
-        let uses_worktree = task.uses_worktree();
         // Stamp every generated-workflow step container with the same squad
         // identity the evaluation leader carries, so prefix discovery finds the
         // whole task's container set — not just the leader (BLOCKER-1).
@@ -1246,17 +1326,8 @@ impl LocalTaskEvaluator {
             task.name.clone(),
             session.id().to_string(),
         );
-        if let Some(task_policy) = &task.prerequisites {
-            let options = crate::command::commands::workflow_prerequisites::WorkflowPrerequisiteFlowOptions::for_session(
-                &session, crate::command::dispatch::catalogue::FrontendKind::SQUAD_LOCAL, &Default::default(), None,
-                crate::data::workflow_prerequisites::PrerequisiteOrigin::AssumedAll, None);
-            crate::command::commands::workflow_prerequisites::check_task_widening(
-                task_policy,
-                &options.policy,
-            )?;
-        }
         let workflow_flags = squad_workflow_flags(generated_path, task, interaction);
-        let mut command = ExecWorkflowCommand::new(workflow_flags, self.engines.clone(), session)
+        let command = ExecWorkflowCommand::new(workflow_flags, self.engines.clone(), session)
             .with_frontend_kind(crate::command::dispatch::catalogue::FrontendKind::SQUAD_LOCAL)
             .with_squad_identity(squad_identity)
             // Every step container also gets the durable task workspace at the
@@ -1271,23 +1342,37 @@ impl LocalTaskEvaluator {
                 )
                 .run_scope(),
             );
-        if !uses_worktree {
-            // No worktree means the engine's session is rooted at the task's
-            // own mounted directory, which must survive every run untouched.
-            // Keep awman's workflow-state bookkeeping — which is written,
-            // rewritten and deleted every run — in this run's directory
-            // instead. Must agree with `workflow_state_path` above, which is
-            // what the run row records for the daemon's workflow route.
-            command = command.with_workflow_state_root(request.run_log_dir.clone());
+        if task.uses_worktree() {
+            return command;
         }
-        if let Some(admitted) = admitted {
-            command = command.with_caller_admission(admitted);
-        }
-        if task.mount_scope == MountScope::Directory && session_has_prepared_images {
-            // WI 0105: setup/teardown containers use the project image
-            // prepared from the task context, like the leader and the steps.
-            // `prepare_run_images` checked that the context is `task_dir`.
-            command = command.with_image_root(request.task_dir.clone());
+        // No worktree means the engine's session is rooted at the task's
+        // own mounted directory, which must survive every run untouched.
+        // Keep awman's workflow-state bookkeeping — which is written,
+        // rewritten and deleted every run — in this run's directory
+        // instead. Must agree with `workflow_state_path`, which is what the
+        // run row records for the daemon's workflow route.
+        command.with_workflow_state_root(request.run_log_dir.clone())
+    }
+
+    /// Run a task's workflow `command` against the workflow frontend, after
+    /// checking that the task's prerequisite policy does not widen what
+    /// `session` grants.
+    async fn run_workflow_command(
+        &self,
+        request: &EvaluationRequest,
+        session: &Session,
+        command: ExecWorkflowCommand,
+        interaction: InteractionDecision,
+    ) -> Result<crate::command::commands::exec_workflow::ExecWorkflowOutcome, CommandError> {
+        let task = &request.task;
+        if let Some(task_policy) = &task.prerequisites {
+            let options = crate::command::commands::workflow_prerequisites::WorkflowPrerequisiteFlowOptions::for_session(
+                session, crate::command::dispatch::catalogue::FrontendKind::SQUAD_LOCAL, &Default::default(), None,
+                crate::data::workflow_prerequisites::PrerequisiteOrigin::AssumedAll, None);
+            crate::command::commands::workflow_prerequisites::check_task_widening(
+                task_policy,
+                &options.policy,
+            )?;
         }
         let mut workflow_frontend = self.frontends.workflow_frontend(
             &task.name,
@@ -1768,4 +1853,117 @@ fn with_prerequisite_summary(
          awman supplies credentials to teardown steps automatically. Do not add a teardown step \
          whose prerequisite is marked ✗; mention it in your verdict instead.\n"
     )
+}
+
+#[cfg(test)]
+mod leader_tests {
+    use super::*;
+    use crate::data::fs::task_store::TaskStatus;
+    use crate::data::ids::TaskId;
+
+    fn task(agent: Option<&str>, model: Option<&str>) -> Task {
+        let now = chrono::Utc::now();
+        Task {
+            id: TaskId::new(),
+            name: "nightly".into(),
+            description: "d".into(),
+            repo_scope: PathBuf::from("/nowhere"),
+            mount_scope: MountScope::Directory,
+            overlays: vec![],
+            interval_secs: 3600,
+            status: TaskStatus::Active,
+            agent: agent.map(str::to_string),
+            model: model.map(str::to_string),
+            backoff_until: None,
+            created_at: now,
+            updated_at: now,
+            last_run_at: None,
+            trigger_requested_at: None,
+            last_run_status: None,
+            last_run_phase: None,
+            unmet_env: vec![],
+            prerequisites: None,
+        }
+    }
+
+    #[test]
+    fn a_malformed_default_leader_is_refused_naming_its_key() {
+        let error = SquadDefaultLeader::parse(Some("claude")).unwrap_err();
+        assert!(
+            matches!(&error, CommandError::DefaultLeaderInvalid { key, .. } if *key == "workflows.dynamic.defaultLeader"),
+            "{error:?}"
+        );
+        assert_eq!(error.code(), "default_leader_invalid");
+        let text = error.to_string();
+        assert!(
+            text.starts_with("workflows.dynamic.defaultLeader:"),
+            "{text}"
+        );
+        assert!(
+            text.contains("`awman config set workflows.dynamic.defaultLeader <agent::model>`"),
+            "{text}"
+        );
+        // A bad agent name is the same typed refusal.
+        let error = SquadDefaultLeader::parse(Some("bad agent::m")).unwrap_err();
+        assert_eq!(error.code(), "default_leader_invalid");
+    }
+
+    #[test]
+    fn the_leader_falls_back_through_typed_sources() {
+        let configured = SquadDefaultLeader::parse(Some("codex::gpt")).unwrap();
+        let leader = resolve_leader(&task(None, None), configured.as_ref(), None, None).unwrap();
+        assert_eq!(leader.agent, "codex");
+        assert_eq!(leader.model.as_deref(), Some("gpt"));
+
+        let error = resolve_leader(&task(None, None), None, None, None).unwrap_err();
+        assert!(matches!(error, CommandError::SquadLeaderMissing { .. }));
+        assert_eq!(error.code(), "squad_leader_missing");
+        assert!(error.to_string().contains("`awman squad edit nightly`"));
+
+        let error = resolve_leader(&task(Some("bad agent"), None), None, None, None).unwrap_err();
+        assert!(matches!(error, CommandError::SquadTaskAgentInvalid { .. }));
+        assert_eq!(error.code(), "squad_task_agent_invalid");
+    }
+
+    #[test]
+    fn the_pool_model_is_matched_case_folded() {
+        let pool = std::collections::HashMap::from([(
+            "Claude".to_string(),
+            vec!["opus".to_string(), "sonnet".to_string()],
+        )]);
+        let leader = resolve_leader(&task(Some("claude"), None), None, Some(&pool), None).unwrap();
+        assert_eq!(leader.model.as_deref(), Some("opus"));
+        // The task's own model still wins.
+        let leader = resolve_leader(
+            &task(Some("claude"), Some("haiku")),
+            None,
+            Some(&pool),
+            None,
+        )
+        .unwrap();
+        assert_eq!(leader.model.as_deref(), Some("haiku"));
+    }
+
+    #[test]
+    fn a_logged_image_failure_keeps_the_class_of_what_failed() {
+        use crate::engine::error::EngineError;
+        let cancelled = || CommandError::Engine(EngineError::ImageAcquisitionCancelled);
+        let logged = CommandError::SquadImagePreparationFailed {
+            error: Box::new(cancelled()),
+            build_log: PathBuf::from("/logs/1.log"),
+        };
+        assert_eq!(logged.exit_code(), cancelled().exit_code());
+        assert_eq!(logged.code(), cancelled().code());
+        assert_eq!(logged.stage(), cancelled().stage());
+        assert_eq!(logged.http_status(), cancelled().http_status());
+        assert!(matches!(
+            &logged,
+            CommandError::SquadImagePreparationFailed { error, .. }
+                if matches!(**error, CommandError::Engine(EngineError::ImageAcquisitionCancelled))
+        ));
+        assert_eq!(
+            logged.to_string(),
+            "image acquisition was cancelled (build log: /logs/1.log)"
+        );
+    }
 }
