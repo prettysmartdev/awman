@@ -143,6 +143,7 @@ impl DockerBackend {
 }
 
 impl ContainerBackend for DockerBackend {
+    super::host_cli_backend::host_cli_build_backend_ops!();
     fn inspect(
         &self,
         handle: &AgentHandle,

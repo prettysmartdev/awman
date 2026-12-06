@@ -481,10 +481,8 @@ with the same agent and profile, with an error naming both steps and the
 `depends_on` fix.
 
 Runtime wrappers (`DeferredBackend`, `CommandOwnedRuntime`) implement every
-backend operation explicitly. Only the build-backend no-ops (notices, image
-identity, import-source match and cancellable import) have trait defaults,
-which Docker and Apple use; every other operation has none, so the compiler
-requires each wrapper to forward it.
+backend operation explicitly. Operations whose absence changes behavior have
+no trait default, so the compiler requires each wrapper to forward them.
 
 ### Workflow prerequisite lifecycle
 

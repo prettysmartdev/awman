@@ -295,6 +295,7 @@ impl ContainerBackend for AppleBackend {
             .map(|root| format!("apple:{root}"))
             .ok_or_else(|| EngineError::Container("container system status has no appRoot".into()))
     }
+    host_cli_backend::host_cli_build_backend_ops!();
     /// Apple container IDs are names: there is no atomic identity boundary
     /// between checking the owner label and removing, so removal by observed
     /// generation is refused rather than performed by name.
