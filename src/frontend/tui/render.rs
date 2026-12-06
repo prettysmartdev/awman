@@ -321,3 +321,31 @@ pub fn render_frame(app: &mut App, frame: &mut Frame) {
 pub fn render_dialog_only(dialog: &dialogs::Dialog, frame: &mut Frame) {
     dialog::render_dialog(dialog, frame.area(), frame);
 }
+
+/// Truncate `text` to at most `width` display cells, ending in an ellipsis
+/// when anything was cut. Width-aware, so wide characters never overflow a
+/// border and long text never changes a row's height.
+fn truncate_to_width(text: &str, width: usize) -> String {
+    use unicode_width::UnicodeWidthChar;
+    use unicode_width::UnicodeWidthStr;
+
+    if width == 0 {
+        return String::new();
+    }
+    if UnicodeWidthStr::width(text) <= width {
+        return text.to_string();
+    }
+    let budget = width.saturating_sub(1); // reserve one cell for the ellipsis
+    let mut out = String::new();
+    let mut used = 0usize;
+    for ch in text.chars() {
+        let w = UnicodeWidthChar::width(ch).unwrap_or(0);
+        if used + w > budget {
+            break;
+        }
+        out.push(ch);
+        used += w;
+    }
+    out.push('\u{2026}');
+    out
+}

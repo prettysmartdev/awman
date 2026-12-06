@@ -91,6 +91,9 @@ pub enum DataError {
     #[error("invalid path {path}: {reason}")]
     InvalidPath { path: PathBuf, reason: String },
 
+    #[error(transparent)]
+    MountAuthority(#[from] crate::data::mount_authority::MountAuthorityError),
+
     /// The builtin runtime state directory or one of its locks is unusable
     /// (relative path, symlink, wrong owner or permissions).
     #[error("{0}")]

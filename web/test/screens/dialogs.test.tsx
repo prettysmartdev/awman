@@ -70,7 +70,7 @@ it('keeps satisfied prerequisite details behind an accessible disclosure', async
 });
 
 it('labels compact work item choices and submits the selected engine key', () => {
-  const h = show({ ...request('review'), title: 'Choose the work item', body: { kind: 'prose', value: '[1] API work item\n\n[2] Web work item' }, keys: [['1', ''], ['2', '']], gated_keys: [] });
+  const h = show({ ...request('review'), title: 'Choose the work item', body: { kind: 'prose', value: '[1] API work item\n\n[2] Web work item' }, keys: [['1', 'API work item'], ['2', 'Web work item']], gated_keys: [], compact_keys: ['1', '2'] });
   expect(screen.getByLabelText('Review body').textContent).toContain('[2] Web work item');
   fireEvent.click(screen.getByRole('button', { name: 'Select 2' }));
   answer(h, { kind: 'char', value: '2' });

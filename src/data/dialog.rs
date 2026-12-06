@@ -320,9 +320,12 @@ pub struct ReviewRequest {
     pub title: String,
     pub body: ReviewBody,
     pub note: String,
-    /// Empty labels are compact selection shortcuts whose details are in the body.
     pub keys: Vec<(char, String)>,
     pub gated_keys: Vec<char>,
+    /// Keys whose full labels are already listed in the body. Frontends offer
+    /// them as compact selection shortcuts instead of repeating each label.
+    #[serde(default)]
+    pub compact_keys: Vec<char>,
     pub dismiss_label: Option<String>,
 }
 impl ReviewRequest {
@@ -338,6 +341,7 @@ impl ReviewRequest {
             note: String::new(),
             keys,
             gated_keys,
+            compact_keys: Vec::new(),
             dismiss_label: None,
         }
     }
@@ -347,11 +351,10 @@ impl ReviewRequest {
     pub fn selection(prompt: &Prompt<usize>) -> Self {
         let mut body = prompt.body.clone();
         let mut request = Self::question(prompt, ReviewBody::Prose(String::new()));
-        for (key, label) in &mut request.keys {
+        for (key, label) in &request.keys {
             if key.is_ascii_digit() {
                 body.push_str(&format!("\n\n[{key}] {label}"));
-                // Keep the shortcut active without repeating its long label.
-                label.clear();
+                request.compact_keys.push(*key);
             }
         }
         request.body = ReviewBody::Prose(body);

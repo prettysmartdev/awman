@@ -258,7 +258,7 @@ impl<'a, 'o> ProjectEditor<'a, 'o> {
             eval.issues.push(issue(
                 "project_revision_conflict",
                 ProjectEditorField::Revision,
-                "the project changed since the editor opened; your draft is kept. Review the latest project and recheck your draft before saving (press r in the TUI's Review and save screen)",
+                REVISION_CONFLICT,
             ));
         }
         if record.status != ProjectStatus::Ready {
@@ -279,21 +279,18 @@ impl<'a, 'o> ProjectEditor<'a, 'o> {
                     .iter()
                     .any(|u| matches!(u.owner, ProjectUseOwner::WritableSetup(_))) =>
             {
-                let mut hints = BTreeSet::new();
-                for usage in &uses {
-                    if matches!(usage.owner, ProjectUseOwner::WritableSetup(_)) {
-                        if let Some(hint) = report
-                            .uses
-                            .iter()
-                            .find(|result| result.record == *usage && result.blocked.is_some())
-                            .and_then(|result| result.recovery_hint.as_deref())
-                        {
-                            hints.insert(hint);
-                        }
-                    }
-                }
+                let hints: BTreeSet<&str> = report
+                    .uses
+                    .iter()
+                    .filter(|result| {
+                        result.blocked.is_some()
+                            && matches!(result.record.owner, ProjectUseOwner::WritableSetup(_))
+                            && uses.contains(&result.record)
+                    })
+                    .filter_map(|result| result.recovery_hint.as_deref())
+                    .collect();
                 let message = if hints.is_empty() {
-                    "this project has an outstanding writable setup lease; finish any active chat or workflow, then check again from the owner's TUI or shell".into()
+                    "this project has an outstanding writable setup lease; finish any active chat or workflow, then check again".into()
                 } else {
                     format!(
                         "Project setup is still protected. {}",
@@ -307,7 +304,7 @@ impl<'a, 'o> ProjectEditor<'a, 'o> {
             Err(e) => eval.issues.push(issue(
                 "project_in_use",
                 ProjectEditorField::Lease,
-                format!("project use could not be checked: {e}; check access to awman's private state directory and retry from the owner's TUI or shell; do not remove lease records to bypass the check"),
+                format!("project use could not be checked: {e}; check access to awman's private state directory and retry; do not remove lease records to bypass the check"),
             )),
         }
 
@@ -468,10 +465,14 @@ impl<'a, 'o> ProjectEditor<'a, 'o> {
             primary_repo_id: primary,
             setup_source: candidate.metadata.setup_source,
         };
-        if let Err(e) = metadata.validate() {
-            eval.issues
-                .push(issue(e.code(), ProjectEditorField::General, e.to_string()));
-        }
+        let metadata_valid = match metadata.validate() {
+            Ok(()) => true,
+            Err(e) => {
+                eval.issues
+                    .push(issue(e.code(), ProjectEditorField::General, e.to_string()));
+                false
+            }
+        };
         // The whole resulting binding set must be within this caller's
         // authority, exactly as at creation.
         if let Err(e) = self
@@ -487,11 +488,14 @@ impl<'a, 'o> ProjectEditor<'a, 'o> {
                 file.project = Some(metadata.clone());
                 match ConfigFile::from_value(file.to_value(), FileKind::Project) {
                     Ok(file) => Some(file),
+                    // Invalid metadata is already reported above, with its
+                    // own remediation; do not report it twice.
+                    Err(_) if !metadata_valid => None,
                     Err(e) => {
                         eval.issues.push(issue(
                             "project_config_invalid",
                             ProjectEditorField::General,
-                            format!("{e}; correct the reported setting or remove its project override, then check the draft again"),
+                            format!("{e}; {CONFIG_REMEDIATION}"),
                         ));
                         None
                     }
@@ -501,7 +505,7 @@ impl<'a, 'o> ProjectEditor<'a, 'o> {
                 eval.issues.push(issue(
                     "project_config_invalid",
                     ProjectEditorField::General,
-                    format!("{e}; correct the reported setting or remove its project override, then check the draft again"),
+                    format!("{e}; {CONFIG_REMEDIATION}"),
                 ));
                 None
             }
@@ -597,6 +601,14 @@ fn authority_issue(
     issue(error.code(), field, error.to_string())
 }
 
+/// The editor's own wording for a stale draft. Frontends add how to review
+/// it (the TUI shows its `r` key), so this stays interface-neutral.
+const REVISION_CONFLICT: &str = "the project changed since the editor opened; your draft is kept. Review the latest project and recheck your draft before saving";
+
+/// How to fix a project configuration document that does not validate.
+const CONFIG_REMEDIATION: &str =
+    "correct the reported setting or remove its project override, then check the draft again";
+
 /// A store or operation refusal at save time as a field-level issue.
 fn issue_of_error(e: &ProjectOpError) -> ProjectEditorIssue {
     let field = match e.code {
@@ -609,8 +621,7 @@ fn issue_of_error(e: &ProjectOpError) -> ProjectEditorIssue {
         _ => ProjectEditorField::General,
     };
     let message = if e.code == "project_revision_conflict" {
-        "the project changed since the editor opened; your draft is kept. Review the latest project and recheck your draft before saving (press r in the TUI's Review and save screen)"
-            .to_string()
+        REVISION_CONFLICT.to_string()
     } else {
         e.message.clone()
     };

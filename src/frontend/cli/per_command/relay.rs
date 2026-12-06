@@ -149,7 +149,7 @@ pub(crate) fn render_dialog(
             if !review.note.is_empty() {
                 eprintln!("awman: {}", safe_line(&review.note));
             }
-            keyed(&safe_text(&body), &review.keys)
+            keyed_listed(&safe_text(&body), &review.keys, &review.compact_keys)
         }
         DialogRequest::WorkflowStepConfirm(state) => keyed(
             &format!(
@@ -211,8 +211,14 @@ pub(crate) fn render_dialog(
 }
 
 fn keyed(body: &str, keys: &[(char, String)]) -> DialogResponse {
+    keyed_listed(body, keys, &[])
+}
+
+/// Like [`keyed`], but the `listed` keys are already shown with their labels
+/// in `body`: they stay answerable without being printed a second time.
+fn keyed_listed(body: &str, keys: &[(char, String)], listed: &[char]) -> DialogResponse {
     eprintln!("awman: {body}");
-    for (key, label) in keys {
+    for (key, label) in keys.iter().filter(|(key, _)| !listed.contains(key)) {
         eprintln!("  [{key}] {label}");
     }
     super::helpers::read_line("choice:")

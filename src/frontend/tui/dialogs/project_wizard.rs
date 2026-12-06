@@ -4,6 +4,32 @@ use crate::data::frontend_protocol::*;
 use crate::data::project::{BindingMountScope, ProjectId, RepoSlug, SetupSource};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
+/// The wizard input a project issue is about, for display.
+pub fn field_label(field: ProjectFieldWire) -> String {
+    match field {
+        ProjectFieldWire::Name => "Name".into(),
+        ProjectFieldWire::Repo(index) => format!("Repository {}", index + 1),
+        ProjectFieldWire::Slug(index) => format!("Repository {} slug", index + 1),
+        ProjectFieldWire::Primary => "Primary repository".into(),
+        ProjectFieldWire::SetupSource => "Setup source".into(),
+        ProjectFieldWire::DefaultAgent => "Default agent".into(),
+        ProjectFieldWire::General => "Project".into(),
+    }
+}
+
+/// The editor field a project issue is about, so the editor can mark it.
+pub fn editor_field(field: ProjectFieldWire) -> crate::data::project::ProjectEditorField {
+    use crate::data::project::ProjectEditorField as F;
+    match field {
+        ProjectFieldWire::Name => F::Name,
+        ProjectFieldWire::Repo(index) | ProjectFieldWire::Slug(index) => F::Repo(index),
+        ProjectFieldWire::Primary => F::Primary,
+        ProjectFieldWire::SetupSource => F::SetupSource,
+        ProjectFieldWire::DefaultAgent => F::Config("agents.default".into()),
+        ProjectFieldWire::General => F::General,
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Page {
     Name,
@@ -384,16 +410,7 @@ impl ProjectWizard {
                         "! Nothing has been created. Use Shift+Tab to go back and correct these fields, then press v here to check again.".into()
                     });
                     for issue in &v.issues {
-                        let field = match &issue.field {
-                            ProjectFieldWire::Name => "Name".to_string(),
-                            ProjectFieldWire::Repo(i) => format!("Repository {}", i + 1),
-                            ProjectFieldWire::Slug(i) => format!("Repository {} slug", i + 1),
-                            ProjectFieldWire::Primary => "Primary repository".into(),
-                            ProjectFieldWire::SetupSource => "Setup".into(),
-                            ProjectFieldWire::DefaultAgent => "Default agent".into(),
-                            ProjectFieldWire::General => "Project".into(),
-                        };
-                        lines.push(format!("! {field}: {}", issue.message));
+                        lines.push(format!("! {}: {}", field_label(issue.field), issue.message));
                     }
                     if let Some(p) = &v.preview {
                         lines.push(String::new());

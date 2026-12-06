@@ -62,7 +62,7 @@ impl CliFrontend {
         let tty = std::io::stdout().is_terminal();
         let policy = self.host_output_policy;
         let suppress_stdout = self.worker_json;
-        self.output_drains.push(tokio::spawn(async move {
+        self.track_output_drain(tokio::spawn(async move {
             let mut filter = tty.then(|| HostOutputFilter::new(policy));
             while let Some(bytes) = stdout_rx.recv().await {
                 if suppress_stdout {
@@ -85,7 +85,7 @@ impl CliFrontend {
             }
         }));
 
-        self.output_drains.push(tokio::spawn(async move {
+        self.track_output_drain(tokio::spawn(async move {
             let mut filter = tty.then(|| HostOutputFilter::new(policy));
             while let Some(bytes) = stderr_rx.recv().await {
                 let mut safe = Vec::new();
@@ -137,7 +137,7 @@ impl CliFrontend {
         // Drain stdout to host stdout (unbuffered for raw mode).
         let tty = std::io::stdout().is_terminal();
         let policy = self.host_output_policy;
-        self.output_drains.push(tokio::spawn(async move {
+        self.track_output_drain(tokio::spawn(async move {
             let mut filter = tty.then(|| HostOutputFilter::new(policy));
             while let Some(bytes) = stdout_rx.recv().await {
                 let mut safe = Vec::new();
@@ -158,7 +158,7 @@ impl CliFrontend {
         }));
 
         // Drain stderr to host stderr (unbuffered for raw mode).
-        self.output_drains.push(tokio::spawn(async move {
+        self.track_output_drain(tokio::spawn(async move {
             let mut filter = tty.then(|| HostOutputFilter::new(policy));
             while let Some(bytes) = stderr_rx.recv().await {
                 let mut safe = Vec::new();

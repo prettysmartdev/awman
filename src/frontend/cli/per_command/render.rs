@@ -176,14 +176,14 @@ fn render_project_setup(o: &ProjectSetupOutcome) -> String {
                 .into()
         }
         AuditOutcome::LaunchFailed(reason) => {
-            format!("The Dockerfile refresh agent could not be launched: {reason}. The project is kept. Resolve the launch error, then run `ready --refresh` in its project tab to retry.")
+            format!("The Dockerfile refresh agent could not be launched: {reason}. The project is kept. Resolve the launch error, then run `awman ready --project <name> --refresh` to retry.")
         }
         AuditOutcome::AuditFailed(reason) => {
-            format!("The Dockerfile refresh agent failed: {reason}. The project and its files are kept. Review the agent output and any file changes, fix the reported issue, then run `ready --refresh` in its project tab to retry.")
+            format!("The Dockerfile refresh agent failed: {reason}. The project and its files are kept. Review the agent output and any file changes, fix the reported issue, then run `awman ready --project <name> --refresh` to retry.")
         }
         AuditOutcome::RebuildFailed(reason) => format!(
             "The Dockerfile refresh agent completed, but rebuilding the project images failed: \
-             {reason}. The project and edited Dockerfiles are kept. Fix the reported build error, then run `ready` in its project tab to rebuild."
+             {reason}. The project and edited Dockerfiles are kept. Fix the reported build error, then run `awman ready --project <name>` to rebuild."
         ),
     }
 }

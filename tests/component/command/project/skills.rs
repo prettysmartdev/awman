@@ -339,25 +339,26 @@ fn a_skill_directory_on_the_path_to_the_working_directory_is_checked() {
     let env = crate::support::env_snapshot(&s);
     let dirs = SkillDirs::from_env(&env, None).unwrap();
     let _ = selected;
-    let refused = dirs.check_repository_discovery(
-        &directories,
-        Some(&[".claude/skills".to_string()]),
-        Path::new(".claude/skills"),
+    let known = [".claude/skills".to_string()];
+    // A known adapter masks the nested directory; an unknown one is refused.
+    assert_eq!(
+        dirs.repository_discovery(&directories, Some(&known), Path::new(".claude/skills"))
+            .unwrap(),
+        [root.join("pkg/.claude/skills")]
     );
-    assert!(refused.is_err());
+    assert!(dirs
+        .repository_discovery(&directories, None, Path::new(".custom/skills"))
+        .is_err());
     // An unknown (custom) agent is checked against every known convention.
     std::fs::remove_dir_all(root.join("pkg/.claude")).unwrap();
     put(&root.join(".gemini/skills"), "other", "other convention");
     assert!(dirs
-        .check_repository_discovery(&directories, None, Path::new(".custom/skills"))
+        .repository_discovery(&directories, None, Path::new(".custom/skills"))
         .is_err());
     assert!(dirs
-        .check_repository_discovery(
-            &directories,
-            Some(&[".claude/skills".to_string()]),
-            Path::new(".claude/skills"),
-        )
-        .is_ok());
+        .repository_discovery(&directories, Some(&known), Path::new(".claude/skills"))
+        .unwrap()
+        .is_empty());
 }
 
 /// Review finding M5: the engine keeps no copy of a staged skill carrier.
