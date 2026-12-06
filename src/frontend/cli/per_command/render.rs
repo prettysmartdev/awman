@@ -165,7 +165,11 @@ fn render_init(_o: &InitOutcome) -> Option<String> {
 /// The init steps stream during the run; the refresh agent's result is stated
 /// apart from them, so a failure never reads as successful preparation.
 fn render_project_setup(o: &ProjectSetupOutcome) -> String {
+    let images_failed = crate::command::dispatch::outcomes::project_setup_images_failed(o);
     match &o.audit {
+        AuditOutcome::NotOffered | AuditOutcome::Declined if images_failed => {
+            "Project setup did not prepare every image; review the failed steps above.".into()
+        }
         AuditOutcome::NotOffered => "Project setup finished.".into(),
         AuditOutcome::Declined => {
             "Project setup finished; the Dockerfile refresh agent was not run.".into()

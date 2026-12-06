@@ -231,8 +231,8 @@ impl ProjectLeaseStore {
 
     /// Remove the exact marker `record` only while its owner is gone and new
     /// conflicting launches are excluded (setup lock for writers, lifecycle
-    /// lock otherwise). This closes the gap between
-    /// runtime inspection and marker removal. Only Layer 2 reconciliation may
+    /// lock otherwise). This closes the gap between runtime inspection and
+    /// marker removal. Only Layer 2 reconciliation may
     /// supply `proof`; an unknown record never authorizes cleanup.
     pub fn examine_crashed_use(
         &self,

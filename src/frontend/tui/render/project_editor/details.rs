@@ -148,7 +148,12 @@ fn inspector(editor: &ProjectEditor, selected: DetailRow, area: Rect, frame: &mu
             }
         }
     }
-    for issue in editor.issues_for(&field) {
+    // The setup source row also carries the primary-repository issues.
+    let mut fields = vec![field];
+    if selected == DetailRow::SetupSource {
+        fields.push(ProjectEditorField::Primary);
+    }
+    for issue in fields.iter().flat_map(|field| editor.issues_for(field)) {
         lines.insert(
             0,
             Line::styled(
@@ -156,17 +161,6 @@ fn inspector(editor: &ProjectEditor, selected: DetailRow, area: Rect, frame: &mu
                 Style::default().fg(Color::Yellow),
             ),
         );
-    }
-    if selected == DetailRow::SetupSource {
-        for issue in editor.issues_for(&ProjectEditorField::Primary) {
-            lines.insert(
-                0,
-                Line::styled(
-                    format!("! {}", issue.message),
-                    Style::default().fg(Color::Yellow),
-                ),
-            );
-        }
     }
     let input_height = if editor.text.is_some() {
         3.min(inner.height)

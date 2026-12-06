@@ -2,18 +2,6 @@
 
 An agent session is a container (on whichever [runtime](11-runtimes.md) you use) running your configured AI agent (Claude Code, Codex, OpenCode 1.x or 2.x, Cursor, Antigravity, GitHub Copilot CLI, Cline, or any [custom agent](15-custom-agents.md) you define) against your project. awman handles starting the container, injecting your credentials, and connecting your terminal to the agent's input/output.
 
-`ready --refresh` opens an interactive session like `exec prompt`, with a setup
-review prompt already supplied. You can type, resize the terminal, and cancel
-the agent in the same way. In a project tab, it opens the full container window.
-After a successful review, awman rebuilds the setup image; cancellation or an
-agent failure stops setup without rebuilding. Use `--headless` for piped output.
-Setup reviews select the agent's supported auto/edit mode (Codex uses
-`workspace-write`). Agents without that mode keep their normal approval
-behavior. Every project repository is mounted and listed in the review prompt
-so the agent can inspect all required tooling. With project-owned setup,
-repositories remain mounted read-only and the project setup folder is writable.
-Agents that cannot receive the full project context are refused before launch.
-
 awman prepares folder trust for the repositories in each session, including
 secondary repositories in a named project. Agent settings are private writable
 copies, so saving trust decisions and other configuration works without changing
@@ -1351,6 +1339,22 @@ test -f ~/.cline/data/settings/providers.json
 `awman init` creates the repository setup; `awman ready` checks the runtime, images, and agent authentication. Run `awman ready --refresh` after changing your project's toolchain so the agent can update `Dockerfile.dev`. Use `--agent NAME` to check a different agent. For all options, see the [command reference](14-command-reference.md#awman-ready).
 
 On the builtin runtime, `ready` imports the selected image from its configured source. An interactive run can help you configure a missing source; see [Getting an agent image](11-runtimes.md#getting-an-agent-image).
+
+### Refreshing the Dockerfile (`ready --refresh`)
+
+`ready --refresh` opens an interactive session like `exec prompt`, with a setup
+review prompt already supplied. You can type, resize the terminal, and cancel
+the agent in the same way. In a project tab, it opens the full container
+window. After a successful review, awman rebuilds the setup
+image; cancellation or an agent failure stops setup without rebuilding, and
+`ready`, `init` and `project setup` then exit with a nonzero status. Use
+`--headless` for piped output.
+Setup reviews select the agent's supported auto/edit mode (Codex uses
+`workspace-write`). Agents without that mode keep their normal approval
+behavior. Every project repository is mounted and listed in the review prompt
+so the agent can inspect all required tooling. With project-owned setup,
+repositories remain mounted read-only and the project setup folder is writable.
+Agents that cannot receive the full project context are refused before launch.
 
 ### Preparing images without authentication (`ready --prepare-only`)
 

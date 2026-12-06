@@ -11,18 +11,26 @@ use crate::frontend::tui::dialogs::project_editor::{
 use crate::frontend::tui::dialogs::project_wizard::{self, Page, ProjectWizard, WizardAction};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
-/// A failed project operation's message, then each issue on its own line;
-/// `labelled` names the wizard input each issue is about.
+/// How a failed operation's issues are listed below its message.
+#[derive(Clone, Copy)]
+enum IssueLabels {
+    /// Each issue's message alone.
+    Plain,
+    /// Each issue prefixed with the wizard input it is about.
+    WizardField,
+}
+
+/// A failed project operation's message, then each issue on its own line.
 fn operation_error(
     code: &str,
     message: &str,
     issues: &[ProjectIssueWire],
-    labelled: bool,
+    labels: IssueLabels,
 ) -> String {
     let mut error = format!("{message} ({code})");
     for issue in issues {
         error.push('\n');
-        if labelled {
+        if let IssueLabels::WizardField = labels {
             error.push_str(&project_wizard::field_label(issue.field));
             error.push_str(": ");
         }
@@ -667,7 +675,12 @@ impl App {
             ) => {
                 if op == PendingOp::Delete {
                     if let Some(dialog) = self.projects.delete.as_mut() {
-                        dialog.error = Some(operation_error(&code, &message, &issues, false));
+                        dialog.error = Some(operation_error(
+                            &code,
+                            &message,
+                            &issues,
+                            IssueLabels::Plain,
+                        ));
                         return None;
                     }
                 } else if let Some(editor) = self.projects.editor.as_mut() {
@@ -691,7 +704,7 @@ impl App {
                     editor.refused(refused, None);
                     return None;
                 }
-                let error = operation_error(&code, &message, &issues, false);
+                let error = operation_error(&code, &message, &issues, IssueLabels::Plain);
                 self.status_bar.text = error.clone();
                 self.projects.error = Some(error);
                 None
@@ -804,7 +817,7 @@ impl App {
                 message,
                 issues,
             }) => {
-                let error = operation_error(&code, &message, &issues, true);
+                let error = operation_error(&code, &message, &issues, IssueLabels::WizardField);
                 if let Some(wizard) = self.projects.wizard.as_mut() {
                     wizard.error = Some(error);
                 } else {
