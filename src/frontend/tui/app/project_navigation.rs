@@ -27,14 +27,15 @@ fn operation_error(
     issues: &[ProjectIssueWire],
     labels: IssueLabels,
 ) -> String {
-    let mut error = format!("{message} ({code})");
+    use crate::frontend::tui::project_remediation::with_remediation;
+    let mut error = format!("{} ({code})", with_remediation(message, code));
     for issue in issues {
         error.push('\n');
         if let IssueLabels::WizardField = labels {
             error.push_str(&project_wizard::field_label(issue.field));
             error.push_str(": ");
         }
-        error.push_str(&issue.message);
+        error.push_str(&with_remediation(&issue.message, &issue.code));
     }
     error
 }
@@ -675,12 +676,15 @@ impl App {
             ) => {
                 if op == PendingOp::Delete {
                     if let Some(dialog) = self.projects.delete.as_mut() {
-                        dialog.error = Some(operation_error(
-                            &code,
-                            &message,
-                            &issues,
-                            IssueLabels::Plain,
-                        ));
+                        let mut error =
+                            operation_error(&code, &message, &issues, IssueLabels::Plain);
+                        if let Some(step) =
+                            crate::frontend::tui::project_remediation::delete_remediation(&code)
+                        {
+                            error.push('\n');
+                            error.push_str(step);
+                        }
+                        dialog.error = Some(error);
                         return None;
                     }
                 } else if let Some(editor) = self.projects.editor.as_mut() {

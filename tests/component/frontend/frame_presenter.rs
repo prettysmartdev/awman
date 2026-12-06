@@ -1,8 +1,6 @@
 //! Pure presentation tables and buffer contracts through the production API.
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use awman::command::instance::feeds::AcpFeed;
 use awman::data::config::agents::LaunchMode;
 use awman::data::config::runtime::RuntimeKind;
 use awman::data::launch_metadata::{LaunchFacts, LaunchId, LaunchMetadata, LaunchSubject};
@@ -11,7 +9,7 @@ use awman::data::session::{Session, SessionOpenOptions};
 use awman::frontend::tui::frame_presenter::{
     FrameHints, FrameIndicators, FrameLayout, FrameStatus, LiveFrame,
 };
-use awman::frontend::tui::{acp_view, container_view, tabs};
+use awman::frontend::tui::{container_view, tabs};
 use ratatui::backend::TestBackend;
 use ratatui::buffer::Buffer;
 use ratatui::prelude::*;
@@ -317,9 +315,9 @@ fn maximized_geometry_stays_inside_even_a_tiny_parent() {
 }
 
 #[tokio::test]
-async fn stdio_and_acp_renderers_agree_on_reported_status_and_fallback() {
+async fn stdio_and_acp_launches_share_reported_status_and_fallback() {
     let s = support::sandbox(
-        "frontend::frame_presenter::stdio_and_acp_renderers_agree_on_reported_status_and_fallback",
+        "frontend::frame_presenter::stdio_and_acp_launches_share_reported_status_and_fallback",
     );
     let session = Session::open_at_directory_root(
         s.work(),
@@ -349,15 +347,7 @@ async fn stdio_and_acp_renderers_agree_on_reported_status_and_fallback() {
                 launch_facts = launch_facts.via(LaunchMode::Acp);
             }
             let launch = LaunchMetadata::new(LaunchId::new(), launch_facts);
-            let mut slot = if acp {
-                tabs::ContainerSlot::new_acp(
-                    "verify".into(),
-                    launch,
-                    Arc::new(Mutex::new(AcpFeed::default())),
-                )
-            } else {
-                tabs::ContainerSlot::new("verify".into(), launch, 100)
-            };
+            let mut slot = tabs::ContainerSlot::new("verify".into(), launch, 100);
             slot.program_status = state.map(report);
             slot.stuck = true;
             slot.yolo_mode = true;
@@ -365,23 +355,13 @@ async fn stdio_and_acp_renderers_agree_on_reported_status_and_fallback() {
             let mut terminal = Terminal::new(TestBackend::new(120, 32)).unwrap();
             terminal
                 .draw(|frame| {
-                    if acp {
-                        acp_view::render_acp_maximized(&mut tab, frame.area(), 0, frame);
-                        acp_view::render_acp_bars(&tab, Rect::new(0, 29, 120, 3), frame, false);
-                    } else {
-                        container_view::render_container_maximized(
-                            &mut tab,
-                            frame.area(),
-                            0,
-                            frame,
-                        );
-                        container_view::render_container_bars(
-                            &tab,
-                            Rect::new(0, 29, 120, 3),
-                            frame,
-                            false,
-                        );
-                    }
+                    container_view::render_container_maximized(&mut tab, frame.area(), 0, frame);
+                    container_view::render_container_bars(
+                        &tab,
+                        Rect::new(0, 29, 120, 3),
+                        frame,
+                        false,
+                    );
                 })
                 .unwrap();
             let buffer = terminal.backend().buffer();
@@ -410,8 +390,8 @@ async fn stdio_and_acp_renderers_agree_on_reported_status_and_fallback() {
     let mut terminal = Terminal::new(TestBackend::new(120, 32)).unwrap();
     terminal
         .draw(|frame| {
-            acp_view::render_acp_maximized(&mut tab, frame.area(), 0, frame);
-            acp_view::render_acp_bars(&tab, Rect::new(0, 29, 120, 3), frame, false);
+            container_view::render_container_maximized(&mut tab, frame.area(), 0, frame);
+            container_view::render_container_bars(&tab, Rect::new(0, 29, 120, 3), frame, false);
         })
         .unwrap();
     let buffer = terminal.backend().buffer();
@@ -421,7 +401,7 @@ async fn stdio_and_acp_renderers_agree_on_reported_status_and_fallback() {
     assert_eq!(buffer[(0, 29)].fg, Color::Blue);
     tab.container_slots[0].set_program_status(None);
     terminal
-        .draw(|frame| acp_view::render_acp_bars(&tab, frame.area(), frame, false))
+        .draw(|frame| container_view::render_container_bars(&tab, frame.area(), frame, false))
         .unwrap();
     assert_eq!(terminal.backend().buffer()[(0, 0)].fg, Color::Green);
     drop(tab);

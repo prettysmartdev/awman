@@ -149,6 +149,19 @@ pub(crate) fn format_outcome(outcome: &CommandOutcome, json: bool) -> Option<Str
     per_command::render::render(outcome, json)
 }
 
+/// The CLI's next step for a project error code. Layer 0/2 project messages
+/// are interface-neutral; the steps that name CLI commands or other
+/// frontends live here, keyed by the error's stable code.
+fn project_remediation(code: &str) -> Option<&'static str> {
+    match code {
+        "project_not_found" => Some("run `awman project list` to see the available projects"),
+        "project_in_use" => {
+            Some("to delete the project, also close its tabs in the TUI or web app, then retry")
+        }
+        _ => None,
+    }
+}
+
 /// Format a [`CommandError`] to the user-visible stderr string.
 ///
 /// Each variant gets a friendly message + an optional "next step" hint
@@ -156,7 +169,11 @@ pub(crate) fn format_outcome(outcome: &CommandOutcome, json: bool) -> Option<Str
 /// is consistent across error types.
 pub(crate) fn format_error(err: &CommandError) -> String {
     let body = match err {
-        CommandError::ProjectNotFound { .. } | CommandError::ProjectUnavailable { .. } | CommandError::ProjectNeedsApproval { .. } | CommandError::ProjectRevisionConflict { .. } | CommandError::ProjectBindingUnauthorized { .. } | CommandError::ProjectBindingUnavailable { .. } | CommandError::ProjectSetupMissing { .. } | CommandError::ProjectSetupNotProjectOwned | CommandError::ProjectRuntimeUnsupported { .. } | CommandError::ProjectPromptUndeliverable { .. } | CommandError::ProjectAgentDirsUnsupported { .. } | CommandError::ProjectPlanMissing | CommandError::ProjectContextScope | CommandError::ProjectObserverForbidden | CommandError::ProjectRemoteMissing { .. } | CommandError::ProjectLeaseUnsupported | CommandError::ProjectInUse { .. } | CommandError::ProjectWorktreePlainDirectory { .. } | CommandError::Project(_) => err.to_string(),
+        CommandError::ProjectNotFound { .. } | CommandError::ProjectUnavailable { .. } | CommandError::ProjectNeedsApproval { .. } | CommandError::ProjectRevisionConflict { .. } | CommandError::ProjectBindingUnauthorized { .. } | CommandError::ProjectBindingUnavailable { .. } | CommandError::ProjectSetupMissing { .. } | CommandError::ProjectSetupNotProjectOwned | CommandError::ProjectRuntimeUnsupported { .. } | CommandError::ProjectPromptUndeliverable { .. } | CommandError::ProjectAgentDirsUnsupported { .. } | CommandError::ProjectPlanMissing | CommandError::ProjectContextScope | CommandError::ProjectObserverForbidden | CommandError::ProjectRemoteMissing { .. } | CommandError::ProjectLeaseUnsupported | CommandError::ProjectInUse { .. } | CommandError::ProjectWorktreePlainDirectory { .. } => err.to_string(),
+        CommandError::Project(data) => match project_remediation(data.code) {
+            Some(step) => format!("{err}\n  {step}"),
+            None => err.to_string(),
+        },
         CommandError::SettingsProfileBusy(_) | CommandError::NativeSessionNotFound | CommandError::ProfileOwnerRequired => err.to_string(),
         CommandError::NativeCapabilityUnavailable(_)
         | CommandError::AutomationFailed { .. }
@@ -392,3 +409,25 @@ pub(crate) fn error_exit_code(err: &CommandError) -> u8 {
 
 #[cfg(test)]
 mod wait_failure_tests;
+
+#[cfg(test)]
+mod project_error_tests {
+    use super::*;
+    use crate::command::error::ProjectOpErrorData;
+
+    #[test]
+    fn a_neutral_project_error_gains_the_cli_step_for_its_code() {
+        let error = |code| {
+            CommandError::Project(ProjectOpErrorData {
+                code,
+                message: "project not found: web".into(),
+            })
+        };
+        let text = format_error(&error("project_not_found"));
+        assert!(text.contains("\n  run `awman project list`"), "{text}");
+        assert_eq!(
+            format_error(&error("project_io")),
+            "awman: project not found: web"
+        );
+    }
+}

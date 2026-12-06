@@ -53,11 +53,7 @@ pub fn data_home(env: &EnvSnapshot) -> Result<TrustedBase, DataError> {
 }
 
 fn user_home(env: &EnvSnapshot) -> Result<PathBuf, DataError> {
-    let home = env
-        .home_dir()
-        .map(PathBuf::from)
-        .or_else(dirs::home_dir)
-        .ok_or(DataError::HomeNotFound)?;
+    let home = env.user_home().ok_or(DataError::HomeNotFound)?;
     Ok(home.join(HOME_SUBDIR))
 }
 

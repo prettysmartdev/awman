@@ -602,6 +602,12 @@ impl EnvSnapshot {
             .map(|home| TrustedBase::resolve(Path::new(home)))
     }
 
+    /// The user's home directory: the captured `HOME` when set, otherwise the
+    /// platform's own answer (`dirs::home_dir`), or `None` when neither knows.
+    pub fn user_home(&self) -> Option<PathBuf> {
+        self.home_dir().map(PathBuf::from).or_else(dirs::home_dir)
+    }
+
     /// Whether `AWMAN_TEST_ISOLATION` is set to `1`, `true`, `yes` or `on`
     /// (case- and whitespace-insensitive). Any other value, or none, is off.
     pub fn test_isolation(&self) -> bool {
@@ -680,7 +686,7 @@ impl EnvSnapshot {
 impl ConfigOverrides {
     /// Parse `--set key=value` arguments (the `key=value` text of each, in
     /// command-line order). Each key is resolved against the key table and its
-    /// value parsed by the key's type, exactly like `awman config set`: lists
+    /// value parsed by the key's type, exactly like `config set`: lists
     /// are comma-separated, maps are `k=v,k2=v2`, `null` resets the key to its
     /// default. When a key is given twice the last one wins (the pairs are
     /// applied in order).
@@ -729,7 +735,7 @@ impl ConfigOverrides {
                 continue;
             }
             let Some(resolved) = fields::resolve_env(&var, &known_names) else {
-                tracing::warn!("ignoring {var}: it names no config key (see `awman config show`)");
+                tracing::warn!("ignoring {var}: it names no config key (see `config show`)");
                 continue;
             };
             let value = fields::parse_input(resolved.key, &raw).map_err(|e| match e {

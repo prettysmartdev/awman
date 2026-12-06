@@ -1215,16 +1215,8 @@ pub const MOVED_KEYS: &[(&str, &str, Option<&str>)] = &[
     ("terminal_scrollback_lines", "tui.scrollbackLines", None),
     ("workers", "daemon.maxConcurrentJobs", None),
     ("api", "daemon.features.worker.push", None),
-    (
-        "api.key",
-        "(removed) use `awman daemon api keys.create`",
-        None,
-    ),
-    (
-        "api.apiKey",
-        "(removed) use `awman daemon api keys.create`",
-        None,
-    ),
+    ("api.key", "(removed) use `daemon api keys.create`", None),
+    ("api.apiKey", "(removed) use `daemon api keys.create`", None),
     (
         "api.workDirs",
         "daemon.features.worker.push.workDirs.allow",

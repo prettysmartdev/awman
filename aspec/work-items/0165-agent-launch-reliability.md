@@ -357,8 +357,6 @@ Kept deliberately:
   the forwarding test for `CommandOwnedRuntime`, its one production wrapper.
   Removing the defaults would add ~2,000 lines of explicit bodies to test
   doubles without changing production behavior.
-- The unwired TUI ACP window (`AcpFeed`, `acp_view`) is the presentation half
-  of the documented, not-yet-available dedicated ACP view.
 
 Gate evidence: `AWMAN_TEST_TMPROOT=/tmp/awt cargo xtask test run --gate local`
 on macOS arm64 (2026-12-05): all selected suites passed. The local gate needs

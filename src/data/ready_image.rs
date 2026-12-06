@@ -1,4 +1,4 @@
-//! Per-image results of `awman ready` for runtimes that import images
+//! Per-image results of `ready` for runtimes that import images
 //! (builtin), with the build and import stages recorded separately.
 //!
 //! With the source-matched local builder enabled, one image can be built into
@@ -40,7 +40,7 @@ pub struct ReadyImageResult {
     pub warnings: Vec<ReadyImageWarning>,
     /// A non-default agent's image, prepared by `ready --build`. Its
     /// failure is reported, but (as for every non-default image) does not
-    /// make `awman ready` fail.
+    /// make `ready` fail.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub optional: bool,
 }
@@ -89,13 +89,13 @@ pub struct ReadyBaseImageResult {
     pub tag: String,
     pub build: StepStatus,
     /// Built only for non-default agents. Like an optional agent image, its
-    /// failure is reported but does not make `awman ready` fail; a required
+    /// failure is reported but does not make `ready` fail; a required
     /// agent that needs the same base fails through its own result.
     #[serde(default)]
     pub optional: bool,
 }
 
-/// A non-default agent image that is not installed, and what `awman ready
+/// A non-default agent image that is not installed, and what `ready
 /// --build` would do about it. Recorded per image, so the hint names the
 /// right step for each image rather than one verb for the whole summary.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -104,7 +104,7 @@ pub struct MissingAgentImage {
     pub plan: ReadyImagePlan,
 }
 
-/// What `awman ready --build` would do for one missing agent image, decided
+/// What `ready --build` would do for one missing agent image, decided
 /// from the runtime and, on importing runtimes, the image's configured source
 /// and builder selection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -188,25 +188,25 @@ impl std::fmt::Display for ReadyImageWarning {
             ),
             Self::BuiltImageNotExposed { tag, reference } => write!(
                 f,
-                "{tag}: {reference} no longer exposes the image an earlier `awman ready` built; \
+                "{tag}: {reference} no longer exposes the image an earlier `ready` built; \
                  refreshing the source import"
             ),
             Self::StaleBuildReceipt { tag, reference } => write!(
                 f,
-                "{tag}: {reference} no longer holds the image an earlier `awman ready` built for \
-                 it; importing the image it holds now (run `awman ready --build` to rebuild)"
+                "{tag}: {reference} no longer holds the image an earlier `ready` built for \
+                 it; importing the image it holds now (run `ready --build` to rebuild)"
             ),
             Self::ReceiptNotCleared { tag, detail } => {
                 write!(f, "{tag}: could not clear its build receipt: {detail}")
             }
             Self::BuildOkImportFailed { tag } => write!(
                 f,
-                "{tag}: the build succeeded but the import failed; run `awman ready` again to \
+                "{tag}: the build succeeded but the import failed; run `ready` again to \
                  retry the import"
             ),
             Self::RebuildInSourceStore { tag } => write!(
                 f,
-                "{tag}: run `awman ready --build` to rebuild it in its source store"
+                "{tag}: run `ready --build` to rebuild it in its source store"
             ),
             Self::AuditRebuildUnavailable {
                 source_configured: true,
@@ -214,14 +214,14 @@ impl std::fmt::Display for ReadyImageWarning {
                 f,
                 "Dockerfile changed: rebuild the image in its source store (or enable \
                  `builtin.builder.enabled` with a `docker-local` or `apple-local` source), then \
-                 run `awman ready --build` to re-import it"
+                 run `ready --build` to re-import it"
             ),
             Self::AuditRebuildUnavailable {
                 source_configured: false,
             } => write!(
                 f,
                 "Dockerfile changed: rebuild the image externally and configure \
-                 `builtin.imageSource`, then run `awman ready --build` to import it"
+                 `builtin.imageSource`, then run `ready --build` to import it"
             ),
         }
     }

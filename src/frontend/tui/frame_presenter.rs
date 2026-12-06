@@ -1,4 +1,4 @@
-//! Presentation of a live launch, shared by PTY and ACP window bodies.
+//! Presentation of a live launch frame, for stdio and ACP launches alike.
 //!
 //! Launch facts and effective status arrive from their owners. This module only
 //! formats them; it neither resolves identities nor interprets terminal output.

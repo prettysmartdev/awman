@@ -15,7 +15,8 @@ impl DaemonCommandFrontend for InstanceCommandFrontend {
         _set: crate::data::config::overrides::ConfigOverrides,
     ) -> Result<(), CommandError> {
         Err(CommandError::Other(
-            "the TUI cannot host the daemon; run `daemon start --background`".into(),
+            "an interactive instance cannot host the daemon; run `daemon start --background`"
+                .into(),
         ))
     }
 }

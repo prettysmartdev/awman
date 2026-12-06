@@ -70,7 +70,9 @@ pub struct NewProject {
 }
 #[derive(Debug, Clone, thiserror::Error)]
 pub enum ProjectStoreError {
-    #[error("project not found: {0}; refresh the project list and select an existing project")]
+    #[error(
+        "project not found: {0}; it may have been renamed or deleted; choose an existing project"
+    )]
     NotFound(String),
     #[error(
         "project name already exists: {0}; choose a different name or open the existing project"
@@ -78,7 +80,7 @@ pub enum ProjectStoreError {
     NameConflict(String),
     #[error("project directory already exists: {0}; inspect that folder before retrying, or choose a different project name")]
     DirConflict(String),
-    #[error("duplicate project UUID: {0}; restore the intended project folder and move its duplicate outside the projects directory, then refresh the list")]
+    #[error("duplicate project UUID: {0}; restore the intended project folder and move its duplicate outside the projects directory, then retry")]
     DuplicateId(ProjectId),
     #[error(transparent)]
     Validation(#[from] ProjectValidationError),
@@ -97,7 +99,7 @@ pub enum ProjectStoreError {
     Io { path: PathBuf, reason: String },
     #[error("project needs explicit authorization: {0}; ask the local owner to review the repository bindings and setup source, then approve the project")]
     NeedsApproval(String),
-    #[error("project is in use: {0}; finish its active runs, then check again; deletion also requires closing its idle tabs")]
+    #[error("project is in use: {0}; finish its active runs, then check again; deletion also requires that none of its sessions are still open")]
     InUse(String),
 }
 impl ProjectStoreError {

@@ -76,7 +76,7 @@ impl LeaseReconciler {
                 "awman could not check who owns this project use. Check that your account can read and write the project-leases and project-instance-state directories under awman's data directory, then retry; do not delete the lease records.".into()
             }
             ReconcileBlocked::RuntimeLive => {
-                "Stop and remove the matching project container or VM, then retry. Finish or cancel its active run first; for stopped resources, run `awman clean --dry-run`, review the list, then use `awman clean` to confirm cleanup.".into()
+                "Stop and remove the matching project container or VM, then retry. Finish or cancel its active run first; for stopped resources, run `clean --dry-run`, review the list, then run `clean` to confirm cleanup.".into()
             }
             ReconcileBlocked::RuntimeUnqueryable => {
                 "awman could not verify that this project's previous container or VM is gone. Restore access to the runtime that launched it (the same Docker daemon or builtin state directory), then check again."

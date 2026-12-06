@@ -165,6 +165,7 @@ fn render_init(_o: &InitOutcome) -> Option<String> {
 /// The init steps stream during the run; the refresh agent's result is stated
 /// apart from them, so a failure never reads as successful preparation.
 fn render_project_setup(o: &ProjectSetupOutcome) -> String {
+    let project = shell_words::quote(&o.project_name);
     let images_failed = crate::command::dispatch::outcomes::project_setup_images_failed(o);
     match &o.audit {
         AuditOutcome::NotOffered | AuditOutcome::Declined if images_failed => {
@@ -180,14 +181,14 @@ fn render_project_setup(o: &ProjectSetupOutcome) -> String {
                 .into()
         }
         AuditOutcome::LaunchFailed(reason) => {
-            format!("The Dockerfile refresh agent could not be launched: {reason}. The project is kept. Resolve the launch error, then run `awman ready --project <name> --refresh` to retry.")
+            format!("The Dockerfile refresh agent could not be launched: {reason}. The project is kept. Resolve the launch error, then run `awman ready --project {project} --refresh` to retry.")
         }
         AuditOutcome::AuditFailed(reason) => {
-            format!("The Dockerfile refresh agent failed: {reason}. The project and its files are kept. Review the agent output and any file changes, fix the reported issue, then run `awman ready --project <name> --refresh` to retry.")
+            format!("The Dockerfile refresh agent failed: {reason}. The project and its files are kept. Review the agent output and any file changes, fix the reported issue, then run `awman ready --project {project} --refresh` to retry.")
         }
         AuditOutcome::RebuildFailed(reason) => format!(
             "The Dockerfile refresh agent completed, but rebuilding the project images failed: \
-             {reason}. The project and edited Dockerfiles are kept. Fix the reported build error, then run `awman ready --project <name>` to rebuild."
+             {reason}. The project and edited Dockerfiles are kept. Fix the reported build error, then run `awman ready --project {project}` to rebuild."
         ),
     }
 }
@@ -398,6 +399,31 @@ fn render_edit(o: &EditOutcome, json: bool) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn project_setup_failure_names_the_real_project_in_its_retry_command() {
+        let outcome = |name: &str, audit| ProjectSetupOutcome {
+            project_name: name.into(),
+            summary: Default::default(),
+            audit,
+        };
+        let text = render_project_setup(&outcome(
+            "web",
+            AuditOutcome::LaunchFailed("no image".into()),
+        ));
+        assert!(
+            text.contains("run `awman ready --project web --refresh` to retry"),
+            "{text}"
+        );
+        let text = render_project_setup(&outcome(
+            "My App",
+            AuditOutcome::RebuildFailed("build failed".into()),
+        ));
+        assert!(
+            text.contains("run `awman ready --project 'My App'` to rebuild"),
+            "{text}"
+        );
+    }
 
     #[test]
     fn remote_new_spec_url_is_not_rendered_a_second_time() {
