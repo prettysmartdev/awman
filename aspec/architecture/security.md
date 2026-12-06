@@ -652,14 +652,19 @@ proof, at startup and before a project mutation or deletion:
   delivery mode is refused or reported, never silently dropped.
 - Primary-repository setup reads `<primary>/.claude/skills`. Selected setup skills are delivered
   automatically; global skills only through `skill(*)` or explicit names. A selected skill replaces
-  the whole same-named global skill including its helpers, a global plain skill wins over a whole
-  same-named library, and library children keep their `library/skill` name. The verified bytes are
-  staged into one private read-only directory mounted at the agent's native skills path. The
+  the whole same-named global skill including its helpers, and a global plain skill wins over a whole
+  same-named library. Every skill, library skills included, is delivered at the agent's native
+  depth under its own name (`<native>/<skill>/SKILL.md`, the only depth agents discover); two
+  different global skills that would share a name are refused, never shadowed. The verified bytes
+  are staged into one private read-only directory mounted at the agent's native skills path. The
   launch that mounts it owns that directory and it is removed when the launch releases it; the
-  overlay engine keeps no copy. A Default named skill is mounted from the canonical path its
-  confinement check approved. Default
-  sessions are unchanged: each requested global skill or library is mounted from its own
-  directory, and `skill(*)` mounts the global skills directory.
+  overlay engine keeps no copy. Default sessions mount each delivered skill read-only at
+  `<native>/<skill>` from the canonical path its confinement check approved: the global skills
+  directory for a hand-authored skill, the library's own directory for a library skill (a link out
+  of it refuses the launch). `skill(*)` mounts each hand-authored skill, never the managed
+  `.library` tree. An agent with no native skills directory refuses a launch that would deliver
+  skills. Mounts are emitted parent-first, so a skill inside the agent's settings copy is never
+  hidden by it.
 - Host settings delivery uses one bounded, private, no-follow copy path for every
   container-class runtime and frontend, including setup/audit launches. Each built-in
   definition positively selects its configuration, policy, customizations and permitted

@@ -179,7 +179,7 @@ See [The optional host check](#the-optional-host-check-ping).
 | Key | Meaning |
 |-----|---------|
 | `host_dir` | Directory relative to your host `$HOME` (for example `".config/pi"`), copied into a private read-write directory at the same relative path inside the container |
-| `skills_dir` | Directory relative to the container home where `skill()` overlays are mounted. If omitted, skill overlays are skipped for this agent |
+| `skills_dir` | Directory relative to the container home where `skill()` overlays are mounted, one directory per skill (`<skills_dir>/<skill>/SKILL.md`). If omitted, a launch with a `skill()` overlay is refused (`skill_delivery_unsupported`) |
 
 `host_dir` is checked against a deny-list of sensitive directories — see [Security](#security-and-approval).
 

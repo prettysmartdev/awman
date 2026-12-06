@@ -1155,8 +1155,13 @@ pub(super) fn build_run_argv(
         });
     }
 
-    // Overlays / volume mounts.
-    for overlay in &options.overlays {
+    // Overlays / volume mounts, parents before children: a skill mounted
+    // inside the agent's settings directory must not be hidden by that
+    // directory's later mount. Docker sorts by destination itself; the Apple
+    // runtime mounts in argv order.
+    let mut overlays: Vec<_> = options.overlays.iter().collect();
+    overlays.sort_by(|a, b| a.container_path.cmp(&b.container_path));
+    for overlay in overlays {
         args.push("-v".into());
         let suffix = match overlay.permission {
             crate::engine::container::options::OverlayPermission::ReadOnly => ":ro",
@@ -1512,6 +1517,48 @@ mod command_secrets_tests {
                 "test-secret-caller-provider".into()
             )]
         );
+    }
+}
+
+#[cfg(test)]
+mod mount_order_tests {
+    use super::*;
+    use crate::engine::container::options::{OverlayPermission, OverlaySpec};
+
+    /// A skill nested in the agent's settings directory is mounted after it
+    /// (the Apple runtime applies mounts in argv order), whatever the host
+    /// paths sort as: a skill under `/Users` precedes a settings copy under
+    /// `/private/var` by host path.
+    #[test]
+    fn nested_mounts_follow_their_parent_whatever_the_host_order() {
+        let mount = |host: &str, guest: &str, permission| OverlaySpec {
+            host_path: host.into(),
+            container_path: guest.into(),
+            permission,
+        };
+        let options = ResolvedContainerOptions {
+            overlays: vec![
+                mount(
+                    "/Users/me/.awman/skills/.library/kpsh/skills/alpha",
+                    "/root/.claude/skills/alpha",
+                    OverlayPermission::ReadOnly,
+                ),
+                mount(
+                    "/private/var/tmp/awman-agent-settings",
+                    "/root/.claude",
+                    OverlayPermission::ReadWrite,
+                ),
+            ],
+            ..Default::default()
+        };
+        let argv = build_run_argv(
+            &ContainerName::new("test"),
+            &ImageRef("test-image".into()),
+            &options,
+        )
+        .unwrap();
+        let position = |needle: &str| argv.iter().position(|a| a.ends_with(needle)).unwrap();
+        assert!(position(":/root/.claude") < position(":/root/.claude/skills/alpha:ro"));
     }
 }
 

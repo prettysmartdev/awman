@@ -656,8 +656,8 @@ impl OverlayEngine {
         }
 
         // 3. Skills. A named project delivers its one selected setup source
-        // (globals only on request); a Default session mounts the requested
-        // global skills.
+        // (globals only on request); a Default session mounts each requested
+        // global skill at the agent's native skills depth.
         if let Some(agent) = &request.agent {
             if session.project_membership().is_some() {
                 let pin = session.project().ok_or_else(|| {
@@ -708,6 +708,14 @@ impl OverlayEngine {
                     &request.named_skills,
                     &request.container_home,
                 )? {
+                    // Each skill nests in the agent's private settings copy:
+                    // create its mount point there and pair the two, exactly
+                    // as a named project's carrier is.
+                    nested_skills.extend(self.prepare_nested_skill_mount(
+                        &by_key,
+                        &settings_keys,
+                        &spec,
+                    )?);
                     let key = OverlayPathResolver::conflict_key(&spec.host_path);
                     insert_or_merge(&mut by_key, key, spec);
                 }

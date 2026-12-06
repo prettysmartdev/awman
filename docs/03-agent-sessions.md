@@ -1001,7 +1001,7 @@ awman only ever refreshes directories it created under `~/.awman/skills/.library
 
 In each case, remove the named directory yourself if you want to replace it.
 
-Mount a pulled library with `skill(<library>)`, or one skill from it with `skill(<library>/<skill>)` — see [Overlays](08-overlays.md).
+Mount a pulled library with `skill(<library>)`, or one skill from it with `skill(<library>/<skill>)`. Each of its skills appears in the agent under its own name (for Claude, `~/.claude/skills/<skill>/`). See [Overlays](08-overlays.md).
 
 ### Flags
 

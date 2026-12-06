@@ -1,0 +1,506 @@
+//! A pulled skill library requested with `skill(LIB)` reaches every agent:
+//! each of its skills is mounted directly in the agent's native skills
+//! directory (`<native>/<skill>/SKILL.md`, the one depth agents discover),
+//! through the production `chat`, `exec prompt` and `exec workflow` commands
+//! against a recording runtime. Nothing is launched; the library lives in
+//! the test's private data home.
+use crate::support;
+use awman::command::{
+    commands::{
+        api_server::event_bus::EventBus,
+        chat::ChatCommand,
+        exec_prompt::{ExecPromptCommand, ExecPromptCommandFlags},
+        exec_workflow::{ExecWorkflowCommand, ExecWorkflowCommandFlags},
+        Command,
+    },
+    dispatch::Engines,
+    error::CommandError,
+    launch::SessionLaunchFlags,
+};
+use awman::data::{
+    config::flags::PrerequisiteFlags,
+    fs::{
+        skill_library::{write_library_meta, SkillLibraryMeta},
+        ApiPaths, AuthPathResolver, SkillDirs,
+    },
+    session::{AgentHandle, AgentName, Session, SessionOpenOptions},
+    WorkflowStateStore,
+};
+use awman::engine::{
+    agent::{first_party::first_party, AgentEngine, AgentRunOptions},
+    agent_runtime::{
+        execution::AgentInstance, AgentRuntimeEngine, AgentStats, Capabilities, ImageAcquisition,
+        ResolvedAgentOptions,
+    },
+    auth::AuthEngine,
+    container::options::{OverlayPermission, ResolvedContainerOptions},
+    error::EngineError,
+    git::GitEngine,
+    overlay::OverlayEngine,
+};
+use awman::frontend::api::command_frontend::ApiDispatchFrontend;
+use awman_test_support::{
+    fixtures::{ConfigTree, RepoBuilder},
+    TestSandbox,
+};
+use serde_json::json;
+use std::{
+    path::Path,
+    sync::{Arc, Mutex},
+};
+
+/// Every built-in agent; each declares a native skills directory.
+const BUILTIN: &[&str] = &[
+    "claude",
+    "codex",
+    "opencode",
+    "opencode-v2",
+    "cursor",
+    "antigravity",
+    "copilot",
+    "cline",
+];
+const SKILLS: [&str; 2] = ["alpha", "beta"];
+
+struct Runtime {
+    caps: Capabilities,
+    launches: Mutex<Vec<ResolvedContainerOptions>>,
+}
+
+impl AgentRuntimeEngine for Runtime {
+    fn probe_agent_cli_version(
+        &self,
+        _: &str,
+        _: &awman::engine::agent::definition::CliMajorRequirement,
+    ) -> awman::engine::container::agent_version::CliVersionStatus {
+        awman::engine::container::agent_version::CliVersionStatus::Unknown {
+            reason: "test runtime".into(),
+        }
+    }
+    fn remove_agent_checked(&self, _: &AgentHandle, _: &str) -> Result<(), EngineError> {
+        Err(EngineError::NotImplemented(
+            "identity-checked agent removal",
+        ))
+    }
+    fn import_image_in(
+        &self,
+        request: &awman::engine::agent_runtime::ImageImportRequest,
+        _: &awman::data::config::env::EnvSnapshot,
+        sink: &mut dyn awman::data::message::UserMessageSink,
+        cancel: &awman::engine::oci::CancelToken,
+    ) -> Result<awman::engine::agent_runtime::ImportedImage, EngineError> {
+        self.import_image_cancellable(request, sink, cancel)
+    }
+    fn ready_agent(
+        &self,
+        _: &str,
+        _: awman::engine::agent_runtime::ReadyAgentOptions,
+        _: &mut dyn awman::data::message::UserMessageSink,
+    ) -> Result<(), EngineError> {
+        panic!("unexpected ready")
+    }
+    fn image_exists(&self, _: &str) -> Result<bool, EngineError> {
+        Ok(true)
+    }
+    fn inspect_image(
+        &self,
+        _: &str,
+    ) -> Result<Option<awman::engine::container::runtime::ImageMetadata>, EngineError> {
+        Err(EngineError::UnsupportedOnRuntime {
+            operation: "inspect image",
+            runtime: "recording",
+        })
+    }
+    fn image_home_dir(&self, _: &str) -> Result<Option<String>, EngineError> {
+        Ok(None)
+    }
+    fn build_image(
+        &self,
+        _: &awman::engine::container::BuildRequest,
+        _: &mut dyn FnMut(&str),
+    ) -> Result<(), EngineError> {
+        panic!("unexpected build")
+    }
+    fn runtime_name(&self) -> &'static str {
+        "recording"
+    }
+    fn display_name(&self) -> &'static str {
+        "recording"
+    }
+    fn capabilities(&self) -> &Capabilities {
+        &self.caps
+    }
+    fn is_available(&self) -> bool {
+        true
+    }
+    fn build(&self, options: ResolvedAgentOptions) -> Result<Box<dyn AgentInstance>, EngineError> {
+        if let ResolvedAgentOptions::Container(options) = options {
+            self.launches.lock().unwrap().push(*options);
+        }
+        Err(EngineError::Other("captured by test runtime".into()))
+    }
+    fn list_running(&self, _: &Session) -> Result<Vec<AgentHandle>, EngineError> {
+        Ok(vec![])
+    }
+    fn list_running_all(&self) -> Result<Vec<AgentHandle>, EngineError> {
+        Ok(vec![])
+    }
+    fn list_running_with_name_prefix(&self, _: &str) -> Result<Vec<AgentHandle>, EngineError> {
+        Ok(vec![])
+    }
+    fn stats(&self, _: &AgentHandle) -> Result<AgentStats, EngineError> {
+        unreachable!()
+    }
+    fn stop(&self, _: &AgentHandle) -> Result<(), EngineError> {
+        unreachable!()
+    }
+    fn attach(&self, _: &AgentHandle) -> Result<Box<dyn AgentInstance>, EngineError> {
+        unreachable!()
+    }
+}
+
+struct Fixture {
+    session: Session,
+    engines: Engines,
+    runtime: Arc<Runtime>,
+}
+
+impl Fixture {
+    fn take_launches(&self) -> Vec<ResolvedContainerOptions> {
+        std::mem::take(&mut *self.runtime.launches.lock().unwrap())
+    }
+}
+
+const WORKFLOW: &str =
+    "title = 'one'\n\n[[step]]\nname = 'run'\nprompt = 'look around'\noverlays = ['skill(kpsh)']\n";
+
+/// A repository and engines over a recording runtime, with the `kpsh`
+/// library pulled into the sandbox's private data home: two skills, one with
+/// a helper file, beside a README that is not a skill.
+fn fixture(s: &TestSandbox, name: &str) -> Fixture {
+    let repo = RepoBuilder::new(s, name)
+        .file("README.md", "fixture\n")
+        .file("workflow.toml", WORKFLOW)
+        .init();
+    ConfigTree::new()
+        .global(json!({"agents": {"auth":{"refresh":{"enabled":false}}}}))
+        .write(s, Some(repo.path()));
+    let session = Session::open_at_git_root(
+        repo.path().to_path_buf(),
+        repo.path().to_path_buf(),
+        SessionOpenOptions {
+            env: Some(support::env_snapshot(s)),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let library = SkillDirs::from_env(session.env(), None)
+        .unwrap()
+        .library_dir("kpsh");
+    for skill in SKILLS {
+        let dir = library.join("skills").join(skill);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("SKILL.md"),
+            format!("---\nname: {skill}\ndescription: kpsh {skill}\n---\n"),
+        )
+        .unwrap();
+    }
+    std::fs::create_dir_all(library.join("skills/beta/references")).unwrap();
+    std::fs::write(library.join("skills/beta/references/notes.md"), "notes").unwrap();
+    std::fs::write(library.join("skills/README.md"), "not a skill").unwrap();
+    std::fs::write(library.join("README.md"), "library readme").unwrap();
+    write_library_meta(
+        &library,
+        &SkillLibraryMeta {
+            source: "https://github.com/example/kpsh".into(),
+            owner: "example".into(),
+            repo: "kpsh".into(),
+            subdir: "skills".into(),
+            sparse: false,
+        },
+    )
+    .unwrap();
+    let env = session.env().clone();
+    let runtime = Arc::new(Runtime {
+        caps: Capabilities {
+            arbitrary_host_mounts: true,
+            kit_declarative: false,
+            has_image_store: true,
+            image_acquisition: ImageAcquisition::Build,
+            per_launch_vm_settings: false,
+            reports_resource_stats: false,
+        },
+        launches: Default::default(),
+    });
+    let auth = AuthPathResolver::at_home(s.home());
+    let overlay = Arc::new(OverlayEngine::with_auth_resolver(auth.clone()));
+    let engines = Engines {
+        runtime: runtime.clone(),
+        container_runtime: None,
+        sandbox_runtime: None,
+        git_engine: Arc::new(GitEngine::with_env(env.clone())),
+        overlay_engine: overlay.clone(),
+        auth_engine: Arc::new(AuthEngine::with_paths(
+            auth,
+            ApiPaths::from_env(&env).unwrap(),
+        )),
+        agent_engine: Arc::new(AgentEngine::new(overlay, runtime.clone())),
+        workflow_state_store: Arc::new(WorkflowStateStore::new(&session)),
+        credential_monitor: None,
+        global_config: Arc::new(Default::default()),
+        ephemeral_secrets: Arc::new(Default::default()),
+        lease_workflow_review: None,
+    };
+    Fixture {
+        session,
+        engines,
+        runtime,
+    }
+}
+
+/// Each library skill is mounted read-only at `<native>/<skill>` (never
+/// nested under the library's name) with its whole tree, and nothing else
+/// claims its destination.
+fn assert_library_delivered(launch: &ResolvedContainerOptions, native: &str, context: &str) {
+    let native = Path::new(native);
+    assert!(
+        !launch
+            .overlays
+            .iter()
+            .any(|m| m.container_path.ends_with(native.join("kpsh"))),
+        "{context}: library mounted as one nested skill: {:?}",
+        launch.overlays
+    );
+    for skill in SKILLS {
+        let mount = launch
+            .overlays
+            .iter()
+            .find(|m| m.container_path.ends_with(native.join(skill)))
+            .unwrap_or_else(|| panic!("{context}: no {skill} mount in {:?}", launch.overlays));
+        assert_eq!(mount.permission, OverlayPermission::ReadOnly, "{context}");
+        assert!(
+            std::fs::read_to_string(mount.host_path.join("SKILL.md"))
+                .unwrap()
+                .contains(&format!("name: {skill}")),
+            "{context}"
+        );
+        assert_eq!(
+            launch
+                .overlays
+                .iter()
+                .filter(|m| m.container_path == mount.container_path)
+                .count(),
+            1,
+            "{context}: {skill} shares its destination"
+        );
+    }
+    let beta = launch
+        .overlays
+        .iter()
+        .find(|m| m.container_path.ends_with(native.join("beta")))
+        .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(beta.host_path.join("references/notes.md")).unwrap(),
+        "notes"
+    );
+}
+
+fn session_flags(agent: &str, non_interactive: bool) -> SessionLaunchFlags {
+    SessionLaunchFlags {
+        non_interactive,
+        agent: Some(agent.into()),
+        overlay: vec!["skill(kpsh)".into()],
+        ..Default::default()
+    }
+}
+
+async fn run_prompt(f: &Fixture, agent: &str) -> Result<(), CommandError> {
+    let bus = EventBus::new(1024);
+    let frontend = ApiDispatchFrontend::new("exec prompt", &[], bus.sender());
+    let flags = ExecPromptCommandFlags {
+        prompt: Some("use the kpsh skills".into()),
+        session: session_flags(agent, true),
+        ..Default::default()
+    };
+    ExecPromptCommand::new(flags, f.engines.clone(), f.session.clone())
+        .run_with_frontend(Box::new(frontend))
+        .await
+        .map(|_| ())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn exec_prompt_delivers_every_library_skill_to_every_builtin_agent() {
+    let s = support::sandbox(
+        "command::skill_overlays::exec_prompt_delivers_every_library_skill_to_every_builtin_agent",
+    );
+    let f = fixture(&s, "skills-prompt");
+    for agent in BUILTIN {
+        let native = first_party(agent)
+            .and_then(|def| def.skills_mount)
+            .unwrap_or_else(|| panic!("{agent} has no native skills directory"));
+        let result = run_prompt(&f, agent).await;
+        let launches = f.take_launches();
+        assert_eq!(launches.len(), 1, "{agent}: {result:?}");
+        assert_library_delivered(&launches[0], &native, agent);
+    }
+    s.finish();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn chat_and_workflow_steps_deliver_the_library_like_exec_prompt() {
+    let s = support::sandbox(
+        "command::skill_overlays::chat_and_workflow_steps_deliver_the_library_like_exec_prompt",
+    );
+    let f = fixture(&s, "skills-chat");
+    // `chat` is the launch a TUI tab dispatches.
+    let bus = EventBus::new(1024);
+    let frontend = ApiDispatchFrontend::new("chat", &[], bus.sender());
+    let result = ChatCommand::new(
+        session_flags("claude", false),
+        f.engines.clone(),
+        f.session.clone(),
+    )
+    .run_with_frontend(Box::new(frontend))
+    .await;
+    let launches = f.take_launches();
+    assert_eq!(launches.len(), 1, "{:?}", result.map(|_| ()));
+    assert_library_delivered(&launches[0], ".claude/skills", "chat");
+
+    // The step's own `skill(kpsh)` overlay reaches the step's agent.
+    let bus = EventBus::new(1024);
+    let frontend = ApiDispatchFrontend::new("exec workflow", &[], bus.sender());
+    let flags = ExecWorkflowCommandFlags {
+        workflow: Some("workflow.toml".into()),
+        work_item: None,
+        non_interactive: true,
+        plan: false,
+        allow_docker: false,
+        worktree: false,
+        yolo: false,
+        yolo_authorized: false,
+        auto: true,
+        auto_explicit: false,
+        agent: Some("codex".into()),
+        model: None,
+        launch_mode: None,
+        overlay: vec![],
+        agent_flags: None,
+        max_concurrent: None,
+        dynamic: false,
+        leader: None,
+        on_dirty_merge_target: None,
+        on_merge_failure: None,
+        on_existing_worktree: None,
+        prerequisites: Box::new(PrerequisiteFlags::default()),
+        squad_task_prerequisites: None,
+    };
+    let result = ExecWorkflowCommand::new(flags, f.engines.clone(), f.session.clone())
+        .run_with_frontend(Box::new(frontend))
+        .await;
+    let launches = f.take_launches();
+    assert_eq!(launches.len(), 1, "{:?}", result.map(|_| ()));
+    assert_library_delivered(&launches[0], ".codex/skills", "exec workflow");
+    s.finish();
+}
+
+fn write_custom(session: &Session, name: &str, skills_dir: Option<&str>) {
+    let definitions = awman::data::fs::agent_dirs::AgentDirs::from_env(session.env(), None)
+        .unwrap()
+        .global_dir();
+    std::fs::create_dir_all(&definitions).unwrap();
+    let settings = skills_dir
+        .map(|dir| format!("[settings]\nskills_dir = '{dir}'\n"))
+        .unwrap_or_default();
+    std::fs::write(
+        definitions.join(format!("{name}.toml")),
+        format!(
+            "schema = 1\ndisplay_name = 'Custom'\n[run]\ncommand = ['custom-agent']\n{settings}\
+             [system_prompt]\ndelivery = 'none'\n[image]\nneeds_node = false\ninstall = ['true']\n"
+        ),
+    )
+    .unwrap();
+}
+
+#[test]
+fn a_custom_agent_receives_library_skills_in_its_skills_dir_and_one_without_is_refused() {
+    let s = support::sandbox(
+        "command::skill_overlays::a_custom_agent_receives_library_skills_in_its_skills_dir_and_one_without_is_refused",
+    );
+    let f = fixture(&s, "skills-custom");
+    write_custom(&f.session, "custom", Some(".custom/skills"));
+    write_custom(&f.session, "plain", None);
+    let run = AgentRunOptions {
+        named_skills: vec!["kpsh".into()],
+        ..Default::default()
+    };
+    let options = f
+        .engines
+        .agent_engine
+        .build_options(&f.session, &AgentName::new("custom").unwrap(), &run)
+        .unwrap();
+    let launch = ResolvedContainerOptions::resolve_in(options, f.session.env()).unwrap();
+    assert_library_delivered(&launch, ".custom/skills", "custom");
+
+    // No native skills directory: refused by name, never silently dropped.
+    let error = f
+        .engines
+        .agent_engine
+        .build_options(&f.session, &AgentName::new("plain").unwrap(), &run)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("skill_delivery_unsupported") && error.contains("plain"),
+        "{error}"
+    );
+    s.finish();
+}
+
+#[cfg(unix)]
+#[test]
+fn a_library_skill_linking_out_of_the_library_is_refused_and_one_skill_can_be_chosen() {
+    let s = support::sandbox(
+        "command::skill_overlays::a_library_skill_linking_out_of_the_library_is_refused_and_one_skill_can_be_chosen",
+    );
+    let f = fixture(&s, "skills-links");
+    let agent = AgentName::new("claude").unwrap();
+    let build = |names: &[&str]| {
+        f.engines.agent_engine.build_options(
+            &f.session,
+            &agent,
+            &AgentRunOptions {
+                named_skills: names.iter().map(|n| n.to_string()).collect(),
+                ..Default::default()
+            },
+        )
+    };
+    // `skill(kpsh/beta)` delivers only beta, at the native depth.
+    let launch =
+        ResolvedContainerOptions::resolve_in(build(&["kpsh/beta"]).unwrap(), f.session.env())
+            .unwrap();
+    let skills: Vec<_> = launch
+        .overlays
+        .iter()
+        .filter(|m| {
+            m.container_path
+                .parent()
+                .is_some_and(|p| p.ends_with(".claude/skills"))
+        })
+        .map(|m| m.container_path.file_name().unwrap().to_owned())
+        .collect();
+    assert_eq!(skills, ["beta"]);
+
+    let library = SkillDirs::from_env(f.session.env(), None)
+        .unwrap()
+        .library_dir("kpsh");
+    let outside = s.work().join("outside-skill");
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(outside.join("SKILL.md"), "outside").unwrap();
+    std::os::unix::fs::symlink(&outside, library.join("skills/escape")).unwrap();
+    let error = build(&["kpsh"]).unwrap_err().to_string();
+    assert!(
+        error.contains("kpsh/escape") && error.contains("outside"),
+        "{error}"
+    );
+    s.finish();
+}

@@ -655,8 +655,8 @@ async fn reviewed_skills_are_labelled_mounted_and_missing_or_unlisted_ones_refus
             install_skill(s, "planner");
             install_skill(s, "unlisted");
             let library = s.awman_home().join("skills/.library/team");
-            std::fs::create_dir_all(library.join("skills/planner")).unwrap();
-            std::fs::write(library.join("skills/planner/SKILL.md"), "team planner").unwrap();
+            std::fs::create_dir_all(library.join("skills/reviewer")).unwrap();
+            std::fs::write(library.join("skills/reviewer/SKILL.md"), "team reviewer").unwrap();
             awman::data::fs::skill_library::write_library_meta(&library,
                 &awman::data::fs::skill_library::SkillLibraryMeta {
                     source: "https://github.com/example/team".into(),
@@ -682,7 +682,7 @@ async fn reviewed_skills_are_labelled_mounted_and_missing_or_unlisted_ones_refus
     assert_eq!(
         status
             .labels
-            .get("awman/skill.team.planner")
+            .get("awman/skill.team.reviewer")
             .map(String::as_str),
         Some("true")
     );
@@ -690,9 +690,9 @@ async fn reviewed_skills_are_labelled_mounted_and_missing_or_unlisted_ones_refus
     // The server matches on the label it received at registration.
 
     let mut targeted = host.item("needs-planner");
-    targeted.exec.overlays = vec!["skill(planner)".into(), "skill(team/planner)".into()];
+    targeted.exec.overlays = vec!["skill(planner)".into(), "skill(team/reviewer)".into()];
     targeted.affinity = serde_json::from_value(json!({"required":[
-        {"key":"awman/skill.team.planner","op":"In","values":["true"]}]}))
+        {"key":"awman/skill.team.reviewer","op":"In","values":["true"]}]}))
     .unwrap();
     let mut elsewhere = host.item("needs-unlisted");
     elsewhere.affinity = serde_json::from_value(json!({"required":[
@@ -723,7 +723,7 @@ async fn reviewed_skills_are_labelled_mounted_and_missing_or_unlisted_ones_refus
     assert!(!mounts(&runs[0]).iter().any(|m| m.contains("unlisted")));
     assert!(mounts(&runs[0])
         .iter()
-        .any(|m| m.contains(".library/team/skills/planner")));
+        .any(|m| m.contains(".library/team/skills/reviewer")));
 
     for (id, skill, named) in [
         ("missing-skill", "skill(absent)", "absent is not installed"),
