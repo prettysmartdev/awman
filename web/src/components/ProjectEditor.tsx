@@ -1,5 +1,6 @@
 'use client';
 import { useEffect, useRef, useState } from 'react';
+import { withRemediation } from '@/lib/client/remediation';
 import type { FrontendConnection } from '@/lib/client/frontendSocket';
 import type { CandidateMetadata, CandidatePrimary, CandidateRepo, ProjectActionProjection, ProjectEditorBaseline, ProjectEditorCandidate, ProjectEditorIssue, ProjectEditorPreview, ProjectManagementAction, ProjectMountScope, ProjectSetupSource } from '@/lib/client/types';
 import { Modal, errorText } from './ui';
@@ -68,7 +69,7 @@ function MetadataForm({ connection, baseline: opening, readOnly, close }: { conn
   const fieldIssues = (field: string, at?: number) => issues.filter(i => i.field.field === field && (at === undefined || ('at' in i.field && i.field.at === at)));
   const fieldError = (field: string, at?: number) => {
     const found = fieldIssues(field, at);
-    return found.length ? <div className="project-field-error" id={`project-error-${field}${at ?? ''}`}>{found.map((issue, i) => <p key={i}>{issue.message}</p>)}</div> : null;
+    return found.length ? <div className="project-field-error" id={`project-error-${field}${at ?? ''}`}>{found.map((issue, i) => <p key={i}>{withRemediation(issue.message, issue.code)}</p>)}</div> : null;
   };
   const errorProps = (field: string, at?: number) => fieldIssues(field, at).length ? { 'aria-invalid': true as const, 'aria-describedby': `project-error-${field}${at ?? ''}` } : {};
   function change(next: Partial<CandidateMetadata>) {
@@ -142,7 +143,7 @@ function MetadataForm({ connection, baseline: opening, readOnly, close }: { conn
       <p className="hint">Changes stay in this draft until you save metadata.</p>
       <p role="status" aria-live="polite" aria-atomic="true">{status}</p>
       <div ref={summary} tabIndex={-1} className="project-error-summary" role={error || issues.length ? 'alert' : undefined} aria-label={error || issues.length ? 'Project errors' : undefined}>
-        {error && <p>{error}</p>}{issues.length > 0 && <><p>Nothing was saved. Review the reported issues.</p><ul>{issues.map((issue, i) => <li key={i}><strong>{issue.field.field === 'repo' ? `Repository ${issue.field.at + 1}` : issue.field.field.replaceAll('_', ' ')}:</strong> {issue.message}</li>)}</ul></>}
+        {error && <p>{error}</p>}{issues.length > 0 && <><p>Nothing was saved. Review the reported issues.</p><ul>{issues.map((issue, i) => <li key={i}><strong>{issue.field.field === 'repo' ? `Repository ${issue.field.at + 1}` : issue.field.field.replaceAll('_', ' ')}:</strong> {withRemediation(issue.message, issue.code)}</li>)}</ul></>}
       </div>
       {projectAction(actions, 'edit_metadata')?.hint && <p className="project-guidance">{projectAction(actions, 'edit_metadata')?.hint}</p>}
       {discard && <section className="project-discard" aria-label="Unsaved project changes"><h3>Discard unsaved changes?</h3><p>Your metadata edits have not been saved.</p><div className="actions"><button type="button" ref={dismissRef} onClick={keepEditing}>Keep editing</button><button className="secondary danger" type="button" onClick={close}>Discard changes</button></div></section>}<div className="project-editor-fields" hidden={discard}>

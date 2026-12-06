@@ -44,12 +44,7 @@ pub fn credential_refresh_monitor(
             },
             crate::engine::auth::credential::CredentialBinding::platform_default(
                 AuthPathResolver::at_home(
-                    config
-                        .env()
-                        .home_dir()
-                        .map(std::path::PathBuf::from)
-                        .or_else(dirs::home_dir)
-                        .unwrap_or_else(std::env::temp_dir),
+                    config.env().user_home().unwrap_or_else(std::env::temp_dir),
                 ),
             ),
             config.env(),
@@ -186,9 +181,7 @@ impl Engines {
         let auth_paths = AuthPathResolver::at_home(
             config
                 .env()
-                .home_dir()
-                .map(std::path::PathBuf::from)
-                .or_else(dirs::home_dir)
+                .user_home()
                 .ok_or(crate::data::error::DataError::HomeNotFound)?,
         );
         let api_paths = ApiPaths::from_env(config.env())?;

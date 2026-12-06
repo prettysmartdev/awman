@@ -120,7 +120,7 @@ impl<'a, 'o> ProjectEditor<'a, 'o> {
         let config = if owner && approved {
             crate::command::commands::config::project_config_entries(self.ops.env(), record)
                 .unwrap_or_else(|e| {
-                    tracing::warn!(error = %e, "project configuration could not be resolved; repair the reported source configuration and reopen Project settings");
+                    tracing::warn!(error = %e, "project configuration could not be resolved; repair the reported source configuration, then load the project's settings again");
                     vec![]
                 })
         } else {
@@ -244,8 +244,8 @@ impl<'a, 'o> ProjectEditor<'a, 'o> {
             eval.issues.push(issue(
                 "project_owner_only",
                 ProjectEditorField::Authority,
-                "project settings can only be changed by the local owner (CLI or TUI); \
-                 nothing was saved. Ask the owner to open Project settings on the machine that owns the project",
+                "project settings can only be changed by the local owner; nothing was saved. \
+                 Ask the owner to make this change on the machine that owns the project",
             ));
             return eval;
         }

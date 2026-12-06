@@ -259,6 +259,8 @@ pub enum AuditOutcome {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ProjectSetupOutcome {
+    /// The name of the project that was set up.
+    pub project_name: String,
     pub summary: InitSummary,
     pub audit: AuditOutcome,
 }
@@ -509,11 +511,11 @@ impl ProjectSetupCommand {
         // revision-checked settings writes refuse while one is held.
         let leases = ProjectLeaseStore::from_env(self.session.env())?;
         let endpoint = crate::command::project::agent_launch::launch_endpoint(runtime.as_ref());
-        let project_id = self
+        let project = self
             .session
             .project()
-            .ok_or(CommandError::ProjectPlanMissing)?
-            .project_id;
+            .ok_or(CommandError::ProjectPlanMissing)?;
+        let (project_id, project_name) = (project.project_id, project.name.to_string());
         let _use = leases.acquire_launch_use(
             project_id,
             ProjectUseOwner::Session(self.session.id()),
@@ -574,7 +576,11 @@ impl ProjectSetupCommand {
         }
         frontend.report_summary(&summary);
         frontend.replay_queued();
-        Ok(ProjectSetupOutcome { summary, audit })
+        Ok(ProjectSetupOutcome {
+            project_name,
+            summary,
+            audit,
+        })
     }
 }
 

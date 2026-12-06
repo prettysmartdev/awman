@@ -157,7 +157,13 @@ fn inspector(editor: &ProjectEditor, selected: DetailRow, area: Rect, frame: &mu
         lines.insert(
             0,
             Line::styled(
-                format!("! {}", issue.message),
+                format!(
+                    "! {}",
+                    crate::frontend::tui::project_remediation::with_remediation(
+                        &issue.message,
+                        &issue.code
+                    )
+                ),
                 Style::default().fg(Color::Yellow),
             ),
         );

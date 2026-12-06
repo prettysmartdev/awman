@@ -4,7 +4,7 @@
   "generated_by": "hand-maintained JSON; action-matrix.md is rendered by `node web/acceptance/render-matrix.mjs` (use --check in CI)",
   "sources": [
     "docs/02-using-the-tui.md",
-    "src/frontend/tui/{app,event_loop,key_handler,key_handler/*,keymap,mouse,mouse_handler,dialog_router,dialogs,workflow_view,container_view,acp_view,git_sidebar,command_box,queue,squad_attach}.rs",
+    "src/frontend/tui/{app,event_loop,key_handler,key_handler/*,keymap,mouse,mouse_handler,dialog_router,dialogs,workflow_view,container_view,git_sidebar,command_box,queue,squad_attach}.rs",
     "src/command/dispatch/catalogue/** and src/command/dispatch/projections/**",
     "src/data/{frontend_protocol,instance_snapshot,dialog,terminal}.rs",
     "web/src/lib/keys/keymap.ts, web/src/lib/client/catalogue.ts, web/src/components/**, web/src/screens/**, web/src/terminal/**",
@@ -4517,17 +4517,17 @@
     {
       "id": "ctr.acp_window",
       "screen": "containers",
-      "title": "ACP agent window (purple)",
+      "title": "ACP agent window",
       "tui": {
         "key": "n/a",
-        "interaction": "structured ACP view instead of a vt100 grid"
+        "interaction": "none: the TUI shows ACP update summaries in the message area"
       },
       "daemon": {
         "kind": "frontend_frame",
         "detail": "SlotAcpUpdate/SlotAcpPermission deltas; permission answered by DialogResponse paths used by the TUI"
       },
       "browser": {
-        "availability": "available",
+        "availability": "web_only",
         "control": "ACP panel",
         "shortcut": null,
         "alt_shortcut": null,
@@ -4544,7 +4544,7 @@
       "capability": "frontend_protocol",
       "feature": "engine",
       "status": "required",
-      "parity": "view_only"
+      "parity": "web_only"
     },
     {
       "id": "ctr.yolo_modal_focused",
@@ -4583,15 +4583,15 @@
       "screen": "containers",
       "title": "Scroll the ACP update list",
       "tui": {
-        "key": "mouse wheel",
-        "interaction": "scrolls the ACP window by 3 updates; text selection is off there"
+        "key": "n/a",
+        "interaction": "none: the TUI has no ACP update list"
       },
       "daemon": {
         "kind": "local",
         "detail": "none"
       },
       "browser": {
-        "availability": "available",
+        "availability": "web_only",
         "shortcut": null,
         "alt_shortcut": null,
         "reason": null,
@@ -4608,7 +4608,7 @@
       "capability": "frontend_protocol",
       "feature": "engine",
       "status": "required",
-      "parity": "view_only"
+      "parity": "web_only"
     },
     {
       "id": "term.open",

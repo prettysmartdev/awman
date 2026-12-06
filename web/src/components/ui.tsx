@@ -5,12 +5,13 @@ import { chordOf, isReservedChord } from '@/lib/keys/keymap';
 import type { DaemonClient } from '@/lib/client/daemonClient';
 import type { Observable } from '@/lib/client/observable';
 import { useSyncExternalStore } from 'react';
+import { withRemediation } from '@/lib/client/remediation';
 
 export function useObservable<T>(value: Observable<T>): T {
   return useSyncExternalStore(cb => value.subscribe(cb), () => value.get(), () => value.get());
 }
 export function errorText(error: unknown): string {
-  return error instanceof Error ? error.message : 'The action could not be completed.';
+  return error instanceof Error ? withRemediation(error.message, (error as { code?: unknown }).code) : 'The action could not be completed.';
 }
 export async function copyText(text: string): Promise<void> { await navigator.clipboard.writeText(text); }
 

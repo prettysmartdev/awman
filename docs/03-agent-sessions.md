@@ -122,11 +122,9 @@ exits, matching the headless behavior of stdio agents.
 
 ### ACP in the TUI
 
-A dedicated TUI view for ACP — an agent window with
-inline structured updates, command-box follow-ups, and dialog permission
-prompts — is **not yet available**. Launching an ACP session in the TUI renders
-update summaries in the message area and does not present interactive follow-up
-or permission dialogs; a permission request that is not pre-approved by
+Launching an ACP session in the TUI renders update summaries in the message
+area. The TUI does not offer interactive follow-ups or permission dialogs for
+ACP sessions; a permission request that is not pre-approved by
 `--yolo`/`--auto` is denied.
 
 ACP has no colour of its own. A window for an ACP session is coloured by

@@ -9,6 +9,7 @@ use crate::data::project::{
 use crate::frontend::tui::dialogs::project_editor::{
     display_value, DetailRow, ProjectDeleteConfirm, ProjectEditor, Screen, TextTarget,
 };
+use crate::frontend::tui::project_remediation::with_remediation;
 use crate::frontend::tui::text_edit::TextEdit;
 
 mod details;
@@ -202,7 +203,11 @@ fn hint(editor: &ProjectEditor, action: ProjectManagementAction) -> String {
 
 fn issues(editor: &ProjectEditor, field: &ProjectEditorField, lines: &mut Vec<String>) {
     for issue in editor.issues_for(field) {
-        lines.push(format!("    ! {} ({})", issue.message, issue.code));
+        lines.push(format!(
+            "    ! {} ({})",
+            with_remediation(&issue.message, &issue.code),
+            issue.code
+        ));
     }
 }
 
@@ -260,7 +265,11 @@ fn review_lines(editor: &ProjectEditor, lines: &mut Vec<String>) {
     if !editor.issues.is_empty() {
         lines.push(format!("{HEADING}Problems"));
         for issue in &editor.issues {
-            lines.push(format!("! {} ({})", issue.message, issue.code));
+            lines.push(format!(
+                "! {} ({})",
+                with_remediation(&issue.message, &issue.code),
+                issue.code
+            ));
         }
         lines.push(String::new());
     }
@@ -380,7 +389,11 @@ fn approval_lines(editor: &ProjectEditor, lines: &mut Vec<String>) {
         lines.push(String::new());
         lines.push(format!("{HEADING}Problems"));
         for issue in &review.issues {
-            lines.push(format!("! {} ({})", issue.message, issue.code));
+            lines.push(format!(
+                "! {} ({})",
+                with_remediation(&issue.message, &issue.code),
+                issue.code
+            ));
         }
     }
     if !editor.approve_offered() {

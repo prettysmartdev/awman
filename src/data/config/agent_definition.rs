@@ -41,15 +41,15 @@ pub struct FormerBuiltinAgent {
 pub const FORMER_BUILTIN_AGENTS: &[FormerBuiltinAgent] = &[
     FormerBuiltinAgent {
         name: "crush",
-        guidance: "'crush' is no longer built in — recreate it with: awman new agent crush --from crush",
+        guidance: "'crush' is no longer built in — recreate it with `new agent crush --from crush`",
     },
     FormerBuiltinAgent {
         name: "maki",
-        guidance: "'maki' is no longer built in — recreate it with: awman new agent maki --from maki",
+        guidance: "'maki' is no longer built in — recreate it with `new agent maki --from maki`",
     },
     FormerBuiltinAgent {
         name: "gemini",
-        guidance: "'gemini' is no longer a built-in agent, and awman has not changed your selection. Either switch to the built-in 'antigravity' agent (awman chat --agent antigravity, or set agents.default to \"antigravity\"), or define Gemini CLI as your own custom agent with: awman new agent gemini (custom agents go through the normal review and approval step). Google ended Gemini CLI access for consumer Google-login and AI-plan accounts on 2026-06-18; enterprise subscriptions and paid API keys still work, which is what a custom agent would use.",
+        guidance: "'gemini' is no longer a built-in agent, and awman has not changed your selection. Either switch to the built-in 'antigravity' agent (`chat --agent antigravity`, or set agents.default to \"antigravity\"), or define Gemini CLI as your own custom agent with `new agent gemini` (custom agents go through the normal review and approval step). Google ended Gemini CLI access for consumer Google-login and AI-plan accounts on 2026-06-18; enterprise subscriptions and paid API keys still work, which is what a custom agent would use.",
     },
 ];
 

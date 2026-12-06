@@ -355,6 +355,16 @@ impl ReadySummary {
     /// What to do next, if anything: how to recover from a failure, or how
     /// to prepare the non-default agent images that are missing.
     ///
+    /// Interface-neutral: each `ready` invocation it recommends is named in
+    /// its catalogue form (`` `ready --build` ``). A frontend that spells
+    /// commands differently uses [`Self::hint_with`].
+    pub fn hint(&self) -> Option<String> {
+        self.hint_with(|retry| format!("`{}`", retry.command_line()))
+    }
+
+    /// [`Self::hint`], with each recommended `ready` invocation spelled by
+    /// `command`.
+    ///
     /// Derived per image. A failed required image result names its own
     /// next step (configure a source, retry the import, rebuild); missing
     /// non-default images are grouped by what `ready --build` would do for
@@ -362,11 +372,12 @@ impl ReadySummary {
     /// explains (a build runtime's base or agent image row) gets the
     /// generic retry line, and only a summary without per-image data falls
     /// back to the summary-wide [`ReadyImageAction`] verb.
-    pub fn hint(&self) -> Option<String> {
+    pub fn hint_with(&self, command: impl Fn(ReadyRetry) -> String) -> Option<String> {
         if self.audit.is_failed() {
-            return Some(
-                "resolve the refresh agent error, then run \"awman ready --refresh\" again.".into(),
-            );
+            return Some(format!(
+                "resolve the refresh agent error, then run {} again.",
+                command(ReadyRetry::Refresh)
+            ));
         }
         if !self.is_ready() {
             let failed = self
@@ -375,10 +386,11 @@ impl ReadySummary {
                 .filter(|r| !r.optional)
                 .find(|r| r.has_failure());
             return Some(match failed {
-                Some(image) => Self::failed_image_hint(image),
-                None => {
-                    "complete the required image steps, then run \"awman ready\" again.".to_string()
-                }
+                Some(image) => Self::failed_image_hint(image, &command),
+                None => format!(
+                    "complete the required image steps, then run {} again.",
+                    command(ReadyRetry::Ready)
+                ),
             });
         }
         let missing = self
@@ -388,9 +400,10 @@ impl ReadySummary {
         if !missing {
             return None;
         }
+        let build = command(ReadyRetry::Build);
         if self.missing_images.is_empty() {
             return Some(format!(
-                "run \"ready --build\" to {} all available agent images.",
+                "run {build} to {} all available agent images.",
                 self.image_action.verb()
             ));
         }
@@ -410,40 +423,73 @@ impl ReadySummary {
             (ReadyImagePlan::BuildAndImport, "build and import"),
         ] {
             if let Some(names) = agents(plan) {
-                steps.push(format!("run \"ready --build\" to {verb} {names}."));
+                steps.push(format!("run {build} to {verb} {names}."));
             }
         }
         if let Some(names) = agents(ReadyImagePlan::ConfigureSource) {
             steps.push(format!(
                 "configure an image source for {names} (`runtime.builtin.imageSource` or a \
-                 `runtime.builtin.images` entry), then run \"ready --build\"."
+                 `runtime.builtin.images` entry), then run {build}."
             ));
         }
         if let Some(names) = agents(ReadyImagePlan::ConfigureBuildOutput) {
             steps.push(format!(
-                "configure a writable, distinct image source reference for {names} (`runtime.builtin.images`), then run \"ready --build\"."
+                "configure a writable, distinct image source reference for {names} (`runtime.builtin.images`), then run {build}."
             ));
         }
         Some(steps.join(" "))
     }
 
     /// The next step for one failed required image, from its stages.
-    fn failed_image_hint(image: &ReadyImageResult) -> String {
+    fn failed_image_hint(
+        image: &ReadyImageResult,
+        command: &impl Fn(ReadyRetry) -> String,
+    ) -> String {
         let agent = &image.agent;
         if image.source_kind.is_none() {
             format!(
                 "configure an image source for {agent} (`runtime.builtin.imageSource` or a \
-                 `runtime.builtin.images` entry), then run \"awman ready\" again."
+                 `runtime.builtin.images` entry), then run {} again.",
+                command(ReadyRetry::Ready)
             )
         } else if matches!(image.build, StepStatus::Failed(_)) {
-            format!("fix the {agent} image build, then run \"awman ready --build\" again.")
+            format!(
+                "fix the {agent} image build, then run {} again.",
+                command(ReadyRetry::Build)
+            )
         } else if image.build == StepStatus::Done {
             format!(
-                "the {agent} image was built but not imported; run \"awman ready\" again to \
-                 retry the import."
+                "the {agent} image was built but not imported; run {} again to \
+                 retry the import.",
+                command(ReadyRetry::Ready)
             )
         } else {
-            format!("fix the {agent} image source, then run \"awman ready\" again.")
+            format!(
+                "fix the {agent} image source, then run {} again.",
+                command(ReadyRetry::Ready)
+            )
+        }
+    }
+}
+
+/// A `ready` invocation a [`ReadySummary::hint`] recommends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReadyRetry {
+    /// `ready`
+    Ready,
+    /// `ready --build`
+    Build,
+    /// `ready --refresh`
+    Refresh,
+}
+
+impl ReadyRetry {
+    /// The invocation in catalogue form, without any program name.
+    pub fn command_line(self) -> &'static str {
+        match self {
+            Self::Ready => "ready",
+            Self::Build => "ready --build",
+            Self::Refresh => "ready --refresh",
         }
     }
 }
@@ -558,5 +604,18 @@ mod preparation_tests {
             assert!(!summary.images_ready(), "{policy:?}");
             assert_eq!(summary.outcome_line(), "awman is not ready.");
         }
+    }
+
+    #[test]
+    fn the_hint_names_commands_in_catalogue_form_unless_a_frontend_spells_them() {
+        let mut summary = images_ready_summary(PreparationPolicy::Full);
+        summary.audit = StepStatus::Failed("agent exited".into());
+        let neutral = summary.hint().unwrap();
+        assert!(neutral.contains("run `ready --refresh` again"), "{neutral}");
+        assert!(!neutral.contains("awman"), "{neutral}");
+        let spelled = summary
+            .hint_with(|retry| format!("<{}>", retry.command_line()))
+            .unwrap();
+        assert!(spelled.contains("run <ready --refresh> again"), "{spelled}");
     }
 }

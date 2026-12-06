@@ -33,7 +33,6 @@ use crate::data::frontend_protocol::{
 use crate::data::session::Session;
 use crate::data::session_manager::SessionManager;
 
-pub mod acp_view;
 pub mod app;
 pub mod command_box;
 pub mod command_frontend;
@@ -50,6 +49,7 @@ pub mod keymap;
 mod mouse;
 mod mouse_handler;
 pub mod program_status_emitter;
+mod project_remediation;
 pub mod pty;
 mod region_scroll;
 // WI 0142: window-management requests, claims and engine loss over the backend.

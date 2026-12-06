@@ -455,7 +455,7 @@ fn first_party_agents_are_read_only_and_agent_paths_must_be_definitions() {
         matches!(err, EditTargetError::BuiltinReadOnly { .. }),
         "{err}"
     );
-    assert!(err.to_string().contains("awman new agent"));
+    assert!(err.to_string().contains("`new agent <name>`"));
     write(&fx.repo.join("agents/x.toml"), AGENT_TOML);
     let err = resolve(&fx, ArtifactKind::Agent, "agents/x.toml", false).unwrap_err();
     assert!(matches!(err, EditTargetError::OutsideScope { .. }), "{err}");

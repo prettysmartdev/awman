@@ -14,21 +14,6 @@ use crate::frontend::tui::tabs::Tab;
 /// is already scrolled back). The focused slot's parser holds the overlay's
 /// content and scrollback.
 pub(super) fn handle_container_scroll(tab: &mut Tab, is_up: bool) {
-    // ACP windows scroll their rendered update list, not a vt100 scrollback.
-    // The offset is this view's own state; the shared feed only supplies
-    // the history length it is clamped to.
-    if let Some(slot) = tab.focused_slot_mut().filter(|s| s.is_acp()) {
-        let max = slot
-            .acp_state()
-            .and_then(|state| state.lock().ok().map(|s| s.history.len()))
-            .unwrap_or(0);
-        if is_up {
-            slot.acp_scroll_offset = (slot.acp_scroll_offset + 3).min(max);
-        } else {
-            slot.acp_scroll_offset = slot.acp_scroll_offset.saturating_sub(3);
-        }
-        return;
-    }
     if is_up {
         let Some(slot) = tab.focused_slot_mut() else {
             return;
