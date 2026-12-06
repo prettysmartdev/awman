@@ -35,12 +35,10 @@ pub struct ReadyEngineOptions {
     /// `--refresh`: refresh the templates and run the Dockerfile audit.
     /// `None` never audits (session setup, plain `ready`).
     pub refresh: Option<RefreshAudit>,
-    pub build: bool,
-    pub no_cache: bool,
-    pub allow_docker: bool,
-    pub non_interactive: bool,
-    /// Env-passthrough list for audit container runs.
-    pub env_passthrough: Option<Vec<String>>,
+    /// How images are prepared: `Ready` with `ready`'s `--build` and
+    /// `--no-cache`, or `SessionSetup` (API setup builds missing or stale
+    /// source images without forcing a rebuild).
+    pub image_policy: crate::engine::image_prep::BuildPolicy,
     /// `Full` keeps the host-agent ping and optional audit. `ImagesOnly`
     /// (an explicit `ready --prepare-only`) prepares images and never
     /// runs either.
@@ -58,6 +56,10 @@ pub struct RefreshAudit {
     /// A named project's audit scope: every bound repository mounted and the
     /// project setup writable. `None` audits the single repository.
     pub scope: Option<crate::engine::init::AuditScope>,
+    /// `--allow-docker`: the audit agent may reach the host Docker daemon.
+    pub allow_docker: bool,
+    /// `--headless`: the audit agent runs without a terminal.
+    pub non_interactive: bool,
 }
 
 pub struct ReadyEngine {
@@ -67,9 +69,6 @@ pub struct ReadyEngine {
     options: ReadyEngineOptions,
     phase: ReadyPhase,
     summary: ReadySummary,
-    /// Hash of `Dockerfile.dev` captured just before the audit runs, so we can
-    /// detect modifications made by the agent and trigger a rebuild.
-    pre_audit_dockerfile_hash: Option<u64>,
     /// The one handle permitted to execute an agent binary on the host
     /// (F-38). `awman ready`'s local-agent check is authorized trigger (a)
     /// in `security.md`.
@@ -79,8 +78,10 @@ pub struct ReadyEngine {
     /// two versions of a definition.
     definition: Option<crate::engine::agent::ResolvedAgent>,
     preparer: crate::engine::image_prep::AgentImagePreparer,
-    image_policy: crate::engine::image_prep::BuildPolicy,
-    cancel: crate::engine::oci::CancelToken,
+    /// The agents this run's image pass settled (prepared, failed or
+    /// untrusted). Their rows and failures are the pass's; the other-agent
+    /// check does not decide or report them again.
+    settled: Vec<String>,
 }
 
 impl ReadyEngine {
@@ -136,11 +137,6 @@ impl ReadyEngine {
         .with_definition_env(session.env().clone())
         .with_default_source_agent(session.configured_agent().as_str())
         .with_cancel(&options.cancel);
-        let image_policy = crate::engine::image_prep::BuildPolicy::Ready {
-            build: options.build,
-            no_cache: options.no_cache,
-            refresh: options.refresh.is_some(),
-        };
         let mut summary = ReadySummary::new(runtime_name);
         summary.preparation_policy = options.preparation;
         summary.image_action =
@@ -149,7 +145,6 @@ impl ReadyEngine {
                 true => ReadyImageAction::Import,
                 false => ReadyImageAction::Build,
             };
-        let cancel = preparer.cancel_token();
         // The ping must never run inside any bound checkout or the project
         // setup folder, so every pinned binding root is excluded as well.
         let mut checkout_roots = vec![
@@ -170,31 +165,15 @@ impl ReadyEngine {
             options,
             phase: ReadyPhase::Preflight,
             summary,
-            pre_audit_dockerfile_hash: None,
             host_agent: Arc::new(host_agent),
             definition: None,
             preparer,
-            image_policy,
-            cancel,
+            settled: Vec::new(),
         }
     }
 
     #[cfg(test)]
     pub(crate) fn set_host_ping(&mut self, ping: Arc<dyn ReadyHostPing>) {
         self.host_agent = ping;
-    }
-
-    /// API setup builds missing source images without forcing a rebuild.
-    pub fn for_session_setup(
-        resolved: Option<ResolvedBuiltinConfig>,
-        data_home: std::path::PathBuf,
-        session: Arc<Session>,
-        runtime: Arc<dyn AgentRuntimeEngine>,
-        agent_engine: Arc<AgentEngine>,
-        options: ReadyEngineOptions,
-    ) -> Self {
-        let mut engine = Self::new(resolved, data_home, session, runtime, agent_engine, options);
-        engine.image_policy = crate::engine::image_prep::BuildPolicy::SessionSetup;
-        engine
     }
 }

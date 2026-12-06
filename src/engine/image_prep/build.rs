@@ -164,7 +164,7 @@ impl AgentImagePreparer {
             BuilderSelection::Local(target) => target.clone(),
             BuilderSelection::Incompatible(source_kind) => {
                 let attempted =
-                    policy.force_build() || !self.runtime.image_exists(tag).unwrap_or(false);
+                    policy.forces_build() || !self.runtime.image_exists(tag).unwrap_or(false);
                 let warning = (attempted && self.warned_tags.insert(tag.to_string())).then(|| {
                     ReadyImageWarning::IncompatibleBuilder {
                         tag: tag.to_string(),
@@ -262,7 +262,7 @@ impl AgentImagePreparer {
             false
         };
         let pending = self.load_receipt(&key).await?;
-        if !policy.force_build() && inputs_current {
+        if !policy.forces_build() && inputs_current {
             let installed = if self.runtime.image_exists(tag).unwrap_or(false) {
                 self.runtime.image_identity(tag).ok().flatten()
             } else {
@@ -384,7 +384,7 @@ impl AgentImagePreparer {
             return Err(error.clone());
         }
         if !self.prepared_bases.contains_key(&base_key) {
-            let base_exists = !policy.force_build() && parent_current;
+            let base_exists = !policy.forces_build() && parent_current;
             if !base_exists {
                 let dockerfile = self.context.project_dockerfile.clone();
                 let step: SetupStep = ReadyStep::BuildBaseImageIn {

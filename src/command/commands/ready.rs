@@ -458,20 +458,17 @@ impl Command for ReadyCommand {
             },
             frontend.as_mut(),
         )?;
-        let audit_scope = if self.flags.refresh && session.project_membership().is_some() {
-            Some(crate::command::project::setup::project_refresh_scope(
-                &session,
-                &self.engines,
-                &agent,
-            )?)
-        } else {
-            None
-        };
-        let _audit_leases = crate::command::project::agent_launch::leases(
-            &session,
-            audit_scope.as_ref().map(|scope| scope.plan.as_ref()),
-            runtime.as_ref(),
-        )?;
+        let (audit_scope, _audit_leases) =
+            if self.flags.refresh && session.project_membership().is_some() {
+                let (scope, leases) = crate::command::project::setup::admit_refresh_audit(
+                    &session,
+                    &self.engines,
+                    &agent,
+                )?;
+                (Some(scope), leases)
+            } else {
+                (None, Vec::new())
+            };
         let options = ReadyEngineOptions {
             agent: agent.clone(),
             refresh: self.flags.refresh.then(|| RefreshAudit {
@@ -479,12 +476,14 @@ impl Command for ReadyCommand {
                     self.engines.clone(),
                 ),
                 scope: audit_scope,
+                allow_docker: self.flags.allow_docker,
+                non_interactive: self.flags.non_interactive,
             }),
-            build: self.flags.build,
-            no_cache: self.flags.no_cache,
-            allow_docker: self.flags.allow_docker,
-            non_interactive: self.flags.non_interactive,
-            env_passthrough: None,
+            image_policy: crate::engine::image_prep::BuildPolicy::Ready {
+                build: self.flags.build,
+                no_cache: self.flags.no_cache,
+                refresh: self.flags.refresh,
+            },
             preparation: PreparationPolicy::from_prepare_only(self.flags.prepare_only),
             cancel: self.cancel.clone(),
         };
@@ -589,6 +588,9 @@ impl crate::data::message::UserMessageSink for HeadlessReadyFrontend<'_> {
     fn replay_queued(&mut self) {
         self.inner.replay_queued();
     }
+    fn report_image_stale(&mut self, warning: &crate::data::execution_event::ImageStaleWarning) {
+        self.inner.report_image_stale(warning);
+    }
 }
 
 impl crate::engine::agent::AgentImageFrontend for HeadlessReadyFrontend<'_> {
@@ -646,14 +648,17 @@ fn credential_health(
     auth_engine: &crate::engine::auth::AuthEngine,
     agent: &crate::data::session::AgentName,
 ) -> Vec<AgentCredentialHealth> {
-    let Ok(status) = auth_engine.list_agent_credentials(agent) else {
-        return vec![AgentCredentialHealth {
-            agent: agent.as_str().to_string(),
-            refreshable: false,
-            expires_in_secs: None,
-            expired: false,
-            read_error: Some("credential status could not be read".to_string()),
-        }];
+    let status = match auth_engine.list_agent_credentials(agent) {
+        Ok(status) => status,
+        Err(error) => {
+            return vec![AgentCredentialHealth {
+                agent: agent.as_str().to_string(),
+                refreshable: false,
+                expires_in_secs: None,
+                expired: false,
+                read_error: Some(format!("credential status could not be read: {error}")),
+            }]
+        }
     };
     if !status.refreshable {
         return Vec::new();
@@ -680,14 +685,10 @@ fn credential_health(
     }]
 }
 
-/// Consume typed local-source finality before formatting the generic Io carrier.
-/// Remote transient errors retain their type and acquisition's bounded retries.
-/// There is no command-level retry, source-setup recovery or store fallback.
+/// Take typed local-source finality out of the generic Io carrier, keeping
+/// its type. Remote transient errors retain their type and acquisition's
+/// bounded retries. There is no command-level retry, source-setup recovery
+/// or store fallback.
 fn finish_ready_error(error: crate::engine::error::EngineError) -> CommandError {
-    if crate::engine::oci::docker_engine::local_unavailability(&error).is_some() {
-        return CommandError::Engine(crate::engine::error::EngineError::Other(
-            crate::engine::oci::docker_engine::failure_message(&error),
-        ));
-    }
-    error.into()
+    crate::engine::oci::docker_engine::surface_local_unavailability(error).into()
 }

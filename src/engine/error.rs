@@ -327,6 +327,36 @@ pub enum EngineError {
         output: String,
     },
 
+    /// A custom definition's image failed: the cause, then the definition's
+    /// `[image]` install steps to check.
+    #[error(
+        "{source}\nCheck [image] in {}: smoke binary '{binary}' must be on PATH. Install steps:\n{}",
+        definition.display(),
+        install.iter().map(|step| format!("  {step}")).collect::<Vec<_>>().join("\n")
+    )]
+    CustomAgentImageFailed {
+        source: Box<EngineError>,
+        definition: PathBuf,
+        binary: String,
+        install: Vec<String>,
+    },
+
+    /// A setup root's project base image did not build.
+    #[error("the project base image {tag} could not be built: {source}")]
+    BaseImageBuildFailed {
+        tag: String,
+        source: Box<EngineError>,
+    },
+
+    /// A write or read below a setup root refused or failed.
+    #[error(transparent)]
+    RepoTree(#[from] crate::data::fs::repo_tree::RepoTreeError),
+
+    /// A final local Docker source condition (stopped, unreadable or invalid
+    /// socket), out of the generic I/O carrier it is detected in.
+    #[error(transparent)]
+    LocalDockerUnavailable(#[from] crate::engine::oci::docker_engine::LocalDockerUnavailable),
+
     // ── squad daemon lifecycle (WI 0113 F-02) ─────────────────────────────
     //
     // `SquadSupervisor` and `SquadDaemonEngine` live at Layer 1 and must not

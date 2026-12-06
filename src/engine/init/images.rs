@@ -48,24 +48,33 @@ impl InitEngine {
         Ok(self.image_preparer.as_mut().expect("initialized above"))
     }
 
-    /// Prepare `scope`'s images of the setup root, forcing every build.
+    /// Prepare `scope`'s images of the setup root, forcing every build. After
+    /// a successful audit, a runtime that cannot rebuild them warns instead.
     async fn setup_images(
         &mut self,
         scope: SetupImageScope,
-        steps: SetupImageSteps,
+        base: InitStep,
         frontend: &mut dyn InitFrontend,
     ) -> SetupImageStatus {
+        let after_audit = self.summary.audit == StepStatus::Done;
         let session = self.session.clone();
         let setup = self.options.setup_root.clone();
         let selected = self.options.agent.clone();
+        let base: crate::data::setup_step::SetupStep = base.into();
         let preparer = match self.preparer() {
             Ok(preparer) => preparer,
             Err(error) => {
-                let status = StepStatus::Failed(error.to_string());
-                frontend.report_step_status(&steps.base, status.clone());
-                return SetupImageStatus::failed(status);
+                frontend.report_step_status(&base, StepStatus::Failed(error.to_string()));
+                return SetupImageStatus::failed(error);
             }
         };
+        if after_audit {
+            if let Some(warning) = preparer.audit_rebuild_unavailable() {
+                let mut status = SetupImageStatus::new();
+                status.base = Ok(StepStatus::Warn(warning.to_string()));
+                return status;
+            }
+        }
         let images = SetupImages {
             session: &session,
             setup: &setup,
@@ -76,7 +85,11 @@ impl InitEngine {
                 no_cache: false,
                 refresh: false,
             },
-            steps: Some(steps),
+            steps: SetupImageSteps {
+                base,
+                selected: InitStep::BuildAgentImage.into(),
+                other: |_| InitStep::BuildAgentImage.into(),
+            },
         };
         prepare_setup_images(preparer, &images, frontend).await
     }
@@ -86,12 +99,12 @@ impl InitEngine {
         &mut self,
         frontend: &mut dyn InitFrontend,
     ) -> SetupImageStatus {
-        let steps = SetupImageSteps {
-            base: InitStep::BuildBaseImage.into(),
-            agent: |_| InitStep::BuildAgentImage.into(),
-        };
-        self.setup_images(SetupImageScope::Selected, steps, frontend)
-            .await
+        self.setup_images(
+            SetupImageScope::Selected,
+            InitStep::BuildBaseImage,
+            frontend,
+        )
+        .await
     }
 
     /// Every trusted project image, prepared again: after a successful audit,
@@ -105,27 +118,7 @@ impl InitEngine {
         } else {
             InitStep::BuildBaseImage
         };
-        let steps = SetupImageSteps {
-            base: base.into(),
-            agent: |_| InitStep::BuildAgentImage.into(),
-        };
-        self.setup_images(SetupImageScope::All, steps, frontend)
+        self.setup_images(SetupImageScope::All, base, frontend)
             .await
-    }
-
-    /// After an audit, an importing runtime can only pick up the edited
-    /// Dockerfiles when its local builder builds the default image.
-    pub(super) async fn rebuild_after_audit(
-        &mut self,
-        frontend: &mut dyn InitFrontend,
-    ) -> SetupImageStatus {
-        if self.imports_images()
-            && !self
-                .preparer()
-                .is_ok_and(AgentImagePreparer::can_rebuild_default)
-        {
-            return SetupImageStatus::failed(StepStatus::Failed("the Dockerfile audit finished, but images cannot be rebuilt with this source; enable runtime.builtin.builder.enabled and select apple-local or docker-local, or rebuild and import the changed images externally".into()));
-        }
-        self.rebuild_setup_images(frontend).await
     }
 }

@@ -810,11 +810,9 @@ impl SessionSetup {
         let ready_options = ReadyEngineOptions {
             agent,
             refresh: None,
-            build: false,
-            no_cache: false,
-            allow_docker: true,
-            non_interactive: true,
-            env_passthrough: None,
+            // API setup builds missing or stale source images without
+            // forcing a rebuild.
+            image_policy: crate::engine::image_prep::BuildPolicy::SessionSetup,
             // Default session setup keeps its full checks; only an explicit
             // `ready --prepare-only` selects image-only preparation.
             preparation: crate::data::preparation::PreparationPolicy::Full,
@@ -838,7 +836,7 @@ impl SessionSetup {
                 return;
             }
         };
-        let mut ready_engine = ReadyEngine::for_session_setup(
+        let mut ready_engine = ReadyEngine::new(
             resolved_builtin,
             data_home.into(),
             Arc::new(session_guard.clone()),

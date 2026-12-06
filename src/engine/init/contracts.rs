@@ -311,9 +311,10 @@ async fn custom_agent_whose_dockerfile_cannot_render_fails_init() {
     // A directory where the agent Dockerfile goes cannot be read or replaced.
     std::fs::create_dir_all(sandbox.work().join(".awman/Dockerfile.localonly")).unwrap();
     let (result, _) = run_init(&sandbox, "localonly").await;
-    let error = result.unwrap_err().to_string();
+    // The typed error names the Dockerfile it could not read.
+    let error = result.unwrap_err();
     assert!(
-        error.contains("agent Dockerfile render failed"),
+        matches!(error, EngineError::Io { ref path, .. } if path.ends_with(".awman/Dockerfile.localonly")),
         "unexpected error: {error}"
     );
 }

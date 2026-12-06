@@ -19,7 +19,10 @@ use crate::{
         fs::repo_tree::{RepoRelPath, RepoTree},
         init_files::{create_project_dockerfile, InitFileStatus},
         message::{UserMessage, UserMessageSink},
-        project::{ProjectLeaseStore, ProjectUseOwner, SetupRequirements, SetupRoot, SetupSource},
+        project::{
+            ProjectLeaseStore, ProjectUseLease, ProjectUseOwner, SetupRequirements, SetupRoot,
+            SetupSource,
+        },
         prompt::Prompt,
         session::{AgentName, Session},
         setup_step::SetupStep,
@@ -249,6 +252,8 @@ pub enum AuditOutcome {
     LaunchFailed(String),
     /// The refresh agent ran and failed.
     AuditFailed(String),
+    /// The audit was cancelled before or while its agent ran.
+    Cancelled,
     /// The audit succeeded but rebuilding the project images failed.
     RebuildFailed(String),
 }
@@ -286,6 +291,10 @@ impl ProjectSetupOutcome {
             AuditOutcome::AuditFailed(reason) => {
                 format!("The Dockerfile refresh agent failed: {reason}. The project and its files are kept. Review the agent output and any file changes, fix the reported issue, then run `awman ready --project {project} --refresh` to retry.")
             }
+            AuditOutcome::Cancelled => format!(
+                "The Dockerfile refresh was cancelled. The project and its files are kept. Run \
+                 `awman ready --project {project} --refresh` to run it again."
+            ),
             AuditOutcome::RebuildFailed(reason) => format!(
                 "The Dockerfile refresh agent completed, but rebuilding the project images failed: \
                  {reason}. The project and edited Dockerfiles are kept. Fix the reported build error, then run `awman ready --project {project}` to rebuild."
@@ -299,20 +308,22 @@ impl AuditOutcome {
     pub fn is_failure(&self) -> bool {
         matches!(
             self,
-            Self::LaunchFailed(_) | Self::AuditFailed(_) | Self::RebuildFailed(_)
+            Self::LaunchFailed(_) | Self::AuditFailed(_) | Self::Cancelled | Self::RebuildFailed(_)
         )
     }
 
-    /// Classify a finished run.
+    /// Classify a finished run. A post-audit pass this runtime cannot run
+    /// (a warning) is a rebuild failure: the images were not refreshed.
     pub fn from_run(
-        accepted: bool,
+        decision: AuditDecision,
         summary: &InitSummary,
         failure: Option<&AuditRunFailure>,
     ) -> Self {
-        if !accepted {
+        if decision == AuditDecision::Declined {
             return Self::Declined;
         }
         match failure {
+            Some(AuditRunFailure::Cancelled) => return Self::Cancelled,
             Some(failure @ AuditRunFailure::Launch(_)) => {
                 return Self::LaunchFailed(failure.reason())
             }
@@ -324,7 +335,9 @@ impl AuditOutcome {
             &summary.image_rebuild,
             &summary.agent_image_build,
         ) {
-            (StepStatus::Done, StepStatus::Failed(e), _) => Self::RebuildFailed(e.clone()),
+            (StepStatus::Done, StepStatus::Failed(e) | StepStatus::Warn(e), _) => {
+                Self::RebuildFailed(e.clone())
+            }
             (StepStatus::Done, _, StepStatus::Failed(e)) => Self::RebuildFailed(e.clone()),
             (StepStatus::Done, _, _) => Self::Completed,
             (StepStatus::Failed(e), _, _) => Self::AuditFailed(e.clone()),
@@ -338,7 +351,7 @@ impl AuditOutcome {
 /// writable at `/awman/project` (or, for a primary-repository project, its
 /// Dockerfile writable there), preflighted for `agent` (prompt delivery and
 /// additional-directory support) before anything is built or launched.
-pub(crate) fn project_refresh_scope(
+fn project_refresh_scope(
     session: &Session,
     engines: &Engines,
     agent: &AgentName,
@@ -375,6 +388,50 @@ pub(crate) fn project_refresh_scope(
     }
 }
 
+/// Admit `session`'s project refresh audit for `agent`: its scope and the
+/// leases its run holds (the project use lease, and the writable-setup lease
+/// when its plan mounts project setup read-write). `ready --refresh` fails
+/// with the error; `init` and `project setup` report it as the audit's
+/// launch failure ([`admit_accepted_audit`]).
+pub(crate) fn admit_refresh_audit(
+    session: &Session,
+    engines: &Engines,
+    agent: &AgentName,
+) -> Result<(AuditScope, Vec<ProjectUseLease>), CommandError> {
+    let scope = project_refresh_scope(session, engines, agent)?;
+    let leases = crate::command::project::agent_launch::leases(
+        session,
+        Some(&scope.plan),
+        engines.runtime.as_ref(),
+    )?;
+    Ok((scope, leases))
+}
+
+/// Admit an accepted `init` or `project setup` audit into `engine` and return
+/// the leases it holds. One that cannot be admitted is reported as the
+/// audit's launch failure: nothing is built and the run continues after the
+/// audit.
+pub(crate) fn admit_accepted_audit(
+    engine: &mut InitEngine,
+    engines: &Engines,
+    agent: &AgentName,
+    frontend: &mut dyn InitFrontend,
+) -> Vec<ProjectUseLease> {
+    match admit_refresh_audit(engine.session(), engines, agent) {
+        Ok((scope, leases)) => {
+            engine.set_audit_scope(Some(scope));
+            leases
+        }
+        Err(error) => {
+            engine.abandon_audit(
+                frontend,
+                AuditRunFailure::Launch(std::sync::Arc::new(EngineError::from(error))),
+            );
+            Vec::new()
+        }
+    }
+}
+
 /// A pinned named-project session whose setup source is the project folder.
 fn require_project_owned(session: &Session) -> Result<&Path, CommandError> {
     let pin = session
@@ -391,8 +448,10 @@ fn require_project_owned(session: &Session) -> Result<&Path, CommandError> {
         _ => Err(CommandError::ProjectSetupMissing {
             setup_source: "project",
             missing: vec![format!(
-                "{} (restore the project folder or change the setup source)",
-                root.display()
+                "{} (restore the project folder, or use the primary repository's setup with \
+                 `awman project edit {} --setup-source primary-repo`)",
+                root.display(),
+                shell_words::quote(pin.name.as_str()),
             )],
         }),
     }
@@ -456,9 +515,11 @@ impl ProjectSetupCommand {
     pub fn from_context(ctx: &BuildContext) -> Result<Self, CommandError> {
         let audit = match (ctx.flags.bool("audit"), ctx.flags.bool("no-audit")) {
             (true, true) => {
-                return Err(CommandError::Other(
-                    "--audit and --no-audit cannot be combined".into(),
-                ))
+                return Err(CommandError::InvalidFlagValue {
+                    command: vec!["project".into(), "setup".into()],
+                    flag: "no-audit".into(),
+                    reason: "--audit and --no-audit cannot be combined".into(),
+                })
             }
             (true, false) => Some(true),
             (false, true) => Some(false),
@@ -540,7 +601,7 @@ impl ProjectSetupCommand {
         let _use = leases.acquire_launch_use(
             project_id,
             ProjectUseOwner::Session(self.session.id()),
-            endpoint.clone(),
+            endpoint,
         )?;
         let mut setup = ProjectSetupFrontend {
             inner: frontend,
@@ -549,43 +610,32 @@ impl ProjectSetupCommand {
         };
         // Config and path choices are finished before the audit plan is
         // frozen. Store writes update the engine's session pin without
-        // granting new binding authority.
-        let accepted =
-            engine.run_until_audit_decision(&mut setup).await? == AuditDecision::Accepted;
-        let mut _setup_lease = None;
-        if accepted {
-            // Settings writes keep the pin's setup source, which was checked
-            // on entry.
-            match project_refresh_scope(engine.session(), &self.engines, &agent) {
-                Ok(scope) => {
-                    if scope.plan.setup_mount().is_some() && !scope.plan.access().is_read_only() {
-                        _setup_lease = Some(
-                            leases.acquire_writable_setup_on(scope.plan.project_id(), endpoint)?,
-                        );
-                    }
-                    engine.set_audit_scope(Some(scope));
-                }
-                // Nothing to audit with: the bootstrap builds are skipped too.
-                Err(error) => engine.abandon_audit(
-                    &mut setup,
-                    AuditRunFailure::Launch(std::sync::Arc::new(
-                        crate::engine::error::EngineError::from(error),
-                    )),
-                ),
+        // granting new binding authority; settings writes keep the pin's
+        // setup source, which was checked on entry.
+        let decision = engine.run_until_audit_decision(&mut setup).await?;
+        let _audit_leases = match decision {
+            AuditDecision::Accepted => {
+                admit_accepted_audit(&mut engine, &self.engines, &agent, &mut setup)
             }
-        }
-        let run = engine.run_to_completion(&mut setup);
-        let mut summary =
-            crate::command::launch::audit::cancel_on_ctrl_c(&self.cancel, run).await?;
+            AuditDecision::Declined => Vec::new(),
+        };
+        // `--build` prepares the project images, from the project folder,
+        // under the same build rules, unless a successful audit already
+        // prepared them all again. Ctrl-C cancels the whole run.
+        let build = self.flags.build;
+        let cancel = self.cancel.clone();
+        let run = async {
+            let mut summary = engine.run_to_completion(&mut setup).await?;
+            if build && summary.audit != StepStatus::Done && !cancel.is_cancelled() {
+                let images = engine.rebuild_setup_images(&mut setup).await;
+                summary.image_build = images.base_status();
+                summary.agent_image_build = images.agents_status();
+            }
+            Ok::<_, EngineError>(summary)
+        };
+        let summary = crate::command::launch::audit::cancel_on_ctrl_c(&self.cancel, run).await?;
         let frontend = setup.inner;
-        let audit = AuditOutcome::from_run(accepted, &summary, engine.audit_failure());
-        // `--build` without an audit still prepares the project images,
-        // from the project folder, under the same build rules.
-        if self.flags.build && !accepted {
-            let images = engine.rebuild_setup_images(frontend).await;
-            summary.image_build = images.base.clone();
-            summary.agent_image_build = images.agents_status();
-        }
+        let audit = AuditOutcome::from_run(decision, &summary, engine.audit_failure());
         frontend.report_summary(&summary);
         frontend.replay_queued();
         Ok(ProjectSetupOutcome {
@@ -611,6 +661,9 @@ impl UserMessageSink for ProjectSetupFrontend<'_> {
     }
     fn replay_queued(&mut self) {
         self.inner.replay_queued();
+    }
+    fn report_image_stale(&mut self, warning: &crate::data::execution_event::ImageStaleWarning) {
+        self.inner.report_image_stale(warning);
     }
 }
 

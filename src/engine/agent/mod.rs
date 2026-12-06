@@ -159,22 +159,25 @@ pub async fn provision_agent_dockerfile(
     Ok(preview)
 }
 
-pub fn custom_build_failure(def: &AgentDefinition, error: impl std::fmt::Display) -> String {
+/// `error` from preparing `def`'s image: for a custom definition with a
+/// rendered recipe, wrapped with the `[image]` install steps to check.
+pub fn custom_build_error(def: &AgentDefinition, error: EngineError) -> EngineError {
     match (&def.origin, &def.image) {
         (AgentOrigin::Custom { path, .. }, AgentImageSource::Rendered { spec }) => {
-            format!(
-                "{error}\nCheck [image] in {}: smoke binary '{}' must be on PATH. Install steps:\n{}",
-                path.display(),
-                spec.binary,
-                spec.install
-                    .iter()
-                    .map(|s| format!("  {s}"))
-                    .collect::<Vec<_>>()
-                    .join("\n")
-            )
+            EngineError::CustomAgentImageFailed {
+                source: Box::new(error),
+                definition: path.clone(),
+                binary: spec.binary.clone(),
+                install: spec.install.clone(),
+            }
         }
-        _ => error.to_string(),
+        _ => error,
     }
+}
+
+/// [`custom_build_error`]'s text, for callers that report a plain message.
+pub fn custom_build_failure(def: &AgentDefinition, error: impl std::fmt::Display) -> String {
+    custom_build_error(def, EngineError::Other(error.to_string())).to_string()
 }
 
 pub(crate) fn user_owned_dockerfile_note(name: &str) -> String {
