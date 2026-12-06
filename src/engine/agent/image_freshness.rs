@@ -317,17 +317,13 @@ where
         else {
             continue;
         };
-        let text = crate::data::image_inputs::bind_project_base(&bytes, &project_tag, &project_tag)
-            .map_err(EngineError::Config)?;
-        let recipes = inputs.data_home.join("image-recipes");
-        crate::data::fs::private_files::create_private_dir(&recipes)?;
-        let pinned =
-            tempfile::NamedTempFile::new_in(&recipes).map_err(|e| EngineError::io(&recipes, e))?;
-        std::fs::write(pinned.path(), text).map_err(|e| EngineError::io(pinned.path(), e))?;
-        // Docker reads a recipe-specific ignore policy only beside the recipe
-        // it builds (`<recipe>.dockerignore`), and it takes precedence over the
-        // context root's. Keep the agent recipe's policy for the pinned copy.
-        let _ignore = pin_recipe_ignore(root, &dockerfile, pinned.path())?;
+        let pinned = PinnedRecipe::stage(
+            &inputs.data_home.join("image-recipes"),
+            root,
+            &dockerfile,
+            &bytes,
+            &project_tag,
+        )?;
         let mut request = inputs.runtime_request(&tag, pinned.path());
         request.use_staged_recipe(pinned.path());
         rebuild(
@@ -352,7 +348,6 @@ where
     Ok(refresh)
 }
 
-/// Removes the pinned recipe's ignore file when the build is done.
 /// A project base recipe read once and copied privately (M8/M9).
 struct StagedProjectRecipe {
     file: tempfile::NamedTempFile,
@@ -449,7 +444,8 @@ fn stage_project_recipe(
     }))
 }
 
-pub(crate) struct PinnedIgnore(std::path::PathBuf);
+/// Removes the pinned recipe's ignore file when the build is done.
+struct PinnedIgnore(std::path::PathBuf);
 
 impl Drop for PinnedIgnore {
     fn drop(&mut self) {
@@ -457,10 +453,50 @@ impl Drop for PinnedIgnore {
     }
 }
 
+/// A build copy of an agent recipe with its `FROM` bound to the project base
+/// tag (BuildKit cannot resolve a local image ID there), staged privately
+/// under `recipes`. Docker reads a recipe-specific ignore policy only beside
+/// the recipe it builds (`<recipe>.dockerignore`), and it takes precedence
+/// over the context root's, so the recipe's own policy is copied beside the
+/// pinned copy. Both files are removed on drop.
+pub(crate) struct PinnedRecipe {
+    file: tempfile::NamedTempFile,
+    _ignore: Option<PinnedIgnore>,
+}
+
+impl PinnedRecipe {
+    /// Pin `bytes`, the recipe at `dockerfile` inside build context `root`,
+    /// to `base`.
+    pub(crate) fn stage(
+        recipes: &std::path::Path,
+        root: &std::path::Path,
+        dockerfile: &std::path::Path,
+        bytes: &[u8],
+        base: &str,
+    ) -> Result<Self, EngineError> {
+        let text = crate::data::image_inputs::bind_project_base(bytes, base, base)
+            .map_err(EngineError::Config)?;
+        crate::data::fs::private_files::create_private_dir(recipes)?;
+        let file =
+            tempfile::NamedTempFile::new_in(recipes).map_err(|e| EngineError::io(recipes, e))?;
+        std::fs::write(file.path(), text).map_err(|e| EngineError::io(file.path(), e))?;
+        let ignore = pin_recipe_ignore(root, dockerfile, file.path())?;
+        Ok(Self {
+            file,
+            _ignore: ignore,
+        })
+    }
+
+    /// The pinned copy to build.
+    pub(crate) fn path(&self) -> &std::path::Path {
+        self.file.path()
+    }
+}
+
 /// Copy the recipe's `.dockerignore` (read without following a
 /// link) beside the pinned recipe as `<pinned>.dockerignore`, so the build
 /// applies the same policy as a build of the recipe itself.
-pub(crate) fn pin_recipe_ignore(
+fn pin_recipe_ignore(
     root: &std::path::Path,
     dockerfile: &std::path::Path,
     pinned: &std::path::Path,

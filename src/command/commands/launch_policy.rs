@@ -1013,8 +1013,8 @@ impl LaunchPolicy<'_> {
             allow_docker: req.allow_docker,
             plan_kind: def.and_then(|d| d.native_plan.as_ref().map(|p| p.kind)),
             launch: req.launch,
-            yolo_gap: resolved.mode_gap("yolo"),
-            auto_gap: resolved.mode_gap("auto"),
+            yolo_gap: resolved.mode_gap(crate::engine::agent::PermissionMode::Yolo),
+            auto_gap: resolved.mode_gap(crate::engine::agent::PermissionMode::Auto),
             strict: resolved.strict_modes,
         })?;
         if let Some(def) = &def {

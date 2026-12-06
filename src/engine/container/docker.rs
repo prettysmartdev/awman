@@ -143,7 +143,6 @@ impl DockerBackend {
 }
 
 impl ContainerBackend for DockerBackend {
-    super::host_cli_backend::host_cli_build_backend_ops!();
     fn inspect(
         &self,
         handle: &AgentHandle,
@@ -535,26 +534,21 @@ const IMAGE_USER_MARKER: &str = "awman-image-user:";
 
 /// `tag`'s effective home from `docker image inspect`
 /// ([`super::backend::effective_image_home`]). `None` when the image is
-/// missing or the CLI is unreachable.
+/// missing; a CLI that cannot be run or fails is an error.
 fn docker_image_home_dir(cli: ContainerCli, tag: &str) -> Result<Option<String>, EngineError> {
     // One env entry per line, then the user on a marked line, so neither
     // needs JSON parsing. An unset User prints an empty marker line.
     let format = format!(
         "{{{{range .Config.Env}}}}{{{{println .}}}}{{{{end}}}}{IMAGE_USER_MARKER}{{{{.Config.User}}}}"
     );
-    let Ok(output) = cli
-        .command()
-        .args(["image", "inspect", "--format", &format, tag])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .output()
+    let Some(stdout) = super::image_metadata::inspect_stdout(
+        cli,
+        &["image", "inspect", "--format", &format, tag],
+    )?
     else {
         return Ok(None);
     };
-    if !output.status.success() {
-        return Ok(None);
-    }
-    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stdout = String::from_utf8_lossy(&stdout);
     let mut home = None;
     let mut user = None;
     for line in stdout.lines() {

@@ -32,22 +32,6 @@ impl ReadyFrontend for InstanceCommandFrontend {
         ))
     }
 
-    fn ask_run_audit_on_template(&mut self) -> Result<bool, EngineError> {
-        if let Some(defaults) = self.cli_defaults() {
-            return Ok(defaults.run_audit_on_template());
-        }
-        let response = self
-            .ask_dialog(DialogRequest::YesNo {
-                title: "Run audit?".into(),
-                body: "Dockerfile.dev matches the default template. Run the audit to install project dependencies?".into(),
-            })
-            .map_err(|e| EngineError::Other(e.to_string()))?;
-        Ok(matches!(
-            response,
-            DialogResponse::Yes | DialogResponse::Char('y')
-        ))
-    }
-
     fn ask_image_source(&mut self, prompt: &ImageSourcePrompt) -> ImageSourceAnswer {
         // The CLI profile (relayed `--headless`) never opens a dialog.
         if self.cli_defaults().is_some() {

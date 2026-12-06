@@ -230,6 +230,9 @@ pub struct ReadyCommand {
     /// asked to choose an image source. `false` unless `from_input` saw a
     /// local frontend (fail closed).
     local_user: bool,
+    /// The invocation's cancel (a closed tab or an API cancel request); it
+    /// stops the audit agent, as Ctrl-C does.
+    cancel: tokio_util::sync::CancellationToken,
     #[cfg(test)]
     host_ping: Option<std::sync::Arc<dyn crate::engine::ready::ReadyHostPing>>,
 }
@@ -260,7 +263,8 @@ impl ReadyCommand {
                 },
                 ctx.engines.clone(),
                 ctx.session.clone(),
-            );
+            )
+            .with_cancellation(ctx.cancel.clone());
             return Ok(BuiltCommand::ProjectSetup(
                 if command.flags.non_interactive {
                     setup.with_headless(HeadlessDefaults::cli())
@@ -282,6 +286,7 @@ impl ReadyCommand {
             session,
             headless: None,
             local_user: false,
+            cancel: tokio_util::sync::CancellationToken::new(),
             #[cfg(test)]
             host_ping: None,
         }
@@ -347,6 +352,7 @@ impl ReadyCommand {
         let mut command = Self::new(flags, ctx.engines.clone(), ctx.session.clone());
         command.headless = Self::headless_for(ctx.caller.frontend());
         command.local_user = ctx.caller.frontend().is_local_user();
+        command.cancel = ctx.cancel.clone();
         Ok(command)
     }
 
@@ -428,6 +434,7 @@ impl Command for ReadyCommand {
             audit_launcher: crate::command::launch::audit::CommandAuditLauncher::shared(
                 self.engines.clone(),
             ),
+            audit_cancel: self.cancel.clone(),
         };
 
         frontend.write_message(UserMessage {
@@ -482,8 +489,6 @@ impl Command for ReadyCommand {
             resolved_builtin,
             crate::data::fs::data_paths::data_home(session.effective_config().env())?.into(),
             std::sync::Arc::new(session),
-            self.engines.git_engine.clone(),
-            self.engines.overlay_engine.clone(),
             runtime,
             self.engines.agent_engine.clone(),
             options,
@@ -498,11 +503,10 @@ impl Command for ReadyCommand {
             engine.set_agent_credentials(credential_health(&self.engines.auth_engine, &agent));
         }
         let cancel = engine.cancel_token();
-        let audit_cancel = frontend.audit_cancellation().unwrap_or_default();
+        let audit_cancel = self.cancel;
         let mut answering = HeadlessReadyFrontend {
             inner: frontend.as_mut(),
             defaults: self.headless.clone(),
-            audit_cancel: audit_cancel.clone(),
         };
         let result = {
             let run = engine.run_to_completion(&mut answering);
@@ -583,7 +587,6 @@ fn resolve_builtin_inputs(
 struct HeadlessReadyFrontend<'a> {
     inner: &'a mut dyn ReadyCommandFrontend,
     defaults: Option<HeadlessDefaults>,
-    audit_cancel: tokio_util::sync::CancellationToken,
 }
 
 impl crate::data::message::UserMessageSink for HeadlessReadyFrontend<'_> {
@@ -599,9 +602,8 @@ impl crate::engine::agent::AgentImageFrontend for HeadlessReadyFrontend<'_> {
     fn audit_frontend(
         &mut self,
         facts: crate::data::launch_metadata::LaunchFacts,
-        interactive: bool,
     ) -> Box<dyn crate::engine::agent_runtime::frontend::AgentFrontend> {
-        self.inner.audit_frontend(facts, interactive)
+        self.inner.audit_frontend(facts)
     }
     fn audit_started(
         &mut self,
@@ -617,10 +619,6 @@ impl crate::engine::agent::AgentImageFrontend for HeadlessReadyFrontend<'_> {
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
         self.inner.drain_audit_output()
     }
-    fn audit_cancellation(&self) -> Option<tokio_util::sync::CancellationToken> {
-        Some(self.audit_cancel.clone())
-    }
-
     fn report_step_status(
         &mut self,
         step: &crate::data::setup_step::SetupStep,
@@ -650,12 +648,6 @@ impl ReadyFrontend for HeadlessReadyFrontend<'_> {
         match &self.defaults {
             Some(defaults) => Ok(defaults.create_dockerfile()),
             None => self.inner.ask_create_dockerfile(path),
-        }
-    }
-    fn ask_run_audit_on_template(&mut self) -> Result<bool, crate::engine::error::EngineError> {
-        match &self.defaults {
-            Some(defaults) => Ok(defaults.run_audit_on_template()),
-            None => self.inner.ask_run_audit_on_template(),
         }
     }
     fn report_phase(&mut self, phase: &crate::data::ready_phase::ReadyPhase) {

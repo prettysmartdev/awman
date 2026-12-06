@@ -141,9 +141,30 @@ pub struct InteractiveModelFallback {
 /// verbatim as [`EngineError::AgentModeUnsupported`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModeRefusal {
-    /// `"yolo"` or `"auto"`.
-    pub mode: &'static str,
+    pub mode: PermissionMode,
     pub reason: String,
+}
+
+/// One of awman's permission-mode flags (`--yolo`, `--auto`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PermissionMode {
+    Yolo,
+    Auto,
+}
+
+impl PermissionMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Yolo => "yolo",
+            Self::Auto => "auto",
+        }
+    }
+}
+
+impl std::fmt::Display for PermissionMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
 }
 
 /// State an agent would otherwise write under the workspace, redirected to
@@ -710,14 +731,14 @@ impl AgentDefinition {
         // auto is only checked on its own.
         // An explicit --yolo is never silently dropped, on any launch path.
         if yolo && run.yolo_authorized && self.yolo_flags.is_empty() {
-            return Err(self.mode_refusal("yolo"));
+            return Err(self.mode_refusal(PermissionMode::Yolo));
         }
         if self.strict_modes {
             if yolo && self.yolo_flags.is_empty() {
-                return Err(self.mode_refusal("yolo"));
+                return Err(self.mode_refusal(PermissionMode::Yolo));
             }
             if !yolo && auto && self.auto_flags.is_empty() {
-                return Err(self.mode_refusal("auto"));
+                return Err(self.mode_refusal(PermissionMode::Auto));
             }
         }
         if !run.non_interactive && !matches!(run.launch_mode, LaunchMode::Acp) {
@@ -1018,18 +1039,18 @@ impl AgentDefinition {
         Ok(kept)
     }
 
-    /// For a non-strict agent with no flags for `mode` ("yolo" or "auto"),
-    /// why it cannot be delivered; `None` when it can, or when the agent is
-    /// strict (strict agents refuse in [`Self::validate_run`] instead).
-    pub fn mode_gap(&self, mode: &'static str) -> Option<String> {
+    /// For a non-strict agent with no flags for `mode`, why it cannot be
+    /// delivered; `None` when it can, or when the agent is strict (strict
+    /// agents refuse in [`Self::validate_run`] instead).
+    pub fn mode_gap(&self, mode: PermissionMode) -> Option<String> {
         let flags = match mode {
-            "yolo" => &self.yolo_flags,
-            _ => &self.auto_flags,
+            PermissionMode::Yolo => &self.yolo_flags,
+            PermissionMode::Auto => &self.auto_flags,
         };
         (!self.strict_modes && flags.is_empty()).then(|| self.mode_refusal(mode).to_string())
     }
 
-    fn mode_refusal(&self, mode: &'static str) -> EngineError {
+    fn mode_refusal(&self, mode: PermissionMode) -> EngineError {
         let reason = self
             .mode_refusals
             .iter()
@@ -1043,7 +1064,7 @@ impl AgentDefinition {
             });
         EngineError::AgentModeUnsupported {
             agent: self.name.clone(),
-            mode,
+            mode: mode.as_str(),
             reason,
         }
     }
@@ -1508,17 +1529,17 @@ mod native_plan_tests {
     #[test]
     fn a_mode_without_flags_is_a_gap_only_for_non_strict_agents() {
         assert!(def("copilot")
-            .mode_gap("auto")
+            .mode_gap(PermissionMode::Auto)
             .unwrap()
             .contains("--yolo to approve"));
         assert!(def("opencode")
-            .mode_gap("yolo")
+            .mode_gap(PermissionMode::Yolo)
             .unwrap()
             .contains("Use --auto"));
-        assert!(def("copilot").mode_gap("yolo").is_none());
-        assert!(def("opencode").mode_gap("auto").is_none());
+        assert!(def("copilot").mode_gap(PermissionMode::Yolo).is_none());
+        assert!(def("opencode").mode_gap(PermissionMode::Auto).is_none());
         // Strict agents refuse in validate_run instead.
-        assert!(def("cursor").mode_gap("auto").is_none());
+        assert!(def("cursor").mode_gap(PermissionMode::Auto).is_none());
     }
 
     #[test]

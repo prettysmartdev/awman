@@ -42,7 +42,6 @@
 //! | [`work_items_setup`](HeadlessDefaults::work_items_setup) | `None` | *(unused)* | `None` |
 //! | [`dockerfile_setup`](HeadlessDefaults::dockerfile_setup) | `CreateNew` | *(unused)* | `CreateNew` |
 //! | [`create_dockerfile`](HeadlessDefaults::create_dockerfile) | `true` | *(unused)* | `true` |
-//! | [`run_audit_on_template`](HeadlessDefaults::run_audit_on_template) | `false` | *(unused)* | `false` |
 //! | [`confirm_deletion`](HeadlessDefaults::confirm_deletion) | `false` | *(unused)* | *(not delegated — see below)* |
 //! | [`delete_task_dir`](HeadlessDefaults::delete_task_dir) | `false` | `false` | `false` |
 //! | [`spec_kind`](HeadlessDefaults::spec_kind) | `Task` | `Task` | `Task` |
@@ -386,11 +385,6 @@ impl HeadlessDefaults {
         true
     }
 
-    /// Answer for `ReadyFrontend::ask_run_audit_on_template`.
-    pub fn run_audit_on_template(&self) -> bool {
-        false
-    }
-
     // ─── Clean ──────────────────────────────────────────────────────────────
 
     /// Answer for `CleanCommandFrontend::confirm_deletion`.
@@ -528,9 +522,6 @@ mod tests {
             row("create_dockerfile", &|p| {
                 format!("{:?}", p.create_dockerfile())
             }),
-            row("run_audit_on_template", &|p| {
-                format!("{:?}", p.run_audit_on_template())
-            }),
             row("confirm_deletion", &|p| {
                 format!("{:?}", p.confirm_deletion())
             }),
@@ -603,7 +594,6 @@ mod tests {
             ("work_items_setup", ["None", "None", "None"]),
             ("dockerfile_setup", ["CreateNew", "CreateNew", "CreateNew"]),
             ("create_dockerfile", ["true", "true", "true"]),
-            ("run_audit_on_template", ["false", "false", "false"]),
             ("confirm_deletion", ["false", "false", "false"]),
             ("delete_task_dir", ["false", "false", "false"]),
             ("spec_kind", ["Task", "Task", "Task"]),

@@ -30,17 +30,6 @@ impl ReadyFrontend for CliFrontend {
         .unwrap_or_else(|| self.headless.create_dockerfile()))
     }
 
-    fn ask_run_audit_on_template(&mut self) -> Result<bool, EngineError> {
-        if self.non_interactive {
-            return Ok(self.headless.run_audit_on_template());
-        }
-        Ok(yes_no(
-            "Run the agent audit container to scan and customise the Dockerfile?",
-            self.headless.run_audit_on_template(),
-        )
-        .unwrap_or_else(|| self.headless.run_audit_on_template()))
-    }
-
     fn ask_image_source(&mut self, prompt: &ImageSourcePrompt) -> ImageSourceAnswer {
         if self.non_interactive {
             return ImageSourceAnswer::Unavailable;

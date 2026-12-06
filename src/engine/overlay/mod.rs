@@ -98,6 +98,54 @@ pub struct StagedCredentialFile {
     pub fingerprint: CredentialFingerprint,
 }
 
+/// One private settings copy staged for a launch, owned by its guard: the
+/// copy is removed when the launch (or a failed build) drops it.
+#[derive(Debug, Clone)]
+pub struct StagedSettings {
+    /// The HOME-relative directory it is mounted at (`.claude`, say).
+    pub relative: PathBuf,
+    /// Where it is mounted in the guest.
+    pub guest_path: PathBuf,
+    pub guard: crate::engine::container::options::MountGuard,
+}
+
+impl StagedSettings {
+    /// The copy's read-write mount.
+    pub fn overlay(&self) -> OverlaySpec {
+        OverlaySpec {
+            host_path: self.guard.host_path().to_path_buf(),
+            container_path: self.guest_path.clone(),
+            permission: OverlayPermission::ReadWrite,
+        }
+    }
+}
+
+/// The overlays one request resolved, with the private settings copies they
+/// mount (owned here, so dropping this removes them) and the native skill
+/// directories validated for delivery inside one of those copies.
+#[derive(Debug, Default)]
+pub struct ResolvedOverlays {
+    pub overlays: Vec<OverlaySpec>,
+    pub credentials: Vec<StagedCredentialFile>,
+    pub settings: Vec<StagedSettings>,
+    pub settings_skills: Vec<crate::engine::container::options::SettingsSkillMount>,
+}
+
+impl std::ops::Deref for ResolvedOverlays {
+    type Target = [OverlaySpec];
+    fn deref(&self) -> &[OverlaySpec] {
+        &self.overlays
+    }
+}
+
+impl IntoIterator for ResolvedOverlays {
+    type Item = OverlaySpec;
+    type IntoIter = std::vec::IntoIter<OverlaySpec>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.overlays.into_iter()
+    }
+}
+
 pub struct OverlayEngine {
     env: Option<crate::data::config::env::EnvSnapshot>,
     auth_resolver: AuthPathResolver,
@@ -106,9 +154,6 @@ pub struct OverlayEngine {
     /// for testability; defaults to the real host-keychain reader.
     secret_files_provider: AgentSecretFilesProvider,
     credential_provider: AgentCredentialFileProvider,
-    /// Settings copies waiting for a launch to take their mount guards.
-    /// Inspection-only callers retain them until the engine drops.
-    sanitized: std::sync::Mutex<Vec<tempfile::TempDir>>,
     skill_carriers:
         std::sync::Mutex<HashMap<PathBuf, crate::engine::container::options::MountGuard>>,
 }
@@ -117,7 +162,6 @@ impl std::fmt::Debug for OverlayEngine {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("OverlayEngine")
             .field("auth_resolver", &self.auth_resolver)
-            .field("sanitized", &"<TempDir guard>")
             .finish_non_exhaustive()
     }
 }
@@ -399,7 +443,6 @@ impl OverlayEngine {
             auth_resolver,
             secret_files_provider: default_secret_files_provider(env),
             credential_provider,
-            sanitized: std::sync::Mutex::new(Vec::new()),
             skill_carriers: std::sync::Mutex::new(HashMap::new()),
         })
     }
@@ -412,7 +455,6 @@ impl OverlayEngine {
             auth_resolver,
             secret_files_provider: default_secret_files_provider(env),
             credential_provider,
-            sanitized: std::sync::Mutex::new(Vec::new()),
             skill_carriers: std::sync::Mutex::new(HashMap::new()),
         }
     }
@@ -420,33 +462,6 @@ impl OverlayEngine {
     pub fn with_env(mut self, env: crate::data::config::env::EnvSnapshot) -> Self {
         self.env = Some(env);
         self
-    }
-
-    /// Transfer private settings directories to
-    /// the execution that uses them, rather than retaining them in a daemon.
-    pub(crate) fn take_settings_mount_guards(
-        &self,
-        overlays: &[OverlaySpec],
-    ) -> Result<Vec<crate::engine::container::options::MountGuard>, EngineError> {
-        let mut pending = self
-            .sanitized
-            .lock()
-            .map_err(|_| EngineError::Config("settings staging lock unavailable".into()))?;
-        let mut guards = Vec::new();
-        let mut index = 0;
-        while index < pending.len() {
-            if overlays
-                .iter()
-                .any(|spec| spec.host_path.starts_with(pending[index].path()))
-            {
-                guards.push(crate::engine::container::options::MountGuard::new_dir(
-                    pending.swap_remove(index),
-                ));
-            } else {
-                index += 1;
-            }
-        }
-        Ok(guards)
     }
 
     /// Replace the keychain provider. Used in tests to substitute a stub for
@@ -467,29 +482,20 @@ impl OverlayEngine {
     /// Build the resolved overlay set for a request. Deduplicated by
     /// canonicalized host path; most restrictive permission wins. In a named
     /// project each context directory keeps its own mount instead (see
-    /// `project_contexts`).
+    /// `project_contexts`). The result owns the agent's settings copies.
     pub fn build_overlays(
         &self,
         session: &Session,
         request: &OverlayRequest,
-    ) -> Result<Vec<OverlaySpec>, EngineError> {
-        self.build_overlays_with_credentials(session, request)
-            .map(|(overlays, _)| overlays)
-    }
-
-    /// Build overlays and report the refreshable credential files planted in
-    /// staged settings directories. `build_overlays` remains the compatible
-    /// convenience wrapper for callers that do not need the file metadata.
-    pub fn build_overlays_with_credentials(
-        &self,
-        session: &Session,
-        request: &OverlayRequest,
-    ) -> Result<(Vec<OverlaySpec>, Vec<StagedCredentialFile>), EngineError> {
-        self.build_scoped_overlays(session, request, None, &[])
+    ) -> Result<ResolvedOverlays, EngineError> {
+        self.build_scoped_profile_overlays(session, request, None, &[], None)
     }
 
     /// Directory expressions are untrusted; the separately supplied mounts
     /// are authored by the command (outputs and verified worktree metadata).
+    /// For requests without an agent (setup and teardown phases): an agent's
+    /// settings copies need [`Self::build_scoped_profile_overlays`], whose
+    /// result owns them.
     pub fn build_scoped_overlays(
         &self,
         session: &Session,
@@ -497,7 +503,19 @@ impl OverlayEngine {
         lease_scope: Option<&Path>,
         command_mounts: &[DirectorySpec],
     ) -> Result<(Vec<OverlaySpec>, Vec<StagedCredentialFile>), EngineError> {
-        self.build_scoped_profile_overlays(session, request, lease_scope, command_mounts, None)
+        if request.agent.is_some() {
+            return Err(EngineError::Config(
+                "an agent's overlays must be resolved with their settings copies".into(),
+            ));
+        }
+        let resolved = self.build_scoped_profile_overlays(
+            session,
+            request,
+            lease_scope,
+            command_mounts,
+            None,
+        )?;
+        Ok((resolved.overlays, resolved.credentials))
     }
 
     /// Profile mounts replace only the provider settings delivery. Other
@@ -509,14 +527,17 @@ impl OverlayEngine {
         lease_scope: Option<&Path>,
         command_mounts: &[DirectorySpec],
         profile: Option<&crate::engine::agent::profile_state::ProfileRunState>,
-    ) -> Result<(Vec<OverlaySpec>, Vec<StagedCredentialFile>), EngineError> {
+    ) -> Result<ResolvedOverlays, EngineError> {
         let lease_scope = lease_scope
             .map(std::fs::canonicalize)
             .transpose()
             .map_err(|e| EngineError::Config(format!("lease mount scope: {e}")))?;
         let mut by_key: HashMap<String, OverlaySpec> = HashMap::new();
         let mut staged_credentials = Vec::new();
+        let mut settings = Vec::new();
         let mut settings_keys = std::collections::HashSet::new();
+        // (settings mount, skill mount) guest paths, validated below.
+        let mut nested_skills = Vec::new();
         let project_context_home = ProjectContextHome::resolve(session)?;
 
         // 1. The typed ssh() grant takes the canonical SSH destination when
@@ -601,6 +622,10 @@ impl OverlayEngine {
         //    and the request's container_home so settings paths agree with
         //    user-supplied overlays.
         if let Some(agent) = &request.agent {
+            let container_home = request
+                .container_home
+                .as_deref()
+                .unwrap_or(crate::engine::container::DEFAULT_CONTAINER_HOME);
             let (agent_overlays, staged) = if let Some(profile) = profile {
                 self.profile_settings_overlays(
                     agent,
@@ -608,24 +633,30 @@ impl OverlayEngine {
                         .as_deref()
                         .ok_or_else(|| EngineError::Config("profile definition absent".into()))?,
                     profile,
-                    request
-                        .container_home
-                        .as_deref()
-                        .unwrap_or(crate::engine::container::DEFAULT_CONTAINER_HOME),
+                    container_home,
                     request.materialize_credentials,
                 )?
-            } else {
-                self.agent_settings_overlays(
+            } else if let Some(definition) = definition.as_deref() {
+                let data_home = crate::data::fs::data_paths::data_home(session.env())?;
+                let (staged_settings, credentials) = self.agent_settings_overlays(
                     agent,
-                    definition.as_deref(),
-                    request.yolo,
-                    request.container_home.as_deref(),
-                    request.materialize_credentials,
-                    session.project_membership().is_some(),
-                    crate::data::fs::data_paths::data_home(session.env())
-                        .ok()
-                        .as_deref(),
-                )?
+                    definition,
+                    Path::new(container_home),
+                    &data_home,
+                    agent_settings::SettingsDelivery {
+                        yolo: request.yolo,
+                        materialize_credentials: request.materialize_credentials,
+                        project: session.project_membership().is_some(),
+                    },
+                )?;
+                let overlays = staged_settings
+                    .iter()
+                    .map(StagedSettings::overlay)
+                    .collect();
+                settings = staged_settings;
+                (overlays, credentials)
+            } else {
+                (Vec::new(), Vec::new())
             };
             staged_credentials.extend(staged);
             for spec in agent_overlays {
@@ -671,12 +702,11 @@ impl OverlayEngine {
                     &request.named_skills,
                     &request.container_home,
                 )? {
-                    self.prepare_nested_skill_mount(
+                    nested_skills.extend(self.prepare_nested_skill_mount(
                         &by_key,
                         &settings_keys,
                         &spec,
-                        profile.is_some(),
-                    )?;
+                    )?);
                     let key = OverlayPathResolver::conflict_key(&spec.host_path);
                     insert_or_merge(&mut by_key, key, spec);
                 }
@@ -737,7 +767,28 @@ impl OverlayEngine {
                 .cmp(&b.host_path)
                 .then_with(|| a.container_path.cmp(&b.container_path))
         });
-        Ok((out, staged_credentials))
+        // Pair the final specs: lease mounts may have been canonicalized.
+        let mount_at = |guest: &Path| {
+            out.iter()
+                .find(|spec| spec.container_path == guest)
+                .cloned()
+                .ok_or_else(|| EngineError::Config("a nested skill mount was lost".into()))
+        };
+        let settings_skills = nested_skills
+            .iter()
+            .map(|(parent, skill): &(PathBuf, PathBuf)| {
+                Ok(crate::engine::container::options::SettingsSkillMount::new(
+                    mount_at(parent)?,
+                    mount_at(skill)?,
+                ))
+            })
+            .collect::<Result<_, EngineError>>()?;
+        Ok(ResolvedOverlays {
+            overlays: out,
+            credentials: staged_credentials,
+            settings,
+            settings_skills,
+        })
     }
 
     fn validate_mount_source(&self, path: &Path) -> Result<(), EngineError> {

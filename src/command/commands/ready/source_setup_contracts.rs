@@ -105,9 +105,6 @@ impl ReadyFrontend for Scripted {
     ) -> Result<bool, crate::engine::error::EngineError> {
         panic!("source setup must not ask for a Dockerfile")
     }
-    fn ask_run_audit_on_template(&mut self) -> Result<bool, crate::engine::error::EngineError> {
-        panic!("source setup must not start an audit")
-    }
     fn report_phase(&mut self, _: &crate::data::ready_phase::ReadyPhase) {}
     fn report_summary(&mut self, _: &crate::data::ready_summary::ReadySummary) {}
     fn ask_image_source(&mut self, prompt: &ImageSourcePrompt) -> ImageSourceAnswer {

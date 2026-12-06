@@ -213,8 +213,6 @@ impl ReadyEngine {
         let agent_image_tag = |_: &std::path::Path, agent: &str| {
             crate::data::image_tags::setup_agent_image_tag(&setup, agent)
         };
-        let _ = &self.git_engine;
-        let _ = &self.overlay_engine;
 
         // Resolve the agent once, before any phase (the kit branch included)
         // reads it. An unknown agent fails here, before anything is built or
@@ -854,8 +852,12 @@ impl ReadyEngine {
                 if matches!(self.summary.base_image, StepStatus::Failed(_))
                     || matches!(self.summary.agent_image, StepStatus::Failed(_))
                 {
-                    self.summary.audit =
-                        StepStatus::Failed("the refresh agent image could not be prepared".into());
+                    self.summary.audit = crate::engine::agent::audit::report_launch_failure(
+                        frontend,
+                        &crate::engine::init::AuditRunFailure::launch(
+                            "the audit agent image could not be prepared",
+                        ),
+                    );
                     self.phase = ReadyPhase::RebuildingAfterAudit;
                     return Ok(self.phase.clone());
                 }
@@ -875,19 +877,11 @@ impl ReadyEngine {
                     // --refresh is the explicit request to run the audit.
                     use crate::engine::agent::AgentRunOptions;
 
-                    let (prompt, workspace_plan) = match &self.audit_scope {
-                        Some(scope) => (scope.prompt()?, Some(scope.plan.clone())),
-                        None => {
-                            let relative = dockerfile_path.strip_prefix(self.session.setup_root().path())
-                                .map_err(|_| EngineError::Config("the refresh Dockerfile must be inside the mounted setup root".into()))?;
-                            (
-                                crate::data::templates::audit_prompts::dockerfile_audit_prompt(
-                                    &std::path::Path::new("/workspace").join(relative),
-                                )?,
-                                None,
-                            )
-                        }
-                    };
+                    let (prompt, workspace_plan) = crate::engine::init::AuditScope::request(
+                        self.audit_scope.as_ref(),
+                        &dockerfile_path,
+                        self.session.setup_root().path(),
+                    )?;
 
                     let run_opts = AgentRunOptions {
                         yolo: None,
@@ -913,19 +907,13 @@ impl ReadyEngine {
                         &self.session,
                         &self.options.agent,
                         &run_opts,
+                        &self.options.audit_cancel,
                         frontend,
                     )
                     .await
                     {
                         Ok(()) => StepStatus::Done,
-                        Err(crate::engine::init::AuditRunFailure::Launch(reason)) => {
-                            StepStatus::Failed(format!(
-                                "the refresh agent could not be launched: {reason}"
-                            ))
-                        }
-                        Err(crate::engine::init::AuditRunFailure::Audit(reason)) => {
-                            StepStatus::Failed(reason)
-                        }
+                        Err(failure) => failure.status(),
                     };
                 }
                 ReadyPhase::RebuildingAfterAudit
@@ -1029,11 +1017,8 @@ impl ReadyEngine {
                                 &self.session,
                                 paths.discover_agent_dockerfiles(),
                             );
-                        for agent in skipped {
-                            frontend.write_message(crate::data::message::UserMessage {
-                                level: crate::data::message::MessageLevel::Warning,
-                                text: format!("skipped .awman/Dockerfile.{agent}: no trusted agent definition"),
-                            });
+                        for skip in skipped {
+                            frontend.write_message(skip.warning());
                         }
                         for (agent, dockerfile) in buildable {
                             let result = async {

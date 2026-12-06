@@ -6,8 +6,8 @@ use super::definition::AdditionalDirsMode;
 use super::definition::{
     AgentDefinition, AgentImageSource, AgentOrigin, AgentOutputFormat, CliMajorRequirement,
     CredentialSource, InteractiveModelFallback, InteractiveSeedDelivery, ModeRefusal, ModeSelector,
-    ModelFlagDelivery, NativePlanKind, NativePlanSpec, NativeSettingsPatch, PlanConfigGuard,
-    SelectorArity, SessionStorageDir, SettingsMount, SystemPromptMode,
+    ModelFlagDelivery, NativePlanKind, NativePlanSpec, NativeSettingsPatch, PermissionMode,
+    PlanConfigGuard, SelectorArity, SessionStorageDir, SettingsMount, SystemPromptMode,
 };
 
 /// The eight built-in agents. Same slice as the Layer 0 constant so Layer 0
@@ -231,7 +231,7 @@ pub fn first_party(name: &str) -> Option<AgentDefinition> {
             headless_prompt_in_argv: true,
             auto_flags: strings(&["--auto"]),
             mode_refusals: vec![ModeRefusal {
-                mode: "yolo",
+                mode: PermissionMode::Yolo,
                 reason: "agent 'opencode' (OpenCode 1.x) has no equivalent of --yolo. Use \
                          --auto, or launch without a mode flag and set permissions in \
                          opencode.json."
@@ -316,7 +316,7 @@ pub fn first_party(name: &str) -> Option<AgentDefinition> {
             strict_modes: true,
             requires_private_session: true,
             mode_refusals: vec![ModeRefusal {
-                mode: "auto",
+                mode: PermissionMode::Auto,
                 reason: "agent 'opencode-v2' has no equivalent of --auto: OpenCode 2.x either \
                          asks for each permission or, with its own --auto, approves everything \
                          not explicitly denied. Use --yolo for that behaviour, or launch without \
@@ -408,7 +408,7 @@ pub fn first_party(name: &str) -> Option<AgentDefinition> {
             strict_modes: true,
             requires_private_session: true,
             mode_refusals: vec![ModeRefusal {
-                mode: "auto",
+                mode: PermissionMode::Auto,
                 reason: "agent 'cursor' has no verified equivalent of --auto. Launch without a \
                          mode flag to use Cursor's own allow-list approvals, or use --yolo to \
                          approve everything (--force)."
@@ -459,7 +459,7 @@ pub fn first_party(name: &str) -> Option<AgentDefinition> {
             ],
             yolo_flags: strings(&["--yolo"]),
             mode_refusals: vec![ModeRefusal {
-                mode: "auto",
+                mode: PermissionMode::Auto,
                 reason: "agent 'copilot' has no equivalent of --auto. Launch without a mode \
                          flag to use Copilot's own approvals, or use --yolo to approve \
                          everything."
@@ -856,7 +856,10 @@ fn host_settings_spec(name: &str) -> super::host_settings::HostSettingsSpec {
         trust: {
             use super::host_settings::{WorkspaceTrustFormat as Format, WorkspaceTrustSpec};
             let mapping = match name {
-                "claude" => Some((".claude/.claude.json", Format::ClaudeJson)),
+                "claude" => Some((
+                    super::profile_state::CLAUDE_RUNTIME_CONFIG,
+                    Format::ClaudeJson,
+                )),
                 "codex" => Some((".codex/config.toml", Format::CodexToml)),
                 "copilot" => Some((
                     ".copilot/config.json",

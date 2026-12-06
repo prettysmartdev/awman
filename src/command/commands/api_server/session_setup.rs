@@ -172,10 +172,6 @@ impl ReadyFrontend for SetupReadyFrontend {
         Ok(crate::command::headless::HeadlessDefaults::api().create_dockerfile())
     }
 
-    fn ask_run_audit_on_template(&mut self) -> Result<bool, EngineError> {
-        Ok(crate::command::headless::HeadlessDefaults::api().run_audit_on_template())
-    }
-
     fn report_phase(&mut self, phase: &ReadyPhase) {
         let message = self.bus.transition(|s| s.apply_ready_phase(phase));
         self.log.line(&format!("phase: {phase:?} — {message}"));

@@ -215,22 +215,15 @@ impl AgentImagePreparer {
                 let recipe = if Self::normalize_build_reference(&request.reference)
                     != Self::normalize_build_reference(&parent)
                 {
-                    let bytes = request.read_recipe()?;
-                    let text =
-                        crate::data::image_inputs::bind_project_base(&bytes, &parent, &parent)
-                            .map_err(EngineError::Config)?;
-                    crate::data::fs::private_files::create_private_dir(&recipes)?;
-                    let pinned = tempfile::NamedTempFile::new_in(&recipes)
-                        .map_err(|e| EngineError::io(&recipes, e))?;
-                    std::fs::write(pinned.path(), text)
-                        .map_err(|e| EngineError::io(pinned.path(), e))?;
-                    let ignore = crate::engine::agent::image_freshness::pin_recipe_ignore(
+                    let pinned = crate::engine::agent::image_freshness::PinnedRecipe::stage(
+                        &recipes,
                         &request.context,
                         &request.dockerfile,
-                        pinned.path(),
+                        &request.read_recipe()?,
+                        &parent,
                     )?;
                     request.use_staged_recipe(pinned.path());
-                    Some((pinned, ignore))
+                    Some(pinned)
                 } else {
                     None
                 };

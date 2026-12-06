@@ -29,6 +29,10 @@ pub struct SeedRule {
     pub path: String,
     pub sanitizer: SeedSanitizer,
 }
+/// Where Claude reads its global config at run time: `CLAUDE_CONFIG_DIR`
+/// points at the settings directory, so `~/.claude.json` lives inside it.
+pub(crate) const CLAUDE_RUNTIME_CONFIG: &str = ".claude/.claude.json";
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProfileStateSpec {
     pub identity: HistoryIdentity,
@@ -61,6 +65,13 @@ pub struct ExportedSnapshot {
     pub history_unavailable: Option<String>,
 }
 impl ProfileStateSpec {
+    /// Whether the profile carries Claude's global config.
+    fn claude_config(&self) -> bool {
+        self.settings
+            .iter()
+            .any(|rule| rule.sanitizer == SeedSanitizer::ClaudeConfig)
+    }
+
     /// Stable identity for the provider-owned paths and schemas in this state
     /// contract. Profile manifests use it to refuse imports after an adapter
     /// or provider layout changes under the same custom agent name.
@@ -135,12 +146,7 @@ impl ProfileStateSpec {
     }
 
     fn selected(&self, p: &Path) -> bool {
-        if p == Path::new(".claude/.claude.json")
-            && self
-                .settings
-                .iter()
-                .any(|rule| rule.sanitizer == SeedSanitizer::ClaudeConfig)
-        {
+        if p == Path::new(CLAUDE_RUNTIME_CONFIG) && self.claude_config() {
             return true;
         }
         let path = p.to_string_lossy();
@@ -166,7 +172,7 @@ impl ProfileStateSpec {
         if let Some(rule) = self.settings.iter().find(|r| {
             Path::new(&r.path) == p
                 || (r.sanitizer == SeedSanitizer::ClaudeConfig
-                    && p == Path::new(".claude/.claude.json"))
+                    && p == Path::new(CLAUDE_RUNTIME_CONFIG))
         }) {
             sanitize(&rule.sanitizer, &bytes)
         } else {
@@ -227,12 +233,8 @@ impl ProfileStateSpec {
         if redaction.is_some_and(|r| r.is_retired()) {
             return Err(EngineError::Config("output_incomplete".into()));
         }
-        if self
-            .settings
-            .iter()
-            .any(|rule| rule.sanitizer == SeedSanitizer::ClaudeConfig)
-        {
-            let runtime = tree.join(".claude/.claude.json");
+        if self.claude_config() {
+            let runtime = tree.join(CLAUDE_RUNTIME_CONFIG);
             match std::fs::rename(&runtime, tree.join(".claude.json")) {
                 Ok(()) => {}
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}

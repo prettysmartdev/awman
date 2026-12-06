@@ -68,16 +68,28 @@ pub struct AcpSession {
     /// Named in a start-mode refusal.
     agent_name: String,
     /// Agent stderr and protocol warnings the client's tasks queued.
-    diagnostics: tokio::sync::mpsc::UnboundedReceiver<crate::data::message::UserMessage>,
+    diagnostics: tokio::sync::mpsc::Receiver<crate::data::message::UserMessage>,
+    /// Diagnostics dropped because the queue was full.
+    dropped_diagnostics: Arc<std::sync::atomic::AtomicUsize>,
 }
+
+/// How many diagnostics wait for delivery. Guest output can produce them
+/// faster than a frontend takes them; the excess is counted, not queued.
+const DIAGNOSTICS_QUEUE: usize = 256;
 
 /// The client's diagnostics sink: queues for the session to deliver through
 /// its frontend (`AcpFrontend::report_diagnostic`) or `take_diagnostics`.
-struct QueuedDiagnostics(tokio::sync::mpsc::UnboundedSender<crate::data::message::UserMessage>);
+struct QueuedDiagnostics {
+    queue: tokio::sync::mpsc::Sender<crate::data::message::UserMessage>,
+    dropped: Arc<std::sync::atomic::AtomicUsize>,
+}
 
 impl UserMessageSink for QueuedDiagnostics {
     fn write_message(&mut self, msg: crate::data::message::UserMessage) {
-        let _ = self.0.send(msg);
+        if let Err(tokio::sync::mpsc::error::TrySendError::Full(_)) = self.queue.try_send(msg) {
+            self.dropped
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
     }
     fn replay_queued(&mut self) {}
 }
@@ -88,15 +100,23 @@ impl AcpSession {
         transport: AcpTransport,
         permissions: PermissionPolicy,
     ) -> Self {
-        let (tx, diagnostics) = tokio::sync::mpsc::unbounded_channel();
-        let client = AcpClient::new(transport, Box::new(QueuedDiagnostics(tx)));
-        Self::with_client(execution, client, diagnostics, permissions)
+        let (queue, diagnostics) = tokio::sync::mpsc::channel(DIAGNOSTICS_QUEUE);
+        let dropped = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let client = AcpClient::new(
+            transport,
+            Box::new(QueuedDiagnostics {
+                queue,
+                dropped: dropped.clone(),
+            }),
+        );
+        Self::with_client(execution, client, diagnostics, dropped, permissions)
     }
 
     fn with_client(
         execution: AgentExecution,
         mut client: AcpClient,
-        diagnostics: tokio::sync::mpsc::UnboundedReceiver<crate::data::message::UserMessage>,
+        diagnostics: tokio::sync::mpsc::Receiver<crate::data::message::UserMessage>,
+        dropped_diagnostics: Arc<std::sync::atomic::AtomicUsize>,
         permissions: PermissionPolicy,
     ) -> Self {
         let permissions_rx = client.take_incoming();
@@ -116,16 +136,27 @@ impl AcpSession {
             advertised_modes: None,
             agent_name: "agent".into(),
             diagnostics,
+            dropped_diagnostics,
         }
     }
 
     /// Diagnostics queued so far, for a caller that will not `drive` (a
     /// failed handshake): an ACP auth or startup failure is reported, never
     /// lost with the session.
+    /// Ends with one warning counting any diagnostics the full queue dropped.
     pub fn take_diagnostics(&mut self) -> Vec<crate::data::message::UserMessage> {
         let mut out = Vec::new();
         while let Ok(message) = self.diagnostics.try_recv() {
             out.push(message);
+        }
+        let dropped = self
+            .dropped_diagnostics
+            .swap(0, std::sync::atomic::Ordering::Relaxed);
+        if dropped > 0 {
+            out.push(crate::data::message::UserMessage {
+                level: crate::data::message::MessageLevel::Warning,
+                text: format!("{dropped} agent diagnostics dropped (too many to deliver)"),
+            });
         }
         out
     }

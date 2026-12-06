@@ -6,6 +6,7 @@ use crate::data::{
     message::{UserMessage, UserMessageSink},
     session::SessionOpenOptions,
 };
+use crate::engine::overlay::OverlayEngine;
 use awman_test_support::{TestCase, TestSandbox};
 use std::{
     collections::HashMap,
@@ -81,9 +82,6 @@ impl ReadyFrontend for Frontend {
     fn ask_create_dockerfile(&mut self, _: &Path) -> Result<bool, EngineError> {
         panic!("host-auth checks must not prompt for a Dockerfile")
     }
-    fn ask_run_audit_on_template(&mut self) -> Result<bool, EngineError> {
-        panic!("host-auth checks must not start an audit")
-    }
     fn report_phase(&mut self, _: &ReadyPhase) {}
     fn report_summary(&mut self, _: &ReadySummary) {}
     fn report_ping(&mut self, result: &LocalAgentPingResult) {
@@ -141,8 +139,6 @@ fn engine_with(
         None,
         sandbox.awman_home(),
         session,
-        Arc::new(GitEngine::with_env(env)),
-        overlay,
         runtime,
         agent_engine,
         ReadyEngineOptions {
@@ -155,6 +151,7 @@ fn engine_with(
             env_passthrough: None,
             preparation,
             audit_launcher: Arc::new(NoAudits),
+            audit_cancel: Default::default(),
         },
     );
     engine.host_agent = pinger;
@@ -455,8 +452,6 @@ async fn ready_build_failure_is_still_a_failed_stage_not_an_image_stale_warning(
         None,
         sandbox.awman_home(),
         session,
-        Arc::new(GitEngine::with_env(env)),
-        overlay.clone(),
         runtime.clone(),
         Arc::new(AgentEngine::new(overlay, runtime.clone())),
         ReadyEngineOptions {
@@ -469,6 +464,7 @@ async fn ready_build_failure_is_still_a_failed_stage_not_an_image_stale_warning(
             env_passthrough: None,
             preparation: crate::data::preparation::PreparationPolicy::Full,
             audit_launcher: Arc::new(NoAudits),
+            audit_cancel: Default::default(),
         },
     );
     engine.phase = ReadyPhase::BuildingBaseImage;
@@ -906,8 +902,6 @@ fn importing_engine(
         resolved,
         sandbox.awman_home(),
         Arc::new(session),
-        Arc::new(GitEngine::with_env(env)),
-        overlay,
         store,
         agent_engine,
         ReadyEngineOptions {
@@ -920,6 +914,7 @@ fn importing_engine(
             env_passthrough: None,
             preparation: PreparationPolicy::Full,
             audit_launcher: Arc::new(NoAudits),
+            audit_cancel: Default::default(),
         },
     )
 }
@@ -990,8 +985,9 @@ async fn an_installed_image_without_a_source_stays_done() {
 
 /// These contracts never reach an audit; a launch here is a test failure.
 struct NoAudits;
+#[async_trait::async_trait]
 impl crate::engine::agent::audit::AuditLauncher for NoAudits {
-    fn build(
+    async fn build(
         &self,
         _: &crate::data::session::Session,
         agent: &crate::data::session::AgentName,
