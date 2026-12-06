@@ -738,10 +738,7 @@ mod cancellation_contracts {
             std::thread::scope(|scope| {
                 let worker = scope.spawn(move || {
                     let request = DialogRequest::WorkflowStepConfirm(
-                        crate::data::dialog::WorkflowStepConfirmState {
-                            completed_step: "build".into(),
-                            next_step: "test".into(),
-                        },
+                        crate::data::dialog::WorkflowStepConfirmState::new("build", "test"),
                     );
                     if report {
                         frontend.ask_report_dialog("build", request)

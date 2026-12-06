@@ -1,4 +1,4 @@
-//! `MountScopeFrontend` impl for the TUI.
+//! `MountScopeFrontend` impl for the instance host (TUI, web and relayed CLI).
 
 use std::path::Path;
 
@@ -16,14 +16,18 @@ impl MountScopeFrontend for InstanceCommandFrontend {
         if let Some(defaults) = self.cli_defaults() {
             return Ok(defaults.mount_scope());
         }
+        let prompt = crate::command::prompts::mount_scope(git_root, cwd);
+        let dismissed = prompt
+            .default_on_dismiss
+            .unwrap_or(MountScopeDecision::Abort);
         let response = self.ask_dialog(DialogRequest::MountScope(MountScopeState {
             git_root: git_root.display().to_string(),
             cwd: cwd.display().to_string(),
+            prompt,
         }))?;
         Ok(match response {
-            DialogResponse::Char('r') => MountScopeDecision::MountGitRoot,
-            DialogResponse::Char('c') => MountScopeDecision::MountCurrentDirOnly,
-            _ => MountScopeDecision::Abort,
+            DialogResponse::MountScope(decision) => decision,
+            _ => dismissed,
         })
     }
 }

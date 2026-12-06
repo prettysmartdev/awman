@@ -101,11 +101,36 @@ pub enum DialogResponse {
     /// The answer to a `WorkflowControlBoard` or `WorkflowStepConfirm`, as
     /// the engine's own choice rather than a key a frontend picked.
     Workflow(WorkflowChoice),
+    /// The answer to a `MountScope` question: one of its prompt's values.
+    MountScope(MountScopeDecision),
+    /// The answer to an `AgentAuth` question: one of its prompt's values.
+    AgentAuth(AgentAuthDecision),
+}
+
+/// How much of the repository a launch below the Git root mounts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MountScopeDecision {
+    MountGitRoot,
+    MountCurrentDirOnly,
+    Abort,
+}
+
+/// Whether an agent's host credentials are injected into its container.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentAuthDecision {
+    /// Inject them, and remember the consent.
+    Accept,
+    /// Do not inject them, and remember the refusal.
+    Decline,
+    /// Do not inject them this time; ask again at the next launch.
+    DeclineOnce,
 }
 
 /// One answer to the Workflow Control Board or the step-complete question.
 ///
-/// Layer 2 owns this table: which choices a board offers
+/// Layer 2 owns this table: which choices a board shows and offers
 /// ([`WorkflowControlBoardState::choices`]), what each is called, and the key
 /// a keyed frontend types for it ([`WorkflowChoice::key`]). Frontends send
 /// the choice itself, so no frontend can invent a key the engine misreads.
@@ -147,45 +172,88 @@ impl WorkflowChoice {
     }
 }
 
-/// The choice among `choices` whose key is `key`.
+/// The available choice among `choices` whose key is `key`.
 pub fn workflow_choice_for_key(
-    choices: &[(WorkflowChoice, String)],
+    choices: &[WorkflowChoiceOption],
     key: char,
 ) -> Option<WorkflowChoice> {
     choices
         .iter()
-        .map(|(choice, _)| *choice)
+        .filter(|option| option.available)
+        .map(|option| option.choice)
         .find(|choice| choice.key() == key)
 }
 
+/// One workflow choice as a board or the step-complete question shows it.
+/// Layer 2 words the label and decides availability; a frontend adds only
+/// its key, glyph or button.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct WorkflowChoiceOption {
+    pub choice: WorkflowChoice,
+    pub label: String,
+    /// False when the choice is shown but cannot be taken now; the engine
+    /// refuses it.
+    pub available: bool,
+    /// Why an unavailable choice cannot be taken, when there is a reason to
+    /// give.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unavailable_reason: Option<String>,
+}
+
+impl WorkflowChoiceOption {
+    /// `choice`, available.
+    pub fn offered(choice: WorkflowChoice, label: impl Into<String>) -> Self {
+        Self::when(choice, label, true, None)
+    }
+
+    /// `choice`, available only when `available`, with `reason` shown while
+    /// it is not.
+    pub fn when(
+        choice: WorkflowChoice,
+        label: impl Into<String>,
+        available: bool,
+        reason: Option<String>,
+    ) -> Self {
+        Self {
+            choice,
+            label: label.into(),
+            available,
+            unavailable_reason: if available { None } else { reason },
+        }
+    }
+}
+
+/// Whether `choices` lets `choice` be taken now.
+pub fn offers_choice(choices: &[WorkflowChoiceOption], choice: WorkflowChoice) -> bool {
+    choices.iter().any(|o| o.available && o.choice == choice)
+}
+
+/// The Workflow Control Board, as Layer 2 words it.
+///
+/// Layer 2 (`control_board_state_with`) builds the whole table: which
+/// choices the board shows, their labels, which are available and why the
+/// others are not, its title and what Esc is called. Frontends render it and
+/// send the chosen [`WorkflowChoice`]; they keep only their keys, glyphs and
+/// layout.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct WorkflowControlBoardState {
+    pub title: String,
     pub step_name: String,
-    pub can_launch_next: bool,
-    pub can_continue_current: bool,
-    pub can_restart: bool,
-    pub can_go_back: bool,
-    pub can_finish: bool,
-    /// Human-readable reason explaining why "continue in current container"
-    /// is not available (e.g. "next step uses a different agent"). Rendered
-    /// in DarkGray underneath the disabled `[↓]` line so users understand
-    /// why it's greyed out.
-    pub continue_unavailable_reason: Option<String>,
-    pub cancel_to_previous_unavailable_reason: Option<String>,
-    pub finish_workflow_unavailable_reason: Option<String>,
-    /// Reason "Restart current step" is unavailable — set in a parallel group
-    /// where restart applies only to the focused container (WI-0096 §10).
-    /// Rendered in DarkGray under the dimmed Restart line.
-    pub restart_unavailable_reason: Option<String>,
+    /// The board was opened by the focused step's failure (its container
+    /// exited); `failure_lines` then describe that failure.
+    pub failed: bool,
+    /// The choices in display order: the four arrows (next in a new
+    /// container, next in the same container, restart, back), finish, retry
+    /// when a failed parallel peer can be relaunched, pause and abort. An
+    /// unavailable choice is shown with its reason; the engine refuses it.
+    pub choices: Vec<WorkflowChoiceOption>,
     /// Whether Esc hides the board while keeping the workflow active,
     /// including final review after containers exit. Copied from
-    /// `AvailableActions::can_dismiss`; [p] remains an explicit pause.
+    /// `AvailableActions::can_dismiss`. Otherwise Esc pauses; Pause stays an
+    /// explicit choice either way.
     pub can_dismiss: bool,
-    /// Custom label for the right-arrow (launch-next) action, copied from
-    /// `AvailableActions.launch_next_label`. `None` renders the default
-    /// "Next: new container". The dynamic leader step sets this to
-    /// "Start dynamic workflow".
-    pub launch_next_label: Option<String>,
+    /// What Esc (`Dismissed`) is called on this board.
+    pub dismiss_label: String,
     /// The step this Workflow Control Board's actions apply to (WI-0096 §10).
     /// In a parallel group this is the currently-focused container. Defaults to
     /// `step_name` for single-step workflows.
@@ -204,102 +272,83 @@ pub struct WorkflowControlBoardState {
     /// when the step is still running.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status_line: Option<String>,
-    /// A peer in the still-running parallel group that already failed and
-    /// can be relaunched now with `[r]`, copied from
-    /// `AvailableActions::retry_failed_step`. Rendered as a red line below the
-    /// arrow options.
-    pub retry_failed_step: Option<String>,
     /// True when the board was opened while a parallel group is running. The
     /// arrows then act on the whole group, and their labels say so.
     pub in_parallel_group: bool,
 }
 
 impl WorkflowControlBoardState {
-    /// The choices this board offers, in display order, each with its label.
-    /// Esc (`Dismissed`) is always available besides these: it dismisses a
-    /// running step's board and pauses otherwise.
-    pub fn choices(&self) -> Vec<(WorkflowChoice, String)> {
-        let group = self.in_parallel_group;
-        let mut choices = Vec::new();
-        if self.can_launch_next {
-            let label = self.launch_next_label.clone().unwrap_or_else(|| {
-                if group {
-                    "Next (cancel group)".into()
-                } else {
-                    "Next: new container".into()
-                }
-            });
-            choices.push((WorkflowChoice::LaunchNext, label));
-        }
-        if self.can_continue_current {
-            choices.push((
-                WorkflowChoice::ContinueCurrent,
-                "Next: same container".into(),
-            ));
-        }
-        if self.can_restart && self.restart_unavailable_reason.is_none() {
-            let label = if group {
-                "Restart group / agent"
-            } else {
-                "Restart current step"
-            };
-            choices.push((WorkflowChoice::RestartCurrent, label.into()));
-        }
-        if self.can_go_back {
-            let label = if group {
-                "Back (cancel group)"
-            } else {
-                "Cancel to previous step"
-            };
-            choices.push((WorkflowChoice::CancelToPrevious, label.into()));
-        }
-        if self.can_finish {
-            choices.push((WorkflowChoice::FinishWorkflow, "Finish workflow".into()));
-        }
-        if let Some(step) = &self.retry_failed_step {
-            choices.push((
-                WorkflowChoice::RetryFailedStep,
-                format!("Retry failed step '{step}'"),
-            ));
-        }
-        choices.push((WorkflowChoice::Pause, "Pause".into()));
-        choices.push((WorkflowChoice::Abort, "Abort".into()));
-        choices
+    /// The option for `choice`, when the board shows it.
+    pub fn option(&self, choice: WorkflowChoice) -> Option<&WorkflowChoiceOption> {
+        self.choices.iter().find(|o| o.choice == choice)
+    }
+
+    /// Whether the board lets `choice` be taken now.
+    pub fn offers(&self, choice: WorkflowChoice) -> bool {
+        offers_choice(&self.choices, choice)
     }
 }
 
+/// The lighter question asked when a step completes and the next one is
+/// known.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct WorkflowStepConfirmState {
     pub completed_step: String,
     pub next_step: String,
+    pub title: String,
+    pub question: String,
+    /// Advance, or open the full control board.
+    pub choices: Vec<WorkflowChoiceOption>,
+    /// What Esc (`Dismissed`) is called: it pauses the workflow.
+    pub dismiss_label: String,
 }
 
 impl WorkflowStepConfirmState {
-    /// The choices the step-complete question offers besides Esc (pause).
-    pub fn choices(&self) -> Vec<(WorkflowChoice, String)> {
-        vec![
-            (
-                WorkflowChoice::LaunchNext,
-                format!("Advance to '{}'", self.next_step),
-            ),
-            (
-                WorkflowChoice::OpenControlBoard,
-                "Workflow control board".into(),
-            ),
-        ]
+    pub fn new(completed_step: impl Into<String>, next_step: impl Into<String>) -> Self {
+        let (completed_step, next_step) = (completed_step.into(), next_step.into());
+        Self {
+            title: "Step Complete".into(),
+            question: format!("Step '{completed_step}' done. Advance to '{next_step}'?"),
+            choices: vec![
+                WorkflowChoiceOption::offered(
+                    WorkflowChoice::LaunchNext,
+                    format!("Advance to '{next_step}'"),
+                ),
+                WorkflowChoiceOption::offered(
+                    WorkflowChoice::OpenControlBoard,
+                    "Workflow control board",
+                ),
+            ],
+            dismiss_label: "Pause".into(),
+            completed_step,
+            next_step,
+        }
+    }
+
+    /// The option for `choice`, when the question shows it.
+    pub fn option(&self, choice: WorkflowChoice) -> Option<&WorkflowChoiceOption> {
+        self.choices.iter().find(|o| o.choice == choice)
     }
 }
 
+/// The question asked when the working directory is below the Git root.
+/// `prompt` (`command::prompts::mount_scope`) holds its wording, its choices
+/// and what a dismissal answers.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct MountScopeState {
     pub git_root: String,
     pub cwd: String,
+    pub prompt: Prompt<MountScopeDecision>,
 }
 
+/// The first-run question about injecting an agent's host credentials.
+/// `prompt` (`command::prompts::agent_auth`) holds its wording, its choices
+/// and what a dismissal answers.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct AgentAuthState {
     pub agent_name: String,
     pub env_vars: Vec<String>,
+    pub prompt: Prompt<AgentAuthDecision>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -371,15 +420,20 @@ impl DialogRequest {
                     || matches!(response, R::Cancel | R::Dismissed)
             }
             Self::WorkflowControlBoard(board) => {
-                matches!(response, R::Workflow(choice) if board.choices().iter().any(|(c, _)| c == choice))
+                matches!(response, R::Workflow(choice) if board.offers(*choice))
                     || matches!(response, R::Cancel | R::Dismissed)
             }
             Self::WorkflowStepConfirm(confirm) => {
-                matches!(response, R::Workflow(choice) if confirm.choices().iter().any(|(c, _)| c == choice))
+                matches!(response, R::Workflow(choice) if offers_choice(&confirm.choices, *choice))
                     || matches!(response, R::Cancel | R::Dismissed)
             }
-            Self::MountScope(_) | Self::AgentAuth(_) => {
-                matches!(response, R::Char(_) | R::Cancel | R::Dismissed)
+            Self::MountScope(state) => {
+                matches!(response, R::MountScope(d) if state.prompt.choices.iter().any(|c| c.value == *d))
+                    || matches!(response, R::Cancel | R::Dismissed)
+            }
+            Self::AgentAuth(state) => {
+                matches!(response, R::AgentAuth(d) if state.prompt.choices.iter().any(|c| c.value == *d))
+                    || matches!(response, R::Cancel | R::Dismissed)
             }
         }
     }
@@ -451,5 +505,42 @@ impl ReviewRequest {
     pub fn with_note(mut self, note: String) -> Self {
         self.note = note;
         self
+    }
+}
+
+#[cfg(test)]
+mod web_fixture_tests {
+    use super::*;
+
+    /// The web's dialog fixtures are the wire Rust speaks: every request
+    /// and answer decodes, and a request encodes back to the same JSON.
+    #[test]
+    fn the_web_dialog_fixtures_round_trip() {
+        let requests: Vec<serde_json::Value> = serde_json::from_str(include_str!(
+            "../../web/test/lib/fixtures/dialog-requests.json"
+        ))
+        .unwrap();
+        for value in requests {
+            let request: DialogRequest =
+                serde_json::from_value(value.clone()).unwrap_or_else(|e| panic!("{e}: {value}"));
+            // The Layer 2 tables the web renders are exactly the wire.
+            if matches!(
+                request,
+                DialogRequest::WorkflowControlBoard(_)
+                    | DialogRequest::WorkflowStepConfirm(_)
+                    | DialogRequest::MountScope(_)
+                    | DialogRequest::AgentAuth(_)
+            ) {
+                assert_eq!(serde_json::to_value(&request).unwrap(), value);
+            }
+        }
+        let responses: Vec<serde_json::Value> = serde_json::from_str(include_str!(
+            "../../web/test/lib/fixtures/dialog-responses.json"
+        ))
+        .unwrap();
+        for value in responses {
+            serde_json::from_value::<DialogResponse>(value.clone())
+                .unwrap_or_else(|e| panic!("{e}: {value}"));
+        }
     }
 }

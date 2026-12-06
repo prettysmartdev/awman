@@ -28,15 +28,15 @@ fn operation_error(
     issues: &[ProjectIssueWire],
     labels: IssueLabels,
 ) -> String {
-    use crate::frontend::tui::project_remediation::with_remediation;
-    let mut error = format!("{} ({code})", with_remediation(message, code));
+    use crate::frontend::tui::project_remediation::{with_remediation, with_wire_remediation};
+    let mut error = format!("{} ({code})", with_wire_remediation(message, code));
     for issue in issues {
         error.push('\n');
         if let IssueLabels::WizardField = labels {
             error.push_str(&project_wizard::field_label(issue.field));
             error.push_str(": ");
         }
-        error.push_str(&with_remediation(&issue.message, issue.code.as_str()));
+        error.push_str(&with_remediation(&issue.message, issue.code));
     }
     error
 }
@@ -679,8 +679,8 @@ impl App {
                     if let Some(dialog) = self.projects.delete.as_mut() {
                         let mut error =
                             operation_error(&code, &message, &issues, IssueLabels::Plain);
-                        if let Some(step) =
-                            crate::frontend::tui::project_remediation::delete_remediation(&code)
+                        if let Some(step) = crate::data::project::ProjectErrorCode::from_wire(&code)
+                            .and_then(crate::frontend::tui::project_remediation::delete_remediation)
                         {
                             error.push('\n');
                             error.push_str(step);

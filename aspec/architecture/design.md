@@ -127,8 +127,17 @@ versions. Existing files are not deleted or renamed by path resolution.
 - Error classification lives on the error: `exit_code`, `stage`, `code` and
   `http_status` are methods of `CommandError` (and `exit_code` of
   `EngineError` and `DataError`), with exhaustive matches. The API derives a
-  command failure's HTTP status from `CommandError::http_status` alone, for
-  admission errors and queued results alike. Project failures carry a typed
+  command failure's code and HTTP status from `CommandError::code` and
+  `CommandError::http_status` alone (`ApiError::from_command_error`), for
+  every admission stage (session creation, argument validation, command
+  admission) and queued results alike; malformed input with no more specific
+  variant is `CommandError::InvalidRequest`, never `Other`. A stored
+  automation command's exit code has one rule too
+  (`automation::launch::automation_exit_code`): the provider's nonzero exit
+  first, then a cancellation (130), and a failed automation is never 0 — for
+  a foreground run's profile completion (which reads the exit the run's
+  finish left) and for the daemon's crash recovery (exit unknown) alike.
+  Project failures carry a typed
   `ProjectErrorCode` (`src/data/project/error_code.rs`), whose wire spelling
   and HTTP status are decided there once.
 
@@ -142,8 +151,13 @@ versions. Existing files are not deleted or renamed by path resolution.
 
 **Frontends must NOT**:
 - Implement agent selection or default logic
-- Compute workflow step options
+- Compute workflow step options (a Workflow Control Board request carries
+  its choices with labels, availability and reasons; frontends add only
+  keys, glyphs and layout)
 - Validate unsupplied flags
+- Answer a typed dialog with a character: the mount-scope and
+  agent-credentials questions carry their `Prompt<D>` and are answered with
+  its decision
 
 ### Layer 4: Binary (`src/main.rs`)
 - Single entry point

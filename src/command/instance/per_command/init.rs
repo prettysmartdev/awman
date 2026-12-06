@@ -19,10 +19,7 @@ impl InitFrontend for InstanceCommandFrontend {
             title: "Replace aspec?".into(),
             body: "An aspec/ folder already exists. Replace it with fresh templates?".into(),
         })?;
-        Ok(matches!(
-            response,
-            DialogResponse::Yes | DialogResponse::Char('y')
-        ))
+        Ok(matches!(response, DialogResponse::Yes))
     }
 
     fn ask_run_audit(&mut self) -> Result<bool, EngineError> {
@@ -33,10 +30,7 @@ impl InitFrontend for InstanceCommandFrontend {
             title: "Run audit?".into(),
             body: "Run the audit to check the project setup?".into(),
         })?;
-        Ok(matches!(
-            response,
-            DialogResponse::Yes | DialogResponse::Char('y')
-        ))
+        Ok(matches!(response, DialogResponse::Yes))
     }
 
     fn ask_work_items_setup(&mut self) -> Result<Option<WorkItemsConfig>, EngineError> {

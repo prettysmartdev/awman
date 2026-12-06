@@ -19,29 +19,24 @@ pub(crate) fn render_dialog(
         return R::Interrupted;
     }
     match request {
-        DialogRequest::MountScope(state) => {
-            use crate::command::commands::mount_scope::{MountScopeDecision, MountScopeFrontend};
-            match frontend.ask_mount_scope(
-                std::path::Path::new(&state.git_root),
-                std::path::Path::new(&state.cwd),
-            ) {
-                Ok(MountScopeDecision::MountGitRoot) => R::Char('r'),
-                Ok(MountScopeDecision::MountCurrentDirOnly) => R::Char('c'),
-                _ => R::Cancel,
+        // Both questions are answered with the prompt's own decision; a
+        // headless run gives the CLI profile's answer, as a local one does.
+        DialogRequest::MountScope(state) => R::MountScope(if frontend.non_interactive {
+            frontend.headless.mount_scope()
+        } else {
+            match frontend.pick_from_prompt(&safe_prompt(&state.prompt)) {
+                Ok(decision) => decision,
+                Err(_) => return R::Dismissed,
             }
-        }
-        DialogRequest::AgentAuth(state) => {
-            use crate::command::commands::agent_auth::{AgentAuthDecision, AgentAuthFrontend};
-            let Ok(agent) = crate::data::session::AgentName::new(&state.agent_name) else {
-                return R::Cancel;
-            };
-            let names: Vec<&str> = state.env_vars.iter().map(String::as_str).collect();
-            match frontend.ask_agent_auth_consent(&agent, &names) {
-                Ok(AgentAuthDecision::Accept) => R::Yes,
-                Ok(AgentAuthDecision::Decline) => R::No,
-                _ => R::Char('o'),
+        }),
+        DialogRequest::AgentAuth(state) => R::AgentAuth(if frontend.non_interactive {
+            frontend.headless.agent_auth_consent()
+        } else {
+            match frontend.pick_from_prompt(&safe_prompt(&state.prompt)) {
+                Ok(decision) => decision,
+                Err(_) => return R::Dismissed,
             }
-        }
+        }),
         DialogRequest::TerminalRestore => R::Dismissed,
         DialogRequest::TerminalRelease { .. } => R::Yes,
         // Headless answers are resolved by Layer 2 from the CLI profile.
@@ -118,18 +113,28 @@ pub(crate) fn render_dialog(
             }
             keyed(&safe_text(&body), &review.keys)
         }
-        DialogRequest::WorkflowStepConfirm(state) => workflow_keyed(
-            &safe_line(&format!(
-                "{} completed. Next: {}",
-                state.completed_step, state.next_step
-            )),
-            &state.choices(),
-        ),
-        DialogRequest::WorkflowControlBoard(state) => {
-            workflow_keyed(&safe_line(&state.step_name), &state.choices())
+        DialogRequest::WorkflowStepConfirm(state) => {
+            workflow_keyed(&safe_line(&state.question), &state.choices)
         }
+        DialogRequest::WorkflowControlBoard(state) => workflow_keyed(
+            &safe_line(&format!("{}: {}", state.title, state.step_name)),
+            &state.choices,
+        ),
         DialogRequest::ConfigShow { .. } => R::Dismissed,
     }
+}
+
+/// A relayed prompt with its text made safe for the terminal.
+fn safe_prompt<D: Clone>(
+    prompt: &crate::data::prompt::Prompt<D>,
+) -> crate::data::prompt::Prompt<D> {
+    let mut safe = prompt.clone();
+    safe.title = safe_line(&prompt.title);
+    safe.body = safe_text(&prompt.body);
+    for choice in &mut safe.choices {
+        choice.label = safe_line(&choice.label);
+    }
+    safe
 }
 
 /// Ask a keyed question and answer the key typed, `Dismissed` otherwise.
@@ -152,11 +157,12 @@ fn keyed(body: &str, keys: &[(char, String)]) -> DialogResponse {
 /// choice, and answer the choice typed.
 fn workflow_keyed(
     body: &str,
-    choices: &[(crate::data::dialog::WorkflowChoice, String)],
+    choices: &[crate::data::dialog::WorkflowChoiceOption],
 ) -> DialogResponse {
     let keys: Vec<(char, String)> = choices
         .iter()
-        .map(|(choice, label)| (choice.key(), label.clone()))
+        .filter(|option| option.available)
+        .map(|option| (option.choice.key(), safe_line(&option.label)))
         .collect();
     match keyed(body, &keys) {
         DialogResponse::Char(key) => crate::data::dialog::workflow_choice_for_key(choices, key)

@@ -955,26 +955,31 @@ export interface ConfigEditRequest {
   global: boolean;
 }
 
+// Rust: data::dialog::WorkflowChoiceOption — Layer 2 words the label and decides availability.
+export interface WorkflowChoiceOption {
+  choice: WorkflowChoice;
+  label: string;
+  /** false: shown, but the engine refuses it now */
+  available: boolean;
+  unavailable_reason?: string | null;
+}
+
 // Rust: data::dialog::WorkflowControlBoardState
 export interface WorkflowControlBoardState {
+  title: string;
   step_name: string;
-  can_launch_next: boolean;
-  can_continue_current: boolean;
-  can_restart: boolean;
-  can_go_back: boolean;
-  can_finish: boolean;
-  continue_unavailable_reason: string | null;
-  cancel_to_previous_unavailable_reason: string | null;
-  finish_workflow_unavailable_reason: string | null;
-  restart_unavailable_reason: string | null;
+  /** opened by the focused step's failure; failure_lines describe it */
+  failed: boolean;
+  /** display order: the four arrows, finish, retry (when offered), pause, abort */
+  choices: WorkflowChoiceOption[];
+  /** Esc hides the board and keeps the workflow active; otherwise Esc pauses */
   can_dismiss: boolean;
-  launch_next_label: string | null;
+  dismiss_label: string;
   focused_step_name: string;
   parallel_peer_count: number;
   parallel_peers_running: number;
   failure_lines: string[];
   status_line?: string | null;
-  retry_failed_step: string | null;
   in_parallel_group: boolean;
 }
 
@@ -982,18 +987,38 @@ export interface WorkflowControlBoardState {
 export interface WorkflowStepConfirmState {
   completed_step: string;
   next_step: string;
+  title: string;
+  question: string;
+  choices: WorkflowChoiceOption[];
+  /** Esc pauses the workflow */
+  dismiss_label: string;
 }
+
+// Rust: data::prompt::Prompt<D> — a Layer 2 question: title, body, keyed choices and the dismissal answer.
+export interface PromptOf<V extends string> {
+  title: string;
+  body: string;
+  choices: { key: string; label: string; value: V }[];
+  default_on_dismiss: V | null;
+}
+
+// Rust: data::dialog::MountScopeDecision (rename_all = snake_case)
+export type MountScopeDecision = 'mount_git_root' | 'mount_current_dir_only' | 'abort';
+// Rust: data::dialog::AgentAuthDecision (rename_all = snake_case)
+export type AgentAuthDecision = 'accept' | 'decline' | 'decline_once';
 
 // Rust: data::dialog::MountScopeState
 export interface MountScopeState {
   git_root: string;
   cwd: string;
+  prompt: PromptOf<MountScopeDecision>;
 }
 
 // Rust: data::dialog::AgentAuthState
 export interface AgentAuthState {
   agent_name: string;
   env_vars: string[];
+  prompt: PromptOf<AgentAuthDecision>;
 }
 
 /* workflow prerequisite report (ReviewBody::Prerequisites) */
@@ -1160,7 +1185,11 @@ export type DialogResponse =
   | { kind: 'dismissed' }
   | { kind: 'config_edit'; value: ConfigEditRequest }
   /** The answer to a workflow control board or step-complete question. */
-  | { kind: 'workflow'; value: WorkflowChoice };
+  | { kind: 'workflow'; value: WorkflowChoice }
+  /** The answer to a mount_scope question: one of its prompt's values. */
+  | { kind: 'mount_scope'; value: MountScopeDecision }
+  /** The answer to an agent_auth question: one of its prompt's values. */
+  | { kind: 'agent_auth'; value: AgentAuthDecision };
 
 // Rust: data::dialog::WorkflowChoice (rename_all = snake_case)
 export type WorkflowChoice =
@@ -1890,6 +1919,8 @@ export const DIALOG_RESPONSE_KINDS = [
   'dismissed',
   'config_edit',
   'workflow',
+  'mount_scope',
+  'agent_auth',
 ] as const;
 
 export const UI_REQUEST_NAMES = [

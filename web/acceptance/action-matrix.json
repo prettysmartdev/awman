@@ -869,15 +869,15 @@
       "title": "Mount scope question for a subdirectory",
       "tui": {
         "key": "r / c / a / Esc",
-        "interaction": "DialogRequest::MountScope{git_root, cwd}: r = Git root, c = current directory, a or Esc = abort (any other character is sent and treated as abort)"
+        "interaction": "DialogRequest::MountScope{git_root, cwd, prompt}: the keys, labels and Esc answer are the prompt's (r = Git root, c = current directory, a or Esc = abort); other characters are ignored"
       },
       "daemon": {
         "kind": "frontend_frame",
-        "detail": "DialogRequest::MountScope → DialogResponse::Char('r'|'c') / Dismissed"
+        "detail": "DialogRequest::MountScope → DialogResponse::MountScope(mount_git_root | mount_current_dir_only | abort) / Dismissed (= abort)"
       },
       "browser": {
         "availability": "available",
-        "control": "dialog with 'Git root' and 'Current directory' buttons (the web key for Git root is g and sends Char('r'); the TUI key is r)",
+        "control": "dialog with the prompt's buttons (the web key for Git root is g; the TUI key is r)",
         "shortcut": "g / c / Esc",
         "alt_shortcut": null,
         "reason": null
@@ -3620,7 +3620,7 @@
       "title": "Next step in a new container",
       "tui": {
         "key": "→",
-        "interaction": "only when can_launch_next"
+        "interaction": "only when the board offers launch_next (its choices entry is available)"
       },
       "daemon": {
         "kind": "frontend_frame",
@@ -3652,7 +3652,7 @@
       "title": "Next step in the same container",
       "tui": {
         "key": "↓",
-        "interaction": "only when can_continue_current"
+        "interaction": "only when the board offers continue_current (its choices entry is available)"
       },
       "daemon": {
         "kind": "frontend_frame",
@@ -3684,7 +3684,7 @@
       "title": "Restart the current step",
       "tui": {
         "key": "↑",
-        "interaction": "only when can_restart"
+        "interaction": "only when the board offers restart_current (its choices entry is available)"
       },
       "daemon": {
         "kind": "frontend_frame",
@@ -3716,7 +3716,7 @@
       "title": "Cancel to the previous step",
       "tui": {
         "key": "←",
-        "interaction": "only when can_go_back"
+        "interaction": "only when the board offers cancel_to_previous (its choices entry is available)"
       },
       "daemon": {
         "kind": "frontend_frame",
@@ -3748,7 +3748,7 @@
       "title": "Finish the workflow",
       "tui": {
         "key": "Enter",
-        "interaction": "only when can_finish"
+        "interaction": "only when the board offers finish_workflow (its choices entry is available)"
       },
       "daemon": {
         "kind": "frontend_frame",
@@ -3912,7 +3912,7 @@
       },
       "daemon": {
         "kind": "frontend_frame",
-        "detail": "WorkflowControlBoardState can_* and *_unavailable_reason"
+        "detail": "WorkflowControlBoardState.choices: available false with unavailable_reason"
       },
       "browser": {
         "availability": "available",
@@ -5518,11 +5518,11 @@
       },
       "daemon": {
         "kind": "frontend_frame",
-        "detail": "DialogRequest{kind: mount_scope} ⇒ Char('r'|'c') | Dismissed"
+        "detail": "DialogRequest{kind: mount_scope} ⇒ MountScope(mount_git_root | mount_current_dir_only | abort) | Dismissed"
       },
       "browser": {
         "availability": "available",
-        "control": "Git root / Current directory buttons (web key g sends Char('r'); the TUI key is r)",
+        "control": "the prompt's buttons (web key g picks the Git root; the TUI key is r)",
         "shortcut": "g / c / Esc",
         "alt_shortcut": null,
         "reason": null
@@ -5545,17 +5545,17 @@
       "screen": "dialogs",
       "title": "DialogRequest::agent_auth",
       "tui": {
-        "key": "y / n / o / Esc (accept, decline, decline once)",
+        "key": "the prompt's keys: y / n / o, Esc = decline once",
         "interaction": "rendered from the request; wording from the engine"
       },
       "daemon": {
         "kind": "frontend_frame",
-        "detail": "DialogRequest{kind: agent_auth} ⇒ Char(key) | Dismissed"
+        "detail": "DialogRequest{kind: agent_auth} ⇒ AgentAuth(accept | decline | decline_once) | Dismissed (= decline_once)"
       },
       "browser": {
         "availability": "available",
-        "control": "buttons per offered key",
-        "shortcut": "keys",
+        "control": "the prompt's buttons",
+        "shortcut": "the prompt's keys",
         "alt_shortcut": null,
         "reason": null
       },

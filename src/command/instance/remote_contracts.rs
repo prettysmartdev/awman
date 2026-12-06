@@ -624,10 +624,7 @@ async fn activity_during_a_board_bypasses_throttle_and_deferred_activity_is_reta
         dialog_id: DialogId::new(),
         tab_id,
         request: DialogRequest::WorkflowStepConfirm(
-            crate::data::dialog::WorkflowStepConfirmState {
-                completed_step: "plan".into(),
-                next_step: "build".into(),
-            },
+            crate::data::dialog::WorkflowStepConfirmState::new("plan", "build"),
         ),
     });
     tab.feeds.signals.touch_user();

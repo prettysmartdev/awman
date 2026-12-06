@@ -143,7 +143,7 @@ fn inspector(editor: &ProjectEditor, selected: DetailRow, area: Rect, frame: &mu
                     "! {}",
                     crate::frontend::tui::project_remediation::with_remediation(
                         &issue.message,
-                        issue.code.as_str()
+                        issue.code
                     )
                 ),
                 Style::default().fg(Color::Yellow),

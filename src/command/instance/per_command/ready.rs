@@ -24,10 +24,7 @@ impl ReadyFrontend for InstanceCommandFrontend {
                 dockerfile_path.display()
             ),
         })?;
-        Ok(matches!(
-            response,
-            DialogResponse::Yes | DialogResponse::Char('y')
-        ))
+        Ok(matches!(response, DialogResponse::Yes))
     }
 
     fn ask_image_source(&mut self, prompt: &ImageSourcePrompt) -> ImageSourceAnswer {

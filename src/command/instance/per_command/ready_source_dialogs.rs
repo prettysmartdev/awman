@@ -154,8 +154,8 @@ fn choose(request: &ImageSourceChoiceRequest, ask: &mut Ask<'_>) -> ImageSourceA
             title: "Enable the builder?".into(),
             body: clean(offer),
         }) {
-            Some(DialogResponse::Yes) | Some(DialogResponse::Char('y')) => enable_builder = true,
-            Some(DialogResponse::No) | Some(DialogResponse::Char('n')) => {}
+            Some(DialogResponse::Yes) => enable_builder = true,
+            Some(DialogResponse::No) => {}
             _ => return ImageSourceAnswer::Cancelled,
         }
     }

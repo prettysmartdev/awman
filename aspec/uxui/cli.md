@@ -415,11 +415,22 @@ code-keyed table to the relayed code and message.
   `restart_current`, `cancel_to_previous`, `finish_workflow`,
   `retry_failed_step`, `pause`, `abort`, and `open_control_board` from the
   step-complete question), never a frontend's character. Layer 2 owns which
-  choices a board offers, their labels, and the key a keyed frontend types
-  for each (`>`, `v`, `^`, `<`, `f`, `r`, `p`, `a`, `W`); the engine refuses
-  a choice the board did not offer. Esc dismisses a running step's board and
-  pauses otherwise. The TUI keeps its arrows, Enter and Ctrl-C for the same
-  choices; the web keeps its buttons; the CLI prints the keys and labels.
+  choices a board shows, their labels, which are available and why the
+  others are not, the board's title and what Esc is called, and the key a
+  keyed frontend types for each (`>`, `v`, `^`, `<`, `f`, `r`, `p`, `a`,
+  `W`). The request carries that whole table (`choices`: choice, label,
+  availability, reason), so every frontend renders the same words and
+  derives no availability of its own; the engine refuses a choice the board
+  did not offer. Esc dismisses a running step's board and pauses otherwise.
+  The TUI keeps its arrows, Enter and Ctrl-C for the same choices; the web
+  keeps its buttons and glyphs; the CLI prints the keys and labels.
+- Every other typed question raised as a dialog — the mount-scope question
+  and the agent-credentials consent — carries its Layer 2 `Prompt<D>` and is
+  answered with the prompt's own decision (`mount_scope`:
+  `mount_git_root` / `mount_current_dir_only` / `abort`; `agent_auth`:
+  `accept` / `decline` / `decline_once`), never a character. Esc answers the
+  prompt's dismissal default (abort, decline once). A headless CLI answers
+  from its profile without asking.
   Workflow-control routing belongs to the command lifetime: replacing a
   container must neither invalidate its sender nor discard queued Ctrl-W
   requests. Container-specific status feeds remain scoped to their launch.

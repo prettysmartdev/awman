@@ -21,6 +21,7 @@ use crate::command::commands::workflow_prerequisites::{
 use crate::command::dispatch::catalogue::{CommandCatalogue, FlagDefault};
 use crate::command::dispatch::frontend_action::FrontendAction;
 use crate::command::work_item::spec_service::WorkItemKind;
+use crate::data::dialog::{AgentAuthDecision, MountScopeDecision};
 use crate::data::fs::task_store::MountScope;
 use crate::data::prompt::{Choice, Prompt, TextPrompt};
 use crate::data::workflow_prerequisites::{PrerequisiteCheck, Remediation};
@@ -253,6 +254,54 @@ pub fn agent_trust_confirm(review: &AgentTrustReview) -> Prompt<TrustDecision> {
             Choice::new('n', "Do not approve", TrustDecision::Decline),
         ],
         Some(TrustDecision::Decline),
+    )
+}
+
+/// Whether a launch from below the Git root mounts the whole repository or
+/// only the working directory.
+///
+/// `default_on_dismiss` is `Some(Abort)`: walking away mounts nothing.
+pub fn mount_scope(git_root: &Path, cwd: &Path) -> Prompt<MountScopeDecision> {
+    Prompt::new(
+        "Mount scope",
+        format!(
+            "The working directory {} is below the Git root {}. Which should the container mount?",
+            cwd.display(),
+            git_root.display()
+        ),
+        vec![
+            Choice::new('r', "Mount the Git root", MountScopeDecision::MountGitRoot),
+            Choice::new(
+                'c',
+                "Mount the current directory only",
+                MountScopeDecision::MountCurrentDirOnly,
+            ),
+            Choice::new('a', "Abort", MountScopeDecision::Abort),
+        ],
+        Some(MountScopeDecision::Abort),
+    )
+}
+
+/// The first-run consent to inject an agent's host credentials into its
+/// container.
+///
+/// `default_on_dismiss` is `Some(DeclineOnce)`: walking away injects nothing
+/// and remembers nothing, so the question is asked again next time.
+pub fn agent_auth(agent: &str, env_vars: &[&str]) -> Prompt<AgentAuthDecision> {
+    let vars = if env_vars.is_empty() {
+        "no environment variables".to_string()
+    } else {
+        env_vars.join(", ")
+    };
+    Prompt::new(
+        "Agent credentials?",
+        format!("Inject host credentials ({vars}) into the {agent} container?"),
+        vec![
+            Choice::new('y', "Accept", AgentAuthDecision::Accept),
+            Choice::new('n', "Decline", AgentAuthDecision::Decline),
+            Choice::new('o', "Decline once", AgentAuthDecision::DeclineOnce),
+        ],
+        Some(AgentAuthDecision::DeclineOnce),
     )
 }
 

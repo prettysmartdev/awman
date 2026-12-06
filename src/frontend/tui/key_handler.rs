@@ -708,8 +708,7 @@ fn handle_workflow_control_board_key(app: &mut App, key: crossterm::event::KeyEv
     let Some(Dialog::WorkflowControlBoard(state)) = &app.active_dialog else {
         return false;
     };
-    let offered = state.choices();
-    let offers = |choice: C| offered.iter().any(|(c, _)| *c == choice);
+    let offers = |choice: C| state.offers(choice);
 
     let choice = match key.code {
         KeyCode::Right if offers(C::LaunchNext) => C::LaunchNext,

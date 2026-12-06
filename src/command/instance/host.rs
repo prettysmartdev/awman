@@ -2650,7 +2650,7 @@ impl FrontendSession {
                     Ok(DialogAnswerOutcome::Rejected) => self.reply_error(
                         &host,
                         None,
-                        HostError::Command(CommandError::Other(
+                        HostError::Command(CommandError::InvalidRequest(
                             "that answer does not fit the dialog".into(),
                         )),
                     ),
@@ -3228,10 +3228,7 @@ mod workflow_dialog_contracts {
         state.tabs.push(relay);
         request_tx
             .send(DialogRequest::WorkflowStepConfirm(
-                WorkflowStepConfirmState {
-                    completed_step: "plan".into(),
-                    next_step: "build".into(),
-                },
+                WorkflowStepConfirmState::new("plan", "build"),
             ))
             .unwrap();
         let events = state.tabs[0].pump(None);
@@ -3259,10 +3256,7 @@ mod workflow_dialog_contracts {
         // behind that could close the expanded board opened by Ctrl-W.
         request_tx
             .send(DialogRequest::WorkflowStepConfirm(
-                WorkflowStepConfirmState {
-                    completed_step: "plan".into(),
-                    next_step: "build".into(),
-                },
+                WorkflowStepConfirmState::new("plan", "build"),
             ))
             .unwrap();
         let events = state.tabs[0].pump(None);

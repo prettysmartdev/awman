@@ -147,7 +147,7 @@ impl WorktreeLifecycleFrontend for InstanceCommandFrontend {
             title: "Commit before merge?".into(),
             body: "Commit uncommitted files before merging?".into(),
         })?;
-        if matches!(response, DialogResponse::Yes | DialogResponse::Char('y')) {
+        if matches!(response, DialogResponse::Yes) {
             let msg_response = self.ask_dialog(DialogRequest::TextInput {
                 title: "Commit message".into(),
                 prompt: DIRTY_COMMIT_PROMPT.into(),
@@ -221,10 +221,7 @@ impl WorktreeLifecycleFrontend for InstanceCommandFrontend {
             title: failure.prompt_title(),
             body: failure.prompt_body(MERGE_FIX_PROMPT_OUTPUT_LINES),
         })?;
-        Ok(matches!(
-            response,
-            DialogResponse::Yes | DialogResponse::Char('y')
-        ))
+        Ok(matches!(response, DialogResponse::Yes))
     }
 
     fn confirm_worktree_cleanup(
@@ -242,10 +239,7 @@ impl WorktreeLifecycleFrontend for InstanceCommandFrontend {
                 path.display()
             ),
         })?;
-        Ok(matches!(
-            response,
-            DialogResponse::Yes | DialogResponse::Char('y')
-        ))
+        Ok(matches!(response, DialogResponse::Yes))
     }
 
     fn report_merge_conflict(&mut self, branch: &str, worktree_path: &Path, _git_root: &Path) {

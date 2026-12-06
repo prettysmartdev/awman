@@ -576,15 +576,21 @@ pub(super) fn handle_dialog_char(app: &mut App, c: char) {
             }
             _ => {}
         },
-        Some(Dialog::MountScope { .. }) => {
-            app.send_dialog_response(DialogResponse::Char(c));
-            app.active_dialog = None;
-            app.command_dialog_active = false;
+        // A character answers the prompt's choice keyed to it; any other
+        // character is ignored.
+        Some(Dialog::MountScope(ref state)) => {
+            if let Some(decision) = state.prompt.answer_for_key(c) {
+                app.send_dialog_response(DialogResponse::MountScope(decision));
+                app.active_dialog = None;
+                app.command_dialog_active = false;
+            }
         }
-        Some(Dialog::AgentAuth { .. }) => {
-            app.send_dialog_response(DialogResponse::Char(c));
-            app.active_dialog = None;
-            app.command_dialog_active = false;
+        Some(Dialog::AgentAuth(ref state)) => {
+            if let Some(decision) = state.prompt.answer_for_key(c) {
+                app.send_dialog_response(DialogResponse::AgentAuth(decision));
+                app.active_dialog = None;
+                app.command_dialog_active = false;
+            }
         }
         // A gated choice (approve) is ignored until the whole review has
         // been on screen; the others (decline) are always accepted.
@@ -616,7 +622,7 @@ pub(super) fn handle_dialog_char(app: &mut App, c: char) {
         // A character answers the choice Layer 2 keys to it, when the board
         // offers that choice; any other character is ignored.
         Some(Dialog::WorkflowControlBoard(ref state)) => {
-            if let Some(choice) = workflow_choice_for_key(&state.choices(), c) {
+            if let Some(choice) = workflow_choice_for_key(&state.choices, c) {
                 app.send_dialog_response(DialogResponse::Workflow(choice));
                 app.active_dialog = None;
                 app.command_dialog_active = false;
