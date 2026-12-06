@@ -121,7 +121,6 @@
 //!   host *capability*, not a decision, and stay with the frontend.
 
 use crate::command::commands::agent_auth::AgentAuthDecision;
-use crate::command::commands::agent_setup::AgentSetupDecision;
 use crate::command::commands::exec_workflow::{WorkflowResumeDecision, WorkflowResumePrompt};
 use crate::command::commands::mount_scope::MountScopeDecision;
 use crate::command::commands::workflow_prerequisites::{GapChoice, ToolChoice};
@@ -202,16 +201,13 @@ impl HeadlessDefaults {
 
     // ─── Agent setup and auth ───────────────────────────────────────────────
 
-    /// Answer for `AgentSetupFrontend::ask_agent_setup`.
+    /// Whether an unattended run builds a missing agent image.
     ///
     /// `default_available` is consulted by the API profile alone: an HTTP
     /// caller that named an agent gets an error rather than a silent
     /// substitution when the default is not there to fall back to.
-    pub fn agent_setup(&self, default_available: bool) -> AgentSetupDecision {
-        match self.profile {
-            Profile::Api if !default_available => AgentSetupDecision::Abort,
-            _ => AgentSetupDecision::Setup,
-        }
+    pub fn agent_setup(&self, default_available: bool) -> bool {
+        !matches!(self.profile, Profile::Api) || default_available
     }
 
     /// Answer for `AgentAuthFrontend::ask_agent_auth_consent`.
@@ -561,8 +557,8 @@ mod tests {
                 "mount_scope",
                 ["MountGitRoot", "MountCurrentDirOnly", "MountGitRoot"],
             ),
-            ("agent_setup(available)", ["Setup", "Setup", "Setup"]),
-            ("agent_setup(unavailable)", ["Abort", "Setup", "Setup"]),
+            ("agent_setup(available)", ["true", "true", "true"]),
+            ("agent_setup(unavailable)", ["false", "true", "true"]),
             ("agent_auth_consent", ["Accept", "Accept", "DeclineOnce"]),
             ("confirm_resume", ["true", "false", "false"]),
             ("yolo_tick", ["Continue", "Continue", "Continue"]),

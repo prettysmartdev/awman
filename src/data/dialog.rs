@@ -54,7 +54,6 @@ pub enum DialogRequest {
     WorkflowControlBoard(WorkflowControlBoardState),
     WorkflowYoloCountdown(WorkflowYoloCountdownState),
     WorkflowStepConfirm(WorkflowStepConfirmState),
-    AgentSetup(AgentSetupState),
     MountScope(MountScopeState),
     AgentAuth(AgentAuthState),
     QuitConfirm,
@@ -196,14 +195,6 @@ pub struct WorkflowStepConfirmState {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct AgentSetupState {
-    pub agent_name: String,
-    pub image_only: bool,
-    pub has_fallback: bool,
-    pub fallback_name: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct MountScopeState {
     pub git_root: String,
     pub cwd: String,
@@ -246,7 +237,6 @@ impl DialogRequest {
             Self::WorkflowControlBoard(_) => "workflow_control_board",
             Self::WorkflowYoloCountdown(_) => "workflow_yolo_countdown",
             Self::WorkflowStepConfirm(_) => "workflow_step_confirm",
-            Self::AgentSetup(_) => "agent_setup",
             Self::MountScope(_) => "mount_scope",
             Self::AgentAuth(_) => "agent_auth",
             Self::QuitConfirm => "quit_confirm",
@@ -308,7 +298,6 @@ impl DialogRequest {
             | Self::WorkflowControlBoard(_)
             | Self::WorkflowYoloCountdown(_)
             | Self::WorkflowStepConfirm(_)
-            | Self::AgentSetup(_)
             | Self::AgentAuth(_) => matches!(response, R::Char(_) | R::Cancel | R::Dismissed),
             Self::Loading { .. } | Self::KeySetupNotice { .. } => false,
         }

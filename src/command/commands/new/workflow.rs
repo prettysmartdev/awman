@@ -7,6 +7,7 @@ pub(super) async fn run(
     frontend: &mut dyn NewCommandFrontend,
 ) -> Result<NewOutcome, CommandError> {
     const LABEL: &str = "new workflow";
+    require_authoring_runtime(&command.engines, LABEL, frontend)?;
     let headless = command.modes.non_interactive;
     let title = f.input.title(headless, || frontend.ask_workflow_title())?;
     let summary = f
@@ -44,7 +45,7 @@ pub(super) async fn run(
         setup.path().to_path_buf()
     };
     // Admit the launch before the seed exists (WI 0118).
-    let prepared = prepare_new(command, LABEL, frontend).await?;
+    let prepared = prepare_new(command, LABEL, f.global, frontend).await?;
     require_destination(&prepared, f.global, &path, LABEL, frontend)?;
     let created_dirs = missing_dirs(&dir);
     write_seed(&root, &path, &seed)?;

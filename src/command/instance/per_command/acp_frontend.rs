@@ -12,17 +12,18 @@ use crate::engine::acp::{AcpFrontend, PermissionDecision, PermissionRequest, Ses
 // neither `--yolo` nor `--auto` is active, so a request reaching this stub is
 // by definition a run the user did NOT ask to auto-approve; approving it here
 // would silently grant a tool call with no prompt. Deny instead.
+#[async_trait::async_trait]
 impl AcpFrontend for InstanceCommandFrontend {
     fn render_update(&mut self, update: SessionUpdate) {
         self.messages
             .info(crate::engine::acp::protocol::summarize_update(&update));
     }
 
-    fn request_permission(&mut self, _request: PermissionRequest) -> PermissionDecision {
+    async fn request_permission(&mut self, _request: PermissionRequest) -> PermissionDecision {
         PermissionDecision::Cancelled
     }
 
-    fn next_prompt(&mut self) -> Option<String> {
+    async fn next_prompt(&mut self) -> Option<String> {
         None
     }
 }

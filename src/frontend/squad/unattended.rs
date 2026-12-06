@@ -29,7 +29,6 @@ use std::time::Duration;
 use async_trait::async_trait;
 
 use crate::command::commands::agent_auth::{AgentAuthDecision, AgentAuthFrontend};
-use crate::command::commands::agent_setup::{AgentSetupDecision, AgentSetupFrontend};
 use crate::command::commands::exec_workflow::{
     ExecWorkflowCommandFrontend, WorkflowResumeDecision, WorkflowResumePrompt, WorkflowSummary,
 };
@@ -624,28 +623,6 @@ impl MountScopeFrontend for UnattendedFrontend {
         _cwd: &Path,
     ) -> Result<MountScopeDecision, CommandError> {
         Ok(self.headless.mount_scope())
-    }
-}
-
-impl AgentSetupFrontend for UnattendedFrontend {
-    fn ask_agent_setup(
-        &mut self,
-        _requested: &AgentName,
-        _default: &AgentName,
-        default_available: bool,
-        _image_only: bool,
-    ) -> Result<AgentSetupDecision, CommandError> {
-        Ok(self.headless.agent_setup(default_available))
-    }
-
-    fn record_fallback(&mut self, requested: &AgentName, fallback: &AgentName) {
-        tracing::warn!(
-            task = %self.task,
-            run_id = %self.run_id,
-            requested = requested.as_str(),
-            fallback = fallback.as_str(),
-            "squad fell back to a different agent"
-        );
     }
 }
 

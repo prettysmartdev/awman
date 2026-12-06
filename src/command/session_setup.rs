@@ -149,7 +149,21 @@ impl SessionSetup {
     /// Enter a lifecycle status and persist it to the session row.
     fn enter_status(&self, status: SessionSetupStatus) {
         self.state(|s| s.enter_status(status));
-        let _ = self.store.update_setup_status(&self.session_id, status);
+        self.save_status(status);
+    }
+
+    /// Persist `status` to the session row. The in-memory state (and the
+    /// `setup_state.json` written at finish) stays authoritative for this
+    /// run, so a failed row write is logged rather than ending the setup.
+    fn save_status(&self, status: SessionSetupStatus) {
+        if let Err(e) = self.store.update_setup_status(&self.session_id, status) {
+            tracing::error!(
+                session_id = %self.session_id,
+                ?status,
+                error = %e,
+                "Failed to persist the session setup status"
+            );
+        }
     }
 
     /// Record a terminal failure in the state and broadcast it. The caller
@@ -180,7 +194,7 @@ impl SessionSetup {
                 .ephemeral_secrets
                 .remove_session_git_auth(&self.session_id);
         }
-        let _ = self.store.update_setup_status(&self.session_id, status);
+        self.save_status(status);
     }
 
     /// The authority this session is opened with: the plan's, for a local
@@ -231,14 +245,26 @@ impl SessionSetup {
         presenter.finished().await;
     }
 
-    /// Delete a remote session's cloned directory, ignoring errors — used on the
-    /// failure paths that must not leave an orphaned clone behind. Runs the
-    /// blocking filesystem removal off the async runtime, matching the frontend's
-    /// previous behavior.
+    /// Delete a remote session's cloned directory on the failure paths that
+    /// must not leave an orphaned clone behind. Runs the blocking filesystem
+    /// removal off the async runtime. The setup has already failed with its
+    /// own error, so a failed removal is logged, not returned.
     async fn delete_clone(&self) {
         if let Some(dest) = self.plan.cloned_path.clone() {
             let git = Arc::clone(&self.engines.git_engine);
-            let _ = tokio::task::spawn_blocking(move || git.delete_directory(&dest)).await;
+            let path = dest.clone();
+            let removed = tokio::task::spawn_blocking(move || git.delete_directory(&dest))
+                .await
+                .map_err(|e| e.to_string())
+                .and_then(|result| result.map_err(|e| e.to_string()));
+            if let Err(error) = removed {
+                tracing::error!(
+                    session_id = %self.session_id,
+                    path = %path.display(),
+                    %error,
+                    "Failed to delete the partial session clone"
+                );
+            }
         }
     }
 

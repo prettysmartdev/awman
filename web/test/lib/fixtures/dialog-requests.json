@@ -89,13 +89,6 @@
     "next_step": "implement"
   },
   {
-    "kind": "agent_setup",
-    "agent_name": "codex",
-    "image_only": false,
-    "has_fallback": true,
-    "fallback_name": "claude"
-  },
-  {
     "kind": "mount_scope",
     "git_root": "/Users/me/src/awman",
     "cwd": "/Users/me/src/awman/web"

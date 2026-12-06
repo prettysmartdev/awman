@@ -211,7 +211,7 @@ Both `--agent NAME` and `--agent=NAME` forms are accepted in both the CLI and th
 
 This overrides the `agent` field in your repo config for this run only — no config file is modified. awman uses the agent-specific image (`awman-{project}-{agent}:latest`) for the session.
 
-If the agent image does not yet exist, awman offers to download the template and build both the project base image (if needed) and the agent image before launching.
+If the agent image does not yet exist, awman builds the project base image (if needed) and the agent image before launching.
 
 Interactive Codex sessions run as `codex --no-daemon`: recent Codex releases otherwise try to start a background server that the container doesn't have, and exit with `daemon executable not found`. If an older Codex image rejects the flag, rebuild it with `awman ready --build --no-cache` (without `--no-cache`, Docker reuses the cached layer holding the old Codex). Non-interactive runs (`codex exec`) don't get the flag, because they reject it. An `agents.flags` entry for `--no-daemon` is redundant: awman drops it from interactive launches and warns that non-interactive runs may reject it.
 
@@ -770,7 +770,7 @@ An unsupported combination stops before the agent starts, with `agent <name> can
 
 - `ready` checks and prepares images from the project's [setup source](07-configuration.md#choosing-the-setup-source). With project-owned setup, `ready --refresh` runs the Dockerfile audit across every bound repository and rebuilds the project images.
 - With project-owned setup, `init` and [`project setup`](07-configuration.md#refreshing-the-dockerfile-with-an-agent) also prepare the project folder. With primary-repository setup, these commands use the primary repository’s setup; refresh in the project tab examines every bound repository.
-- `edit …`, `new spec`, `new workflow`, `new skill` and `new agent` can author files from a project tab. With project-owned setup, project targets are written under the project setup folder; with primary-repository setup, they are written in the selected primary repository's setup tree. Global targets keep their global scope. The agent must be able to write the workspace, so authoring is refused for read-only project runs. `new skill --pull` remains a library-install operation.
+- `edit …`, `new spec`, `new workflow`, `new skill` and `new agent` can author files from a project tab. With project-owned setup, project targets are written under the project setup folder; with primary-repository setup, they are written in the selected primary repository's setup tree. Global targets keep their global scope. Authoring that writes the workspace (an in-repo edit, a local work item, a new repository artifact) is refused when the workspace is mounted read-only; global artifacts and remote work items are edited through a draft and are not affected. `new skill --pull` remains a library-install operation.
 
 ### Not yet supported
 
@@ -876,6 +876,8 @@ How an edit reaches its destination depends on where the artifact lives:
 - **In the repo.** The agent edits the file directly through the `/workspace` mount and keeps its format (a YAML workflow stays YAML). When the agent exits, awman re-reads and validates the result.
 - **Global, library, or outside the mounted checkout.** The agent works on a staged copy under the repo context (`scratch/edit/<id>/`), and awman publishes the validated files back to the real location when it finishes. Only the artifact's own files are published; any other file the agent created is reported as "not saved". For a skill, the whole skill directory may be edited. This needs a writable `context(repo)` overlay, which awman adds when you have not configured one. An explicit read-only `--overlay context(repo:ro)` is refused before anything is staged, even when a read-write context is also configured.
 - **A remote work item.** The agent edits a private draft of the issue body, and awman uploads changes to the tracker *while the agent runs*. GitHub and Linear edits use the same live-save behavior; see [GitHub and Linear integration](10-github-integration.md#edit-an-existing-work-item).
+
+`edit` and `new` (except `new skill --pull`) run their agent in a container, so on the Docker Sandboxes runtime they stop before asking anything; select a container runtime with `awman config set runtime.kind docker`.
 
 Every edit mounts the whole repository. Run from a subdirectory, awman asks the usual mount-scope question first; choosing to mount only the current directory stops the edit before anything is staged or launched.
 

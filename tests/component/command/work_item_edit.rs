@@ -93,18 +93,6 @@ impl MountScopeFrontend for Front {
         Ok(MountScopeDecision::MountGitRoot)
     }
 }
-impl AgentSetupFrontend for Front {
-    fn ask_agent_setup(
-        &mut self,
-        _: &AgentName,
-        _: &AgentName,
-        _: bool,
-        _: bool,
-    ) -> Result<AgentSetupDecision, CommandError> {
-        Ok(AgentSetupDecision::Abort)
-    }
-    fn record_fallback(&mut self, _: &AgentName, _: &AgentName) {}
-}
 impl AgentAuthFrontend for Front {
     fn ask_agent_auth_consent(
         &mut self,
@@ -2003,7 +1991,7 @@ mod linear_edit {
             let CommandError::Edit(EditError::Session(failure)) = error else {
                 panic!("{error:?}")
             };
-            assert!(failure.execution.unwrap().contains("7"));
+            assert!(failure.execution.unwrap().to_string().contains("7"));
             let save = failure.save.unwrap();
             assert!(save.message.contains(reason), "{save:?}");
             assert_eq!(save.retained.as_slice(), std::slice::from_ref(&draft));

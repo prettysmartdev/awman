@@ -1,4 +1,6 @@
-use awman::command::commands::mount_scope::{MountScope, MountScopeDecision, MountScopeFrontend};
+use awman::command::commands::mount_scope::{
+    MountRoot, MountScope, MountScopeDecision, MountScopeFrontend,
+};
 use awman::command::error::CommandError;
 use awman::command::session_create::{SessionCreatePolicy, SessionCreateRequest};
 use awman::data::message::{UserMessage, UserMessageSink};
@@ -45,8 +47,12 @@ fn widening_to_the_parent_git_root_requires_a_decision_and_dismissal_aborts() {
         let result = MountScope::resolve(&cwd, &root, &mut f);
         assert_eq!(f.asked, [(root.clone(), cwd.clone())]);
         match decision {
-            MountScopeDecision::MountCurrentDirOnly => assert_eq!(result.unwrap(), cwd),
-            MountScopeDecision::MountGitRoot => assert_eq!(result.unwrap(), root),
+            MountScopeDecision::MountCurrentDirOnly => {
+                assert_eq!(result.unwrap(), MountRoot::CurrentDir(cwd.clone()))
+            }
+            MountScopeDecision::MountGitRoot => {
+                assert_eq!(result.unwrap(), MountRoot::GitRoot(root.clone()))
+            }
             MountScopeDecision::Abort => assert!(matches!(result, Err(CommandError::Aborted))),
         }
     }
@@ -56,7 +62,7 @@ fn widening_to_the_parent_git_root_requires_a_decision_and_dismissal_aborts() {
     };
     assert_eq!(
         MountScope::resolve(&root.join("nested/.."), &root, &mut f).unwrap(),
-        root
+        MountRoot::GitRoot(root)
     );
     assert!(f.asked.is_empty());
     s.finish();

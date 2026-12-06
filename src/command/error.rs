@@ -69,6 +69,27 @@ pub enum CommandError {
     ProjectWorktreePlainDirectory { slug: String },
     #[error("{0}")]
     Project(ProjectOpErrorData),
+    /// A project-owned setup could not provide the selected agent's image.
+    #[error("project {name}: the selected agent image is unavailable: {reason}; prepare it with `awman ready --project {quoted} --build`", quoted = crate::command::project::actions::shell_quote(.name))]
+    ProjectAgentImageUnavailable { name: String, reason: String },
+
+    /// The user declined a pending custom agent definition's review.
+    #[error("agent definition '{agent}' was not approved; review it again with `awman ready --agent {agent}`")]
+    AgentDefinitionDeclined { agent: String },
+
+    /// An authoring command that writes to the workspace (an in-place edit,
+    /// a local work item or a new repository artifact) under a read-only
+    /// workspace mount.
+    #[error("{command} writes to the workspace, which is mounted read-only here; run it where the workspace is writable")]
+    AuthoringWorkspaceReadOnly { command: String },
+
+    /// A creation's seed file already exists; nothing was overwritten.
+    #[error("{} already exists; choose another name, or edit the existing file with `awman edit`", path.display())]
+    SeedExists { path: PathBuf },
+
+    /// A repository write refused to follow a link or replace a non-file.
+    #[error(transparent)]
+    RepoTree(#[from] crate::data::fs::repo_tree::RepoTreeError),
 
     #[error("`{key}` is fixed for this awman process (running with {bound}; requested {requested}). Restart awman with `--set {key}={requested}` (for example `awman --set {key}={requested}` or `awman daemon start --set {key}={requested}`), or change the global config and restart.")]
     ProcessScopedSetting {
@@ -742,6 +763,10 @@ impl CommandError {
         | CommandError::CommandSecretsLost => 1,
         CommandError::SettingsProfileBusy(_) | CommandError::NativeSessionNotFound | CommandError::ProfileOwnerRequired => 1,
         CommandError::WorkflowPhasesUnsupported { .. } => 1,
+        CommandError::ProjectAgentImageUnavailable { .. } => 1,
+        CommandError::AgentDefinitionDeclined { .. } => 1,
+        CommandError::AuthoringWorkspaceReadOnly { .. } | CommandError::SeedExists { .. } => 2,
+        CommandError::RepoTree(_) => 1,
         CommandError::Other(_) => 1,
     }
     }
@@ -877,7 +902,11 @@ impl CommandError {
             CommandError::SettingsProfileBusy(_)
             | CommandError::NativeSessionNotFound
             | CommandError::ProfileOwnerRequired => PREFLIGHT,
-            CommandError::WorkflowPhasesUnsupported { .. } => PREFLIGHT,
+            CommandError::WorkflowPhasesUnsupported { .. }
+            | CommandError::AgentDefinitionDeclined { .. }
+            | CommandError::AuthoringWorkspaceReadOnly { .. }
+            | CommandError::SeedExists { .. } => PREFLIGHT,
+            CommandError::ProjectAgentImageUnavailable { .. } | CommandError::RepoTree(_) => STEP,
             CommandError::Data(DataError::ProfileLockBusy) => PREFLIGHT,
             CommandError::CommandSecretsLost => PREFLIGHT,
             CommandError::WorkItem(_) => PREFLIGHT,
@@ -1015,6 +1044,11 @@ impl CommandError {
             }
             CommandError::ProfileOwnerRequired => "forbidden",
             CommandError::WorkflowPhasesUnsupported { .. } => "workflow_phases_unsupported",
+            CommandError::ProjectAgentImageUnavailable { .. } => "project_agent_image_unavailable",
+            CommandError::AgentDefinitionDeclined { .. } => "agent_definition_declined",
+            CommandError::AuthoringWorkspaceReadOnly { .. } => "authoring_workspace_read_only",
+            CommandError::SeedExists { .. } => "seed_exists",
+            CommandError::RepoTree(_) => "repo_write_refused",
             CommandError::Engine(EngineError::UnknownAgent { .. }) => failure_codes::UNKNOWN_AGENT,
             CommandError::Engine(EngineError::AgentDefinitionUntrusted { .. }) => {
                 failure_codes::AGENT_UNTRUSTED

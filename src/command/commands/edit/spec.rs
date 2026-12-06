@@ -5,7 +5,7 @@ use std::path::Path;
 
 use super::*;
 use crate::command::commands::launch_policy::agent_session::{
-    run_agent_session, AgentSessionError, AgentSessionRequest,
+    resolve_context, run_agent_session, AgentSessionError, AgentSessionRequest,
 };
 use crate::command::commands::launch_policy::LaunchPolicy;
 use crate::command::commands::prompt_templates::edit::{
@@ -46,26 +46,20 @@ pub(super) async fn run(
             return Err(CommandError::WorkItem(e));
         }
     }
-    if matches!(&resolved, SpecEditTarget::Local { .. })
-        && engines.agent_engine.read_only_workspace()
-    {
-        return Err(target_error(
-            frontend,
-            "a local spec cannot be edited through a read-only repository mount".into(),
-        ));
-    }
     require_repository_mount(session, frontend, LABEL, "a spec")?;
     let collected =
         session
             .effective_config()
             .collected_overlays(cli_overlays.clone(), None, None)?;
-    // Agent, named-project admission and credentials before any draft.
+    // Agent and named-project admission before any draft. A local spec is
+    // edited in the workspace; a remote one through a draft.
     let prepared = prepare_authoring(
         engines,
         session,
         flags.authoring_request(
             LABEL,
             crate::command::commands::launch_policy::overlay_guest_paths(&collected),
+            matches!(&resolved, SpecEditTarget::Local { .. }),
         ),
         frontend,
     )
@@ -102,7 +96,6 @@ pub(super) async fn run(
     let workspace_access = prepared.workspace_access();
     let agent_policy = prepared.policy();
     let PreparedAuthoring {
-        credentials,
         project: _admission,
         ..
     } = prepared;
@@ -120,13 +113,15 @@ pub(super) async fn run(
             // Hash bytes, not metadata: rename saves and equal-size edits count.
             let (_, baseline) =
                 read_local_spec(&host_path).map_err(|message| target_error(frontend, message))?;
-            let policy = LaunchPolicy::for_session(session).with_git(&engines.git_engine);
-            let policy = match workspace_access {
-                Some(access) => policy.with_workspace_access(access),
-                None => policy,
-            };
-            let (context_overlays, system_prompt) =
-                policy.resolve_context_overlays(&context_specs, &agent, None, None, frontend)?;
+            let (context_overlays, system_prompt) = resolve_context(
+                engines,
+                session,
+                &context_specs,
+                &agent,
+                workspace_access,
+                frontend,
+            )
+            .await?;
             run_opts.context_overlays = context_overlays;
             run_opts.system_prompt = system_prompt;
             run_opts.initial_prompt = Some(prompt(
@@ -154,7 +149,6 @@ pub(super) async fn run(
                     label: LABEL,
                     agent: &agent,
                     run_opts,
-                    credentials,
                     policy: agent_policy,
                 },
                 command.cancel(),
@@ -163,9 +157,7 @@ pub(super) async fn run(
             .await
             {
                 Err(AgentSessionError::Launch(error)) => return Err(error),
-                Err(AgentSessionError::Wait(error)) => {
-                    Err(format!("failed to wait for the agent: {error}"))
-                }
+                Err(AgentSessionError::Wait(error)) => Err(error),
                 Ok(info) => Ok(info.exit_code),
             };
             let save = check_local_spec(&host_path, &baseline);
@@ -196,7 +188,6 @@ pub(super) async fn run(
                 RemoteSpecEdit {
                     agent: &agent,
                     run_opts,
-                    credentials,
                     policy: agent_policy,
                     source,
                     mode: DraftSyncMode::Update { issue },
@@ -242,10 +233,7 @@ pub(super) async fn run(
                     retained: vec![end.draft_host_path],
                     published: vec![],
                 });
-            let execution = end
-                .execution
-                .map(|info| info.exit_code)
-                .map_err(|error| format!("failed to wait for the agent: {error}"));
+            let execution = end.execution.map(|info| info.exit_code);
             conclude(LABEL, target, flags, execution, save, frontend)
         }
     }

@@ -141,7 +141,7 @@ pub(crate) async fn prepare(
         level: MessageLevel::Info,
         text: "Resolving agent credentials…".into(),
     });
-    let credentials = super::credentials::launch_credentials_async(
+    let credentials = super::credentials::launch_credentials(
         engines,
         &admitted.launch_engine,
         &session,

@@ -19,26 +19,6 @@ pub(crate) fn render_dialog(
         return R::Interrupted;
     }
     match request {
-        DialogRequest::AgentSetup(state) => {
-            use crate::command::commands::agent_setup::{AgentSetupDecision, AgentSetupFrontend};
-            let Ok(agent) = crate::data::session::AgentName::new(&state.agent_name) else {
-                return R::Cancel;
-            };
-            let fallback = state
-                .fallback_name
-                .as_deref()
-                .and_then(|name| crate::data::session::AgentName::new(name).ok());
-            match frontend.ask_agent_setup(
-                &agent,
-                fallback.as_ref().unwrap_or(&agent),
-                state.has_fallback,
-                state.image_only,
-            ) {
-                Ok(AgentSetupDecision::Setup) => R::Yes,
-                Ok(AgentSetupDecision::FallbackToDefault) => R::Char('f'),
-                _ => R::Cancel,
-            }
-        }
         DialogRequest::MountScope(state) => {
             use crate::command::commands::mount_scope::{MountScopeDecision, MountScopeFrontend};
             match frontend.ask_mount_scope(

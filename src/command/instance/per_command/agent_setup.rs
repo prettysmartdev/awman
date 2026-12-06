@@ -1,49 +1,9 @@
-//! `AgentSetupFrontend` and `HasAgentFrontend` impls for the TUI.
+//! `HasAgentFrontend` and `AgentLaunchFrontend` impls for the TUI.
 
-use crate::command::commands::agent_setup::{
-    AgentSetupDecision, AgentSetupFrontend, HasAgentFrontend,
-};
-use crate::command::error::CommandError;
+use crate::command::commands::agent_setup::HasAgentFrontend;
 use crate::command::instance::frontend::InstanceCommandFrontend;
-use crate::data::dialog::{AgentSetupState, DialogRequest, DialogResponse};
 use crate::data::message::UserMessageSink;
-use crate::data::session::AgentName;
 use crate::engine::agent_runtime::frontend::AgentFrontend;
-
-impl AgentSetupFrontend for InstanceCommandFrontend {
-    fn ask_agent_setup(
-        &mut self,
-        requested: &AgentName,
-        default: &AgentName,
-        default_available: bool,
-        image_only: bool,
-    ) -> Result<AgentSetupDecision, CommandError> {
-        if let Some(defaults) = self.cli_defaults() {
-            return Ok(defaults.agent_setup(default_available));
-        }
-        let has_fallback = default_available && default.as_str() != requested.as_str();
-        let response = self.ask_dialog(DialogRequest::AgentSetup(AgentSetupState {
-            agent_name: requested.as_str().to_string(),
-            image_only,
-            has_fallback,
-            fallback_name: if has_fallback {
-                Some(default.as_str().to_string())
-            } else {
-                None
-            },
-        }))?;
-        Ok(match response {
-            DialogResponse::Char('y') | DialogResponse::Yes => AgentSetupDecision::Setup,
-            DialogResponse::Char('f') if default_available => AgentSetupDecision::FallbackToDefault,
-            _ => AgentSetupDecision::Abort,
-        })
-    }
-
-    fn record_fallback(&mut self, _requested: &AgentName, fallback: &AgentName) {
-        self.messages
-            .info(format!("Falling back to agent {}", fallback.as_str()));
-    }
-}
 
 impl HasAgentFrontend for InstanceCommandFrontend {
     fn container_frontend(&mut self) -> Box<dyn AgentFrontend> {

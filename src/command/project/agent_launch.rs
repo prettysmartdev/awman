@@ -184,9 +184,7 @@ pub(crate) async fn ensure_owned_images(
                 .await?;
             for status in [prepared.build, prepared.import] {
                 if let StepStatus::Failed(reason) | StepStatus::Warn(reason) = status {
-                    return Err(CommandError::Other(format!(
-                        "project image preparation: {reason}"
-                    )));
+                    return Err(image_unavailable(session, reason));
                 }
             }
         }
@@ -197,10 +195,17 @@ pub(crate) async fn ensure_owned_images(
         }
     }
     if !runtime.image_exists(&session.agent_image_tag(agent.as_str()))? {
-        return Err(CommandError::Other(
-            "selected project agent image is unavailable; run `awman ready --project NAME --build`"
-                .into(),
-        ));
+        return Err(image_unavailable(session, "it was not prepared".into()));
     }
     Ok(true)
+}
+
+fn image_unavailable(session: &Session, reason: String) -> CommandError {
+    CommandError::ProjectAgentImageUnavailable {
+        name: session
+            .project()
+            .map(|pin| pin.name.to_string())
+            .unwrap_or_default(),
+        reason,
+    }
 }

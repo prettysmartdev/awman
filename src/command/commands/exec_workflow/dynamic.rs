@@ -1438,7 +1438,7 @@ impl ExecWorkflowCommand {
         let mut run_opts = prepared.options.clone();
         run_opts.initial_prompt = Some(prompt.to_string());
         // The credentials step every launch shares (refreshed near expiry).
-        let credentials = crate::command::launch::credentials::launch_credentials_async(
+        let credentials = crate::command::launch::credentials::launch_credentials(
             &self.engines,
             &self.engines.agent_engine,
             session,

@@ -380,13 +380,21 @@ A command owns its frontend for its whole lifetime. Commands that hand the same 
 Every agent launch is assembled from the same Layer 2 steps in
 `command::launch`, in the same order, whoever the caller is:
 
+- **Mount access** (`workspace_access::admit_workspace_access`): the access
+  the launch really gets (the requested access, read-only when the engine
+  already is) and its refusals (a runtime that cannot mount read-only,
+  `--allow-docker` with a read-only workspace). Every launch runs it before
+  its trust question, and it is the only place a launch's access is
+  decided; the policy step reports its result.
 - **Policy** (`LaunchPolicy::resolve_agent_policy`): the native start mode,
   effective yolo/auto, strict-mode authorization, modes the agent cannot
-  deliver, mount access and transport. It has no side effects and is the only
-  place those are decided.
-- **Credentials** (`launch::credentials::launch_credentials`): resolve the
-  agent's credentials; a file-delivered credential near expiry is refreshed
-  on the host first (bounded, advisory) and resolved again.
+  deliver and transport, with the admitted mount access. It has no side
+  effects and is the only place those are decided.
+- **Credentials** (`launch::credentials::launch_credentials`, async): resolve
+  the agent's credentials on the blocking pool; a file-delivered credential
+  near expiry is refreshed on the host first (bounded, advisory, awaited on
+  the executor, its ping excluded from the session's and the admitted plan's
+  roots) and resolved again.
 - **Build** (`launch::build_agent`): resolve the paradigm options from the
   caller's run options and credentials, stamp a squad identity, then the same
   launch notices, read-only and native-mode reports, the build, and the
@@ -414,14 +422,16 @@ pipeline as one module. A caller describes *what* it wants as a
 `SessionLaunch`; the pipeline owns *how*:
 
 1. **Admit** (`SessionLaunch -> Admitted`). No side effects; the only
-   exceptions are the trust and mount-scope questions it may ask. Refusals
-   that do not depend on the agent (workspace access, and what the runtime
-   can host: `workspace_access::require_runtime_hosts`, a named project's
-   workspace and a linked worktree's Git directory, the same rule `exec
-   workflow` admission uses) come before the trust question. It resolves
-   the agent and its definition after trust review, the transport and the
-   policy, workspace access and the mount scope, overlays and context scopes,
-   a named project's launch plan, a queued job's whole re-verification
+   exceptions are the mount-scope and trust questions it may ask. Everything
+   that does not depend on the agent comes before the trust question: the
+   mount-access step, what the runtime can host
+   (`workspace_access::require_runtime_hosts`: a named project's workspace
+   and a linked worktree's Git directory, the same rule `exec workflow`
+   admission uses), overlays and context scopes, and the mount-scope
+   question (`MountScope::resolve` returns the decision, not just a path).
+   After trust review it resolves the agent's definition once (its ACP
+   support decides the transport), the policy, a named project's launch
+   plan, a queued job's whole re-verification
    (project, sources and worktrees, definition and admitted image; once,
    here), and the settings profile's checks that need nothing on disk
    (`settings_profile::admit`). Every refusal happens before a worktree,
@@ -442,7 +452,9 @@ pipeline as one module. A caller describes *what* it wants as a
    `finish_agent_session` after the output drained, on every path including
    launch errors. ACP takes no terminal: its updates, permission requests and
    diagnostics (including ACP stderr) go through the frontend's `AcpFrontend`
-   and never to host stderr.
+   and never to host stderr. Its two input methods (`request_permission`,
+   `next_prompt`) are async, so a frontend waiting for the user never blocks
+   the executor and the launch's cancellation still fires.
 5. **Finish** (`LaunchTail`). Settles prelaunch worktrees, confirms the
    native session, records the profile turn state by the one rule
    (`launch::turn_state`, which workflow steps use too) and leaves the
@@ -497,18 +509,26 @@ mount genuinely differs:
   can no longer refuse), then uses the shared credentials and build steps;
   its authentication recovery and agent stop are async, so neither blocks
   the executor.
-- **Authoring helpers** (`new`, `edit`, spec drafts) decide the runtime
-  rule (a container-class runtime) and run the policy step in their
-  admission (`project::authoring::prepare_authoring`, before any seed or
-  draft exists), then use the shared credentials, image and build steps.
-  They run the agent with `launch_policy::agent_session::run_agent_session`
-  (the shared `session::run`), except a remote work item's draft edit
-  (`spec_service::run_remote_spec_edit`), the one deliberate exception: its
-  draft must exist between image readiness and the build, and its draft
-  sync runs beside the agent and reports to the frontend while the agent
-  runs, which the shared runner's exclusive hold on the frontend does not
-  allow. It uses the same launching message, terminal hand-off and
-  cancellation stop (`session::stop_cancelled_agent`) as every launch.
+- **Authoring helpers** (`new`, `edit`, spec drafts) check the runtime rule
+  (`project::authoring::require_authoring_runtime`: a container-class
+  runtime) first, before any question or lookup. Their admission
+  (`project::authoring::prepare_authoring`, before any seed or draft
+  exists) refuses a command that writes the workspace
+  (`AuthoringRequest::writes_workspace`) under a read-only mount, runs the
+  mount-access step, the trust review and the policy step, and admits a
+  named project's launch plan and leases; the policy, plan and project
+  store reads run off the executor, as does context resolution
+  (`agent_session::resolve_context`). They run the agent with
+  `launch_policy::agent_session::run_agent_session` (the shared
+  `session::run`): image readiness, then credentials (with the admitted
+  plan), then the build, as in Prepare. The one deliberate exception is a
+  remote work item's draft edit (`spec_service::run_remote_spec_edit`): its
+  draft must exist between credentials and the build, and its draft sync
+  runs beside the agent and reports to the frontend while the agent runs,
+  which the shared runner's exclusive hold on the frontend does not allow.
+  It uses the same image and credentials steps, launching message,
+  terminal hand-off and cancellation stop (`session::stop_cancelled_agent`)
+  as every launch.
 - **Squad leaders** run the policy step (squad's implied yolo), then the
   shared credentials and build steps in the squad evaluator; the squad
   engine only seeds the task directory and drives the built leader

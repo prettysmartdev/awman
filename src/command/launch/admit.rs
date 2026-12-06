@@ -1,7 +1,9 @@
 //! Stage 1: admission. Every refusal a launch can meet happens here, before a
 //! worktree, output directory, lease, profile, image, credential or container
-//! exists. The only interactions are the trust review and the mount-scope
-//! question, which decide what may be mounted at all.
+//! exists. The only interactions are the mount-scope question and the trust
+//! review, which decide what may be mounted at all; every refusal that does
+//! not depend on the agent (and the mount-scope question) comes before the
+//! trust review.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -131,19 +133,21 @@ pub(crate) async fn admit(
 ) -> Result<Admitted, CommandError> {
     let runtime = engines.runtime.as_ref();
 
-    // Read-only workspace (WI 0070/0152): `--read-only-workspace`, and
-    // `--plan` in a named project. The policy step decides it (adding a
-    // read-only lease engine); an impossible mount is refused here already,
-    // before the trust question.
-    let requested_access = crate::command::project::agent_launch::access_for(
-        invoker,
-        intent.flags.plan,
-        intent.flags.workspace_access,
-    );
-    workspace_access::preflight_workspace_access(
-        workspace_access::effective_access(requested_access, &engines.agent_engine),
+    // Refusals and questions that do not depend on the agent come before
+    // its trust review, so nobody is asked to trust an agent for a launch
+    // that cannot run.
+    //
+    // Mount access (WI 0070/0152): `--read-only-workspace`, and `--plan` in
+    // a named project, made read-only by a read-only lease engine. Decided
+    // once, here; the policy step reports it.
+    let access = workspace_access::admit_workspace_access(
+        crate::command::project::agent_launch::access_for(
+            invoker,
+            intent.flags.plan,
+            intent.flags.workspace_access,
+        ),
         intent.flags.allow_docker,
-        runtime,
+        &engines.agent_engine,
     )?;
     crate::command::automation::launch::validate_request(
         intent.command,
@@ -151,23 +155,37 @@ pub(crate) async fn admit(
         &intent.flags.profile,
         intent.flags.non_interactive,
     )?;
-
-    // Refusals that do not depend on the agent come before its trust review,
-    // so nobody is asked to trust an agent for a launch that cannot run.
     workspace_access::require_runtime_hosts(
         invoker,
         intent.flags.session_worktree.is_some(),
         runtime,
     )?;
+    let policy_for = LaunchPolicy::for_session(invoker);
+    let collected = invoker.effective_config().collected_overlays(
+        LaunchPolicy::parse_overlay_flags(&intent.flags.overlay)?,
+        None,
+        None,
+    )?;
+    policy_for.require_context_scopes(&collected.context_overlays)?;
+    // Mount scope: a Default session started below its Git root asks which
+    // to mount, and the answer is what the launch mounts.
+    let scoped_dir = if intent.flags.session_worktree.is_none()
+        && invoker.project_membership().is_none()
+    {
+        MountScope::resolve(invoker.working_dir(), invoker.git_root(), frontend)?.current_dir_only()
+    } else {
+        None
+    };
 
     // Agent, then its trust review before anything resolves its definition.
-    let policy_for = LaunchPolicy::for_session(invoker);
     let agent = policy_for.resolve_agent(&intent.flags.agent)?;
     ensure_agent_trusted(invoker, &agent, frontend)?;
+    let definition = engines.agent_engine.resolve_definition(invoker, &agent)?;
 
-    // Transport, then the native start mode and mount access.
+    // Transport, then the native start mode.
     let launch = policy_for.single_agent_launch_mode(
         &agent,
+        definition.supports_acp,
         &intent.flags.agent,
         &intent.flags.model,
         intent.flags.launch_mode,
@@ -178,23 +196,20 @@ pub(crate) async fn admit(
             text: LaunchPolicy::acp_fallback_warning(&agent),
         });
     }
-    let definition = engines.agent_engine.resolve_definition(invoker, &agent)?;
     let policy = LaunchPolicy::resolve_agent_policy_for(
         AgentPolicyRequest {
             agent: &agent,
             plan: intent.flags.plan,
             yolo: intent.flags.yolo,
             auto: intent.flags.auto,
-            requested_access,
+            workspace_access: access,
             launch,
-            allow_docker: intent.flags.allow_docker,
             non_interactive: intent.flags.non_interactive,
             model_requested: intent.flags.model.is_some(),
         },
         &definition,
         &engines.agent_engine,
     )?;
-    let access = policy.policy.workspace_access;
     let launch_engine = workspace_access::agent_engine_for(access, &engines.agent_engine);
     if intent.flags.automation.is_some() {
         crate::command::automation::launch::require_adapter(intent.command, &definition)?;
@@ -212,14 +227,6 @@ pub(crate) async fn admit(
         None => Transport::Stdio,
     };
 
-    // Overlays and context scopes.
-    let collected = invoker.effective_config().collected_overlays(
-        LaunchPolicy::parse_overlay_flags(&intent.flags.overlay)?,
-        None,
-        None,
-    )?;
-    policy_for.require_context_scopes(&collected.context_overlays)?;
-
     // A named project's plan: a queued job re-verifies its whole admission
     // (project, sources and worktrees, definition, immutable image) once,
     // here, before any side effect; otherwise the plan is resolved and the
@@ -232,7 +239,7 @@ pub(crate) async fn admit(
         launch_engine,
         collected,
         plan: None,
-        scoped_dir: None,
+        scoped_dir,
         job_image_tag: None,
     };
     match &intent.admitted_project {
@@ -260,17 +267,6 @@ pub(crate) async fn admit(
         &admitted.definition,
         runtime,
     )?;
-
-    // Mount scope: a Default session started below its Git root asks which
-    // to mount, and the answer is what the launch mounts.
-    if intent.flags.session_worktree.is_none() && invoker.project_membership().is_none() {
-        let chosen = MountScope::resolve(invoker.working_dir(), invoker.git_root(), frontend)?;
-        let root = invoker
-            .git_root()
-            .canonicalize()
-            .unwrap_or_else(|_| invoker.git_root().to_path_buf());
-        admitted.scoped_dir = (chosen != root).then_some(chosen);
-    }
 
     for notice in &admitted.policy.notices {
         frontend.write_message(notice.clone());

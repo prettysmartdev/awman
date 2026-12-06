@@ -132,7 +132,6 @@ impl WorkflowPreflightPlan {
         headless: Option<HeadlessDefaults>,
         sink: &mut dyn UserMessageSink,
     ) -> Result<(), CommandError> {
-        use crate::command::commands::agent_setup::AgentSetupDecision;
         let setup_root = crate::command::commands::workflow_preflight::workflow_setup_root(session);
         let paths = crate::data::RepoDockerfilePaths::new(&setup_root);
         // WI 0163: installed images whose inputs label no longer matches the
@@ -190,7 +189,7 @@ impl WorkflowPreflightPlan {
                 let default_available = runtime
                     .image_exists(&session.agent_image_tag(&self.default_agent))
                     .unwrap_or(false);
-                if defaults.agent_setup(default_available) != AgentSetupDecision::Setup {
+                if !defaults.agent_setup(default_available) {
                     return Err(CommandError::WorkflowPrerequisitesUnresolved {
                         report: Box::new(report.clone()),
                     });

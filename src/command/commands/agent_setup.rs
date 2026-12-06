@@ -1,30 +1,10 @@
-//! `AgentSetupFrontend` — Layer 2 lifecycle decision: download / build the
-//! requested agent, fall back to default, or abort.
+//! The frontend surface every agent launch shares: the agent terminal's
+//! lifecycle, its image-preparation adapter and the cancellation messages.
 
 use crate::command::error::CommandError;
 use crate::data::message::{UserMessage, UserMessageSink};
-use crate::data::session::AgentName;
 use crate::data::step_status::StepStatus;
 use crate::engine::agent_runtime::frontend::AgentFrontend;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AgentSetupDecision {
-    Setup,
-    FallbackToDefault,
-    Abort,
-}
-
-pub trait AgentSetupFrontend: UserMessageSink + Send + Sync {
-    fn ask_agent_setup(
-        &mut self,
-        requested: &AgentName,
-        default: &AgentName,
-        default_available: bool,
-        image_only: bool,
-    ) -> Result<AgentSetupDecision, CommandError>;
-
-    fn record_fallback(&mut self, requested: &AgentName, fallback: &AgentName);
-}
 
 /// Marker trait implemented by every per-command frontend that needs to
 /// hand a `AgentFrontend` down to Layer-1 engines. Lets the
@@ -118,12 +98,11 @@ impl<F: ?Sized + HasAgentFrontend> crate::engine::agent::AgentImageFrontend
 /// The surface every command that launches an agent needs from its frontend.
 ///
 /// `chat`, `exec prompt`, `exec workflow` and `new spec` each declared the same
-/// mount-scope / agent-setup / agent-auth / container-frontend bounds plus
+/// mount-scope / agent-auth / trust / container-frontend bounds plus
 /// their own copy of `set_pty_active` and `set_stuck_sender`. This trait is
 /// that shared surface, declared once (F-35).
 pub trait AgentLaunchFrontend:
     crate::command::commands::mount_scope::MountScopeFrontend
-    + AgentSetupFrontend
     + crate::command::commands::agent_auth::AgentAuthFrontend
     + HasAgentFrontend
     + crate::command::commands::agent_trust::AgentTrustFrontend
@@ -264,18 +243,18 @@ pub(crate) fn terminal_audit_session<F: AgentLaunchFrontend + Send>(
     }
 }
 
-/// An agent frontend that binds no I/O and reports nothing.
-///
-/// For frontends that satisfy [`AgentLaunchFrontend`] only to be dispatchable
-/// and never actually launch a container — the `new`/`edit` test fakes, for
-/// instance. Anything that really runs an agent must hand back a real sink.
-pub struct NullAgentFrontend;
+/// A test agent frontend that binds no I/O and reports nothing, for fakes
+/// that never run an agent (the workflow preflight image tests).
+#[cfg(test)]
+pub(crate) struct NullAgentFrontend;
 
+#[cfg(test)]
 impl UserMessageSink for NullAgentFrontend {
     fn write_message(&mut self, _msg: UserMessage) {}
     fn replay_queued(&mut self) {}
 }
 
+#[cfg(test)]
 #[async_trait::async_trait]
 impl AgentFrontend for NullAgentFrontend {
     fn report_status(&mut self, _status: crate::engine::agent_runtime::frontend::AgentStatus) {}

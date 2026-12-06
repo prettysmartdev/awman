@@ -57,6 +57,22 @@ pub fn preflight_workspace_access(
     )
 }
 
+/// The one mount-access step: the access a launch really gets
+/// ([`effective_access`]: read-only when the engine already is), refused
+/// when the runtime or `--allow-docker` cannot honour it
+/// ([`preflight_workspace_access`]). Every launch runs it before its trust
+/// question, and its result is the `AgentPolicyRequest::workspace_access`
+/// the policy step reports; nothing else decides a launch's access.
+pub fn admit_workspace_access(
+    requested: WorkspaceAccess,
+    allow_docker: bool,
+    engine: &AgentEngine,
+) -> Result<WorkspaceAccess, CommandError> {
+    let access = effective_access(requested, engine);
+    preflight_workspace_access(access, allow_docker, engine.runtime().as_ref())?;
+    Ok(access)
+}
+
 /// The runtime can host the launch's workspace: a named project's, and a
 /// Default session's linked worktree, whose repository Git directory is
 /// mounted too. `chat`, `exec prompt` and `exec workflow` refuse with this

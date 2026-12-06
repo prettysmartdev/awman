@@ -311,9 +311,9 @@ async fn authoring_helpers_retain_mount_identity_until_runtime_creation() {
                 initial_prompt: Some("Write the specification".into()),
                 ..Default::default()
             },
-            credentials: Default::default(),
             policy: Default::default(),
         },
+        Default::default(),
         &mut frontend("new spec"),
     )
     .await;

@@ -129,6 +129,7 @@ pub(super) async fn run(
                 libraries: vec![pull_library_outcome(outcome)],
             })
         } else {
+            require_authoring_runtime(&command.engines, "new skill", frontend)?;
             let headless = command.modes.non_interactive;
             let title = f.input.title(headless, || frontend.ask_skill_name())?;
             let summary = f.input.summary(headless, || frontend.ask_skill_summary())?;
@@ -161,7 +162,7 @@ pub(super) async fn run(
                 setup.path().to_path_buf()
             };
             // Admit the launch before the seed exists (WI 0118).
-            let prepared = prepare_new(command, "new skill", frontend).await?;
+            let prepared = prepare_new(command, "new skill", f.global, frontend).await?;
             require_destination(&prepared, f.global, &path, "new skill", frontend)?;
             let created_dirs = missing_dirs(&dir);
             write_seed(&root, &path, &seed)?;

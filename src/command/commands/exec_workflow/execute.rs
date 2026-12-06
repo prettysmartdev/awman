@@ -222,6 +222,7 @@ impl Command for ExecWorkflowCommand {
         } else {
             frontend
                 .with(|frontend| MountScope::resolve(&cwd, &git_root_for_scope, frontend))
+                .map(crate::command::commands::mount_scope::MountRoot::into_path)
                 .or_report(&mut frontend, "mount scope resolution failed: ")?
         };
 

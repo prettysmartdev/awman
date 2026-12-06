@@ -285,6 +285,7 @@ impl<'a> LaunchPolicy<'a> {
     pub fn single_agent_launch_mode(
         &self,
         agent: &AgentName,
+        supports_acp: bool,
         agent_flag: &Option<String>,
         model_flag: &Option<String>,
         launch_mode_flag: Option<LaunchMode>,
@@ -306,7 +307,7 @@ impl<'a> LaunchPolicy<'a> {
             || (agent_flag.is_none()
                 && repo.default.is_some()
                 && repo.launch_mode == Some(LaunchMode::Acp));
-        Self::resolve_launch_mode(self.session, &config, agent, explicit_acp)
+        Self::resolve_launch_mode(&config, agent, supports_acp, explicit_acp)
     }
 
     /// Parse repeated overlay flags in order, retaining the original flag
@@ -328,9 +329,9 @@ impl<'a> LaunchPolicy<'a> {
     /// Apply the ACP support and fallback policy after normal agent resolution.
     /// Explicit single-agent ACP intent is never downgraded.
     pub fn resolve_launch_mode(
-        session: &Session,
         config: &EffectiveConfig,
         agent: &AgentName,
+        supports_acp: bool,
         explicit_single_agent_acp: bool,
     ) -> Result<LaunchModeDecision, EngineError> {
         use crate::data::config::agents::AcpFallback;
@@ -339,7 +340,7 @@ impl<'a> LaunchPolicy<'a> {
         if config.launch_mode() == LaunchMode::Stdio {
             return Ok(LaunchModeDecision::Stdio);
         }
-        if AgentRegistry::resolve_for_session(session, agent)?.supports_acp {
+        if supports_acp {
             return Ok(LaunchModeDecision::Acp);
         }
         if explicit_single_agent_acp || config.acp_fallback() == AcpFallback::Error {
@@ -352,7 +353,7 @@ impl<'a> LaunchPolicy<'a> {
 
     pub fn acp_fallback_warning(agent: &AgentName) -> String {
         format!(
-            "agent '{}' does not support ACP; falling back to stdio for this session — see agents.acpFallback",
+            "agent '{}' does not support ACP; falling back to stdio for this session (refuse instead with `awman config set agents.acpFallback error`)",
             agent.as_str()
         )
     }
@@ -805,11 +806,10 @@ pub struct AgentPolicyRequest<'r> {
     pub plan: bool,
     pub yolo: ModeRequest,
     pub auto: ModeRequest,
-    /// `--read-only-workspace` ∨ a workflow step's `read_only_workspace`.
-    /// A read-only lease engine is added by the resolver.
-    pub requested_access: crate::data::workspace::WorkspaceAccess,
+    /// The access the mount-access step admitted
+    /// (`workspace_access::admit_workspace_access`); reported unchanged.
+    pub workspace_access: crate::data::workspace::WorkspaceAccess,
     pub launch: LaunchModeDecision,
-    pub allow_docker: bool,
     /// Route facts for the native plan probe.
     pub non_interactive: bool,
     pub model_requested: bool,
@@ -848,11 +848,7 @@ pub(crate) struct PureRequest<'r> {
     pub plan: bool,
     pub yolo: ModeRequest,
     pub auto: ModeRequest,
-    pub requested_access: crate::data::workspace::WorkspaceAccess,
-    pub engine_read_only: bool,
-    pub runtime_supports_read_only: bool,
-    pub runtime_name: &'r str,
-    pub allow_docker: bool,
+    pub workspace_access: crate::data::workspace::WorkspaceAccess,
     pub plan_kind: Option<crate::data::agent_policy::NativePlanKind>,
     pub launch: LaunchModeDecision,
     /// Why the agent cannot deliver yolo / auto (it has no flags for it), or
@@ -871,14 +867,14 @@ pub(crate) fn default_mode_not_applied(mode: &str, agent: &str) -> String {
     )
 }
 
-/// The pure core of [`LaunchPolicy::resolve_agent_policy`]. The native-mode
-/// half and the mount half never read each other's inputs: `--plan` adds no
-/// mount restriction and `--read-only-workspace` selects no native mode.
+/// The pure core of [`LaunchPolicy::resolve_agent_policy`]. The mount access
+/// arrives decided (`workspace_access::admit_workspace_access`) and the
+/// native-mode half never reads it: `--plan` adds no mount restriction and
+/// `--read-only-workspace` selects no native mode.
 pub(crate) fn resolve_agent_policy_pure(
     req: &PureRequest<'_>,
 ) -> Result<AgentPolicyOutcome, CommandError> {
     use crate::data::agent_policy::{NativeStartMode, ResolvedAgentPolicy};
-    use crate::data::workspace::WorkspaceAccess;
 
     // ── native mode half ──
     for (name, mode) in [("yolo", req.yolo), ("auto", req.auto)] {
@@ -957,17 +953,6 @@ pub(crate) fn resolve_agent_policy_pure(
         }
     };
 
-    // ── mount half ──
-    let workspace_access = req
-        .requested_access
-        .strictest(WorkspaceAccess::from_read_only(req.engine_read_only));
-    crate::command::commands::workspace_access::check_workspace_access(
-        workspace_access,
-        req.allow_docker,
-        req.runtime_supports_read_only,
-        req.runtime_name,
-    )?;
-
     // ── transport ──
     let launch_mode = if req.launch == LaunchModeDecision::Acp {
         LaunchMode::Acp
@@ -977,7 +962,7 @@ pub(crate) fn resolve_agent_policy_pure(
     Ok(AgentPolicyOutcome {
         policy: ResolvedAgentPolicy {
             native_start_mode,
-            workspace_access,
+            workspace_access: req.workspace_access,
             launch_mode,
         },
         yolo,
@@ -1018,11 +1003,7 @@ impl LaunchPolicy<'_> {
             plan: req.plan,
             yolo: req.yolo,
             auto: req.auto,
-            requested_access: req.requested_access,
-            engine_read_only: engine.read_only_workspace(),
-            runtime_supports_read_only: runtime.capabilities().read_only_workspace(),
-            runtime_name: runtime.display_name(),
-            allow_docker: req.allow_docker,
+            workspace_access: req.workspace_access,
             plan_kind: def.and_then(|d| d.native_plan.as_ref().map(|p| p.kind)),
             launch: req.launch,
             yolo_gap: resolved.mode_gap(crate::engine::agent::PermissionMode::Yolo),
@@ -1093,11 +1074,7 @@ mod agent_policy_tests {
             plan,
             yolo: ModeRequest::default(),
             auto: ModeRequest::default(),
-            requested_access: crate::data::workspace::WorkspaceAccess::from_read_only(read_only),
-            engine_read_only: false,
-            runtime_supports_read_only: true,
-            runtime_name: "Docker",
-            allow_docker: false,
+            workspace_access: crate::data::workspace::WorkspaceAccess::from_read_only(read_only),
             plan_kind: Some(NativePlanKind::Plan),
             launch: LaunchModeDecision::Stdio,
             yolo_gap: None,
@@ -1204,32 +1181,6 @@ mod agent_policy_tests {
     }
 
     #[test]
-    fn a_runtime_without_read_only_mounts_refuses_only_the_mount_flag() {
-        for plan_kind in [Some(NativePlanKind::ReadOnly), None] {
-            let mut plan_only = req(true, false);
-            plan_only.runtime_supports_read_only = false;
-            plan_only.allow_docker = true;
-            plan_only.plan_kind = plan_kind.or(Some(NativePlanKind::Custom));
-            let out = resolve_agent_policy_pure(&plan_only).unwrap();
-            assert_eq!(out.policy.workspace_access, ReadWrite, "plan adds no mount");
-        }
-        let mut mount = req(false, true);
-        mount.runtime_supports_read_only = false;
-        mount.runtime_name = "Docker Sandboxes";
-        let err = resolve_agent_policy_pure(&mount).unwrap_err();
-        assert_eq!(err.code(), "read_only_workspace_unsupported");
-        let mut both = req(true, true);
-        both.runtime_supports_read_only = false;
-        assert!(resolve_agent_policy_pure(&both).is_err());
-        let mut docker = req(false, true);
-        docker.allow_docker = true;
-        assert!(matches!(
-            resolve_agent_policy_pure(&docker).unwrap_err(),
-            CommandError::InvalidFlagValue { .. }
-        ));
-    }
-
-    #[test]
     fn explicit_yolo_or_auto_with_plan_is_refused_and_inherited_ones_are_suppressed() {
         for name in ["yolo", "auto"] {
             let explicit = ModeRequest {
@@ -1275,19 +1226,6 @@ mod agent_policy_tests {
             assert_eq!((out.yolo, out.auto), (name == "yolo", name == "auto"));
             assert!(out.notices.is_empty());
         }
-    }
-
-    #[test]
-    fn a_read_only_lease_engine_makes_the_launch_read_only_without_a_plan() {
-        let mut lease = req(true, false);
-        lease.engine_read_only = true;
-        let out = resolve_agent_policy_pure(&lease).unwrap();
-        assert_eq!(out.policy.workspace_access, ReadOnly);
-        assert_eq!(out.policy.native_start_mode, NativeStartMode::Plan);
-        let mut lease_no_plan = req(false, false);
-        lease_no_plan.engine_read_only = true;
-        let out = resolve_agent_policy_pure(&lease_no_plan).unwrap();
-        assert_eq!(out.policy.native_start_mode, NativeStartMode::Default);
     }
 
     #[test]

@@ -1,10 +1,10 @@
 //! Shared runner for the three file-artifact kinds: workflow, skill and agent.
 //!
 //! Order of operations (design §8.2): resolve the typed target (no launch on
-//! failure, nothing is ever scaffolded) → forward notices → resolve the agent
-//! and its credentials once → stage global/library bundles into the repo
-//! context → render the edit prompt → run the agent → check in place or
-//! publish the stage → `conclude`.
+//! failure, nothing is ever scaffolded) → forward notices → resolve and admit
+//! the agent once → stage global/library bundles into the repo context →
+//! render the edit prompt → run the agent (image, credentials, build) → check
+//! in place or publish the stage → `conclude`.
 //!
 //! Trust: nothing here records an approval. A changed agent bundle only gets a
 //! re-approval notice; its new hash is checked by the normal trust gate the
@@ -17,7 +17,7 @@ use std::path::PathBuf;
 
 use super::*;
 use crate::command::commands::launch_policy::agent_session::{
-    run_agent_session, AgentSessionError, AgentSessionRequest,
+    resolve_context, run_agent_session, AgentSessionError, AgentSessionRequest,
 };
 use crate::command::commands::launch_policy::LaunchPolicy;
 use crate::command::commands::prompt_templates::edit::{
@@ -108,13 +108,6 @@ pub(crate) async fn run(
             error(frontend, label, &e.to_string());
             CommandError::WorkItem(e)
         })?;
-    } else if engines.agent_engine.read_only_workspace() {
-        let text = format!(
-            "a repository {} cannot be edited through a read-only repository mount",
-            kind.as_str()
-        );
-        error(frontend, label, &text);
-        return Err(CommandError::Edit(EditError::Target(text)));
     }
     require_repository_mount(session, frontend, label, &format!("a {}", kind.as_str()))?;
 
@@ -124,8 +117,8 @@ pub(crate) async fn run(
     let overlay_guest_paths =
         crate::command::commands::launch_policy::overlay_guest_paths(&collected);
 
-    // 3. Agent, project admission and credentials, once, before staging
-    //    (design §4.7; WI 0118: a named project is admitted here).
+    // 3. Agent and project admission, once, before staging (design §4.7;
+    //    WI 0118: a named project is admitted here).
     let prepared = match prepared {
         Some(prepared) => {
             if let Some(project) = &prepared.project {
@@ -137,7 +130,7 @@ pub(crate) async fn run(
             prepare_authoring(
                 engines,
                 session,
-                common.authoring_request(label, overlay_guest_paths),
+                common.authoring_request(label, overlay_guest_paths, target.edits_in_place()),
                 frontend,
             )
             .await?
@@ -200,18 +193,15 @@ pub(crate) async fn run(
     };
 
     // 5. Context overlays, target, prompt and run options.
-    let policy = LaunchPolicy::for_session(session).with_git(&engines.git_engine);
-    let policy = match workspace_access {
-        Some(access) => policy.with_workspace_access(access),
-        None => policy,
-    };
-    let resolved = policy.resolve_context_overlays(
+    let resolved = resolve_context(
+        engines,
+        session,
         &collected.context_overlays,
         &agent,
-        None,
-        None,
+        workspace_access,
         &mut *frontend,
-    );
+    )
+    .await;
     let (context_overlays, system_prompt) = match resolved {
         Ok(v) => v,
         Err(e) => return Err(discard(stage, frontend, label, e)),
@@ -228,7 +218,6 @@ pub(crate) async fn run(
     prepared.apply(&mut run_opts);
     let agent_policy = prepared.policy();
     let PreparedAuthoring {
-        credentials,
         project: _admission,
         ..
     } = prepared;
@@ -245,7 +234,6 @@ pub(crate) async fn run(
             label,
             agent: &agent,
             run_opts,
-            credentials,
             policy: agent_policy,
         },
         command.cancel(),
@@ -254,9 +242,9 @@ pub(crate) async fn run(
     .await;
 
     // 6. Launch failure: nothing ran, originals untouched, draft removed.
-    let execution: Result<i32, String> = match execution {
+    let execution = match execution {
         Ok(info) => Ok(info.exit_code),
-        Err(AgentSessionError::Wait(e)) => Err(format!("failed to wait for the agent: {e}")),
+        Err(AgentSessionError::Wait(e)) => Err(e),
         Err(AgentSessionError::Launch(e)) => return Err(discard(stage, frontend, label, e)),
     };
 

@@ -390,25 +390,26 @@ async fn headless_automation(
     let exit = match first {
         Ok(exit) => exit,
         Err(why) => {
-            let text = match why {
-                Interrupt::Storage => {
-                    format!("{}: storage failed; stopping the agent", intent.label())
-                }
+            let warning = |text: String| UserMessage {
+                level: MessageLevel::Warning,
+                text,
+            };
+            frontend.write_message(match why {
+                Interrupt::Storage => warning(format!(
+                    "{}: storage failed; stopping the agent",
+                    intent.label()
+                )),
                 Interrupt::Cancel => {
                     cancelled = true;
-                    format!("{}: cancelled; stopping the agent", intent.label())
+                    cancelled_message(&intent.label())
                 }
                 Interrupt::Startup => {
                     run.startup_expired();
-                    format!(
+                    warning(format!(
                         "{}: the agent did not start before the automation startup deadline; stopping it",
                         intent.label()
-                    )
+                    ))
                 }
-            };
-            frontend.write_message(UserMessage {
-                level: MessageLevel::Warning,
-                text,
             });
             let stopped = stop_by_deadline(
                 engines.runtime.clone(),

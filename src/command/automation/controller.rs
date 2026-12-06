@@ -275,8 +275,9 @@ impl ExecutionController {
             runtime,
             requested_native,
             &timeouts,
-        )?;
-        let next_ordinal = next_turn_ordinal(&host.store, &host.command_id)?;
+        )
+        .map_err(store_error)?;
+        let next_ordinal = next_turn_ordinal(&host.store, &host.command_id).map_err(store_error)?;
         let startup = timeouts.startup.to_duration();
         let cell = Arc::new(Cell {
             execution_id: execution_id.clone(),
@@ -743,13 +744,11 @@ fn replay_lookup(
 pub(super) fn next_turn_ordinal(
     store: &AutomationStore,
     command: &CommandId,
-) -> Result<u64, String> {
+) -> Result<u64, crate::data::error::DataError> {
     let mut cursor = None;
     let mut last = 0;
     loop {
-        let page = store
-            .list_turns(command, cursor.as_deref(), Some(200))
-            .map_err(store_error)?;
+        let page = store.list_turns(command, cursor.as_deref(), Some(200))?;
         if let Some(t) = page.items.last() {
             last = t.ordinal;
         }
@@ -771,11 +770,8 @@ pub(super) fn reserve_execution_record(
     runtime: String,
     requested_native: Option<NativeSessionId>,
     timeouts: &AutomationTimeouts,
-) -> Result<(), String> {
-    let previous = host
-        .store
-        .current_execution(&host.command_id)
-        .map_err(store_error)?;
+) -> Result<(), crate::data::error::DataError> {
+    let previous = host.store.current_execution(&host.command_id)?;
     let ordinal = previous.map_or(1, |p| p.execution_ordinal + 1);
     let record = ExecutionRecord {
         execution_id: execution_id.clone(),
@@ -808,9 +804,7 @@ pub(super) fn reserve_execution_record(
         pending_events: None,
         pending_event_cursor: None,
     };
-    host.store
-        .reserve_execution(NewExecution { record })
-        .map_err(store_error)
+    host.store.reserve_execution(NewExecution { record })
 }
 /// Dedup, admission, reservation, publication and the single guarded write,
 /// under the cell lock. `prompt` is `None` for close.
@@ -1064,7 +1058,10 @@ fn close_locked(
     digest: &str,
 ) -> Result<OperationReply, Refusal> {
     let before = state.admission.snapshot().clone();
-    let effects = state.admission.accept_close();
+    // Its one effect is the `stopping` state change (it is always
+    // `Effect::State`): `reserve_close` persists that snapshot and
+    // `publish_state` publishes it, so there is nothing else to apply.
+    state.admission.accept_close();
     let snapshot = state.admission.snapshot().clone();
     let request = CloseExecutionRequest {
         request_id,
@@ -1083,7 +1080,6 @@ fn close_locked(
             format!("the close could not be reserved: {e}"),
         ));
     }
-    let _ = effects;
     state.close_request = Some(request_id);
     publish_state(state);
     cell.stop.cancel();

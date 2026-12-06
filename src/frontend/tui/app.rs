@@ -1125,7 +1125,6 @@ impl App {
                 DialogRequest::WorkflowControlBoard(state) => Dialog::WorkflowControlBoard(state),
                 DialogRequest::WorkflowYoloCountdown(state) => Dialog::WorkflowYoloCountdown(state),
                 DialogRequest::WorkflowStepConfirm(state) => Dialog::WorkflowStepConfirm(state),
-                DialogRequest::AgentSetup(state) => Dialog::AgentSetup(state),
                 DialogRequest::MountScope(state) => Dialog::MountScope(state),
                 DialogRequest::AgentAuth(state) => Dialog::AgentAuth(state),
                 DialogRequest::QuitConfirm => Dialog::QuitConfirm,

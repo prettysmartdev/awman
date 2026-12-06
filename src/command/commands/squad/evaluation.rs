@@ -778,7 +778,7 @@ impl LocalTaskEvaluator {
         // would. A daemon without access to them (for example, started where
         // the keychain is locked) fails the evaluation with that reason.
         // The credentials step every launch shares (refreshed near expiry).
-        let credentials = crate::command::launch::credentials::launch_credentials_async(
+        let credentials = crate::command::launch::credentials::launch_credentials(
             &self.engines,
             &launch_engine,
             &session,
