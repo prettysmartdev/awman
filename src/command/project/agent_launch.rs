@@ -115,25 +115,59 @@ pub(crate) fn acp_paths(
 }
 
 /// The command error for `error` from making `session`'s agent image ready
-/// ([`crate::engine::agent::AgentEngine::ensure_agent_image`]). A session on
-/// project-owned setup names its project when an image stage failed or has
-/// no source, so the fix points at that project; every other error keeps
-/// its own typed form.
+/// ([`crate::engine::agent::AgentEngine::ensure_agent_image`]). On a
+/// project-owned setup every image failure (staging, building, importing,
+/// verifying, or a missing recipe) names the project and points at its
+/// fix, keeping the engine error as its source; cancellation and errors
+/// that are not about the image keep their own typed form.
 pub(crate) fn image_error(session: &Session, error: EngineError) -> CommandError {
     let owned = session
         .project()
         .is_some_and(|pin| pin.setup_source == SetupSource::Project);
-    match error {
-        EngineError::ImageStageFailed { reason, .. }
-        | EngineError::ImageSourceMissing {
-            guidance: reason, ..
-        } if owned => CommandError::ProjectAgentImageUnavailable {
-            name: session
-                .project()
-                .map(|pin| pin.name.to_string())
-                .unwrap_or_default(),
-            reason,
-        },
-        error => error.into(),
+    match session.project() {
+        Some(pin) if owned && is_image_failure(&error) => {
+            CommandError::ProjectAgentImageUnavailable {
+                name: pin.name.to_string(),
+                source: Box::new(error),
+            }
+        }
+        _ => error.into(),
     }
+}
+
+/// Whether `error` is a failure to provide an agent image (as opposed to a
+/// cancellation, a definition or trust refusal, or a runtime outage).
+fn is_image_failure(error: &EngineError) -> bool {
+    matches!(
+        error,
+        EngineError::AgentRequiresProjectImage { .. }
+            | EngineError::ContainerImageNotFound { .. }
+            | EngineError::ImageSourceFailure { .. }
+            | EngineError::AgentDockerfileDownloadFailed { .. }
+            | EngineError::AgentImageBuildFailed { .. }
+            | EngineError::ImageBuildExitNonzero { .. }
+            | EngineError::CustomAgentImageFailed { .. }
+            | EngineError::BaseImageBuildFailed { .. }
+            | EngineError::ImageBuildFailed { .. }
+            | EngineError::ImageUnverifiable { .. }
+            | EngineError::ImageStageFailed { .. }
+            | EngineError::ImageSourceMissing { .. }
+            | EngineError::ProjectDockerfileMissing { .. }
+            | EngineError::AgentDockerfileMissing { .. }
+            | EngineError::UnsupportedImageSource { .. }
+            | EngineError::ImageSourceBlocked { .. }
+            | EngineError::ImageSourceUnconfigured { .. }
+            | EngineError::ImageDigestMismatch { .. }
+            | EngineError::ImagePlatformMismatch { .. }
+            | EngineError::ImageArchiveRejected { .. }
+            | EngineError::BuiltinImageNotImported { .. }
+            | EngineError::BuiltinImageNeedsPreparation { .. }
+            | EngineError::ImageNotCached { .. }
+            | EngineError::SourceImageNotFound { .. }
+            | EngineError::AppleImageStoreFailed { .. }
+            | EngineError::AppleImageContentMissing { .. }
+            | EngineError::ImageBuildTimedOut
+            | EngineError::BuilderUnavailable { .. }
+            | EngineError::ImageBuilder(_)
+    )
 }

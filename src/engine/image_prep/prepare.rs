@@ -436,15 +436,14 @@ impl AgentImagePreparer {
         let reference = AgentImagePreparer::normalize_build_reference(&source.reference);
         let lease = self
             .build_lock(store.clone(), reference.clone(), frontend)
-            .await
-            .map_err(EngineError::Other)?;
+            .await?;
         let key = PendingBuildKey {
             store: store.clone(),
             reference,
             platform: source.platform.clone(),
             install_tag: tag.to_string(),
         };
-        let receipt = self.load_receipt(&key).await.map_err(EngineError::Other)?;
+        let receipt = self.load_receipt(&key).await?;
         let mut prepared = BuildPreparation::import_only(StepStatus::Skipped, None);
         prepared._leases.push(lease);
         if let Some(receipt) = receipt {

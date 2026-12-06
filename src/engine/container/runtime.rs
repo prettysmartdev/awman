@@ -290,14 +290,17 @@ impl ContainerRuntime {
 
     /// Build a container image, streaming output line-by-line through
     /// `on_line`. Returns an error when the build fails or the backend
-    /// cannot build images.
+    /// cannot build images. The request carries its own labels: image prep
+    /// hashes the staged recipe it builds and sets them
+    /// ([`BuildRequest::with_inputs`]); nothing is re-read here.
+    ///
+    /// [`BuildRequest::with_inputs`]: crate::engine::container::BuildRequest::with_inputs
     pub fn build_image(
         &self,
         request: &crate::engine::container::BuildRequest,
         on_line: &mut dyn FnMut(&str),
     ) -> Result<(), EngineError> {
-        let request = crate::engine::image_prep::label_runtime_build(self, request)?;
-        self.backend.build_image(&request, on_line)
+        self.backend.build_image(request, on_line)
     }
 
     pub fn inspect_image(&self, tag: &str) -> Result<Option<ImageMetadata>, EngineError> {

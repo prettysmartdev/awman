@@ -428,19 +428,22 @@ impl LocalImageBuilder for HostLocalImageBuilder {
         control: &BuildControl,
         on_line: &mut dyn FnMut(&str),
     ) -> Result<BuiltImageIdentity, EngineError> {
-        let request = super::freshness::label_build(request, &self.env, |reference| {
-            if let Some(image) = self.inspect_metadata(&request.target, reference, control)? {
-                return Ok(Some(image.id));
+        // Image prep stages the recipe and labels the request from the
+        // bytes it hashed; a builder never reads the recipe to label it.
+        // A project-owned build's context is checked here, at the CLI
+        // boundary, like a runtime build's.
+        for label in [
+            crate::data::image_inputs::INPUTS_LABEL,
+            crate::data::image_inputs::REPO_LABEL,
+        ] {
+            if !request.labels.contains_key(label) {
+                return Err(EngineError::Config(format!(
+                    "source build of {} carries no {label} label",
+                    request.reference
+                )));
             }
-            match self.inspect(&request.target, reference, &request.platform, control)? {
-                SourceImage::Present(id) => Ok(id
-                    .config_digest()
-                    .or(id.manifest_digest())
-                    .map(ToString::to_string)),
-                _ => Ok(None),
-            }
-        })?;
-        let request = &request;
+        }
+        request.validate_setup_context()?;
         self.probe(&request.target, control)?;
         match &request.target {
             BuildTarget::Runtime => Err(EngineError::Config(
@@ -1041,23 +1044,23 @@ mod contracts {
             }
         }
         let resolved = prep.plan(&tag, "claude").source.unwrap();
-        let request = BuildRequest {
-            labels: Default::default(),
-            target: BuildTarget::Docker { endpoint },
-            reference: tag,
-            dockerfile: s.work().join("Dockerfile.dev"),
-            context: s.work(),
-            platform: OciPlatform::host_linux(),
-            build_args: vec![],
-            no_cache: false,
-            cancel: Default::default(),
-            setup_root: None,
-            staged_recipe: None,
-        };
+        std::fs::write(s.work().join("Dockerfile.dev"), "FROM scratch\n").unwrap();
+        let mut staged = prep
+            .session_inputs()
+            .stage_project(&tag, false)
+            .unwrap()
+            .unwrap();
+        staged.request.target = BuildTarget::Docker { endpoint };
+        let repo = crate::data::image_inputs::RepoKey::from_label("example.test/repo");
         let mut completion = Completion::default();
-        prep.build_source(request, resolved.docker_endpoint.as_ref(), &mut completion)
-            .await
-            .unwrap_err();
+        prep.build_source(
+            staged,
+            &repo,
+            resolved.docker_endpoint.as_ref(),
+            &mut completion,
+        )
+        .await
+        .unwrap_err();
         let StepStatus::Failed(reason) = result.build else {
             unreachable!()
         };

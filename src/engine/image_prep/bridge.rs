@@ -8,7 +8,7 @@ use crate::data::oci_identity::OciPlatform;
 use crate::engine::error::EngineError;
 use crate::engine::oci::CancelToken;
 
-use super::builder::{BuildRequest, BuildTarget, SourceImage};
+use super::builder::{BuildTarget, SourceImage};
 use super::{AgentImagePreparer, ImagePreparationSink};
 use crate::data::oci_identity::BuiltImageIdentity;
 
@@ -173,66 +173,32 @@ pub(crate) async fn stream<T: Send + 'static, E: Send + 'static>(
     result
 }
 impl AgentImagePreparer {
+    /// Build `staged` into its source store under the lease the caller
+    /// holds. The request builds only the private copy of the recipe bytes
+    /// its inputs label hashes, labelled here from those inputs and `repo`;
+    /// nothing is read from the setup root again. The worker owns the
+    /// staged copy until the builder exits, even when the preparation
+    /// future is cancelled or dropped.
     pub(super) async fn build_source(
         &mut self,
-        request: BuildRequest,
+        staged: crate::engine::agent::image_freshness::StagedBuild,
+        repo: &crate::data::image_inputs::RepoKey,
         endpoint: Option<&crate::engine::oci::docker_engine::Endpoint>,
         sink: &mut (impl ImagePreparationSink + ?Sized),
     ) -> Result<BuiltImageIdentity, EngineError> {
         let builder = self.builder();
         let cancel = self.cancel.clone();
-        let env = self.definition_env.clone();
+        let request = staged.request.clone().with_inputs(&staged.inputs, repo);
         let tag = request.reference.clone();
-        let recipes = self.recipe_root.clone();
         sink.build_started(&tag);
         let result = stream(
             cancel.clone(),
             move |tx| {
                 let control = crate::engine::container::BuildControl::source_build(cancel);
-                let mut request = super::freshness::label_build(&request, &env, |reference| {
-                    match builder.inspect_metadata(&request.target, reference, &control) {
-                        Ok(Some(image)) => return Ok(Some(image.id)),
-                        Ok(None) | Err(EngineError::NotImplemented(_)) => {}
-                        Err(error) => return Err(error),
-                    }
-                    match builder.inspect(
-                        &request.target,
-                        reference,
-                        &request.platform,
-                        &control,
-                    )? {
-                        SourceImage::Present(id) => Ok(id
-                            .config_digest()
-                            .or(id.manifest_digest())
-                            .map(ToString::to_string)),
-                        _ => Ok(None),
-                    }
-                })?;
-                // The caller holds the source-store base lease. Bind old or
-                // relocated agent recipes to that base, just as runtime builds
-                // do. Hash the saved inputs above, before staging a build copy.
-                let parent = request.base_image_tag();
-                let recipe = if Self::normalize_build_reference(&request.reference)
-                    != Self::normalize_build_reference(&parent)
-                {
-                    let pinned = crate::engine::agent::image_freshness::PinnedRecipe::stage(
-                        &recipes,
-                        &request.context,
-                        &request.dockerfile,
-                        &request.read_recipe()?,
-                        &parent,
-                    )?;
-                    request.use_staged_recipe(pinned.path());
-                    Some(pinned)
-                } else {
-                    None
-                };
                 let result = builder.build(&request, &control, &mut |line| {
                     let _ = tx.blocking_send(line.to_string());
                 });
-                // The worker owns both files until the builder exits, even
-                // when the preparation future is cancelled or dropped.
-                drop(recipe);
+                drop(staged);
                 result
             },
             |line| sink.build_output(&line),

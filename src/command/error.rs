@@ -114,8 +114,14 @@ pub enum CommandError {
     #[error("{0}")]
     Project(ProjectOpErrorData),
     /// A project-owned setup could not provide the selected agent's image.
-    #[error("project {name}: the selected agent image is unavailable: {reason}; prepare it with `awman ready --project {quoted} --build`", quoted = crate::command::project::actions::shell_quote(.name))]
-    ProjectAgentImageUnavailable { name: String, reason: String },
+    /// The message names the project and its fix; the engine's typed error
+    /// (build, staging, verification or missing recipe) is the source and
+    /// carries the detail.
+    #[error("project {name}: the selected agent image is unavailable: {source}; prepare it with `awman ready --project {quoted} --build`", quoted = crate::command::project::actions::shell_quote(.name))]
+    ProjectAgentImageUnavailable {
+        name: String,
+        source: Box<EngineError>,
+    },
 
     /// The user declined a pending custom agent definition's review.
     #[error("agent definition '{agent}' was not approved; review it again with `awman ready --agent {agent}`")]

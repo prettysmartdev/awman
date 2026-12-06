@@ -342,8 +342,11 @@ pub(crate) async fn prepare_task_images(
             }))
         }
         ImageAcquisition::Build => {
+            // A task run pins the identity of the images it runs: one it
+            // cannot inspect fails closed.
             let inputs =
-                SessionImageInputs::at(&root, &dockerfiles.project_dockerfile(), session.env())?;
+                SessionImageInputs::at(&root, &dockerfiles.project_dockerfile(), session.env())?
+                    .pinned();
             let refresh = prepare_workflow_images_at(
                 engines,
                 &inputs,

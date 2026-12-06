@@ -78,6 +78,17 @@ impl LeaseImageBuilder {
         })
     }
 
+    /// Run blocking file work (recipe reads and staging) off the executor.
+    pub(super) async fn blocking<T: Send + 'static>(
+        &self,
+        work: impl FnOnce() -> T + Send + 'static,
+    ) -> Result<T, EngineError> {
+        self.preparer.blocking(work).await
+    }
+
+    /// Build `request` (a staged recipe the caller keeps alive until this
+    /// returns, or the written default template) labelled with `inputs`,
+    /// the hash of exactly the bytes it builds.
     pub(super) async fn prepare(
         &self,
         mut request: BuildRequest,
@@ -330,23 +341,4 @@ pub(super) fn budgets(
         .iter()
         .map(|(name, server)| (name.clone(), server.image_budget))
         .collect()
-}
-
-/// Dockerfiles that name the ordinary project tag must use the content-keyed
-/// base for this build. Keep the checked-out recipe unchanged; its original
-/// bytes (plus the actual base ID) remain the agent's hash inputs.
-pub(super) fn agent_recipe(
-    bytes: &[u8],
-    named_base: &str,
-    lease_base: &str,
-    path: &Path,
-) -> Result<std::path::PathBuf, EngineError> {
-    let text = crate::data::image_inputs::bind_project_base(bytes, named_base, lease_base)
-        .map_err(EngineError::Config)?;
-    crate::data::fs::config_file::write_config_file_within(
-        path.parent().expect("private recipe parent"),
-        path,
-        &text,
-    )?;
-    Ok(path.into())
 }

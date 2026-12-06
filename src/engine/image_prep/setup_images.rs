@@ -518,8 +518,7 @@ async fn build_agent(
                 AgentImagePreparer::normalize_build_reference(base_tag),
                 frontend,
             )
-            .await
-            .map_err(EngineError::Other)?;
+            .await?;
         let base_id = match inspect(preparer, &preparer.runtime, base_tag).await? {
             Ok(Some(image)) => image.id,
             Ok(None) => {

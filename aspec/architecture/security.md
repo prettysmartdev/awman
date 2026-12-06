@@ -181,7 +181,12 @@ The following rules refine the project contract below:
   (`prepare_session_images`: launches, workflow steps, squad tasks) and of a setup-image pass
   (`ready`, `init`, `project setup`) reads its project and agent recipes once, hashes those
   bytes and builds a private staged copy of exactly them (`StagedBuild`), labelled with that
-  hash; neither pass hashes one read and hands the build CLI the live recipe.
+  hash; neither pass hashes one read and hands the build CLI the live recipe. The same holds
+  for the builtin runtime's local-builder source builds (base and agent, including a
+  project-owned root's) and for a worker lease's content-keyed project and agent images, whose
+  checkout recipes are read as agent-writable setup (`SessionImageInputs::confined`: bounded,
+  regular files, never through a link) and staged with the recipe's own `.dockerignore`. A
+  builder never labels a build by re-reading its recipe.
   Guest links do not grant host access; host readers never follow a link out of the setup root.
 - Approval binds UUID, canonical folder identity, metadata digest and authorizing principal/scope.
   Every typed edit requires an approved base and reauthorizes the entire result; a rename cannot
