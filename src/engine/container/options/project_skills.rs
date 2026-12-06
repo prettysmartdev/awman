@@ -55,6 +55,13 @@ impl ProjectSkillMask {
         let relative = source
             .strip_prefix(&repo.host_path)
             .expect("matched repository");
+        // `verify` refuses a mask over a whole repository; so does this,
+        // before anything is created.
+        if relative.as_os_str().is_empty() {
+            return Err(EngineError::Config(
+                "skill mask would hide a whole project repository".into(),
+            ));
+        }
         let guest = repo.guest_path.join(relative);
         if view.cwd().starts_with(&guest) {
             return Err(EngineError::Config(
@@ -64,7 +71,7 @@ impl ProjectSkillMask {
         let dir = tempfile::Builder::new()
             .prefix("awman-skill-mask-")
             .tempdir_in(temp)
-            .map_err(|e| EngineError::Other(format!("create skill mask: {e}")))?;
+            .map_err(|e| EngineError::io(temp, e))?;
         let guard = MountGuard::new_dir(dir);
         Ok(Self {
             overlay: OverlaySpec {

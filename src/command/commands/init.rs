@@ -270,7 +270,7 @@ impl InitCommand {
         // Prompt copy is Layer 2's and reaches Layer 1 through the options
         // struct, because an engine cannot name a Layer 2 type (F-19).
         let mut options = InitEngineOptions::for_repo(
-            agent_name,
+            agent_name.clone(),
             self.flags.aspec,
             session.git_root().to_path_buf(),
             crate::command::prompts::dockerfile_setup(),
@@ -294,16 +294,29 @@ impl InitCommand {
             level: MessageLevel::Info,
             text: "init: running initialization steps (directories, config, image build)".into(),
         });
-        // A declined audit needs no launch admission or project lease.
+        // A declined audit needs no launch admission or project lease. An
+        // accepted one whose plan cannot be admitted is reported as a launch
+        // failure and init continues, as `project setup` does.
         let decision = engine.run_until_audit_decision(frontend).await?;
         let scope = if engine.session().project_membership().is_some()
             && decision == AuditDecision::Accepted
         {
-            Some(crate::command::project::setup::project_refresh_scope(
+            match crate::command::project::setup::project_refresh_scope(
                 engine.session(),
                 &self.engines,
-                &AgentName::new(self.flags.agent.clone())?,
-            )?)
+                &agent_name,
+            ) {
+                Ok(scope) => Some(scope),
+                Err(error) => {
+                    engine.abandon_audit(
+                        frontend,
+                        crate::engine::init::AuditRunFailure::Launch(std::sync::Arc::new(
+                            crate::command::commands::workflow_admission::engine_refusal(error),
+                        )),
+                    );
+                    None
+                }
+            }
         } else {
             None
         };

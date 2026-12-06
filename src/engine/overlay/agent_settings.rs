@@ -306,12 +306,32 @@ impl OverlayEngine {
             .ok_or_else(|| EngineError::Config("profile state layout absent".into()))?;
         let mut staged = Vec::new();
         match def.settings_mount {
-            SettingsMount::Claude => self.plant_credential_file(
-                agent,
-                &profile.run_dir.join(".claude"),
-                materialize,
-                &mut staged,
-            )?,
+            SettingsMount::Claude => {
+                use crate::data::fs::config_file::{
+                    read_config_file_within, write_config_file_within,
+                };
+                self.plant_credential_file(
+                    agent,
+                    &profile.run_dir.join(".claude"),
+                    materialize,
+                    &mut staged,
+                )?;
+                // CLAUDE_CONFIG_DIR places this file inside the writable
+                // directory, allowing the CLI's atomic replacements. The
+                // stored profile layout remains canonical; export maps the
+                // runtime file back.
+                let source = profile.run_dir.join(".claude.json");
+                let target = profile
+                    .run_dir
+                    .join(crate::engine::agent::profile_state::CLAUDE_RUNTIME_CONFIG);
+                // Replacement launches retain changes made in this same run.
+                // No-follow access also refuses guest-planted links.
+                if read_config_file_within(&profile.run_dir, &target)?.is_none() {
+                    let content = read_config_file_within(&profile.run_dir, &source)?
+                        .unwrap_or_else(|| "{}".into());
+                    write_config_file_within(&profile.run_dir, &target, &content)?;
+                }
+            }
             SettingsMount::Antigravity => {
                 let root = profile.run_dir.join(".gemini");
                 for file in (self.secret_files_provider)(agent) {
@@ -319,24 +339,7 @@ impl OverlayEngine {
                         .map_err(|e| EngineError::io(&root, e))?;
                 }
             }
-            _ => {}
-        }
-        // CLAUDE_CONFIG_DIR places this file inside the writable directory,
-        // allowing the CLI's atomic replacements. The stored profile layout
-        // remains canonical; export maps the runtime file back.
-        if matches!(def.settings_mount, SettingsMount::Claude) {
-            use crate::data::fs::config_file::{read_config_file_within, write_config_file_within};
-            let source = profile.run_dir.join(".claude.json");
-            let target = profile
-                .run_dir
-                .join(crate::engine::agent::profile_state::CLAUDE_RUNTIME_CONFIG);
-            // Replacement launches retain changes made in this same run.
-            // No-follow access also refuses guest-planted links.
-            if read_config_file_within(&profile.run_dir, &target)?.is_none() {
-                let content = read_config_file_within(&profile.run_dir, &source)?
-                    .unwrap_or_else(|| "{}".into());
-                write_config_file_within(&profile.run_dir, &target, &content)?;
-            }
+            SettingsMount::Direct(_) | SettingsMount::None => {}
         }
         let overlays = spec
             .roots

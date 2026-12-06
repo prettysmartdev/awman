@@ -6,7 +6,7 @@ use crate::data::preparation::PreparationPolicy;
 use crate::data::session::{AgentName, Session};
 use crate::data::setup_step::{ReadyStep, SetupStep};
 use crate::data::step_status::StepStatus;
-use crate::engine::agent::AgentEngine;
+use crate::engine::agent::{audit::AuditRunFailure, AgentEngine};
 use crate::engine::agent_runtime::{AgentRuntimeEngine, ImageAcquisition, ReadyAgentOptions};
 use crate::engine::error::EngineError;
 use std::sync::Arc;
