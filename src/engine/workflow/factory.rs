@@ -83,8 +83,9 @@ pub trait AgentExecutionFactory: Send + Sync {
     /// Give the command layer a chance to recover a descriptor-recognised
     /// authentication failure. The default deliberately does nothing so the
     /// workflow engine remains agent-agnostic and existing factories retain
-    /// their current behaviour.
-    fn recover_auth_failure(
+    /// their current behaviour. Async: a recovery may wait on a bounded host
+    /// credential refresh, which must not block the executor.
+    async fn recover_auth_failure(
         &self,
         _agent: &AgentName,
         _output_tail: &str,
@@ -96,8 +97,9 @@ pub trait AgentExecutionFactory: Send + Sync {
     /// `AgentRuntimeEngine::stop` then `remove_agent` path `awman agents kill`
     /// uses. A step's `CancelHandle` alone may only end the local client
     /// process, so an external cancel calls this as well. Default: no-op, so
-    /// test factories and the squad path are unchanged.
-    fn stop_agent(&self, _handle: &AgentHandle) -> Result<(), EngineError> {
+    /// test factories and the squad path are unchanged. Async: stopping
+    /// makes blocking runtime calls, which the factory keeps off the executor.
+    async fn stop_agent(&self, _handle: &AgentHandle) -> Result<(), EngineError> {
         Ok(())
     }
 }

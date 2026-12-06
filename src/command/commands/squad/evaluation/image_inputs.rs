@@ -222,7 +222,7 @@ pub(crate) async fn prepare_task_images(
         engines.agent_engine.resolve_definition(session, &agent)?;
     }
     migrate_legacy_recipes(task, context, agents, sink)?;
-    let warnings = crate::engine::squad::SquadAgentLauncher::ensure_task_image_context(
+    let warnings = crate::engine::squad::launcher::ensure_task_image_context(
         session.env(),
         context,
         session.definition_root(),
@@ -263,7 +263,7 @@ pub(crate) async fn prepare_task_images(
             let agent = AgentName::new(name.clone()).map_err(CommandError::Data)?;
             engines.agent_engine.resolve_definition(session, &agent)?;
         }
-        let warnings = crate::engine::squad::SquadAgentLauncher::ensure_task_image_context(
+        let warnings = crate::engine::squad::launcher::ensure_task_image_context(
             session.env(),
             context,
             session.definition_root(),

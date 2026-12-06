@@ -174,6 +174,7 @@ pub(crate) fn format_error(err: &CommandError) -> String {
             None => err.to_string(),
         },
         CommandError::SettingsProfileBusy(_) | CommandError::NativeSessionNotFound | CommandError::ProfileOwnerRequired => err.to_string(),
+        CommandError::WorkflowPhasesUnsupported { .. } => err.to_string(),
         CommandError::NativeCapabilityUnavailable(_)
         | CommandError::AutomationFailed { .. }
         | CommandError::InvalidRequest(_) => err.to_string(),
@@ -299,12 +300,6 @@ pub(crate) fn format_error(err: &CommandError) -> String {
         CommandError::Edit(e) => e.to_string(),
         CommandError::DraftSync(e) => e.to_string(),
         CommandError::Other(msg) => msg.to_string(),
-        // The context, then the source's own message and hints.
-        CommandError::WithContext { context, source } => {
-            let inner = format_error(source);
-            let inner = inner.strip_prefix("awman: ").unwrap_or(&inner);
-            format!("{context}: {inner}")
-        }
         CommandError::RuntimeWaitFailed(message) => format!("runtime wait failed: {message}"),
         CommandError::WorkItemNotFound { number } => {
             format!("work item {number} not found in aspec/work-items/")

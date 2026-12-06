@@ -14,13 +14,14 @@ fn previous_run(
 ) {
     let f = fixture(s, false, false);
     let git = Arc::new(GitEngine::with_env(f.env.clone()));
-    let mut set = ProjectWorktreeSet::plan(
+    let mut set = ProjectWorktreePlan::new(
         git.clone(),
         &f.pin,
         uuid::Uuid::new_v4(),
         &name(),
         WorkspaceAccess::ReadWrite,
     )
+    .and_then(ProjectWorktreePlan::lease)
     .unwrap();
     let checkouts = prepare_all(
         &mut set,
@@ -39,13 +40,14 @@ async fn recreate(
     f: &super::super::launch_plan::Fixture,
     git: &Arc<GitEngine>,
 ) -> Result<Vec<RepoCheckout>, CommandError> {
-    let mut set = ProjectWorktreeSet::plan(
+    let mut set = ProjectWorktreePlan::new(
         git.clone(),
         &f.pin,
         uuid::Uuid::new_v4(),
         &name(),
         WorkspaceAccess::ReadWrite,
-    )?;
+    )
+    .and_then(ProjectWorktreePlan::lease)?;
     let bus = EventBus::new(64);
     let mut frontend = ApiDispatchFrontend::new("exec workflow", &[], bus.sender());
     set.prepare(

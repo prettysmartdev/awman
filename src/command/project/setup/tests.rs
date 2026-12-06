@@ -166,6 +166,27 @@ struct Runtime {
     failure: Mutex<Option<SessionFailure>>,
 }
 impl AgentRuntimeEngine for Runtime {
+    fn remove_agent_checked(
+        &self,
+        handle: &crate::data::session::AgentHandle,
+        execution: &str,
+    ) -> Result<(), crate::engine::error::EngineError> {
+        let _ = (handle, execution);
+        Err(crate::engine::error::EngineError::NotImplemented(
+            "identity-checked agent removal",
+        ))
+    }
+    fn import_image_in(
+        &self,
+        request: &crate::engine::agent_runtime::ImageImportRequest,
+        env: &crate::data::config::env::EnvSnapshot,
+        sink: &mut dyn crate::data::message::UserMessageSink,
+        cancel: &crate::engine::oci::CancelToken,
+    ) -> Result<crate::engine::agent_runtime::ImportedImage, crate::engine::error::EngineError>
+    {
+        let _ = env;
+        self.import_image_cancellable(request, sink, cancel)
+    }
     fn ready_agent(
         &self,
         _: &str,

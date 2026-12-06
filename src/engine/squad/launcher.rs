@@ -1,14 +1,14 @@
 //! Launching a task's leader agent in a container (Layer 1).
 //!
-//! [`SquadAgentLauncher`] is the engine-side counterpart to
+//! These functions are the engine-side counterpart to
 //! `ExecWorkflowCommand`'s leader drive: it seeds the persistent task
 //! directory with the dynamic-workflow reference assets, resolves the agent's
 //! container options, stamps squad's identity (container name + the two labels)
 //! onto them, and runs the agent through `Arc<dyn AgentRuntimeEngine>`.
 //!
 //! It deliberately does *not* build the [`AgentRunOptions`] or resolve the
-//! leader prompt — those need Layer-2 config resolution and are handed in via
-//! [`LeaderRunSpec`]. What is genuinely Layer 1 lives here: filesystem seeding,
+//! leader prompt — those need Layer-2 config resolution, so [`run_leader`]
+//! takes the built leader instance. What is genuinely Layer 1 lives here: filesystem seeding,
 //! option resolution, container naming, label attachment, and the
 //! build → run → wait cycle.
 
@@ -48,7 +48,7 @@ pub const TASK_LABEL_KEY: &str = "awman.squad.task";
 
 /// The container-name and label identity every container a task launches
 /// must carry. One implementation, used by the evaluation leader
-/// ([`SquadAgentLauncher::run_leader`]) and by every step of the workflow that
+/// ([`run_leader`]) and by every step of the workflow that
 /// leader generates (`ExecWorkflowCommand`, via `with_squad_identity`), so a
 /// task's whole container set shares one discoverable name prefix and the
 /// two attribution labels.
@@ -101,206 +101,135 @@ impl SquadContainerIdentity {
     }
 }
 
-/// A task's leader, built by Layer 2 through the shared launch steps
-/// (`command::launch`), with the squad identity stamped on it.
-pub struct LeaderRunSpec {
-    /// The built leader instance, not yet started.
-    pub instance: Box<dyn AgentInstance>,
-    /// The task name, for log lines and the countdown.
-    pub task_name: String,
+/// Scaffold a squad directory task's task-owned image context (WI 0105):
+/// `Dockerfile.dev` and `.awman/Dockerfile.<agent>` for `agents`,
+/// create-if-missing, never overwriting an edited file.
+///
+/// Agent definitions resolve from `definition_root` — the task's session
+/// root, which for a custom non-Git task is its chosen directory — so the
+/// same custom definitions (and approvals) apply wherever the recipes
+/// live. Only the context is written.
+pub async fn ensure_task_image_context(
+    env: &crate::data::config::env::EnvSnapshot,
+    context: &crate::data::fs::squad_paths::TaskImageContext,
+    definition_root: &Path,
+    agents: &[String],
+) -> Result<Vec<String>, EngineError> {
+    let mut definitions = Vec::new();
+    for agent in agents {
+        let name = AgentName::new(agent)?;
+        definitions.push(crate::engine::agent::AgentRegistry::resolve(
+            env,
+            &name,
+            Some(definition_root),
+        )?);
+    }
+    context.ensure_project_recipe(crate::data::templates::project_dockerfile_dev())?;
+    provision_agent_recipes(context.root(), definitions).await
 }
 
-/// Runs a task's leader agent in a container.
-pub struct SquadAgentLauncher;
-
-impl SquadAgentLauncher {
-    /// Scaffold a plain-directory task root so agent images can be resolved from
-    /// it, exactly the way any other awman project root resolves them.
-    ///
-    /// A repository-backed task inherits its project's `Dockerfile.dev` and
-    /// `.awman/Dockerfile.<agent>`, so `ensure_agent_image` has something to build
-    /// from. A [`MountScope::Directory`](crate::data::fs::task_store::MountScope)
-    /// task's root is a plain directory — the durable task workspace, or a custom
-    /// folder that is not a repository — and starts with neither, so without this
-    /// the very first evaluation of a default-workspace task fails before the
-    /// leader is ever launched.
-    ///
-    /// The project Dockerfile is create-if-missing. Agent Dockerfiles use the
-    /// shared sync rule: custom generated files track approved definitions;
-    /// hand-maintained files survive. Unknown or unapproved agents fail here.
-    pub async fn ensure_directory_workspace_project(
-        root: &Path,
-        agents: &[String],
-    ) -> Result<(), EngineError> {
-        Self::ensure_directory_workspace_project_with_env(
-            &crate::data::config::env::Env::from_process(),
-            root,
-            agents,
-        )
-        .await
-        .map(|_| ())
+async fn provision_agent_recipes(
+    root: &Path,
+    definitions: Vec<crate::engine::agent::ResolvedAgent>,
+) -> Result<Vec<String>, EngineError> {
+    let paths = RepoDockerfilePaths::new(root);
+    let base_tag = crate::data::image_tags::project_image_tag(root);
+    let mut warnings = Vec::new();
+    for def in definitions {
+        let sync =
+            crate::engine::agent::provision_agent_dockerfile(&def, &paths, &base_tag).await?;
+        warnings.extend(sync.warnings);
     }
+    Ok(warnings)
+}
 
-    pub async fn ensure_directory_workspace_project_with_env(
-        env: &crate::data::config::env::EnvSnapshot,
-        root: &Path,
-        agents: &[String],
-    ) -> Result<Vec<String>, EngineError> {
-        std::fs::create_dir_all(root).map_err(|e| EngineError::io(root, e))?;
-        let mut definitions = Vec::new();
-        for agent in agents {
-            let name = AgentName::new(agent)?;
-            definitions.push(crate::engine::agent::AgentRegistry::resolve(
-                env,
-                &name,
-                Some(root),
-            )?);
-        }
-        // Create-if-missing without following a link (WI 0105): `exists()`
-        // would follow a dangling symlink and write through it.
-        let tree = crate::data::fs::repo_tree::RepoTree::open(root)
-            .map_err(|e| EngineError::Other(e.to_string()))?;
-        let rel = crate::data::fs::repo_tree::RepoRelPath::new(std::path::Path::new(
-            crate::data::fs::squad_paths::PROJECT_RECIPE,
-        ))
-        .expect("a plain relative path");
-        tree.create_new(
-            &rel,
-            crate::data::templates::project_dockerfile_dev().as_bytes(),
-        )
-        .map_err(|e| EngineError::Other(e.to_string()))?;
-        Self::provision_agent_recipes(root, definitions).await
-    }
+/// Drive a launched unattended agent to completion with the same stuck →
+/// yolo countdown → auto-advance machinery a dynamic workflow uses (identical
+/// [`StuckEvent`] semantics and the same [`yolo_countdown_duration`]), minus
+/// the interactive control board — squad has no operator to consult.
+///
+/// The agent's stuck detector (in the container I/O bridge) publishes `Stuck`
+/// after the PTY goes quiet. That starts a countdown; fresh output cancels it
+/// (`Unstuck`), and expiry kills the container and returns — the unattended
+/// equivalent of the dynamic path's yolo auto-advance.
+///
+/// An agent that reports its own status over OSC 7501 (WI 0141) is judged
+/// on its reports instead — the detector never sends it `Stuck` — with the
+/// workflow engine's "no user" column
+/// ([`respond_to_report`](crate::engine::workflow::program_status::respond_to_report)):
+/// `done`/`idle` starts the short `AgentDone` countdown whose expiry is a
+/// normal auto-advance; `blocked` starts an `AgentBlocked` countdown
+/// whose expiry kills the agent as a **failure**
+/// (`killed_by_countdown == false`, [`UnattendedExit::reported_problem`]
+/// set). An `error` report stays live until the agent exits or reports
+/// recovery; `working` cancels whichever countdown is running.
+///
+/// Logging is lifecycle-only: countdown started / cancelled / auto-advanced.
+/// No per-tick messages ever reach the daemon log.
+///
+/// The result says whether the countdown did the killing (WI 0112 Part 6):
+/// that is the one exit a caller must not count as a failed run, and it is
+/// not recoverable from the exit code alone — a 137 the container produced on
+/// its own (an OOM kill, an external `docker kill`) looks identical.
+pub async fn drive_unattended_agent(
+    execution: AgentExecution,
+    task: &str,
+    label: &str,
+) -> Result<UnattendedExit, EngineError> {
+    drive_unattended_agent_with(execution, task, label, CountdownDurations::current()).await
+}
 
-    /// Scaffold a squad directory task's task-owned image context (WI 0105):
-    /// `Dockerfile.dev` and `.awman/Dockerfile.<agent>` for `agents`,
-    /// create-if-missing, never overwriting an edited file.
-    ///
-    /// Agent definitions resolve from `definition_root` — the task's session
-    /// root, which for a custom non-Git task is its chosen directory — so the
-    /// same custom definitions (and approvals) apply wherever the recipes
-    /// live. Only the context is written.
-    pub async fn ensure_task_image_context(
-        env: &crate::data::config::env::EnvSnapshot,
-        context: &crate::data::fs::squad_paths::TaskImageContext,
-        definition_root: &Path,
-        agents: &[String],
-    ) -> Result<Vec<String>, EngineError> {
-        let mut definitions = Vec::new();
-        for agent in agents {
-            let name = AgentName::new(agent)?;
-            definitions.push(crate::engine::agent::AgentRegistry::resolve(
-                env,
-                &name,
-                Some(definition_root),
-            )?);
-        }
-        context.ensure_project_recipe(crate::data::templates::project_dockerfile_dev())?;
-        Self::provision_agent_recipes(context.root(), definitions).await
-    }
+/// Launch and await the built leader agent, returning its exit, the
+/// container name it ran as, and whether the yolo countdown killed it
+/// (WI 0112 Part 6: a countdown kill is never a failed run). The caller
+/// seeds the task directory ([`seed_task_dir`]) before it builds
+/// the leader that mounts it.
+pub async fn run_leader(
+    instance: Box<dyn AgentInstance>,
+    task_name: &str,
+    frontend: Box<dyn AgentFrontend>,
+) -> Result<LeaderExit, EngineError> {
+    let execution = instance.run_with_frontend(frontend)?;
+    let container_name = execution.handle().name.clone();
+    // The leader runs interactively (PTY) under yolo, so its agent TUI
+    // stays open after finishing its work rather than exiting. Drive it
+    // through the same stuck → yolo countdown → auto-advance machinery a
+    // dynamic workflow's leader uses, or the evaluation would wait on an
+    // idle agent forever.
+    let UnattendedExit {
+        exit,
+        killed_by_countdown,
+        ..
+    } = drive_unattended_agent(execution, task_name, "leader").await?;
+    Ok(LeaderExit {
+        exit,
+        container_name,
+        killed_by_countdown,
+    })
+}
 
-    async fn provision_agent_recipes(
-        root: &Path,
-        definitions: Vec<crate::engine::agent::ResolvedAgent>,
-    ) -> Result<Vec<String>, EngineError> {
-        let paths = RepoDockerfilePaths::new(root);
-        let base_tag = crate::data::image_tags::project_image_tag(root);
-        let mut warnings = Vec::new();
-        for def in definitions {
-            let sync =
-                crate::engine::agent::provision_agent_dockerfile(&def, &paths, &base_tag).await?;
-            warnings.extend(sync.warnings);
-        }
-        Ok(warnings)
-    }
-
-    /// Drive a launched unattended agent to completion with the same stuck →
-    /// yolo countdown → auto-advance machinery a dynamic workflow uses (identical
-    /// [`StuckEvent`] semantics and the same [`yolo_countdown_duration`]), minus
-    /// the interactive control board — squad has no operator to consult.
-    ///
-    /// The agent's stuck detector (in the container I/O bridge) publishes `Stuck`
-    /// after the PTY goes quiet. That starts a countdown; fresh output cancels it
-    /// (`Unstuck`), and expiry kills the container and returns — the unattended
-    /// equivalent of the dynamic path's yolo auto-advance.
-    ///
-    /// An agent that reports its own status over OSC 7501 (WI 0141) is judged
-    /// on its reports instead — the detector never sends it `Stuck` — with the
-    /// workflow engine's "no user" column
-    /// ([`respond_to_report`](crate::engine::workflow::program_status::respond_to_report)):
-    /// `done`/`idle` starts the short `AgentDone` countdown whose expiry is a
-    /// normal auto-advance; `blocked` starts an `AgentBlocked` countdown
-    /// whose expiry kills the agent as a **failure**
-    /// (`killed_by_countdown == false`, [`UnattendedExit::reported_problem`]
-    /// set). An `error` report stays live until the agent exits or reports
-    /// recovery; `working` cancels whichever countdown is running.
-    ///
-    /// Logging is lifecycle-only: countdown started / cancelled / auto-advanced.
-    /// No per-tick messages ever reach the daemon log.
-    ///
-    /// The result says whether the countdown did the killing (WI 0112 Part 6):
-    /// that is the one exit a caller must not count as a failed run, and it is
-    /// not recoverable from the exit code alone — a 137 the container produced on
-    /// its own (an OOM kill, an external `docker kill`) looks identical.
-    pub async fn drive_unattended_agent(
-        execution: AgentExecution,
-        task: &str,
-        label: &str,
-    ) -> Result<UnattendedExit, EngineError> {
-        drive_unattended_agent_with(execution, task, label, CountdownDurations::current()).await
-    }
-
-    /// Launch and await the built leader agent, returning its exit, the
-    /// container name it ran as, and whether the yolo countdown killed it
-    /// (WI 0112 Part 6: a countdown kill is never a failed run). The caller
-    /// seeds the task directory ([`Self::seed_task_dir`]) before it builds
-    /// the leader that mounts it.
-    pub async fn run_leader(
-        spec: LeaderRunSpec,
-        frontend: Box<dyn AgentFrontend>,
-    ) -> Result<LeaderExit, EngineError> {
-        let execution = spec.instance.run_with_frontend(frontend)?;
-        let container_name = execution.handle().name.clone();
-        // The leader runs interactively (PTY) under yolo, so its agent TUI
-        // stays open after finishing its work rather than exiting. Drive it
-        // through the same stuck → yolo countdown → auto-advance machinery a
-        // dynamic workflow's leader uses, or the evaluation would wait on an
-        // idle agent forever.
-        let UnattendedExit {
-            exit,
-            killed_by_countdown,
-            ..
-        } = Self::drive_unattended_agent(execution, &spec.task_name, "leader").await?;
-        Ok(LeaderExit {
-            exit,
-            container_name,
-            killed_by_countdown,
-        })
-    }
-
-    /// Write the dynamic-workflow reference assets into the durable task
-    /// workspace.
-    ///
-    /// **This must never delete or truncate anything the leader or its
-    /// workflow wrote.** The task workspace is durable for the task's whole
-    /// lifetime (WI 0106 §6a): it is created once and only removed when the
-    /// task itself is removed. Before WI 0106 this function deleted
-    /// `workflow.toml` before every run, because a leftover file would
-    /// otherwise be misread as "this run triggered". That inference is gone —
-    /// the leader now reports its verdict explicitly through the per-run
-    /// [`verdict`](crate::engine::squad::verdict) file — so the deletion is
-    /// gone with it, and the leader is free to reuse a `workflow.toml` it
-    /// wrote on an earlier run.
-    ///
-    /// What remains is idempotently rewriting the *static* workflow reference.
-    /// It is documentation shipped with the binary, not task state, so
-    /// rewriting it cannot lose anything.
-    pub fn seed_task_dir(dir: &Path) -> Result<(), EngineError> {
-        std::fs::create_dir_all(dir).map_err(|e| EngineError::io(dir, e))?;
-        let usage = dir.join("workflow-usage.md");
-        std::fs::write(&usage, WORKFLOW_USAGE_MD).map_err(|e| EngineError::io(&usage, e))?;
-        Ok(())
-    }
+/// Write the dynamic-workflow reference assets into the durable task
+/// workspace.
+///
+/// **This must never delete or truncate anything the leader or its
+/// workflow wrote.** The task workspace is durable for the task's whole
+/// lifetime (WI 0106 §6a): it is created once and only removed when the
+/// task itself is removed. Before WI 0106 this function deleted
+/// `workflow.toml` before every run, because a leftover file would
+/// otherwise be misread as "this run triggered". That inference is gone —
+/// the leader now reports its verdict explicitly through the per-run
+/// [`verdict`](crate::engine::squad::verdict) file — so the deletion is
+/// gone with it, and the leader is free to reuse a `workflow.toml` it
+/// wrote on an earlier run.
+///
+/// What remains is idempotently rewriting the *static* workflow reference.
+/// It is documentation shipped with the binary, not task state, so
+/// rewriting it cannot lose anything.
+pub fn seed_task_dir(dir: &Path) -> Result<(), EngineError> {
+    std::fs::create_dir_all(dir).map_err(|e| EngineError::io(dir, e))?;
+    let usage = dir.join("workflow-usage.md");
+    std::fs::write(&usage, WORKFLOW_USAGE_MD).map_err(|e| EngineError::io(&usage, e))?;
+    Ok(())
 }
 
 /// How an unattended agent ended: its exit, and whether the yolo countdown
@@ -312,7 +241,7 @@ pub struct UnattendedExit {
     /// `blocked`/`error` outranks the exit code (WI 0141), and callers decide
     /// failure from the code.
     pub exit: AgentExitInfo,
-    /// `true` only when [`SquadAgentLauncher::drive_unattended_agent`]'s
+    /// `true` only when [`drive_unattended_agent`]'s
     /// countdown expired and
     /// killed the container. An agent that exited on its own — with any
     /// code, 137 included — is `false`. Also `false` when an `AgentBlocked`
@@ -339,7 +268,7 @@ impl UnattendedExit {
     }
 }
 
-/// What [`SquadAgentLauncher::run_leader`] returns: the leader's exit, the
+/// What [`run_leader`] returns: the leader's exit, the
 /// container it ran as (so the evaluator can name the run log it wrote), and
 /// whether the countdown killed it.
 #[derive(Debug, Clone)]
@@ -375,7 +304,7 @@ impl CountdownDurations {
     }
 }
 
-/// [`SquadAgentLauncher::drive_unattended_agent`] with explicit countdown
+/// [`drive_unattended_agent`] with explicit countdown
 /// lengths.
 async fn drive_unattended_agent_with(
     mut execution: AgentExecution,

@@ -986,8 +986,8 @@ impl WorkflowEngine {
     /// `abort_on_failure_triggered`, so the command layer still runs teardown
     /// in its cancelled mode. Idempotent: a second call finds no live
     /// containers and only re-reports.
-    pub fn cancel_run(&mut self) -> Result<WorkflowOutcome, EngineError> {
-        self.stop_active_agents();
+    pub async fn cancel_run(&mut self) -> Result<WorkflowOutcome, EngineError> {
+        self.stop_active_agents().await;
         self.abort_on_failure_triggered = false;
         self.msg_warning("Workflow cancelled");
         for s in &self.workflow.steps {
@@ -1007,9 +1007,9 @@ impl WorkflowEngine {
     /// Kill every container still in `active_steps` and stop it through the
     /// runtime, the way `awman agents kill` does. The `CancelHandle` unblocks
     /// the wait task; `stop_agent` is what makes the container actually die.
-    fn stop_active_agents(&mut self) {
+    async fn stop_active_agents(&mut self) {
         let slots: Vec<ActiveParallelStep> = self.active_steps.drain(..).collect();
-        for slot in &slots {
+        for slot in slots {
             if let Some(ch) = &slot.cancel_handle {
                 let _ = ch.cancel();
             } else if let Some(exec) = &slot.execution {
@@ -1019,7 +1019,7 @@ impl WorkflowEngine {
                 self.frontend
                     .parallel_step_yolo_countdown_finished(&slot.step_name);
             }
-            if let Err(e) = self.agent_factory.stop_agent(&slot.handle) {
+            if let Err(e) = self.agent_factory.stop_agent(&slot.handle).await {
                 tracing::warn!(
                     step = %slot.step_name,
                     container = %slot.container_name,
@@ -1052,7 +1052,7 @@ impl WorkflowEngine {
 
         loop {
             if self.cancel_requested() {
-                return self.cancel_run();
+                return self.cancel_run().await;
             }
             if self.state.is_complete() && self.requires_final_review() {
                 match self.review_completed_workflow().await? {

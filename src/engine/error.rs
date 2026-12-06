@@ -662,9 +662,10 @@ pub enum EngineError {
         "custom agent '{name}' runs only on container runtimes (runtime.kind docker, apple or builtin); '{runtime}' is not supported for custom agents yet"
     )]
     CustomAgentRuntimeUnsupported { name: String, runtime: String },
-    /// A failure from a caller's hook (the step factory's settings profile),
-    /// kept with its type: Layer 1 cannot name the caller's error type, and
-    /// `CommandError::from` hands a command error back unchanged.
+    /// A command-layer error met inside the engine (the workflow step
+    /// factory, a launch audit, a setup hook), kept with its type: Layer 1
+    /// cannot name the caller's error type. `From<CommandError>` builds it,
+    /// and `CommandError::from` hands the command error back unchanged.
     #[error(transparent)]
     Caller(Box<dyn std::error::Error + Send + Sync + 'static>),
     #[error("{0}")]

@@ -34,26 +34,15 @@ impl WorkflowPreflightPlan {
         let config = workflow_effective_config(session, flags)?;
         let default = config.agent();
         // Every agent the workflow launches, by the precedence admission and
-        // the engine use (`Workflow::agent_for`).
-        let mut agents = Vec::new();
-        for step in &workflow.steps {
-            let agent = workflow
-                .agent_for(step.agent.as_deref(), default.as_deref())
-                .ok_or_else(|| {
-                    CommandError::Other(format!(
-                        "workflow step '{}' resolves to no agent",
-                        step.name
-                    ))
-                })?;
-            agents.push(agent.to_owned());
-        }
-        for (_, remediation) in workflow.remediations() {
-            agents.push(
-                workflow
-                    .remediation_agent(remediation, default.as_deref())
-                    .to_owned(),
-            );
-        }
+        // the engine use (`Workflow::launched_agents`).
+        let paths = crate::data::RepoDockerfilePaths::new(
+            crate::command::commands::workflow_preflight::workflow_setup_root(session),
+        );
+        let mut agents: Vec<String> = workflow
+            .launched_agents(default.as_deref(), &paths)?
+            .into_iter()
+            .map(|(_, agent)| agent.to_owned())
+            .collect();
         if (!workflow.setup.is_empty() || !workflow.teardown.is_empty())
             && session.effective_config().base_image().is_none()
             && session.effective_config().runtime_selection()

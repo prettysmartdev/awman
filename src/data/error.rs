@@ -82,6 +82,22 @@ pub enum DataError {
     #[error("workflow state error: {0}")]
     WorkflowState(String),
 
+    /// A workflow step names no agent and nothing supplies one.
+    #[error(
+        "workflow step '{step}' resolves to no agent: it sets no agent, the workflow sets no \
+         default agent, and none is configured. Add a workflow-level `agent` field. Available \
+         agents: {}",
+        if available.is_empty() { "(none)".to_string() } else { available.join(", ") }
+    )]
+    WorkflowStepWithoutAgent {
+        step: String,
+        available: Vec<String>,
+    },
+
+    /// Two workflow steps that may run at once share one settings profile.
+    #[error(transparent)]
+    ConcurrentSettingsProfile(Box<ConcurrentSettingsProfile>),
+
     #[error("Markdown workflow files are no longer supported. Convert to TOML (.toml) or YAML (.yaml/.yml). See docs/05-workflows.md for the current format. File: {}", path.display())]
     MarkdownNoLongerSupported { path: std::path::PathBuf },
 
@@ -141,4 +157,22 @@ impl DataError {
             source,
         }
     }
+}
+
+/// Two workflow steps that may run at once (neither depends on the other)
+/// use the same agent with the same settings profile, which serves one agent
+/// at a time. The message names both fixes, because a dynamic workflow's
+/// leader repairs from it.
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "steps '{first}' and '{second}' can run at the same time, but both use agent \
+     '{agent}' with settings profile '{profile}', which serves one agent at a time. Add \
+     depends_on = [\"{first}\"] to step '{second}' so they run in order, or give one of \
+     them a different agent or settings_profile."
+)]
+pub struct ConcurrentSettingsProfile {
+    pub first: String,
+    pub second: String,
+    pub agent: String,
+    pub profile: String,
 }

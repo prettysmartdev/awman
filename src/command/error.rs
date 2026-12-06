@@ -47,6 +47,8 @@ pub enum CommandError {
     ProjectSetupNotProjectOwned,
     #[error("runtime {runtime} cannot mount a project workspace; select a runtime that supports named projects, such as Docker or builtin, and restart awman if the runtime setting changed")]
     ProjectRuntimeUnsupported { runtime: String },
+    #[error("the {runtime} runtime cannot run workflow setup or teardown containers; remove the workflow's setup and teardown entries, or select a container runtime with `awman config set runtime.kind docker`")]
+    WorkflowPhasesUnsupported { runtime: String },
     #[error("project prompt cannot be delivered to {agent}: {reason}; select an agent with project support, such as Claude, Codex or Copilot")]
     ProjectPromptUndeliverable { agent: String, reason: String },
     #[error("agent {agent} cannot access the required project directories; select an agent with project support, such as Claude, Codex or Copilot")]
@@ -428,15 +430,6 @@ pub enum CommandError {
     #[error("not implemented: {0}")]
     NotImplemented(&'static str),
 
-    /// A failure with the context it happened in. It keeps the source's
-    /// type, exit code, HTTP status, stage and code; see [`Self::context`].
-    #[error("{context}: {source}")]
-    WithContext {
-        context: String,
-        #[source]
-        source: Box<CommandError>,
-    },
-
     #[error("{0}")]
     Other(String),
 }
@@ -597,6 +590,20 @@ impl From<EngineError> for CommandError {
     }
 }
 
+/// A command error met inside the engine (the workflow step factory, a
+/// launch audit, a setup hook), which speaks [`EngineError`]: an engine
+/// error keeps its type, and any other command error crosses as
+/// [`EngineError::Caller`] and comes back unchanged through
+/// `From<EngineError> for CommandError`.
+impl From<CommandError> for EngineError {
+    fn from(err: CommandError) -> Self {
+        match err {
+            CommandError::Engine(e) => e,
+            other => EngineError::Caller(Box::new(other)),
+        }
+    }
+}
+
 /// `DataError` bubbles up as `CommandError::Data` — except for the overlay
 /// grammar's rejection, which has a Layer 2 twin so that a malformed
 /// `overlays:` entry keeps the invalid-usage exit code and the message the
@@ -721,18 +728,9 @@ impl CommandError {
         | CommandError::CredentialsLost
         | CommandError::CommandSecretsLost => 1,
         CommandError::SettingsProfileBusy(_) | CommandError::NativeSessionNotFound | CommandError::ProfileOwnerRequired => 1,
-        CommandError::WithContext { source, .. } => source.exit_code(),
+        CommandError::WorkflowPhasesUnsupported { .. } => 1,
         CommandError::Other(_) => 1,
     }
-    }
-
-    /// Name where this failure happened, keeping its type
-    /// (`"{context}: {self}"`).
-    pub fn context(self, context: impl Into<String>) -> Self {
-        Self::WithContext {
-            context: context.into(),
-            source: Box::new(self),
-        }
     }
 
     /// The HTTP status class the API reports for this failure (as
@@ -745,7 +743,6 @@ impl CommandError {
     /// resource 404, anything else 500.
     pub fn http_status(&self) -> u16 {
         match self {
-            Self::WithContext { source, .. } => source.http_status(),
             Self::Project(e) => match e.code {
                 "project_not_found" => 404,
                 "project_name_conflict"
@@ -867,6 +864,7 @@ impl CommandError {
             CommandError::SettingsProfileBusy(_)
             | CommandError::NativeSessionNotFound
             | CommandError::ProfileOwnerRequired => PREFLIGHT,
+            CommandError::WorkflowPhasesUnsupported { .. } => PREFLIGHT,
             CommandError::Data(DataError::ProfileLockBusy) => PREFLIGHT,
             CommandError::CommandSecretsLost => PREFLIGHT,
             CommandError::WorkItem(_) => PREFLIGHT,
@@ -951,7 +949,6 @@ impl CommandError {
             | CommandError::RemoteSessionKillFailed { .. }
             | CommandError::AgentOwnerGone { .. }
             | CommandError::Other(_) => STEP,
-            CommandError::WithContext { source, .. } => source.stage(),
         }
     }
 
@@ -1002,6 +999,7 @@ impl CommandError {
                 crate::data::agent_failure::NATIVE_SESSION_NOT_FOUND
             }
             CommandError::ProfileOwnerRequired => "forbidden",
+            CommandError::WorkflowPhasesUnsupported { .. } => "workflow_phases_unsupported",
             CommandError::Engine(EngineError::UnknownAgent { .. }) => failure_codes::UNKNOWN_AGENT,
             CommandError::Engine(EngineError::AgentDefinitionUntrusted { .. }) => {
                 failure_codes::AGENT_UNTRUSTED
@@ -1015,7 +1013,6 @@ impl CommandError {
             CommandError::Engine(_) | CommandError::Data(_) | CommandError::Other(_) => {
                 outcome_codes::INTERNAL
             }
-            CommandError::WithContext { source, .. } => source.code(),
 
             CommandError::ProcessScopedSetting { .. } => "process_scoped_setting",
             CommandError::RuntimeWaitFailed(_) => crate::data::agent_failure::RUNTIME_WAIT_FAILED,
@@ -1127,37 +1124,12 @@ impl From<crate::command::work_item::draft_sync::DraftSyncError> for CommandErro
 }
 
 #[cfg(test)]
-mod context_tests {
+mod engine_crossing_tests {
     use super::*;
 
     #[test]
-    fn context_names_the_failure_and_keeps_its_classification() {
-        let busy = CommandError::SettingsProfileBusy("in use".into());
-        let expected = format!("squad leader 'claude': {busy}");
-        let classes = (
-            busy.code(),
-            busy.exit_code(),
-            busy.http_status(),
-            busy.stage(),
-        );
-        let wrapped = busy.context("squad leader 'claude'");
-        assert_eq!(wrapped.to_string(), expected);
-        assert_eq!(
-            (
-                wrapped.code(),
-                wrapped.exit_code(),
-                wrapped.http_status(),
-                wrapped.stage()
-            ),
-            classes
-        );
-    }
-
-    #[test]
     fn a_command_error_crosses_the_engine_unchanged() {
-        let engine = crate::command::commands::workflow_admission::engine_refusal(
-            CommandError::ProfileOwnerRequired,
-        );
+        let engine = EngineError::from(CommandError::ProfileOwnerRequired);
         assert_eq!(engine.to_string(), "owner-local profile access required");
         assert!(matches!(
             CommandError::from(engine),

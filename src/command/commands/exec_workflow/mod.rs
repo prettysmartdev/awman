@@ -434,6 +434,16 @@ impl ExecWorkflowCommand {
         self
     }
 
+    /// The access every agent of this run is admitted and launched with: the
+    /// requested access, narrowed by a read-only lease engine. Computed here
+    /// once; a step's own field can only narrow it further.
+    pub(crate) fn access(&self) -> crate::data::workspace::WorkspaceAccess {
+        crate::command::commands::workspace_access::effective_access(
+            self.workspace_access,
+            &self.engines.agent_engine,
+        )
+    }
+
     pub fn workspace_access(&self) -> crate::data::workspace::WorkspaceAccess {
         self.workspace_access
     }

@@ -1345,8 +1345,7 @@ pub struct ProjectWorktreeSet {
     _lease: Option<ProjectRunLease>,
 }
 
-/// A named project run's worktrees, decided but not yet owned: what
-/// [`ProjectWorktreeSet::plan`] decides before it takes the run lease.
+/// A named project run's worktrees, decided but not yet owned.
 ///
 /// Planning has no side effects, so a caller that must ask questions or admit
 /// agents first (a dynamic run decides whether it resumes before admission)
@@ -1444,18 +1443,6 @@ fn primary_lifecycle(entries: &[ProjectWorktreeEntry]) -> Option<WorktreeLifecyc
 }
 
 impl ProjectWorktreeSet {
-    /// Decide the worktree for every binding before anything is created
-    /// ([`ProjectWorktreePlan::new`]), then take the run lease.
-    pub fn plan(
-        git: Arc<GitEngine>,
-        pin: &crate::data::project::ProjectPin,
-        run_id: uuid::Uuid,
-        name: &WorktreeName,
-        access: crate::data::workspace::WorkspaceAccess,
-    ) -> Result<Self, CommandError> {
-        ProjectWorktreePlan::new(git, pin, run_id, name, access)?.lease()
-    }
-
     pub fn run_id(&self) -> uuid::Uuid {
         self.run_id
     }

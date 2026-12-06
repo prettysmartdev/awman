@@ -5,7 +5,6 @@ use super::{build_agent, credentials, BuildRequest, LaunchReports};
 use crate::command::commands::launch_policy::{
     AgentPolicyRequest, LaunchModeDecision, LaunchPolicy, ModeRequest,
 };
-use crate::command::commands::workflow_admission::engine_refusal;
 use crate::command::dispatch::Engines;
 use crate::data::launch_metadata::LaunchFacts;
 use crate::data::message::{MessageLevel, UserMessage, UserMessageSink};
@@ -44,25 +43,23 @@ impl AuditLauncher for CommandAuditLauncher {
         // An audit must edit its Dockerfile: it asks for the agent's `auto`
         // mode (a default, so an agent without one runs at its own level and
         // the user is told). It never runs yolo.
-        let outcome = LaunchPolicy::for_session(session)
-            .resolve_agent_policy(
-                AgentPolicyRequest {
-                    agent,
-                    plan: false,
-                    yolo: ModeRequest::default(),
-                    auto: ModeRequest {
-                        value: true,
-                        explicit: false,
-                    },
-                    requested_access: access,
-                    launch: LaunchModeDecision::Stdio,
-                    allow_docker: options.allow_docker,
-                    non_interactive: options.non_interactive,
-                    model_requested: options.model.is_some(),
+        let outcome = LaunchPolicy::for_session(session).resolve_agent_policy(
+            AgentPolicyRequest {
+                agent,
+                plan: false,
+                yolo: ModeRequest::default(),
+                auto: ModeRequest {
+                    value: true,
+                    explicit: false,
                 },
-                &engines.agent_engine,
-            )
-            .map_err(engine_refusal)?;
+                requested_access: access,
+                launch: LaunchModeDecision::Stdio,
+                allow_docker: options.allow_docker,
+                non_interactive: options.non_interactive,
+                model_requested: options.model.is_some(),
+            },
+            &engines.agent_engine,
+        )?;
         let mut reports = Reports(frontend);
         for notice in outcome.notices {
             reports.write_message(notice);
@@ -79,8 +76,7 @@ impl AuditLauncher for CommandAuditLauncher {
             options.workspace_plan.as_ref(),
             agent,
         )
-        .await
-        .map_err(engine_refusal)?;
+        .await?;
         if let Some(warning) = resolved_credentials.warning {
             reports.write_message(UserMessage {
                 level: MessageLevel::Warning,

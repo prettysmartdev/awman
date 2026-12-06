@@ -70,17 +70,21 @@ fn missing_project_dockerfiles_list_every_agent_and_init_action_without_writes()
     let dynamic = resolve_dynamic_workflows(&session, &flags).unwrap();
     let config_path = s.work().join(".awman/config.json");
     let before = std::fs::read(&config_path).unwrap();
-    let error = validate_dynamic_agent_dockerfiles(&session, &flags, &dynamic)
+    let (leader, _) = resolve_leader_model(&flags, &session, &dynamic).unwrap();
+    let error = validate_dynamic_agent_dockerfiles(&session, &dynamic, &leader)
         .unwrap_err()
         .to_string();
-    assert_eq!(error, concat!(
-        "dynamic workflow references agents with no Dockerfile in the project:\n",
-        "  - \"claude\" (expected .awman/Dockerfile.claude)\n",
-        "  - \"codex\" (expected .awman/Dockerfile.codex)\n",
-        "Run init for each missing agent before retrying:\n",
-        "  POST /v1/worker/commands {\"subcommand\":\"init\",\"args\":[\"--agent\",\"claude\"]} / awman init --agent claude\n",
-        "  POST /v1/worker/commands {\"subcommand\":\"init\",\"args\":[\"--agent\",\"codex\"]} / awman init --agent codex"
-    ));
+    assert_eq!(
+        error,
+        concat!(
+            "dynamic workflow references agents with no Dockerfile in the project:\n",
+            "  - \"claude\" (expected .awman/Dockerfile.claude)\n",
+            "  - \"codex\" (expected .awman/Dockerfile.codex)\n",
+            "Run init for each missing agent before retrying:\n",
+            "  awman init --agent claude\n",
+            "  awman init --agent codex"
+        )
+    );
     assert_eq!(std::fs::read(config_path).unwrap(), before);
     assert_eq!(
         std::fs::read_dir(s.work().join(".awman")).unwrap().count(),
@@ -93,7 +97,7 @@ fn missing_project_dockerfiles_list_every_agent_and_init_action_without_writes()
         )
         .unwrap();
     }
-    validate_dynamic_agent_dockerfiles(&session, &flags, &dynamic).unwrap();
+    validate_dynamic_agent_dockerfiles(&session, &dynamic, &leader).unwrap();
     s.finish();
 }
 
@@ -111,7 +115,8 @@ fn prepared_agents_pass_and_global_model_maps_still_skip_missing_agents() {
     let session = session(&s);
     let flags = flags();
     let dynamic = resolve_dynamic_workflows(&session, &flags).unwrap();
-    validate_dynamic_agent_dockerfiles(&session, &flags, &dynamic).unwrap();
+    let (leader, _) = resolve_leader_model(&flags, &session, &dynamic).unwrap();
+    validate_dynamic_agent_dockerfiles(&session, &dynamic, &leader).unwrap();
     let paths = crate::data::RepoDockerfilePaths::new(s.work());
     let (_, _, warnings) =
         agents_section_for_leader(&dynamic, &paths.discover_agent_dockerfiles()).unwrap();
@@ -119,9 +124,10 @@ fn prepared_agents_pass_and_global_model_maps_still_skip_missing_agents() {
     assert!(!paths.agent_dockerfile("codex").exists());
     let mut flags = flags;
     flags.leader = Some("codex::model".into());
-    assert!(validate_dynamic_agent_dockerfiles(&session, &flags, &dynamic).is_err());
+    let (leader, _) = resolve_leader_model(&flags, &session, &dynamic).unwrap();
+    assert!(validate_dynamic_agent_dockerfiles(&session, &dynamic, &leader).is_err());
     std::fs::write(paths.agent_dockerfile("codex"), "FROM scratch\n").unwrap();
-    validate_dynamic_agent_dockerfiles(&session, &flags, &dynamic).unwrap();
+    validate_dynamic_agent_dockerfiles(&session, &dynamic, &leader).unwrap();
     s.finish();
 }
 
@@ -136,6 +142,7 @@ fn admission<'a>(
         flags,
         engines,
         profile,
+        true,
         crate::data::workspace::WorkspaceAccess::ReadWrite,
     )
     .unwrap()
@@ -159,20 +166,16 @@ fn generated_workflow_missing_dockerfiles_do_not_consume_leader_repairs() {
     let engines = crate::command::dispatch::Engines::for_env(session.env().clone()).unwrap();
     let flags = flags();
     let scope = admission(&session, &flags, &engines, None);
-    let RepairDecision::Accepted(workflow) = repair.record(validate_generated_workflow(
-        &path, &session, &paths, &scope, &mut Quiet,
-    )) else {
+    let RepairDecision::Accepted(workflow) =
+        repair.record(validate_generated_workflow(&path, &scope, &mut Quiet))
+    else {
         panic!("project setup must not be sent to the leader for repair");
     };
-    let error = resolve_and_validate_workflow_agents(
-        &workflow,
-        &session,
-        scope.default_agent().as_deref(),
-        &paths,
-    )
-    .unwrap_err();
+    let error =
+        validate_workflow_agent_dockerfiles(&workflow, scope.default_agent().as_deref(), &paths)
+            .unwrap_err();
     assert!(error.starts_with("workflow.toml references agents with no Dockerfile in the project:"));
-    assert!(error.contains("POST /v1/worker/commands"));
+    assert!(error.contains("awman init --agent claude"));
     assert_eq!(repair.attempt(), 0);
     assert_eq!(repair.prompt(), "design");
     assert_eq!(std::fs::read_to_string(&path).unwrap(), content);
@@ -180,9 +183,7 @@ fn generated_workflow_missing_dockerfiles_do_not_consume_leader_repairs() {
     // Invalid leader output still consumes a repair, preserving the budget.
     std::fs::write(&path, "invalid TOML").unwrap();
     assert!(matches!(
-        repair.record(validate_generated_workflow(
-            &path, &session, &paths, &scope, &mut Quiet
-        )),
+        repair.record(validate_generated_workflow(&path, &scope, &mut Quiet)),
         RepairDecision::Retry { attempt: 1, .. }
     ));
     s.finish();
@@ -196,15 +197,14 @@ fn a_leader_that_shares_a_settings_profile_across_parallel_steps_repairs_from_th
     let parallel = "[[step]]\nname = 'parser'\nagent = 'claude'\nprompt = 'p'\n\n\
                     [[step]]\nname = 'writer'\nagent = 'claude'\nprompt = 'w'\n";
     std::fs::write(&path, parallel).unwrap();
-    let paths = crate::data::RepoDockerfilePaths::new(s.work());
     let profile = crate::data::settings_profile::SettingsProfileName::parse("work").unwrap();
     let engines = crate::command::dispatch::Engines::for_env(session.env().clone()).unwrap();
     let flags = flags();
     let scope = admission(&session, &flags, &engines, Some(&profile));
     let mut repair = WorkflowRepairLoop::new(&path, "design");
-    let RepairDecision::Retry { attempt: 1, error } = repair.record(validate_generated_workflow(
-        &path, &session, &paths, &scope, &mut Quiet,
-    )) else {
+    let RepairDecision::Retry { attempt: 1, error } =
+        repair.record(validate_generated_workflow(&path, &scope, &mut Quiet))
+    else {
         panic!("a shared profile across parallel steps must go back to the leader");
     };
     assert!(error.contains("'parser' and 'writer'"), "{error}");
@@ -214,9 +214,7 @@ fn a_leader_that_shares_a_settings_profile_across_parallel_steps_repairs_from_th
     // The repaired workflow orders the two steps and is accepted.
     std::fs::write(&path, format!("{parallel}depends_on = ['parser']\n")).unwrap();
     assert!(matches!(
-        repair.record(validate_generated_workflow(
-            &path, &session, &paths, &scope, &mut Quiet
-        )),
+        repair.record(validate_generated_workflow(&path, &scope, &mut Quiet)),
         RepairDecision::Accepted(_)
     ));
     s.finish();

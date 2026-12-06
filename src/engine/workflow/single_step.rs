@@ -167,13 +167,13 @@ impl WorkflowEngine {
             // A cancel that lands while the step was failing wins: no auth
             // retry, no abort_on_failure, no unattended retry.
             if self.cancel_requested() {
-                return Ok(IterationOutcome::Ended(self.cancel_run()?));
+                return Ok(IterationOutcome::Ended(self.cancel_run().await?));
             }
 
             let progress = self.workflow_progress_info();
             self.frontend.report_workflow_progress(&progress);
 
-            if exit_code != -1 && self.recover_auth_failure(&outcome.step_name)? {
+            if exit_code != -1 && self.recover_auth_failure(&outcome.step_name).await? {
                 self.state
                     .set_status(&outcome.step_name, StepState::Pending);
                 self.persist()?;
@@ -472,7 +472,7 @@ impl WorkflowEngine {
                 // already exited is finalised first.
                 _ = cancel.cancelled() => {
                     self.kill_current_container(&cancel_handle);
-                    return Ok(InterruptibleStepResult::WorkflowEnded(self.cancel_run()?));
+                    return Ok(InterruptibleStepResult::WorkflowEnded(self.cancel_run().await?));
                 }
                 Some(event) = Self::recv_stuck(&mut stuck_rx) => {
                     match event {

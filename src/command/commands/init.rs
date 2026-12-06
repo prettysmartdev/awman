@@ -311,7 +311,7 @@ impl InitCommand {
                     engine.abandon_audit(
                         frontend,
                         crate::engine::init::AuditRunFailure::Launch(std::sync::Arc::new(
-                            crate::command::commands::workflow_admission::engine_refusal(error),
+                            crate::engine::error::EngineError::from(error),
                         )),
                     );
                     None

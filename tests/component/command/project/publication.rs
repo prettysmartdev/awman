@@ -158,19 +158,20 @@ fn separate_push_and_pr_grants_for_one_binding_match_the_operation() {
 
 #[test]
 fn denied_publication_keeps_an_unchanged_checkout_available_for_retry() {
-    use awman::command::commands::worktree_lifecycle::{ProjectWorktreeSet, WorktreeName};
+    use awman::command::commands::worktree_lifecycle::{ProjectWorktreePlan, WorktreeName};
     use awman::data::{message::RecordingMessageSink, workspace::WorkspaceAccess};
     use std::sync::Arc;
     let s = crate::support::sandbox("command::project::publication::denied_publication_keeps_an_unchanged_checkout_available_for_retry");
     let f = fixture(&s, false, false);
     let git = Arc::new(awman::engine::git::GitEngine::with_env(f.env.clone()));
-    let mut set = ProjectWorktreeSet::plan(
+    let mut set = ProjectWorktreePlan::new(
         git.clone(),
         &f.pin,
         uuid::Uuid::new_v4(),
         &WorktreeName::Workflow("publish-retry".into()),
         WorkspaceAccess::ReadWrite,
     )
+    .and_then(ProjectWorktreePlan::lease)
     .unwrap();
     let primary = set.primary_lifecycle().unwrap();
     let mut sink = RecordingMessageSink::new();

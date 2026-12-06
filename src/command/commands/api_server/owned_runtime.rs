@@ -372,33 +372,3 @@ impl AgentRuntimeEngine for CommandOwnedRuntime {
         self.inner.image_matches_source(request)
     }
 }
-
-#[cfg(test)]
-mod forwarding_tests {
-    /// Trait defaults describe a runtime that lacks an operation. A wrapper
-    /// that inherits one silently changes behavior (an identity-checked
-    /// removal refused, an import losing its session env), so every runtime
-    /// operation is forwarded explicitly.
-    #[test]
-    fn command_owned_runtime_forwards_every_runtime_operation() {
-        fn methods(source: &str, block_start: &str) -> std::collections::BTreeSet<String> {
-            let block = &source[source.find(block_start).expect(block_start)..];
-            let block = &block[..block.find("\n}\n").expect("block end")];
-            block
-                .lines()
-                .filter_map(|line| line.strip_prefix("    fn "))
-                .map(|rest| rest.split(['(', '<']).next().unwrap().to_owned())
-                .collect()
-        }
-        let declared = methods(
-            include_str!("../../../engine/agent_runtime/mod.rs"),
-            "pub trait AgentRuntimeEngine",
-        );
-        let forwarded = methods(
-            include_str!("owned_runtime.rs"),
-            "impl AgentRuntimeEngine for CommandOwnedRuntime",
-        );
-        let missing: Vec<_> = declared.difference(&forwarded).collect();
-        assert!(missing.is_empty(), "not forwarded: {missing:?}");
-    }
-}

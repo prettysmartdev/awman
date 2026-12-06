@@ -443,21 +443,35 @@ and then assemble each launch's run options themselves, because what they
 mount genuinely differs:
 
 - **Workflows** (`command::commands::workflow_admission`). A static workflow
-  is admitted once: runtime, mount access, transport, settings profiles, and
-  every step and `on_failure` agent through the policy step, by one agent
-  precedence (`Workflow::agent_for`: step, workflow, then the invocation's
+  is admitted once, after one preflight plan names its agents for the trust
+  review: runtime (a named project on the daemon that owns its bindings,
+  setup/teardown containers, worktree Git mounts), owner-local settings
+  profiles, a named project's `repo`/`repos` selectors, context scopes and
+  overlays (with the command's `--overlay`s), mount access, transport,
+  concurrent settings profiles, every step and `on_failure` agent through the
+  policy step and the settings profile's checks that need nothing on disk
+  (`settings_profile::admit`), and a named project's launch plan for every
+  agent. Every agent is named by one precedence
+  (`Workflow::launched_agents`: step, workflow, then the invocation's
   configured agent; an `on_failure` agent that resolves to none runs the
-  fallback agent, `Workflow::remediation_agent`). A dynamic run admits its
-  leader and every agent offered to it before the leader runs, then admits
-  the generated workflow inside the leader's repair loop, so the leader gets every refusal back to correct; a
-  resumed workflow is admitted the same way. Because the resume answer decides
-  what is admitted, a dynamic run plans its worktrees without side effects
+  fallback agent), and an `on_failure` agent is admitted with the access the
+  step factory launches it with. A dynamic run admits its leader and every
+  agent offered to it before the leader runs, then admits the generated
+  workflow with the same `check` inside the leader's repair loop, so the
+  leader gets every refusal back to correct; a resumed workflow is admitted
+  the same way. Only a missing project Dockerfile is checked after the loop:
+  the leader may not create one. Because the resume answer decides what is
+  admitted, a run plans its worktrees without side effects
   (`ProjectWorktreePlan`, `WorktreeLifecycle::open` only compute paths and
   names), asks its existing-worktree and resume questions from the saved state
   at that path, admits, and only then takes the run lease, discards a saved run
-  the user chose not to resume, and prepares worktrees. The step factory resolves the
-  same policy again for its run options (where it can no longer refuse),
-  then uses the shared credentials and build steps.
+  the user chose not to resume, and prepares worktrees. Static and dynamic
+  runs share that preparation (`prepare_run_worktrees`, then
+  `ProjectRun::open` for the one immutable project plan and its leases). The
+  step factory resolves the same policy again for its run options (where it
+  can no longer refuse), then uses the shared credentials and build steps;
+  its authentication recovery and agent stop are async, so neither blocks
+  the executor.
 - **Authoring helpers** (`new`, `edit`, spec drafts) run the policy step in
   their admission (`project::authoring::prepare_authoring`, before any seed
   or draft exists), then use the shared credentials, image, build and run
@@ -527,8 +541,10 @@ with the same agent and profile, with an error naming both steps and the
 `depends_on` fix.
 
 Runtime wrappers (`DeferredBackend`, `CommandOwnedRuntime`) implement every
-backend operation explicitly. Operations whose absence changes behavior have
-no trait default, so the compiler requires each wrapper to forward them.
+backend operation explicitly. Operations whose absence changes behavior
+(`remove_agent_checked`, `import_image_in`) have no trait default, so the
+compiler requires every runtime, wrapper and test double to implement or
+forward them.
 
 ### Workflow prerequisite lifecycle
 

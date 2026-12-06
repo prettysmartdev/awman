@@ -82,13 +82,14 @@ each one. For example:
 dynamic workflow references agents with no Dockerfile in the project:
   - "claude" (expected .awman/Dockerfile.claude)
 Run init for each missing agent before retrying:
-  POST /v1/worker/commands {"subcommand":"init","args":["--agent","claude"]} / awman init --agent claude
+  awman init --agent claude
 ```
 
 This check is read-only and runs before the leader starts, so it does not use
 a leader repair attempt or create project files. In an API worker session,
 run [`init` through the API](09-api-and-remote-mode.md#initialize-a-project)
-for every missing agent, commit every reported file marked
+(`POST /v1/worker/commands` with
+`{"subcommand":"init","args":["--agent","claude"]}`) for every missing agent, commit every reported file marked
 `"uncommitted": true`, then retry the dynamic workflow. Pull leases prepare
 missing built-in agent Dockerfiles in their session clone before dispatch;
 this preflight catches any Dockerfiles still missing afterwards.
@@ -321,7 +322,7 @@ Other WCB actions work identically to a regular step:
 
 ## Repair loop
 
-If the leader exits with a nonzero code before writing `workflow.toml`, awman reports a leader failure with that exit code and does not start a repair agent. Otherwise, if the leader's `workflow.toml` is missing, fails to parse, references agents the project does not have, or would be refused before it starts (for example a `cursor` step without an explicit `--yolo`, a mode a step's agent cannot deliver, or parallel steps sharing a settings profile), awman does not abort immediately. Instead, it launches a **repair agent**, using the leader's agent and model, with a prompt that includes the exact validation error and the workflow format documentation.
+If the leader exits with a nonzero code before writing `workflow.toml`, awman reports a leader failure with that exit code and does not start a repair agent. Otherwise, if the leader's `workflow.toml` is missing, fails to parse, references agents the project does not have, or would be refused before it starts (for example a `cursor` step without an explicit `--yolo`, a mode a step's agent cannot deliver, a settings profile a step's agent cannot use, parallel steps sharing a settings profile, or, in a named project, a `repo` selector, context scope or overlay the project does not allow), awman does not abort immediately. Instead, it launches a **repair agent**, using the leader's agent and model, with a prompt that includes the exact validation error and the workflow format documentation.
 
 The repair loop runs up to **3 times** before giving up:
 
@@ -450,6 +451,7 @@ Dynamic mode always enforces `--yolo`, `--worktree`, and `--overlay context(work
 |-----------|-----------|
 | Work item file not found or unreadable | Hard error before any container work; the file is required for the leader prompt |
 | Leader exits with a nonzero code without writing `workflow.toml` | Leader failure reported with its exit code; repair loop is not entered |
+| awman cannot wait on the leader container (the runtime wait fails) | Leader failure reported with the reason; repair loop is not entered |
 | Leader exits cleanly (or is stopped by the countdown) without writing `workflow.toml` | Repair loop: missing-file error passed to repair agent |
 | Leader writes invalid TOML | Repair loop: parse error passed to repair agent |
 | Leader references an unknown agent | Repair loop: agent validation error lists unknown agents and available ones |
