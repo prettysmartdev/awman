@@ -611,7 +611,7 @@ async fn dynamic_workflow_fails_preflight_until_api_init_then_proceeds() {
     assert!(text.contains("no Dockerfile in the project"), "{text}");
     assert!(text.contains(".awman/Dockerfile.claude"), "{text}");
     assert!(
-        text.contains(r#"\"subcommand\":\"init\""#) && text.contains("--agent"),
+        text.contains("awman init --agent claude"),
         "init remedy missing: {text}"
     );
     // Failed before the leader: no launch, no repair attempts, nothing written.

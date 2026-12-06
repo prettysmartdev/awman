@@ -542,7 +542,7 @@ impl ProjectSetupCommand {
                 Err(error) => engine.abandon_audit(
                     &mut setup,
                     AuditRunFailure::Launch(std::sync::Arc::new(
-                        crate::command::commands::workflow_admission::engine_refusal(error),
+                        crate::engine::error::EngineError::from(error),
                     )),
                 ),
             }

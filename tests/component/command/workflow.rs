@@ -247,6 +247,27 @@ mod work_item_execution {
         inputs: Mutex<Vec<(std::path::PathBuf, String)>>,
     }
     impl AgentRuntimeEngine for Runtime {
+        fn remove_agent_checked(
+            &self,
+            handle: &awman::data::session::AgentHandle,
+            execution: &str,
+        ) -> Result<(), awman::engine::error::EngineError> {
+            let _ = (handle, execution);
+            Err(awman::engine::error::EngineError::NotImplemented(
+                "identity-checked agent removal",
+            ))
+        }
+        fn import_image_in(
+            &self,
+            request: &awman::engine::agent_runtime::ImageImportRequest,
+            env: &awman::data::config::env::EnvSnapshot,
+            sink: &mut dyn awman::data::message::UserMessageSink,
+            cancel: &awman::engine::oci::CancelToken,
+        ) -> Result<awman::engine::agent_runtime::ImportedImage, awman::engine::error::EngineError>
+        {
+            let _ = env;
+            self.import_image_cancellable(request, sink, cancel)
+        }
         fn ready_agent(
             &self,
             _: &str,
@@ -558,12 +579,6 @@ mod work_item_execution {
             for agent in ["claude", "codex"] {
                 assert!(
                     error.contains(&format!("expected .awman/Dockerfile.{agent}")),
-                    "{error}"
-                );
-                assert!(
-                    error.contains(&format!(
-                        "{{\"subcommand\":\"init\",\"args\":[\"--agent\",\"{agent}\"]}}"
-                    )),
                     "{error}"
                 );
                 assert!(

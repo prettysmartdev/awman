@@ -1036,7 +1036,7 @@ impl WorkflowEngine {
                     if let Some(ch) = &cancel_handle {
                         let _ = ch.cancel();
                     }
-                    if let Err(e) = self.agent_factory.stop_agent(&handle) {
+                    if let Err(e) = self.agent_factory.stop_agent(&handle).await {
                         tracing::warn!(error = %e, "cancel: stopping the on_failure agent failed");
                     }
                     self.frontend.report_container_exited(KILLED_EXIT_CODE);

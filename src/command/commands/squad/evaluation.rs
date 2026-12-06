@@ -3,7 +3,7 @@
 //! The scheduler (Layer 1) decides *when* a task is evaluated and owns its
 //! run row. This module decides *what happens* when one is: resolve the leader
 //! agent and model, assemble the leader prompt, launch the leader in a
-//! container through [`SquadAgentLauncher`], drive the shared WI-0092
+//! container through [`crate::engine::squad::launcher`], drive the shared WI-0092
 //! [`WorkflowRepairLoop`], and — when the task triggered — execute the
 //! generated workflow through the same `ExecWorkflowCommand` path
 //! `awman exec workflow` uses, with worktree isolation forced on.
@@ -49,8 +49,8 @@ use crate::engine::container::options::OverlayPermission;
 use crate::engine::container::options::YoloMode;
 use crate::engine::overlay::{ContextOverlay, ContextScope};
 use crate::engine::squad::{
-    read_verdict, EvaluationOutcome, EvaluationRequest, LeaderRunSpec, SquadAgentLauncher,
-    TaskEvaluator, RUN_DIR_CONTAINER_PATH, VERDICT_FILE_NAME,
+    read_verdict, EvaluationOutcome, EvaluationRequest, TaskEvaluator, RUN_DIR_CONTAINER_PATH,
+    VERDICT_FILE_NAME,
 };
 
 pub mod image_inputs;
@@ -787,8 +787,8 @@ impl LocalTaskEvaluator {
         )
         .await
         .map_err(|e| {
-            e.context(format!(
-                "squad leader '{}': cannot resolve agent credentials in the squad daemon",
+            CommandError::Other(format!(
+                "squad leader '{}': cannot resolve agent credentials in the squad daemon: {e}",
                 agent.as_str()
             ))
         })?;
@@ -808,12 +808,13 @@ impl LocalTaskEvaluator {
             &run_flags,
             &self.engines,
             None,
+            true,
             workspace_access,
         )?;
         // Seeded once, before the leader that mounts it is built. Idempotent:
         // leader-written files, including a prior `workflow.toml`, are kept;
         // only the static reference assets are rewritten.
-        SquadAgentLauncher::seed_task_dir(&request.task_dir)?;
+        crate::engine::squad::launcher::seed_task_dir(&request.task_dir)?;
         let mut repair = WorkflowRepairLoop::new(generated_path.clone(), prompt);
 
         // The first attempt's verdict reason, kept for the run row once the
@@ -880,11 +881,9 @@ impl LocalTaskEvaluator {
                 &mut sink,
             )
             .await?;
-            let exit = SquadAgentLauncher::run_leader(
-                LeaderRunSpec {
-                    instance,
-                    task_name: task.name.clone(),
-                },
+            let exit = crate::engine::squad::launcher::run_leader(
+                instance,
+                &task.name,
                 self.frontends.leader_frontend(
                     &task.name,
                     &request.run_id,
@@ -1003,8 +1002,6 @@ impl LocalTaskEvaluator {
 
             match repair.record(validate_generated_workflow(
                 &generated_path,
-                &session,
-                &dockerfiles,
                 &admission,
                 &mut sink,
             )) {
@@ -1037,9 +1034,8 @@ impl LocalTaskEvaluator {
         // agents other than the leader. Build output goes to the per-build log
         // files, not the daemon log.
         let workflow_agents =
-            crate::command::commands::exec_workflow::resolve_and_validate_workflow_agents(
+            crate::command::commands::workflow_preflight::validate_workflow_agent_dockerfiles(
                 &workflow,
-                &session,
                 admission.default_agent().as_deref(),
                 &dockerfiles,
             )

@@ -448,6 +448,39 @@ impl Workflow {
             .unwrap_or(crate::data::session::FALLBACK_AGENT)
     }
 
+    /// Every agent the workflow launches, labelled for a refusal: each step
+    /// (`workflow step 'x'`) by [`Self::agent_for`], then each `on_failure`
+    /// remediation (`setup step 0 on_failure agent`) by
+    /// [`Self::remediation_agent`]. A step that resolves to no agent is
+    /// refused, naming the agents `paths` has Dockerfiles for.
+    pub fn launched_agents<'a>(
+        &'a self,
+        default: Option<&'a str>,
+        paths: &crate::data::RepoDockerfilePaths,
+    ) -> Result<Vec<(String, &'a str)>, DataError> {
+        let mut agents = Vec::new();
+        for step in &self.steps {
+            let agent = self
+                .agent_for(step.agent.as_deref(), default)
+                .ok_or_else(|| DataError::WorkflowStepWithoutAgent {
+                    step: step.name.clone(),
+                    available: paths
+                        .discover_agent_dockerfiles()
+                        .into_iter()
+                        .map(|(name, _)| name)
+                        .collect(),
+                })?;
+            agents.push((format!("workflow step '{}'", step.name), agent));
+        }
+        for (label, remediation) in self.remediations() {
+            agents.push((
+                format!("{label} on_failure agent"),
+                self.remediation_agent(remediation, default),
+            ));
+        }
+        Ok(agents)
+    }
+
     /// Every `on_failure` remediation of a setup or teardown entry, with the
     /// entry it belongs to (`setup step 0`).
     pub fn remediations(&self) -> impl Iterator<Item = (String, &RemediationConfig)> {
@@ -510,12 +543,13 @@ impl Workflow {
             for (b, b_agent, b_profile, b_up) in &scoped[i + 1..] {
                 let ordered = a_up.contains(b.name.as_str()) || b_up.contains(a.name.as_str());
                 if agent == b_agent && profile == b_profile && !ordered {
-                    return Err(DataError::WorkflowState(format!(
-                        "steps '{}' and '{}' can run at the same time, but both use agent \
-                         '{agent}' with settings profile '{}', which serves one agent at a \
-                         time. Add depends_on = [\"{}\"] to step '{}' so they run in order, \
-                         or give one of them a different agent or settings_profile.",
-                        a.name, b.name, profile, a.name, b.name
+                    return Err(DataError::ConcurrentSettingsProfile(Box::new(
+                        crate::data::error::ConcurrentSettingsProfile {
+                            first: a.name.clone(),
+                            second: b.name.clone(),
+                            agent: agent.to_string(),
+                            profile: profile.to_string(),
+                        },
                     )));
                 }
             }

@@ -285,6 +285,31 @@ pub fn step_project_view(
     Ok((Some(Arc::new(view)), cwd))
 }
 
+/// The image a workflow agent (a step, remediation or the dynamic leader)
+/// launches, for both the image option and the `image_home_dir` inspection
+/// that places its overlays. Images pinned on the session (a worker lease, or
+/// a squad directory task's prepared run, WI 0105) are what the engine
+/// launches. Otherwise a named project's pinned setup root names the image
+/// family (D13), and a Default run's original repository root does, so a
+/// worktree-based run resolves its project's image.
+pub(crate) fn workflow_agent_image_tag(
+    session: &Session,
+    image_git_root: &Path,
+    agent: &str,
+) -> String {
+    if let Some(tag) = session
+        .lease_images()
+        .and_then(|images| images.agents.get(agent))
+    {
+        return tag.clone();
+    }
+    if session.project().is_some() {
+        session.agent_image_tag(agent)
+    } else {
+        crate::data::image_tags::agent_image_tag(image_git_root, agent)
+    }
+}
+
 /// The `agentFlags` resolver for every agent a workflow run launches.
 ///
 /// Built from the *invoking* session, never the re-rooted worktree session:
@@ -318,10 +343,7 @@ impl CommandLayerFactory {
         // The access workflow admission admitted this step with.
         let workspace_access = crate::command::commands::workflow_admission::step_access(
             step,
-            crate::command::commands::workspace_access::effective_access(
-                self.workspace_access,
-                &self.engines.agent_engine,
-            ),
+            self.workspace_access,
             self.project_plan.is_some() && self.flags.plan,
         );
         let (step_plan, step_cwd) = step_project_view(
@@ -359,19 +381,13 @@ impl CommandLayerFactory {
                 Some(identities) => policy.with_context_identities(identities.clone()),
                 None => policy,
             };
-            policy
-                .resolve_context_overlays(
-                    &collected.context_overlays,
-                    &runtime.step_agent,
-                    Some(runtime.workflow_invocation_id),
-                    runtime.workflow_step_info.as_ref(),
-                    guard.as_mut(),
-                )
-                .map_err(|e| match e {
-                    // Keep the stable project codes (e.g. `project_context_scope`).
-                    CommandError::ProjectContextScope => EngineError::Config(e.to_string()),
-                    e => EngineError::Other(format!("context overlay resolution failed: {e}")),
-                })?
+            policy.resolve_context_overlays(
+                &collected.context_overlays,
+                &runtime.step_agent,
+                Some(runtime.workflow_invocation_id),
+                runtime.workflow_step_info.as_ref(),
+                guard.as_mut(),
+            )?
         };
 
         // For a squad run, the workflow-scope context directory *is* the task's
@@ -407,27 +423,8 @@ impl CommandLayerFactory {
                 .report_workflow_context_path(&overlay.host_path);
         }
 
-        // Use the original repo root for image tag derivation so worktree-
-        // based runs resolve the correct image for both the Image option AND
-        // for image_home_dir inspection (which determines overlay mount paths).
-        // Images pinned on the session (a worker lease, or a squad directory
-        // task's prepared run, WI 0105) are what the engine launches, so
-        // inspect that tag rather than one derived from the root.
-        let correct_tag = session
-            .lease_images()
-            .and_then(|images| images.agents.get(runtime.step_agent.as_str()))
-            .cloned()
-            .unwrap_or_else(|| {
-                if session.project().is_some() {
-                    // The pinned setup root names the image family (D13).
-                    session.agent_image_tag(runtime.step_agent.as_str())
-                } else {
-                    crate::data::image_tags::agent_image_tag(
-                        &self.image_git_root,
-                        runtime.step_agent.as_str(),
-                    )
-                }
-            });
+        let correct_tag =
+            workflow_agent_image_tag(session, &self.image_git_root, runtime.step_agent.as_str());
         // Every step shares the command's one outputs directory (WI 0137 §3).
         let directory_overlays = collected.directories;
         let mut command_mounts = Vec::new();
@@ -473,8 +470,7 @@ impl CommandLayerFactory {
             &runtime.step_agent,
             workspace_access,
             runtime.step_model.is_some(),
-        )
-        .map_err(crate::command::commands::workflow_admission::engine_refusal)?;
+        )?;
         {
             let mut frontend = self.shared.lock().unwrap();
             for note in &outcome.notices {
@@ -554,8 +550,7 @@ impl CommandLayerFactory {
                             &run_opts,
                             &def,
                             engines.runtime.clone(),
-                        )
-                        .map_err(crate::command::commands::workflow_admission::engine_refusal)?,
+                        )?,
                         engines.runtime.clone(),
                     );
                 let credentials = crate::command::launch::credentials::launch_credentials(
@@ -617,12 +612,8 @@ impl CommandLayerFactory {
         if let Some(profile) = profile.get_mut() {
             let redaction = instance.output_redaction();
             redaction.absorb(&proxy.output_redaction());
-            profile
-                .bind_redaction(redaction)
-                .map_err(crate::command::commands::workflow_admission::engine_refusal)?;
-            profile
-                .bind_resource(&instance.handle_preview().name)
-                .map_err(crate::command::commands::workflow_admission::engine_refusal)?;
+            profile.bind_redaction(redaction)?;
+            profile.bind_resource(&instance.handle_preview().name)?;
         }
         let execution = instance.run_with_frontend(Box::new(proxy))?;
         self.launched.mark();
@@ -727,7 +718,7 @@ impl AgentExecutionFactory for CommandLayerFactory {
         }
     }
 
-    fn recover_auth_failure(
+    async fn recover_auth_failure(
         &self,
         agent: &crate::data::session::AgentName,
         output_tail: &str,
@@ -741,11 +732,13 @@ impl AgentExecutionFactory for CommandLayerFactory {
         let Some(monitor) = self.engines.credential_monitor.clone() else {
             return Ok(false);
         };
-        let outcome = crate::command::launch::credentials::refresh_blocking(
-            monitor,
-            agent.clone(),
-            self.ping_excluded_roots.clone(),
-        );
+        monitor.add_checkout_roots(self.ping_excluded_roots.clone());
+        let outcome = monitor
+            .refresh_now(
+                agent,
+                crate::command::launch::credentials::CREDENTIAL_REFRESH_WAIT,
+            )
+            .await;
         if let Some(warning) = crate::command::launch::credentials::refresh_warning(&outcome) {
             self.shared.lock().unwrap().write_message(UserMessage {
                 level: MessageLevel::Warning,
@@ -758,11 +751,18 @@ impl AgentExecutionFactory for CommandLayerFactory {
         Ok(true)
     }
 
-    fn stop_agent(&self, handle: &crate::data::session::AgentHandle) -> Result<(), EngineError> {
-        crate::engine::agent_runtime::session::stop_and_remove_agent(
-            self.engines.runtime.as_ref(),
-            handle,
-        )
+    async fn stop_agent(
+        &self,
+        handle: &crate::data::session::AgentHandle,
+    ) -> Result<(), EngineError> {
+        // The runtime's stop and remove are blocking CLI calls.
+        let runtime = Arc::clone(&self.engines.runtime);
+        let handle = handle.clone();
+        tokio::task::spawn_blocking(move || {
+            crate::engine::agent_runtime::session::stop_and_remove_agent(runtime.as_ref(), &handle)
+        })
+        .await
+        .map_err(|e| EngineError::Other(format!("stopping the agent failed: {e}")))?
         .map(|_removed| ())
     }
 }

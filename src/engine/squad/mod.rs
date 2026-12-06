@@ -11,7 +11,7 @@
 //!   (`command::commands::squad`) because evaluating a task needs
 //!   workflow validation, the WI-0092 repair loop, and workflow execution —
 //!   all Layer 2 concerns. Layer 1 only ever calls the trait (Tenet 1).
-//! * [`SquadAgentLauncher`] — the genuinely Layer 1 work of launching a leader
+//! * [`launcher`] — the genuinely Layer 1 work of launching a leader
 //!   agent in a container: seeding the task directory, resolving agent
 //!   options, attaching squad's two container labels, and running through
 //!   `Arc<dyn AgentRuntimeEngine>`.
@@ -28,7 +28,7 @@ pub mod supervisor;
 pub use evaluator::{
     EvaluationOutcome, EvaluationRequest, NoRunProgress, RunProgress, TaskEvaluator,
 };
-pub use launcher::{LeaderExit, LeaderRunSpec, SquadAgentLauncher, UnattendedExit};
+pub use launcher::{LeaderExit, UnattendedExit};
 pub use scheduler::{SchedulerStatus, SquadScheduler, TICK_INTERVAL};
 pub use supervisor::{SquadHealth, SquadSupervisor};
 // The verdict file is an on-disk, cross-process contract written by the

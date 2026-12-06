@@ -1,11 +1,14 @@
 //! `impl Command for ExecWorkflowCommand` — argument handling, preflight,
-//! worktree setup, and the handover to `execute_prepared`.
+//! worktree setup (shared with the dynamic runner), and the handover to
+//! `execute_prepared`.
 //!
 //! Split out of `commands/exec_workflow.rs` by WI 0114 F-51. A child module
 //! of `exec_workflow`, so it reaches that module's private items unchanged.
 
 use super::*;
-use crate::command::commands::worktree_lifecycle::PrimaryWorktree;
+use crate::command::commands::worktree_lifecycle::{
+    PrimaryWorktree, ProjectWorktreePlan, ProjectWorktreeSet, WorktreeName,
+};
 
 // ─── Command impl ─────────────────────────────────────────────────────────────
 
@@ -28,10 +31,7 @@ impl Command for ExecWorkflowCommand {
         // Read-only workspace (WI 0152), command level: refused with
         // --dynamic or on a runtime that cannot enforce it, before any IO.
         // The per-step field is checked once the workflow file is loaded.
-        let command_access = crate::command::commands::workspace_access::effective_access(
-            self.workspace_access,
-            &self.engines.agent_engine,
-        );
+        let command_access = self.access();
         crate::command::commands::workspace_access::check_workflow_flags(
             self.workspace_access,
             self.flags.dynamic,
@@ -105,44 +105,34 @@ impl Command for ExecWorkflowCommand {
             .map_err(|e| CommandError::Other(format!("loading workflow: {e}")))
             .or_report(&mut frontend, "")?;
 
-        if !self.profile_owner
-            && (self.settings_profile.is_some()
-                || workflow.steps.iter().any(|s| s.settings_profile.is_some()))
-        {
-            return Err(CommandError::ProfileOwnerRequired);
-        }
-        // Named projects (WI 0045): `repo` selectors and context scopes of
-        // every overlay list are checked before prerequisites or a worktree.
-        // CLI overlays take part, so `--overlay` cannot reach a repository an
-        // entry omits before the final launch check (Default keeps parsing
-        // them where it always has).
-        let named_project = self.session.project_membership().is_some();
-        let early_cli = if named_project {
-            parse_cli_overlays(&self.session, &self.flags.overlay)
-                .or_report(&mut frontend, "invalid overlay spec: ")?
-        } else {
-            Vec::new()
-        };
-        preflight_project_workflow(&workflow, &self.session, &early_cli)
+        // The complete workflow scope, collected once: what the trust review
+        // reviews, what an ambiguous work item's choice summarizes, and what
+        // the prerequisite step prepares.
+        let preflight =
+            crate::command::commands::workflow_prerequisites::WorkflowPreflightPlan::for_workflow(
+                &workflow,
+                &self.session,
+                &self.flags,
+            )
             .or_report(&mut frontend, "")?;
-        if named_project && self.session.session_type().is_remote() {
-            return Err(CommandError::ProjectRemoteMissing {
-                reason: "named-project workflows run on the daemon that owns the project bindings"
-                    .into(),
-            });
-        }
 
         // Custom agent definitions are reviewed once per distinct agent
-        // before anything resolves them (the preflight below included).
+        // before anything resolves them (admission included).
+        let image_agents = preflight.image_agents()?;
         frontend
             .with(|frontend| {
-                ensure_workflow_agents_approved(&workflow, &self.session, &self.flags, frontend)
+                crate::command::commands::agent_trust::ensure_workflow_agents_trusted(
+                    &self.session,
+                    &image_agents,
+                    frontend,
+                )
             })
             .or_report(&mut frontend, "")?;
 
-        // Admission: every refusal this workflow can meet (runtime, mount
-        // access, transport, settings profiles, every agent's modes), before
-        // prerequisites, mount scope, worktrees, images or any step.
+        // Admission: every refusal this workflow can meet (runtime, settings
+        // profiles, a named project's selectors, scopes and plan, mount
+        // access, transport, every agent's modes), before prerequisites,
+        // mount scope, worktrees, images or any step.
         let launch_agents = workflow_launch_agents(
             &frontend
                 .with(|frontend| {
@@ -151,6 +141,7 @@ impl Command for ExecWorkflowCommand {
                         &self.flags,
                         &self.engines,
                         self.settings_profile.as_ref(),
+                        self.profile_owner,
                         command_access,
                     )?
                     .check(&workflow, frontend)
@@ -158,16 +149,25 @@ impl Command for ExecWorkflowCommand {
                 .or_report(&mut frontend, "")?,
         );
 
-        // Collect the complete workflow scope before any worktree or agent starts.
-        let preflight =
-            crate::command::commands::workflow_prerequisites::WorkflowPreflightPlan::for_workflow(
-                &workflow,
-                &self.session,
-                &self.flags,
-            )?;
         let (frozen_work_item, reviewed) =
-            frontend.with(|f| self.review_work_item(Some(&preflight), discovery, f))?;
+            frontend.with(|f| self.review_work_item(&preflight, discovery, f))?;
         let work_item = frozen_work_item.as_ref().map(|f| f.item.clone());
+
+        // Named projects isolate every writable Git binding (§12.2). The set
+        // is planned (a writable plain-directory binding is refused) and the
+        // run leased before prerequisites prepare anything.
+        let named_project = self.session.project_membership().is_some();
+        let plan_access = project_plan_access(command_access, self.flags.plan);
+        let isolate = self.flags.worktree && !self.session.session_type().is_remote();
+        let project_worktrees = self
+            .plan_project_worktrees(
+                isolate,
+                &WorktreeLifecycle::name_for(work_item.as_ref(), &workflow_path),
+                plan_access,
+            )
+            .and_then(|plan| plan.map(ProjectWorktreePlan::lease).transpose())
+            .or_report(&mut frontend, "")?;
+
         let prerequisites = match self
             .start_prerequisites(
                 &preflight,
@@ -247,67 +247,22 @@ impl Command for ExecWorkflowCommand {
                     .into(),
             });
         }
-        let mut worktree_path: Option<PathBuf> = None;
         // Set once the worktree branch below has asked the resume question, so
         // `execute_prepared` does not ask it a second time (WI-0115 §2). A run
         // without a worktree creates nothing before `execute_prepared`, so it
         // is left to ask there.
         let mut state_resume_settled = false;
-        let plan_access = project_plan_access(command_access, self.flags.plan);
-        // Named projects isolate every writable Git binding (§12.2). The set
-        // is planned before anything is created: a writable plain-directory
-        // binding is refused here.
-        let isolate_bindings =
-            named_project && self.flags.worktree && !self.session.session_type().is_remote();
-        if isolate_bindings {
-            preflight_before_worktrees(
-                &self.engines,
-                &self.session,
-                plan_access,
-                &launch_agents,
-                &self.flags.overlay,
-            )
-            .or_report(&mut frontend, "")?;
-        }
-        let mut project_worktrees = if isolate_bindings {
-            let pin = self
-                .session
-                .project()
-                .ok_or(CommandError::ProjectPlanMissing)?;
-            Some(
-                crate::command::commands::worktree_lifecycle::ProjectWorktreeSet::plan(
-                    Arc::clone(&self.engines.git_engine),
-                    pin,
-                    uuid::Uuid::new_v4(),
-                    &WorktreeLifecycle::name_for(work_item.as_ref(), &workflow_path)
-                        .in_project(&pin.dir_name),
-                    plan_access,
-                )
-                .or_report(&mut frontend, "")?,
-            )
-        } else {
-            None
-        };
-        let project_primary_lifecycle = project_worktrees
-            .as_ref()
-            .and_then(|set| set.primary_lifecycle());
-        let mut primary_existed = false;
         let mut resumed_run = false;
-        let worktree_lifecycle = if self.flags.worktree
-            && !self.session.session_type().is_remote()
-            && (!named_project || project_primary_lifecycle.is_some())
-        {
-            let git_root = self.session.git_root().to_path_buf();
-            let worktree_name = WorktreeLifecycle::name_for(work_item.as_ref(), &workflow_path);
-            let opened = match project_primary_lifecycle {
-                Some(lifecycle) => Ok(lifecycle),
-                None => WorktreeLifecycle::open(
-                    Arc::clone(&self.engines.git_engine),
-                    git_root,
-                    &worktree_name,
-                ),
-            };
-            let lifecycle = opened.or_report(&mut frontend, "failed to create worktree: ")?;
+        let lifecycle = self
+            .run_lifecycle(
+                isolate,
+                project_worktrees
+                    .as_ref()
+                    .map(ProjectWorktreeSet::primary_lifecycle),
+                &WorktreeLifecycle::name_for(work_item.as_ref(), &workflow_path),
+            )
+            .or_report(&mut frontend, "failed to create worktree: ")?;
+        if let Some(lifecycle) = &lifecycle {
             // 4a. Ask the resume question *before* the worktree is prepared
             //     (WI-0115 §2), the same way the dynamic path asks before its
             //     leader phase. Cancelling is only a true cancellation if
@@ -320,9 +275,7 @@ impl Command for ExecWorkflowCommand {
             let offer_resume = frontend.with(|frontend| {
                 lifecycle.should_offer_resume(frontend, self.flags.on_existing_worktree)
             })?;
-            let resumed = if !offer_resume {
-                false
-            } else {
+            if offer_resume {
                 match frontend.with(|frontend| {
                     offer_state_resume(
                         &store,
@@ -346,102 +299,26 @@ impl Command for ExecWorkflowCommand {
                             worktree_used: false,
                         });
                     }
-                    StateResumeOutcome::Proceed { resumed } => resumed,
+                    StateResumeOutcome::Proceed { resumed } => resumed_run = resumed,
                 }
-            };
+            }
             state_resume_settled = true;
-            resumed_run = resumed;
-
-            let lifecycle = frontend
-                .review_sources_for_primary(&mut project_worktrees, lifecycle)
-                .await?;
-            primary_existed = lifecycle.worktree_path().exists();
-            let (lifecycle, wt_path) = frontend
-                .prepare_worktree(
-                    lifecycle,
-                    // An accepted resume is an answer to the existing-worktree
-                    // question: the saved run lives in that worktree, and
-                    // recreating it would throw away both the commits and the
-                    // state we just rewound. An explicit
-                    // `--on-existing-worktree` still wins.
-                    existing_worktree_choice(self.flags.on_existing_worktree, resumed),
-                )
-                .await
-                .or_report(&mut frontend, "worktree prepare failed: ")?;
-            worktree_path = Some(wt_path);
-            Some(lifecycle)
-        } else {
-            None
-        };
-
-        // Prepare every secondary binding now that the primary exists. Until
-        // a container starts, `prelaunch` owns what this attempt created: any
-        // failure, cancellation or early return from here removes only the
-        // clean, unused worktrees it added and names the rest.
-        let mut checkouts = Vec::new();
-        let mut prelaunch = None;
-        if let (Some(set), Some(path), Some(lifecycle)) = (
-            project_worktrees.as_mut(),
-            worktree_path.as_ref(),
-            worktree_lifecycle.as_ref(),
-        ) {
-            let primary = PrimaryWorktree {
-                path: path.clone(),
-                reused: primary_existed,
-                branch: Some(lifecycle.branch().to_string()),
-                created: lifecycle.created_worktree().cloned(),
-                resumed: resumed_run,
-            };
-            let (prepared, mut guard) = frontend
-                .with(|frontend| set.after_primary_guarded(primary, frontend))
-                .or_report(&mut frontend, "project worktree prepare failed: ")?;
-            guard.report_to(frontend.prelaunch_reporter());
-            checkouts = prepared;
-            prelaunch = Some(guard);
         }
-        // One immutable plan for every container of this invocation.
-        // The run holds the project's use (and, with a writable setup mount,
-        // writable-setup) lease until it ends, so the project cannot be
-        // deleted or its settings edited under a live container (M3/F06).
-        let (project_plan, project_leases) = resolve_workflow_plan(
-            &self.engines,
-            &self.session,
-            plan_access,
-            &checkouts,
-            &launch_agents,
-        )
-        .and_then(|plan| {
-            let leases = crate::command::project::agent_launch::leases(
-                &self.session,
-                plan.as_deref(),
-                self.engines.runtime.as_ref(),
-            )?;
-            let contexts = match &plan {
-                Some(_) => ProjectRun::context_identities(&self.session, &self.engines)?,
-                None => Default::default(),
-            };
-            Ok((plan, (leases, contexts)))
-        })
-        .or_report(&mut frontend, "")?;
+        // The worktrees, and the run's one immutable project plan over them.
+        let run = self
+            .prepare_run_worktrees(
+                &mut frontend,
+                lifecycle,
+                project_worktrees,
+                resumed_run,
+                plan_access,
+                &launch_agents,
+            )
+            .await?;
 
         // 4b. Override mount path when a worktree is active so setup/teardown
         // containers bind to the worktree checkout, not the main repo.
-        let mount_path = if let Some(ref wt) = worktree_path {
-            wt.clone()
-        } else {
-            mount_path
-        };
-
-        // 4c. When running in a worktree, compute an extra overlay that mounts
-        // the main repo's `.git` directory into setup/teardown containers.
-        // Without this, the worktree's `.git` pointer file references a host
-        // path that doesn't exist inside the container, breaking all git ops.
-        let worktree_git_mount: Option<crate::engine::container::options::OverlaySpec> =
-            if worktree_path.is_some() && project_plan.is_none() {
-                worktree_git_overlay(&self.engines.git_engine, &git_root_for_scope, &mount_path)?
-            } else {
-                None
-            };
+        let mount_path = run.path.clone().unwrap_or(mount_path);
 
         // 5. Parse CLI overlay specs early so errors surface before PTY is activated.
         let cli_typed = parse_cli_overlays(&self.session, &self.flags.overlay)
@@ -455,49 +332,168 @@ impl Command for ExecWorkflowCommand {
             work_item_overlay,
             cli_typed,
             mount_path,
-            worktree_path,
-            worktree_lifecycle,
-            worktree_git_mount,
+            worktree_path: run.path,
+            worktree_lifecycle: run.lifecycle,
+            worktree_git_mount: run.git_mount,
             git_root_for_scope,
             cwd,
-            original_session: self.session,
+            original_session: self.session.clone(),
             skip_state_resume_prompt: state_resume_settled,
             agent_authored: false,
             prerequisites,
-            project: project_plan
-                .map(|plan| -> Result<_, CommandError> {
-                    Ok(ProjectRun {
-                        git_sources: super::publication::capture_sources(
-                            &plan,
-                            &self.engines.git_engine,
-                        )?,
-                        plan,
-                        worktrees: project_worktrees,
-                        _leases: project_leases.0,
-                        contexts: project_leases.1,
-                        prelaunch,
-                    })
-                })
-                .transpose()?,
+            project: run.project,
         };
-        execute_prepared_with_outputs(
-            &self.flags,
-            &self.engines,
-            prepared,
-            frontend,
-            self.squad_identity.as_ref(),
-            self.task_workspace.as_deref(),
-            self.image_root.as_deref(),
-            self.workflow_state_root.as_deref(),
-            self.managed_session.as_ref(),
-            &self.cancel,
-            self.output_dir.as_deref(),
-            self.workspace_access,
-            self.settings_profile.as_ref(),
-            self.profile_owner,
-            self.publication_owner,
+        self.execute_prepared(&self.flags, prepared, frontend).await
+    }
+}
+
+/// A run's prepared worktrees: what its containers mount.
+pub(crate) struct RunWorktrees {
+    /// The primary worktree's lifecycle, kept for finalization.
+    pub(crate) lifecycle: Option<WorktreeLifecycle>,
+    /// The primary worktree checkout.
+    pub(crate) path: Option<PathBuf>,
+    /// A Default run's linked worktree points at its repository's common Git
+    /// directory, which every container mounts.
+    pub(crate) git_mount: Option<crate::engine::container::options::OverlaySpec>,
+    /// A named project's run over its prepared checkouts.
+    pub(crate) project: Option<ProjectRun>,
+}
+
+impl ExecWorkflowCommand {
+    /// A named project's worktree plan, decided without side effects: every
+    /// writable Git binding gets its own worktree, and a writable
+    /// plain-directory binding is refused. `None` for a Default session, a
+    /// run without isolation, or `--check-prerequisites`.
+    pub(crate) fn plan_project_worktrees(
+        &self,
+        isolate: bool,
+        name: &WorktreeName,
+        access: crate::data::workspace::WorkspaceAccess,
+    ) -> Result<Option<ProjectWorktreePlan>, CommandError> {
+        if self.session.project_membership().is_none()
+            || !isolate
+            || self.flags.prerequisites.check_only
+        {
+            return Ok(None);
+        }
+        let pin = self
+            .session
+            .project()
+            .ok_or(CommandError::ProjectPlanMissing)?;
+        ProjectWorktreePlan::new(
+            Arc::clone(&self.engines.git_engine),
+            pin,
+            uuid::Uuid::new_v4(),
+            &name.in_project(&pin.dir_name),
+            access,
         )
-        .await
+        .map(Some)
+    }
+
+    /// The primary worktree a run isolates into, before anything is created:
+    /// a named project's primary binding (`None` when its plan isolates
+    /// nothing), else the session's repository.
+    pub(crate) fn run_lifecycle(
+        &self,
+        isolate: bool,
+        project_primary: Option<Option<WorktreeLifecycle>>,
+        name: &WorktreeName,
+    ) -> Result<Option<WorktreeLifecycle>, CommandError> {
+        if !isolate || self.flags.prerequisites.check_only {
+            return Ok(None);
+        }
+        match project_primary {
+            Some(primary) => Ok(primary),
+            None if self.session.project_membership().is_some() => Ok(None),
+            None => WorktreeLifecycle::open(
+                Arc::clone(&self.engines.git_engine),
+                self.session.git_root().to_path_buf(),
+                name,
+            )
+            .map(Some),
+        }
+    }
+
+    /// Prepare the run's primary worktree (after the resume question) and
+    /// every secondary binding, then open the named project's run over the
+    /// prepared checkouts for `agents`. Until a container starts, the
+    /// project run's prelaunch guard owns what this attempt created: any
+    /// failure, cancellation or early return removes only the clean, unused
+    /// worktrees it added and names the rest.
+    pub(crate) async fn prepare_run_worktrees(
+        &self,
+        frontend: &mut SharedWorkflowFrontend,
+        lifecycle: Option<WorktreeLifecycle>,
+        mut project_worktrees: Option<ProjectWorktreeSet>,
+        resumed: bool,
+        plan_access: crate::data::workspace::WorkspaceAccess,
+        agents: &[crate::data::session::AgentName],
+    ) -> Result<RunWorktrees, CommandError> {
+        let mut prelaunch = None;
+        let mut git_mount = None;
+        let (lifecycle, path) = match lifecycle {
+            Some(lifecycle) => {
+                let lifecycle = frontend
+                    .review_sources_for_primary(&mut project_worktrees, lifecycle)
+                    .await?;
+                let primary_existed = lifecycle.worktree_path().exists();
+                let (lifecycle, path) = frontend
+                    .prepare_worktree(
+                        lifecycle,
+                        // An accepted resume is an answer to the
+                        // existing-worktree question: the saved run lives in
+                        // that worktree, and recreating it would throw away
+                        // both the commits and the state just rewound. An
+                        // explicit `--on-existing-worktree` still wins.
+                        existing_worktree_choice(self.flags.on_existing_worktree, resumed),
+                    )
+                    .await
+                    .or_report(frontend, "worktree prepare failed: ")?;
+                match project_worktrees.as_mut() {
+                    Some(set) => {
+                        let primary = PrimaryWorktree {
+                            path: path.clone(),
+                            reused: primary_existed,
+                            branch: Some(lifecycle.branch().to_string()),
+                            created: lifecycle.created_worktree().cloned(),
+                            resumed,
+                        };
+                        let (_, mut guard) = frontend
+                            .with(|frontend| set.after_primary_guarded(primary, frontend))
+                            .or_report(frontend, "project worktree prepare failed: ")?;
+                        guard.report_to(frontend.prelaunch_reporter());
+                        prelaunch = Some(guard);
+                    }
+                    // Without this, the worktree's `.git` pointer file names
+                    // a host path that does not exist inside a container.
+                    None => {
+                        git_mount = worktree_git_overlay(
+                            &self.engines.git_engine,
+                            lifecycle.git_root(),
+                            &path,
+                        )?
+                    }
+                }
+                (Some(lifecycle), Some(path))
+            }
+            None => (None, None),
+        };
+        let project = ProjectRun::open(
+            &self.engines,
+            &self.session,
+            plan_access,
+            agents,
+            project_worktrees,
+            prelaunch,
+        )
+        .or_report(frontend, "")?;
+        Ok(RunWorktrees {
+            lifecycle,
+            path,
+            git_mount,
+            project,
+        })
     }
 }
 

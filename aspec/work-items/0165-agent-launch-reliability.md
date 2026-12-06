@@ -304,7 +304,7 @@ baseline shows):
 | E1–E3 | `TreeTrust` in the seed copier: host-owned trees use direct `O_NOFOLLOW\|O_NONBLOCK` opens (no pins, nothing created in HOME or its parent) with bounded rereads. The Claude config reader and profile seeding use the same path. Actionable refusal text. |
 | E5 | `path_guard::TrustedBase` is produced where HOME, the data home and the temporary directory are resolved; readers below a base never canonicalize again. The ad hoc canonicalization in settings staging, seeding and profile copies was removed. |
 | Claude config size | The launch sanitizer drops host `projects` entries, matching profile seeding. |
-| R1, R2 | Behavioral defaults removed from `ContainerBackend`; Deferred forwards everything. Apple gains `project_resources_present` and `project_runtime_endpoint` (crash recovery of project leases). `CommandOwnedRuntime` forwards everything, enforced by a test. |
+| R1, R2 | Behavioral defaults removed from `ContainerBackend`; Deferred forwards everything. Apple gains `project_resources_present` and `project_runtime_endpoint` (crash recovery of project leases). `CommandOwnedRuntime` forwards everything. `AgentRuntimeEngine::remove_agent_checked` and `import_image_in` have no trait default, so the compiler enforces it for every runtime, wrapper and test double. |
 | R3 | Process-scoped keys are global-only; dead repo/project state-dir comparison code removed. |
 | C1–C5, C7 | `command::launch` pipeline (admit → prepare → start → run → tail). Chat and exec prompt are thin callers; `preflight_project_session` removed. One `SessionLaunchFrontend` per surface. ACP diagnostics go through `AcpFrontend::report_diagnostic`/`take_diagnostics`. Mount scope is honoured through `Session::scoped_to_directory`/`MountAuthority::narrowed_to`. Chat now receives granted fixed Git identities like exec prompt. |
 | Headless I/O regression | `begin_agent_session()` always takes the frontend's session I/O; the frontend decides headless versus PTY. |
@@ -315,7 +315,7 @@ baseline shows):
 | W5 | A leader that exits nonzero without a workflow is a leader failure. |
 | W6 | `validate_workflow_runtime` runs before discovery and worktrees. |
 | W7 | Default worktree steps mount the common Git directory, restricted by access. |
-| W8 | `launch::build_agent` is the one build step for prompted sessions, workflow steps and the dynamic leader. Steps and the leader now report launch facts after the build, step policy reports carry the real yolo/auto, and the leader gets the worktree Git directory read-only. Helper (`new`/`edit`) launches show launch notices. Step run-option assembly stays in the workflow factory: its mounts (step views, squad workspace, per-step overlays) genuinely differ, and the factory boundary is synchronous. |
+| W8 | `launch::build_agent` is the one build step for prompted sessions, workflow steps and the dynamic leader. Steps and the leader now report launch facts after the build, step policy reports carry the real yolo/auto, and the leader gets the worktree Git directory read-only. Helper (`new`/`edit`) launches show launch notices. Step run-option assembly stays in the workflow factory: its mounts (step views, squad workspace, per-step overlays) genuinely differ. The factory boundary is async (`execution_for_step`, `recover_auth_failure`, `stop_agent`), so a step launch, an authentication recovery's bounded host refresh and a runtime stop never block the executor. |
 | W4 | `Workflow::validate_concurrent_profiles` refuses steps with no dependency path between them that share an agent and settings profile (unless `maxConcurrentSteps` is 1). Static workflows are refused before prerequisites and worktrees; a dynamic or squad leader receives the error, naming both steps and the `depends_on` fix, through the repair loop. The leader's workflow guide states the rule. |
 | S1 | Queued project jobs run their admitted primary agent. |
 | S1 (modes) | Queued project jobs take the dispatching frontend's flag defaults (`frontend_bool_default`), as the same request through ordinary dispatch would. |
@@ -362,3 +362,13 @@ Gate evidence: `AWMAN_TEST_TMPROOT=/tmp/awt cargo xtask test run --gate local`
 on macOS arm64 (2026-12-05): all selected suites passed. The local gate needs
 `AWMAN_TEST_TMPROOT` at a path short enough for Unix sockets; under the
 default macOS temp root every suite is `BLOCKED[tempdir]`.
+
+### Workflow admission audit (2026-12-06)
+
+| Area | Resolution |
+|---|---|
+| One admission | `WorkflowAdmission::check` (static, resumed, generated) and `check_dynamic` (leader and offered agents) own every workflow refusal: a named project on a remote session, owner-local settings profiles, `repo`/`repos` selectors, context scopes and overlays, the named project's launch plan for every agent, and each agent's `settings_profile::admit`. Each runs before images, credentials, worktrees, leases or containers; a generated workflow meets all of them inside the repair loop. Only a missing project Dockerfile is checked after it. |
+| One agent list | `Workflow::launched_agents` names every step and `on_failure` agent (with the available-agents hint) for admission, the prerequisite plan and the Dockerfile check. The plan is built once and feeds the trust review. `on_failure` agents are admitted with the access the factory launches them with. |
+| Shared preparation | Static and dynamic runs plan worktrees, then lease, then prepare through one `prepare_run_worktrees` and `ProjectRun::open`. `execute_prepared` is a method of the command; access is computed once (`ExecWorkflowCommand::access`). One `workflow_agent_image_tag` for steps and the leader. |
+| Async factory | `recover_auth_failure` awaits the bounded refresh; `stop_agent` runs its blocking runtime calls off the executor. A failed leader wait is a leader failure, never exit code -1. |
+| Errors | `From<CommandError> for EngineError` replaces `engine_refusal`; `CommandError::WithContext` removed (labels keep the variant through `name_refusal`). Typed `WorkflowPhasesUnsupported`, `DataError::ConcurrentSettingsProfile` and `WorkflowStepWithoutAgent`. Core messages name `awman …` fixes only. |

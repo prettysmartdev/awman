@@ -113,7 +113,7 @@ impl AgentExecutionFactory for Runtime {
     fn inject_prompt(&self, _: &AgentExecution, _: &str) -> Result<Option<()>, EngineError> {
         Ok(None)
     }
-    fn stop_agent(&self, handle: &AgentHandle) -> Result<(), EngineError> {
+    async fn stop_agent(&self, handle: &AgentHandle) -> Result<(), EngineError> {
         self.trace.lock().unwrap().stopped.push(handle.id.clone());
         Ok(())
     }

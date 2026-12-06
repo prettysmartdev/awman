@@ -831,13 +831,14 @@ pub async fn prepare_project_session_worktrees(
             "session-{}",
             &run_id.simple().to_string()[..12]
         ));
-        let mut set = super::worktree_lifecycle::ProjectWorktreeSet::plan(
+        let mut set = super::worktree_lifecycle::ProjectWorktreePlan::new(
             Arc::clone(&git),
             &pin,
             run_id,
             &name,
             crate::data::workspace::WorkspaceAccess::ReadWrite,
-        )?;
+        )?
+        .lease()?;
         let primary = resolve_blocking(
             &target,
             &invoker,

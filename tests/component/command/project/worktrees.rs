@@ -6,7 +6,7 @@
 use super::launch_plan::{fixture, Runtime};
 use awman::{
     command::{
-        commands::worktree_lifecycle::{ProjectWorktreeSet, WorktreeName},
+        commands::worktree_lifecycle::{ProjectWorktreePlan, ProjectWorktreeSet, WorktreeName},
         error::CommandError,
         project::launch_plan::{resolve_launch_plan, reverify_launch_plan, LaunchPlanRequest},
     },
@@ -82,13 +82,14 @@ fn two_writable_bindings_get_isolated_worktrees_at_stable_slug_paths() {
     );
     let f = fixture(&s, false, false);
     let git = Arc::new(GitEngine::with_env(f.env.clone()));
-    let mut set = ProjectWorktreeSet::plan(
+    let mut set = ProjectWorktreePlan::new(
         Arc::clone(&git),
         &f.pin,
         uuid::Uuid::new_v4(),
         &name(),
         WorkspaceAccess::ReadWrite,
     )
+    .and_then(ProjectWorktreePlan::lease)
     .unwrap();
     assert!(set.is_isolated());
     let mut sink = Sink::default();
@@ -180,13 +181,14 @@ fn second_repository_failure_removes_only_new_unused_worktrees() {
     std::fs::create_dir_all(&occupied).unwrap();
     std::fs::write(occupied.join("keep.txt"), "not ours\n").unwrap();
 
-    let mut set = ProjectWorktreeSet::plan(
+    let mut set = ProjectWorktreePlan::new(
         Arc::clone(&git),
         &f.pin,
         uuid::Uuid::new_v4(),
         &name(),
         WorkspaceAccess::ReadWrite,
     )
+    .and_then(ProjectWorktreePlan::lease)
     .unwrap();
     let primary = set.primary_lifecycle().unwrap();
     let mut sink = Sink::default();
@@ -214,13 +216,14 @@ fn dirty_worktrees_are_retained_and_secondaries_are_reported_not_published() {
     );
     let f = fixture(&s, false, false);
     let git = Arc::new(GitEngine::with_env(f.env.clone()));
-    let mut set = ProjectWorktreeSet::plan(
+    let mut set = ProjectWorktreePlan::new(
         Arc::clone(&git),
         &f.pin,
         uuid::Uuid::new_v4(),
         &name(),
         WorkspaceAccess::ReadWrite,
     )
+    .and_then(ProjectWorktreePlan::lease)
     .unwrap();
     let mut sink = Sink::default();
     let root = f.pin.primary_binding().host_root.clone();
@@ -245,13 +248,14 @@ fn dirty_worktrees_are_retained_and_secondaries_are_reported_not_published() {
         .unwrap();
     git.delete_branch_logged(&root, &primary.branch, &mut sink)
         .unwrap();
-    let mut set = ProjectWorktreeSet::plan(
+    let mut set = ProjectWorktreePlan::new(
         Arc::clone(&git),
         &f.pin,
         uuid::Uuid::new_v4(),
         &name(),
         WorkspaceAccess::ReadWrite,
     )
+    .and_then(ProjectWorktreePlan::lease)
     .unwrap();
     let checkouts = prepare_all(&mut set, &git, &root, &mut sink).unwrap();
     std::fs::write(checkouts[1].run_checkout.join("change.txt"), "web\n").unwrap();
@@ -284,13 +288,14 @@ fn plain_directory_bindings_are_refused_before_any_worktree_is_created() {
     let git = Arc::new(GitEngine::with_env(f.env.clone()));
     let mut pin = f.pin.clone();
     pin.bindings[1].is_git = false;
-    let error = ProjectWorktreeSet::plan(
+    let error = ProjectWorktreePlan::new(
         Arc::clone(&git),
         &pin,
         uuid::Uuid::new_v4(),
         &name(),
         WorkspaceAccess::ReadWrite,
     )
+    .and_then(ProjectWorktreePlan::lease)
     .err()
     .unwrap();
     assert!(
@@ -300,13 +305,14 @@ fn plain_directory_bindings_are_refused_before_any_worktree_is_created() {
     let root = f.pin.primary_binding().host_root.clone();
     assert_eq!(git.list_worktrees(&root).unwrap().len(), 1);
     // A read-only run mounts the direct checkouts and isolates nothing.
-    let read_only = ProjectWorktreeSet::plan(
+    let read_only = ProjectWorktreePlan::new(
         git,
         &pin,
         uuid::Uuid::new_v4(),
         &name(),
         WorkspaceAccess::ReadOnly,
     )
+    .and_then(ProjectWorktreePlan::lease)
     .unwrap();
     assert!(!read_only.is_isolated());
     assert!(read_only.primary_lifecycle().is_none());
@@ -322,13 +328,14 @@ fn rollback_never_deletes_a_branch_that_existed_before_the_run() {
     let mut sink = Sink::default();
     let root = f.pin.primary_binding().host_root.clone();
     let plan = || {
-        ProjectWorktreeSet::plan(
+        ProjectWorktreePlan::new(
             Arc::clone(&git),
             &f.pin,
             uuid::Uuid::new_v4(),
             &name(),
             WorkspaceAccess::ReadWrite,
         )
+        .and_then(ProjectWorktreePlan::lease)
         .unwrap()
     };
     let branch = plan().primary_lifecycle().unwrap().branch().to_string();
@@ -382,13 +389,14 @@ fn workflow_worktrees_are_namespaced_by_project() {
     let mut other = f.pin.clone();
     other.dir_name = awman::data::project::ProjectDirName::parse("search").unwrap();
     let plan = |pin: &awman::data::project::ProjectPin| {
-        ProjectWorktreeSet::plan(
+        ProjectWorktreePlan::new(
             Arc::clone(&git),
             pin,
             uuid::Uuid::new_v4(),
             &name().in_project(&pin.dir_name),
             WorkspaceAccess::ReadWrite,
         )
+        .and_then(ProjectWorktreePlan::lease)
         .unwrap()
         .primary_lifecycle()
         .unwrap()
@@ -504,13 +512,14 @@ fn host_ping_exclusions_cover_every_binding_checkout_and_setup() {
     );
     let f = fixture(&s, false, false);
     let git = Arc::new(GitEngine::with_env(f.env.clone()));
-    let mut set = ProjectWorktreeSet::plan(
+    let mut set = ProjectWorktreePlan::new(
         Arc::clone(&git),
         &f.pin,
         uuid::Uuid::new_v4(),
         &name(),
         WorkspaceAccess::ReadWrite,
     )
+    .and_then(ProjectWorktreePlan::lease)
     .unwrap();
     let mut sink = Sink::default();
     let root = f.pin.primary_binding().host_root.clone();
@@ -589,13 +598,14 @@ fn an_unverifiable_new_secondary_is_kept_with_concurrent_changes() {
         awman::data::config::env::EnvSnapshot::from_full_env(vars)
             .with_invocation(s.work(), vec!["awman".into()]),
     ));
-    let mut set = ProjectWorktreeSet::plan(
+    let mut set = ProjectWorktreePlan::new(
         Arc::clone(&git),
         &f.pin,
         uuid::Uuid::new_v4(),
         &name(),
         WorkspaceAccess::ReadWrite,
     )
+    .and_then(ProjectWorktreePlan::lease)
     .unwrap();
     let mut sink = Sink::default();
     let root = f.pin.primary_binding().host_root.clone();
@@ -723,13 +733,14 @@ async fn every_dirty_binding_is_reviewed_before_allocation_with_independent_deci
         ]
         .into(),
     };
-    let mut set = ProjectWorktreeSet::plan(
+    let mut set = ProjectWorktreePlan::new(
         git.clone(),
         &f.pin,
         uuid::Uuid::new_v4(),
         &name(),
         WorkspaceAccess::ReadWrite,
     )
+    .and_then(ProjectWorktreePlan::lease)
     .unwrap();
     let checkouts = set
         .prepare(&mut review, ExistingWorktreeChoice::Ask)
@@ -780,13 +791,14 @@ async fn aborting_a_secondary_status_review_creates_no_worktrees() {
         ]
         .into(),
     };
-    let mut set = ProjectWorktreeSet::plan(
+    let mut set = ProjectWorktreePlan::new(
         git.clone(),
         &f.pin,
         uuid::Uuid::new_v4(),
         &name(),
         WorkspaceAccess::ReadWrite,
     )
+    .and_then(ProjectWorktreePlan::lease)
     .unwrap();
     assert!(matches!(
         set.prepare(&mut review, ExistingWorktreeChoice::Ask).await,

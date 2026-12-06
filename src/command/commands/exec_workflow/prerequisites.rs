@@ -37,15 +37,14 @@ pub(super) struct ReviewedPrerequisites {
 impl ExecWorkflowCommand {
     /// Read-only work-item stage of the existing prerequisite review. Complete
     /// this before template expansion, worktree planning or image preparation.
+    /// An ambiguous item's choice is summarized by `plan`, the run's
+    /// complete scope.
     pub(super) fn review_work_item(
         &self,
-        plan: Option<&WorkflowPreflightPlan>,
+        plan: &WorkflowPreflightPlan,
         discovery: crate::command::work_item::WorkItemDiscovery,
         frontend: &mut dyn ExecWorkflowCommandFrontend,
     ) -> Result<(Option<FrozenWorkItem>, Option<ReviewedPrerequisites>), CommandError> {
-        use crate::command::work_item::{review_discovered_work_item, WorkItemResolver};
-        let resolver =
-            WorkItemResolver::new(self.session.clone(), Arc::clone(&self.engines.git_engine));
         use crate::data::workflow_prerequisites::{
             PrerequisiteCheck, PrerequisiteStatus, WorkflowPrerequisite,
         };
@@ -56,14 +55,6 @@ impl ExecWorkflowCommand {
             ..
         } = &discovery
         {
-            // The run's complete scope is the choice's summary; callers collect
-            // it before reviewing an ambiguous item.
-            let plan = plan.ok_or_else(|| {
-                CommandError::Other(
-                    "an ambiguous work item needs the workflow's scope before it can be chosen"
-                        .into(),
-                )
-            })?;
             let flow = self.prerequisite_flow(plan.needs.origin);
             let can_ask = !self.flags.prerequisites.check_only
                 && !self.flags.non_interactive
@@ -94,13 +85,7 @@ impl ExecWorkflowCommand {
                 report,
             });
         }
-        let frozen = review_discovered_work_item(
-            discovery,
-            &resolver.project_name(),
-            self.flags.prerequisites.check_only || self.flags.non_interactive,
-            self.session.project().is_some(),
-            frontend,
-        )?;
+        let frozen = self.freeze_work_item(discovery, frontend)?;
         if let Some(reviewed) = &mut reviewed {
             let check = &mut reviewed.report.checks[0];
             check.status = PrerequisiteStatus::Satisfied;
@@ -110,6 +95,28 @@ impl ExecWorkflowCommand {
                 .unwrap_or_default();
         }
         Ok((frozen, reviewed))
+    }
+
+    /// Choose and freeze the discovered work item, without a prerequisite
+    /// summary: for a dynamic run that may resume, whose scope is not known
+    /// until the resume question is answered. An ambiguous item goes
+    /// through [`Self::review_work_item`] instead.
+    pub(super) fn freeze_work_item(
+        &self,
+        discovery: crate::command::work_item::WorkItemDiscovery,
+        frontend: &mut dyn ExecWorkflowCommandFrontend,
+    ) -> Result<Option<FrozenWorkItem>, CommandError> {
+        let resolver = crate::command::work_item::WorkItemResolver::new(
+            self.session.clone(),
+            Arc::clone(&self.engines.git_engine),
+        );
+        crate::command::work_item::review_discovered_work_item(
+            discovery,
+            &resolver.project_name(),
+            self.flags.prerequisites.check_only || self.flags.non_interactive,
+            self.session.project().is_some(),
+            frontend,
+        )
     }
 
     /// The flow for this command, rooted at the session's git root.

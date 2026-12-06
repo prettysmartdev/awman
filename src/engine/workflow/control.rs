@@ -46,7 +46,7 @@ impl WorkflowEngine {
             }
             loop {
                 tokio::select! {
-                    _ = self.cancel.cancelled() => return Ok(IterationOutcome::Ended(self.cancel_run()?)),
+                    _ = self.cancel.cancelled() => return Ok(IterationOutcome::Ended(self.cancel_run().await?)),
                     Some(request) = Self::recv_engine(&mut self.engine_rx) => {
                         if let EngineRequest::OpenControlBoard { .. } = request {
                             break;
@@ -163,7 +163,7 @@ impl WorkflowEngine {
     ) -> Result<IterationOutcome, EngineError> {
         // No recovery of any kind once a cancel has been requested.
         if self.cancel_requested() {
-            return Ok(IterationOutcome::Ended(self.cancel_run()?));
+            return Ok(IterationOutcome::Ended(self.cancel_run().await?));
         }
         if self.frontend.supports_interactive_recovery() {
             self.handle_step_failure_interactive(step_name, exit_code)
@@ -291,7 +291,7 @@ impl WorkflowEngine {
         let countdown = self.run_failure_retry_countdown(step_name).await?;
         // The countdown breaks early on a cancel: never start the retry.
         if self.cancel_requested() {
-            return Ok(IterationOutcome::Ended(self.cancel_run()?));
+            return Ok(IterationOutcome::Ended(self.cancel_run().await?));
         }
         match countdown {
             YoloTickOutcome::Cancel => {

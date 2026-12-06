@@ -96,13 +96,16 @@ impl WorkflowEngine {
                     .map(|slot| slot.step_name.clone())
                     .or_else(|| group_names.last().cloned())
                     .unwrap_or_default();
-                match self.handle_parallel_engine_request(
-                    EngineRequest::OpenControlBoard { step_name },
-                    &group_names,
-                    None,
-                    true,
-                    false,
-                )? {
+                match self
+                    .handle_parallel_engine_request(
+                        EngineRequest::OpenControlBoard { step_name },
+                        &group_names,
+                        None,
+                        true,
+                        false,
+                    )
+                    .await?
+                {
                     ParallelRequestOutcome::Continue => {}
                     ParallelRequestOutcome::Ended(wo) => return Ok(GroupOutcome::Ended(wo)),
                     ParallelRequestOutcome::Rewound => return Ok(GroupOutcome::Rewound),
@@ -133,7 +136,7 @@ impl WorkflowEngine {
                     // Cancellation also wins over a runtime wait error, while
                     // every slot still owns the handle needed to stop it.
                     if self.cancel_requested() {
-                        return Ok(GroupOutcome::Ended(self.cancel_parallel_group()?));
+                        return Ok(GroupOutcome::Ended(self.cancel_parallel_group().await?));
                     }
                     let exit = self.resolve_step_exit(result)?;
                     // Persist the buffered output on a genuine failure before the
@@ -144,7 +147,7 @@ impl WorkflowEngine {
                     // suppress teardown). The slot is still active, so the
                     // group cancel stops and removes it with the others.
                     if exit.exit_code != 0 && self.cancel_requested() {
-                        return Ok(GroupOutcome::Ended(self.cancel_parallel_group()?));
+                        return Ok(GroupOutcome::Ended(self.cancel_parallel_group().await?));
                     }
                     // WI 0141: the agent's reported problem outranks the exit
                     // code (an awman kill after the countdown, or a self-exit
@@ -156,7 +159,7 @@ impl WorkflowEngine {
                     let auth_recovered = exit.error_message.is_none()
                         && problem.is_none()
                         && exit.exit_code != 0
-                        && self.recover_auth_failure(&name)?;
+                        && self.recover_auth_failure(&name).await?;
                     self.remove_active_step(&name);
                     review_ready.remove(&name);
                     self.last_exit_info = exit.info;
@@ -194,7 +197,7 @@ impl WorkflowEngine {
 
                     // Never launch a queued step once a cancel arrived.
                     if self.cancel_requested() {
-                        return Ok(GroupOutcome::Ended(self.cancel_parallel_group()?));
+                        return Ok(GroupOutcome::Ended(self.cancel_parallel_group().await?));
                     }
 
                     if auth_recovered {
@@ -234,7 +237,7 @@ impl WorkflowEngine {
                                 Some(&name),
                                 false,
                                 false,
-                            )? {
+                            ).await? {
                                 ParallelRequestOutcome::Continue => {}
                                 ParallelRequestOutcome::Ended(wo) => {
                                     return Ok(GroupOutcome::Ended(wo));
@@ -267,7 +270,7 @@ impl WorkflowEngine {
                 // After `waits` (the loop is biased): a container that already
                 // exited is recorded first.
                 _ = cancel.cancelled() => {
-                    return Ok(GroupOutcome::Ended(self.cancel_parallel_group()?));
+                    return Ok(GroupOutcome::Ended(self.cancel_parallel_group().await?));
                 }
                 Some((name, attempt, event)) = stuck_rx.recv() => {
                     // A status from an attempt that is no longer the step's
@@ -307,7 +310,7 @@ impl WorkflowEngine {
                             final_review_group && failed.is_empty() && queue.is_empty()
                                 && self.all_active_final_steps_ready(&review_ready),
                             true,
-                        )? {
+                        ).await? {
                             ParallelRequestOutcome::Continue => {}
                             ParallelRequestOutcome::Ended(wo) => return Ok(GroupOutcome::Ended(wo)),
                             ParallelRequestOutcome::Rewound => return Ok(GroupOutcome::Rewound),
@@ -343,7 +346,7 @@ impl WorkflowEngine {
                         retryable.as_deref(),
                         final_review_ready,
                         false,
-                    )? {
+                    ).await? {
                         ParallelRequestOutcome::Continue => {}
                         ParallelRequestOutcome::Ended(wo) => return Ok(GroupOutcome::Ended(wo)),
                         ParallelRequestOutcome::Rewound => return Ok(GroupOutcome::Rewound),
@@ -420,7 +423,7 @@ impl WorkflowEngine {
                     .iter()
                     .map(|slot| slot.step_name.clone())
                     .collect();
-                self.stop_active_agents();
+                self.stop_active_agents().await;
                 for name in live {
                     self.state.set_status(&name, StepState::Pending);
                     let sibling = self.find_step(&name)?;
@@ -536,7 +539,10 @@ impl WorkflowEngine {
     /// The guard is recorded before the recovery attempt: even if the host
     /// refresh cannot advance, a matching failed step may be relaunched at most
     /// once during this workflow invocation.
-    pub(super) fn recover_auth_failure(&mut self, step_name: &str) -> Result<bool, EngineError> {
+    pub(super) async fn recover_auth_failure(
+        &mut self,
+        step_name: &str,
+    ) -> Result<bool, EngineError> {
         if self.auth_retries_used.contains(step_name) {
             return Ok(false);
         }
@@ -558,7 +564,8 @@ impl WorkflowEngine {
         };
         if !self
             .agent_factory
-            .recover_auth_failure(&agent, &output_tail)?
+            .recover_auth_failure(&agent, &output_tail)
+            .await?
         {
             return Ok(false);
         }
@@ -901,19 +908,19 @@ impl WorkflowEngine {
     /// every live container, close the group, and end the run as
     /// [`WorkflowOutcome::Cancelled`]. Unlike [`Self::abort_parallel_group`] it
     /// does not set `abort_on_failure_triggered`, so cancelled teardown runs.
-    pub(super) fn cancel_parallel_group(&mut self) -> Result<WorkflowOutcome, EngineError> {
+    pub(super) async fn cancel_parallel_group(&mut self) -> Result<WorkflowOutcome, EngineError> {
         let live: Vec<String> = self
             .active_steps
             .iter()
             .map(|s| s.step_name.clone())
             .collect();
-        self.stop_active_agents();
+        self.stop_active_agents().await;
         for name in &live {
             self.frontend
                 .report_parallel_step_exited(name, KILLED_EXIT_CODE);
         }
         self.frontend.report_parallel_group_finished();
-        self.cancel_run()
+        self.cancel_run().await
     }
 
     /// Kill every live container in the current parallel group and cancel all
@@ -1038,15 +1045,18 @@ impl WorkflowEngine {
         })
     }
 
-    fn complete_parallel_group(&mut self, group: &[String]) -> Result<(), EngineError> {
+    async fn complete_parallel_group(&mut self, group: &[String]) -> Result<(), EngineError> {
         // The next stage must not launch until the last container is stopped.
         // A cancel handle may only signal its wait task, so also use the
-        // factory's synchronous stop operation before recording success.
-        if let Some(slot) = self.active_steps.first() {
+        // factory's stop operation before recording success.
+        let first = self.active_steps.first().map(|slot| {
             if let Some(handle) = &slot.cancel_handle {
                 let _ = handle.cancel();
             }
-            self.agent_factory.stop_agent(&slot.handle)?;
+            slot.handle.clone()
+        });
+        if let Some(handle) = first {
+            self.agent_factory.stop_agent(&handle).await?;
         }
         let active = self.kill_active_parallel_steps();
         for name in active {
@@ -1121,7 +1131,7 @@ impl WorkflowEngine {
     /// A mid-group board chose restart, back or next — each acts on the whole
     /// group. Ask the relevant follow-up questions, except when Next simply
     /// completes the sole remaining member.
-    fn resolve_parallel_group_action(
+    async fn resolve_parallel_group_action(
         &mut self,
         action: NextAction,
         group: &[String],
@@ -1177,7 +1187,7 @@ impl WorkflowEngine {
             NextAction::LaunchNext => {
                 if self.can_complete_parallel_group(group) {
                     self.msg_info("Completing the parallel group and moving on");
-                    self.complete_parallel_group(group)?;
+                    self.complete_parallel_group(group).await?;
                     return Ok(ParallelRequestOutcome::Rewound);
                 }
                 let exit = GroupExit::Next(self.direct_dependents_of(group));
@@ -1198,7 +1208,7 @@ impl WorkflowEngine {
     /// that already failed in it; a board opened now offers to relaunch it
     /// (`NextAction::RetryFailedStep`) instead of leaving it until the whole
     /// group drains.
-    pub(super) fn handle_parallel_engine_request(
+    pub(super) async fn handle_parallel_engine_request(
         &mut self,
         req: EngineRequest,
         group: &[String],
@@ -1237,7 +1247,7 @@ impl WorkflowEngine {
                     NextAction::FinishWorkflow if final_review => {
                         self.log_wcb_action(&action);
                         Ok(ParallelRequestOutcome::Ended(
-                            self.finish_final_parallel_group(group)?,
+                            self.finish_final_parallel_group(group).await?,
                         ))
                     }
                     NextAction::Pause => {
@@ -1260,7 +1270,7 @@ impl WorkflowEngine {
                     | NextAction::LaunchNext
                         if available.acts_on_parallel_group =>
                     {
-                        self.resolve_parallel_group_action(action, group)
+                        self.resolve_parallel_group_action(action, group).await
                     }
                     // Finish / continue are scoped away while the group runs;
                     // treat anything else as a dismiss — the group keeps
@@ -1273,13 +1283,13 @@ impl WorkflowEngine {
 
     /// The review decision closes every surviving final-stage container
     /// before the caller can enter teardown.
-    fn finish_final_parallel_group(
+    async fn finish_final_parallel_group(
         &mut self,
         group: &[String],
     ) -> Result<WorkflowOutcome, EngineError> {
         let live: Vec<ActiveParallelStep> = self.active_steps.drain(..).collect();
         let mut stop_error = None;
-        for slot in &live {
+        for slot in live {
             if let Some(handle) = &slot.cancel_handle {
                 let _ = handle.cancel();
             }
@@ -1287,7 +1297,7 @@ impl WorkflowEngine {
                 self.frontend
                     .parallel_step_yolo_countdown_finished(&slot.step_name);
             }
-            if let Err(error) = self.agent_factory.stop_agent(&slot.handle) {
+            if let Err(error) = self.agent_factory.stop_agent(&slot.handle).await {
                 tracing::error!(step = %self.redaction.redact(&slot.step_name), error = %self.redaction.redact(&error.to_string()),
                     "final workflow agent could not be stopped");
                 stop_error.get_or_insert(error);

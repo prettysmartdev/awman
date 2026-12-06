@@ -20,29 +20,6 @@ use crate::engine::error::EngineError;
 #[path = "workflow_preflight_contracts.rs"]
 mod image_contracts;
 
-/// Review and approve, once per distinct agent, every custom definition the
-/// workflow's steps will launch — before any of them is resolved, so a
-/// workflow never fails halfway on an unapproved definition.
-///
-/// Agents resolve with the ACP preflight's precedence: step → workflow →
-/// effective default (`--agent`, then config). A step that resolves to no
-/// agent is left for the preflight below to report.
-pub(crate) fn ensure_workflow_agents_approved(
-    workflow: &Workflow,
-    session: &Session,
-    flags: &ExecWorkflowCommandFlags,
-    frontend: &mut dyn crate::command::commands::agent_trust::AgentTrustFrontend,
-) -> Result<(), CommandError> {
-    let agents =
-        crate::command::commands::workflow_prerequisites::WorkflowPreflightPlan::for_workflow(
-            workflow, session, flags,
-        )?
-        .image_agents()?;
-    crate::command::commands::agent_trust::ensure_workflow_agents_trusted(
-        session, &agents, frontend,
-    )
-}
-
 /// Validate the `--dynamic` / `--leader` flag relationships before any IO.
 /// Runs for every `exec workflow` invocation (dynamic or not). The non-dynamic
 /// missing-`workflow`-path error is handled separately in the dispatcher so the
@@ -183,16 +160,15 @@ pub(crate) fn workflow_setup_root(session: &Session) -> std::path::PathBuf {
 
 /// Load and admit a leader's `workflow.toml`. Every error is returned to the
 /// leader's repair loop, so the leader can correct what it got wrong:
-/// repository selectors, unknown agents, and everything [`WorkflowAdmission`]
-/// refuses (runtime, access, transport, settings profiles, agent modes).
-/// Missing project Dockerfiles are setup failures, checked outside the
-/// repair loop: a leader cannot fix them.
+/// everything [`WorkflowAdmission::check`] refuses (repository selectors and
+/// context scopes, unknown agents, runtime, access, transport, settings
+/// profiles, agent modes, a named project's plan). Missing project
+/// Dockerfiles are setup failures, checked outside the repair loop
+/// ([`validate_workflow_agent_dockerfiles`]): a leader cannot fix them.
 ///
-/// [`WorkflowAdmission`]: crate::command::commands::workflow_admission::WorkflowAdmission
+/// [`WorkflowAdmission::check`]: crate::command::commands::workflow_admission::WorkflowAdmission::check
 pub(crate) fn validate_generated_workflow(
     generated_path: &std::path::Path,
-    session: &Session,
-    paths: &crate::data::RepoDockerfilePaths,
     admission: &crate::command::commands::workflow_admission::WorkflowAdmission<'_>,
     sink: &mut dyn UserMessageSink,
 ) -> Result<Workflow, String> {
@@ -202,32 +178,11 @@ pub(crate) fn validate_generated_workflow(
             generated_path.display()
         ));
     }
-    match Workflow::load(generated_path) {
-        Err(e) => Err(e.to_string()),
-        Ok(wf) => {
-            // Named projects: a generated step may only select a bound
-            // repository (and never one in a Default session); the leader
-            // gets this error back to repair.
-            let slugs = session.project().map(|pin| {
-                (
-                    pin.bindings
-                        .iter()
-                        .map(|b| b.slug.to_string())
-                        .collect::<Vec<_>>(),
-                    pin.primary_binding().slug.to_string(),
-                )
-            });
-            wf.validate_repo_selectors(
-                slugs.as_ref().map(|(s, _)| s.as_slice()),
-                slugs.as_ref().map(|(_, p)| p.as_str()),
-            )
-            .map_err(|e| e.to_string())?;
-            let agents = resolve_workflow_agents(&wf, admission.default_agent().as_deref(), paths)?;
-            validate_workflow_agent_definitions(&agents, session)?;
-            admission.check(&wf, sink).map_err(|e| e.to_string())?;
-            Ok(wf)
-        }
-    }
+    let workflow = Workflow::load(generated_path).map_err(|e| e.to_string())?;
+    admission
+        .check(&workflow, sink)
+        .map_err(|e| e.to_string())?;
+    Ok(workflow)
 }
 
 /// Format the discovered agents into the newline-separated listing substituted
@@ -418,46 +373,37 @@ pub(crate) fn agents_section_for_leader(
     Ok((format_agents_with_models(&effective), agents, warnings))
 }
 
-/// Resolve the unique set of agent names a workflow's steps launch, by
-/// [`Workflow::agent_for`] with the invocation's configured `default_agent`
-/// ([`WorkflowAdmission::default_agent`]), and validate that each has a
-/// project Dockerfile. On success
-/// returns the set of resolved agents; on failure returns a human-readable
-/// setup error with the init remedy. Call outside the leader repair loop:
-/// the leader is not allowed to create project Dockerfiles (WI 0148).
-///
-/// [`WorkflowAdmission::default_agent`]: crate::command::commands::workflow_admission::WorkflowAdmission::default_agent
-pub(crate) fn resolve_and_validate_workflow_agents(
-    workflow: &Workflow,
-    session: &Session,
-    default_agent: Option<&str>,
-    paths: &crate::data::RepoDockerfilePaths,
-) -> Result<Vec<String>, String> {
-    let resolved = validate_workflow_agent_dockerfiles(workflow, default_agent, paths)?;
-    validate_workflow_agent_definitions(&resolved, session)?;
-    Ok(resolved)
-}
-
-/// Read-only project-file check, independent of custom-agent trust prompts.
+/// Every agent `workflow` launches ([`Workflow::launched_agents`]) has a
+/// project Dockerfile. Returns the distinct agents. Call outside the leader
+/// repair loop: the leader is not allowed to create project Dockerfiles
+/// (WI 0148), so a missing one is a setup error with the init remedy.
 pub(crate) fn validate_workflow_agent_dockerfiles(
     workflow: &Workflow,
     default_agent: Option<&str>,
     paths: &crate::data::RepoDockerfilePaths,
 ) -> Result<Vec<String>, String> {
-    let resolved = resolve_workflow_agents(workflow, default_agent, paths)?;
+    let mut resolved: Vec<String> = Vec::new();
+    for (_, agent) in workflow
+        .launched_agents(default_agent, paths)
+        .map_err(|e| e.to_string())?
+    {
+        if !resolved.iter().any(|r| r == agent) {
+            resolved.push(agent.to_string());
+        }
+    }
     validate_agent_dockerfiles(&resolved, paths, "workflow.toml")?;
     Ok(resolved)
 }
 
-/// Check only the agents known before generation. A global model map spans
-/// repositories and keeps its skip-with-warning policy (WI 0150); a repo map
-/// explicitly selects agents for this project and must be fully prepared.
+/// Check only the agents known before generation: the `leader`, and a repo
+/// model map's agents. A global model map spans repositories and keeps its
+/// skip-with-warning policy (WI 0150); a repo map explicitly selects agents
+/// for this project and must be fully prepared.
 pub(crate) fn validate_dynamic_agent_dockerfiles(
     session: &Session,
-    flags: &ExecWorkflowCommandFlags,
     dynamic: &ResolvedDynamicWorkflows,
+    leader: &crate::data::session::AgentName,
 ) -> Result<(), CommandError> {
-    let (leader, _) = resolve_leader_model(flags, session, dynamic)?;
     let mut agents = vec![leader.as_str().to_string()];
     if let Some(map) = &dynamic.agents_to_models {
         if map.source != DynamicWorkflowsSource::Global {
@@ -478,11 +424,7 @@ pub(crate) fn validate_dynamic_agent_dockerfiles(
 fn missing_agent_init_actions(missing: &[String]) -> String {
     missing
         .iter()
-        .map(|agent| {
-            format!(
-                "  POST /v1/worker/commands {{\"subcommand\":\"init\",\"args\":[\"--agent\",\"{agent}\"]}} / awman init --agent {agent}"
-            )
-        })
+        .map(|agent| format!("  awman init --agent {agent}"))
         .collect::<Vec<_>>()
         .join("\n")
 }
@@ -514,49 +456,6 @@ fn validate_agent_dockerfiles(
     message.push_str("Run init for each missing agent before retrying:\n");
     message.push_str(&missing_agent_init_actions(&missing));
     Err(message)
-}
-
-fn resolve_workflow_agents(
-    workflow: &Workflow,
-    default_agent: Option<&str>,
-    paths: &crate::data::RepoDockerfilePaths,
-) -> Result<Vec<String>, String> {
-    let mut resolved: Vec<String> = Vec::new();
-    for step in &workflow.steps {
-        match workflow.agent_for(step.agent.as_deref(), default_agent) {
-            Some(a) => {
-                if !resolved.iter().any(|r| r == a) {
-                    resolved.push(a.to_string());
-                }
-            }
-            None => {
-                let available = paths.discover_agent_dockerfiles();
-                let names: Vec<String> = available.into_iter().map(|(n, _)| n).collect();
-                return Err(format!(
-                    "step '{}' resolves to no agent: it sets no agent, the workflow sets no \
-                     default agent, and none is configured. Add a workflow-level \
-                     `agent` field. Available agents: {}",
-                    step.name,
-                    if names.is_empty() {
-                        "(none)".to_string()
-                    } else {
-                        names.join(", ")
-                    },
-                ));
-            }
-        }
-    }
-
-    Ok(resolved)
-}
-
-fn validate_workflow_agent_definitions(agents: &[String], session: &Session) -> Result<(), String> {
-    for name in agents {
-        let agent = crate::data::session::AgentName::new(name).map_err(|e| e.to_string())?;
-        crate::engine::agent::AgentRegistry::resolve_for_session(session, &agent)
-            .map_err(|e| e.to_string())?;
-    }
-    Ok(())
 }
 
 /// Where an image build's raw output stream goes when it is not wanted in the
