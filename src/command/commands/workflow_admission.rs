@@ -350,6 +350,19 @@ pub(crate) fn name_refusal(error: CommandError, label: &str) -> CommandError {
             route,
             reason: format!("{label}: {reason}"),
         }),
+        CommandError::Engine(EngineError::AgentModeConflict {
+            agent,
+            selector,
+            origin,
+            reason,
+        }) => CommandError::Engine(EngineError::AgentModeConflict {
+            agent,
+            selector,
+            origin,
+            reason: format!("{label}: {reason}"),
+        }),
+        // Every other refusal either names the agent itself
+        // (`PlanModeUnsupported`) or is not about one agent.
         other => other,
     }
 }

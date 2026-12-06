@@ -293,6 +293,13 @@ struct DynamicPreflight {
 
 /// What every leader attempt of one dynamic run launches with. Only the
 /// prompt and the role label (`leader`, `repair N`) change between attempts.
+/// A run's leader launch, prepared once ([`ExecWorkflowCommand::prepare_leader`]).
+pub(crate) struct PreparedLeader {
+    /// Run options without the attempt's prompt.
+    options: AgentRunOptions,
+    policy: crate::data::agent_policy::ResolvedAgentPolicy,
+}
+
 pub(crate) struct LeaderLaunch<'a> {
     /// The run's admission; the leader's policy is resolved against it.
     admission: &'a crate::command::commands::workflow_admission::WorkflowAdmission<'a>,
@@ -931,6 +938,7 @@ impl ExecWorkflowCommand {
         };
         // The generated workflow is admitted inside the repair loop, so the
         // leader gets every refusal back to correct.
+        let prepared_leader = self.prepare_leader(&leader, &shared)?;
         let mut repair = WorkflowRepairLoop::new(generated_path.clone(), leader_prompt.clone());
         let validated_workflow = loop {
             if self.cancel.is_cancelled() {
@@ -944,6 +952,7 @@ impl ExecWorkflowCommand {
             let drive = self
                 .drive_leader_agent(
                     &leader,
+                    &prepared_leader,
                     shared.clone(),
                     &current_prompt,
                     &label,
@@ -1357,18 +1366,14 @@ impl ExecWorkflowCommand {
         }
     }
 
-    /// Launch a single leader/repair agent container and drive it through the
-    /// same stuck → yolo countdown → auto-advance pipeline a workflow step
-    /// uses. The container is killed when the countdown advances (WI-0092 §8).
-    pub(crate) async fn drive_leader_agent(
+    /// What every leader attempt of one run launches with, decided once:
+    /// mounts, overlays, the outputs directory and the policy step (whose
+    /// notices are shown once). Each attempt adds only its prompt.
+    fn prepare_leader(
         &self,
         leader: &LeaderLaunch<'_>,
-        shared: SharedWorkflowFrontend,
-        prompt: &str,
-        label: &str,
-        engine_rx: &mut tokio::sync::mpsc::UnboundedReceiver<EngineRequest>,
-    ) -> Result<LeaderDriveOutcome, CommandError> {
-        use crate::engine::agent_runtime::execution::{StuckEvent, KILLED_EXIT_CODE};
+        shared: &SharedWorkflowFrontend,
+    ) -> Result<PreparedLeader, CommandError> {
         let LeaderLaunch {
             admission,
             session,
@@ -1378,10 +1383,8 @@ impl ExecWorkflowCommand {
             work_item_overlay,
             project_plan,
             worktree_git_mount,
-            launched,
             ..
         } = *leader;
-
         // The leader shares the command's outputs directory with the steps it
         // designs (WI 0137 §3); it is created here, never cleared.
         let mut command_mounts = Vec::new();
@@ -1451,7 +1454,6 @@ impl ExecWorkflowCommand {
             env_passthrough: (!collected.env_passthrough.is_empty())
                 .then_some(collected.env_passthrough),
             yolo_authorized: self.flags.yolo_authorized,
-            initial_prompt: Some(prompt.to_string()),
             model: model.map(|m| m.to_string()),
             allow_docker: self.flags.allow_docker,
             non_interactive: self.flags.non_interactive,
@@ -1482,6 +1484,36 @@ impl ExecWorkflowCommand {
             ..Default::default()
         };
         outcome.apply_modes(&mut run_opts);
+        Ok(PreparedLeader {
+            options: run_opts,
+            policy: outcome.policy,
+        })
+    }
+
+    /// Launch a single leader/repair agent container and drive it through the
+    /// same stuck → yolo countdown → auto-advance pipeline a workflow step
+    /// uses. The container is killed when the countdown advances (WI-0092 §8).
+    pub(crate) async fn drive_leader_agent(
+        &self,
+        leader: &LeaderLaunch<'_>,
+        prepared: &PreparedLeader,
+        shared: SharedWorkflowFrontend,
+        prompt: &str,
+        label: &str,
+        engine_rx: &mut tokio::sync::mpsc::UnboundedReceiver<EngineRequest>,
+    ) -> Result<LeaderDriveOutcome, CommandError> {
+        use crate::engine::agent_runtime::execution::{StuckEvent, KILLED_EXIT_CODE};
+        let LeaderLaunch {
+            session,
+            agent,
+            model,
+            project_plan,
+            launched,
+            ..
+        } = *leader;
+
+        let mut run_opts = prepared.options.clone();
+        run_opts.initial_prompt = Some(prompt.to_string());
         // The credentials step every launch shares (refreshed near expiry).
         let credentials = crate::command::launch::credentials::launch_credentials_async(
             &self.engines,
@@ -1509,7 +1541,7 @@ impl ExecWorkflowCommand {
                 session,
                 launch_engine: &self.engines.agent_engine,
                 credentials: &credentials,
-                policy: &outcome.policy,
+                policy: &prepared.policy,
                 step: None,
                 facts: leader_launch_facts(
                     agent,
