@@ -25,7 +25,24 @@ pub(crate) fn access_for(
     }
 }
 
+/// The project use lease (and, for a writable launch with a setup mount, the
+/// writable setup lease) a session's launch holds while its containers run.
 pub(crate) fn leases(
+    session: &Session,
+    plan: Option<&ResolvedProjectWorkspace>,
+    runtime: &dyn crate::engine::agent_runtime::AgentRuntimeEngine,
+) -> Result<Vec<ProjectUseLease>, CommandError> {
+    leases_for(
+        crate::data::project::ProjectUseOwner::Session(session.id()),
+        session,
+        plan,
+        runtime,
+    )
+}
+
+/// [`leases`] held by `owner`.
+pub(crate) fn leases_for(
+    owner: crate::data::project::ProjectUseOwner,
     session: &Session,
     plan: Option<&ResolvedProjectWorkspace>,
     runtime: &dyn crate::engine::agent_runtime::AgentRuntimeEngine,
@@ -38,11 +55,7 @@ pub(crate) fn leases(
     // absence proof only from the same endpoint; without one the marker
     // never clears automatically (fail closed).
     let endpoint = launch_endpoint(runtime);
-    let mut leases = vec![store.acquire_launch_use(
-        plan.project_id(),
-        crate::data::project::ProjectUseOwner::Session(session.id()),
-        endpoint.clone(),
-    )?];
+    let mut leases = vec![store.acquire_launch_use(plan.project_id(), owner, endpoint.clone())?];
     if plan.setup_mount().is_some() && !plan.access().is_read_only() {
         leases.push(store.acquire_writable_setup_on(plan.project_id(), endpoint)?);
     }
@@ -63,13 +76,22 @@ pub(crate) fn launch_endpoint(
     }
 }
 
+/// An ACP session's working directory and additional directories.
+pub(crate) struct AcpPaths {
+    pub cwd: PathBuf,
+    pub dirs: Vec<String>,
+}
+
 /// Use the same view as the engine, including the containing repo for a subdir cwd.
 pub(crate) fn acp_paths(
     plan: Option<&Arc<ResolvedProjectWorkspace>>,
     agent: &AgentName,
-) -> Result<(PathBuf, Vec<String>), CommandError> {
+) -> Result<AcpPaths, CommandError> {
     match plan {
-        None => Ok((WORKSPACE_GUEST_PATH.into(), Vec::new())),
+        None => Ok(AcpPaths {
+            cwd: WORKSPACE_GUEST_PATH.into(),
+            dirs: Vec::new(),
+        }),
         Some(plan) => {
             let view = ProjectLaunchView::new(
                 plan.clone(),
@@ -78,13 +100,14 @@ pub(crate) fn acp_paths(
                 plan.access(),
             )
             .map_err(|e| CommandError::Other(e.to_string()))?;
-            Ok((
-                view.cwd().into(),
-                view.additional_dirs()
+            Ok(AcpPaths {
+                cwd: view.cwd().into(),
+                dirs: view
+                    .additional_dirs()
                     .into_iter()
                     .map(|(path, _)| path.to_string_lossy().into_owned())
                     .collect(),
-            ))
+            })
         }
     }
 }

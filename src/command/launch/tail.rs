@@ -71,6 +71,25 @@ impl LaunchTail {
         self.profile.as_ref().map(ProfileSession::run_state)
     }
 
+    /// A headless profile run observes the agent's native session output on
+    /// its way to the frontend; any other run's output passes unchanged.
+    pub fn observe_native_output(
+        &mut self,
+        io: Box<dyn crate::engine::agent_runtime::AgentFrontend>,
+        run: &crate::engine::agent::AgentRunOptions,
+        definition: &crate::engine::agent::registry::ResolvedAgent,
+    ) -> Box<dyn crate::engine::agent_runtime::AgentFrontend> {
+        if !(self.has_profile() && run.non_interactive) {
+            return io;
+        }
+        self.observe_native = true;
+        crate::engine::agent_output::native_observation::with_native_observation(
+            io,
+            definition.output_format,
+            self.native_stream.clone(),
+        )
+    }
+
     /// Marks the prelaunch worktrees as owned by a started container.
     pub fn launch_marker(&self) -> LaunchMarker {
         self.prelaunch

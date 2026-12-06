@@ -121,11 +121,8 @@ pub(crate) async fn run(
     let mut collected = session
         .effective_config()
         .collected_overlays(cli_overlays, None, None)?;
-    let overlay_guest_paths: Vec<PathBuf> = collected
-        .directories
-        .iter()
-        .map(|d| PathBuf::from(&d.container))
-        .collect();
+    let overlay_guest_paths =
+        crate::command::commands::launch_policy::overlay_guest_paths(&collected);
 
     // 3. Agent, project admission and credentials, once, before staging
     //    (design §4.7; WI 0118: a named project is admitted here).
@@ -136,17 +133,20 @@ pub(crate) async fn run(
             }
             prepared
         }
-        None => prepare_authoring(
-            engines,
-            session,
-            AuthoringRequest {
-                label,
-                agent: &common.agent,
-                other_guest_paths: overlay_guest_paths,
-                modes: common.authoring_modes(),
-            },
-            frontend,
-        )?,
+        None => {
+            prepare_authoring(
+                engines,
+                session,
+                AuthoringRequest {
+                    label,
+                    agent: &common.agent,
+                    other_guest_paths: overlay_guest_paths,
+                    modes: common.authoring_modes(),
+                },
+                frontend,
+            )
+            .await?
+        }
     };
     if let (Some(project), true) = (&prepared.project, target.edits_in_place()) {
         project
@@ -231,6 +231,7 @@ pub(crate) async fn run(
 
     let mut run_opts = run_options(common);
     prepared.apply(&mut run_opts);
+    let agent_policy = prepared.policy();
     let PreparedAuthoring {
         credentials,
         project: _admission,
@@ -240,12 +241,7 @@ pub(crate) async fn run(
     run_opts.initial_prompt = Some(prompt);
     run_opts.context_overlays = context_overlays;
     run_opts.system_prompt = system_prompt;
-    run_opts.directory_overlays = collected.directories;
-    run_opts.ssh_directories = collected.ssh_directories;
-    run_opts.include_all_skills = collected.include_all_skills;
-    run_opts.named_skills = collected.named_skills;
-    run_opts.env_passthrough =
-        (!collected.env_passthrough.is_empty()).then_some(collected.env_passthrough);
+    crate::command::commands::launch_policy::apply_collected_overlays(collected, &mut run_opts);
 
     let execution = run_agent_session(
         engines,
@@ -254,7 +250,8 @@ pub(crate) async fn run(
             label,
             agent: &agent,
             run_opts,
-            credentials: Some(credentials),
+            credentials,
+            policy: agent_policy,
         },
         command.cancel(),
         &mut *frontend,

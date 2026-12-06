@@ -41,6 +41,33 @@ use crate::engine::error::EngineError;
 use crate::engine::git::GitEngine;
 use crate::engine::overlay::ContextOverlay;
 
+/// The container destinations of a launch's directory overlays, which the
+/// project mount layout must leave free.
+pub fn overlay_guest_paths(
+    collected: &crate::data::config::overlays::CollectedOverlays,
+) -> Vec<std::path::PathBuf> {
+    collected
+        .directories
+        .iter()
+        .map(|d| std::path::PathBuf::from(&d.container))
+        .collect()
+}
+
+/// Move collected directory, SSH, skill and env overlays onto a launch's run
+/// options. Context overlays are resolved separately
+/// ([`LaunchPolicy::resolve_context_overlays`]).
+pub fn apply_collected_overlays(
+    collected: crate::data::config::overlays::CollectedOverlays,
+    run: &mut crate::engine::agent::AgentRunOptions,
+) {
+    run.directory_overlays = collected.directories;
+    run.ssh_directories = collected.ssh_directories;
+    run.include_all_skills = collected.include_all_skills;
+    run.named_skills = collected.named_skills;
+    run.env_passthrough =
+        (!collected.env_passthrough.is_empty()).then_some(collected.env_passthrough);
+}
+
 /// Validate and create one context directory. `false` means it could not be
 /// created and was reported; the launch goes on without that mount and its
 /// prompt section. An unsafe path is always an error.
@@ -374,24 +401,6 @@ impl<'a> LaunchPolicy<'a> {
                 level: MessageLevel::Warning,
                 text: text.to_string(),
             });
-        }
-        // A defaulted mode the agent has no flags for is not applied (an
-        // explicit one was refused at admission). Yolo wins over auto.
-        let yolo = matches!(
-            run.yolo,
-            Some(crate::engine::container::options::YoloMode::Enabled)
-        );
-        let auto = matches!(
-            run.auto,
-            Some(crate::engine::container::options::AutoMode::Enabled)
-        );
-        for (name, requested) in [("yolo", yolo), ("auto", auto && !yolo)] {
-            if requested && def.mode_gap(name).is_some() {
-                notes.push(UserMessage {
-                    level: MessageLevel::Warning,
-                    text: default_mode_not_applied(name, agent.as_str()),
-                });
-            }
         }
         // WI 0070: an inherited environment default that would select an
         // incompatible starting mode is not passed (the host is unchanged).
@@ -809,6 +818,18 @@ pub struct AgentPolicyOutcome {
     pub notices: Vec<UserMessage>,
 }
 
+impl AgentPolicyOutcome {
+    /// Set the effective `--yolo` / `--auto` on a launch's run options.
+    pub fn apply_modes(&self, run: &mut crate::engine::agent::AgentRunOptions) {
+        run.yolo = self
+            .yolo
+            .then_some(crate::engine::container::options::YoloMode::Enabled);
+        run.auto = self
+            .auto
+            .then_some(crate::engine::container::options::AutoMode::Enabled);
+    }
+}
+
 /// The plain facts the pure resolver needs: no session, no runtime.
 #[derive(Debug, Clone)]
 pub(crate) struct PureRequest<'r> {
@@ -965,11 +986,21 @@ impl LaunchPolicy<'_> {
         req: AgentPolicyRequest<'_>,
         engine: &crate::engine::agent::AgentEngine,
     ) -> Result<AgentPolicyOutcome, CommandError> {
+        let resolved = engine.resolve_definition(self.session, req.agent)?;
+        Self::resolve_agent_policy_for(req, &resolved, engine)
+    }
+
+    /// [`Self::resolve_agent_policy`] for a caller that already resolved the
+    /// agent's definition (`AgentEngine::resolve_definition`).
+    pub(crate) fn resolve_agent_policy_for(
+        req: AgentPolicyRequest<'_>,
+        resolved: &crate::engine::agent::registry::ResolvedAgent,
+        engine: &crate::engine::agent::AgentEngine,
+    ) -> Result<AgentPolicyOutcome, CommandError> {
         use crate::engine::agent::definition::RunParadigm;
         use crate::engine::container::options::PlanMode;
         let runtime = engine.runtime();
-        let resolved = AgentRegistry::resolve_for_session(self.session, req.agent)?;
-        let def = req.plan.then_some(&resolved);
+        let def = req.plan.then_some(resolved);
         let mut outcome = resolve_agent_policy_pure(&PureRequest {
             agent: req.agent.as_str(),
             plan: req.plan,
@@ -1119,25 +1150,6 @@ mod agent_policy_tests {
         };
         both.auto_gap = Some("no auto".into());
         resolve_agent_policy_pure(&both).unwrap();
-    }
-
-    #[test]
-    fn a_defaulted_mode_the_agent_cannot_deliver_is_a_launch_warning() {
-        let run = crate::engine::agent::AgentRunOptions {
-            yolo: Some(crate::engine::container::options::YoloMode::Enabled),
-            ..Default::default()
-        };
-        let notes = LaunchPolicy::launch_notices(&AgentName::new("opencode").unwrap(), &run);
-        assert!(
-            notes.iter().any(|n| n.level == MessageLevel::Warning
-                && n.text.contains("default --yolo is not applied")),
-            "{notes:?}"
-        );
-        assert!(
-            LaunchPolicy::launch_notices(&AgentName::new("claude").unwrap(), &run)
-                .iter()
-                .all(|n| !n.text.contains("is not applied"))
-        );
     }
 
     #[test]

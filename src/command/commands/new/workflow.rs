@@ -49,13 +49,14 @@ pub(super) async fn run(
     let prepared = prepare_new(
         command,
         LABEL,
-        &super::NewSessionModes {
-            yolo: f.yolo,
-            yolo_authorized: f.yolo_authorized,
-            non_interactive: f.non_interactive,
-        },
+        crate::command::project::authoring::AuthoringModes::yolo_only(
+            f.yolo,
+            f.yolo_authorized,
+            f.non_interactive,
+        ),
         frontend,
-    )?;
+    )
+    .await?;
     require_destination(&prepared, f.global, &path, LABEL, frontend)?;
     let created_dirs = missing_dirs(&dir);
     write_seed(&root, &path, &seed)?;

@@ -1580,8 +1580,8 @@ impl ExecWorkflowCommand {
             });
         }
         let credentials = credentials.credentials;
-        // The leader's native mode is fixed (yolo, authorized in preflight),
-        // so it reports no resolved policy. `label` names the role.
+        // The leader's modes come from the policy step above, which the
+        // build step reports. `label` names the role.
         let instance = crate::command::launch::build_agent(
             &self.engines,
             crate::command::launch::BuildRequest {

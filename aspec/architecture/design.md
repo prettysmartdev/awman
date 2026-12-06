@@ -377,8 +377,10 @@ pipeline as one module. A caller describes *what* it wants as a
    exceptions are the trust and mount-scope questions it may ask. It resolves
    the agent and its definition after trust review, the transport and the
    policy, workspace access and the mount scope, overlays and context scopes,
-   and a named project's launch plan, and refuses what the runtime cannot
-   host. Every refusal happens before a worktree, lease, profile, image,
+   a named project's launch plan (and a queued job's admitted image), the
+   settings profile's checks that need nothing on disk
+   (`settings_profile::admit`), and refuses what the runtime cannot host.
+   Every refusal happens before a worktree, lease, profile, image,
    credential or container exists.
 2. **Prepare** (`Admitted -> Prepared`). Side effects in this fixed order,
    each owned by the tail or a guard that undoes it if a later stage fails:

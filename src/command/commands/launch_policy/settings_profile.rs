@@ -315,6 +315,47 @@ pub async fn enter(
         .await
         .map_err(|e| CommandError::Other(format!("profile admission worker failed: {e}")))?
 }
+/// The side-effect-free refusals of [`enter`]: the agent declares a profile
+/// state layout, the runtime can mount it, and a requested native session
+/// can be resumed on this route. A launch admits these before it creates
+/// anything; [`enter_sync`] checks them again.
+pub fn admit(
+    session: &Session,
+    agent: &AgentName,
+    request: &ProfileRequest,
+    run: &AgentRunOptions,
+    def: &AgentDefinition,
+    runtime: &dyn AgentRuntimeEngine,
+) -> Result<(), CommandError> {
+    if request.name.is_none() {
+        return Ok(());
+    }
+    if def.profile_state.is_none() {
+        return Err(unsupported(agent, "agent declares no profile state layout"));
+    }
+    if runtime.capabilities().kit_declarative || !runtime.capabilities().arbitrary_host_mounts {
+        return Err(unsupported(
+            agent,
+            "runtime cannot mount private profile state",
+        ));
+    }
+    if request.agent_session.is_some() {
+        let resume_run = resume_run(request, run);
+        def.resume_selector(&resume_run)?;
+        def.verify_resume_flags(
+            &resume_run,
+            &crate::engine::agent::resolve_agent_flags(session, agent, run),
+        )?;
+    }
+    Ok(())
+}
+
+fn resume_run(request: &ProfileRequest, run: &AgentRunOptions) -> AgentRunOptions {
+    let mut resume_run = run.clone();
+    resume_run.native_session = request.agent_session.clone();
+    resume_run
+}
+
 pub fn enter_sync(
     session: &Session,
     agent: &AgentName,
@@ -323,28 +364,11 @@ pub fn enter_sync(
     def: &AgentDefinition,
     runtime: Arc<dyn AgentRuntimeEngine>,
 ) -> Result<Option<ProfileSession>, CommandError> {
-    let Some(name) = &request.name else {
+    admit(session, agent, request, run, def, runtime.as_ref())?;
+    let (Some(name), Some(spec)) = (&request.name, &def.profile_state) else {
         return Ok(None);
     };
-    let spec = def
-        .profile_state
-        .as_ref()
-        .ok_or_else(|| unsupported(agent, "agent declares no profile state layout"))?;
-    if runtime.capabilities().kit_declarative || !runtime.capabilities().arbitrary_host_mounts {
-        return Err(unsupported(
-            agent,
-            "runtime cannot mount private profile state",
-        ));
-    }
-    let mut resume_run = run.clone();
-    resume_run.native_session = request.agent_session.clone();
-    if request.agent_session.is_some() {
-        def.resume_selector(&resume_run)?;
-        def.verify_resume_flags(
-            &resume_run,
-            &crate::engine::agent::resolve_agent_flags(session, agent, run),
-        )?;
-    }
+    let resume_run = resume_run(request, run);
     let repo = ProfileRepoBinding::from_session(session)?;
     let paths = DataPaths::from_env(session.env())?;
     let layout = ProfileLayout::new(&paths, &repo, agent, name);

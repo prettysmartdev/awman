@@ -9,50 +9,106 @@ use std::sync::Arc;
 use super::{SessionLaunch, SessionLaunchFrontend};
 use crate::command::commands::agent_trust::ensure_agent_trusted;
 use crate::command::commands::launch_policy::{
-    AgentPolicyOutcome, AgentPolicyRequest, LaunchModeDecision, LaunchPolicy,
+    overlay_guest_paths, settings_profile, AgentPolicyOutcome, AgentPolicyRequest,
+    LaunchModeDecision, LaunchPolicy,
 };
 use crate::command::commands::mount_scope::MountScope;
 use crate::command::commands::workspace_access;
 use crate::command::dispatch::Engines;
 use crate::command::error::CommandError;
+use crate::command::project::launch_plan::{admit_launch_plan, LaunchPlanRequest};
+use crate::data::automation::AutomationMode;
 use crate::data::config::overlays::CollectedOverlays;
 use crate::data::config::LaunchMode;
 use crate::data::message::{MessageLevel, UserMessage};
-use crate::data::project::ResolvedProjectWorkspace;
+use crate::data::project::{RepoCheckout, ResolvedProjectWorkspace};
 use crate::data::session::{AgentName, Session};
 use crate::data::workspace::WorkspaceAccess;
 use crate::engine::agent::registry::ResolvedAgent;
-use crate::engine::agent::AgentEngine;
+use crate::engine::agent::{AgentEngine, AgentRunOptions};
+
+/// How the launched agent is driven.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Transport {
+    Stdio,
+    Acp,
+    /// Native automation in the agent's terminal: the task is delivered once,
+    /// guarded, after readiness, never in argv.
+    InteractiveAutomation(AutomationMode),
+    /// Native automation of one headless turn.
+    HeadlessAutomation(AutomationMode),
+}
+
+impl Transport {
+    pub fn withholds_task(self) -> bool {
+        matches!(self, Self::InteractiveAutomation(_))
+    }
+}
 
 /// Everything admission decided. Nothing here owns a resource.
 pub(crate) struct Admitted {
     pub agent: AgentName,
     pub definition: ResolvedAgent,
-    pub launch: LaunchModeDecision,
+    pub transport: Transport,
     pub policy: AgentPolicyOutcome,
-    pub workspace_access: WorkspaceAccess,
-    /// The agent engine that enforces `workspace_access`.
+    /// The agent engine that enforces the policy's workspace access.
     pub launch_engine: Arc<AgentEngine>,
     pub collected: CollectedOverlays,
     /// A named project's launch plan as admitted (no worktree checkouts yet).
     pub plan: Option<Arc<ResolvedProjectWorkspace>>,
     /// The mount-scope answer "current directory only" for a Default session.
     pub scoped_dir: Option<PathBuf>,
-    /// Interactive automation delivers the task after readiness, not in argv.
-    pub withhold_task: bool,
+    /// A queued project job's immutable image for this agent.
+    pub job_image_tag: Option<String>,
 }
 
 impl Admitted {
     pub fn launch_mode(&self) -> LaunchMode {
-        launch_mode_of(self.launch)
+        self.policy.policy.launch_mode
+    }
+
+    pub fn workspace_access(&self) -> WorkspaceAccess {
+        self.policy.policy.workspace_access
+    }
+
+    /// A named project's plan for `session`, checked against this agent.
+    pub fn resolve_plan(
+        &self,
+        engines: &Engines,
+        session: &Session,
+        checkouts: &[RepoCheckout],
+    ) -> Result<Option<Arc<ResolvedProjectWorkspace>>, CommandError> {
+        admit_launch_plan(
+            session,
+            &self.launch_engine,
+            &engines.git_engine,
+            LaunchPlanRequest {
+                access: self.workspace_access(),
+                agent: Some(&self.agent),
+                other_guest_paths: overlay_guest_paths(&self.collected),
+                checkouts,
+            },
+            self.launch_mode(),
+        )
     }
 }
 
-fn launch_mode_of(launch: LaunchModeDecision) -> LaunchMode {
-    if launch == LaunchModeDecision::Acp {
-        LaunchMode::Acp
-    } else {
-        LaunchMode::Stdio
+/// The run options every stage starts from: what the caller asked for, on
+/// the admitted plan and transport. The settings profile is admitted and
+/// entered against exactly these.
+pub(super) fn base_run_options(
+    intent: &SessionLaunch,
+    plan: Option<Arc<ResolvedProjectWorkspace>>,
+    launch_mode: LaunchMode,
+) -> AgentRunOptions {
+    AgentRunOptions {
+        workspace_plan: plan,
+        non_interactive: intent.non_interactive,
+        model: intent.model.clone(),
+        agent_flags: intent.agent_flags.clone(),
+        launch_mode,
+        initial_prompt: intent.task.clone(),
+        ..Default::default()
     }
 }
 
@@ -65,10 +121,20 @@ pub(crate) fn admit(
     let runtime = engines.runtime.as_ref();
     let caps = runtime.capabilities();
 
-    // Read-only workspace (WI 0070/0152), with a read-only lease engine's.
-    let requested_access =
-        workspace_access::effective_access(intent.workspace_access, &engines.agent_engine);
-    workspace_access::preflight_workspace_access(requested_access, intent.allow_docker, runtime)?;
+    // Read-only workspace (WI 0070/0152): `--read-only-workspace`, and
+    // `--plan` in a named project. The policy step decides it (adding a
+    // read-only lease engine); an impossible mount is refused here already,
+    // before the trust question.
+    let requested_access = crate::command::project::agent_launch::access_for(
+        invoker,
+        intent.plan,
+        intent.workspace_access,
+    );
+    workspace_access::preflight_workspace_access(
+        workspace_access::effective_access(requested_access, &engines.agent_engine),
+        intent.allow_docker,
+        runtime,
+    )?;
     crate::command::automation::launch::validate_request(
         intent.command,
         intent.automation,
@@ -98,7 +164,7 @@ pub(crate) fn admit(
     {
         return Err(CommandError::Other(format!(
             "{}: the {} runtime cannot mount a linked worktree's Git directory",
-            intent.label,
+            intent.label(),
             runtime.display_name()
         )));
     }
@@ -116,7 +182,8 @@ pub(crate) fn admit(
             text: LaunchPolicy::acp_fallback_warning(&agent),
         });
     }
-    let mut policy = policy_for.resolve_agent_policy(
+    let definition = engines.agent_engine.resolve_definition(invoker, &agent)?;
+    let policy = LaunchPolicy::resolve_agent_policy_for(
         AgentPolicyRequest {
             agent: &agent,
             plan: intent.plan,
@@ -128,16 +195,26 @@ pub(crate) fn admit(
             non_interactive: intent.non_interactive,
             model_requested: intent.model.is_some(),
         },
+        &definition,
         &engines.agent_engine,
     )?;
-    let access = crate::command::project::agent_launch::access_for(
-        invoker,
-        intent.plan,
-        policy.policy.workspace_access,
-    );
-    policy.policy.workspace_access = access;
-    workspace_access::preflight_workspace_access(access, intent.allow_docker, runtime)?;
+    let access = policy.policy.workspace_access;
     let launch_engine = workspace_access::agent_engine_for(access, &engines.agent_engine);
+    if intent.automation.is_some() {
+        crate::command::automation::launch::require_adapter(intent.command, &definition)?;
+    }
+    let transport = match intent.automation {
+        Some(_) if launch == LaunchModeDecision::Acp => {
+            return Err(CommandError::NativeCapabilityUnavailable(format!(
+                "{} --automation uses the native terminal route, not ACP",
+                intent.command.join(" ")
+            )));
+        }
+        Some(mode) if intent.non_interactive => Transport::HeadlessAutomation(mode),
+        Some(mode) => Transport::InteractiveAutomation(mode),
+        None if launch == LaunchModeDecision::Acp => Transport::Acp,
+        None => Transport::Stdio,
+    };
 
     // Overlays and context scopes.
     let collected = invoker.effective_config().collected_overlays(
@@ -147,10 +224,20 @@ pub(crate) fn admit(
     )?;
     policy_for.require_context_scopes(&collected.context_overlays)?;
 
-    let mode = launch_mode_of(launch);
-    // A named project's plan: a queued job re-verifies its admitted plan;
-    // otherwise the plan is resolved and the agent checked against it.
-    let plan = match &intent.admitted_project {
+    // A named project's plan: a queued job re-verifies its admitted plan and
+    // image; otherwise the plan is resolved and the agent checked against it.
+    let mut admitted = Admitted {
+        agent,
+        definition,
+        transport,
+        policy,
+        launch_engine,
+        collected,
+        plan: None,
+        scoped_dir: None,
+        job_image_tag: None,
+    };
+    match &intent.admitted_project {
         Some(job) => {
             crate::command::project::launch_plan::reverify_launch_plan(
                 job.snapshot.plan(),
@@ -162,83 +249,46 @@ pub(crate) fn admit(
                     "project job access differs from the admitted invocation".into(),
                 ));
             }
-            Some(Arc::new(job.snapshot.plan().clone()))
+            admitted.plan = Some(Arc::new(job.snapshot.plan().clone()));
+            admitted.job_image_tag = Some(job.image_tag(&admitted.agent)?);
         }
-        None => crate::command::project::launch_plan::resolve_launch_plan(
-            invoker,
-            runtime,
-            &engines.git_engine,
-            crate::command::project::launch_plan::LaunchPlanRequest {
-                access,
-                agent: Some(&agent),
-                other_guest_paths: guest_paths(&collected),
-                checkouts: &[],
-            },
-        )?,
-    };
-    if let Some(plan) = &plan {
-        crate::command::project::launch_plan::preflight_project_agent(
-            plan,
-            &launch_engine,
-            invoker,
-            &agent,
-            mode,
-        )?;
+        None => admitted.plan = admitted.resolve_plan(engines, invoker, &[])?,
     }
 
-    let definition = launch_engine.resolve_definition(invoker, &agent)?;
-    if intent.automation.is_some() {
-        crate::command::automation::launch::require_adapter(intent.command, &definition)?;
-        if launch == LaunchModeDecision::Acp {
-            return Err(CommandError::NativeCapabilityUnavailable(format!(
-                "{} --automation uses the native terminal route, not ACP",
-                intent.command.join(" ")
-            )));
-        }
-    }
+    // The settings profile's refusals that need nothing on disk.
+    settings_profile::admit(
+        invoker,
+        &admitted.agent,
+        &intent.profile,
+        &base_run_options(intent, admitted.plan.clone(), admitted.launch_mode()),
+        &admitted.definition,
+        runtime,
+    )?;
 
     // Mount scope: a Default session started below its Git root asks which
     // to mount, and the answer is what the launch mounts.
-    let scoped_dir = if intent.worktree.is_none() && invoker.project_membership().is_none() {
+    if intent.worktree.is_none() && invoker.project_membership().is_none() {
         let chosen = MountScope::resolve(invoker.working_dir(), invoker.git_root(), frontend)?;
         let root = invoker
             .git_root()
             .canonicalize()
             .unwrap_or_else(|_| invoker.git_root().to_path_buf());
-        (chosen != root).then_some(chosen)
-    } else {
-        None
-    };
+        admitted.scoped_dir = (chosen != root).then_some(chosen);
+    }
 
-    for notice in &policy.notices {
+    for notice in &admitted.policy.notices {
         frontend.write_message(notice.clone());
     }
-    if let Some(note) = LaunchPolicy::deprecation_warning(&agent) {
+    if let Some(note) = LaunchPolicy::deprecation_warning(&admitted.agent) {
         frontend.write_message(note);
     }
     frontend.write_message(UserMessage {
         level: MessageLevel::Info,
-        text: format!("{}: using agent '{}'", intent.label, agent.as_str()),
+        text: format!(
+            "{}: using agent '{}'",
+            intent.label(),
+            admitted.agent.as_str()
+        ),
     });
-
-    Ok(Admitted {
-        withhold_task: intent.automation.is_some() && !intent.non_interactive,
-        agent,
-        definition,
-        launch,
-        policy,
-        workspace_access: access,
-        launch_engine,
-        collected,
-        plan,
-        scoped_dir,
-    })
-}
-
-pub(super) fn guest_paths(collected: &CollectedOverlays) -> Vec<PathBuf> {
-    collected
-        .directories
-        .iter()
-        .map(|d| PathBuf::from(&d.container))
-        .collect()
+    Ok(admitted)
 }

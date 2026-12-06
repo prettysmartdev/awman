@@ -86,10 +86,10 @@ struct CreatedSeed {
 /// Resolve the agent, admit a named-project launch and resolve credentials
 /// before any seed exists. Config-level directory overlays are the only
 /// extra mounts a creation session adds.
-fn prepare_new(
+async fn prepare_new(
     command: &NewCommand,
     label: &str,
-    session: &NewSessionModes,
+    modes: crate::command::project::authoring::AuthoringModes,
     frontend: &mut dyn NewCommandFrontend,
 ) -> Result<PreparedAuthoring, CommandError> {
     let collected =
@@ -103,29 +103,14 @@ fn prepare_new(
         AuthoringRequest {
             label,
             agent: &None,
-            other_guest_paths: collected
-                .directories
-                .iter()
-                .map(|d| std::path::PathBuf::from(&d.container))
-                .collect(),
-            modes: crate::command::project::authoring::AuthoringModes {
-                yolo: crate::command::commands::launch_policy::ModeRequest {
-                    value: session.yolo,
-                    explicit: session.yolo_authorized,
-                },
-                non_interactive: session.non_interactive,
-                ..Default::default()
-            },
+            other_guest_paths: crate::command::commands::launch_policy::overlay_guest_paths(
+                &collected,
+            ),
+            modes,
         },
         frontend,
     )
-}
-
-/// The permission request every `new` flavour carries.
-struct NewSessionModes {
-    yolo: bool,
-    yolo_authorized: bool,
-    non_interactive: bool,
+    .await
 }
 
 /// A repository-scope destination must lie in the admitted setup source.

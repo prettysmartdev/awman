@@ -64,14 +64,20 @@ pub async fn run(
         }
     };
     frontend.drain_output().await;
-    let exit_code = match &exit {
-        Ok(exit) if cancelled && exit.exit_code == 0 => CANCELLED_EXIT_CODE,
-        Ok(exit) => exit.exit_code,
-        Err(_) if cancelled => CANCELLED_EXIT_CODE,
-        Err(_) => 1,
-    };
-    frontend.finished(exit_code);
+    frontend.finished(session_exit_code(&exit, cancelled));
     Ok(SessionOutcome { exit, cancelled })
+}
+
+/// The one exit code rule for an agent session: a nonzero exit is reported
+/// as it is; a clean exit or a failed wait of a cancelled run is
+/// [`CANCELLED_EXIT_CODE`]; a failed wait otherwise is 1.
+pub fn session_exit_code(exit: &Result<AgentExitInfo, EngineError>, cancelled: bool) -> i32 {
+    match exit {
+        Ok(exit) if exit.exit_code != 0 => exit.exit_code,
+        _ if cancelled => CANCELLED_EXIT_CODE,
+        Ok(exit) => exit.exit_code,
+        Err(_) => 1,
+    }
 }
 
 /// Stop an agent being cancelled: its graceful interrupt, then stop and

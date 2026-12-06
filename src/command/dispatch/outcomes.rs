@@ -125,14 +125,14 @@ pub(crate) fn agent_exit_code(
     exit: Result<crate::engine::agent_runtime::AgentExitInfo, crate::engine::error::EngineError>,
     cancelled: bool,
 ) -> Result<Option<i32>, crate::command::error::CommandError> {
-    match exit {
-        Err(error) => Err(crate::command::error::CommandError::RuntimeWaitFailed(
+    if let Err(error) = &exit {
+        return Err(crate::command::error::CommandError::RuntimeWaitFailed(
             error.to_string(),
-        )),
-        Ok(info) if info.exit_code != 0 => Ok(Some(info.exit_code)),
-        Ok(_) if cancelled => Ok(Some(crate::data::command_status::CANCELLED_EXIT_CODE)),
-        Ok(info) => Ok(Some(info.exit_code)),
+        ));
     }
+    Ok(Some(
+        crate::engine::agent_runtime::session::session_exit_code(&exit, cancelled),
+    ))
 }
 
 #[cfg(test)]

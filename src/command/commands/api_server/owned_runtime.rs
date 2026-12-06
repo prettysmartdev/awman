@@ -38,7 +38,7 @@ pub fn stop_command_containers(
     let mut stopped = 0;
     let mut failure = None;
     for handle in &handles {
-        match crate::command::commands::agents::kill::stop_and_remove_agent(runtime, handle) {
+        match crate::engine::agent_runtime::session::stop_and_remove_agent(runtime, handle) {
             Ok(_) => stopped += 1,
             Err(error) => {
                 tracing::warn!(

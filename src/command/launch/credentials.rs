@@ -62,6 +62,31 @@ pub(crate) fn launch_credentials(
     })
 }
 
+/// [`launch_credentials`] on the blocking pool, for async callers.
+pub(crate) async fn launch_credentials_async(
+    engines: &Engines,
+    launch_engine: &Arc<AgentEngine>,
+    session: &Session,
+    plan: Option<&Arc<ResolvedProjectWorkspace>>,
+    agent: &AgentName,
+) -> Result<LaunchCredentials, crate::command::error::CommandError> {
+    let (engines, launch_engine, session, plan, agent) = (
+        engines.clone(),
+        launch_engine.clone(),
+        session.clone(),
+        plan.cloned(),
+        agent.clone(),
+    );
+    tokio::task::spawn_blocking(move || {
+        launch_credentials(&engines, &launch_engine, &session, plan.as_deref(), &agent)
+    })
+    .await
+    .map_err(|e| {
+        crate::command::error::CommandError::Other(format!("resolving credentials failed: {e}"))
+    })?
+    .map_err(Into::into)
+}
+
 fn near_expiry(engines: &Engines, session: &Session, agent: &AgentName) -> bool {
     let threshold = session.effective_config().auth_refresh().threshold;
     engines

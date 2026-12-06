@@ -31,20 +31,19 @@ impl HasAgentFrontend for CliFrontend {
     }
 
     fn container_frontend_for_pty(&mut self) -> Box<dyn AgentFrontend> {
-        let inner = (|| {
-            if self.non_interactive {
-                return self.container_frontend();
-            }
-            let io = self.take_interactive_io();
-            crate::command::worker::events::recording_frontend(
-                Box::new(
-                    super::container_frontend_marker::CliInteractiveContainerProxy {
-                        container_io: Some(io),
-                    },
-                ),
-                self.worker_events.clone(),
-            )
-        })();
+        if self.non_interactive {
+            // Already carries the stuck timeout.
+            return self.container_frontend();
+        }
+        let io = self.take_interactive_io();
+        let inner = crate::command::worker::events::recording_frontend(
+            Box::new(
+                super::container_frontend_marker::CliInteractiveContainerProxy {
+                    container_io: Some(io),
+                },
+            ),
+            self.worker_events.clone(),
+        );
         crate::engine::agent_runtime::frontend::with_stuck_timeout(inner, self.agent_stuck_timeout)
     }
 }

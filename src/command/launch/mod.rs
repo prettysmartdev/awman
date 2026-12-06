@@ -57,9 +57,7 @@ pub trait SessionLaunchFrontend:
 /// A prompted-session launch as its command describes it. Everything here is
 /// what genuinely differs between callers; the pipeline derives the rest.
 pub struct SessionLaunch {
-    /// Message prefix (`chat`, `exec prompt`).
-    pub label: &'static str,
-    /// The command path named in automation records and refusals.
+    /// The command path named in messages, automation records and refusals.
     pub command: &'static [&'static str],
     pub agent: Option<String>,
     pub model: Option<String>,
@@ -88,9 +86,20 @@ pub struct SessionLaunch {
     pub admitted_project: Option<Box<AdmittedProjectJob>>,
 }
 
-/// How a launch ended, shared by `chat` and `exec prompt` outcomes.
+impl SessionLaunch {
+    /// Message prefix (`chat`, `exec prompt`).
+    pub fn label(&self) -> String {
+        self.command.join(" ")
+    }
+}
+
+/// How a launch ended: the outcome of both `chat` and `exec prompt`.
+#[derive(Debug, Clone, serde::Serialize)]
 pub struct SessionLaunchOutcome {
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub automation: Option<crate::data::automation_records::CommandAutomationResult>,
+    /// The last accepted turn's native-confirmed answer (automation only).
+    #[serde(skip)]
     pub automation_final_message: Option<String>,
     pub agent: Option<String>,
     pub exit_code: Option<i32>,
@@ -105,7 +114,7 @@ pub async fn launch_session(
     frontend: &mut dyn SessionLaunchFrontend,
 ) -> Result<SessionLaunchOutcome, CommandError> {
     let admitted = admit::admit(engines, &invoker, &intent, frontend)
-        .inspect_err(|e| report(frontend, intent.label, e))?;
+        .inspect_err(|e| report(frontend, &intent.label(), e))?;
     let mut tail = tail::LaunchTail::new(&intent);
     let outcome = async {
         let prepared =
@@ -119,7 +128,7 @@ pub async fn launch_session(
         .await
     }
     .await
-    .inspect_err(|e| report(frontend, intent.label, e));
+    .inspect_err(|e| report(frontend, &intent.label(), e));
     tail.finish(outcome, engines, frontend).await
 }
 
@@ -145,7 +154,7 @@ pub(crate) fn launching_message(engines: &Engines) -> UserMessage {
 pub(crate) struct Started {
     instance: Box<dyn crate::engine::agent_runtime::AgentInstance>,
     run_opts: crate::engine::agent::AgentRunOptions,
-    acp: (PathBuf, Vec<String>),
+    acp: crate::command::project::agent_launch::AcpPaths,
     automation_channel: Option<crate::engine::agent::automation::observer::ChannelMount>,
     /// The workspace session the agent runs in (worktree or scoped root).
     session: Session,
@@ -182,7 +191,7 @@ fn start(
             launch_engine: &admitted.launch_engine,
             credentials: &credentials,
             policy: Some(&admitted.policy.policy),
-            access: admitted.workspace_access,
+            access: admitted.workspace_access(),
             step: None,
             facts: crate::data::launch_metadata::LaunchFacts::agent(
                 admitted.agent.clone(),
