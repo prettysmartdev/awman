@@ -88,6 +88,22 @@ impl AgentRuntimeEngine for Runtime {
     fn image_exists(&self, _: &str) -> Result<bool, EngineError> {
         Ok(self.images_present)
     }
+    /// A building runtime reports image metadata; one that cannot is
+    /// refused as unverifiable before any build.
+    fn inspect_image(
+        &self,
+        _: &str,
+    ) -> Result<Option<awman::engine::container::runtime::ImageMetadata>, EngineError> {
+        Ok(self
+            .images_present
+            .then(|| awman::engine::container::runtime::ImageMetadata {
+                id: format!("sha256:{}", "a".repeat(64)),
+                manifest_digest: None,
+                tags: vec![],
+                labels: Default::default(),
+                size_bytes: 0,
+            }))
+    }
     fn image_home_dir(&self, _: &str) -> Result<Option<String>, EngineError> {
         Ok(Some("/home/awman".into()))
     }
