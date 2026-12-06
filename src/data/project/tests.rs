@@ -581,6 +581,29 @@ fn crashed_use_markers_block_mutation_and_delete_until_reconciled() {
     s.finish();
 }
 
+#[cfg(unix)]
+#[test]
+fn an_authorization_check_reports_a_folder_swapped_for_a_link() {
+    let s = sandbox("data::project::authorization_link_swap");
+    let store = ProjectStore::from_env(&env(&s)).unwrap();
+    let created = store.create(draft(&s, "Shop")).unwrap();
+    let access =
+        AuthorizedProjectAccess::checked(&created, "local-owner".into(), ProjectAction::Approve)
+            .unwrap();
+    assert!(matches!(
+        access.require(ProjectId::new(), ProjectAction::Approve),
+        Err(ApprovalCheckError::Mismatch)
+    ));
+    let moved = created.dir.with_extension("moved");
+    std::fs::rename(&created.dir, &moved).unwrap();
+    std::os::unix::fs::symlink(&moved, &created.dir).unwrap();
+    assert!(matches!(
+        access.verify_record(&created),
+        Err(ApprovalCheckError::NotADirectory(path)) if path == created.dir
+    ));
+    s.finish();
+}
+
 // ─── WI 0118: approval baseline ─────────────────────────────────────────────
 
 #[test]

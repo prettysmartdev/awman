@@ -590,8 +590,9 @@ impl ProjectManageCommand {
                     invalid(
                         "project_binding_unavailable",
                         format!(
-                            "project {} has no repository {selector:?}; run `awman project show NAME` and use one of its listed repository slugs or IDs",
-                            record.metadata.name
+                            "project {} has no repository {selector:?}; run `awman project show {}` and use one of its listed repository slugs or IDs",
+                            record.metadata.name,
+                            super::actions::shell_quote(record.metadata.name.as_str())
                         ),
                     )
                 })
@@ -664,14 +665,8 @@ fn with_issues(e: ProjectOpError) -> CommandError {
 fn issues_error(issues: &[ProjectEditorIssue]) -> CommandError {
     let code = issues
         .first()
-        .map(|i| super::ops::static_code(&i.code))
-        .map(|c| {
-            if c == "project_invalid" {
-                known_code(issues)
-            } else {
-                c
-            }
-        })
+        .and_then(|i| PROJECT_CODES.iter().find(|c| **c == i.code))
+        .copied()
         .unwrap_or("project_invalid");
     let lines: Vec<String> = issues
         .iter()
@@ -680,28 +675,61 @@ fn issues_error(issues: &[ProjectEditorIssue]) -> CommandError {
     invalid(code, format!("nothing was saved:\n{}", lines.join("\n")))
 }
 
-/// Map the first editor issue code onto a stable static code.
-fn known_code(issues: &[ProjectEditorIssue]) -> &'static str {
-    const CODES: &[&str] = &[
-        "project_revision_conflict",
-        "project_in_use",
-        "project_needs_approval",
-        "project_owner_only",
-        "project_observer_forbidden",
-        "project_config_metadata",
-        "project_config_key_invalid",
-        "project_config_scope",
-        "project_config_value_invalid",
-        "project_config_invalid",
-        "project_mount_scope_invalid",
-        "project_binding_duplicate",
-    ];
-    issues
-        .first()
-        .and_then(|i| CODES.iter().find(|c| **c == i.code))
-        .copied()
-        .unwrap_or("project_invalid")
-}
+/// Every code a project editor issue can carry, so a refusal keeps its own
+/// code when it becomes a [`CommandError`]. Editor issues reach this module
+/// as wire strings; the test below keeps the list complete.
+const PROJECT_CODES: &[&str] = &[
+    "project_already_approved",
+    "project_binding_duplicate",
+    "project_binding_id_duplicate",
+    "project_binding_overlap",
+    "project_binding_submodule",
+    "project_binding_unauthorized",
+    "project_binding_unavailable",
+    "project_config_invalid",
+    "project_config_key_invalid",
+    "project_config_metadata",
+    "project_config_scope",
+    "project_config_value_invalid",
+    "project_default_agent_invalid",
+    "project_default_agent_scope",
+    "project_dir_conflict",
+    "project_dir_name_invalid",
+    "project_duplicate_id",
+    "project_in_use",
+    "project_integrity",
+    "project_invalid",
+    "project_io",
+    "project_malformed",
+    "project_mount_scope_invalid",
+    "project_mount_scope_required",
+    "project_name_conflict",
+    "project_name_control_character",
+    "project_name_empty",
+    "project_name_invalid",
+    "project_name_reserved",
+    "project_name_too_long",
+    "project_needs_approval",
+    "project_no_bindings",
+    "project_not_found",
+    "project_observer_forbidden",
+    "project_operation_unavailable",
+    "project_owner_only",
+    "project_primary_not_in_project",
+    "project_primary_required",
+    "project_remote_mismatch",
+    "project_remote_url_invalid",
+    "project_repo_config_invalid",
+    "project_revision_conflict",
+    "project_root_not_absolute",
+    "project_schema_unsupported",
+    "project_setup_source_invalid",
+    "project_slug_conflict",
+    "project_slug_duplicate",
+    "project_slug_invalid",
+    "project_symlink_escape",
+    "project_unavailable",
+];
 
 #[cfg(test)]
 mod tests {
@@ -715,6 +743,33 @@ mod tests {
         );
         assert_eq!(repo_arg("/work/a=b"), (None, "/work/a=b".into()));
         assert_eq!(repo_arg("/work/app"), (None, "/work/app".into()));
+    }
+
+    /// Every `project_*` code the editor's issue sources can emit keeps its
+    /// own code instead of collapsing to `project_invalid`.
+    #[test]
+    fn every_emitted_project_code_is_known() {
+        let sources = [
+            include_str!("editor.rs"),
+            include_str!("ops.rs"),
+            include_str!("session.rs"),
+            include_str!("../commands/config.rs"),
+            include_str!("../commands/mount_scope.rs"),
+            include_str!("../../data/project/metadata.rs"),
+            include_str!("../../data/project/store.rs"),
+        ];
+        for source in sources {
+            for literal in source.split("\"project_").skip(1) {
+                let Some(end) = literal.find('"') else {
+                    continue;
+                };
+                let rest = &literal[..end];
+                if rest.chars().all(|c| c.is_ascii_lowercase() || c == '_') {
+                    let code = format!("project_{rest}");
+                    assert!(PROJECT_CODES.contains(&code.as_str()), "{code}");
+                }
+            }
+        }
     }
 
     #[test]

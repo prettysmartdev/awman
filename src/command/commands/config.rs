@@ -25,6 +25,7 @@ use serde::Serialize;
 use crate::command::commands::Command;
 use crate::command::dispatch::BuildContext;
 use crate::command::error::CommandError;
+use crate::command::project::actions::shell_quote;
 use crate::data::config::config_json::{config_field_value, remove_config_field, set_config_field};
 use crate::data::config::effective::{mask, Layer};
 use crate::data::config::fields::{self, ConfigKey, KeyError, KeyScope, ValueKind, CONFIG_KEYS};
@@ -530,11 +531,11 @@ fn target_file(
         {
             let name = session
                 .project()
-                .map(|p| p.name.to_string())
+                .map(|p| shell_quote(p.name.as_str()))
                 .unwrap_or_default();
             return Err(CommandError::Other(format!(
                 "this session uses project-owned setup, so repository settings are ignored; \
-                 save with --project {name:?} (or --global)"
+                 save with --project {name} (or --global)"
             )));
         }
         ConfigTarget::Auto => FileKind::Repo,
@@ -771,13 +772,16 @@ pub fn project_config_entries(
 
 /// Apply ordinary project-config changes to a project document. Returns
 /// one `(key, code, message)` per refused change; `project.*` metadata and
-/// keys the project layer may not hold are refused. The caller validates
-/// the whole resulting document afterwards.
+/// keys the project layer may not hold are refused. `project` names the
+/// project in suggested commands. The caller validates the whole resulting
+/// document afterwards.
 pub fn apply_project_config_changes(
+    project: &crate::data::project::ProjectName,
     doc: &mut serde_json::Value,
     changes: &[crate::data::project::CandidateConfigChange],
 ) -> Vec<(String, &'static str, String)> {
     use crate::data::project::CandidateConfigChange;
+    let quoted = shell_quote(project.as_str());
     let mut refused = vec![];
     for change in changes {
         let path = change.key();
@@ -785,8 +789,7 @@ pub fn apply_project_config_changes(
             refused.push((
                 path.to_string(),
                 "project_config_metadata",
-                "project metadata cannot be changed as a setting; run `awman project edit NAME` to change the name, repositories, primary or setup source"
-                    .to_string(),
+                format!("project metadata cannot be changed as a setting; run `awman project edit {quoted}` to change the name, repositories, primary or setup source"),
             ));
             continue;
         }
@@ -798,8 +801,8 @@ pub fn apply_project_config_changes(
                         path.to_string(),
                         "project_config_key_invalid",
                         format!(
-                            "{e}; run `awman config show --project NAME` to see the supported keys"
-                        ),
+                        "{e}; run `awman config show --project {quoted}` to see the supported keys"
+                    ),
                     ));
                     continue;
                 }

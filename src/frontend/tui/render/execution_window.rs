@@ -297,7 +297,7 @@ fn render_agents_dashboard(tab: &tabs::Tab, area: Rect, frame: &mut Frame) {
             Line::from(Span::styled(
                 format!(
                     " Tip: {}",
-                    crate::frontend::tui::tips::dashboard_tip(&overview.tip)
+                    crate::frontend::tui::tips::dashboard_tip(overview.tip_seed)
                 ),
                 dim,
             )),

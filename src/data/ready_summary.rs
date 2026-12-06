@@ -238,7 +238,6 @@ impl ReadySummary {
     /// is the broad reading the legacy `ready --json` `ready` field reports;
     /// the exit status and outcome line use [`Self::is_ready`].
     pub fn has_failures(&self) -> bool {
-        let failed = |s: &StepStatus| matches!(s, StepStatus::Failed(_));
         [
             &self.dockerfile,
             &self.local_agent,
@@ -246,9 +245,15 @@ impl ReadySummary {
             &self.audit,
         ]
         .into_iter()
-        .any(failed)
-            || self.agent_definition.as_ref().is_some_and(failed)
-            || self.non_default_agent_images.iter().any(|(_, s)| failed(s))
+        .any(StepStatus::is_failed)
+            || self
+                .agent_definition
+                .as_ref()
+                .is_some_and(StepStatus::is_failed)
+            || self
+                .non_default_agent_images
+                .iter()
+                .any(|(_, s)| s.is_failed())
             || self.has_image_failures()
     }
 
@@ -258,14 +263,16 @@ impl ReadySummary {
     /// Dockerfile prompt) and optional non-default images are not image
     /// stages and keep their pre-existing, non-fatal reading.
     fn has_image_failures(&self) -> bool {
-        let failed = |s: &StepStatus| matches!(s, StepStatus::Failed(_));
-        failed(&self.base_image)
-            || failed(&self.agent_image)
-            || self.image_source.as_ref().is_some_and(failed)
+        self.base_image.is_failed()
+            || self.agent_image.is_failed()
+            || self
+                .image_source
+                .as_ref()
+                .is_some_and(StepStatus::is_failed)
             || self
                 .base_image_results
                 .iter()
-                .any(|b| !b.optional && failed(&b.build))
+                .any(|b| !b.optional && b.build.is_failed())
             || self
                 .image_results
                 .iter()

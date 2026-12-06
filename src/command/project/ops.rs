@@ -64,7 +64,7 @@ pub struct ProjectValidation {
 }
 #[derive(Debug)]
 pub struct ProjectIssue {
-    pub code: String,
+    pub code: &'static str,
     pub field: ProjectField,
     pub message: String,
 }
@@ -155,16 +155,22 @@ impl ProjectOpError {
     }
     /// The HTTP status for this error (§11.5).
     pub fn http_status(&self) -> u16 {
-        match self.code {
-            "project_not_found" => 404,
-            "project_name_conflict"
-            | "project_dir_conflict"
-            | "project_revision_conflict"
-            | "project_needs_approval"
-            | "project_in_use" => 409,
-            "project_binding_unauthorized" | "project_observer_forbidden" => 403,
-            _ => 422,
-        }
+        project_status(self.code)
+    }
+}
+
+/// The HTTP status for a project error code (§11.5), shared by
+/// [`ProjectOpError`] and `CommandError::Project`.
+pub(crate) fn project_status(code: &str) -> u16 {
+    match code {
+        "project_not_found" => 404,
+        "project_name_conflict"
+        | "project_dir_conflict"
+        | "project_revision_conflict"
+        | "project_needs_approval"
+        | "project_in_use" => 409,
+        "project_binding_unauthorized" | "project_observer_forbidden" => 403,
+        _ => 422,
     }
 }
 impl From<ProjectStoreError> for ProjectOpError {
@@ -238,16 +244,16 @@ impl ProjectField {
     }
 }
 impl ProjectIssue {
-    fn new(code: impl Into<String>, field: ProjectField, message: impl Into<String>) -> Self {
+    fn new(code: &'static str, field: ProjectField, message: impl Into<String>) -> Self {
         Self {
-            code: code.into(),
+            code,
             field,
             message: message.into(),
         }
     }
     pub fn to_wire(&self) -> ProjectIssueWire {
         ProjectIssueWire {
-            code: self.code.clone(),
+            code: self.code.into(),
             field: self.field.to_wire(),
             message: self.message.clone(),
         }
@@ -922,7 +928,7 @@ impl<'a> ProjectOperations<'a> {
             let code = validation
                 .issues
                 .first()
-                .map(|i| static_code(&i.code))
+                .map(|i| i.code)
                 .unwrap_or("project_invalid");
             return Err(ProjectOpError {
                 code,
@@ -1061,7 +1067,7 @@ impl<'a> ProjectOperations<'a> {
                 );
                 if !issues.is_empty() {
                     return Err(ProjectOpError {
-                        code: static_code(&issues[0].code),
+                        code: issues[0].code,
                         message: issues[0].message.clone(),
                         issues,
                     });
@@ -1089,18 +1095,12 @@ impl<'a> ProjectOperations<'a> {
                 let before = metadata.repos.len();
                 metadata.repos.retain(|r| r.id != repo);
                 if metadata.repos.len() == before {
-                    return Err(ProjectOpError::new(
-                        "project_binding_unavailable",
-                        "the project has no such repository; refresh the project details and choose a currently listed repository",
-                    ));
+                    return Err(no_such_repo(&metadata.name));
                 }
             }
             ProjectEdit::SetPrimary { repo } => {
                 if metadata.binding(repo).is_none() {
-                    return Err(ProjectOpError::new(
-                        "project_binding_unavailable",
-                        "the project has no such repository; refresh the project details and choose a currently listed repository",
-                    ));
+                    return Err(no_such_repo(&metadata.name));
                 }
                 metadata.primary_repo_id = repo;
             }
@@ -1198,28 +1198,15 @@ impl<'a> ProjectOperations<'a> {
     }
 }
 
-/// Issue codes are produced from a closed set; map them back to statics.
-pub(crate) fn static_code(code: &str) -> &'static str {
-    const CODES: &[&str] = &[
-        "project_name_invalid",
-        "project_name_conflict",
-        "project_no_bindings",
-        "project_primary_required",
-        "project_slug_invalid",
-        "project_slug_conflict",
-        "project_binding_overlap",
-        "project_binding_submodule",
-        "project_binding_unauthorized",
+/// An edit named a repository the project does not bind.
+fn no_such_repo(name: &ProjectName) -> ProjectOpError {
+    ProjectOpError::new(
         "project_binding_unavailable",
-        "project_root_not_absolute",
-        "project_mount_scope_required",
-        "project_repo_config_invalid",
-    ];
-    CODES
-        .iter()
-        .find(|c| **c == code)
-        .copied()
-        .unwrap_or("project_invalid")
+        format!(
+            "the project has no such repository; run `awman project show {}` to list its repositories",
+            super::actions::shell_quote(name.as_str())
+        ),
+    )
 }
 
 /// A revision as a frontend echoes it back (opaque lowercase hex).

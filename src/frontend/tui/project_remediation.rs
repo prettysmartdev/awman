@@ -14,6 +14,9 @@ pub(crate) fn remediation(code: &str) -> Option<&'static str> {
         "project_name_conflict" => Some("Or change the name in Project details."),
         "project_binding_duplicate" => Some("Remove the duplicate entry from Project details."),
         "project_no_bindings" => Some("Or use Add repository in Project details."),
+        "project_binding_unavailable" => {
+            Some("Or check the repositories listed in Project details.")
+        }
         "project_needs_approval" => Some("Or approve it from Review changes in the project."),
         "project_setup_not_project_owned" | "project_default_agent_scope" => {
             Some("Or choose Project folder as Setup source in Project details.")

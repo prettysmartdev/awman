@@ -311,6 +311,7 @@ impl<'a, 'o> ProjectEditor<'a, 'o> {
         // reported even when the metadata part is incomplete.
         let mut document = record.settings.to_value();
         for (key, code, message) in crate::command::commands::config::apply_project_config_changes(
+            &record.metadata.name,
             &mut document,
             &candidate.config,
         ) {
@@ -415,7 +416,7 @@ impl<'a, 'o> ProjectEditor<'a, 'o> {
                     F::DefaultAgent | F::General => ProjectEditorField::General,
                 };
                 eval.issues
-                    .push(issue(&problem.code, field, problem.message));
+                    .push(issue(problem.code, field, problem.message));
             }
             for (j, r) in resolved.into_iter().enumerate() {
                 if let Some(r) = r {

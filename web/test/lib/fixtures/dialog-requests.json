@@ -108,15 +108,6 @@
     ]
   },
   {
-    "kind": "quit_confirm"
-  },
-  {
-    "kind": "close_tab_confirm"
-  },
-  {
-    "kind": "workflow_cancel_confirm"
-  },
-  {
     "kind": "config_show",
     "rows": [
       {

@@ -197,15 +197,6 @@ pub(crate) fn render_dialog(
             );
             R::Dismissed
         }
-        DialogRequest::WorkflowCancelConfirm
-        | DialogRequest::CloseTabConfirm
-        | DialogRequest::QuitConfirm => {
-            match helpers::yes_no_required("Cancel the running command?") {
-                Some(true) => R::Yes,
-                Some(false) => R::No,
-                None => R::Dismissed,
-            }
-        }
         DialogRequest::ConfigShow { .. } => R::Dismissed,
     }
 }

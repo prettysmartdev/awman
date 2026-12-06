@@ -755,7 +755,7 @@ export interface ProjectRepoView { id: Uuid; slug: string; root_display: string;
 export interface ProjectEntry { id: Uuid | null; name: string; abbreviation: string; status: ProjectEntryStatus; tabs: TabId[]; last_tab: TabId | null; attention: number; setup_source: ProjectSetupSource | null; revision: string | null; repos: ProjectRepoView[]; actions?: ProjectActionProjection }
 export interface MalformedProjectView { dir_name: string; code: string; message: string }
 export interface ProjectsProjection { revision: number; sidebar_visible: boolean; selected: Uuid | null; entries: ProjectEntry[]; malformed: MalformedProjectView[] }
-export type ProjectIssueField = { field: 'name' | 'primary' | 'setup_source' | 'general' } | { field: 'repo' | 'slug'; index: number };
+export type ProjectIssueField = { field: 'name' | 'primary' | 'setup_source' | 'default_agent' | 'general' } | { field: 'repo' | 'slug'; index: number };
 export interface ProjectIssue { code: string; field: ProjectIssueField; message: string }
 export type RepoDraftSource = { kind: 'local'; path: string } | { kind: 'remote'; repo_url: string; branch?: string };
 export interface RepoDraft { slug?: string; source: RepoDraftSource; mount_scope?: 'gitRoot' | 'directory' }
@@ -1052,9 +1052,6 @@ export type DialogRequest =
   | ({ kind: 'agent_setup' } & AgentSetupState)
   | ({ kind: 'mount_scope' } & MountScopeState)
   | ({ kind: 'agent_auth' } & AgentAuthState)
-  | { kind: 'quit_confirm' }
-  | { kind: 'close_tab_confirm' }
-  | { kind: 'workflow_cancel_confirm' }
   | { kind: 'config_show'; rows: ConfigShowRow[]; selected: number; rejected: ConfigShowRejectedEdit | null }
   /** Not awaited: never answer. */
   | { kind: 'loading'; title: string }
@@ -1783,9 +1780,6 @@ export const DIALOG_REQUEST_TYPES = [
   'agent_setup',
   'mount_scope',
   'agent_auth',
-  'quit_confirm',
-  'close_tab_confirm',
-  'workflow_cancel_confirm',
   'config_show',
   'loading',
   'custom',

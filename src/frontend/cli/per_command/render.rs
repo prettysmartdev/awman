@@ -24,7 +24,6 @@ use crate::command::commands::ready::ReadyOutcome;
 use crate::command::commands::remote::{
     RemoteExecOutcome, RemoteOutcome, RemoteSessionKillOutcome, RemoteSessionStartOutcome,
 };
-use crate::command::project::setup::{AuditOutcome, ProjectSetupOutcome};
 use crate::command::CommandOutcome;
 use crate::frontend::render_helpers::format_table;
 
@@ -47,7 +46,10 @@ pub fn render(outcome: &CommandOutcome, json: bool) -> Option<String> {
         CommandOutcome::Chat(o) => render_chat(o),
         CommandOutcome::Init(o) => render_init(o),
         CommandOutcome::ProjectSetup(o) if json => Some(to_json(o)),
-        CommandOutcome::ProjectSetup(o) => Some(render_project_setup(o)),
+        // The init steps stream during the run; the refresh agent's result is
+        // stated apart from them, so a failure never reads as successful
+        // preparation.
+        CommandOutcome::ProjectSetup(o) => Some(o.summary_line()),
         CommandOutcome::ProjectManage(o) => super::project::render_project_manage(o, json),
         CommandOutcome::Ready(o) => render_ready(o),
         CommandOutcome::ExecPrompt(o) => render_exec_prompt(o),
@@ -160,37 +162,6 @@ fn render_exec_workflow(o: &ExecWorkflowOutcome) -> Option<String> {
 
 fn render_init(_o: &InitOutcome) -> Option<String> {
     None
-}
-
-/// The init steps stream during the run; the refresh agent's result is stated
-/// apart from them, so a failure never reads as successful preparation.
-fn render_project_setup(o: &ProjectSetupOutcome) -> String {
-    let project = shell_words::quote(&o.project_name);
-    let images_failed = o.summary.images_failed();
-    match &o.audit {
-        AuditOutcome::NotOffered | AuditOutcome::Declined if images_failed => {
-            "Project setup did not prepare every image; review the failed steps above.".into()
-        }
-        AuditOutcome::NotOffered => "Project setup finished.".into(),
-        AuditOutcome::Declined => {
-            "Project setup finished; the Dockerfile refresh agent was not run.".into()
-        }
-        AuditOutcome::Completed => {
-            "Project setup finished; the Dockerfile refresh agent completed and the project \
-             images were rebuilt."
-                .into()
-        }
-        AuditOutcome::LaunchFailed(reason) => {
-            format!("The Dockerfile refresh agent could not be launched: {reason}. The project is kept. Resolve the launch error, then run `awman ready --project {project} --refresh` to retry.")
-        }
-        AuditOutcome::AuditFailed(reason) => {
-            format!("The Dockerfile refresh agent failed: {reason}. The project and its files are kept. Review the agent output and any file changes, fix the reported issue, then run `awman ready --project {project} --refresh` to retry.")
-        }
-        AuditOutcome::RebuildFailed(reason) => format!(
-            "The Dockerfile refresh agent completed, but rebuilding the project images failed: \
-             {reason}. The project and edited Dockerfiles are kept. Fix the reported build error, then run `awman ready --project {project}` to rebuild."
-        ),
-    }
 }
 
 fn render_ready(o: &ReadyOutcome) -> Option<String> {
@@ -402,23 +373,19 @@ mod tests {
 
     #[test]
     fn project_setup_failure_names_the_real_project_in_its_retry_command() {
+        use crate::command::project::setup::{AuditOutcome, ProjectSetupOutcome};
         let outcome = |name: &str, audit| ProjectSetupOutcome {
             project_name: name.into(),
             summary: Default::default(),
             audit,
         };
-        let text = render_project_setup(&outcome(
-            "web",
-            AuditOutcome::LaunchFailed("no image".into()),
-        ));
+        let text = outcome("web", AuditOutcome::LaunchFailed("no image".into())).summary_line();
         assert!(
             text.contains("run `awman ready --project web --refresh` to retry"),
             "{text}"
         );
-        let text = render_project_setup(&outcome(
-            "My App",
-            AuditOutcome::RebuildFailed("build failed".into()),
-        ));
+        let text =
+            outcome("My App", AuditOutcome::RebuildFailed("build failed".into())).summary_line();
         assert!(
             text.contains("run `awman ready --project 'My App'` to rebuild"),
             "{text}"

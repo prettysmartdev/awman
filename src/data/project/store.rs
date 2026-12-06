@@ -137,12 +137,19 @@ impl ProjectStoreError {
 }
 const NOT_AUTHORIZED: &str = "the authorization does not cover approving this project";
 const STALE_AUTHORIZATION: &str = "the authorization no longer matches the project record";
-/// A failed authorization check of the record in `dir`: a mismatch is an
-/// integrity failure, anything else the I/O error that stopped the check.
-fn stale_authorization(dir: &Path, error: DataError) -> ProjectStoreError {
+/// A failed authorization check of the record in `dir`: a mismatch is the
+/// integrity failure `mismatch`, a folder swapped for a link is a symlink
+/// escape, and anything else the I/O error that stopped the check.
+fn authorization_failure(
+    dir: &Path,
+    error: super::approval::ApprovalCheckError,
+    mismatch: &'static str,
+) -> ProjectStoreError {
+    use super::approval::ApprovalCheckError as E;
     match error {
-        DataError::Other(_) => ProjectStoreError::Integrity(STALE_AUTHORIZATION),
-        error => io(dir, error),
+        E::Mismatch => ProjectStoreError::Integrity(mismatch),
+        E::NotADirectory(path) => ProjectStoreError::SymlinkEscape { path },
+        E::Io(error) => io(dir, error),
     }
 }
 fn io(path: &Path, e: impl std::fmt::Display) -> ProjectStoreError {
@@ -664,7 +671,7 @@ impl ProjectStore {
     ) -> Result<ProjectRecord, ProjectStoreError> {
         access
             .require(access.project_id(), ProjectAction::Approve)
-            .map_err(|_| ProjectStoreError::Integrity(NOT_AUTHORIZED))?;
+            .map_err(|e| authorization_failure(&self.projects_dir, e, NOT_AUTHORIZED))?;
         let id = access.project_id();
         let _leases = self.mutation_leases(id)?;
         let _catalogue = self.catalogue_lock()?;
@@ -673,7 +680,7 @@ impl ProjectStore {
         Self::check_revision(&record, access.revision())?;
         access
             .verify_record(&record)
-            .map_err(|e| stale_authorization(&record.dir, e))?;
+            .map_err(|e| authorization_failure(&record.dir, e, STALE_AUTHORIZATION))?;
         if record.metadata.digest() != access.metadata_digest() {
             return Err(ProjectStoreError::Integrity(STALE_AUTHORIZATION));
         }
@@ -784,10 +791,10 @@ impl ProjectStore {
         let access = authorize(&candidate)?;
         access
             .require(id, ProjectAction::Approve)
-            .map_err(|_| ProjectStoreError::Integrity(NOT_AUTHORIZED))?;
+            .map_err(|e| authorization_failure(&candidate.dir, e, NOT_AUTHORIZED))?;
         access
             .verify_record(&candidate)
-            .map_err(|e| stale_authorization(&candidate.dir, e))?;
+            .map_err(|e| authorization_failure(&candidate.dir, e, STALE_AUTHORIZATION))?;
         // An ordinary-settings-only change keeps the approved metadata, so
         // its approval record is not rewritten.
         let metadata_changed = metadata.digest() != record.metadata.digest();

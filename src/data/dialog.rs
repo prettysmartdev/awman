@@ -57,12 +57,6 @@ pub enum DialogRequest {
     AgentSetup(AgentSetupState),
     MountScope(MountScopeState),
     AgentAuth(AgentAuthState),
-    QuitConfirm,
-    CloseTabConfirm,
-    /// Confirmation prompt opened when the user presses Ctrl+C while a
-    /// workflow is running. `y` aborts the workflow (kills the container,
-    /// returns the current step to Pending), `n`/`Esc` keeps it running.
-    WorkflowCancelConfirm,
     ConfigShow {
         rows: Vec<ConfigShowRow>,
         /// Initially selected row, so the dialog can reopen on the field the
@@ -249,9 +243,6 @@ impl DialogRequest {
             Self::AgentSetup(_) => "agent_setup",
             Self::MountScope(_) => "mount_scope",
             Self::AgentAuth(_) => "agent_auth",
-            Self::QuitConfirm => "quit_confirm",
-            Self::CloseTabConfirm => "close_tab_confirm",
-            Self::WorkflowCancelConfirm => "workflow_cancel_confirm",
             Self::ConfigShow { .. } => "config_show",
             Self::Loading { .. } => "loading",
             Self::Custom { .. } => "custom",
@@ -300,11 +291,7 @@ impl DialogRequest {
                 matches!(response,R::Char(key) if review.keys.iter().any(|(k,_)| k == key))
                     || matches!(response, R::Cancel | R::Dismissed)
             }
-            Self::QuitConfirm | Self::CloseTabConfirm => {
-                matches!(response, R::Yes | R::No | R::Cancel | R::Dismissed)
-            }
             Self::MountScope(_)
-            | Self::WorkflowCancelConfirm
             | Self::WorkflowControlBoard(_)
             | Self::WorkflowYoloCountdown(_)
             | Self::WorkflowStepConfirm(_)

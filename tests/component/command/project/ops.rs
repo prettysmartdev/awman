@@ -29,7 +29,7 @@ fn draft(name: &str, repos: Vec<RepoDraft>) -> ProjectDraft {
     }
 }
 fn codes(v: &ProjectValidation) -> Vec<String> {
-    v.issues.iter().map(|i| i.code.clone()).collect()
+    v.issues.iter().map(|i| i.code.to_string()).collect()
 }
 
 #[test]
@@ -74,6 +74,11 @@ fn project_owned_creation_saves_the_chosen_default_agent() {
     d.setup_source = SetupSource::Project;
     d.default_agent = Some("bad agent".into());
     assert!(codes(&f.ops().validate(&d)).contains(&"project_default_agent_invalid".into()));
+    // The refusal keeps the issue's own code, not a generic `project_invalid`.
+    assert_eq!(
+        f.ops().create(&d).unwrap_err().code,
+        "project_default_agent_invalid"
+    );
     s.finish();
 }
 /// Everything in the projects folder except awman's own lock directory.

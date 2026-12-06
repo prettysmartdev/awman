@@ -69,11 +69,17 @@ impl AgentsStatusCommand {
     fn run_once(
         &self,
         frontend: &mut dyn AgentsCommandFrontend,
-        tip: &str,
+        seed: u64,
     ) -> Result<AgentsStatusOutcome, CommandError> {
         self.runtime.availability()?;
         let tui = frontend.tui_context();
-        let overview = collect_available(self.runtime.as_ref(), tui.as_ref(), STATUS_COLLECT, tip)?;
+        let mut overview = collect_available(
+            self.runtime.as_ref(),
+            tui.as_ref(),
+            STATUS_COLLECT,
+            tips::tip_for(seed),
+        )?;
+        overview.tip_seed = seed;
         frontend.render_overview(&overview, false);
         Ok(AgentsStatusOutcome { overview })
     }
@@ -85,14 +91,14 @@ impl AgentsStatusCommand {
     async fn run_watch(
         &self,
         frontend: &mut dyn AgentsCommandFrontend,
-        tip: &str,
+        seed: u64,
     ) -> Result<std::convert::Infallible, CommandError> {
         let cancel = frontend.begin_watch();
         let _cancel_on_drop = cancel.clone().drop_guard();
         while !cancel.is_cancelled() {
             let runtime = self.runtime.clone();
             let tui = frontend.tui_context();
-            let tip = tip.to_owned();
+            let tip = tips::tip_for(seed);
             let worker_cancel = cancel.clone();
             // A separate observation thread cannot hold Tokio shutdown hostage
             // if a native provider cannot interrupt an in-flight read.
@@ -100,14 +106,14 @@ impl AgentsStatusCommand {
             std::thread::spawn(move || {
                 let overview =
                     crate::engine::host_cli::with_collection_cancel(worker_cancel, || {
-                        collect_overview(runtime.as_ref(), tui.as_ref(), STATUS_COLLECT, &tip)
+                        collect_overview(runtime.as_ref(), tui.as_ref(), STATUS_COLLECT, tip)
                             .unwrap_or_else(|e| {
-                                AgentsOverview::unavailable(runtime.as_ref(), e.to_string(), &tip)
+                                AgentsOverview::unavailable(runtime.as_ref(), e.to_string(), tip)
                             })
                     });
                 let _ = send.send(overview);
             });
-            let overview = tokio::select! {
+            let mut overview = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => {
                     // The runtime observes the same cancellation and reaps pending CLI calls.
@@ -125,6 +131,7 @@ impl AgentsStatusCommand {
             if cancel.is_cancelled() {
                 break;
             }
+            overview.tip_seed = seed;
             frontend.render_overview(&overview, true);
             tokio::select! {
                 biased;
@@ -149,10 +156,10 @@ impl Command for AgentsStatusCommand {
         mut frontend: Self::Frontend,
     ) -> Result<Self::Outcome, CommandError> {
         // One tip per run, so a watch footer does not flicker between tips.
-        let tip = tips::select_random_tip();
+        let seed = tips::tip_seed();
         if !self.flags.watch {
-            return self.run_once(frontend.as_mut(), tip);
+            return self.run_once(frontend.as_mut(), seed);
         }
-        match self.run_watch(frontend.as_mut(), tip).await? {}
+        match self.run_watch(frontend.as_mut(), seed).await? {}
     }
 }

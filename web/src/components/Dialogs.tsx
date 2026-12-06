@@ -23,8 +23,7 @@ export function dialogScope(r: DialogRequest): DialogScope {
     case 'workflow_control_board': return 'control_board';
     case 'workflow_step_confirm': return 'step_confirm';
     case 'workflow_yolo_countdown': return 'yolo';
-    case 'workflow_cancel_confirm': return 'yes_no';
-    case 'quit_confirm': case 'close_tab_confirm': case 'key_setup_notice': case 'mount_scope': return r.kind;
+    case 'key_setup_notice': case 'mount_scope': return r.kind;
     default: return 'other';
   }
 }
@@ -76,8 +75,6 @@ export function DialogRenderer({ dialog, client, connection, readOnly = false, o
   const [error, setError] = useState('');
   const [reviewed, setReviewed] = useState(false);
   const markReviewed = useCallback(() => setReviewed(true), []);
-  const promptKind = r.kind === 'quit_confirm' || r.kind === 'close_tab_confirm' || r.kind === 'workflow_cancel_confirm' ? r.kind : null;
-  const { prompt, error: promptError } = usePrompt(client, promptKind);
   const disabled = readOnly || sent;
   const answer = useCallback((response: DialogResponse) => {
     // A countdown is a non-answering overlay (the engine publishes it as
@@ -129,11 +126,9 @@ export function DialogRenderer({ dialog, client, connection, readOnly = false, o
     if (r.kind === 'config_show' && (action.startsWith('nav.') || action === 'config.newEntry' || action === 'dialog.submit' || action === 'dialog.dismiss')) return false;
     if (action === 'dialog.dismiss') { if (r.kind === 'workflow_yolo_countdown' && !countdownOwnsEscape()) return false; dismiss(); return; }
     if (action === 'dialog.submit') { submit(); return; }
-    if (action === 'dialog.yes') { if (r.kind === 'workflow_cancel_confirm') char('a'); else answer({ kind: 'yes' }); return; }
-    if (action === 'dialog.no') { answer(r.kind === 'workflow_cancel_confirm' ? { kind: 'dismissed' } : { kind: 'no' }); return; }
+    if (action === 'dialog.yes') { answer({ kind: 'yes' }); return; }
+    if (action === 'dialog.no') { answer({ kind: 'no' }); return; }
     if (action === 'dialog.cancel') { answer({ kind: 'cancel' }); return; }
-    if (action === 'dialog.quit') { answer({ kind: 'yes' }); return; }
-    if (action === 'dialog.closeTab') { answer({ kind: 'no' }); return; }
     if (action === 'mountScope.gitRoot') { char('r'); return; }
     if (action === 'mountScope.cwd') { char('c'); return; }
     if (action === 'workflow.control') { board(); return; }
@@ -159,7 +154,6 @@ export function DialogRenderer({ dialog, client, connection, readOnly = false, o
     case 'workflow_control_board': title = !r.can_dismiss && r.failure_lines.length ? 'Workflow Control — step failed' : r.can_dismiss ? 'Workflow Control (step running)' : 'Workflow Control'; content = <><p>Step: {r.step_name}</p><p>Focused step: {r.focused_step_name} · {r.parallel_peers_running}/{r.parallel_peer_count} peers running{r.in_parallel_group ? ' · parallel group' : ''}</p>{r.status_line && <p role="status">{r.status_line}</p>}{r.failure_lines.map((line, i) => <p role={r.can_dismiss ? 'status' : 'alert'} key={i}>{line}</p>)}{r.launch_next_label && <p>{r.launch_next_label}</p>}<div className="board-actions">{boardChoices.map(([action, label, key, available, reason]) => <div className={action === 'wfc.abort' || action === 'wfc.retryFailedPeer' ? 'board-danger' : ''} key={action}><button className={action === 'wfc.abort' || action === 'wfc.retryFailedPeer' ? 'secondary danger' : action === 'wfc.nextNewContainer' ? '' : 'secondary'} disabled={disabled || !available} onClick={() => char(key)}>{label}</button>{(reason || !available) && <p className="hint">{reason ?? 'Unavailable in the current workflow state.'}</p>}</div>)}</div><button className="secondary" disabled={disabled} onClick={dismiss}>{r.can_dismiss ? 'Close' : 'Pause'}</button></>; break;
     case 'workflow_step_confirm': title = 'Step Complete'; content = <><p>Step '{r.completed_step}' done. Advance to '{r.next_step}'?</p><div className="actions"><button className="secondary" disabled={disabled} onClick={dismiss}>Pause</button><button className="secondary" disabled={disabled} onClick={board}>Workflow</button><button disabled={disabled} onClick={() => char('>')}>Next</button></div></>; break;
     case 'workflow_yolo_countdown': title = countdownPresentation(r.countdown_kind, r.remaining_secs).title; content = <><p>Step: {r.step_name}</p><p>{countdownPresentation(r.countdown_kind, r.remaining_secs).label}</p><div className="actions"><button disabled={disabled} onClick={countdown}>Cancel countdown</button><button className="secondary" disabled={disabled} onClick={board}>Workflow</button></div></>; break;
-    case 'quit_confirm': case 'close_tab_confirm': case 'workflow_cancel_confirm': title = prompt?.title ?? 'Loading prompt…'; content = <>{promptError && <p role="alert">{promptError}</p>}{prompt && <><p className="prose">{prompt.body}</p><PromptButtons prompt={prompt} disabled={disabled} choose={value => { if (r.kind === 'workflow_cancel_confirm') answer(value === FRONTEND_CHOICE.cancelWorkflow ? { kind: 'char', value: 'a' } : { kind: 'dismissed' }); else answer({ kind: value === FRONTEND_CHOICE.quit ? 'yes' : value === FRONTEND_CHOICE.closeTab ? 'no' : 'cancel' }); }} /></>}</>; break;
     case 'loading': content = <p role="status" aria-busy="true">Loading…</p>; break;
     case 'key_setup_notice': content = <><p className="prose">{r.body}</p><div className="actions"><button onClick={() => void copyText(r.copy_key).catch(() => setError('Copy failed.'))}>Copy key</button><button className="secondary" onClick={() => void copyText(r.copy_zshrc_snippet).catch(() => setError('Copy failed.'))}>Copy snippet</button><button className="secondary" onClick={onLocalDismiss}>Dismiss</button></div></>; break;
     case 'terminal_release': content = r.terminal_id ? <TerminalPanel client={client} terminalId={r.terminal_id} title={r.title} readOnly={readOnly} onMounted={mounted} /> : <><p>Waiting for the engine terminal.</p><button disabled={disabled} onClick={() => answer({ kind: 'yes' })}>Continue</button></>; break;

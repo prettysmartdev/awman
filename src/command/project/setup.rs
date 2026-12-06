@@ -261,6 +261,39 @@ pub struct ProjectSetupOutcome {
     pub audit: AuditOutcome,
 }
 
+impl ProjectSetupOutcome {
+    /// The run's result in one sentence, with the next step when the refresh
+    /// or an image build failed. Every frontend shows it after the steps.
+    pub fn summary_line(&self) -> String {
+        let project = super::actions::shell_quote(&self.project_name);
+        let images_failed = self.summary.images_failed();
+        match &self.audit {
+            AuditOutcome::NotOffered | AuditOutcome::Declined if images_failed => {
+                "Project setup did not prepare every image; review the failed steps above.".into()
+            }
+            AuditOutcome::NotOffered => "Project setup finished.".into(),
+            AuditOutcome::Declined => {
+                "Project setup finished; the Dockerfile refresh agent was not run.".into()
+            }
+            AuditOutcome::Completed => {
+                "Project setup finished; the Dockerfile refresh agent completed and the project \
+                 images were rebuilt."
+                    .into()
+            }
+            AuditOutcome::LaunchFailed(reason) => {
+                format!("The Dockerfile refresh agent could not be launched: {reason}. The project is kept. Resolve the launch error, then run `awman ready --project {project} --refresh` to retry.")
+            }
+            AuditOutcome::AuditFailed(reason) => {
+                format!("The Dockerfile refresh agent failed: {reason}. The project and its files are kept. Review the agent output and any file changes, fix the reported issue, then run `awman ready --project {project} --refresh` to retry.")
+            }
+            AuditOutcome::RebuildFailed(reason) => format!(
+                "The Dockerfile refresh agent completed, but rebuilding the project images failed: \
+                 {reason}. The project and edited Dockerfiles are kept. Fix the reported build error, then run `awman ready --project {project}` to rebuild."
+            ),
+        }
+    }
+}
+
 impl AuditOutcome {
     /// The refresh was attempted and did not complete.
     pub fn is_failure(&self) -> bool {

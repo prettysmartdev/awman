@@ -1128,9 +1128,6 @@ impl App {
                 DialogRequest::AgentSetup(state) => Dialog::AgentSetup(state),
                 DialogRequest::MountScope(state) => Dialog::MountScope(state),
                 DialogRequest::AgentAuth(state) => Dialog::AgentAuth(state),
-                DialogRequest::QuitConfirm => Dialog::QuitConfirm,
-                DialogRequest::CloseTabConfirm => Dialog::CloseTabConfirm,
-                DialogRequest::WorkflowCancelConfirm => Dialog::WorkflowCancelConfirm,
                 DialogRequest::ConfigShow {
                     rows,
                     selected,

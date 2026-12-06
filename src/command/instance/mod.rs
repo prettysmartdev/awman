@@ -808,6 +808,7 @@ impl EngineInstance {
         .with_pty_size(tab_pty_size)
         .with_squad_attach(squad_attach);
 
+        let mut messages = frontend.messages.clone();
         let command_name = parsed.path.join(" ");
         let path_owned: Vec<String> = parsed.path.clone();
         let session_for_state = Arc::clone(&session);
@@ -905,6 +906,15 @@ impl EngineInstance {
                         // workflow. Keep their state on the heap rather than
                         // copying it through the blocking worker's stack.
                         let result = Box::pin(dispatch.run_command(&path_refs)).await;
+                        // Project setup states its result, and any retry
+                        // command, after the steps it streamed.
+                        if let Ok(outcome @ CommandOutcome::ProjectSetup(setup)) = &result {
+                            use crate::data::message::UserMessageSink;
+                            match outcome.exit_code() {
+                                0 => messages.info(setup.summary_line()),
+                                _ => messages.error_msg(setup.summary_line()),
+                            }
+                        }
                         command_bytes.wait_drained().await;
                         result
                     }));

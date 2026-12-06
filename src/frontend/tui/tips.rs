@@ -30,16 +30,16 @@ pub const TIPS: &[&str] = &[
     "Press `a` on a squad task card to follow its current run across workflow steps.",
 ];
 
-/// The footer tip for one dashboard run: either the core tip or a TUI key tip.
-///
-/// Derived from the core tip, which core picks once per run, so a watched
+/// The footer tip for one dashboard run, drawn from the core tips followed by
+/// the TUI key tips with the seed core published for the run, so a watched
 /// dashboard keeps one tip instead of flickering between them.
-pub fn dashboard_tip(core_tip: &str) -> &str {
-    let total = crate::command::commands::agents::tips::TIPS.len() + TIPS.len();
-    let seed = core_tip.bytes().fold(0usize, |acc, b| {
-        acc.wrapping_mul(31).wrapping_add(usize::from(b))
-    });
-    TIPS.get(seed % total).copied().unwrap_or(core_tip)
+pub fn dashboard_tip(seed: u64) -> &'static str {
+    let core = crate::command::commands::agents::tips::TIPS;
+    let index = (seed % (core.len() + TIPS.len()) as u64) as usize;
+    core.get(index)
+        .or_else(|| TIPS.get(index - core.len()))
+        .copied()
+        .unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -48,15 +48,11 @@ mod tests {
     use crate::command::commands::agents::tips::TIPS as CORE_TIPS;
 
     #[test]
-    fn dashboard_tip_is_stable_and_draws_from_both_lists() {
-        let mut saw_core = false;
-        let mut saw_tui = false;
-        for core in CORE_TIPS {
-            let tip = dashboard_tip(core);
-            assert_eq!(tip, dashboard_tip(core));
-            saw_core |= tip == *core;
-            saw_tui |= TIPS.contains(&tip);
-        }
-        assert!(saw_core && saw_tui);
+    fn dashboard_tip_indexes_the_combined_list() {
+        let total = (CORE_TIPS.len() + TIPS.len()) as u64;
+        assert_eq!(dashboard_tip(0), CORE_TIPS[0]);
+        assert_eq!(dashboard_tip(CORE_TIPS.len() as u64), TIPS[0]);
+        assert_eq!(dashboard_tip(total - 1), TIPS[TIPS.len() - 1]);
+        assert_eq!(dashboard_tip(total), CORE_TIPS[0]);
     }
 }

@@ -756,16 +756,7 @@ impl CommandError {
     /// resource 404, anything else 500.
     pub fn http_status(&self) -> u16 {
         match self {
-            Self::Project(e) => match e.code {
-                "project_not_found" => 404,
-                "project_name_conflict"
-                | "project_dir_conflict"
-                | "project_revision_conflict"
-                | "project_needs_approval"
-                | "project_in_use" => 409,
-                "project_binding_unauthorized" | "project_observer_forbidden" => 403,
-                _ => 400,
-            },
+            Self::Project(e) => crate::command::project::ops::project_status(e.code),
             Self::ProjectNotFound { .. } => 404,
             Self::ProjectBindingUnauthorized { .. } | Self::ProjectObserverForbidden => 403,
             Self::ProjectNeedsApproval { .. }

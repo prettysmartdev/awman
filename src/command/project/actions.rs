@@ -3,9 +3,9 @@
 //!
 //! The TUI and browser render exactly this projection (key hints, buttons,
 //! owner-shell guidance); they never decide availability themselves. Its help
-//! text names fixes only as `awman` commands; a frontend adds its own next
-//! step keyed by the action's unavailable reason. The
-//! projection is advisory presentation data: every operation re-checks
+//! text is complete and names fixes only as `awman` commands, so frontends
+//! show it as is and use the unavailable reason only to disable the action.
+//! The projection is advisory presentation data: every operation re-checks
 //! authority when it runs.
 use crate::data::project::{
     lease::{ProjectLeaseStore, ProjectUseOwner},

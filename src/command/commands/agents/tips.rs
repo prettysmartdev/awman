@@ -9,8 +9,7 @@
 //! during that review.
 
 /// Tips shown at the bottom of the agents dashboard, grouped by topic. The tip
-/// displayed on any given invocation is selected by [`select_random_tip`]
-/// using the current unix-second as a seed.
+/// displayed on any given invocation is [`tip_for`] the run's [`tip_seed`].
 pub const TIPS: &[&str] = &[
     // ── Getting started ──────────────────────────────────────────────────────
     "`awman init` sets up the current Git repo; add `--agent codex` to pick a different agent.",
@@ -122,13 +121,18 @@ pub const TIPS: &[&str] = &[
     "`daemon.features.worker.push.workDirs.roots` lets API sessions use any repo cloned under one.",
 ];
 
-/// Select a tip using the current unix-second as a seed. Seconds (not nanos)
+/// A seed for one run's tip: the current unix second. Seconds (not nanos)
 /// are used because nanosecond timers on common platforms are often multiples
-/// of `TIPS.len()`, defeating variance.
-pub fn select_random_tip() -> &'static str {
-    let secs = std::time::SystemTime::now()
+/// of `TIPS.len()`, defeating variance. Published with the overview so a
+/// frontend with its own tips can draw from the combined list.
+pub fn tip_seed() -> u64 {
+    std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
-        .as_secs();
-    TIPS[(secs % TIPS.len() as u64) as usize]
+        .as_secs()
+}
+
+/// The core tip `seed` selects.
+pub fn tip_for(seed: u64) -> &'static str {
+    TIPS[(seed % TIPS.len() as u64) as usize]
 }
