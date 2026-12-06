@@ -228,6 +228,7 @@ impl UserMessageSink for Stalled {
     fn replay_queued(&mut self) {}
 }
 
+#[async_trait::async_trait]
 impl AcpFrontend for Stalled {
     fn render_update(&mut self, update: SessionUpdate) {
         if let SessionUpdate::AgentMessageChunk { chunk } = update {
@@ -239,7 +240,7 @@ impl AcpFrontend for Stalled {
             }
         }
     }
-    fn request_permission(&mut self, _request: PermissionRequest) -> PermissionDecision {
+    async fn request_permission(&mut self, _request: PermissionRequest) -> PermissionDecision {
         self.asked.fetch_add(1, Ordering::SeqCst);
         self.decisions
             .get_mut()
@@ -247,7 +248,7 @@ impl AcpFrontend for Stalled {
             .recv()
             .unwrap_or(PermissionDecision::Cancelled)
     }
-    fn next_prompt(&mut self) -> Option<String> {
+    async fn next_prompt(&mut self) -> Option<String> {
         self.prompts.get_mut().unwrap().recv().unwrap_or(None)
     }
 }

@@ -30,9 +30,7 @@ use crate::engine::agent_output::{FinalMessageSink, OutputStream, Translated};
 use async_trait::async_trait;
 
 use crate::command::commands::agent_auth::{AgentAuthDecision, AgentAuthFrontend};
-use crate::command::commands::agent_setup::{
-    AgentSetupDecision, AgentSetupFrontend, HasAgentFrontend,
-};
+use crate::command::commands::agent_setup::HasAgentFrontend;
 use crate::command::commands::agents::AgentsCommandFrontend;
 use crate::command::commands::config::{ConfigCommandFrontend, ConfigEditRequest, ConfigFieldRow};
 use crate::command::commands::edit::EditCommandFrontend;
@@ -1026,22 +1024,6 @@ impl MountScopeFrontend for ApiDispatchFrontend {
     }
 }
 
-// ─── AgentSetupFrontend ─────────────────────────────────────────────────────
-
-impl AgentSetupFrontend for ApiDispatchFrontend {
-    fn ask_agent_setup(
-        &mut self,
-        _requested: &AgentName,
-        _default: &AgentName,
-        default_available: bool,
-        _image_only: bool,
-    ) -> Result<AgentSetupDecision, CommandError> {
-        Ok(self.headless.agent_setup(default_available))
-    }
-
-    fn record_fallback(&mut self, _requested: &AgentName, _fallback: &AgentName) {}
-}
-
 // ─── AgentAuthFrontend ──────────────────────────────────────────────────────
 
 impl AgentAuthFrontend for ApiDispatchFrontend {
@@ -1955,6 +1937,7 @@ impl crate::command::commands::agent_setup::AgentLaunchFrontend for ApiDispatchF
     }
 }
 
+#[async_trait::async_trait]
 impl AcpFrontend for ApiDispatchFrontend {
     fn render_update(&mut self, update: SessionUpdate) {
         self.event_bus.emit(EventPayload::StatusMessage {
@@ -1963,11 +1946,11 @@ impl AcpFrontend for ApiDispatchFrontend {
         });
     }
 
-    fn request_permission(&mut self, request: PermissionRequest) -> PermissionDecision {
+    async fn request_permission(&mut self, request: PermissionRequest) -> PermissionDecision {
         self.headless.acp_permission(&request.options)
     }
 
-    fn next_prompt(&mut self) -> Option<String> {
+    async fn next_prompt(&mut self) -> Option<String> {
         None
     }
 }

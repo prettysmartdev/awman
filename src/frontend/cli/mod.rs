@@ -165,6 +165,11 @@ pub(crate) fn format_error(err: &CommandError) -> String {
         | CommandError::AgentDockerfilesMissing { .. }
         | CommandError::WorkflowRepairExhausted { .. }
         | CommandError::SquadProjectWorkflowUnsupported { .. } => err.to_string(),
+        CommandError::ProjectAgentImageUnavailable { .. }
+        | CommandError::AgentDefinitionDeclined { .. }
+        | CommandError::AuthoringWorkspaceReadOnly { .. }
+        | CommandError::SeedExists { .. }
+        | CommandError::RepoTree(_) => err.to_string(),
         CommandError::NativeCapabilityUnavailable(_)
         | CommandError::AutomationFailed { .. }
         | CommandError::InvalidRequest(_) => err.to_string(),

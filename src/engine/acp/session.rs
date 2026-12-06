@@ -489,7 +489,7 @@ impl AcpSession {
         loop {
             let prompt = match next.take() {
                 Some(prompt) => prompt,
-                None => match frontend.next_prompt() {
+                None => match frontend.next_prompt().await {
                     Some(prompt) => prompt,
                     // `None` means the whole awman session ends, so also use
                     // the normal execution cancellation path instead of
@@ -587,7 +587,7 @@ impl AcpSession {
         let decision = if matches!(self.permissions, PermissionPolicy::AutoApprove) {
             PermissionDecision::approve(&request.options)
         } else {
-            frontend.request_permission(request.clone())
+            frontend.request_permission(request.clone()).await
         };
         self.respond_permission(request.request_id, decision).await
     }
@@ -825,12 +825,13 @@ mod start_mode_tests {
         fn write_message(&mut self, _message: crate::data::message::UserMessage) {}
         fn replay_queued(&mut self) {}
     }
+    #[async_trait::async_trait]
     impl AcpFrontend for NoPrompts {
         fn render_update(&mut self, _update: SessionUpdate) {}
-        fn request_permission(&mut self, _request: PermissionRequest) -> PermissionDecision {
+        async fn request_permission(&mut self, _request: PermissionRequest) -> PermissionDecision {
             PermissionDecision::Cancelled
         }
-        fn next_prompt(&mut self) -> Option<String> {
+        async fn next_prompt(&mut self) -> Option<String> {
             None
         }
     }

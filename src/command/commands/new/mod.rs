@@ -11,8 +11,8 @@ use crate::command::commands::Command;
 use crate::command::dispatch::{BuildContext, Engines};
 use crate::command::error::CommandError;
 use crate::command::project::authoring::{
-    missing_dirs, prepare_authoring, remove_unused_seed, AuthoringModes, AuthoringRequest,
-    PreparedAuthoring,
+    missing_dirs, prepare_authoring, remove_unused_seed, require_authoring_runtime, AuthoringModes,
+    AuthoringRequest, PreparedAuthoring,
 };
 use crate::data::fs::{SkillDirs, WorkflowDirs};
 use crate::data::message::{MessageLevel, UserMessage, UserMessageSink};
@@ -78,12 +78,14 @@ struct CreatedSeed {
     dirs: Vec<std::path::PathBuf>,
 }
 
-/// Resolve the agent, admit a named-project launch and resolve credentials
-/// before any seed exists. Config-level directory overlays are the only
-/// extra mounts a creation session adds.
+/// Resolve the agent and admit a named-project launch before any seed
+/// exists. Config-level directory overlays are the only extra mounts a
+/// creation session adds. A repository-scope seed is written into the
+/// workspace; a `--global` one is staged.
 async fn prepare_new(
     command: &NewCommand,
     label: &str,
+    global: bool,
     frontend: &mut dyn NewCommandFrontend,
 ) -> Result<PreparedAuthoring, CommandError> {
     let collected =
@@ -101,6 +103,7 @@ async fn prepare_new(
                 &collected,
             ),
             modes: command.modes,
+            writes_workspace: !global,
         },
         frontend,
     )
@@ -209,19 +212,19 @@ fn write_seed(
         path,
         "creation target escapes its root",
     )?;
-    let tree = RepoTree::open(root).map_err(|e| CommandError::Other(e.to_string()))?;
+    let tree = RepoTree::open(root)?;
     let rel = tree
         .relative(path)
-        .ok_or_else(|| CommandError::Other("creation target escapes its root".into()))?;
-    match tree
-        .create_new(&rel, body.as_bytes())
-        .map_err(|e| CommandError::Other(e.to_string()))?
-    {
+        .ok_or_else(|| crate::data::error::DataError::InvalidPath {
+            path: path.to_path_buf(),
+            reason: "creation target escapes its root".into(),
+        })
+        .map_err(CommandError::Data)?;
+    match tree.create_new(&rel, body.as_bytes())? {
         CreateOutcome::Created => Ok(()),
-        CreateOutcome::Existing => Err(CommandError::Other(format!(
-            "{} already exists",
-            path.display()
-        ))),
+        CreateOutcome::Existing => Err(CommandError::SeedExists {
+            path: path.to_path_buf(),
+        }),
     }
 }
 

@@ -83,7 +83,6 @@ pub(super) fn render_dialog(dialog: &dialogs::Dialog, area: Rect, frame: &mut Fr
         dialogs::Dialog::WorkflowYoloCountdown(state) => {
             workflow::render_yolo_countdown(state, area, frame)
         }
-        dialogs::Dialog::AgentSetup(state) => misc::render_agent_setup(state, area, frame),
         dialogs::Dialog::MountScope(state) => misc::render_mount_scope(state, area, frame),
         dialogs::Dialog::AgentAuth(state) => misc::render_agent_auth(state, area, frame),
         dialogs::Dialog::ConfigShow(state) => {

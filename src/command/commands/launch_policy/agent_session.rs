@@ -1,5 +1,7 @@
 //! Shared container-agent launch and wait services for creation and editing.
 
+use std::sync::Arc;
+
 use tokio_util::sync::CancellationToken;
 
 use super::LaunchPolicy;
@@ -7,19 +9,23 @@ use crate::command::dispatch::Engines;
 use crate::command::error::CommandError;
 use crate::command::launch::LaunchReportFrontend;
 use crate::data::agent_policy::ResolvedAgentPolicy;
+use crate::data::config::overlays::ContextOverlaySpec;
 use crate::data::message::{MessageLevel, UserMessage};
+use crate::data::project::ResolvedProjectWorkspace;
 use crate::data::session::{AgentName, Session};
+use crate::data::workspace::WorkspaceAccess;
 use crate::engine::agent::AgentRunOptions;
 use crate::engine::agent_runtime::{AgentExitInfo, AgentInstance};
 use crate::engine::auth::AgentCredentials;
 use crate::engine::error::EngineError;
+use crate::engine::overlay::ContextOverlay;
 
 pub struct AgentSessionRequest<'a> {
     pub label: &'a str,
     pub agent: &'a AgentName,
-    /// The caller supplies the prompt, overlays and mode flags.
+    /// The caller supplies the prompt, overlays, mode flags and (in a named
+    /// project) the admitted plan.
     pub run_opts: AgentRunOptions,
-    pub credentials: AgentCredentials,
     /// The policy step's decision (`PreparedAuthoring::policy`).
     pub policy: ResolvedAgentPolicy,
 }
@@ -36,13 +42,13 @@ pub async fn build_instance(
     engines: &Engines,
     session: &Session,
     request: &AgentSessionRequest<'_>,
+    credentials: AgentCredentials,
     frontend: &mut dyn LaunchReportFrontend,
 ) -> Result<Box<dyn AgentInstance>, CommandError> {
     let AgentSessionRequest {
         label,
         agent,
         run_opts,
-        credentials,
         policy,
     } = request;
     // The build step every launch shares (the same source identity guard,
@@ -60,7 +66,7 @@ pub async fn build_instance(
                 policy.workspace_access,
                 &engines.agent_engine,
             ),
-            credentials: credentials.clone(),
+            credentials,
             policy: *policy,
             step: None,
             facts: crate::command::launch::launch_facts(engines, agent, run_opts),
@@ -94,19 +100,22 @@ pub fn resolve_agent(
         })
 }
 
+/// The credentials step every launch shares, run after the image is ready:
+/// refreshed near expiry, and the refresh's host ping never resolves an
+/// executable in the session's roots or the admitted plan's.
 pub async fn resolve_credentials(
     engines: &Engines,
     session: &Session,
     agent: &AgentName,
+    plan: Option<&Arc<ResolvedProjectWorkspace>>,
     label: &str,
     frontend: &mut dyn LaunchReportFrontend,
 ) -> Result<AgentCredentials, CommandError> {
-    // The credentials step every launch shares (refreshed near expiry).
-    let resolved = crate::command::launch::credentials::launch_credentials_async(
+    let resolved = crate::command::launch::credentials::launch_credentials(
         engines,
         &engines.agent_engine,
         session,
-        None,
+        plan,
         agent,
     )
     .await
@@ -125,10 +134,43 @@ pub async fn resolve_credentials(
     Ok(resolved.credentials)
 }
 
+/// An authoring launch's context overlays and system prompt. Resolution
+/// reads Git and creates directories, so it runs off the executor (as in
+/// `chat`) and its messages are replayed after.
+pub async fn resolve_context(
+    engines: &Engines,
+    session: &Session,
+    specs: &[ContextOverlaySpec],
+    agent: &AgentName,
+    access: Option<WorkspaceAccess>,
+    frontend: &mut dyn LaunchReportFrontend,
+) -> Result<(Vec<ContextOverlay>, Option<String>), CommandError> {
+    let (session, git, specs, agent) = (
+        session.clone(),
+        engines.git_engine.clone(),
+        specs.to_vec(),
+        agent.clone(),
+    );
+    let (resolved, messages) = crate::command::launch::off_executor(move || {
+        let policy = LaunchPolicy::for_session(&session).with_git(&git);
+        let policy = match access {
+            Some(access) => policy.with_workspace_access(access),
+            None => policy,
+        };
+        let mut messages = crate::command::launch::BufferedLaunchReports::default();
+        let resolved = policy.resolve_context_overlays(&specs, &agent, None, None, &mut messages);
+        Ok((resolved, messages))
+    })
+    .await?;
+    messages.replay(frontend);
+    resolved
+}
+
 /// Launch an agent, own its selected I/O until waiting and draining complete,
 /// and propagate cancellation through the shared session lifecycle. A wait
-/// error is distinct from a launch failure. The image is made ready first,
-/// exactly as for chat (design.md "Agent launch pipeline").
+/// error is distinct from a launch failure. The image is made ready, then the
+/// credentials are resolved, exactly as for chat (design.md "Agent launch
+/// pipeline").
 pub async fn run_agent_session(
     engines: &Engines,
     session: &Session,
@@ -154,7 +196,17 @@ pub async fn run_agent_session(
     {
         return Err(launch_failed(frontend, error));
     }
-    let instance = build_instance(engines, session, &request, frontend)
+    let credentials = resolve_credentials(
+        engines,
+        session,
+        request.agent,
+        request.run_opts.workspace_plan.as_ref(),
+        label,
+        frontend,
+    )
+    .await
+    .map_err(AgentSessionError::Launch)?;
+    let instance = build_instance(engines, session, &request, credentials, frontend)
         .await
         .map_err(AgentSessionError::Launch)?;
     if cancel.is_cancelled() {

@@ -321,8 +321,8 @@ impl Engines {
             .as_ref()
             .ok_or(EngineError::NotImplemented(
                 "this command does not yet route to the sandbox runtime \
-                 (sbx); set runtime.kind to \"docker\" or \
-                 \"apple\" to use it here",
+                 (sbx); select a container runtime with \
+                 `awman config set runtime.kind docker` (or `apple`) to use it here",
             ))
     }
 

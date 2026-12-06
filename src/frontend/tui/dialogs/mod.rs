@@ -61,7 +61,6 @@ pub enum Dialog {
     WorkflowControlBoard(WorkflowControlBoardState),
     WorkflowYoloCountdown(WorkflowYoloCountdownState),
     WorkflowStepConfirm(WorkflowStepConfirmState),
-    AgentSetup(AgentSetupState),
     MountScope(MountScopeState),
     AgentAuth(AgentAuthState),
     /// The `Ctrl-Q` work-queue panel and its item body view (WI 0143).

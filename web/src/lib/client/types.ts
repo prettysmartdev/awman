@@ -887,14 +887,6 @@ export interface WorkflowStepConfirmState {
   next_step: string;
 }
 
-// Rust: data::dialog::AgentSetupState
-export interface AgentSetupState {
-  agent_name: string;
-  image_only: boolean;
-  has_fallback: boolean;
-  fallback_name: string | null;
-}
-
 // Rust: data::dialog::MountScopeState
 export interface MountScopeState {
   git_root: string;
@@ -1049,7 +1041,6 @@ export type DialogRequest =
   | ({ kind: 'workflow_control_board' } & WorkflowControlBoardState)
   | ({ kind: 'workflow_yolo_countdown' } & WorkflowYoloCountdownState)
   | ({ kind: 'workflow_step_confirm' } & WorkflowStepConfirmState)
-  | ({ kind: 'agent_setup' } & AgentSetupState)
   | ({ kind: 'mount_scope' } & MountScopeState)
   | ({ kind: 'agent_auth' } & AgentAuthState)
   | { kind: 'config_show'; rows: ConfigShowRow[]; selected: number; rejected: ConfigShowRejectedEdit | null }
@@ -1777,7 +1768,6 @@ export const DIALOG_REQUEST_TYPES = [
   'workflow_control_board',
   'workflow_yolo_countdown',
   'workflow_step_confirm',
-  'agent_setup',
   'mount_scope',
   'agent_auth',
   'config_show',

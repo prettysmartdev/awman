@@ -35,10 +35,14 @@ impl AuditLauncher for CommandAuditLauncher {
         frontend: &mut dyn AgentImageFrontend,
     ) -> Result<BuiltAudit, EngineError> {
         let engines = &self.engines;
-        let access = options
-            .workspace_plan
-            .as_ref()
-            .map_or(WorkspaceAccess::ReadWrite, |plan| plan.access());
+        let access = crate::command::commands::workspace_access::admit_workspace_access(
+            options
+                .workspace_plan
+                .as_ref()
+                .map_or(WorkspaceAccess::ReadWrite, |plan| plan.access()),
+            options.allow_docker,
+            &engines.agent_engine,
+        )?;
         // An audit must edit its Dockerfile: it asks for the agent's `auto`
         // mode (a default, so an agent without one runs at its own level and
         // the user is told). It never runs yolo.
@@ -51,9 +55,8 @@ impl AuditLauncher for CommandAuditLauncher {
                     value: true,
                     explicit: false,
                 },
-                requested_access: access,
+                workspace_access: access,
                 launch: LaunchModeDecision::Stdio,
-                allow_docker: options.allow_docker,
                 non_interactive: options.non_interactive,
                 model_requested: options.model.is_some(),
             },
@@ -67,7 +70,7 @@ impl AuditLauncher for CommandAuditLauncher {
         }
         // Resolving may refresh a near-expiry credential on the host: a
         // blocking step, kept off the async executor.
-        let resolved_credentials = credentials::launch_credentials_async(
+        let resolved_credentials = credentials::launch_credentials(
             engines,
             &engines.agent_engine,
             session,

@@ -595,11 +595,6 @@ pub(super) fn handle_dialog_char(app: &mut App, c: char) {
             app.active_dialog = None;
             app.command_dialog_active = false;
         }
-        Some(Dialog::AgentSetup { .. }) => {
-            app.send_dialog_response(DialogResponse::Char(c));
-            app.active_dialog = None;
-            app.command_dialog_active = false;
-        }
         Some(Dialog::AgentAuth { .. }) => {
             app.send_dialog_response(DialogResponse::Char(c));
             app.active_dialog = None;

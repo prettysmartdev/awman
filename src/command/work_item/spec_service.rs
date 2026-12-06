@@ -16,9 +16,9 @@ use super::{
     ResolvedWorkItem, WorkItemCreationTarget, WorkItemError, WorkItemOrigin, WorkItemResolver,
 };
 use crate::command::commands::launch_policy::agent_session::{
-    build_instance, run_agent_session, AgentSessionError, AgentSessionRequest,
+    build_instance, resolve_context, resolve_credentials, run_agent_session, AgentSessionError,
+    AgentSessionRequest,
 };
-use crate::command::commands::launch_policy::LaunchPolicy;
 use crate::command::commands::prompt_templates::render_new_spec_prompt;
 use crate::command::dispatch::Engines;
 use crate::command::error::CommandError;
@@ -29,7 +29,6 @@ use crate::data::prompt::Prompt;
 use crate::data::session::{AgentName, Session};
 use crate::engine::agent::AgentRunOptions;
 use crate::engine::agent_runtime::AgentExitInfo;
-use crate::engine::auth::AgentCredentials;
 use crate::engine::error::EngineError;
 use crate::engine::issue::IssueSource;
 
@@ -189,6 +188,8 @@ pub(crate) async fn create_new_spec(
 ) -> Result<NewSpecOutcome, CommandError> {
     const LABEL: &str = "new spec";
     let non_interactive = modes.non_interactive;
+    // Before any question or lookup: the agent can run here at all.
+    crate::command::project::authoring::require_authoring_runtime(engines, LABEL, frontend)?;
     crate::command::commands::edit::require_repository_mount(&session, frontend, LABEL, "a spec")?;
     let git_root = session.git_root().to_path_buf();
     let config = session.effective_config();
@@ -286,18 +287,12 @@ pub(crate) async fn create_new_spec(
             (kind, title, summary)
         }
     };
-    if let WorkItemCreationTarget::Local { .. } = &target {
-        if engines.agent_engine.read_only_workspace() {
-            return Err(CommandError::Other(
-                "a spec cannot be created through a read-only repository mount".into(),
-            ));
-        }
-    }
     let collected = session
         .effective_config()
         .collected_overlays(Vec::new(), None, None)?;
-    // Agent, named-project admission (bindings, trust, plan, leases) and
-    // credentials: all before a local file or a remote draft exists.
+    // Agent and named-project admission (bindings, trust, plan, leases):
+    // all before a local file or a remote draft exists. A local work item is
+    // written in the workspace; a remote one through a draft.
     let prepared = crate::command::project::authoring::prepare_authoring(
         engines,
         &session,
@@ -308,6 +303,7 @@ pub(crate) async fn create_new_spec(
                 &collected,
             ),
             modes,
+            writes_workspace: matches!(target, WorkItemCreationTarget::Local { .. }),
         },
         frontend,
     )
@@ -324,9 +320,7 @@ pub(crate) async fn create_new_spec(
     let workspace_access = prepared.workspace_access();
     let agent_policy = prepared.policy();
     let crate::command::project::authoring::PreparedAuthoring {
-        credentials,
-        project: admission,
-        ..
+        project: admission, ..
     } = prepared;
     match target {
         WorkItemCreationTarget::Local { directory } => {
@@ -340,18 +334,15 @@ pub(crate) async fn create_new_spec(
                     .guest_path(&directory)
                     .map_err(|e| report_command(frontend, LABEL, e))?;
             }
-            let policy = LaunchPolicy::for_session(&session).with_git(&engines.git_engine);
-            let policy = match workspace_access {
-                Some(access) => policy.with_workspace_access(access),
-                None => policy,
-            };
-            let (context_overlays, system_prompt) = policy.resolve_context_overlays(
+            let (context_overlays, system_prompt) = resolve_context(
+                engines,
+                &session,
                 &collected.context_overlays,
                 &agent,
-                None,
-                None,
+                workspace_access,
                 frontend,
-            )?;
+            )
+            .await?;
             let number = crate::data::fs::work_item_files::next_work_item_number(&directory)
                 .map_err(|e| report_data(frontend, LABEL, "failed to number the work item", e))?;
             let body = apply_work_item_template(
@@ -418,7 +409,6 @@ pub(crate) async fn create_new_spec(
                     label: LABEL,
                     agent: &agent,
                     run_opts,
-                    credentials,
                     policy: agent_policy,
                 },
                 cancel,
@@ -470,7 +460,6 @@ pub(crate) async fn create_new_spec(
                 RemoteSpecEdit {
                     agent: &agent,
                     run_opts,
-                    credentials,
                     policy: agent_policy,
                     source,
                     mode: DraftSyncMode::Create {
@@ -514,7 +503,6 @@ pub struct RemoteSpecEdit<'a> {
     pub agent: &'a AgentName,
     /// The run's flags; the prompt and context overlays are filled in here.
     pub run_opts: AgentRunOptions,
-    pub credentials: AgentCredentials,
     /// The policy step's decision (`PreparedAuthoring::policy`).
     pub policy: crate::data::agent_policy::ResolvedAgentPolicy,
     pub source: Arc<dyn IssueSource>,
@@ -540,8 +528,9 @@ pub struct RemoteSpecEdit<'a> {
 /// The one authoring launch that does not use `run_agent_session`
 /// (design.md "Agent launch pipeline"): the draft must exist between image
 /// readiness and the build, and its sync reports to the frontend while the
-/// agent runs. It keeps the shared launching message, terminal hand-off and
-/// cancellation stop. The runtime rule was decided by `prepare_authoring`.
+/// agent runs. It keeps the shared image, credentials, launching message,
+/// terminal hand-off and cancellation stop. The runtime rule was decided by
+/// `require_authoring_runtime`.
 pub async fn run_remote_spec_edit(
     engines: &Engines,
     session: &Session,
@@ -566,7 +555,6 @@ pub async fn run_remote_spec_edit_with_overlays(
     let RemoteSpecEdit {
         agent,
         mut run_opts,
-        credentials,
         policy: agent_policy,
         source,
         mode,
@@ -581,8 +569,18 @@ pub async fn run_remote_spec_edit_with_overlays(
     if cancel.is_cancelled() {
         return Err(CommandError::Aborted);
     }
-    // The image is ready before a draft exists, exactly as for chat.
+    // The image is ready, then the credentials resolved, before a draft
+    // exists, exactly as for chat.
     crate::command::launch::ensure_image(engines, session, agent, frontend).await?;
+    let credentials = resolve_credentials(
+        engines,
+        session,
+        agent,
+        run_opts.workspace_plan.as_ref(),
+        label,
+        frontend,
+    )
+    .await?;
     let git_root = session.git_root().to_path_buf();
     let origin_url = engines.git_engine.remote_effective_url(&git_root, "origin");
     let mut collected = session
@@ -622,18 +620,15 @@ pub async fn run_remote_spec_edit_with_overlays(
     };
     let instance = {
         // A named project's admitted plan declares the context access.
-        let policy = LaunchPolicy::for_session(session).with_git(&engines.git_engine);
-        let policy = match &run_opts.workspace_plan {
-            Some(plan) => policy.with_workspace_access(plan.access()),
-            None => policy,
-        };
-        let resolved = policy.resolve_context_overlays(
+        let resolved = resolve_context(
+            engines,
+            session,
             &collected.context_overlays,
             agent,
-            None,
-            None,
+            run_opts.workspace_plan.as_ref().map(|plan| plan.access()),
             &mut *frontend,
-        );
+        )
+        .await;
         match resolved {
             Ok((context_overlays, system_prompt)) => {
                 run_opts.context_overlays = context_overlays;
@@ -650,9 +645,9 @@ pub async fn run_remote_spec_edit_with_overlays(
                         label,
                         agent,
                         run_opts,
-                        credentials,
                         policy: agent_policy,
                     },
+                    credentials,
                     frontend,
                 )
                 .await

@@ -523,21 +523,18 @@ impl CommandLayerFactory {
             agent_session: None,
         };
         let def = launch_engine.resolve_definition(session, &runtime.step_agent)?;
-        // Entering the settings profile and resolving credentials (which may
-        // refresh a near-expiry credential on the host) both block, so they
-        // run on the blocking pool. Credentials mirror the same step in
-        // `chat` and `exec_prompt`; the build step folds them into the
-        // paradigm-appropriate option (container env vars, or — under sbx —
-        // `sbx secret set` registration).
-        let (mut profile, credentials) = {
-            let engines = self.engines.clone();
-            let launch_engine = launch_engine.clone();
+        // Entering the settings profile blocks, so it runs on the blocking
+        // pool. Credentials mirror the same step in `chat` and `exec_prompt`
+        // (resolved off the executor, refreshed near expiry); the build step
+        // folds them into the paradigm-appropriate option (container env
+        // vars, or — under sbx — `sbx secret set` registration).
+        let mut profile = {
+            let runtime_handle = self.engines.runtime.clone();
             let session = session.clone();
-            let plan = self.project_plan.clone();
             let agent = runtime.step_agent.clone();
             let run_opts = run_opts.clone();
             tokio::task::spawn_blocking(move || {
-                let profile =
+                Ok::<_, EngineError>(
                     crate::command::commands::launch_policy::settings_profile::ProfileGuard::new(
                         crate::command::commands::launch_policy::settings_profile::enter_sync(
                             &session,
@@ -545,22 +542,23 @@ impl CommandLayerFactory {
                             &request,
                             &run_opts,
                             &def,
-                            engines.runtime.clone(),
+                            runtime_handle.clone(),
                         )?,
-                        engines.runtime.clone(),
-                    );
-                let credentials = crate::command::launch::credentials::launch_credentials(
-                    &engines,
-                    &launch_engine,
-                    &session,
-                    plan.as_deref(),
-                    &agent,
-                )?;
-                Ok::<_, EngineError>((profile, credentials))
+                        runtime_handle,
+                    ),
+                )
             })
             .await
             .map_err(|e| EngineError::Other(format!("preparing workflow step failed: {e}")))??
         };
+        let credentials = crate::command::launch::credentials::launch_credentials(
+            &self.engines,
+            &launch_engine,
+            session,
+            self.project_plan.as_ref(),
+            &runtime.step_agent,
+        )
+        .await?;
         run_opts.profile_state = profile.get().map(|p| p.run_state());
         if let Some(warning) = &credentials.warning {
             self.shared.lock().unwrap().write_message(UserMessage {

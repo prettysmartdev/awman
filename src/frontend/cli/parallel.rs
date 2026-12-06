@@ -30,7 +30,6 @@ use crate::engine::workflow::actions::{
 use crate::engine::workflow::frontend::{EngineHandles, WorkflowFrontend};
 
 use crate::command::commands::agent_auth::{AgentAuthDecision, AgentAuthFrontend};
-use crate::command::commands::agent_setup::{AgentSetupDecision, AgentSetupFrontend};
 use crate::command::commands::exec_workflow::{
     ExecWorkflowCommandFrontend, WorkflowResumeDecision, WorkflowResumePrompt, WorkflowSummary,
 };
@@ -315,23 +314,6 @@ impl MountScopeFrontend for CliParallelFrontend {
         cwd: &Path,
     ) -> Result<MountScopeDecision, CommandError> {
         self.inner.ask_mount_scope(git_root, cwd)
-    }
-}
-
-impl AgentSetupFrontend for CliParallelFrontend {
-    fn ask_agent_setup(
-        &mut self,
-        requested: &AgentName,
-        default: &AgentName,
-        default_available: bool,
-        image_only: bool,
-    ) -> Result<AgentSetupDecision, CommandError> {
-        self.inner
-            .ask_agent_setup(requested, default, default_available, image_only)
-    }
-
-    fn record_fallback(&mut self, requested: &AgentName, fallback: &AgentName) {
-        self.inner.record_fallback(requested, fallback);
     }
 }
 

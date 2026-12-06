@@ -34,11 +34,13 @@ impl EditCommonFlags {
         &'a self,
         label: &'a str,
         other_guest_paths: Vec<std::path::PathBuf>,
+        writes_workspace: bool,
     ) -> AuthoringRequest<'a> {
         AuthoringRequest {
             label,
             agent: &self.agent,
             other_guest_paths,
+            writes_workspace,
             modes: AuthoringModes {
                 yolo: self.yolo,
                 auto: self.auto,
@@ -195,9 +197,19 @@ pub struct SaveFailure {
     pub published: Vec<std::path::PathBuf>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Why an edit's agent session did not succeed.
+#[derive(Debug, thiserror::Error)]
+pub enum EditExecutionFailure {
+    #[error("agent exited with code {0}")]
+    Exited(i32),
+    /// Waiting for the started agent failed.
+    #[error("failed to wait for the agent: {0}")]
+    Wait(#[source] crate::engine::error::EngineError),
+}
+
+#[derive(Debug)]
 pub struct EditSessionFailure {
-    pub execution: Option<String>,
+    pub execution: Option<EditExecutionFailure>,
     pub save: Option<SaveFailure>,
     pub changed: Vec<String>,
 }
@@ -213,7 +225,7 @@ pub enum EditError {
 fn render_session_failure(failure: &EditSessionFailure) -> String {
     let mut reasons = Vec::new();
     if let Some(execution) = &failure.execution {
-        reasons.push(execution.clone());
+        reasons.push(execution.to_string());
     }
     if let Some(save) = &failure.save {
         reasons.push(format!("saving failed: {}", save.message));
@@ -229,14 +241,14 @@ pub fn conclude(
     label: &str,
     target: EditTarget,
     flags: &EditCommonFlags,
-    execution: Result<i32, String>,
+    execution: Result<i32, crate::engine::error::EngineError>,
     save: Result<SaveSummary, SaveFailure>,
     sink: &mut dyn UserMessageSink,
 ) -> Result<EditOutcome, CommandError> {
     let execution = match execution {
         Ok(0) => None,
-        Ok(code) => Some(format!("agent exited with code {code}")),
-        Err(text) => Some(text),
+        Ok(code) => Some(EditExecutionFailure::Exited(code)),
+        Err(error) => Some(EditExecutionFailure::Wait(error)),
     };
     match save {
         Ok(summary) if execution.is_none() => Ok(EditOutcome {
@@ -386,6 +398,18 @@ impl Command for EditCommand {
         self,
         mut frontend: Self::Frontend,
     ) -> Result<Self::Outcome, CommandError> {
+        let kind = match &self.sub {
+            EditSubcommand::Spec(_) => EditKind::Spec,
+            EditSubcommand::Workflow(_) => EditKind::Workflow,
+            EditSubcommand::Skill(_) => EditKind::Skill,
+            EditSubcommand::Agent(_) => EditKind::Agent,
+        };
+        // Before any lookup or question: an edit runs only where its agent can.
+        crate::command::project::authoring::require_authoring_runtime(
+            &self.engines,
+            kind.label(),
+            frontend.as_mut(),
+        )?;
         let outcome = match self.sub.clone() {
             EditSubcommand::Spec(flags) => spec::run(&self, flags, frontend.as_mut()).await?,
             EditSubcommand::Workflow(flags) => {
@@ -421,7 +445,7 @@ pub(crate) fn require_repository_mount(
         session.git_root(),
         frontend,
     )?;
-    if mount != crate::data::fs::path_guard::canonicalize_lenient(session.git_root()) {
+    if mount.current_dir_only().is_some() {
         let message = format!(
             "editing {what} requires the repository mount; the selected current-directory mount cannot be used"
         );

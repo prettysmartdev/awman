@@ -26,20 +26,6 @@ impl MountScopeFrontend for Scaffolder {
         panic!("scaffolding must not mount a runtime")
     }
 }
-impl AgentSetupFrontend for Scaffolder {
-    fn ask_agent_setup(
-        &mut self,
-        _: &AgentName,
-        _: &AgentName,
-        _: bool,
-        _: bool,
-    ) -> Result<AgentSetupDecision, CommandError> {
-        panic!("scaffolding must not set up an agent")
-    }
-    fn record_fallback(&mut self, _: &AgentName, _: &AgentName) {
-        panic!("scaffolding must not resolve an agent fallback")
-    }
-}
 impl AgentAuthFrontend for Scaffolder {
     fn ask_agent_auth_consent(
         &mut self,

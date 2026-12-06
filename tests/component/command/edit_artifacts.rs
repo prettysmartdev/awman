@@ -46,18 +46,6 @@ impl MountScopeFrontend for Front {
         Ok(self.0 .1.unwrap_or(MountScopeDecision::MountGitRoot))
     }
 }
-impl AgentSetupFrontend for Front {
-    fn ask_agent_setup(
-        &mut self,
-        _: &AgentName,
-        _: &AgentName,
-        _: bool,
-        _: bool,
-    ) -> Result<AgentSetupDecision, CommandError> {
-        Ok(AgentSetupDecision::Abort)
-    }
-    fn record_fallback(&mut self, _: &AgentName, _: &AgentName) {}
-}
 impl AgentAuthFrontend for Front {
     fn ask_agent_auth_consent(
         &mut self,

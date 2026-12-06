@@ -25,24 +25,51 @@ pub trait MountScopeFrontend: UserMessageSink + Send + Sync {
 
 pub struct MountScope;
 
+/// What [`MountScope::resolve`] decided, with the canonical path to mount.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MountRoot {
+    /// The whole Git root (also when the working directory is the root and
+    /// nothing was asked).
+    GitRoot(PathBuf),
+    /// Only the working directory below the Git root.
+    CurrentDir(PathBuf),
+}
+
+impl MountRoot {
+    /// The directory to mount.
+    pub fn into_path(self) -> PathBuf {
+        match self {
+            Self::GitRoot(path) | Self::CurrentDir(path) => path,
+        }
+    }
+
+    /// The working directory when only it is mounted.
+    pub fn current_dir_only(self) -> Option<PathBuf> {
+        match self {
+            Self::GitRoot(_) => None,
+            Self::CurrentDir(path) => Some(path),
+        }
+    }
+}
+
 impl MountScope {
-    /// Resolve the effective mount path. Calls the frontend only when the two
-    /// paths differ; otherwise returns `git_root` unconditionally.
+    /// Decide what to mount. Calls the frontend only when the two paths
+    /// differ; otherwise the Git root is mounted without asking.
     pub fn resolve(
         cwd: &Path,
         git_root: &Path,
         frontend: &mut dyn MountScopeFrontend,
-    ) -> Result<PathBuf, CommandError> {
+    ) -> Result<MountRoot, CommandError> {
         let cwd_canon = cwd.canonicalize().unwrap_or_else(|_| cwd.to_path_buf());
         let root_canon = git_root
             .canonicalize()
             .unwrap_or_else(|_| git_root.to_path_buf());
         if cwd_canon == root_canon {
-            return Ok(root_canon);
+            return Ok(MountRoot::GitRoot(root_canon));
         }
         match frontend.ask_mount_scope(&root_canon, &cwd_canon)? {
-            MountScopeDecision::MountGitRoot => Ok(root_canon),
-            MountScopeDecision::MountCurrentDirOnly => Ok(cwd_canon),
+            MountScopeDecision::MountGitRoot => Ok(MountRoot::GitRoot(root_canon)),
+            MountScopeDecision::MountCurrentDirOnly => Ok(MountRoot::CurrentDir(cwd_canon)),
             MountScopeDecision::Abort => Err(CommandError::Aborted),
         }
     }

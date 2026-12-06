@@ -8,44 +8,6 @@
 use super::super::*;
 use crate::frontend::tui::dialogs;
 
-pub(crate) fn render_agent_setup(state: &dialogs::AgentSetupState, area: Rect, frame: &mut Frame) {
-    let title = if state.image_only {
-        format!("Build {} image?", state.agent_name)
-    } else {
-        format!("Set up {}?", state.agent_name)
-    };
-    let title_w = unicode_width::UnicodeWidthStr::width(title.as_str()) as u16 + 4;
-    let fallback_w = state
-        .fallback_name
-        .as_deref()
-        .map(unicode_width::UnicodeWidthStr::width)
-        .unwrap_or(0) as u16
-        + 22;
-    let width = title_w
-        .max(fallback_w)
-        .max(55)
-        .min(area.width.saturating_sub(4));
-    let height = if state.has_fallback && state.fallback_name.is_some() {
-        10
-    } else {
-        9
-    };
-    let dialog_area = dialogs::centered_fixed(width, height, area);
-    let inner = dialogs::render_dialog_frame(&title, Color::Yellow, dialog_area, frame);
-    let mut lines = vec![Line::from(""), Line::from("  [y] Yes   [n] No")];
-    if state.has_fallback {
-        if let Some(ref fb) = state.fallback_name {
-            lines.push(Line::from(format!("  [f] Fallback to {fb}")));
-        }
-    }
-    lines.push(Line::from(""));
-    lines.push(Line::from(Span::styled(
-        "  [Esc] Abort",
-        Style::default().fg(Color::DarkGray),
-    )));
-    frame.render_widget(Paragraph::new(lines), inner);
-}
-
 pub(crate) fn render_mount_scope(state: &dialogs::MountScopeState, area: Rect, frame: &mut Frame) {
     // Paths can be long — auto-grow to fit, but cap to area.
     let path_w = unicode_width::UnicodeWidthStr::width(state.git_root.as_str())

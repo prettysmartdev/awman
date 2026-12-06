@@ -9,12 +9,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::command::dispatch::Engines;
+use crate::command::error::CommandError;
 use crate::data::project::ResolvedProjectWorkspace;
 use crate::data::session::{AgentName, Session};
 use crate::engine::agent::AgentEngine;
 use crate::engine::auth::{AgentCredentials, CredentialDelivery};
-use crate::engine::credential_refresh::{CredentialRefreshMonitor, RefreshOutcome};
-use crate::engine::error::EngineError;
+use crate::engine::credential_refresh::RefreshOutcome;
 
 /// A launch never waits longer than this for a host credential refresh.
 pub(crate) const CREDENTIAL_REFRESH_WAIT: Duration = Duration::from_secs(30);
@@ -26,34 +26,47 @@ pub(crate) struct LaunchCredentials {
     pub warning: Option<String>,
 }
 
-/// Blocking: may wait up to [`CREDENTIAL_REFRESH_WAIT`] for a host refresh.
-/// Async callers run it on the blocking pool.
-pub(crate) fn launch_credentials(
+/// Resolve on the blocking pool (keychain and credential-file reads), refresh
+/// a near-expiry file-delivered credential on the executor (bounded by
+/// [`CREDENTIAL_REFRESH_WAIT`]), then resolve again on the blocking pool.
+pub(crate) async fn launch_credentials(
     engines: &Engines,
-    launch_engine: &AgentEngine,
+    launch_engine: &Arc<AgentEngine>,
     session: &Session,
-    plan: Option<&ResolvedProjectWorkspace>,
+    plan: Option<&Arc<ResolvedProjectWorkspace>>,
     agent: &AgentName,
-) -> Result<LaunchCredentials, EngineError> {
-    let credentials =
-        launch_engine.resolve_launch_credentials(&engines.auth_engine, session, agent)?;
-    let file_delivered = !engines.runtime.capabilities().kit_declarative
-        && matches!(credentials.delivery, CredentialDelivery::File(_));
-    // Only a launch that can refresh reads the host credential's expiry.
-    let Some(monitor) = engines
-        .credential_monitor
-        .clone()
-        .filter(|_| file_delivered && near_expiry(engines, session, agent))
-    else {
+) -> Result<LaunchCredentials, CommandError> {
+    let resolve = |check_expiry: bool| {
+        let (engines, launch_engine, session, agent) = (
+            engines.clone(),
+            launch_engine.clone(),
+            session.clone(),
+            agent.clone(),
+        );
+        super::off_executor(move || {
+            let credentials =
+                launch_engine.resolve_launch_credentials(&engines.auth_engine, &session, &agent)?;
+            // Only a launch that can refresh reads the host credential's expiry.
+            let refresh = check_expiry
+                && engines.credential_monitor.is_some()
+                && !engines.runtime.capabilities().kit_declarative
+                && matches!(credentials.delivery, CredentialDelivery::File(_))
+                && near_expiry(&engines, &session, &agent);
+            Ok((credentials, refresh))
+        })
+    };
+    let (credentials, refresh) = resolve(true).await?;
+    let Some(monitor) = engines.credential_monitor.clone().filter(|_| refresh) else {
         return Ok(LaunchCredentials {
             credentials,
             warning: None,
         });
     };
-    let outcome = refresh_blocking(monitor, agent.clone(), ping_excluded_roots(session, plan));
+    monitor.add_checkout_roots(ping_excluded_roots(session, plan.map(|p| &**p)));
+    let outcome = monitor.refresh_now(agent, CREDENTIAL_REFRESH_WAIT).await;
     let warning = refresh_warning(&outcome);
     let credentials = if matches!(outcome, RefreshOutcome::Refreshed { .. }) {
-        launch_engine.resolve_launch_credentials(&engines.auth_engine, session, agent)?
+        resolve(false).await?.0
     } else {
         credentials
     };
@@ -61,31 +74,6 @@ pub(crate) fn launch_credentials(
         credentials,
         warning,
     })
-}
-
-/// [`launch_credentials`] on the blocking pool, for async callers.
-pub(crate) async fn launch_credentials_async(
-    engines: &Engines,
-    launch_engine: &Arc<AgentEngine>,
-    session: &Session,
-    plan: Option<&Arc<ResolvedProjectWorkspace>>,
-    agent: &AgentName,
-) -> Result<LaunchCredentials, crate::command::error::CommandError> {
-    let (engines, launch_engine, session, plan, agent) = (
-        engines.clone(),
-        launch_engine.clone(),
-        session.clone(),
-        plan.cloned(),
-        agent.clone(),
-    );
-    tokio::task::spawn_blocking(move || {
-        launch_credentials(&engines, &launch_engine, &session, plan.as_deref(), &agent)
-    })
-    .await
-    .map_err(|e| {
-        crate::command::error::CommandError::Other(format!("resolving credentials failed: {e}"))
-    })?
-    .map_err(Into::into)
 }
 
 fn near_expiry(engines: &Engines, session: &Session, agent: &AgentName) -> bool {
@@ -123,30 +111,6 @@ pub(crate) fn ping_excluded_roots(
         roots.extend(plan.host_roots());
     }
     roots
-}
-
-/// Drive one bounded refresh on a short-lived current-thread runtime, so
-/// synchronous callers (the workflow step factory) need no runtime of their
-/// own.
-pub(crate) fn refresh_blocking(
-    monitor: Arc<CredentialRefreshMonitor>,
-    agent: AgentName,
-    checkout_roots: Vec<PathBuf>,
-) -> RefreshOutcome {
-    monitor.add_checkout_roots(checkout_roots);
-    std::thread::scope(|scope| {
-        scope
-            .spawn(move || {
-                let runtime = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                    .map_err(|e| format!("credential refresh worker could not start: {e}"))?;
-                Ok(runtime.block_on(monitor.refresh_now(&agent, CREDENTIAL_REFRESH_WAIT)))
-            })
-            .join()
-            .unwrap_or_else(|_| Err("credential refresh worker stopped unexpectedly".to_string()))
-            .unwrap_or_else(|remediation| RefreshOutcome::Stale { remediation })
-    })
 }
 
 pub(crate) fn refresh_warning(outcome: &RefreshOutcome) -> Option<String> {

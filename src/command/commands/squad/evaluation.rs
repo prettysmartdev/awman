@@ -814,7 +814,7 @@ impl LocalTaskEvaluator {
         // typed error keeps its class and code, and the daemon log says
         // where it happened.
         // The credentials step every launch shares (refreshed near expiry).
-        let credentials = crate::command::launch::credentials::launch_credentials_async(
+        let credentials = crate::command::launch::credentials::launch_credentials(
             &self.engines,
             &launch_engine,
             &session,

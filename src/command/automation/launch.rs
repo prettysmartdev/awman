@@ -685,11 +685,10 @@ impl HeadlessRun {
         use crate::data::automation_records::TurnRecord;
         use crate::data::automation_store::{operation_digest, Operation, Reservation};
         let execution_id = snapshot.execution_id.clone();
-        let other = |e: crate::data::error::DataError| CommandError::Other(e.to_string());
         if let Some(events) = &host.events {
             events.ensure_available()?;
         }
-        let lease = host.store.acquire_lease(&execution_id).map_err(other)?;
+        let lease = host.store.acquire_lease(&execution_id)?;
         super::controller::reserve_execution_record(
             &host,
             &execution_id,
@@ -698,14 +697,11 @@ impl HeadlessRun {
             runtime,
             requested_native,
             timeouts,
-        )
-        .map_err(CommandError::Other)?;
+        )?;
         let request_id = uuid::Uuid::new_v4();
-        let digest =
-            operation_digest(Operation::SubmitTurn, &execution_id, 0, task).map_err(other)?;
+        let digest = operation_digest(Operation::SubmitTurn, &execution_id, 0, task)?;
         // Every page: a long command history must not reuse an ordinal.
-        let ordinal = super::controller::next_turn_ordinal(&host.store, &host.command_id)
-            .map_err(CommandError::Other)?;
+        let ordinal = super::controller::next_turn_ordinal(&host.store, &host.command_id)?;
         let turn = TurnRecord {
             request_id,
             turn_id: crate::data::ids::TurnId::new(),
@@ -728,18 +724,16 @@ impl HeadlessRun {
         };
         snapshot.revision = 1;
         snapshot.active_turn_id = Some(turn.turn_id.clone());
-        host.store
-            .reserve_turn(
-                Reservation {
-                    turn: turn.clone(),
-                    owner_key: host.owner_key.clone(),
-                    digest,
-                    snapshot: snapshot.clone(),
-                    publication: None,
-                },
-                0,
-            )
-            .map_err(other)?;
+        host.store.reserve_turn(
+            Reservation {
+                turn: turn.clone(),
+                owner_key: host.owner_key.clone(),
+                digest,
+                snapshot: snapshot.clone(),
+                publication: None,
+            },
+            0,
+        )?;
         let run = Self {
             host,
             snapshot,

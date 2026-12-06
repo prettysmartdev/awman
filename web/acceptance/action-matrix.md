@@ -260,7 +260,6 @@ Legend: parity `engine_trace` = identical engine-side outcome for the scripted a
 | `dialog.workflow_control_board` | DialogRequest::workflow_control_board | Choose the workflow's next move | arrows, Enter, r, p, Ctrl+C, Esc | frontend_frame: DialogRequest{kind: workflow_control_board} ⇒ Char('>' \| 'v' \| '^' \| '<' \| 'f' \| 'r' \| 'p' \| 'a') \| Dismissed (see wfc.*) | board buttons `see wfc.*` | dialog: Dialog sheet: workflow control | present | `frontend_protocol` | engine | required | wire_frame |
 | `dialog.workflow_yolo_countdown` | DialogRequest::workflow_yolo_countdown | See and stop an automatic advance | Esc / Ctrl+W / Ctrl+A / Ctrl+D / Ctrl+S | frontend_frame: DialogRequest{kind: workflow_yolo_countdown} ⇒ CancelCountdown \| WorkflowRequest open_control_board \| tab switch | Nonmodal stage countdown banner preserves engine cancel/board buttons and timer text `Esc / Ctrl+W` (alt `Alt+W`) | dialog: Countdown banner | present | `frontend_protocol` | engine | required | wire_frame |
 | `dialog.workflow_step_confirm` | DialogRequest::workflow_step_confirm | Confirm the next workflow step | Enter / Esc / Ctrl+W | frontend_frame: DialogRequest{kind: workflow_step_confirm} ⇒ Char('>') \| Dismissed \| Char('W') | Next / Pause / Workflow buttons `Enter / Esc / Ctrl+W` (alt `Alt+W`) | dialog: Dialog sheet: step confirmation | present | `frontend_protocol` | engine | required | wire_frame |
-| `dialog.agent_setup` | DialogRequest::agent_setup | Choose how to set an agent up | y / n / f / Esc (f only when a fallback exists) | frontend_frame: DialogRequest{kind: agent_setup} ⇒ Char(key) \| Dismissed | buttons per offered key `keys` | dialog: Dialog sheet | present | `frontend_protocol` | engine | required | wire_frame |
 | `dialog.mount_scope` | DialogRequest::mount_scope | Choose the directory the agent can see | r / c / a / Esc | frontend_frame: DialogRequest{kind: mount_scope} ⇒ Char('r'\|'c') \| Dismissed | Git root / Current directory buttons (web key g sends Char('r'); the TUI key is r) `g / c / Esc` | dialog: Dialog sheet | present | `frontend_protocol` | engine | required | wire_frame |
 | `dialog.agent_auth` | DialogRequest::agent_auth | Choose how the agent authenticates | y / n / o / Esc (accept, decline, decline once) | frontend_frame: DialogRequest{kind: agent_auth} ⇒ Char(key) \| Dismissed | buttons per offered key `keys` | dialog: Dialog sheet | present | `frontend_protocol` | engine | required | wire_frame |
 | `dialog.quit_confirm` | DialogRequest::quit_confirm | Confirm quitting the instance | Ctrl+C / Esc | frontend_frame: DialogRequest{kind: quit_confirm} ⇒ Yes (then Quit) \| Dismissed | Quit / Cancel buttons `Ctrl+C / Esc` | dialog: Dialog sheet | present | `frontend_protocol` | engine | required | wire_frame |
@@ -348,13 +347,13 @@ None.
 
 | status | rows |
 |---|---|
-| required | 223 |
-| total | 223 |
+| required | 222 |
+| total | 222 |
 
 ## Entry-point counts
 
 | entry | rows |
 |---|---|
-| present | 218 |
+| present | 217 |
 | unavailable | 5 |
-| total | 223 |
+| total | 222 |

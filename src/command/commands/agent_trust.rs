@@ -320,10 +320,9 @@ pub fn ensure_agent_trusted(
             AgentRegistry::record_approval(env, def, root)?;
             Ok(TrustOutcome::Approved)
         }
-        TrustDecision::Decline => Err(CommandError::Other(format!(
-            "agent definition '{}' was not approved",
-            agent.as_str()
-        ))),
+        TrustDecision::Decline => Err(CommandError::AgentDefinitionDeclined {
+            agent: agent.as_str().to_string(),
+        }),
     }
 }
 

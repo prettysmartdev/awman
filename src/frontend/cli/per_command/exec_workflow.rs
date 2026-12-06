@@ -1,7 +1,7 @@
 //! `ExecWorkflowCommandFrontend` impl for the CLI.
 //!
 //! All supertraits (`UserMessageSink`, `AgentFrontend`, `WorkflowFrontend`,
-//! `MountScopeFrontend`, `AgentSetupFrontend`, `AgentAuthFrontend`,
+//! `MountScopeFrontend`, `AgentAuthFrontend`,
 //! `WorktreeLifecycleFrontend`) are implemented elsewhere in
 //! `src/frontend/cli/`; this file only carries the trait's own methods
 //! (PTY gating, the summary, and the resume prompts).

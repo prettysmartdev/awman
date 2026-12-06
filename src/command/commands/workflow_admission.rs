@@ -428,7 +428,12 @@ impl<'a> WorkflowAdmission<'a> {
                     });
                 }
                 LaunchPolicy::resolve_agent_policy_for(
-                    policy_request(self.flags, &a.agent, a.access, a.model_requested),
+                    policy_request(
+                        self.flags,
+                        &a.agent,
+                        admit_workspace_access(a.access, self.flags.allow_docker, engine)?,
+                        a.model_requested,
+                    ),
                     &resolved,
                     engine,
                 )?;
@@ -465,10 +470,12 @@ impl<'a> WorkflowAdmission<'a> {
 }
 
 /// The policy request of one workflow agent, fed the command's flags.
+use crate::command::commands::workspace_access::admit_workspace_access;
+
 fn policy_request<'r>(
     flags: &ExecWorkflowCommandFlags,
     agent: &'r AgentName,
-    access: WorkspaceAccess,
+    workspace_access: WorkspaceAccess,
     model_requested: bool,
 ) -> AgentPolicyRequest<'r> {
     AgentPolicyRequest {
@@ -482,9 +489,8 @@ fn policy_request<'r>(
             value: flags.auto,
             explicit: flags.auto_explicit,
         },
-        requested_access: access,
+        workspace_access,
         launch: LaunchModeDecision::Stdio,
-        allow_docker: flags.allow_docker,
         non_interactive: flags.non_interactive,
         model_requested,
     }
@@ -502,7 +508,12 @@ pub(crate) fn workflow_agent_policy(
     model_requested: bool,
 ) -> Result<AgentPolicyOutcome, CommandError> {
     LaunchPolicy::for_session(session).resolve_agent_policy(
-        policy_request(flags, agent, access, model_requested),
+        policy_request(
+            flags,
+            agent,
+            admit_workspace_access(access, flags.allow_docker, &engines.agent_engine)?,
+            model_requested,
+        ),
         &engines.agent_engine,
     )
 }

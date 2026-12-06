@@ -5573,38 +5573,6 @@
       "parity": "wire_frame"
     },
     {
-      "id": "dialog.agent_setup",
-      "screen": "dialogs",
-      "title": "DialogRequest::agent_setup",
-      "tui": {
-        "key": "y / n / f / Esc (f only when a fallback exists)",
-        "interaction": "rendered from the request; wording from the engine"
-      },
-      "daemon": {
-        "kind": "frontend_frame",
-        "detail": "DialogRequest{kind: agent_setup} ⇒ Char(key) | Dismissed"
-      },
-      "browser": {
-        "availability": "available",
-        "control": "buttons per offered key",
-        "shortcut": "keys",
-        "alt_shortcut": null,
-        "reason": null
-      },
-      "goal": "Choose how to set an agent up",
-      "web_entry": {
-        "surface": "dialog",
-        "location": "Dialog sheet",
-        "also": [],
-        "state": "present",
-        "gap": null
-      },
-      "capability": "frontend_protocol",
-      "feature": "engine",
-      "status": "required",
-      "parity": "wire_frame"
-    },
-    {
       "id": "dialog.mount_scope",
       "screen": "dialogs",
       "title": "DialogRequest::mount_scope",

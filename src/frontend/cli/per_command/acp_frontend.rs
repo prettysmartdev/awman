@@ -25,6 +25,7 @@ use crate::frontend::terminal_output_filter::{filter_all, HostOutputFilter};
 
 use crate::frontend::cli::command_frontend::CliFrontend;
 
+#[async_trait::async_trait]
 impl AcpFrontend for CliFrontend {
     fn render_update(&mut self, update: SessionUpdate) {
         let stream = match &update {
@@ -67,7 +68,7 @@ impl AcpFrontend for CliFrontend {
         }
     }
 
-    fn request_permission(&mut self, request: PermissionRequest) -> PermissionDecision {
+    async fn request_permission(&mut self, request: PermissionRequest) -> PermissionDecision {
         if self.non_interactive {
             return self.headless.acp_permission(&request.options);
         }
@@ -78,7 +79,7 @@ impl AcpFrontend for CliFrontend {
         loop {
             print!("choice: ");
             let _ = std::io::stdout().flush();
-            match read_stdin_line() {
+            match read_stdin_line().await {
                 None => return PermissionDecision::Cancelled,
                 Some(input) => match match_permission_option(&request.options, &input) {
                     Some(option_id) => return PermissionDecision::Selected { option_id },
@@ -88,13 +89,13 @@ impl AcpFrontend for CliFrontend {
         }
     }
 
-    fn next_prompt(&mut self) -> Option<String> {
+    async fn next_prompt(&mut self) -> Option<String> {
         if self.non_interactive {
             return None;
         }
         print!("\n> ");
         let _ = std::io::stdout().flush();
-        read_stdin_line()
+        read_stdin_line().await
     }
 }
 
@@ -297,11 +298,20 @@ fn match_permission_option(options: &[PermissionOption], input: &str) -> Option<
 /// same `None`, while an ACP session must react to those differently (a
 /// live-but-headless run degrades before ever calling this; a live
 /// interactive run's EOF must end the session).
-fn read_stdin_line() -> Option<String> {
-    let mut buf = String::new();
-    match std::io::stdin().read_line(&mut buf) {
-        Ok(0) => None,
-        Ok(_) => Some(buf.trim().to_string()),
-        Err(_) => None,
-    }
+///
+/// The read runs on its own thread, so the executor stays free and the
+/// driver's cancellation can end the session while the user has not
+/// answered. A detached thread, not the blocking pool: an abandoned read
+/// never holds up runtime shutdown.
+async fn read_stdin_line() -> Option<String> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    std::thread::spawn(move || {
+        let mut buf = String::new();
+        let line = match std::io::stdin().read_line(&mut buf) {
+            Ok(0) | Err(_) => None,
+            Ok(_) => Some(buf.trim().to_string()),
+        };
+        let _ = tx.send(line);
+    });
+    rx.await.ok().flatten()
 }

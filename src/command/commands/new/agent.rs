@@ -37,6 +37,7 @@ pub(super) async fn run(
     f: NewAgentFlags,
     frontend: &mut dyn NewCommandFrontend,
 ) -> Result<NewOutcome, CommandError> {
+    require_authoring_runtime(&command.engines, "new agent", frontend)?;
     let invalid_name = |reason: String| CommandError::InvalidArgumentValue {
         command: vec!["new".into(), "agent".into()],
         argument: "name".into(),
@@ -79,7 +80,7 @@ pub(super) async fn run(
             .ok_or_else(|| CommandError::Other("no repository definition directory".into()))?,
     };
     // Admit the launch before any definition file exists (WI 0118).
-    let prepared = prepare_new(command, "new agent", frontend).await?;
+    let prepared = prepare_new(command, "new agent", f.global, frontend).await?;
     require_destination(&prepared, f.global, &destination, "new agent", frontend)?;
     let created_dirs = missing_dirs(&destination);
     let paths = dirs.publish(scope, &bodies)?;

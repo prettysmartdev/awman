@@ -3,31 +3,39 @@
 //!
 //! Target, staging and guest paths derive from the invocation's pinned setup
 //! root and its resolved launch plan. Bindings, definition and Dockerfile
-//! trust, the writable setup lease, runtime capability and the agent launch
-//! are resolved and authorized before any local seed or remote draft is
-//! created. Explicit global authoring and Default behavior are unchanged.
+//! trust, the writable setup lease and the agent launch are resolved and
+//! authorized before any local seed or remote draft is created. Explicit
+//! global authoring and Default behavior are unchanged.
 //!
-//! Order (all before a seed, a stage or a remote draft exists):
-//! 0. the runtime: authoring launches only on a container-class runtime;
-//! 1. agent selection, then its definition trust (a pending custom definition
+//! Order:
+//! 0. [`require_authoring_runtime`]: authoring launches only on a
+//!    container-class runtime. Each command calls it first, before it asks
+//!    a question or looks anything up.
+//!
+//! Then [`prepare_authoring`], before a seed, a stage or a remote draft
+//! exists:
+//! 1. the agent-independent refusals: a command that writes the workspace
+//!    under a read-only mount, and the mount-access step every launch uses;
+//! 2. agent selection, then its definition trust (a pending custom definition
 //!    is reviewed through the frontend or refused);
-//! 2. the policy step every launch uses (strict modes, modes the agent
-//!    cannot deliver, mount access);
-//! 3. [`admit_launch_plan`]: runtime capability, every binding's current
-//!    authorization, the setup Dockerfile containment and the mount layout,
-//!    and that the agent can launch with this layout;
-//! 4. the project use lease and, for a project-owned setup mount, the
+//! 3. the policy step every launch uses (strict modes, modes the agent
+//!    cannot deliver);
+//! 4. [`admit_launch_plan`]: every binding's current authorization, the
+//!    setup Dockerfile containment and the mount layout, and that the agent
+//!    can launch with this layout;
+//! 5. the project use lease and, for a project-owned setup mount, the
 //!    writable setup lease;
-//! 5. a fresh read of the project record under those leases: still Ready, at
-//!    the pinned revision and metadata digest;
-//! 6. agent credentials.
+//! 6. a fresh read of the project record under those leases: still Ready, at
+//!    the pinned revision and metadata digest.
 //!
-//! Default sessions skip steps 3–5.
+//! Default sessions skip steps 4–6. Steps 3–6 read definitions, Git and the
+//! project store, so they run off the executor. Credentials are resolved by
+//! the launch itself, after its image is ready (`run_agent_session`).
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use crate::command::commands::launch_policy::agent_session::{resolve_agent, resolve_credentials};
+use crate::command::commands::launch_policy::agent_session::resolve_agent;
 use crate::command::commands::launch_policy::{
     AgentPolicyOutcome, AgentPolicyRequest, LaunchModeDecision, LaunchPolicy, ModeRequest,
 };
@@ -37,7 +45,7 @@ use crate::command::launch::LaunchReportFrontend;
 use crate::command::project::launch_plan::{admit_launch_plan, LaunchPlanRequest};
 use crate::data::agent_policy::ResolvedAgentPolicy;
 use crate::data::config::LaunchMode;
-use crate::data::message::{MessageLevel, UserMessage};
+use crate::data::message::{MessageLevel, UserMessage, UserMessageSink};
 use crate::data::project::{
     ProjectStatus, ProjectStore, ProjectUseLease, ProjectUseOwner, ResolvedProjectWorkspace,
     SetupRoot,
@@ -45,7 +53,6 @@ use crate::data::project::{
 use crate::data::session::{AgentName, Session};
 use crate::data::workspace::WorkspaceAccess;
 use crate::engine::agent::AgentRunOptions;
-use crate::engine::auth::AgentCredentials;
 
 /// Stable code for every authoring admission refusal that has no more
 /// specific project error.
@@ -55,6 +62,27 @@ pub const AUTHORING_REFUSED: &str = "project_authoring_refused";
 /// setup root of a named project, else the session's repository checkout.
 pub fn authoring_setup_root(session: &Session) -> SetupRoot {
     crate::engine::image_prep::image_setup_root(session)
+}
+
+/// The one runtime rule for every authoring path (local and remote specs,
+/// workflows, skills, agents): a container-class runtime. Each authoring
+/// command calls it first, before it asks a question or looks anything up.
+pub fn require_authoring_runtime(
+    engines: &Engines,
+    label: &str,
+    frontend: &mut (impl UserMessageSink + ?Sized),
+) -> Result<(), CommandError> {
+    engines
+        .require_container_runtime()
+        .map(|_| ())
+        .map_err(|e| {
+            let error = CommandError::from(e);
+            frontend.write_message(UserMessage {
+                level: MessageLevel::Error,
+                text: format!("{label}: {error}"),
+            });
+            error
+        })
 }
 
 /// Everything a named-project authoring launch was admitted with. Holding it
@@ -155,11 +183,10 @@ impl AdmittedAuthoring {
     }
 }
 
-/// The agent, its credentials and (in a named project) the admission, all
-/// resolved before an authoring command creates anything.
+/// The agent and (in a named project) the admission, all decided before an
+/// authoring command creates anything.
 pub struct PreparedAuthoring {
     pub agent: AgentName,
-    pub credentials: AgentCredentials,
     pub project: Option<AdmittedAuthoring>,
     /// What the policy step decided.
     policy: AgentPolicyOutcome,
@@ -195,6 +222,10 @@ pub struct AuthoringRequest<'a> {
     pub other_guest_paths: Vec<PathBuf>,
     /// What the command asked for; the policy step decides what applies.
     pub modes: AuthoringModes,
+    /// The agent writes into the workspace mount (an in-place edit, a local
+    /// work item, a new repository artifact). Such a launch is refused under
+    /// a read-only workspace; a staged or remote draft is not.
+    pub writes_workspace: bool,
 }
 
 /// The permission modes and route facts an authoring command requests.
@@ -207,10 +238,9 @@ pub struct AuthoringModes {
     pub model_requested: bool,
 }
 
-/// Resolve the agent, run the policy step, admit a named-project launch (see
-/// the module docs) and resolve credentials. Nothing is created on disk
-/// except the private lease markers, which are released when the result is
-/// dropped.
+/// Refuse, resolve the agent, run the policy step and admit a named-project
+/// launch (see the module docs). Nothing is created on disk except the
+/// private lease markers, which are released when the result is dropped.
 pub async fn prepare_authoring(
     engines: &Engines,
     session: &Session,
@@ -218,94 +248,100 @@ pub async fn prepare_authoring(
     frontend: &mut dyn LaunchReportFrontend,
 ) -> Result<PreparedAuthoring, CommandError> {
     let label = request.label;
-    // The one runtime rule for every authoring path (local and remote
-    // specs, workflows, skills, agents), decided before anything exists.
-    engines.require_container_runtime().map_err(|e| {
-        let error = CommandError::from(e);
+    let modes = request.modes;
+    let report = |frontend: &mut dyn LaunchReportFrontend, error: CommandError| {
         frontend.write_message(UserMessage {
             level: MessageLevel::Error,
             text: format!("{label}: {error}"),
         });
         error
-    })?;
+    };
+    // Agent-independent refusals, before anyone is asked to trust an agent.
+    if request.writes_workspace && engines.agent_engine.read_only_workspace() {
+        return Err(report(
+            frontend,
+            CommandError::AuthoringWorkspaceReadOnly {
+                command: label.to_string(),
+            },
+        ));
+    }
+    // Authoring writes: it asks for a writable workspace, made read-only by
+    // a read-only engine (a staged or remote draft still works there).
+    let access = crate::command::commands::workspace_access::admit_workspace_access(
+        WorkspaceAccess::ReadWrite,
+        modes.allow_docker,
+        &engines.agent_engine,
+    )
+    .map_err(|e| report(frontend, e))?;
     let agent = resolve_agent(session, request.agent, label, frontend)?;
     // Review a custom definition before anything resolves it, for every
     // session: a Default authoring launch prompts exactly as chat does.
     crate::command::commands::agent_trust::ensure_agent_trusted(session, &agent, frontend)?;
-    // The policy step every launch uses: strict modes, modes the agent
-    // cannot deliver, mount access. Authoring writes, so it asks for a
-    // writable workspace; it runs before any lease marker exists.
-    let modes = request.modes;
-    let policy = LaunchPolicy::for_session(session)
-        .resolve_agent_policy(
+    // The policy step every launch uses, then a named project's admission:
+    // definitions, Git and the project store are read off the executor.
+    let (engines_for, session_for, agent_for) = (engines.clone(), session.clone(), agent.clone());
+    let other_guest_paths = request.other_guest_paths;
+    // The policy refuses through the outer error; a named project's
+    // admission refusal is carried out separately to be reported as such.
+    let (policy, project) = crate::command::launch::off_executor(move || {
+        let policy = LaunchPolicy::for_session(&session_for).resolve_agent_policy(
             AgentPolicyRequest {
-                agent: &agent,
+                agent: &agent_for,
                 plan: false,
                 yolo: modes.yolo,
                 auto: modes.auto,
-                requested_access: WorkspaceAccess::ReadWrite,
+                workspace_access: access,
                 launch: LaunchModeDecision::Stdio,
-                allow_docker: modes.allow_docker,
                 non_interactive: modes.non_interactive,
                 model_requested: modes.model_requested,
             },
-            &engines.agent_engine,
-        )
-        .inspect_err(|e| {
-            frontend.write_message(UserMessage {
-                level: MessageLevel::Error,
-                text: format!("{label}: {e}"),
-            });
-        })?;
-    let project = admit_authoring(engines, session, &agent, request.other_guest_paths)
-        .inspect_err(|e| {
-            frontend.write_message(UserMessage {
-                level: MessageLevel::Error,
-                text: format!("{label}: project launch was not admitted: {e}"),
-            });
-        })?;
+            &engines_for.agent_engine,
+        )?;
+        let project = admit_authoring(
+            &engines_for,
+            &session_for,
+            &agent_for,
+            access,
+            other_guest_paths,
+        );
+        Ok((policy, project))
+    })
+    .await
+    .map_err(|e| report(frontend, e))?;
+    let project = project.inspect_err(|e| {
+        frontend.write_message(UserMessage {
+            level: MessageLevel::Error,
+            text: format!("{label}: project launch was not admitted: {e}"),
+        });
+    })?;
     for notice in &policy.notices {
         frontend.write_message(notice.clone());
     }
-    let credentials = resolve_credentials(engines, session, &agent, label, frontend).await?;
     Ok(PreparedAuthoring {
         agent,
-        credentials,
         project,
         policy,
     })
 }
 
-/// Steps 1–5 of the module docs for a named project; `None` for Default.
-pub fn admit_authoring(
+/// Steps 4–6 of the module docs for a named project; `None` for Default.
+fn admit_authoring(
     engines: &Engines,
     session: &Session,
     agent: &AgentName,
+    access: WorkspaceAccess,
     other_guest_paths: Vec<PathBuf>,
 ) -> Result<Option<AdmittedAuthoring>, CommandError> {
     if session.project_membership().is_none() {
         return Ok(None);
     }
     let pin = session.project().ok_or(CommandError::ProjectPlanMissing)?;
-    let runtime = engines.runtime.as_ref();
-    if !runtime.capabilities().project_workspace() {
-        return Err(CommandError::ProjectRuntimeUnsupported {
-            runtime: runtime.display_name().into(),
-        });
-    }
-    // Authoring writes; a read-only project launch could not save anything.
-    if engines.agent_engine.read_only_workspace() {
-        return Err(refused(
-            "authoring in a named project needs a writable project launch; the workspace is read-only"
-                .into(),
-        ));
-    }
     let plan = admit_launch_plan(
         session,
         &engines.agent_engine,
         &engines.git_engine,
         LaunchPlanRequest {
-            access: WorkspaceAccess::ReadWrite,
+            access,
             agent: Some(agent),
             other_guest_paths,
             checkouts: &[],
@@ -323,7 +359,7 @@ pub fn admit_authoring(
         ProjectUseOwner::Invocation(uuid::Uuid::new_v4()),
         session,
         Some(&plan),
-        runtime,
+        engines.runtime.as_ref(),
     )?;
     // Under the leases nothing can edit or delete the project; prove the pin
     // still names the current approved record.
