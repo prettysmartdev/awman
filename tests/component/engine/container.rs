@@ -217,6 +217,7 @@ fn docker_and_apple_deliver_git_cache_credentials_only_on_private_stdin() {
                 image: "fixture:local",
                 workdir: &s.work(),
                 env: &Default::default(),
+                literal_env: &Default::default(),
                 overlays: &[],
                 builtin_launch: None,
             })

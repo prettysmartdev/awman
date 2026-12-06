@@ -202,6 +202,8 @@ fn launch<'a>(
     secrets: &'a [(String, SecretString)],
     name: &'a str,
 ) -> BackgroundLaunchRequest<'a> {
+    static NO_LITERALS: std::sync::LazyLock<HashMap<String, String>> =
+        std::sync::LazyLock::new(HashMap::new);
     BackgroundLaunchRequest {
         labels,
         secret_env: secrets,
@@ -209,6 +211,7 @@ fn launch<'a>(
         image: world.present_image(),
         workdir,
         env,
+        literal_env: &NO_LITERALS,
         overlays: &[],
         builtin_launch: None,
     }

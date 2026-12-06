@@ -188,6 +188,7 @@ fn phase_launch_contract_carries_grace_and_spooled_transcript() {
         workdir: &s.work(),
         overlays: &[],
         env: &env,
+        literal_env: &Default::default(),
         command: "quiet command",
         step_env: None,
     };
@@ -389,6 +390,7 @@ fn project_translation_preserves_all_mounts_cwd_and_read_only_access() {
         workdir: view.cwd(),
         overlays: &[],
         env: &vars,
+        literal_env: &Default::default(),
         command: "sleep infinity",
         step_env: None,
         builtin_launch: Some(&launch),

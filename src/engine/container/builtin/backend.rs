@@ -68,6 +68,8 @@ pub struct BuiltinBackend {
 #[derive(Clone, Default)]
 pub struct BackgroundState {
     pub env: HashMap<String, String>,
+    /// awman's grant settings; they win over a per-exec step `env`.
+    pub literal_env: HashMap<String, String>,
     pub secret_env: Vec<(String, crate::engine::auth::credential::SecretString)>,
     pub user: Option<String>,
 }
@@ -1023,6 +1025,7 @@ impl ContainerBackend for BuiltinBackend {
             image,
             workdir,
             env,
+            literal_env,
             overlays,
             ..
         } = *request;
@@ -1080,6 +1083,7 @@ impl ContainerBackend for BuiltinBackend {
                 id.clone(),
                 BackgroundState {
                     env: env.clone(),
+                    literal_env: literal_env.clone(),
                     secret_env: secret_env.to_vec(),
                     user: config.user,
                 },
@@ -1115,6 +1119,7 @@ impl ContainerBackend for BuiltinBackend {
                 id.clone(),
                 BackgroundState {
                     env: HashMap::new(),
+                    literal_env: HashMap::new(),
                     secret_env: plan
                         .command
                         .env
@@ -1168,6 +1173,7 @@ impl ContainerBackend for BuiltinBackend {
         if let Some(env) = env {
             vars.extend(env.clone());
         }
+        vars.extend(state.literal_env);
         for (key, value) in state.secret_env {
             vars.insert(key, value.expose().to_string());
         }

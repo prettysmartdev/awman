@@ -504,6 +504,7 @@ impl ContainerRuntime {
             workdir: project.view.cwd(),
             overlays: project.overlays,
             env: project.env,
+            literal_env: request.literal_env,
             builtin_launch: project.builtin_launch,
             command: "sleep infinity",
             step_env: None,

@@ -1915,8 +1915,15 @@ pub(crate) fn resolve_phase_image(
 /// not the union of all phase entries' overlays.
 #[derive(Default)]
 pub(crate) struct PhaseEnvironment {
+    /// `env()` overlay values (and the run's fixed identity), passed by name.
     pub(super) env: std::collections::HashMap<String, String>,
     pub(super) secret_env: Vec<(String, crate::data::secret::SecretString)>,
+    /// awman's own non-secret prerequisite-grant settings (`GIT_CONFIG_*`,
+    /// `GIT_DIR`, `GH_REPO`, ...). They reach the container as `KEY=VALUE`
+    /// literals: passing them by name would set them in the runtime CLI's
+    /// own environment, which the caller-env deny-list refuses for
+    /// `GIT_CONFIG_*`. Set only through [`Self::add_grant_literals`].
+    pub(super) literal_env: std::collections::HashMap<String, String>,
 }
 
 impl std::ops::Deref for PhaseEnvironment {
@@ -1932,6 +1939,39 @@ impl std::ops::DerefMut for PhaseEnvironment {
 }
 
 impl PhaseEnvironment {
+    /// Add a step's prerequisite grant env (its secrets travel separately,
+    /// by name, through the container factory).
+    ///
+    /// - The run's fixed identity is passed by name, like an agent
+    ///   container's `grant_env`, so its values are registered for output
+    ///   redaction.
+    /// - awman's own Git/gh settings are container literals, never
+    ///   name-passed overrides (security.md, "Workflow prerequisite grants").
+    pub(super) fn add_grant(
+        &mut self,
+        grant: &crate::engine::overlay::prerequisite_grants::GrantOverlays,
+    ) {
+        for (name, value) in &grant.identity_env {
+            self.env.insert(name.clone(), value.clone());
+        }
+        self.add_grant_literals(&grant.env_literals);
+    }
+
+    /// Add a grant's non-secret settings as container literals. They win
+    /// over an `env()` value or command secret of the same name, so nothing
+    /// a user or workflow supplies replaces the settings that isolate a
+    /// step's Git transport.
+    pub(super) fn add_grant_literals<'a>(
+        &mut self,
+        literals: impl IntoIterator<Item = &'a (String, String)>,
+    ) {
+        for (name, value) in literals {
+            self.env.remove(name);
+            self.secret_env.retain(|(secret, _)| secret != name);
+            self.literal_env.insert(name.clone(), value.clone());
+        }
+    }
+
     fn resolve(
         names: &[String],
         secrets: Option<&crate::data::secret::CommandSecrets>,
@@ -2337,5 +2377,86 @@ mod command_secrets_tests {
         assert!(!env.env.contains_key("TOKEN"));
         assert!(!env.env.contains_key("PRIVATE"));
         assert_eq!(env.env["HOST_ONLY"], "host-value");
+    }
+
+    /// A teardown `push_branch` with a token grant: awman's Git settings
+    /// reach the step container as literals, so its options pass the
+    /// caller-env deny-list that refused them when they were name-passed.
+    #[test]
+    fn push_grant_settings_are_container_literals_and_the_token_stays_name_passed() {
+        use crate::engine::container::{
+            options::ResolvedContainerOptions, phase_step::PhaseStepContainerSpec,
+        };
+        let mut grant = crate::engine::overlay::prerequisite_grants::GrantOverlays::none();
+        grant.identity_env = vec![("GIT_AUTHOR_NAME".into(), "Run".into())];
+        grant.env_literals = [
+            ("GIT_CONFIG_NOSYSTEM", "1"),
+            ("GIT_CONFIG_GLOBAL", "/dev/null"),
+            ("GIT_CONFIG_SYSTEM", "/dev/null"),
+            ("GIT_CONFIG_COUNT", "1"),
+            ("GIT_CONFIG_KEY_0", "credential.helper"),
+            ("GIT_CONFIG_VALUE_0", ""),
+            ("GIT_TERMINAL_PROMPT", "0"),
+            ("GIT_DIR", "/meta/isolated"),
+            ("GIT_WORK_TREE", "/work"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+        let token = crate::engine::auth::credential::SecretString::new("test-secret-grant");
+        grant.secret_env = vec![("AWMAN_GIT_TOKEN".into(), token.clone())];
+
+        let mut env = PhaseEnvironment::default();
+        // A user `env()` value or command secret of a grant name is replaced.
+        env.env.insert("GIT_DIR".into(), "/user/value".into());
+        env.secret_env
+            .push(("GIT_WORK_TREE".into(), SecretString::new("test-secret-x")));
+        env.add_grant(&grant);
+        assert!(
+            env.env.keys().all(|k| k == "GIT_AUTHOR_NAME"),
+            "{:?}",
+            env.env
+        );
+        assert!(env.secret_env.is_empty());
+        assert_eq!(env.literal_env["GIT_CONFIG_GLOBAL"], "/dev/null");
+        assert_eq!(env.literal_env["GIT_DIR"], "/meta/isolated");
+
+        // The workflow file's own step env cannot replace them.
+        let step_env = std::collections::HashMap::from([(
+            "GIT_CONFIG_GLOBAL".to_string(),
+            "/workflow/value".to_string(),
+        )]);
+        let spec = PhaseStepContainerSpec {
+            builtin_launch: None,
+            image: "fixture",
+            workdir: std::path::Path::new("/work"),
+            overlays: &[],
+            env: &env.env,
+            literal_env: &env.literal_env,
+            command: "true",
+            step_env: Some(&step_env),
+        };
+        let mut resolved = ResolvedContainerOptions::resolve(spec.options()).unwrap();
+        // As `ContainerRuntime::start_project_background` adds grant secrets.
+        resolved
+            .env_overrides
+            .extend(grant.secret_env.iter().cloned());
+        resolved.validate_caller_env().unwrap();
+        let literals: Vec<_> = resolved
+            .env_literal
+            .iter()
+            .filter(|l| l.key == "GIT_CONFIG_GLOBAL")
+            .map(|l| l.value.as_str())
+            .collect();
+        assert_eq!(literals, ["/dev/null"]);
+        assert_eq!(resolved.env_literal.len(), grant.env_literals.len());
+        let mut names: Vec<_> = resolved
+            .env_overrides
+            .iter()
+            .map(|(k, _)| k.as_str())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["AWMAN_GIT_TOKEN", "GIT_AUTHOR_NAME"]);
+        assert!(!format!("{:?}", spec.options()).contains("test-secret-grant"));
     }
 }

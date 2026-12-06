@@ -32,6 +32,13 @@ pub struct PhaseStepContainerSpec<'a> {
     pub overlays: &'a [OverlaySpec],
     /// Host-resolved `env()` overlay values. Passed through by name only.
     pub env: &'a HashMap<String, String>,
+    /// awman's own non-secret settings for the step (workflow prerequisite
+    /// grant config such as `GIT_CONFIG_GLOBAL`, `GIT_DIR`, `GH_REPO`).
+    /// Delivered as `KEY=VALUE` container literals, never by name: a
+    /// name-passed value is set in the runtime CLI's own environment, where
+    /// Git configuration must not reach. They win over `env` and `step_env`
+    /// entries of the same name.
+    pub literal_env: &'a HashMap<String, String>,
     /// The step's shell command, run with `sh -c`.
     pub command: &'a str,
     /// The step's own `env` entries from the workflow file.
@@ -44,6 +51,7 @@ impl std::fmt::Debug for PhaseStepContainerSpec<'_> {
             .field("image", &self.image)
             .field("workdir", &self.workdir)
             .field("env_names", &self.env.keys().collect::<Vec<_>>())
+            .field("literal_env", &self.literal_env)
             .finish_non_exhaustive()
     }
 }
@@ -62,6 +70,10 @@ impl PhaseStepContainerSpec<'_> {
     ///   headless path does. Step `env` entries are literals from the repo's
     ///   own workflow file and keep the `KEY=VALUE` form the headless `exec`
     ///   uses.
+    /// - `literal_env` (awman's grant settings) are `KEY=VALUE` literals too,
+    ///   and an `env` or step `env` entry of the same name is dropped: a
+    ///   workflow file cannot replace the settings that isolate a step's Git
+    ///   transport.
     pub(crate) fn options(&self) -> Vec<ContainerOption> {
         let workdir: PathBuf = self.workdir.to_path_buf();
         let mut options = vec![
@@ -81,23 +93,31 @@ impl PhaseStepContainerSpec<'_> {
         }
         options.extend(self.overlays.iter().cloned().map(ContainerOption::Overlay));
 
-        let mut names: Vec<&String> = self.env.keys().collect();
+        let mut names: Vec<&String> = self
+            .env
+            .keys()
+            .filter(|name| !self.literal_env.contains_key(*name))
+            .collect();
         names.sort();
         options.extend(names.into_iter().map(|name| ContainerOption::EnvOverride {
             key: name.clone(),
             value: crate::engine::auth::credential::SecretString::new(self.env[name].clone()),
         }));
 
-        if let Some(step_env) = self.step_env {
-            let mut literals: Vec<(&String, &String)> = step_env.iter().collect();
-            literals.sort();
-            options.extend(literals.into_iter().map(|(key, value)| {
-                ContainerOption::EnvLiteral(EnvLiteral {
-                    key: key.clone(),
-                    value: value.clone(),
-                })
-            }));
-        }
+        let mut literals: Vec<(&String, &String)> = self
+            .step_env
+            .into_iter()
+            .flatten()
+            .filter(|(key, _)| !self.literal_env.contains_key(*key))
+            .chain(self.literal_env.iter())
+            .collect();
+        literals.sort();
+        options.extend(literals.into_iter().map(|(key, value)| {
+            ContainerOption::EnvLiteral(EnvLiteral {
+                key: key.clone(),
+                value: value.clone(),
+            })
+        }));
 
         options.push(ContainerOption::Entrypoint(Entrypoint::new([
             "sh",

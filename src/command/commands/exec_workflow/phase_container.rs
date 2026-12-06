@@ -124,6 +124,8 @@ pub(crate) struct PhaseContainerWorkspace {
     pub workdir: PathBuf,
     pub host_env: crate::data::config::env::EnvSnapshot,
     pub env: HashMap<String, String>,
+    /// awman's grant settings, delivered as container literals.
+    pub literal_env: HashMap<String, String>,
     pub overlays: Vec<OverlaySpec>,
     pub builtin_launch: Option<crate::data::config::builtin_launch::BuiltinLaunchSettings>,
 }
@@ -176,6 +178,7 @@ impl PhaseContainerFactory<'_> {
                             workdir: workdir.to_path_buf(),
                             host_env: self.session.env().clone(),
                             env: env.env.clone(),
+                            literal_env: env.literal_env.clone(),
                             overlays: overlays.to_vec(),
                             builtin_launch: launch,
                         },
@@ -200,6 +203,7 @@ impl PhaseContainerFactory<'_> {
                     image: self.image,
                     workdir,
                     env,
+                    literal_env: &env.literal_env,
                     overlays,
                     builtin_launch: launch.as_ref(),
                 };
@@ -222,6 +226,17 @@ impl PhaseContainerFactory<'_> {
                 }
                 Box::new(background)
             };
+        // A per-exec step `env` reaches a background container as
+        // `exec -e KEY=VALUE`, which would replace the container's own value;
+        // awman's grant settings must keep theirs.
+        let container: Box<dyn AgentExec> = if env.literal_env.is_empty() {
+            container
+        } else {
+            Box::new(GrantLiteralGuard {
+                inner: container,
+                reserved: env.literal_env.keys().cloned().collect(),
+            })
+        };
         if let Some(transport) = self.transport {
             Ok(Box::new(TransportPhaseContainer {
                 inner: container,
@@ -231,6 +246,45 @@ impl PhaseContainerFactory<'_> {
         } else {
             Ok(container)
         }
+    }
+}
+
+/// Drops a step's own `env` entries that name one of awman's grant
+/// settings, so a workflow file cannot replace `GIT_CONFIG_GLOBAL`,
+/// `GIT_DIR` or the other values that isolate the step's Git transport.
+struct GrantLiteralGuard {
+    inner: Box<dyn AgentExec>,
+    reserved: std::collections::HashSet<String>,
+}
+impl GrantLiteralGuard {
+    fn step_env(&self, env: Option<&HashMap<String, String>>) -> Option<HashMap<String, String>> {
+        env.map(|env| {
+            env.iter()
+                .filter(|(key, _)| !self.reserved.contains(*key))
+                .map(|(key, value)| (key.clone(), value.clone()))
+                .collect()
+        })
+    }
+}
+impl AgentExec for GrantLiteralGuard {
+    fn failure_transcript(&self) -> Option<PathBuf> {
+        self.inner.failure_transcript()
+    }
+    fn exec(
+        &self,
+        command: &str,
+        env: Option<&HashMap<String, String>>,
+    ) -> Result<ExecOutput, EngineError> {
+        self.inner.exec(command, self.step_env(env).as_ref())
+    }
+    fn exec_streaming(
+        &self,
+        command: &str,
+        env: Option<&HashMap<String, String>>,
+        on_line: &mut dyn FnMut(&str),
+    ) -> Result<ExecOutput, EngineError> {
+        self.inner
+            .exec_streaming(command, self.step_env(env).as_ref(), on_line)
     }
 }
 
@@ -330,6 +384,7 @@ impl InteractivePhaseContainer {
             workdir: &self.workspace.workdir,
             overlays: &self.workspace.overlays,
             env: &self.workspace.env,
+            literal_env: &self.workspace.literal_env,
             command,
             step_env,
         };

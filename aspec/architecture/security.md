@@ -786,6 +786,19 @@ controlled metadata, a pinned approved URL, no checkout hooks or URL rewrites,
 and no checkout-selected helpers or SSH commands. HTTPS helpers answer only for
 the approved host and path. New generated destinations require a fresh decision.
 
+A grant's own non-secret settings (`GIT_CONFIG_NOSYSTEM`, `GIT_CONFIG_GLOBAL`,
+`GIT_CONFIG_SYSTEM`, the `GIT_CONFIG_COUNT`/`KEY_n`/`VALUE_n` session helper,
+`GIT_DIR`, `GIT_WORK_TREE`, `GIT_TERMINAL_PROMPT`, `GH_PROMPT_DISABLED`,
+`GH_REPO`, `GH_HOST`) are awman-authored and reach the step container as
+`KEY=VALUE` literals. They are never passed by name: a name-passed value is set
+in the host runtime CLI's own environment, and the caller-env deny-list
+(`GIT_CONFIG_*`, `SSH_*` and the other client-configuring names) stays in force
+for every `env()` value and secret. A grant literal wins over an `env()` value,
+command secret or workflow-file step `env` entry of the same name, so a
+workflow cannot replace the settings that isolate the step's transport. Only
+tokens (`AWMAN_GIT_TOKEN`, `GH_TOKEN`) and the run's fixed identity are
+name-passed, keeping them out of argv and registered for output redaction.
+
 Host token tools are trusted installed programs outside Git checkouts. Known
 agent identities (including canonical paths and content hashes of configured
 agents), shells, interpreters and launch wrappers are refused. Review binds argv,

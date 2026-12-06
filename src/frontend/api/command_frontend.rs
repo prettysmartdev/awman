@@ -2204,6 +2204,7 @@ mod phase_capture_tests {
                 workdir: s.work(),
                 host_env: env,
                 env: Default::default(),
+                literal_env: Default::default(),
                 overlays: vec![],
                 builtin_launch: None,
             },

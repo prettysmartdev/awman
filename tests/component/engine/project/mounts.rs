@@ -103,6 +103,7 @@ fn docker_and_apple_background_translate_every_project_mount_and_cwd() {
             image: "fixture",
             workdir: v.cwd(),
             env: &env,
+            literal_env: &Default::default(),
             overlays: &[],
             builtin_launch: None,
         };
@@ -174,6 +175,7 @@ fn final_union_rejects_hidden_mounts_writable_aliases_and_changed_cwd() {
         workdir: Path::new("/workspace"),
         overlays: &[],
         env: &env_vars,
+        literal_env: &Default::default(),
         command: "true",
         step_env: None,
         builtin_launch: None,
@@ -187,4 +189,215 @@ fn final_union_rejects_hidden_mounts_writable_aliases_and_changed_cwd() {
             builtin_launch: None
         })
         .is_err());
+}
+
+/// A user's named-project teardown failed with "conflicting container
+/// options: env(GIT_CONFIG_GLOBAL) refused": awman's own grant settings were
+/// passed by name, as if they were `env()` values. They are container
+/// literals; only the token is name-passed, and the runtime CLI's own
+/// environment never sees `GIT_CONFIG_*`.
+#[cfg(unix)]
+#[test]
+fn teardown_publication_grants_reach_phase_containers_as_literals() {
+    use awman::data::{
+        fs::auth_paths::AuthPathResolver,
+        secret::SecretString,
+        workflow_prerequisites::{GitRemoteUrl, PrerequisiteStepKind},
+        workflow_state::PhaseKind,
+    };
+    use awman::engine::{
+        git::GitEngine,
+        overlay::{prerequisite_grants::GrantTarget, OverlayEngine},
+        workflow::prerequisite_grants::{
+            GitIdentityGrant, IdentitySource, PrerequisiteGrants, TokenGrant, TokenGrantSource,
+        },
+    };
+    let mut s = crate::support::sandbox(
+        "engine::project::mounts::teardown_publication_grants_reach_phase_containers_as_literals",
+    );
+    s.require::<awman_test_support::capability::LocalGit>();
+    s.env_mut()
+        .set("AWMAN_TEST_DOCKER", "1")
+        .set("AWMAN_TEST_APPLE_CONTAINER", "1");
+    let token = "test-secret-teardown-grant";
+    s.redact(token);
+    let v = view(&s, false);
+    let primary = v.plan().primary().host_path.clone();
+    let source = GitEngine::with_env(crate::support::env_snapshot(&s))
+        .capture_workflow_git_source(&primary)
+        .unwrap();
+    let remote = GitRemoteUrl::parse("https://git.example/team/api.git");
+    let grants = PrerequisiteGrants {
+        token: Some(TokenGrant {
+            secret: SecretString::new(token),
+            source: TokenGrantSource::Pasted,
+            host: "git.example".into(),
+            acquire: None,
+        }),
+        token_destinations: [remote.redacted.clone()].into_iter().collect(),
+        run_identity: Some(GitIdentityGrant {
+            name: "Run".into(),
+            email: "run@example.test".into(),
+            source: IdentitySource::Flag,
+        }),
+        ..Default::default()
+    };
+    let fakes: Vec<_> = ["docker", "container"]
+        .into_iter()
+        .map(|program| {
+            let fake = s.install_fake(crate::support::fake_cli_exe(), program);
+            fake.on(&["run"]).stdout("awman-grant-fixture\n");
+            fake.on(&["stop"]);
+            fake.on(&["rm"]);
+            (program, fake)
+        })
+        .collect();
+    for kind in [
+        PrerequisiteStepKind::PushBranch,
+        PrerequisiteStepKind::CreatePullRequest,
+    ] {
+        let grant = OverlayEngine::with_auth_resolver(AuthPathResolver::at_home(s.home()))
+            .prerequisite_grant_overlays(
+                &GrantTarget {
+                    repo: Some(&primary),
+                    git_source: Some(&source),
+                    step_kind: kind,
+                    phase: PhaseKind::Teardown,
+                    container_home: Some("/root"),
+                    remote: Some(&remote),
+                    session_git_socket: None,
+                },
+                &grants,
+            )
+            .unwrap();
+        // What the workflow command hands the phase container factory.
+        let env: HashMap<String, String> = grant.identity_env.iter().cloned().collect();
+        let literal_env: HashMap<String, String> = grant.env_literals.iter().cloned().collect();
+        assert_eq!(literal_env["GIT_CONFIG_GLOBAL"], "/dev/null", "{kind:?}");
+        let git_dir = literal_env["GIT_DIR"].clone();
+        let secret_name = grant.secret_env[0].0.clone();
+        let project = ProjectPhaseSpec {
+            view: &v,
+            image: "fixture",
+            overlays: &grant.overlays,
+            env: &env,
+            builtin_launch: None,
+        };
+
+        // Foreground step: a workflow file's own `env` cannot replace them.
+        let step_env = HashMap::from([
+            (
+                "GIT_CONFIG_GLOBAL".to_string(),
+                "/workflow/override".to_string(),
+            ),
+            ("STEP".to_string(), "kept".to_string()),
+        ]);
+        let resolved = PhaseStepContainerSpec {
+            image: "fixture",
+            workdir: v.cwd(),
+            overlays: &grant.overlays,
+            env: &env,
+            literal_env: &literal_env,
+            command: "true",
+            step_env: Some(&step_env),
+            builtin_launch: None,
+        }
+        .project_options(&project)
+        .unwrap_or_else(|e| panic!("{kind:?}: {e}"));
+        let literal = |key: &str| -> Vec<&str> {
+            resolved
+                .env_literal
+                .iter()
+                .filter(|l| l.key == key)
+                .map(|l| l.value.as_str())
+                .collect()
+        };
+        assert_eq!(literal("GIT_CONFIG_GLOBAL"), ["/dev/null"]);
+        assert_eq!(literal("GIT_DIR"), [git_dir.as_str()]);
+        assert_eq!(literal("STEP"), ["kept"]);
+        assert!(resolved.env_overrides.iter().all(|(key, _)| {
+            key.starts_with("GIT_AUTHOR_") || key.starts_with("GIT_COMMITTER_")
+        }));
+
+        for (program, fake) in &fakes {
+            let program = *program;
+            let runtime = if program == "docker" {
+                ContainerRuntime::docker_in(crate::support::env_snapshot(&s))
+            } else {
+                ContainerRuntime::apple_in(crate::support::env_snapshot(&s))
+            };
+            let request = BackgroundLaunchRequest {
+                labels: &[],
+                secret_env: &grant.secret_env,
+                name: Some("awman-grant-fixture"),
+                image: "fixture",
+                workdir: v.cwd(),
+                env: &env,
+                literal_env: &literal_env,
+                overlays: &grant.overlays,
+                builtin_launch: None,
+            };
+            // The named-project background container (the failing path) and
+            // the single-repository one.
+            runtime
+                .start_project_background(&request, &project)
+                .unwrap_or_else(|e| panic!("{kind:?} {program}: {e}"))
+                .kill()
+                .unwrap();
+            runtime
+                .launch_background(&BackgroundLaunchRequest {
+                    workdir: &primary,
+                    ..request
+                })
+                .unwrap()
+                .kill()
+                .unwrap();
+            let calls = fake.calls();
+            let runs: Vec<_> = calls
+                .iter()
+                .filter(|c| c.argv.first().is_some_and(|a| a == "run"))
+                .collect();
+            // This step kind's two launches.
+            assert!(runs.len() >= 2, "{program}");
+            let git_dir_literal = format!("GIT_DIR={git_dir}");
+            for run in &runs[runs.len() - 2..] {
+                let argv = &run.argv;
+                let passes = |value: &str| argv.windows(2).any(|a| a[0] == "-e" && a[1] == value);
+                assert!(passes("GIT_CONFIG_GLOBAL=/dev/null"), "{program}: {argv:?}");
+                assert!(passes(&git_dir_literal), "{program}: {argv:?}");
+                assert!(passes(&secret_name), "{program}: token by name: {argv:?}");
+                assert!(!argv.iter().any(|a| a.contains(token)), "{program}");
+                assert_eq!(run.env.get(&secret_name).map(String::as_str), Some(token));
+                // The runtime CLI keeps the launcher's own Git settings.
+                let launcher = crate::support::env_snapshot(&s);
+                for key in literal_env.keys() {
+                    assert_eq!(
+                        run.env.get(key).map(String::as_str),
+                        launcher.get(key),
+                        "{program}: {key} must not configure the runtime CLI"
+                    );
+                }
+            }
+
+            // The deny-list still refuses the same names passed by name.
+            let mut by_name = env.clone();
+            by_name.extend(literal_env.clone());
+            let refused = runtime
+                .start_project_background(
+                    &BackgroundLaunchRequest {
+                        env: &by_name,
+                        literal_env: &HashMap::new(),
+                        ..request
+                    },
+                    &ProjectPhaseSpec {
+                        env: &by_name,
+                        ..project
+                    },
+                )
+                .err()
+                .expect("name-passed GIT_CONFIG_* must stay refused")
+                .to_string();
+            assert!(refused.contains("refused"), "{refused}");
+        }
+    }
 }

@@ -697,6 +697,8 @@ In both modes:
 
 All environment variables configured for the project (via overlays, config, or per-step `env` fields) are inherited by both setup and teardown containers, just as they are for main workflow steps.
 
+A step that holds a credential grant (for example `push_branch` or `create_pull_request` with a token or SSH key) also gets awman's own Git and `gh` settings: `GIT_CONFIG_GLOBAL`, `GIT_CONFIG_SYSTEM`, `GIT_CONFIG_NOSYSTEM`, the `GIT_CONFIG_COUNT`/`GIT_CONFIG_KEY_n`/`GIT_CONFIG_VALUE_n` credential helper, `GIT_DIR`, `GIT_WORK_TREE`, `GIT_TERMINAL_PROMPT`, `GH_PROMPT_DISABLED`, `GH_REPO` and `GH_HOST`. They keep the step's Git transport isolated from the checkout's own configuration, so an overlay `env()` value or a step `env` entry with one of these names is ignored for that step.
+
 ### Remote sessions and setup/teardown
 
 For `type: remote` API sessions, the repository is already cloned and the branch is checked out by awman at session creation time — the session's working directory points to a fresh clone before any setup steps begin. A `clone_repo` setup step is therefore redundant for provisioning the primary repo and should not be used for that purpose. It remains valid for cloning *additional* repositories needed by the workflow into subdirectories.

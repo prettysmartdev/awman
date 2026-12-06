@@ -374,16 +374,11 @@ pub(crate) fn apply_grant_overlays(
         }
         // The run's fixed identity reaches every setup/teardown container,
         // including steps that receive no credential.
-        for (name, value) in &grant.identity_env {
-            env.insert(name.clone(), value.clone());
-        }
+        env.add_grant(&grant);
         if grant.is_empty() {
             continue;
         }
         overlays.extend(grant.overlays.iter().cloned());
-        for (name, value) in &grant.env_literals {
-            env.insert(name.clone(), value.clone());
-        }
         if !grant.display.is_empty() {
             sink.write_message(UserMessage {
                 level: MessageLevel::Info,
