@@ -89,6 +89,16 @@ pub trait Prompt {
 /// for `host = "local"` and `SshHost` for `host = "ssh"`.
 #[allow(private_interfaces)]
 pub trait Hosts {
+    /// Fault worlds override this with scripted prerequisite outcomes. Production
+    /// dispatches through World so modelled evidence can never admit a real run.
+    fn sbx_smoke_admit(
+        &self,
+        target: &super::runtime_smoke::sbx::Target,
+        _admission_dir: &Path,
+        _interrupted: &AtomicBool,
+    ) -> Step<super::runtime_smoke::sbx::Admission> {
+        Ok(super::runtime_smoke::sbx::Admission::modelled(target))
+    }
     fn sbx_smoke_reconcile(&self, job: &super::runtime_smoke::sbx::SbxSmokeJob) -> Step {
         super::runtime_smoke::sbx::reconcile(job)
             .map(|_| ())
@@ -99,8 +109,21 @@ pub trait Hosts {
         target: &super::runtime_smoke::sbx::Target,
         min: &str,
     ) -> Step<super::runtime_smoke::sbx::CliIdentity> {
-        super::runtime_smoke::sbx::probe(target, min, std::path::Path::new("ssh"))
-            .map_err(|(code, message)| Stop::new("sbx-smoke-blocked", format!("{code}: {message}")))
+        super::runtime_smoke::sbx::probe(target, min, std::path::Path::new("ssh")).map_err(
+            |(code, message)| {
+                Stop::new(
+                    if matches!(
+                        code.as_str(),
+                        "linux-host-unreachable" | "linux-host-prerequisite"
+                    ) {
+                        &code
+                    } else {
+                        "sbx-smoke-blocked"
+                    },
+                    format!("{code}: {message}"),
+                )
+            },
+        )
     }
     fn sbx_smoke_identity(
         &self,
@@ -139,6 +162,45 @@ pub trait Hosts {
     fn host(&self, plan: &NativePlan, linux_host: Option<&str>) -> Step<Box<dyn NativeHost>>;
 }
 
+/// The `ssh` program and remote scratch base used for Linux SBX admission.
+#[derive(Debug, Clone)]
+pub struct SbxTransport {
+    pub ssh: std::path::PathBuf,
+    pub remote_tmp: String,
+}
+
+impl SbxTransport {
+    pub fn production() -> SbxTransport {
+        SbxTransport {
+            ssh: "ssh".into(),
+            remote_tmp: super::runtime_smoke::sbx::REMOTE_TMP.into(),
+        }
+    }
+}
+
+impl World {
+    pub(crate) fn sbx_smoke_admit(
+        &self,
+        target: &super::runtime_smoke::sbx::Target,
+        dir: &Path,
+    ) -> Step<super::runtime_smoke::sbx::Admission> {
+        let Some(t) = &self.sbx_transport else {
+            return self.hosts.sbx_smoke_admit(target, dir, &self.interrupted);
+        };
+        super::runtime_smoke::sbx::admit_export(
+            target,
+            dir,
+            &self.interrupted,
+            &t.ssh,
+            &t.remote_tmp,
+        )
+        .map_err(|e| {
+            let (code, message) = super::runtime_smoke::sbx::admission_error(e);
+            Stop::new(&code, message)
+        })
+    }
+}
+
 pub struct World {
     pub forge: Box<dyn Forge>,
     pub source: Box<dyn Source>,
@@ -149,6 +211,10 @@ pub struct World {
     pub interrupted: Arc<AtomicBool>,
     /// The real GitHub/hosts (tool checks apply); false in the fault world.
     pub production: bool,
+    /// The live Linux SBX transport: always set in production; set in a
+    /// test only to drive the production admission and reconciliation
+    /// through a fake `ssh`. `None` means the modelled fault-world seam.
+    pub sbx_transport: Option<SbxTransport>,
     /// Poll interval for hosted runs.
     pub poll_seconds: u64,
 }

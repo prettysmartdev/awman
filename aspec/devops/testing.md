@@ -516,8 +516,10 @@ SBX smoke have different purposes.
 
 ### Required release checks
 
-`make release` runs four native checks and the Mac SBX smoke on the
-attested release bytes, on operator machines. The native checks use a prebuilt,
+`make release` runs four native checks, the Mac SBX smoke and, when an explicit
+`LINUX_HOST` selected it, the Linux SBX smoke on the attested release bytes, on
+operator machines: five or six real-host checks
+([selection](release.md#sbx-host-selection)). The native checks use a prebuilt,
 digest-bound kit produced by the hosted `release.yml` build (a standalone
 `xtask`, the pinned nextest, the compiled artifact test target and its fake
 companion, and a compiled inventory):
@@ -554,11 +556,13 @@ digests all reconcile with the attested kit; the Apple and Docker results also
 need their bound service identity and ownership, session and cleanup documents.
 
 The SBX smoke is not a kit, a test suite or a capability. It is declared in
-`[release.sbx_smoke.*]` in `ci/gates.toml` (`sbx.macos-arm64` always) and implemented in
-`xtask/src/sbx_validation/release.rs`, sharing the shell-sandbox lifecycle with
-`make validate-sbx` and adding `awman ready --prepare-only` through the exact
-asset. Linux SBX coverage is a separate diagnostic and does not block release.
-The release smoke needs `sbx` 0.54.0 or newer. It proves no provider authentication,
+`[release.sbx_smoke.*]` in `ci/gates.toml` (`sbx.macos-arm64` always,
+`sbx.linux-x64` on an explicit `LINUX_HOST`) and implemented in
+`xtask/src/sbx_validation/release.rs` and, on Linux, `release.sh` streamed over
+SSH. It shares the shell-sandbox lifecycle with `make validate-sbx` and adds
+`awman ready --prepare-only` through the exact asset. A selected Linux smoke
+blocks the release like any other check; a `make validate-sbx` report, with or
+without `LINUX_HOST`, never satisfies it. The release smoke needs `sbx` 0.54.0 or newer. It proves no provider authentication,
 effective agent policy or successful provider task. The provider diagnostic
 `artifact-sbx-smoke` stays optional (`required = false`) and cannot satisfy it.
 
@@ -567,12 +571,20 @@ prevents sealing; there is no waiver. A pending fixture pin, missing capability,
 unavailable service or signed-out CLI is `BLOCKED`, never a pass. Results are
 operator evidence, not Actions attestations. See [release.md](release.md).
 
-Test coverage of the release logic itself is hermetic: manifest policy, kit
-capability and cleanup handling, result verification and the SBX smoke (with
-fake `sbx`, `ssh` and `awman` executables, in suite `unit-xtask`), plus the
-fault-injected `make release-rehearse`. None of it is evidence that a real Apple
-Containers service, Docker Engine or SBX login works; only a run on the real
-hosts is.
+Test coverage of the release logic itself is hermetic. Suite `unit-xtask` covers
+manifest policy, kit capability and cleanup handling, result verification, SBX
+selection, the SBX smoke (with fake `sbx`, `ssh`, `docker` and `awman`
+executables), the Linux admission, `release.sh` and `linux.sh` stdin and
+interruption boundaries, bounded `gh` transfers, upload and publication
+reconciliation, and timing completeness. The fake-SSH tests that execute the
+Linux payload are Linux-only: on macOS and Windows they are absent from the
+suite, not passing. Suite `xtask-pipeline` runs the fault-world scenarios of
+`make release-rehearse` and requires its list to equal the compiled registry.
+The image build-lease and credential-deduplication races are product contracts in
+`component-core-internals` and `component-data`; the focused release gate does
+not run them. None of this is evidence that a real Apple Containers service,
+Docker Engine, SBX login or GitHub upload works; only a run against the real
+services is.
 
 On macOS the runner allocates a short private root under `/private/tmp` and
 checks the canonical guest socket path against the 103-byte limit before
@@ -649,7 +661,8 @@ an absent or unverifiable Linux result never counts as Linux evidence.
 
 This is a lightweight experimental-runtime diagnostic under grand architecture
 Tenet 4. The command itself is not a release gate; `make release` runs its own
-[release SBX smoke](#required-release-checks), which shares this lifecycle, and
+[release SBX smoke](#required-release-checks) (on Linux too, when selected),
+which shares this lifecycle, and
 never consumes a diagnostic report. The diagnostic checks the CLI version and
 current session, creates a randomly named disposable shell sandbox, inspects it,
 checks Linux guest execution and workspace sharing through both exec and run,

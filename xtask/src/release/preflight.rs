@@ -71,11 +71,15 @@ pub fn tools(w: &World, need_ssh: bool) -> Step {
         needed.push("ssh");
     }
     for tool in needed {
-        let ok = std::process::Command::new(tool)
+        let mut command = std::process::Command::new(tool);
+        command
             .args(probe_args(tool))
             .stdin(std::process::Stdio::null())
-            .output()
-            .is_ok_and(|o| o.status.success());
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        let ok =
+            super::util::output_bounded(&mut command, None, std::time::Duration::from_secs(20))
+                .is_ok_and(|o| o.status.success());
         if !ok {
             stop!("tool-missing", "`{tool}` is not installed or not on PATH");
         }

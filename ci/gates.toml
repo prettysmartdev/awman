@@ -327,8 +327,14 @@ paths = []
 always = true
 filter = "test(/^worker::tests::/)"
 
-# Includes release::sbx::tests, sbx_validation::tests (logged-in smoke/cleanup/report),
-# test::kit::tests and the provisioned nightly generator.
+# Includes GhForge fake-gh deadlines/cancellation/classification, seal reconciliation,
+# release::sbx::tests, sbx_validation::{tests,release_tests} (actual diagnostic/release
+# scripts through fake SSH/SBX/Docker, private cleanup/report/admission contracts),
+# test::kit::tests and the provisioned nightly generator. No host login is used.
+# The fake-SSH Linux payload tests (including the run::run controller-glue test) are
+# `cfg(target_os = "linux")` by design: the payload needs the Linux host's /bin/sh,
+# /proc, setsid and GNU timeout. They run in the linux-x64 cell of this suite and are
+# absent, not passing, in the macOS and Windows cells.
 [suites.unit-xtask]
 tier = "component"
 kind = "nextest"
@@ -853,7 +859,9 @@ contracts = ["xtask-release-contract"]
 requires = []
 paths = ["xtask/**"]
 
-# Includes changed-on-resume, changed-before-seal and tampered-on-requalification SBX rehearsals.
+# Includes current/legacy plan admission, frozen explicit/saved SBX selection,
+# lifecycle/result integrity, interrupted supersede and cross-process recovery.
+# Fake-host worlds stay component tier; real native qualification is separate.
 # Every rehearsal scenario also asserts its fault-world timing outcome (WI 0097).
 [suites.xtask-pipeline]
 tier = "component"
@@ -1511,6 +1519,18 @@ suite = "artifact-docker-smoke"
 tests = ["awman-cli::artifact docker_smoke::exact_asset_runs_a_synthetic_session_in_an_owned_container"]
 gates = []
 not_overridable = true
+
+[release.sbx_smoke."sbx.linux-x64"]
+asset = "awman-linux-amd64"
+triple = "x86_64-unknown-linux-gnu"
+host = "ssh"
+selection = "explicit-linux-host"
+steps = ["version", "session", "create", "inspect", "exec", "run", "stop", "restart", "remove", "cleanup"]
+ready_agent = "claude"
+min_cli_version = "0.54.0"
+lifecycle_budget_seconds = 600
+ready_budget_seconds = 420
+budget_seconds = 1080
 
 [release.sbx_smoke."sbx.macos-arm64"]
 asset = "awman-macos-arm64"

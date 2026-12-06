@@ -55,7 +55,8 @@ and where it runs is in [cicd.md](cicd.md#gates); the accepted residual risks
 are in [release.md](release.md#residual-risks).
 
 Retained as release blockers: the four-cell `release` gate, exact-byte smoke of
-all four assets, four native checks and the Mac SBX smoke. Moved to
+all four assets, four native checks, the Mac SBX smoke and Linux SBX when
+explicitly selected. Moved to
 `pr`/`main`/`nightly`: the other Linux unit, component, boundary and xtask suites,
 macOS and Windows host suites, lint, web, musl and arm64 builtin units. Moved to
 `nightly-artifacts` and `nightly-kit`: artifact dependency, helper and policy
@@ -102,6 +103,80 @@ four on Linux x64 builtin. Their assertions now live unchanged in
 and the builtin library suite. Pure project checks remain in `unit-awman`.
 The manifest filters remain disjoint and complete; no coverage, deadline or
 retry policy is removed or relaxed.
+
+## Linux SBX release selection restored (WI 0112)
+
+The current plan declares both Mac and conditional Linux SBX. An explicit Linux
+host selects six real-host checks; a saved KVM/Docker host selects five. Current
+fixtures have both declarations; `release-plan-mac-only-legacy.json` retains the
+historical one-declaration input. Compatibility never widens that pinned input.
+
+| Former case | Disposition and active boundary |
+|---|---|
+| `runtime-sbx-mac-only-with-explicit-linux-host` | Replaced by `runtime-sbx-linux-selected-with-explicit-linux-host`: explicit input selects Linux, which runs after Docker. The saved-host case below retains the boundary where a configured host must not select Linux. |
+| `runtime-sbx-supersede-interrupted` | Restore: reconcile the frozen Linux resources before archiving and starting the next generation. |
+| `runtime-sbx-mac-only-with-saved-linux-host` | Restore: saved host serves native checks without selecting or probing Linux SBX. |
+| `runtime-sbx-linux-blocked` | Restore: retain blocked evidence and retry only that check. |
+| `runtime-sbx-linux-preflight-blocked` | Restore: missing/unsupported prerequisite stops before claim or dispatch. |
+| `runtime-sbx-failed-task` | Restore under its registry name: failed readiness is terminal, re-reported without rerun; no provider task runs. |
+| `runtime-sbx-timeout` | Restore: a post-create deadline is terminal failure. |
+| `runtime-sbx-cleanup-failure` | Restore: retain ownership intent and incomplete timing when absence cannot be verified. |
+| `runtime-sbx-missing-step` | Restore: incomplete result inventory cannot seal or upload. |
+| `runtime-sbx-interrupted` | Restore: reconcile before retry; passed Mac/native work is retained. |
+| `runtime-sbx-selection-substitution` | Restore: reject a different explicit host before probing it. |
+| `runtime-sbx-selection-drop-unfinished` | Restore: require the frozen host while its check is unfinished. |
+| `runtime-sbx-selection-omit-complete` | Restore: omission retains the selected obligation and re-verifies its evidence/CLI identity. |
+| `runtime-sbx-selection-add` | Restore: reject expansion of a pinned Mac-only attempt. |
+| `runtime-sbx-tampered` | Restore: changed raw evidence cannot license reuse, rerun or sealing. |
+| `docker_gates_linux_sbx_even_when_another_slot_is_free` (T1) | Re-enabled: dependency order remains required even with a free slot. |
+| `linux_sbx_is_not_in_the_mac_only_release_inventory` (T1b) | Replaced by `a_linux_sbx_trace_under_a_mac_only_pin_is_incomplete` and `a_linux_selected_pin_without_linux_sbx_events_is_incomplete`: reject unexpected checks and missing selected checks separately. |
+| `a_fully_instrumented_verified_release_is_complete_and_eligible` (T2) | Restore both selections and keep their timing cohorts separate. |
+| `a_complete_fault_world_trace_passes_for_mac_selection` (T3) | Replace with `a_complete_fault_world_trace_passes_for_both_selections`, covering five/six obligations. |
+| `unreadable_post_creation_cleanup_is_failed_not_retryable_blocked` (assertion changed) | Previously expected BLOCKED when a claimed sandbox's cleanup listing became unreadable after sign-out; now expects FAILED [cleanup] and proves that restoring login neither reruns nor erases the failure. Strengthened post-creation boundary; no case removed. |
+| Supersede before admission (new) | `a_supersede_blocked_at_linux_admission_resumes_as_the_new_generation`: a SUPERSEDE whose new Linux admission blocks continues as the next generation (recovery carries `SUPERSEDE=1`); the archived attempt is never rebuilt from its claim, and a second archive of one generation never merges into the first. |
+| Diagnostic `linux.sh` (new) | `diagnostic_failed_create_still_removes_its_claimed_name` (name verified absent, then claimed before create) and `diagnostic_controller_deadline_bounds_a_hung_remote_step`. |
+| `ssh_payload_runs_without_keys_and_its_trap_preserves_failure_and_cleanup` (assertion changed) | A failed `create` of a name verified absent is now removed (it may have materialised); new `occupied` case: an occupied or unreadable listing never creates or removes anything, preserving the foreign-sandbox boundary. |
+| `linux_partial_create_and_missing_or_lost_receipts_never_become_a_pass` (case moved) | The `lose-run-response` case moved to `linux_lost_response_is_retryable_only_after_a_verified_reconcile`: a lost SSH response is retryable BLOCKED only after a verified reconcile (worker stopped, claimed names and root absent); otherwise FAILED. |
+| `verification_rejects_unbound_tampered_short_or_leaking_evidence` (tamper changed) | The budget-overrun tamper now moves `started` back instead of extending `finished`, because the budget is measured to the end of the check, not the audit; the overrun is still rejected. |
+| `the_report_carries_every_field_of_the_release_timing_report` (assertion changed) | The synthetic Linux-selected trace now carries its bound `admission.sbx-export` interval, so the report shows a measured export duration; the "unknown" assertion moved to an explicit export-absent trace. A Linux-selected sample without a successful, admission-bound export is incomplete (`a_linux_selected_sample_needs_its_bound_export_admission`). |
+| Production controller SBX glue (new) | `production_controller_admits_linux_export_before_pin_and_reconciles_on_supersede` drives `run::run` with the World's live SBX transport set to the fake SSH: the real admission payload runs before pin/push, and `SUPERSEDE=1` reconciles a leftover admission intent before archiving it. Linux-only, like the other fake-SSH payload tests. |
+
+New registry cases are `runtime-sbx-linux-export-blocked` (admission before
+dispatch) and `runtime-sbx-legacy-mac-only-plan-not-widened` (historical input).
+The rehearsal step's explicit H5 handoff also registers `upload-transfer-timeout`,
+`upload-timeout-then-lost-response` and `controller-repair-reuses-evidence`, in
+that order after the historical case: bounded transfer loss, reconciliation
+across a second lost response, and repaired-controller reuse of verified work.
+Separate pipeline contracts exercise that historical fixture through real
+subprocess admission and killed-driver resume. `release_plan_freezes_assets_smoke_and_native_test_inventory`
+asserts the exact five/six IDs, bound assets and hosts, and Docker dependency.
+
+These scenarios are registered and active in `xtask-pipeline`. This ledger
+records coverage decisions, not measured results or qualification. `unit-xtask`
+contains the production `GhForge` fake-gh contracts and actual `release.sh` and
+`linux.sh` fake-SSH contracts. The image-build lease and credential-dedup
+contracts remain in `component-core-internals` and `component-data`.
+
+The script contracts exercise the stdin-consuming child, prerequisite/export
+admission, unchanged global Docker state, partial create, missing/lost receipt,
+timeout, interruption, substituted asset and unverifiable cleanup. In
+`linux_reconciliation_rejects_substituted_names_and_destinations_before_removal`,
+foreign names, option-like names, destinations and workspaces cause no removal
+or SBX call. `linux_timeout_and_interruption_reconcile_the_worker_and_keep_owned_evidence`
+also proves cleanup after a create that never materialized; it does not assume
+removal of a nonexistent name succeeds. Unreachable reconciliation preserves
+the prior report. These contracts retain the scoped ownership and cleanup
+boundaries independently of the controller's scripted outcomes.
+
+No gate cell or suite filter changes, so the cell-based
+`ci/release-coverage-{baseline,migration}.json` records need no added rows.
+The table above records the scenario/test replacements, including both deleted
+names; it does not invent historical gate cells for SBX checks.
+
+No WI 0165 Markdown work item was found in the checkout. Tracker lookup and
+historical commit comparison remain unavailable in this environment; no tracker
+closure or native/publication qualification is claimed. Fake-world timing is
+behavioral evidence and never publication latency evidence.
 
 ## Continuing policy
 

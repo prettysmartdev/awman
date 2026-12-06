@@ -221,7 +221,15 @@ pub trait Forge {
     /// All releases including drafts.
     fn releases(&self) -> Step<Vec<ReleaseInfo>>;
     fn create_draft(&self, tag: &str, name: &str, target: &str, body: &str) -> Step<ReleaseInfo>;
+    /// Upload one file as a byte transfer. A transport stop (`network`,
+    /// `interrupted`) leaves the remote outcome unknown: the caller reads the
+    /// draft back and reconciles by name, size and digest before any retry.
     fn upload_asset(&self, release_id: u64, name: &str, file: &Path) -> Step<AssetInfo>;
+    /// The wall deadline of one asset transfer, for operator progress; `None`
+    /// when the forge imposes none (the directory world).
+    fn transfer_deadline(&self) -> Option<std::time::Duration> {
+        None
+    }
     fn delete_asset(&self, asset_id: u64) -> Step;
     fn download_asset(&self, asset_id: u64, dest: &Path) -> Step;
     fn publish(&self, release_id: u64) -> Step;

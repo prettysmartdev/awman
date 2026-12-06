@@ -247,6 +247,86 @@ pub(super) fn render_text(a: &Analysis) -> String {
             }
         )
         .unwrap();
+        match s.bindings.iter().rev().find(|b| b.version.is_some()) {
+            Some(b) => writeln!(
+                out,
+                "  release: {} at {} (generation {})",
+                b.version.as_deref().unwrap_or("?"),
+                b.commit
+                    .as_deref()
+                    .map(|c| &c[..c.len().min(12)])
+                    .unwrap_or("?"),
+                b.generation
+                    .map(|g| g.to_string())
+                    .unwrap_or_else(|| "?".into())
+            ),
+            None => writeln!(out, "  release: unknown (no pinned attempt binding)"),
+        }
+        .unwrap();
+        let sbx: Vec<&str> = s
+            .durations
+            .keys()
+            .filter_map(|k| k.strip_prefix(super::timing::stats::field::CHECK_PREFIX))
+            .filter(|c| c.starts_with("sbx."))
+            .collect();
+        writeln!(
+            out,
+            "  SBX obligations: {} (destinations: make release-status)",
+            if sbx.is_empty() {
+                "unknown (no pinned inventory)".to_string()
+            } else {
+                sbx.join(", ")
+            }
+        )
+        .unwrap();
+        if !s.stops.is_empty() {
+            writeln!(out, "  stops (in order): {}", s.stops.join(" -> ")).unwrap();
+        }
+        writeln!(
+            out,
+            "  invocations: {}; attempts: {}; retries: {}; recovered: {}",
+            s.counts.get("invocations_total").copied().unwrap_or(0),
+            s.counts.get("release_attempts_total").copied().unwrap_or(0),
+            s.counts.get("retries_total").copied().unwrap_or(0),
+            if s.recovery { "yes" } else { "no" }
+        )
+        .unwrap();
+        for (title, key) in [
+            ("admission", super::timing::stats::field::ADMISSION),
+            (
+                "  of which Linux SBX export admission",
+                super::timing::stats::field::ADMISSION_SBX_EXPORT,
+            ),
+            (
+                "hosted queue/build/download/CI",
+                super::timing::stats::field::HOSTED,
+            ),
+            ("host checks", super::timing::stats::field::HOST_CHECKS),
+            ("seal/upload", super::timing::stats::field::SEAL),
+            (
+                "publish/anonymous verification",
+                super::timing::stats::field::PUBLICATION,
+            ),
+            (
+                "pauses between invocations",
+                super::timing::stats::field::PAUSE,
+            ),
+            (
+                "recovery (first stop to finish)",
+                super::timing::stats::field::RECOVERY,
+            ),
+            (
+                "time to last stop",
+                super::timing::stats::field::TIME_TO_STOP,
+            ),
+        ] {
+            writeln!(out, "  {title}: {}", duration(s.durations.get(key))).unwrap();
+        }
+        for (key, d) in &s.durations {
+            if let Some(check) = key.strip_prefix(super::timing::stats::field::CHECK_PREFIX) {
+                writeln!(out, "    check {check}: {}", duration(Some(d))).unwrap();
+            }
+        }
         for (title, key) in [
             (
                 "admission-to-finish",
@@ -271,6 +351,24 @@ pub(super) fn render_text(a: &Analysis) -> String {
         ] {
             writeln!(out, "  {title}: {}", duration(s.durations.get(key))).unwrap();
         }
+        // Per-release targets from decision-to-verification. One sample is a
+        // pass or miss for this release only; cohort percentiles are below.
+        let total = s
+            .durations
+            .get(super::timing::stats::field::DECISION_TO_VERIFIED)
+            .and_then(|d| d.ms);
+        let target = |limit: u64, inclusive: bool| match total {
+            Some(ms) if ms < limit || (inclusive && ms == limit) => "PASS",
+            Some(_) => "MISS",
+            None => "UNMEASURED",
+        };
+        writeln!(
+            out,
+            "  targets (this release): under 60 min={}; normal path <=45 min={}",
+            target(super::timing::HOUR_MS, false),
+            target(super::timing::NORMAL_PATH_TARGET_MS, true)
+        )
+        .unwrap();
         writeln!(
             out,
             "  critical path: {} ({})",
@@ -450,6 +548,66 @@ mod tests {
         let a = analysis(&[production, fault]);
         assert_eq!(a.cohorts.len(), 2);
         assert_ne!(a.cohorts[0].key.kind, a.cohorts[1].key.kind);
+    }
+
+    #[test]
+    fn the_report_carries_every_field_of_the_release_timing_report() {
+        // A Linux-selected verified release: release identity, selected SBX
+        // obligations, admission apart from decision-to-verification, each
+        // phase group as a union, Linux SBX as its own host check, pauses,
+        // recovery, per-release targets and an UNMEASURED cohort.
+        let a = analysis(&[verified_with(SbxSelection::LinuxSelected, 300)]);
+        let output = render_text(&a);
+        for needle in [
+            "  release: ",
+            "SBX obligations: sbx.linux-x64, sbx.macos-arm64",
+            "  admission: ",
+            "  hosted queue/build/download/CI: ",
+            "  host checks: ",
+            "    check sbx.linux-x64: ",
+            "    check native.linux-x64-docker: ",
+            "  seal/upload: ",
+            "  publish/anonymous verification: ",
+            "  confirmation wait: ",
+            "  pauses between invocations: ",
+            "  decision-to-verification: ",
+            "  targets (this release): under 60 min=",
+            "  critical path: ",
+            "percentile=UNMEASURED",
+        ] {
+            assert!(output.contains(needle), "missing {needle:?} in:\n{output}");
+        }
+        let s = &a.samples[0];
+        for key in [
+            super::super::timing::stats::field::HOSTED,
+            super::super::timing::stats::field::HOST_CHECKS,
+            super::super::timing::stats::field::SEAL,
+            super::super::timing::stats::field::PUBLICATION,
+            "check:sbx.linux-x64",
+        ] {
+            assert!(s.durations[key].ms.is_some(), "{key} unavailable");
+        }
+        // Phase groups overlap and are never summed into the total.
+        let total = s.durations["decision_to_verified_ms"].ms.unwrap();
+        assert!(s.durations["host_checks_ms"].ms.unwrap() <= total);
+        // The recorded export exercise is reported inside admission.
+        assert!(output.contains("of which Linux SBX export admission: "));
+        assert!(!output.contains("of which Linux SBX export admission: unknown"));
+        // No export exercise recorded: unavailable, not zero.
+        let absent = testkit::verified_full(
+            SbxSelection::LinuxSelected,
+            300,
+            testkit::ExportFixture::Absent,
+        );
+        let absent = render_text(&analysis(&[absent]));
+        assert!(absent.contains("of which Linux SBX export admission: unknown"));
+
+        // A failed release reports its stop and time to stop, no finish.
+        let mut t = verified_with(SbxSelection::LinuxSelected, 300);
+        t.events.retain(|e| e.name() != "receipt.created");
+        let a = analysis(&[t]);
+        let output = render_text(&a);
+        assert!(output.contains("targets (this release): under 60 min=UNMEASURED"));
     }
 
     #[test]

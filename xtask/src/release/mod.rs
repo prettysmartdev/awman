@@ -44,6 +44,8 @@ usage: cargo xtask release <subcommand> [args]
       [--takeover OWNER] [--rehearse]
       [--decided-at RFC3339] [--rehearsal-repo OWNER/REPO]
                                            start or resume a release (make release);
+                                           explicit --linux-host / LINUX_HOST selects Linux SBX;
+                                           saved awman.release.linuxHost serves KVM/Docker only;
                                            the hour target counts from --decided-at;
                                            --rehearsal-repo: complete rehearsal in an
                                            allowlisted disposable repository
@@ -123,10 +125,7 @@ fn production_world(yes: bool, interrupted: Arc<AtomicBool>) -> anyhow::Result<w
     let source = world::GitSource { root: root.clone() };
     let repo = world::Source::origin_repo(&source).map_err(|s| anyhow::anyhow!("{s}"))?;
     Ok(world::World {
-        forge: Box::new(gh::GhForge {
-            repo,
-            checkout: root,
-        }),
+        forge: Box::new(gh::GhForge::new(repo, root, interrupted.clone())),
         source: Box::new(source),
         tools: Box::new(world::LocalTools),
         clock: Box::new(world::SystemClock),
@@ -135,6 +134,7 @@ fn production_world(yes: bool, interrupted: Arc<AtomicBool>) -> anyhow::Result<w
         interrupted,
         poll_seconds: 30,
         production: true,
+        sbx_transport: Some(world::SbxTransport::production()),
     })
 }
 
@@ -154,6 +154,14 @@ fn report(result: error::Step) -> ExitCode {
     }
 }
 
+/// CLI presence wins over the environment, including an explicitly empty value.
+fn explicit_linux_host(argument: Option<String>, environment: Option<String>) -> Option<String> {
+    argument
+        .or(environment)
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty())
+}
+
 pub fn run(args: &[String]) -> anyhow::Result<ExitCode> {
     let Some((subcommand, rest)) = args.split_first() else {
         eprint!("{USAGE}");
@@ -167,7 +175,10 @@ pub fn run(args: &[String]) -> anyhow::Result<ExitCode> {
         "run" | "doctor" => {
             let opts = run::Options {
                 version: a.value("--version")?,
-                linux_host: a.value("--linux-host")?,
+                linux_host: explicit_linux_host(
+                    a.value("--linux-host")?,
+                    std::env::var("LINUX_HOST").ok(),
+                ),
                 rehearse: a.flag("--rehearse"),
                 supersede: a.flag("--supersede"),
                 takeover: a.value("--takeover")?,
@@ -279,6 +290,26 @@ pub fn run(args: &[String]) -> anyhow::Result<ExitCode> {
         other => {
             eprintln!("xtask release: unknown subcommand `{other}`\n\n{USAGE}");
             Ok(ExitCode::from(2))
+        }
+    }
+}
+
+#[cfg(test)]
+mod explicit_host_tests {
+    use super::explicit_linux_host;
+    #[test]
+    fn flag_then_environment_trimmed_and_empty_is_absent() {
+        for (arg, env, want) in [
+            (Some(" cli@host "), Some("env@host"), Some("cli@host")),
+            (None, Some(" env@host "), Some("env@host")),
+            (Some("  "), Some("env@host"), None),
+            (None, Some("  "), None),
+            (None, None, None),
+        ] {
+            assert_eq!(
+                explicit_linux_host(arg.map(str::to_owned), env.map(str::to_owned)).as_deref(),
+                want
+            );
         }
     }
 }

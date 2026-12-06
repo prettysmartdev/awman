@@ -208,21 +208,44 @@ pub(crate) fn scenarios() -> Vec<Scenario> {
             check: once,
         },
         Scenario {
-            name: "runtime-sbx-mac-only-with-explicit-linux-host",
+            name: "runtime-sbx-linux-selected-with-explicit-linux-host",
             setup: |s| {
                 s.source
                     .config
                     .insert("awman.release.linuxHost".into(), "build@kvm1".into());
             },
-            calls: vec![call(None)],
-            check: |_, s| {
+            calls: vec![Call {
+                opts: |o| o.linux_host = Some("build@kvm1".into()),
+                ..call(None)
+            }],
+            check: |w, s| {
                 if count(s, "sbx-smoke-run sbx.macos-arm64") == 1
-                    && count(s, "sbx-smoke-run sbx.linux-x64") == 0
+                    && count(s, "sbx-smoke-run sbx.linux-x64") == 1
                     && count(s, "native-run native.linux-x64-docker") == 1
+                    && s.calls
+                        .iter()
+                        .position(|c| c.starts_with("native-run native.linux-x64-docker"))
+                        < s.calls
+                            .iter()
+                            .position(|c| c.starts_with("sbx-smoke-run sbx.linux-x64"))
+                    && s.releases.iter().any(|r| !r.draft)
                 {
-                    vec![]
+                    let evidence: serde_json::Value =
+                        crate::release::util::read_json(&path(w, "evidence/release-evidence.json"))
+                            .unwrap();
+                    if evidence["gates"]["sbx.linux-x64"] == "passed"
+                        && evidence["sbx_selection"]["hosts"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .any(|h| h["destination"] == "build@kvm1")
+                    {
+                        vec![]
+                    } else {
+                        vec!["Linux SBX selection or outcome missing from sealed evidence".into()]
+                    }
                 } else {
-                    vec!["explicit Linux host selected SBX or omitted Docker".into()]
+                    vec!["explicit Linux host omitted SBX or Docker".into()]
                 }
             },
         },
@@ -293,6 +316,519 @@ pub(crate) fn scenarios() -> Vec<Scenario> {
     ]
 }
 
+// ── Linux SBX release obligation (restored explicit selection, WI 0112) ─────
+//
+// Default world: saved `awman.release.linuxHost = build@kvm1` only (Mac-only
+// SBX). "explicit" = `LINUX_HOST=build@kvm1` on that invocation.
+const LINUX: &str = "sbx.linux-x64";
+const DOCKER: &str = "native.linux-x64-docker";
+fn explicit(o: &mut Options) {
+    o.linux_host = Some(crate::release::rehearse::LINUX_HOST.into());
+}
+fn explicit_b(o: &mut Options) {
+    o.linux_host = Some("build@kvm2".into());
+}
+fn linux(expect: Option<&'static str>) -> Call {
+    Call {
+        opts: explicit,
+        ..call(expect)
+    }
+}
+fn linux_script(s: &mut Store, outcome: &str, reason: &str) {
+    s.script.sbx_smoke.insert(
+        LINUX.into(),
+        crate::release::forge_dir::NativeScript {
+            outcome: Some(outcome.into()),
+            reason_code: Some(reason.into()),
+            ..Default::default()
+        },
+    );
+}
+fn crash_linux(s: &mut Store) {
+    s.faults.push(Fault {
+        op: format!("sbx_smoke:{LINUX}"),
+        nth: 1,
+        effect: "crash".into(),
+    });
+}
+fn runs(s: &Store, id: &str) -> usize {
+    count(s, &format!("sbx-smoke-run {id}"))
+}
+fn index(s: &Store, prefix: &str, nth: usize) -> Option<usize> {
+    s.calls
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| c.starts_with(prefix))
+        .nth(nth)
+        .map(|(i, _)| i)
+}
+fn published(s: &Store) -> bool {
+    s.releases.iter().any(|r| !r.draft)
+}
+fn evidence(w: &Path) -> serde_json::Value {
+    crate::release::util::read_json(&path(w, "evidence/release-evidence.json"))
+        .unwrap_or(serde_json::Value::Null)
+}
+fn linux_sealed(w: &Path) -> bool {
+    let ev = evidence(w);
+    ev["gates"][LINUX] == "passed"
+        && ev["sbx_selection"]["hosts"]
+            .as_array()
+            .is_some_and(|h| h.iter().any(|h| h["destination"] == "build@kvm1"))
+}
+/// The Linux obligation's failure was reported, never rerun into a pass.
+fn failed_once(w: &Path, s: &Store) -> Vec<String> {
+    let mut e = halted(w, s);
+    expect(
+        &mut e,
+        runs(s, LINUX) == 1,
+        "a FAILED Linux SBX result was rerun",
+    );
+    expect(
+        &mut e,
+        !published(s),
+        "published over a failed Linux SBX check",
+    );
+    expect(
+        &mut e,
+        !s.calls.iter().any(|c| c.starts_with("upload ")),
+        "a failed Linux SBX check reached draft upload",
+    );
+    e
+}
+/// Published with the six-check Linux-selected inventory, nothing rerun but
+/// the named Linux SBX runs.
+fn published_linux(w: &Path, s: &Store, linux_runs: usize) -> Vec<String> {
+    let mut e = vec![];
+    expect(&mut e, published(s), "release was not published");
+    expect(
+        &mut e,
+        runs(s, LINUX) == linux_runs,
+        &format!(
+            "expected {linux_runs} Linux SBX runs, saw {}",
+            runs(s, LINUX)
+        ),
+    );
+    expect(&mut e, runs(s, "sbx.macos-arm64") == 1, "Mac SBX reran");
+    expect(&mut e, count(s, "native-run ") == 4, "a native check reran");
+    expect(
+        &mut e,
+        linux_sealed(w),
+        "sealed evidence lost the Linux SBX selection",
+    );
+    e
+}
+
+pub(crate) fn linux_scenarios() -> Vec<Scenario> {
+    vec![
+        Scenario {
+            name: "runtime-sbx-supersede-interrupted",
+            setup: crash_linux,
+            calls: vec![
+                linux(Some("killed")),
+                Call {
+                    opts: |o| {
+                        explicit(o);
+                        o.supersede = true;
+                    },
+                    ..call(None)
+                },
+            ],
+            check: |w, s| {
+                let mut e = vec![];
+                expect(&mut e, published(s), "superseded attempt did not publish");
+                expect(
+                    &mut e,
+                    count(s, &format!("sbx-smoke-reconcile {LINUX}")) == 1,
+                    "supersede did not reconcile the interrupted Linux SBX ownership",
+                );
+                expect(
+                    &mut e,
+                    index(s, &format!("sbx-smoke-reconcile {LINUX}"), 0)
+                        < index(s, &format!("sbx-smoke-run {LINUX}"), 1),
+                    "the fresh Linux SBX run started before reconciliation",
+                );
+                expect(
+                    &mut e,
+                    runs(s, LINUX) == 2,
+                    "fresh generation did not rerun Linux SBX",
+                );
+                expect(
+                    &mut e,
+                    linux_sealed(w),
+                    "sealed evidence lost the Linux SBX selection",
+                );
+                e
+            },
+        },
+        Scenario {
+            name: "runtime-sbx-mac-only-with-saved-linux-host",
+            setup: |_| {},
+            calls: vec![call(None)],
+            check: |w, s| {
+                let mut e = vec![];
+                expect(&mut e, published(s), "release was not published");
+                expect(
+                    &mut e,
+                    runs(s, LINUX) == 0,
+                    "a saved-only host ran Linux SBX",
+                );
+                expect(
+                    &mut e,
+                    count(s, &format!("sbx-probe {LINUX}")) == 0 && count(s, "sbx-admit ") == 0,
+                    "a saved-only host was probed or admitted for SBX",
+                );
+                expect(
+                    &mut e,
+                    count(s, &format!("native-run {DOCKER} on build@kvm1")) == 1,
+                    "the saved host did not run KVM/Docker",
+                );
+                let ev = evidence(w);
+                expect(
+                    &mut e,
+                    ev["gates"][LINUX] == "not-selected",
+                    &format!(
+                        "Linux SBX gate is {} (want not-selected)",
+                        ev["gates"][LINUX]
+                    ),
+                );
+                expect(
+                    &mut e,
+                    ev["sbx_selection"]["hosts"]
+                        .as_array()
+                        .is_some_and(|h| h.iter().all(|h| h["host"] != "ssh")),
+                    "Mac-only selection recorded an SSH SBX host",
+                );
+                e
+            },
+        },
+        Scenario {
+            name: "runtime-sbx-linux-blocked",
+            setup: |s| linux_script(s, "blocked", "sbx-not-signed-in"),
+            calls: vec![
+                linux(Some("sbx-smoke-blocked")),
+                Call {
+                    before: |w| {
+                        Dir { path: w.into() }.with(|s| {
+                            s.script.sbx_smoke.remove(LINUX);
+                        })
+                    },
+                    ..linux(None)
+                },
+            ],
+            check: |w, s| {
+                let mut e = published_linux(w, s, 2);
+                let retained = std::fs::read_dir(path(w, "sbx-smoke"))
+                    .map(|d| {
+                        d.flatten().any(|f| {
+                            let n = f.file_name().to_string_lossy().to_string();
+                            n.starts_with(&format!("{LINUX}-blocked-"))
+                        })
+                    })
+                    .unwrap_or(false);
+                expect(
+                    &mut e,
+                    retained,
+                    "the blocked Linux SBX evidence was not retained",
+                );
+                e
+            },
+        },
+        Scenario {
+            name: "runtime-sbx-linux-preflight-blocked",
+            setup: |s| {
+                s.script.sbx_smoke_unavailable.insert(
+                    LINUX.into(),
+                    "sbx-cli-too-old: 0.40.0 < 0.53.0 on build@kvm1".into(),
+                );
+            },
+            calls: vec![linux(Some("sbx-smoke-blocked"))],
+            check: |w, s| {
+                let mut e = vec![];
+                expect(
+                    &mut e,
+                    count(s, "push ") == 0 && count(s, "dispatch ") == 0,
+                    "a Linux SBX prerequisite failure pinned or dispatched work",
+                );
+                expect(
+                    &mut e,
+                    !path(w, "plan.json").exists(),
+                    "a refused admission pinned a plan",
+                );
+                expect(
+                    &mut e,
+                    count(s, "sbx-admit ") == 0,
+                    "export admitted after a failed probe",
+                );
+                e
+            },
+        },
+        Scenario {
+            name: "runtime-sbx-failed-task",
+            setup: |s| linux_script(s, "failed", "readiness"),
+            calls: vec![
+                linux(Some("sbx-smoke-failed")),
+                linux(Some("sbx-smoke-failed")),
+            ],
+            check: failed_once,
+        },
+        Scenario {
+            name: "runtime-sbx-timeout",
+            setup: |s| linux_script(s, "failed", "deadline"),
+            calls: vec![
+                linux(Some("sbx-smoke-failed")),
+                linux(Some("sbx-smoke-failed")),
+            ],
+            check: failed_once,
+        },
+        Scenario {
+            name: "runtime-sbx-cleanup-failure",
+            setup: |s| linux_script(s, "failed", "cleanup"),
+            calls: vec![
+                linux(Some("sbx-smoke-failed")),
+                linux(Some("sbx-smoke-failed")),
+            ],
+            check: |w, s| {
+                let mut e = failed_once(w, s);
+                expect(
+                    &mut e,
+                    path(w, &format!("sbx-smoke/{LINUX}/intent.json")).exists(),
+                    "ownership intent was released after an unverified cleanup",
+                );
+                let complete = crate::release::timing::read_trace(&path(
+                    w,
+                    &format!("sbx-smoke/{LINUX}/timing.json"),
+                ))
+                .map(|t| t.complete)
+                .unwrap_or(true);
+                expect(
+                    &mut e,
+                    !complete,
+                    "a failed cleanup left a complete Linux trace",
+                );
+                e
+            },
+        },
+        Scenario {
+            name: "runtime-sbx-missing-step",
+            setup: |s| {
+                s.script.sbx_smoke.insert(
+                    LINUX.into(),
+                    crate::release::forge_dir::NativeScript {
+                        omit_test: true,
+                        ..Default::default()
+                    },
+                );
+            },
+            calls: vec![linux(Some("sbx-smoke-invalid"))],
+            check: |w, s| {
+                let mut e = halted(w, s);
+                expect(
+                    &mut e,
+                    !published(s),
+                    "published with a short Linux SBX report",
+                );
+                expect(
+                    &mut e,
+                    !s.calls.iter().any(|c| c.starts_with("upload ")),
+                    "short Linux SBX evidence reached draft upload",
+                );
+                e
+            },
+        },
+        Scenario {
+            name: "runtime-sbx-interrupted",
+            setup: crash_linux,
+            calls: vec![linux(Some("killed")), linux(None)],
+            check: |w, s| {
+                let mut e = published_linux(w, s, 2);
+                expect(
+                    &mut e,
+                    count(s, &format!("sbx-smoke-reconcile {LINUX}")) == 1
+                        && index(s, &format!("sbx-smoke-reconcile {LINUX}"), 0)
+                            < index(s, &format!("sbx-smoke-run {LINUX}"), 1),
+                    "the interrupted Linux SBX owner was not reconciled before the rerun",
+                );
+                e
+            },
+        },
+        Scenario {
+            name: "runtime-sbx-selection-substitution",
+            setup: freeze,
+            calls: vec![
+                linux(Some("killed")),
+                Call {
+                    opts: explicit_b,
+                    ..call(Some("sbx-selection-changed"))
+                },
+                linux(None),
+            ],
+            check: |w, s| {
+                let mut e = published_linux(w, s, 1);
+                expect(
+                    &mut e,
+                    !s.calls.iter().any(|c| c.contains("build@kvm2")),
+                    "a substituted SBX destination was probed or used",
+                );
+                e
+            },
+        },
+        Scenario {
+            name: "runtime-sbx-selection-drop-unfinished",
+            setup: crash_linux,
+            calls: vec![
+                linux(Some("killed")),
+                call(Some("sbx-selection-changed")),
+                linux(None),
+            ],
+            check: |w, s| {
+                let mut e = published_linux(w, s, 2);
+                expect(
+                    &mut e,
+                    index(s, "sbx-smoke-run sbx.linux-x64", 1)
+                        > index(s, "sbx-smoke-reconcile sbx.linux-x64", 0),
+                    "the dropped call removed or replaced unfinished Linux ownership",
+                );
+                e
+            },
+        },
+        Scenario {
+            name: "runtime-sbx-selection-omit-complete",
+            setup: freeze,
+            calls: vec![linux(Some("killed")), call(None)],
+            check: |w, s| published_linux(w, s, 1),
+        },
+        Scenario {
+            name: "runtime-sbx-selection-add",
+            setup: freeze,
+            calls: vec![
+                call(Some("killed")),
+                linux(Some("sbx-selection-changed")),
+                call(None),
+            ],
+            check: |w, s| {
+                let mut e = vec![];
+                expect(&mut e, published(s), "release was not published");
+                expect(
+                    &mut e,
+                    runs(s, LINUX) == 0
+                        && count(s, &format!("sbx-probe {LINUX}")) == 0
+                        && count(s, "sbx-admit ") == 0,
+                    "an expansion request probed or ran Linux SBX",
+                );
+                expect(
+                    &mut e,
+                    evidence(w)["gates"][LINUX] == "not-selected",
+                    "the Mac-only seal gained a Linux SBX gate",
+                );
+                expect(&mut e, count(s, "native-run ") == 4, "a native check reran");
+                e
+            },
+        },
+        Scenario {
+            name: "runtime-sbx-tampered",
+            setup: freeze,
+            calls: vec![
+                linux(Some("killed")),
+                Call {
+                    before: |w| sbx_raw(w, LINUX, |v| v["outcome"] = serde_json::json!("failed")),
+                    ..linux(Some("sbx-smoke-invalid"))
+                },
+            ],
+            check: |w, s| {
+                let mut e = halted(w, s);
+                expect(
+                    &mut e,
+                    runs(s, LINUX) == 1,
+                    "verification reran the Linux SBX check",
+                );
+                expect(
+                    &mut e,
+                    !s.calls.iter().any(|c| c.starts_with("upload ")),
+                    "tampered Linux SBX evidence reached draft upload",
+                );
+                e
+            },
+        },
+        Scenario {
+            name: "runtime-sbx-linux-export-blocked",
+            setup: |s| {
+                s.script.sbx_admit.insert(
+                    LINUX.into(),
+                    crate::release::forge_dir::NativeScript {
+                        outcome: Some("blocked".into()),
+                        reason_code: Some("sbx-oci-export-unsupported".into()),
+                        ..Default::default()
+                    },
+                );
+            },
+            calls: vec![linux(Some("sbx-smoke-blocked")), call(None)],
+            check: |w, s| {
+                let mut e = vec![];
+                expect(
+                    &mut e,
+                    count(s, &format!("sbx-admit {LINUX}")) == 1,
+                    "export admission ran other than once (explicit only)",
+                );
+                expect(
+                    &mut e,
+                    index(s, "sbx-admit ", 0) < index(s, "push ", 0)
+                        && index(s, "push ", 0).is_some(),
+                    "export admission did not precede the pin",
+                );
+                expect(
+                    &mut e,
+                    count(s, "dispatch ") == 5,
+                    "blocked admission dispatched work",
+                );
+                expect(&mut e, published(s), "the saved-only rerun did not publish");
+                expect(
+                    &mut e,
+                    runs(s, LINUX) == 0,
+                    "the saved-only rerun ran Linux SBX",
+                );
+                expect(
+                    &mut e,
+                    evidence(w)["gates"][LINUX] == "not-selected",
+                    "the saved-only seal gained a Linux SBX gate",
+                );
+                e
+            },
+        },
+        Scenario {
+            name: "runtime-sbx-legacy-mac-only-plan-not-widened",
+            setup: |_| {},
+            calls: vec![linux(Some("manifest-stale")), call(None)],
+            check: |w, s| {
+                let mut e = vec![];
+                expect(
+                    &mut e,
+                    published(s),
+                    "the saved-only legacy release did not publish",
+                );
+                expect(
+                    &mut e,
+                    runs(s, LINUX) == 0
+                        && count(s, &format!("sbx-probe {LINUX}")) == 0
+                        && count(s, "sbx-admit ") == 0,
+                    "a legacy Mac-only plan was widened to Linux SBX",
+                );
+                expect(
+                    &mut e,
+                    count(s, "dispatch ") == 5,
+                    "the refused call dispatched work",
+                );
+                expect(
+                    &mut e,
+                    evidence(w)["gates"][LINUX] != "passed",
+                    "a legacy Mac-only seal claims Linux SBX",
+                );
+                e
+            },
+        },
+    ]
+}
+
 fn native_result(w: &Path, change: fn(&mut serde_json::Value)) {
     let file = path(w, "native/native.linux-x64-docker/result.json");
     let mut v: serde_json::Value = crate::release::util::read_json(&file).unwrap();
@@ -300,7 +836,10 @@ fn native_result(w: &Path, change: fn(&mut serde_json::Value)) {
     crate::release::util::write_json(&file, &v).unwrap();
 }
 fn sbx_result(w: &Path, change: fn(&mut serde_json::Value)) {
-    let file = path(w, "sbx-smoke/sbx.macos-arm64/raw.json");
+    sbx_raw(w, "sbx.macos-arm64", change)
+}
+fn sbx_raw(w: &Path, id: &str, change: fn(&mut serde_json::Value)) {
+    let file = path(w, &format!("sbx-smoke/{id}/raw.json"));
     let mut v: serde_json::Value = crate::release::util::read_json(&file).unwrap();
     change(&mut v);
     crate::release::util::write_json(&file, &v).unwrap();
@@ -331,12 +870,15 @@ mod timing_tests {
         setup: fn(&mut Store),
         stop: Option<&'static str>,
     ) -> (TestSandbox, Vec<Event>) {
+        run_with(test, setup, Call { ..call(stop) })
+    }
+    fn run_with(test: &'static str, setup: fn(&mut Store), c: Call) -> (TestSandbox, Vec<Event>) {
         let s = TestSandbox::for_test(TestCase::component(test));
         let world = s.work().join("timing-world");
         let sc = Scenario {
             name: "runtime-timing",
             setup,
-            calls: vec![call(stop)],
+            calls: vec![c],
             check: |_, _| vec![],
         };
         let outcome = rehearse::run_one(&sc, &world, None);
@@ -394,5 +936,56 @@ mod timing_tests {
             .reasons
             .iter()
             .any(|r| r.message.contains("source trace is incomplete")));
+    }
+    #[test]
+    fn linux_sbx_waits_for_docker_then_a_slot() {
+        // Docker on the KVM host is the slowest check (25 min, longer than
+        // any hosted chain); Linux SBX runs the same asset and must observe
+        // Docker's terminal result before it starts, even though the host's
+        // second slot is free.
+        let (_s, events) = run_with(
+            "release::runtime_smoke::rehearsal::timing_tests::linux_sbx_waits_for_docker_then_a_slot",
+            |s| {
+                delayed(s);
+                s.script.native.get_mut(DOCKER).unwrap().run_s = 1500;
+            },
+            linux(None),
+        );
+        let docker_end = boundary(&events, DOCKER, "check", Edge::End).at().unwrap();
+        let wait_begin = boundary(&events, LINUX, "check.dependency-wait", Edge::Begin);
+        let wait_end = boundary(&events, LINUX, "check.dependency-wait", Edge::End);
+        assert_eq!(wait_begin.input.span_id, wait_end.input.span_id);
+        assert!(
+            wait_end.at().unwrap() >= docker_end,
+            "Linux SBX dependency wait ended before Docker finished"
+        );
+        assert!(
+            wait_end.at().unwrap() > wait_begin.at().unwrap(),
+            "a delayed Docker check must cost modelled dependency time"
+        );
+        let started = boundary(&events, LINUX, "check", Edge::Begin);
+        assert!(started.at().unwrap() >= wait_end.at().unwrap());
+        assert!(matches!(started.input.lane.as_deref(), Some("0" | "1")));
+        // The ledger attributes the Linux check to the release lineage's
+        // six-check inventory and its critical path.
+        let ledger =
+            timing::load_ledgers(&[path(&_s.work().join("timing-world"), "timings.jsonl")])
+                .unwrap();
+        let v = timing::validate(&ledger, &Default::default());
+        let sample = &v.samples[0];
+        assert_eq!(
+            sample.expected.as_ref().map(|e| e.checks.len()),
+            Some(6),
+            "{:#?}",
+            sample.reasons
+        );
+        let p = timing::critical_path(sample);
+        assert!(
+            p.segments
+                .iter()
+                .any(|s| s.binding.check_id.as_deref() == Some(LINUX)),
+            "Linux SBX after a slow Docker check is on the critical path: {:#?}",
+            p.segments.iter().map(|s| &s.label).collect::<Vec<_>>()
+        );
     }
 }

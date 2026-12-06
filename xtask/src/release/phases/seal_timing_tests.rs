@@ -16,18 +16,18 @@ use chrono::{DateTime, Utc};
 use serde_json::Value;
 use std::sync::{atomic::AtomicBool, Arc};
 
-const VERSION: &str = "v0.15.0";
+pub(super) const VERSION: &str = "v0.15.0";
 
-struct Release {
-    sandbox: TestSandbox,
-    world: World,
-    dir: Dir,
-    decided: DateTime<Utc>,
+pub(super) struct Release {
+    pub(super) sandbox: TestSandbox,
+    pub(super) world: World,
+    pub(super) dir: Dir,
+    pub(super) decided: DateTime<Utc>,
 }
 
 /// One timed interval as the validator paired it, with its end reason.
 #[derive(Debug, Clone)]
-struct Substep {
+pub(super) struct Substep {
     span: String,
     parent: Option<String>,
     invocation: String,
@@ -38,13 +38,13 @@ struct Substep {
 }
 
 impl Substep {
-    fn datum(&self, key: &str) -> Option<&str> {
+    pub(super) fn datum(&self, key: &str) -> Option<&str> {
         self.data.get(key).and_then(Value::as_str)
     }
 }
 
 impl Release {
-    fn new(id: &str) -> Release {
+    pub(super) fn new(id: &str) -> Release {
         let sandbox = TestSandbox::named(id);
         let path = sandbox.root().join("world");
         let plan = serde_json::from_str(include_str!(
@@ -60,7 +60,7 @@ impl Release {
         }
     }
 
-    fn fault(&self, op: &str, nth: u32, effect: &str) {
+    pub(super) fn fault(&self, op: &str, nth: u32, effect: &str) {
         self.dir.with(|s| {
             s.faults.push(Fault {
                 op: op.into(),
@@ -70,7 +70,7 @@ impl Release {
         });
     }
 
-    fn run(&self) -> Step {
+    pub(super) fn run(&self) -> Step {
         let root = StateRoot::new(self.dir.path.join("state")).unwrap();
         run::run(
             &self.world,
@@ -84,7 +84,7 @@ impl Release {
     }
 
     /// A later invocation: virtual time has passed since the last one.
-    fn resume(&self) -> Step {
+    pub(super) fn resume(&self) -> Step {
         self.dir.with(|s| s.clock += chrono::Duration::seconds(60));
         self.run()
     }
@@ -96,11 +96,11 @@ impl Release {
         assert_eq!(self.run().unwrap_err().code, "network");
     }
 
-    fn state(&self, file: &str) -> std::path::PathBuf {
+    pub(super) fn state(&self, file: &str) -> std::path::PathBuf {
         self.dir.path.join("state").join(VERSION).join(file)
     }
 
-    fn sample(&self) -> ValidatedSample {
+    pub(super) fn sample(&self) -> ValidatedSample {
         assert!(self.dir.path.starts_with(self.sandbox.root()));
         let ledger = load_ledgers(&[self.state("timings.jsonl")]).unwrap();
         let mut samples = validate(&ledger, &ValidationOptions::default()).samples;
@@ -110,7 +110,7 @@ impl Release {
 }
 
 /// Intervals of `event` in the order their invocations ran.
-fn substeps(sample: &ValidatedSample, event: &str) -> Vec<Substep> {
+pub(super) fn substeps(sample: &ValidatedSample, event: &str) -> Vec<Substep> {
     let mut begins: Vec<_> = sample
         .events
         .iter()
@@ -139,7 +139,7 @@ fn substeps(sample: &ValidatedSample, event: &str) -> Vec<Substep> {
         .collect()
 }
 
-fn of_file<'a>(all: &'a [Substep], file: &str) -> Vec<&'a Substep> {
+pub(super) fn of_file<'a>(all: &'a [Substep], file: &str) -> Vec<&'a Substep> {
     all.iter()
         .filter(|s| s.file.as_deref() == Some(file))
         .collect()

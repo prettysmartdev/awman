@@ -260,6 +260,17 @@ impl Recorder {
         span
     }
 
+    /// A still-open span of `event` (an invocation opens at most one
+    /// `admission` interval), so nested work can name its parent.
+    pub fn open_span(&self, event: &str) -> Option<SpanId> {
+        let g = self.lock();
+        g.open
+            .iter()
+            .filter(|(_, input)| input.event == event)
+            .map(|(span, _)| span.clone())
+            .next_back()
+    }
+
     /// End an interval begun by `begin`, with a controller stamp. Without a
     /// matching begin only a diagnostic is written: it can never complete
     /// an interval.

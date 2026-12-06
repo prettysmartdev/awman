@@ -569,6 +569,17 @@ fn run_invocation(
     let dir = root.version_dir(&state_dir_name(&version, opts.mode()));
     let store = Store::open(&dir)?;
     let mut journal = store.load()?;
+    // A SUPERSEDE whose new selection was not admitted yet: the old attempt
+    // is archived and must not be rebuilt from its (still current) claim.
+    let superseding = match &journal {
+        Some(_) if !opts.supersede => {
+            // The operator resumed the old attempt instead; forget the marker.
+            let _ = std::fs::remove_file(store.path(SUPERSEDING));
+            None
+        }
+        Some(_) => None,
+        None => load_superseding(&store)?,
+    };
     let key = claim_key(&version, opts.mode(), &owner);
     let mut claim = w.forge.read_claim(&key)?;
     bootstrap.end("finished");
@@ -620,6 +631,21 @@ fn run_invocation(
                 ));
             }
             Some(_) => {}
+            None if superseding.is_some() => {
+                let m = superseding.as_ref().expect("checked");
+                if doc.generation != m.generation || doc.commit != m.commit {
+                    return Err(Stop::new(
+                        "state-foreign",
+                        format!(
+                            "the claim pins {} generation {}, the interrupted supersede archived {} generation {}",
+                            &doc.commit[..12],
+                            doc.generation,
+                            &m.commit[..12.min(m.commit.len())],
+                            m.generation
+                        ),
+                    ));
+                }
+            }
             None => {
                 let mut j = rebuild(w, c, &doc, &store, &repo, w.clock.now())?;
                 j.owner = owner.clone();
@@ -680,7 +706,8 @@ fn run_invocation(
                 j.timing = Some(meta);
             }
             None => {
-                let meta = lifecycle::new_meta(kind, None)?;
+                let previous = superseding.as_ref().and_then(|m| m.timing.as_ref());
+                let meta = lifecycle::new_meta(kind, previous)?;
                 let identity =
                     lifecycle::identity_of(&meta, &r.identity().invocation_id, Default::default());
                 r.attach(&store.timing_path(), identity, now);
@@ -693,6 +720,14 @@ fn run_invocation(
     if opts.supersede {
         if let Some(j) = journal.take() {
             supersede(w, &store, root, &j)?;
+            let next = super::runtime_smoke::selection(opts.linux_host.as_deref())?;
+            if j.sbx_selection.as_ref() != Some(&next) {
+                println!(
+                    "release SBX selection changed by SUPERSEDE: {:?} -> {:?}",
+                    j.sbx_selection.as_ref().map(|s| &s.hosts),
+                    next.hosts
+                );
+            }
             if let (Some(r), Some(old)) = (&rec, j.timing.as_ref()) {
                 // The archived ledger moved away: restart this attempt
                 // ledger, link old -> new, keep the lineage and its clock.
@@ -733,6 +768,27 @@ fn run_invocation(
     }
 
     match journal {
+        None if superseding.is_some() => {
+            let m = superseding.expect("checked");
+            println!(
+                "release: continuing SUPERSEDE of generation {} (archived at {})",
+                m.generation, m.archive
+            );
+            start_new(
+                w,
+                opts,
+                store,
+                &repo,
+                &owner,
+                &version,
+                &head.commit,
+                linux_host,
+                previous_owners,
+                claim.map(|c| c.oid),
+                m.generation + 1,
+                invoked,
+            )
+        }
         None => start_new(
             w,
             opts,
@@ -755,17 +811,6 @@ fn run_invocation(
                 return Err(Stop::new(
                     "state-corrupt",
                     "plan.json differs from the pinned plan digest",
-                ));
-            }
-            if linux_host.is_none()
-                && plan
-                    .native
-                    .iter()
-                    .any(|n| n.host == "ssh" && !j.native.contains_key(&n.id))
-            {
-                return Err(Stop::new(
-                    "linux-host-missing",
-                    "the Linux native check is unfinished and no LINUX_HOST is set",
                 ));
             }
             let frozen_linux_host = j.linux_host.clone();
@@ -794,7 +839,20 @@ fn run_invocation(
                         .datum("previous_invocations", m.invocation_ids.len() as u64),
                 );
             }
-            super::runtime_smoke::selection_check(&ctx)?;
+            super::runtime_smoke::selection_check(&ctx, opts.linux_host.as_deref())?;
+            if linux_host.is_none()
+                && ctx
+                    .plan
+                    .native
+                    .iter()
+                    .any(|n| n.host == "ssh" && !ctx.j.native.contains_key(&n.id))
+            {
+                return Err(Stop::new(
+                    "linux-host-missing",
+                    "the Linux native check is unfinished and no LINUX_HOST is set",
+                ));
+            }
+
             check_linux_destination(ctx.j.linux_host.as_deref(), linux_host.as_deref())?;
             if took_over {
                 // Record the new owner (and keep the old one) before any mutation.
@@ -984,6 +1042,14 @@ fn start_new(
         let src = w.source.checkout(&head.commit, &store.path("src"))?;
         let bytes = w.tools.release_plan(&src)?;
         let (plan, plan_sha256) = Plan::parse(&bytes)?;
+        if opts.supersede {
+            super::runtime_smoke::supersede_admission(w, &store)?;
+        }
+        super::runtime_smoke::selection_in_plan(
+            &plan,
+            &super::runtime_smoke::selection(opts.linux_host.as_deref())?,
+            &head.commit,
+        )?;
         let all: BTreeSet<&'static str> = PHASES.iter().copied().collect();
         let natives: Vec<&str> = plan.native.iter().map(|n| n.id.as_str()).collect();
         if linux_host.is_none() && plan.native.iter().any(|n| n.host == "ssh") {
@@ -1006,11 +1072,34 @@ fn start_new(
             linux_host.as_deref(),
             &store.path("fixtures"),
         )?;
+        let mut command = format!("make release VERSION={version}");
+        if let Some(host) = &opts.linux_host {
+            command.push_str(&format!(" LINUX_HOST={host}"));
+        }
+        if opts.rehearse {
+            command.push_str(" REHEARSE=1");
+        }
+        if let Some(repo) = &opts.rehearsal_repo {
+            command.push_str(&format!(" REHEARSAL_REPO={repo}"));
+        }
+        // Until the new generation pins, recovery still finishes the
+        // supersede (the old attempt is archived; see `SUPERSEDING`).
+        if store.path(SUPERSEDING).exists() {
+            command.push_str(" SUPERSEDE=1");
+        }
         super::runtime_smoke::preflight(
             w,
             &plan,
-            &super::runtime_smoke::selection()?,
+            &super::runtime_smoke::selection(opts.linux_host.as_deref())?,
             &BTreeMap::new(),
+        )
+        .map_err(|s| s.with_remedy(format!("repair the named prerequisite, then run {command}")))?;
+        super::runtime_smoke::admit(
+            w,
+            &store,
+            &super::runtime_smoke::selection(opts.linux_host.as_deref())?,
+            &BTreeMap::new(),
+            &command,
         )?;
         Ok((nonce, tag_name, head, main, bytes, plan, plan_sha256))
     })();
@@ -1025,6 +1114,12 @@ fn start_new(
                 Data::new(),
             ),
         }
+    }
+    if let Err(s) = &admitted {
+        store.log(
+            "preflight",
+            &format!("{}: {}; recovery: {}", s.code, s.message, s.remedy),
+        );
     }
     let (nonce, _tag_name, head, main, bytes, plan, plan_sha256) = admitted?;
     progress.end("finished");
@@ -1079,7 +1174,7 @@ fn start_new(
         release: Default::default(),
         timing: None,
     };
-    j.sbx_selection = Some(super::runtime_smoke::selection()?);
+    j.sbx_selection = Some(super::runtime_smoke::selection(opts.linux_host.as_deref())?);
     if let Some(m) = meta.as_mut() {
         m.context.selection = lifecycle::selection_of(&j);
     }
@@ -1102,6 +1197,16 @@ fn start_new(
         },
     );
     store.save(&j)?;
+    // The new generation is pinned locally: the supersede is complete.
+    match std::fs::remove_file(store.path(SUPERSEDING)) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            return Err(Stop::new(
+                "state-corrupt",
+                format!("{}: {e}", store.path(SUPERSEDING).display()),
+            ))
+        }
+        _ => {}
+    }
     if let (Some(r), Some(m)) = (store.timing_recorder(), j.timing.as_ref()) {
         // The pinned inventory is what completeness is judged against.
         let now = w.clock.now();
@@ -1488,6 +1593,34 @@ fn print_timings(ctx: &Ctx) {
     }
 }
 
+/// Marker for a supersede whose successor generation has not pinned yet.
+const SUPERSEDING: &str = "superseding.json";
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Superseding {
+    schema: u32,
+    version: String,
+    commit: String,
+    generation: u32,
+    archive: String,
+    #[serde(default)]
+    timing: Option<super::journal::TimingMeta>,
+}
+
+fn load_superseding(store: &Store) -> Step<Option<Superseding>> {
+    let path = store.path(SUPERSEDING);
+    match std::fs::read(&path) {
+        Ok(bytes) => serde_json::from_slice(&bytes)
+            .map(Some)
+            .map_err(|e| Stop::new("state-corrupt", format!("{}: {e}", path.display()))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(Stop::new(
+            "state-corrupt",
+            format!("{}: {e}", path.display()),
+        )),
+    }
+}
+
 /// Keep the old attempt's record; delete only its owned, unsealed draft.
 fn supersede(w: &World, store: &Store, root: &StateRoot, j: &Journal) -> Step {
     if j.release.seal_sha256.is_some() || j.done("seal") || w.forge.tag(&j.tag_name())?.is_some() {
@@ -1497,6 +1630,32 @@ fn supersede(w: &World, store: &Store, root: &StateRoot, j: &Journal) -> Step {
         ));
     }
     super::runtime_smoke::cleanup_attempt(w, store, j)?;
+    let base = format!(
+        "superseded-{}-{}-g{}",
+        j.version,
+        &j.commit[..8],
+        j.generation
+    );
+    // Never merge into (or overwrite) an earlier archive of the same generation.
+    let mut archive = root.root.join(&base);
+    while archive.exists() {
+        archive = root.root.join(format!("{base}-{}", &random_id()?[..8]));
+    }
+    // Written before anything is destroyed: if the new selection is not
+    // admitted, the next invocation continues this supersede instead of
+    // rebuilding the archived attempt from its still-current claim.
+    let marker = Superseding {
+        schema: 1,
+        version: j.version.clone(),
+        commit: j.commit.clone(),
+        generation: j.generation,
+        archive: archive.display().to_string(),
+        timing: j.timing.clone(),
+    };
+    super::util::write_atomic(
+        &store.path(SUPERSEDING),
+        &serde_json::to_vec_pretty(&marker).map_err(anyhow::Error::from)?,
+    )?;
     if let Some(id) = j.release.draft_id {
         let marker = super::evidence::draft_marker(&j.operation);
         if w.forge
@@ -1507,13 +1666,21 @@ fn supersede(w: &World, store: &Store, root: &StateRoot, j: &Journal) -> Step {
             w.forge.delete_release(id)?;
         }
     }
-    let archive = root.root.join(format!(
-        "superseded-{}-{}-g{}",
-        j.version,
-        &j.commit[..8],
-        j.generation
-    ));
     std::fs::create_dir_all(&archive).map_err(anyhow::Error::from)?;
+    let archived = |from: PathBuf, to: PathBuf| -> Step {
+        match std::fs::rename(&from, &to) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(Stop::new(
+                "state-corrupt",
+                format!(
+                    "supersede could not archive {} to {}: {e}",
+                    from.display(),
+                    to.display()
+                ),
+            )),
+        }
+    };
     // Timing context, health and the ledger move with the archived state.
     for f in [
         "state.json",
@@ -1522,18 +1689,19 @@ fn supersede(w: &World, store: &Store, root: &StateRoot, j: &Journal) -> Step {
         super::timing::HEALTH_FILE,
         lifecycle::CONTEXT_SNAPSHOT,
     ] {
-        let _ = std::fs::rename(store.path(f), archive.join(f));
+        archived(store.path(f), archive.join(f))?;
     }
     for d in [
         "assets",
         "kits",
         "native",
         "sbx-smoke",
+        "sbx-admission",
         "evidence",
         "ci",
         "logs",
     ] {
-        let _ = std::fs::rename(store.path(d), archive.join(d));
+        archived(store.path(d), archive.join(d))?;
         super::util::private_dir(&store.path(d))?;
     }
     if store.path("src").exists() {
@@ -1567,6 +1735,11 @@ fn doctor(
     let src = w.source.checkout(&head.commit, &scratch.join("src"))?;
     let bytes = w.tools.release_plan(&src)?;
     let (plan, _) = Plan::parse(&bytes)?;
+    super::runtime_smoke::selection_in_plan(
+        &plan,
+        &super::runtime_smoke::selection(opts.linux_host.as_deref())?,
+        &head.commit,
+    )?;
     if linux_host.is_none() && plan.native.iter().any(|n| n.host == "ssh") {
         return Err(Stop::new(
             "linux-host-missing",
@@ -1595,7 +1768,7 @@ fn doctor(
     super::runtime_smoke::preflight(
         w,
         &plan,
-        &super::runtime_smoke::selection()?,
+        &super::runtime_smoke::selection(opts.linux_host.as_deref())?,
         &BTreeMap::new(),
     )?;
     println!(
@@ -1603,6 +1776,9 @@ fn doctor(
         plan.assets.len(),
         plan.native.len()
     );
+    if let Some(h) = opts.linux_host.as_deref() {
+        println!("release-doctor: Linux OCI export on {h} is not proven by read-only probes; make release exercises it before dispatch");
+    }
     Ok(())
 }
 

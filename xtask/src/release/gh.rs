@@ -9,11 +9,39 @@ use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 pub struct GhForge {
     pub repo: String,
     /// The clone `push` runs in.
     pub checkout: PathBuf,
+    /// The `gh` executable; a component test substitutes a fake at this
+    /// subprocess boundary.
+    program: PathBuf,
+    deadlines: Deadlines,
+    /// The operator's interrupt. A transfer runs in its own process group and
+    /// never sees the terminal's SIGINT, so the driver stops it explicitly.
+    interrupted: Arc<AtomicBool>,
+}
+
+/// Wall deadlines of the two kinds of `gh` work.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Deadlines {
+    /// Metadata API calls (design 7.12).
+    api: Duration,
+    /// Byte transfers: release-asset uploads and downloads.
+    transfer: Duration,
+}
+
+impl Default for Deadlines {
+    fn default() -> Deadlines {
+        Deadlines {
+            api: Duration::from_secs(API_SECONDS),
+            transfer: Duration::from_secs(TRANSFER_SECONDS),
+        }
+    }
 }
 
 struct ApiError {
@@ -45,15 +73,126 @@ fn classify(what: &str, e: ApiError) -> Stop {
 /// Wall deadline of one API call (design 7.12); a stalled `gh` is stopped and
 /// reported as `network`, so the operator can interrupt or resume.
 const API_SECONDS: u64 = 120;
-/// Wall deadline of one transfer (push, artifact download).
+/// Wall deadline of one transfer (push, artifact download, release-asset
+/// upload and download). The largest observed release asset is about 130 MB
+/// (129,835,392 bytes); 900 s bounds a stall, it is not a timing target.
 const TRANSFER_SECONDS: u64 = 900;
 
 fn bounded(
     cmd: &mut Command,
     input: Option<&[u8]>,
-    secs: u64,
+    deadline: Duration,
 ) -> std::io::Result<std::process::Output> {
-    super::util::output_bounded(cmd, input, std::time::Duration::from_secs(secs))
+    super::util::output_bounded(cmd, input, deadline)
+}
+
+/// How a bounded transfer ended without a result.
+#[derive(Debug)]
+enum Cut {
+    /// The child could not start.
+    Spawn(std::io::Error),
+    /// The deadline passed; the process group was stopped.
+    Deadline(Duration),
+    /// The operator interrupted; the process group was stopped.
+    Interrupted(Duration),
+}
+
+/// Run one transfer to completion, its deadline or the operator's interrupt.
+/// The child leads its own process group, so stopping it also stops any
+/// helper it started; it is always reaped before this returns.
+fn transfer_bounded(
+    cmd: &mut Command,
+    deadline: Duration,
+    interrupted: &AtomicBool,
+) -> Result<(std::process::Output, Duration), Cut> {
+    use std::io::Read;
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    let started = Instant::now();
+    let mut child = cmd.spawn().map_err(Cut::Spawn)?;
+    let drain = |pipe: Option<Box<dyn Read + Send>>| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(mut p) = pipe {
+                let _ = p.read_to_end(&mut buf);
+            }
+            buf
+        })
+    };
+    let out = drain(
+        child
+            .stdout
+            .take()
+            .map(|p| Box::new(p) as Box<dyn Read + Send>),
+    );
+    let err = drain(
+        child
+            .stderr
+            .take()
+            .map(|p| Box::new(p) as Box<dyn Read + Send>),
+    );
+    let stop = |child: &mut std::process::Child| {
+        #[cfg(unix)]
+        let _ = nix::sys::signal::killpg(
+            nix::unistd::Pid::from_raw(child.id() as i32),
+            nix::sys::signal::Signal::SIGKILL,
+        );
+        let _ = child.kill();
+        let _ = child.wait();
+    };
+    // The transfer ends when the leader has exited *and* both pipes have
+    // closed. A helper that inherited a pipe can keep it open after the
+    // leader exits, so the deadline and interrupt stay active until then,
+    // and the joins below never block.
+    let mut exited = None;
+    let status = loop {
+        if exited.is_none() {
+            match child.try_wait() {
+                Ok(status) => exited = status,
+                Err(e) => {
+                    stop(&mut child);
+                    return Err(Cut::Spawn(e));
+                }
+            }
+        }
+        if let Some(status) = exited {
+            if out.is_finished() && err.is_finished() {
+                break status;
+            }
+        }
+        if interrupted.load(Ordering::SeqCst) {
+            stop(&mut child);
+            return Err(Cut::Interrupted(started.elapsed()));
+        }
+        let elapsed = started.elapsed();
+        if elapsed >= deadline {
+            stop(&mut child);
+            return Err(Cut::Deadline(started.elapsed()));
+        }
+        std::thread::sleep(Duration::from_millis(20).min(deadline - elapsed));
+    };
+    // No helper of the transfer outlives it, even one that closed its
+    // output: the group is stopped after the leader exits. The group ID
+    // stays reserved while any member lives, so this reaches only them.
+    #[cfg(unix)]
+    let _ = nix::sys::signal::killpg(
+        nix::unistd::Pid::from_raw(child.id() as i32),
+        nix::sys::signal::Signal::SIGKILL,
+    );
+    let output = std::process::Output {
+        status,
+        stdout: out.join().unwrap_or_default(),
+        stderr: err.join().unwrap_or_default(),
+    };
+    Ok((output, started.elapsed()))
+}
+
+/// A duration for operator messages, with one decimal.
+fn secs(d: Duration) -> String {
+    format!("{:.1} s", d.as_secs_f64())
 }
 
 /// A child that could not start is a missing tool; one that ran out of time
@@ -67,8 +206,25 @@ fn spawn_error(what: &str, e: std::io::Error) -> Stop {
 }
 
 impl GhForge {
+    pub fn new(repo: String, checkout: PathBuf, interrupted: Arc<AtomicBool>) -> GhForge {
+        GhForge {
+            repo,
+            checkout,
+            program: PathBuf::from("gh"),
+            deadlines: Deadlines::default(),
+            interrupted,
+        }
+    }
+
+    /// One `gh` invocation with prompts and colour disabled.
+    fn command(&self) -> Command {
+        let mut c = Command::new(&self.program);
+        c.env("GH_PROMPT_DISABLED", "1").env("NO_COLOR", "1");
+        c
+    }
+
     fn gh(&self, args: &[&str], input: Option<&[u8]>) -> Result<Vec<u8>, ApiError> {
-        let mut c = Command::new("gh");
+        let mut c = self.command();
         c.args(args)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -76,10 +232,8 @@ impl GhForge {
                 Stdio::piped()
             } else {
                 Stdio::null()
-            })
-            .env("GH_PROMPT_DISABLED", "1")
-            .env("NO_COLOR", "1");
-        let out = bounded(&mut c, input, API_SECONDS).map_err(|e| ApiError {
+            });
+        let out = bounded(&mut c, input, self.deadlines.api).map_err(|e| ApiError {
             status: None,
             text: format!("gh: {e}"),
         })?;
@@ -134,16 +288,47 @@ impl GhForge {
             .collect()
     }
 
+    /// One byte transfer under the transfer deadline and the operator's
+    /// interrupt. A deadline is a `network` stall whose remote effect is
+    /// unknown: the caller reads back before any retry.
+    fn transfer(&self, what: &str, cmd: &mut Command) -> Step<(std::process::Output, Duration)> {
+        let deadline = self.deadlines.transfer;
+        transfer_bounded(cmd, deadline, &self.interrupted).map_err(|cut| match cut {
+            Cut::Spawn(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                Stop::new("tool-missing", format!("{what}: gh: {e}"))
+            }
+            Cut::Spawn(e) => Stop::new("network", format!("{what}: gh: {e}")),
+            Cut::Deadline(elapsed) => Stop::new(
+                "network",
+                format!(
+                    "{what}: no result within the {} transfer deadline; gh was stopped after {} \
+                     and the remote state is read back before any retry",
+                    secs(deadline),
+                    secs(elapsed)
+                ),
+            ),
+            Cut::Interrupted(elapsed) => Stop::new(
+                "interrupted",
+                format!(
+                    "{what}: interrupted by the operator after {}; gh was stopped and the \
+                     remote state is read back before any retry",
+                    secs(elapsed)
+                ),
+            ),
+        })
+    }
+
     fn to_file(&self, args: &[&str], dest: &Path) -> Step {
         let tmp = dest.with_extension("partial");
         let file = std::fs::File::create(&tmp)
             .map_err(|e| Stop::new("state-corrupt", format!("{}: {e}", tmp.display())))?;
-        let mut cmd = Command::new("gh");
+        let mut cmd = self.command();
         cmd.args(args)
-            .env("GH_PROMPT_DISABLED", "1")
+            .stdin(Stdio::null())
             .stdout(file)
             .stderr(Stdio::piped());
-        let out = bounded(&mut cmd, None, TRANSFER_SECONDS).map_err(|e| spawn_error("gh", e))?;
+        let what = args.last().copied().unwrap_or("download");
+        let (out, _) = self.transfer(what, &mut cmd)?;
         if !out.status.success() {
             let text = String::from_utf8_lossy(&out.stderr).trim().to_string();
             return Err(classify(
@@ -345,8 +530,8 @@ impl Forge for GhForge {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        let out =
-            bounded(&mut cmd, None, TRANSFER_SECONDS).map_err(|e| spawn_error("git push", e))?;
+        let out = bounded(&mut cmd, None, self.deadlines.transfer)
+            .map_err(|e| spawn_error("git push", e))?;
         if out.status.success() {
             return Ok(RefWrite::Done(commit.into()));
         }
@@ -646,7 +831,7 @@ impl Forge for GhForge {
     }
 
     fn download_artifact(&self, run_id: u64, artifact: &ArtifactInfo, dest: &Path) -> Step {
-        let mut cmd = Command::new("gh");
+        let mut cmd = self.command();
         cmd.args([
             "run",
             "download",
@@ -662,7 +847,7 @@ impl Forge for GhForge {
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-        let out = bounded(&mut cmd, None, TRANSFER_SECONDS)
+        let out = bounded(&mut cmd, None, self.deadlines.transfer)
             .map_err(|e| spawn_error("gh run download", e))?;
         if out.status.success() {
             return Ok(());
@@ -684,7 +869,7 @@ impl Forge for GhForge {
         source_digest: &str,
     ) -> Step<Attestation> {
         let signer = format!("{}/.github/workflows/{signer_workflow}", self.repo);
-        let mut cmd = Command::new("gh");
+        let mut cmd = self.command();
         cmd.args(["attestation", "verify"])
             .arg(file)
             .args([
@@ -700,8 +885,8 @@ impl Forge for GhForge {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        let out =
-            bounded(&mut cmd, None, API_SECONDS).map_err(|e| spawn_error("gh attestation", e))?;
+        let out = bounded(&mut cmd, None, self.deadlines.api)
+            .map_err(|e| spawn_error("gh attestation", e))?;
         if !out.status.success() {
             let text = String::from_utf8_lossy(&out.stderr).trim().to_string();
             if status_of(&text).is_some() || text.contains("connect") {
@@ -756,25 +941,50 @@ impl Forge for GhForge {
             "https://uploads.github.com/repos/{}/releases/{release_id}/assets?name={name}",
             self.repo
         );
-        let path = file.to_string_lossy();
-        let out = self
-            .gh(
-                &[
-                    "api",
-                    "-X",
-                    "POST",
-                    &url,
-                    "-H",
-                    "Content-Type: application/octet-stream",
-                    "--input",
-                    &path,
-                ],
-                None,
-            )
-            .map_err(|e| classify(name, e))?;
-        serde_json::from_slice::<Value>(&out)
+        let bytes = std::fs::metadata(file)
+            .map_err(|e| Stop::new("state-corrupt", format!("{}: {e}", file.display())))?
+            .len();
+        // A byte transfer, not a metadata call: it gets the transfer deadline.
+        // `gh` exposes no byte progress, so none is reported.
+        let what = format!("upload {name} ({bytes} bytes)");
+        let mut cmd = self.command();
+        cmd.args(["api", "-X", "POST", &url])
+            .args(["-H", "Content-Type: application/octet-stream", "--input"])
+            .arg(file)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let (out, elapsed) = self.transfer(&what, &mut cmd)?;
+        if !out.status.success() {
+            let text = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            return Err(classify(
+                &format!("{what} after {}", secs(elapsed)),
+                ApiError {
+                    status: status_of(&text),
+                    text: text.lines().last().unwrap_or("").to_string(),
+                },
+            ));
+        }
+        // Success without a readable acceptance is a lost response: the
+        // service may hold the bytes, so the caller reads back first.
+        serde_json::from_slice::<Value>(&out.stdout)
+            .ok()
+            .filter(|v| v["id"].as_u64().is_some())
             .map(|v| asset_info(&v))
-            .map_err(|e| Stop::new("network", format!("upload {name}: {e}")))
+            .ok_or_else(|| {
+                Stop::new(
+                    "network",
+                    format!(
+                        "{what}: gh exited after {} without a readable acceptance; the draft \
+                         is read back before any retry",
+                        secs(elapsed)
+                    ),
+                )
+            })
+    }
+
+    fn transfer_deadline(&self) -> Option<Duration> {
+        Some(self.deadlines.transfer)
     }
 
     fn delete_asset(&self, asset_id: u64) -> Step {
@@ -1032,6 +1242,25 @@ mod tests {
         assert!(job_timing(&value, 8, 3).is_err());
     }
 
+    /// An absent, non-string or unrecognised asset state never parses as a
+    /// known state: the seal treats it as unverifiable, never as incomplete.
+    #[test]
+    fn asset_state_is_parsed_verbatim_and_never_invented() {
+        let base = json!({"id": 5, "name": "a.tar.gz", "size": 3, "browser_download_url": "u"});
+        let mut missing = base.clone();
+        missing.as_object_mut().unwrap().remove("state");
+        assert_eq!(asset_info(&missing).state, "");
+        let mut numeric = base.clone();
+        numeric["state"] = json!(42);
+        assert_eq!(asset_info(&numeric).state, "");
+        let mut odd = base.clone();
+        odd["state"] = json!("processing");
+        assert_eq!(asset_info(&odd).state, "processing");
+        let mut done = base;
+        done["state"] = json!("uploaded");
+        assert_eq!(asset_info(&done).state, "uploaded");
+    }
+
     #[test]
     fn http_status_and_ruleset_patterns_are_parsed_conservatively() {
         assert_eq!(status_of("gh: Not Found (HTTP 404)"), Some(404));
@@ -1095,3 +1324,7 @@ mod tests {
         assert_eq!(rules.len(), 2, "{rules:?}");
     }
 }
+
+#[cfg(all(test, unix))]
+#[path = "gh_transfer_tests.rs"]
+mod transfer_tests;

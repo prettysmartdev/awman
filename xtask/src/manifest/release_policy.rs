@@ -317,17 +317,25 @@ pub fn validate(m: &Manifest) -> Result<()> {
         );
     }
     ensure!(
-        m.release.sbx_smoke.len() == 1,
-        "exactly one SBX readiness declaration required"
+        m.release.sbx_smoke.len() == 2,
+        "exactly the Mac and the conditional Linux SBX readiness declarations required"
     );
-    {
-        let (id, asset, triple, host, selection) = (
+    for (id, asset, triple, host, selection) in [
+        (
             SBX_SMOKE_MAC,
             "awman-macos-arm64",
             "aarch64-apple-darwin",
             "local",
             "always",
-        );
+        ),
+        (
+            SBX_SMOKE_LINUX,
+            "awman-linux-amd64",
+            "x86_64-unknown-linux-gnu",
+            "ssh",
+            "explicit-linux-host",
+        ),
+    ] {
         let s = m
             .release
             .sbx_smoke
@@ -543,7 +551,7 @@ mod tests {
     }
     #[test]
     fn readiness_rejects_changed_host_asset_selection_steps_agent_and_budgets() {
-        for id in [SBX_SMOKE_MAC] {
+        for id in [SBX_SMOKE_MAC, SBX_SMOKE_LINUX] {
             for field in [
                 "asset",
                 "triple",
@@ -578,13 +586,20 @@ mod tests {
             }
         }
         let mut m = manifest();
-        m.release.sbx_smoke.remove(SBX_SMOKE_MAC);
+        m.release.sbx_smoke.remove(SBX_SMOKE_LINUX);
         assert!(validate(&m).is_err());
         let mut m = manifest();
         m.release.sbx_smoke.insert(
-            SBX_SMOKE_LINUX.into(),
+            "sbx.third".into(),
             m.release.sbx_smoke[SBX_SMOKE_MAC].clone(),
         );
+        assert!(validate(&m).is_err());
+        let mut m = manifest();
+        m.release
+            .sbx_smoke
+            .get_mut(SBX_SMOKE_LINUX)
+            .unwrap()
+            .selection = "always".into();
         assert!(validate(&m).is_err());
         let text = std::str::from_utf8(include_bytes!("../../../ci/gates.toml")).unwrap();
         assert!(crate::manifest::parse(
@@ -655,6 +670,9 @@ mod tests {
             .get_mut(SBX_SMOKE_MAC)
             .unwrap()
             .ready_agent = "other".into();
+        assert_ne!(before, digest(&other).unwrap());
+        let mut other = m.clone();
+        other.release.sbx_smoke.remove(SBX_SMOKE_LINUX);
         assert_ne!(before, digest(&other).unwrap());
         let mut other = m.clone();
         other.suites.get_mut(APPLE_SUITE).unwrap().filter = Some("all()".into());

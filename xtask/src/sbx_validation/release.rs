@@ -48,7 +48,18 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub(crate) const SCHEMA: u32 = 1;
+// Report and intent schema. 2: Linux receipts prove unchanged Docker
+// configuration and durable claims. Mac acceptance is unchanged from 1, so a
+// schema-1 Mac report still verifies (`LEGACY_SCHEMA`), and a schema-1
+// intent, which had no claim flags, owns both of its names.
+pub(crate) const SCHEMA: u32 = 2;
+const LEGACY_SCHEMA: u32 = 1;
+// The binding's fields did not change with the report schema; its digest
+// must stay stable so an in-flight attempt keeps its evidence and job state.
+pub(crate) const BINDING_SCHEMA: u32 = 1;
+#[path = "release_admission.rs"]
+mod admission;
+pub(crate) use admission::{admit_export, reconcile_admission, Admission};
 pub(crate) const LIMITS: &str = "Release SBX smoke: logged-in CLI, shell sandbox lifecycle, guest \
 execution, workspace sharing and exact-asset readiness. It does not prove provider \
 authentication, effective agent policy or a successful provider task.";
@@ -65,7 +76,7 @@ const READY_CONFIG: &str =
 /// Linux arch the release obligation qualifies; probes reject anything else.
 const LINUX_ARCH: &str = "x86_64";
 /// Default remote base for the owned root (predictable, not `$TMPDIR`).
-const REMOTE_TMP: &str = "/tmp";
+pub(crate) const REMOTE_TMP: &str = "/tmp";
 /// Never forwarded to the exact asset (their values are never read).
 const PROVIDER_ENV: &[&str] = &[
     "ANTHROPIC_API_KEY",
@@ -77,11 +88,15 @@ const PROVIDER_ENV: &[&str] = &[
     "GITHUB_TOKEN",
 ];
 const PROBE_SECS: u64 = 20;
+// Seven independently bounded remote probes, including CLI/session and Buildx.
+const REMOTE_PROBE_SECS: u64 = 200;
 const LIST_SECS: u64 = 60;
 const STAGE_SECS: u64 = 60;
 const UPLOAD_SECS: u64 = 300;
 const STEP_SECS: u64 = 60;
 const CREATE_SECS: u64 = 300;
+// `release.sh stop_worker`: two 5 s waits for the leader plus descendant waits.
+const WORKER_STOP_SECS: u64 = 30;
 
 // ───────────────────────────── selection ─────────────────────────────
 
@@ -137,7 +152,8 @@ impl SbxSelection {
 
     /// Ok(()) when `current` may continue an attempt frozen as `self`, given
     /// which ids already have a verified passing record. Err(reason) is the
-    /// text of `sbx-selection-changed`. Nothing is ever dropped.
+    /// mismatch detail; the release controller adds its exact recovery command.
+    /// Nothing is ever dropped.
     pub(crate) fn admits(
         &self,
         current: &SbxSelection,
@@ -165,23 +181,15 @@ impl SbxSelection {
         match (ssh(self), ssh(current)) {
             (None, None) => Ok(()),
             (None, Some((_, now))) => Err(format!(
-                "this attempt was pinned with SBX on the Mac only; LINUX_HOST={now} would add a \
-                 Linux SBX check. Unset LINUX_HOST (a saved release host still serves the Linux \
-                 KVM and Docker checks), or start a new attempt with SUPERSEDE=1 before the seal"
+                "this attempt was pinned with SBX on the Mac only; LINUX_HOST={now} would add the Linux SBX check"
             )),
-            (Some((id, frozen)), None) if passed.contains(&id) => {
-                let _ = frozen;
-                Ok(())
-            }
+            (Some((id, _)), None) if passed.contains(&id) => Ok(()),
             (Some((_, frozen)), None) => Err(format!(
-                "this attempt selected a Linux SBX check on {frozen}; set LINUX_HOST={frozen} to \
-                 finish the selected Linux SBX check"
+                "this attempt selected Linux SBX on {frozen}; restore LINUX_HOST={frozen} to finish the required check"
             )),
             (Some((id, frozen)), Some((id_now, now))) if id == id_now && frozen == now => Ok(()),
             (Some((_, frozen)), Some((_, now))) => Err(format!(
-                "this attempt selected a Linux SBX check on {frozen}; LINUX_HOST={now} would \
-                 substitute another host. Set LINUX_HOST={frozen}, or start a new attempt with \
-                 SUPERSEDE=1 before the seal"
+                "this attempt selected Linux SBX on {frozen}; LINUX_HOST={now} would substitute another host; restore LINUX_HOST={frozen}"
             )),
         }
     }
@@ -370,6 +378,15 @@ struct Intent {
     deadline: DateTime<Utc>,
 }
 
+impl Intent {
+    /// (sandbox, readiness) ownership. A legacy intent predates claim flags;
+    /// it never proved a name unclaimed, so it owns both names.
+    fn claims(&self) -> (bool, bool) {
+        let legacy = self.schema < SCHEMA;
+        (self.sandbox_claimed || legacy, self.ready_claimed || legacy)
+    }
+}
+
 /// A prerequisite that is not this check's defect (retried next time).
 #[derive(Debug)]
 struct Blocked {
@@ -405,6 +422,7 @@ pub(crate) fn sandbox_name(workspace: &Path, agent: &str) -> String {
 
 fn safe_word(s: &str) -> bool {
     !s.is_empty()
+        && !s.starts_with('-')
         && s.bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
@@ -596,6 +614,122 @@ fn remote_root(job: &SbxSmokeJob, name: &str) -> String {
 
 // ───────────────────────────── probes ─────────────────────────────
 
+fn probe_error(e: &anyhow::Error) -> (String, String) {
+    match e.downcast_ref::<Blocked>() {
+        Some(b) => (b.code.into(), b.message.clone()),
+        None => ("linux-host-prerequisite".into(), format!("{e:#}")),
+    }
+}
+
+pub(crate) fn admission_error(e: anyhow::Error) -> (String, String) {
+    let code = if is::<Interrupted>(&e) {
+        "interrupted"
+    } else if let Some(b) = e.downcast_ref::<Blocked>() {
+        if matches!(b.code, "linux-host-unreachable" | "linux-host-prerequisite") {
+            b.code
+        } else {
+            "sbx-smoke-blocked"
+        }
+    } else {
+        "sbx-smoke-failed"
+    };
+    (code.into(), format!("{e:#}"))
+}
+
+fn remote_probe(destination: &str, ssh: &Path) -> Result<Value> {
+    let mut c = ssh_command_with(ssh, destination, &["sh", "-s", "--", "probe"])?;
+    let (code, out) = capture(
+        &mut c,
+        Some(script_stdin()?),
+        Duration::from_secs(REMOTE_PROBE_SECS),
+        None,
+        "SSH SBX probe",
+    )
+    .map_err(|e| {
+        blocked(
+            "linux-host-unreachable",
+            format!("{destination}: SSH probe (200 s bound): {e:#}"),
+        )
+    })?;
+    if code != Some(0) {
+        return Err(blocked(
+            "linux-host-unreachable",
+            format!("{destination}: SSH probe exited {code:?} (200 s bound)"),
+        ));
+    }
+    let v: Value = serde_json::from_slice(&out).context("malformed SSH SBX probe receipt")?;
+    ensure!(v["schema"] == 1, "unsupported SSH SBX probe receipt");
+    Ok(v)
+}
+
+fn check_tools(v: &Value, destination: &str) -> Result<()> {
+    let tools = v["tools_missing"]
+        .as_array()
+        .context("missing tool inventory")?;
+    if let Some(tool) = tools.first() {
+        return Err(blocked(
+            "linux-host-prerequisite",
+            format!(
+                "{destination}: missing {} on the SSH account's noninteractive PATH",
+                tool.as_str().unwrap_or("unknown tool")
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn fact_text(v: &Value, key: &str) -> Result<String> {
+    Ok(
+        String::from_utf8(b64_field(&v[key]["stdout"])?.context("missing builder fact")?)?
+            .trim()
+            .into(),
+    )
+}
+
+fn builder_name(v: &Value) -> Result<String> {
+    let text = fact_text(v, "builder")?;
+    text.lines()
+        .find_map(|s| s.strip_prefix("Name:").map(|s| s.trim().to_owned()))
+        .context("builder name is missing")
+}
+
+fn check_builder(v: &Value, destination: &str) -> Result<()> {
+    for (key, prerequisite) in [
+        ("docker_server", "a reachable Docker server"),
+        ("buildx_version", "Docker Buildx"),
+        ("builder", "a usable existing Buildx builder"),
+    ] {
+        if v[key]["exit"] != 0 {
+            return Err(blocked(
+                "sbx-builder-unavailable",
+                format!(
+                    "{destination}: missing {prerequisite}; install/repair it for the SSH account"
+                ),
+            ));
+        }
+    }
+    let name = builder_name(v)?;
+    let text = fact_text(v, "builder")?;
+    let driver = text
+        .lines()
+        .find_map(|s| s.strip_prefix("Driver:").map(str::trim))
+        .context("builder driver is missing")?;
+    if text.lines().any(|s| {
+        s.trim()
+            .strip_prefix("Status:")
+            .is_some_and(|s| matches!(s.trim(), "inactive" | "stopped" | "error"))
+    }) {
+        return Err(blocked("sbx-builder-unavailable", format!("builder {name} on {destination} is not running; start the existing builder for the SSH account before make release; admission will not bootstrap it")));
+    }
+    if driver == "docker" && v["image_store"]["exit"] == 0 {
+        let store = fact_text(v, "image_store")?;
+        if !store.contains("io.containerd.snapshotter.v1") {
+            return Err(blocked("sbx-oci-export-unsupported", format!("builder {name} on {destination} (active for the SSH account) uses the {driver} driver with the classic image store, which cannot export OCI images. The Linux SBX path needs an OCI-capable builder on {destination}: for example a docker-container driver builder that the operator creates and selects for the SSH account, or the containerd image store for Docker Engine. Which change to make is the operator's decision on {destination}; release never makes it. Confirm with make release-doctor LINUX_HOST={destination}")));
+        }
+    }
+    Ok(())
+}
+
 /// Read-only prerequisite probe for preflight/doctor (no create). Err carries
 /// (reason_code, message), reason_code ∈ {"sbx-cli-missing","sbx-cli-too-old",
 /// "sbx-not-signed-in","linux-host-unreachable","linux-host-prerequisite"}.
@@ -668,41 +802,8 @@ fn probe_with(
             (identity, listing)
         }
         Target::Ssh { destination } => {
-            let mut c = ssh_command_with(ssh_program, destination, &["sh", "-s", "--", "probe"])
-                .map_err(|e| err("linux-host-prerequisite", format!("{e:#}")))?;
-            let stdin = stdin_file(SCRIPT.as_bytes())
-                .map_err(|e| err("linux-host-prerequisite", format!("{e:#}")))?;
-            let (code, out) = capture(
-                &mut c,
-                Some(stdin),
-                Duration::from_secs(PROBE_SECS + 10),
-                None,
-                "ssh",
-            )
-            .map_err(|e| match is::<TimedOut>(&e) {
-                true => err(
-                    "linux-host-unreachable",
-                    format!("{destination}: SSH probe timed out"),
-                ),
-                false => err("linux-host-unreachable", format!("{e:#}")),
-            })?;
-            match code {
-                Some(0) => {}
-                Some(255) | None => {
-                    return Err(err(
-                        "linux-host-unreachable",
-                        format!("{destination} is not reachable over SSH (BatchMode)"),
-                    ))
-                }
-                Some(n) => {
-                    return Err(err(
-                        "linux-host-prerequisite",
-                        format!("{destination}: SBX probe exited {n}"),
-                    ))
-                }
-            }
+            let v = remote_probe(destination, ssh_program).map_err(|e| probe_error(&e))?;
             let parsed = (|| -> Result<(CliIdentity, Option<Vec<u8>>, String, String)> {
-                let v: Value = serde_json::from_slice(&out)?;
                 let text = |k: &str| -> Result<String> {
                     Ok(
                         String::from_utf8_lossy(&b64_field(&v[k])?.unwrap_or_default())
@@ -732,17 +833,35 @@ fn probe_with(
                 )
             })?;
             let (identity, listing, os, arch) = parsed;
+            // A missing bootstrap tool can prevent even uname from running.
+            if os.is_empty() {
+                check_tools(&v, destination).map_err(|e| probe_error(&e))?;
+            }
             if os != "Linux" || arch != linux_arch {
                 return Err(err(
                     "linux-host-prerequisite",
                     format!("{destination} is {os}/{arch}, not Linux/{linux_arch}"),
                 ));
             }
+            check_tools(&v, destination).map_err(|e| probe_error(&e))?;
             if identity.path.is_empty() {
                 return Err(err(
                     "sbx-cli-missing",
                     format!("sbx is not on the SSH account PATH of {destination}"),
                 ));
+            }
+            // Preserve the boundary order: version/login before Docker facts.
+            if session && version_at_least(&identity.version, min) {
+                if listing
+                    .as_ref()
+                    .is_none_or(|l| listing_contains(l, "awman-release-probe").is_err())
+                {
+                    return Err(err(
+                        "sbx-not-signed-in",
+                        format!("run sbx login on {destination} as the SSH account"),
+                    ));
+                }
+                check_builder(&v, destination).map_err(|e| probe_error(&e))?;
             }
             (
                 identity,
@@ -805,7 +924,18 @@ pub(crate) fn run(job: &SbxSmokeJob) -> Result<SbxSmokeReport> {
         let record = verify_report(job).context(
             "the existing SBX smoke report does not verify; it is never replaced automatically",
         )?;
-        if record.outcome != "blocked" {
+        let recoverable = matches!(
+            record.reason_code.as_deref(),
+            Some(
+                "linux-host-unreachable"
+                    | "linux-host-prerequisite"
+                    | "sbx-cli-missing"
+                    | "sbx-cli-too-old"
+                    | "sbx-not-signed-in"
+                    | "sbx-name-occupied"
+            )
+        );
+        if record.outcome != "blocked" || !recoverable {
             return read_json(&report_path);
         }
         aside = Some("blocked");
@@ -828,7 +958,10 @@ pub(crate) fn run(job: &SbxSmokeJob) -> Result<SbxSmokeReport> {
 
 fn check_job(job: &SbxSmokeJob) -> Result<()> {
     let b = &job.binding;
-    ensure!(b.schema == SCHEMA, "unsupported SBX smoke binding schema");
+    ensure!(
+        b.schema == BINDING_SCHEMA,
+        "unsupported SBX smoke binding schema"
+    );
     ensure!(
         b.steps.iter().map(String::as_str).eq(STEPS.iter().copied()),
         "SBX smoke binding steps differ from the lifecycle"
@@ -950,14 +1083,31 @@ impl SbxSmokeReport {
 }
 
 fn write_unreconciled(job: &SbxSmokeJob, error: anyhow::Error) -> Result<SbxSmokeReport> {
+    let previous = job.out_dir.join("report.json");
+    if previous.exists() {
+        // A new cleanup finding must not erase the earlier blocked result.
+        write_atomic(
+            &job.out_dir.join(format!(
+                "prior-report-{}.json",
+                crate::release::util::random_id()?
+            )),
+            &fs::read(previous)?,
+        )?;
+    }
     let now = Utc::now();
     let mut report = new_report(job, now)?;
+    let mut created = false;
     if let Ok(intent) = read_json::<Intent>(&job.out_dir.join("intent.json")) {
+        created = intent.claims() != (false, false);
         report.sandbox = intent.sandbox;
         report.ready_sandbox = intent.ready_sandbox;
         report.nonce_sha256 = intent.nonce_sha256;
     }
     match error.chain().find_map(|e| e.downcast_ref::<Blocked>()) {
+        Some(_) if created => report.fail(
+            "cleanup",
+            format!("previous resource creation has unverifiable cleanup: {error:#}"),
+        ),
         Some(b) => report.block(
             b.code,
             format!("previous attempt not reconciled: {}", b.message),
@@ -1272,6 +1422,11 @@ fn readiness_command(asset: &Path, repo: &Path, home: &Path, cli: &Path) -> Comm
         c.env("PATH", joined);
     }
     c.env("AWMAN_HOME", home);
+    c.env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_SYSTEM", "/dev/null")
+        .env("GIT_TEMPLATE_DIR", "/dev/null")
+        .env("GIT_TERMINAL_PROMPT", "0");
     c
 }
 
@@ -1543,6 +1698,17 @@ fn ssh_call(
     stdin: Option<fs::File>,
     timeout: Duration,
 ) -> Result<(Option<i32>, Vec<u8>)> {
+    ssh_call_with_interrupt(job, destination, remote, stdin, timeout, None)
+}
+
+fn ssh_call_with_interrupt(
+    job: &SbxSmokeJob,
+    destination: &str,
+    remote: &[&str],
+    stdin: Option<fs::File>,
+    timeout: Duration,
+    interrupted: Option<&AtomicBool>,
+) -> Result<(Option<i32>, Vec<u8>)> {
     let ssh = locate(&job.ssh_program).map_err(|_| {
         blocked(
             "linux-host-prerequisite",
@@ -1550,7 +1716,7 @@ fn ssh_call(
         )
     })?;
     let mut c = ssh_command_with(&ssh, destination, remote)?;
-    capture(&mut c, stdin, timeout, None, "ssh")
+    capture(&mut c, stdin, timeout, interrupted, "ssh")
 }
 
 fn script_stdin() -> Result<fs::File> {
@@ -1593,12 +1759,13 @@ fn run_ssh(
 
     // 1. Stage the owned root (refuses an existing path).
     let transfer = timing.span("check.transfer", "worker-script-and-stage");
-    match ssh_call(
+    match ssh_call_with_interrupt(
         job,
         destination,
         &["sh", "-s", "--", "stage", &name, &root],
         Some(script_stdin()?),
         Duration::from_secs(STAGE_SECS),
+        Some(&job.interrupted),
     ) {
         Ok((Some(0), _)) => {}
         Ok((Some(3), _)) => {
@@ -1651,12 +1818,13 @@ fn run_ssh(
             )
             .datum("sha256", b.asset_sha256.clone()),
     );
-    match ssh_call(
+    match ssh_call_with_interrupt(
         job,
         destination,
         &["cat", ">", &target],
         Some(fs::File::open(&job.asset_path)?),
         Duration::from_secs(UPLOAD_SECS),
+        Some(&job.interrupted),
     ) {
         Ok((Some(0), _)) => {}
         Ok((Some(255) | None, _)) => {
@@ -1710,6 +1878,7 @@ fn run_ssh(
             &create_secs,
         ],
     )?;
+    group(&mut c);
     c.stdin(Stdio::from(script_stdin()?))
         .stdout(fs::File::create(lifecycle.join("receipt.json"))?)
         .stderr(fs::File::create(lifecycle.join("ssh.log"))?);
@@ -1739,7 +1908,14 @@ fn run_ssh(
     });
     let code = match waited {
         Ok(status) => status.code(),
-        Err(e) if is::<Interrupted>(&e) => return Err(e),
+        Err(e) if is::<Interrupted>(&e) => {
+            write_atomic(&lifecycle.join("ssh-exit.txt"), b"-1")?;
+            write_json(
+                &lifecycle.join("transport-stop.json"),
+                &json!({"outcome":"interrupted", "elapsed_ms":t0.elapsed().as_millis()}),
+            )?;
+            return Err(e);
+        }
         Err(e) if is::<TimedOut>(&e) => {
             r.fail("timeout", "the Linux SBX smoke reached its deadline");
             None
@@ -1752,10 +1928,6 @@ fn run_ssh(
             .unwrap_or_else(|| "-1".into())
             .as_bytes(),
     )?;
-    if code == Some(255) {
-        unreachable(r);
-        return audit(job, r);
-    }
     let collection = timing.span("check.transfer", "streamed-receipt-file-readback");
     let receipt_bytes = fs::read(lifecycle.join("receipt.json"))?;
     let receipt: Option<Value> = serde_json::from_slice(&receipt_bytes).ok();
@@ -1764,6 +1936,18 @@ fn run_ssh(
     } else {
         TimingOutcome::Failed
     });
+    if code == Some(255) {
+        // The payload never exits 255 itself, so this is SSH losing the
+        // response. A receipt that did arrive is still absorbed first: a
+        // product failure it records stays a failure with its own diagnosis.
+        if let Some(receipt) = receipt.filter(|v| v["mode"] == "release") {
+            let effective = receipt["exit"].as_i64().map(|c| c as i32);
+            if let Err(e) = absorb_receipt(r, &receipt, &ready_dir, effective, b) {
+                r.fail("sbx-smoke-invalid", format!("invalid Linux receipt: {e:#}"));
+            }
+        }
+        return transport_lost(job, destination, r);
+    }
     match receipt {
         Some(receipt) => {
             let parsed = absorb_receipt(r, &receipt, &ready_dir, code, b);
@@ -1771,24 +1955,78 @@ fn run_ssh(
                 ready.exit == Some(0) && ready.ready && ready.runtime_kind.as_deref() == Some("sbx")
             });
             timing.remote(&receipt, ready_passed);
-            parsed?;
+            if let Err(e) = parsed {
+                r.fail("sbx-smoke-invalid", format!("invalid Linux receipt: {e:#}"));
+            }
         }
         None if code.is_some() => {
-            if code == Some(2) {
-                r.block(
-                    "linux-host-prerequisite",
-                    format!("{destination} lacks a prerequisite; inspect lifecycle/ssh.log"),
-                );
-            } else {
-                r.fail(
-                    "lifecycle",
-                    format!("the Linux SBX smoke exited {code:?} without a receipt"),
-                );
-            }
+            r.fail("sbx-smoke-invalid", format!("the Linux SBX smoke exited {code:?} without a valid receipt; inspect lifecycle/ssh.log"));
         }
         None => {}
     }
     audit(job, r)
+}
+
+/// SSH lost the run's response after dispatch. A recorded product failure
+/// stays failed. Otherwise the outcome is retryable only when an independent
+/// sweep proves the owned worker stopped and every owned name and the root
+/// are absent (`remove` stops the worker and honours the remote claims before
+/// it removes the root). A host that is still unreachable keeps its ownership
+/// record, and the next invocation must reconcile it before any retry.
+fn transport_lost(job: &SbxSmokeJob, destination: &str, r: &mut SbxSmokeReport) -> Result<()> {
+    let lost = format!("{destination}: SSH response lost after worker dispatch");
+    if r.outcome == Outcome::Failed {
+        return audit(job, r);
+    }
+    let intent: Intent = read_json(&job.out_dir.join("intent.json"))?;
+    let entry = match sweep(job, &intent) {
+        Ok(sweep) if sweep.root.as_deref() == Some("absent") => {
+            r.block(
+                "linux-host-unreachable",
+                format!(
+                    "{lost}; reconciliation verified the owned worker stopped and its sandboxes \
+                     and root absent (removed: {}); the same command retries",
+                    if sweep.removed.is_empty() {
+                        "nothing".into()
+                    } else {
+                        sweep.removed.join(", ")
+                    }
+                ),
+            );
+            json!({"schema": 1, "transport_lost": true, "sandbox": intent.sandbox,
+                   "ready_sandbox": intent.ready_sandbox, "leaked": null,
+                   "removed": sweep.removed, "root": sweep.root, "listing": sweep.listing})
+        }
+        Ok(sweep) => {
+            r.fail(
+                "cleanup",
+                format!("{lost}; the owned root is {:?}", sweep.root),
+            );
+            json!({"schema": 1, "transport_lost": true, "sandbox": intent.sandbox,
+                   "ready_sandbox": intent.ready_sandbox, "leaked": null,
+                   "removed": sweep.removed, "root": sweep.root})
+        }
+        Err(error) => {
+            match error.chain().find_map(|e| e.downcast_ref::<Blocked>()) {
+                Some(b) if b.code == "linux-host-unreachable" => r.block(
+                    "linux-host-unreachable",
+                    format!(
+                        "{lost}; the host is still unreachable, so ownership stays recorded and \
+                         the next invocation reconciles it before any retry: {}",
+                        b.message
+                    ),
+                ),
+                _ => r.fail(
+                    "cleanup",
+                    format!("{lost}; cleanup could not be verified: {error:#}"),
+                ),
+            }
+            json!({"schema": 1, "transport_lost": true, "sandbox": intent.sandbox,
+                   "ready_sandbox": intent.ready_sandbox, "leaked": null,
+                   "error": format!("{error:#}")})
+        }
+    };
+    write_json(&job.out_dir.join("reconcile.json"), &entry)
 }
 
 /// Copy what the receipt proves into the report and classify its outcome.
@@ -1976,11 +2214,10 @@ fn sweep(job: &SbxSmokeJob, intent: &Intent) -> Result<Sweep> {
             && safe_word(&intent.ready_sandbox),
         "intent.json does not belong to this check"
     );
+    let (sandbox_claimed, ready_claimed) = intent.claims();
     let names: Vec<&str> = [
-        intent.sandbox_claimed.then_some(intent.sandbox.as_str()),
-        intent
-            .ready_claimed
-            .then_some(intent.ready_sandbox.as_str()),
+        sandbox_claimed.then_some(intent.sandbox.as_str()),
+        ready_claimed.then_some(intent.ready_sandbox.as_str()),
     ]
     .into_iter()
     .flatten()
@@ -2041,6 +2278,16 @@ fn sweep(job: &SbxSmokeJob, intent: &Intent) -> Result<Sweep> {
                 root == remote_root(job, &intent.sandbox),
                 "intent remote root is not owned by this check"
             );
+            ensure!(
+                intent.destination.as_deref() == Some(destination)
+                    && intent.workspace == format!("{root}/workspace")
+                    && intent.ready_sandbox
+                        == sandbox_name(
+                            Path::new(&format!("{root}/repo")),
+                            &job.binding.ready_agent
+                        ),
+                "intent SSH destination, workspace or readiness name was substituted"
+            );
             let list = || -> Result<(Value, String)> {
                 let (code, out) = ssh_call(
                     job,
@@ -2097,6 +2344,7 @@ fn sweep(job: &SbxSmokeJob, intent: &Intent) -> Result<Sweep> {
                 Ok((listing, state))
             };
             let (listing, state) = list()?;
+            ensure!(state != "foreign", "owned remote root is occupied by a foreign directory; cleanup cannot verify absence");
             let mut present = Vec::new();
             for name in names.iter().copied() {
                 if crate::release::sbx::contains_name(&listing, name)? {
@@ -2128,7 +2376,12 @@ fn sweep(job: &SbxSmokeJob, intent: &Intent) -> Result<Sweep> {
                 destination,
                 &args,
                 Some(script_stdin()?),
-                Duration::from_secs(STEP_SECS * 3),
+                // Sized from `remove`: worker stop, two listings and a removal for
+                // each of the two ownable names (remote claims included), each with
+                // its 5 s kill grace, plus SSH setup.
+                Duration::from_secs(
+                    WORKER_STOP_SECS + (LIST_SECS + 5) * 2 + (STEP_SECS + 5) * 2 + 15,
+                ),
             )?;
             ensure!(
                 code == Some(0),
@@ -2182,6 +2435,8 @@ fn audit(job: &SbxSmokeJob, r: &mut SbxSmokeReport) -> Result<()> {
         timing_binding(job),
         TimingSource::ControllerMonotonic,
     );
+    // The check ends here; the audit that follows is not part of its budget.
+    let check_finished = Utc::now();
     let span = trace.span("check.cleanup", "owned-object-audit");
     let intent: Intent = read_json(&job.out_dir.join("intent.json"))?;
     let entry = match sweep(job, &intent) {
@@ -2203,7 +2458,7 @@ fn audit(job: &SbxSmokeJob, r: &mut SbxSmokeReport) -> Result<()> {
             }
             json!({"schema": 1, "sandbox": intent.sandbox, "ready_sandbox": intent.ready_sandbox,
                    "leaked": sweep.removed.len(), "removed": sweep.removed, "root": sweep.root,
-                   "listing": sweep.listing})
+                   "listing": sweep.listing, "check_finished": check_finished})
         }
         Err(error) => {
             match error.chain().find_map(|e| e.downcast_ref::<Blocked>()) {
@@ -2248,7 +2503,8 @@ pub(crate) fn verify_report(job: &SbxSmokeJob) -> Result<SbxSmokeRecord> {
     let b = &job.binding;
     let binding_sha = b.sha256()?;
     ensure!(
-        report.schema == SCHEMA,
+        report.schema == SCHEMA
+            || (report.schema == LEGACY_SCHEMA && matches!(job.target, Target::Local)),
         "unsupported SBX smoke report schema"
     );
     ensure!(
@@ -2313,7 +2569,20 @@ fn verify_pass(job: &SbxSmokeJob, report: &SbxSmokeReport) -> Result<()> {
         report.steps == expected,
         "missing, extra or failed SBX smoke step"
     );
-    let elapsed = (report.finished - report.started).num_seconds();
+    // The budget covers the check up to its post-check audit; the audit's own
+    // listing and removal time is bounded separately. Older audits carry no
+    // end time, so the report's finish time (which includes the audit) applies.
+    let audit_record: Value = read_json(&dir.join("reconcile.json"))?;
+    let check_end = match audit_record.get("check_finished") {
+        Some(v) => serde_json::from_value::<DateTime<Utc>>(v.clone())
+            .context("unreadable check end time")?,
+        None => report.finished,
+    };
+    ensure!(
+        report.started <= check_end && check_end <= report.finished,
+        "SBX smoke check end time is outside the report"
+    );
+    let elapsed = (check_end - report.started).num_seconds();
     ensure!(
         elapsed >= 0 && elapsed as u64 <= b.budget_seconds,
         "SBX smoke exceeded its budget"
@@ -2368,8 +2637,7 @@ fn verify_pass(job: &SbxSmokeJob, report: &SbxSmokeReport) -> Result<()> {
         intent.obligation == b.obligation
             && intent.sandbox == report.sandbox
             && intent.ready_sandbox == report.ready_sandbox
-            && intent.sandbox_claimed
-            && intent.ready_claimed
+            && intent.claims() == (true, true)
             && intent.nonce_sha256 == report.nonce_sha256
             && intent.destination == b.destination
             && report.sandbox.starts_with(SANDBOX_PREFIX)
@@ -2461,6 +2729,11 @@ fn verify_pass(job: &SbxSmokeJob, report: &SbxSmokeReport) -> Result<()> {
                     && receipt["blocked"] == ""
                     && receipt["guest_round_trip"] == true,
                 "Linux guest smoke did not pass"
+            );
+            ensure!(
+                b64_field(&receipt["global_before"])?.is_some_and(|v| !v.is_empty())
+                    && receipt["global_before"] == receipt["global_after"],
+                "global Docker configuration was not preserved"
             );
             ensure!(
                 receipt["target"]

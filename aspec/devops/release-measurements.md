@@ -36,8 +36,14 @@ thresholds, tolerances and deadlines are rules, not observations.
 | ESTIMATED | An allocation, a model, a bound or a virtual-clock value |
 | UNMEASURED | No qualifying observation exists |
 
-The objectives are: nearest-rank p95 of at most 50 minutes, and every successful
-release under 60 minutes, from the release decision to verified publication.
+The objectives are: every successful release under 60 minutes and a nearest-rank
+p95 of at most 50 minutes, from the release decision to verified publication,
+with a normal path (one release without faults) of at most 45 minutes. They are
+ongoing goals. The report prints PASS, MISS or UNMEASURED for each release
+against 60 and 45 minutes (45 exactly passes); that is never a percentile.
+
+No current-path baseline exists, so the current critical path and its phase
+budget breaches are UNOBSERVED. Collect one before choosing an optimization.
 
 ## What one sample measures
 
@@ -106,8 +112,15 @@ A sample enters a percentile only when **all** of these hold: outcome
 `verified`; breakdown COMPLETE; a single decision time no later than admission;
 cohort kind `production` or `rehearsal-repo`; condition `cold` or `warm`; SBX
 selection `mac-only` or `linux-selected`; the current requirement set
-(`release-current-v2`); and no modelled timings. COMPLETE alone is therefore not
+(`release-current-v3`); and no modelled timings. COMPLETE alone is therefore not
 enough: a COMPLETE sample with no declared cold/warm condition is not eligible.
+
+Under `release-current-v3` a Linux-selected breakdown also needs a closed,
+successful `admission.sbx-export` interval for `sbx.linux-x64` inside an
+admission interval, and no trace may contain a check outside its pinned
+inventory. Ledgers recorded under `release-current-v2` or earlier stay
+historical under their own requirement set, in either selection: they are never
+upgraded, relabelled or pooled with v3 samples.
 
 A hard-killed invocation leaves the breakdown INCOMPLETE even if a resume goes
 on to verify the release. That lineage stays in the verified count and in the
@@ -309,6 +322,33 @@ The design's transient CI recovery target is at most 8 additional minutes
 lost long build, can push the run past 60 minutes. The 55.5-minute allocation is
 neither p50 nor p95.
 
+### Allocation against the targets
+
+The 55.5-minute allocation fits under 60 minutes but exceeds the 45-minute
+normal-path target by 10.5 minutes and the 50-minute p95 limit by 5.5 minutes.
+A release that took exactly this allocation would miss both. The column below is
+what the phases would have to fit in to reach 45 minutes. It is a goal for
+choosing work, also **ESTIMATED**: nothing shows that any line is achievable.
+
+| Critical-path phase | ESTIMATED current allocation | ESTIMATED 45-minute budget |
+|---|---:|---:|
+| Preparation and routine review | 8 min | 6 min |
+| Controller bootstrap | 3 min | 2 min |
+| Preflight, probes (with any Linux export exercise) and pinned inputs | 2.5 min | 2.5 min |
+| Dispatch and queue waits | 4 min | 3 min |
+| Longest hosted chain | 20 min | 18 min |
+| Native and SBX tail | 10 min | 7 min |
+| Seal and draft reconciliation | 3 min | 2.5 min |
+| Operator confirmation | 2 min | 1 min |
+| Land, tag and publish | 1 min | 1 min |
+| Anonymous download and verification | 2 min | 2 min |
+| **Total** | **55.5 min** | **45 min** |
+
+The 5 minutes between 45 and the p95 limit are the whole margin for variance and
+recovery. They do not cover the 8-minute CI recovery estimate, or one upload that
+runs to its 900 s deadline. In the fault world (ESTIMATED virtual clock) such a
+stalled upload took a modelled 29.3-minute run to 46.3 minutes.
+
 ## Fault-world orchestration
 
 `cargo xtask release rehearse --repeat 10 --scenario <name>` drives the
@@ -393,14 +433,17 @@ ARCHIVE="$HOME/awman-release-timing"
 mkdir -p -m 700 "$ARCHIVE/samples"
 ```
 
-Choose the SBX selection for the series ([rules](release.md#sbx-host-selection)):
+Choose one SBX selection for the series ([rules](release.md#sbx-host-selection)).
+The commands below give a Mac-only and a Linux-selected form: they are
+alternatives, so run only the one for this series.
 
 ```sh
-# mac-only: save the KVM/Docker host, then never set LINUX_HOST
+# mac-only: save the KVM/Docker host, and never set or export LINUX_HOST
 git config --local awman.release.linuxHost user@linux-host
 unset LINUX_HOST
 
-# linux-selected: pass LINUX_HOST=user@linux-host on every command below
+# linux-selected: pass LINUX_HOST=user@linux-host on every `make release`
+# invocation of the sample, including resumes and SUPERSEDE=1
 ```
 
 ### 2. Declare the condition before every sample
@@ -459,8 +502,10 @@ contains `origin/main` is enough.
 
 ```sh
 git commit --allow-empty -m "release timing sample"
-make release REHEARSE=1 DECIDED_AT="$DECIDED_AT"                              # mac-only
-make release REHEARSE=1 DECIDED_AT="$DECIDED_AT" LINUX_HOST=user@linux-host   # linux-selected
+# EITHER mac-only:
+make release REHEARSE=1 DECIDED_AT="$DECIDED_AT"
+# OR linux-selected:
+make release REHEARSE=1 DECIDED_AT="$DECIDED_AT" LINUX_HOST=user@linux-host
 make release-status VERSION=vX.Y.Z REHEARSE=1
 ```
 
@@ -507,8 +552,10 @@ For each sample, take `DECIDED_AT`, then prepare and commit a **new version**
 be abandoned, so a version gives one sample.
 
 ```sh
-make release REHEARSAL_REPO=<owner/repo> DECIDED_AT="$DECIDED_AT"                              # mac-only
-make release REHEARSAL_REPO=<owner/repo> DECIDED_AT="$DECIDED_AT" LINUX_HOST=user@linux-host   # linux-selected
+# EITHER mac-only:
+make release REHEARSAL_REPO=<owner/repo> DECIDED_AT="$DECIDED_AT"
+# OR linux-selected:
+make release REHEARSAL_REPO=<owner/repo> DECIDED_AT="$DECIDED_AT" LINUX_HOST=user@linux-host
 make release-status VERSION=vX.Y.Z REHEARSAL_REPO=<owner/repo>
 
 SAMPLE="$ARCHIVE/samples/repo-mac-01"
@@ -568,6 +615,8 @@ them. Confirm after each sample that no owned object remains on either host.
 | `native.linux-x64-docker` | UNMEASURED | UNMEASURED | 0 |
 | `sbx.macos-arm64` | UNMEASURED | UNMEASURED | 0 |
 | `sbx.linux-x64` | UNMEASURED | UNMEASURED | 0 |
+| Linux export exercise (admission, Linux-selected only) | UNMEASURED | UNMEASURED | 0 |
+| Upload of the largest asset, against the 900 s deadline | UNMEASURED | UNMEASURED | 0 |
 | Added time after the hosted chain (Mac only / with Linux SBX) | UNMEASURED | UNMEASURED | 0 |
 | Added hosted time for the two extra kits | UNMEASURED | UNMEASURED | 0 |
 

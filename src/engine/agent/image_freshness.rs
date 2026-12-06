@@ -1469,6 +1469,9 @@ pub(crate) mod test_runtime {
         pub recipes: Mutex<Vec<String>>,
         /// The recipe path each build read.
         pub recipe_paths: Mutex<Vec<PathBuf>>,
+        /// For each successful build from an installed `FROM` tag, read as
+        /// the build finishes: (built tag, inputs label, id `FROM` names).
+        pub parents: Mutex<Vec<(String, String, String)>>,
         /// The recipe-specific ignore policy beside each built recipe, as
         /// Docker would read it (`<recipe>.dockerignore`).
         pub recipe_ignores: Mutex<Vec<Option<String>>>,
@@ -1658,6 +1661,18 @@ pub(crate) mod test_runtime {
                     exit_code: 1,
                     output: "Step 2/3 : RUN false\nERROR: process \"false\" exited 1".into(),
                 });
+            }
+            let from = std::fs::read_to_string(&request.dockerfile)
+                .unwrap()
+                .lines()
+                .find_map(|line| line.strip_prefix("FROM ").map(str::to_string));
+            if let Some(parent) = from.and_then(|tag| self.id(&tag)) {
+                let label = request.labels.get(INPUTS_LABEL);
+                self.parents.lock().unwrap().push((
+                    request.reference.clone(),
+                    label.cloned().unwrap_or_default(),
+                    parent,
+                ));
             }
             let id = self.new_id();
             self.images.lock().unwrap().insert(

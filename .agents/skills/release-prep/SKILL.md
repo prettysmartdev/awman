@@ -254,8 +254,14 @@ on the Apple Silicon release Mac:
 
 ```bash
 make release-doctor   # optional: prerequisites only, changes nothing
-make release          # the one command; add LINUX_HOST=user@host the first time
+make release DECIDED_AT=<time of the release decision>   # the one command
 ```
+
+Add `LINUX_HOST=user@host` to require the Linux Docker Sandboxes smoke as well,
+and then keep it on every resume. Without it, the saved Linux host (a new clone
+needs `LINUX_HOST` once, or `git config --local awman.release.linuxHost`) serves
+only the KVM and Docker checks. After a release, report its timing as described
+in `AGENTS.md`.
 
 Do not run either yourself. If the command stops, the recovery is printed on the
 second line of its output, and the fix is almost always to run `make release`

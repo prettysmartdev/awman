@@ -647,7 +647,64 @@ fn release_plan_freezes_assets_smoke_and_native_test_inventory() {
     assert_eq!(p["gate"], "release");
     assert_eq!(p["assets"].as_array().unwrap().len(), 4);
     assert_eq!(p["native"].as_array().unwrap().len(), 4);
-    assert_eq!(p["sbx_smoke"].as_array().unwrap().len(), 1);
+    assert_eq!(p["sbx_smoke"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        p["sbx_smoke"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["id"] == "sbx.linux-x64")
+            .unwrap()["selection"],
+        "explicit-linux-host"
+    );
+    let (plan, _) = crate::release::plan::Plan::parse(&serde_json::to_vec(&p).unwrap()).unwrap();
+    let native = [
+        "native.linux-x64",
+        "native.linux-x64-docker",
+        "native.macos-arm64",
+        "native.macos-arm64-apple",
+    ];
+    for (selection, linux_selected) in [
+        (crate::release::timing::SbxSelection::MacOnly, false),
+        (crate::release::timing::SbxSelection::LinuxSelected, true),
+    ] {
+        let inventory = crate::release::timing::expected_path(&plan, selection);
+        let mut expected: Vec<_> = native.into_iter().collect();
+        expected.push("sbx.macos-arm64");
+        if linux_selected {
+            expected.push("sbx.linux-x64");
+        }
+        expected.sort_unstable();
+        let mut actual = inventory.checks.clone();
+        actual.sort_unstable();
+        assert_eq!(actual, expected, "exact selected inventory");
+        assert_eq!(
+            inventory.check_dependencies,
+            if linux_selected {
+                BTreeMap::from([(
+                    "sbx.linux-x64".into(),
+                    vec!["native.linux-x64-docker".into()],
+                )])
+            } else {
+                BTreeMap::new()
+            }
+        );
+        for id in &actual {
+            let linux = id.contains("linux");
+            assert_eq!(
+                inventory.check_hosts[id],
+                if linux { "ssh" } else { "local" }
+            );
+            assert_eq!(
+                inventory.check_assets[id],
+                if linux {
+                    "awman-linux-amd64"
+                } else {
+                    "awman-macos-arm64"
+                }
+            );
+        }
+    }
     for asset in p["assets"].as_array().unwrap() {
         assert_eq!(asset["builder"], "hosted");
         assert_eq!(
