@@ -108,6 +108,21 @@ pub fn canonical(path: &Path) -> Result<PathBuf, MountAuthorityError> {
     })
 }
 
+/// The spelling a session uses for a directory admission `resolved` from
+/// `lexical`. On Unix it is the resolved path, so descriptor-relative
+/// no-follow config access never meets a system alias (macOS `/var`) in
+/// another spelling. Windows keeps the lexical path, as `TrustedBase` does:
+/// its canonical form is a verbatim `\\?\` path, which Git for Windows cannot
+/// read its configuration through, and its portable readers resolve for
+/// themselves.
+pub fn session_spelling(resolved: &Path, lexical: &Path) -> PathBuf {
+    if cfg!(unix) {
+        resolved.to_path_buf()
+    } else {
+        lexical.to_path_buf()
+    }
+}
+
 /// Canonical form when the path exists, otherwise the path as given.
 fn canonical_or_self(path: &Path) -> PathBuf {
     std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
@@ -238,6 +253,12 @@ impl MountAuthority {
 
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    /// The root a session opened on this authority reads and reports, given
+    /// the `lexical` spelling it was opened with ([`session_spelling`]).
+    pub fn session_root(&self, lexical: &Path) -> PathBuf {
+        session_spelling(&self.root, lexical)
     }
 
     pub fn git_dirs(&self) -> &[PathBuf] {

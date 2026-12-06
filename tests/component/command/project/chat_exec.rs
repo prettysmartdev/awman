@@ -343,6 +343,7 @@ async fn authoring_helpers_retain_mount_identity_until_runtime_creation() {
     );
 }
 
+#[cfg(unix)] // secure session config copying (host settings) is Unix-only
 #[tokio::test]
 async fn project_codex_yolo_chat_reaches_runtime_without_host_thread_history() {
     let s = crate::support::sandbox(
@@ -378,6 +379,7 @@ async fn project_codex_yolo_chat_reaches_runtime_without_host_thread_history() {
     assert_eq!(rt.launches.lock().unwrap().len(), 2);
 }
 
+#[cfg(unix)]
 pub(super) fn put_codex_history(s: &awman_test_support::TestSandbox) {
     let settings = s.home().join(".codex");
     std::fs::create_dir_all(&settings).unwrap();
@@ -398,6 +400,7 @@ pub(super) fn put_codex_history(s: &awman_test_support::TestSandbox) {
     }
 }
 
+#[cfg(unix)]
 fn check_codex_settings(launch: &ResolvedContainerOptions) {
     let root = std::path::Path::new("/home/awman/.codex");
     let settings = launch
@@ -420,6 +423,7 @@ fn check_codex_settings(launch: &ResolvedContainerOptions) {
     }));
 }
 
+#[cfg(unix)] // secure session config copying (host settings) is Unix-only
 #[tokio::test]
 async fn exec_planning_clamps_every_project_mount_and_context() {
     let s = crate::support::sandbox(

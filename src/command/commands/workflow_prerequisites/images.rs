@@ -778,6 +778,7 @@ mod contracts {
 
     /// Pin `session` to a project-owned setup folder (a `project` setup
     /// source over the sandbox work tree), returning the folder.
+    #[cfg(unix)] // named projects are Unix-only
     fn pin_project_owned(s: &TestSandbox, session: &mut Session) -> std::path::PathBuf {
         use crate::data::mount_authority::MountAuthority;
         use crate::data::project::*;
@@ -839,6 +840,7 @@ mod contracts {
     /// setup and no base image builds its base and agent image, as a launch
     /// does, instead of being refused; a repository without its base is
     /// still refused, naming `awman ready --build`.
+    #[cfg(unix)] // named projects are Unix-only
     #[tokio::test]
     async fn a_project_owned_workflow_builds_a_missing_base_like_a_launch() {
         let s = TestSandbox::for_test(TestCase::component("command::commands::workflow_prerequisites::images::contracts::a_project_owned_workflow_builds_a_missing_base_like_a_launch"));
@@ -1057,6 +1059,7 @@ mod contracts {
     /// fix, whichever entry asked, with the engine's typed error as its
     /// source; a staging refusal (a linked recipe) is such a failure, and a
     /// cancellation keeps its own typed form.
+    #[cfg(unix)] // named projects are Unix-only
     #[tokio::test]
     async fn project_owned_image_failures_name_the_project_on_every_entry() {
         use crate::command::project::agent_launch::image_error;

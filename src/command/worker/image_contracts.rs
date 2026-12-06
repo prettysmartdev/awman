@@ -996,5 +996,7 @@ async fn lease_builds_use_staged_copies_of_the_bytes_their_labels_hash() {
         built[1].labels[INPUTS_LABEL],
         agent_inputs_hash(b"FROM awman-original:latest\nRUN echo agent\n", &project_id).as_str()
     );
+    // Close the store and session first: Windows cannot remove open files.
+    drop((session, db, runtime));
     s.finish();
 }

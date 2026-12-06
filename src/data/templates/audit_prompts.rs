@@ -5,12 +5,11 @@
 //! audit across every bound repository. They live in Layer 0 so the Layer-1
 //! engines can use them without crossing into Layer 2.
 
-/// The single-repository audit of the Dockerfile image preparation builds.
-/// The configured path is data, never an interpolated instruction.
-pub fn dockerfile_audit_prompt(
-    path: &std::path::Path,
-) -> Result<String, crate::data::error::DataError> {
-    let target = super::super::project::prompt_data::prompt_literal(&path.to_string_lossy())?;
+/// The single-repository audit of the Dockerfile image preparation builds,
+/// at `guest_path` (a guest path, `/`-separated on every host). The
+/// configured path is data, never an interpolated instruction.
+pub fn dockerfile_audit_prompt(guest_path: &str) -> Result<String, crate::data::error::DataError> {
+    let target = super::super::project::prompt_data::prompt_literal(guest_path)?;
     Ok(format!(
         "scan this project and determine every tool needed to build, run, and test it per the \
 local development workflows defined in the aspec. Modify the selected Dockerfile to ensure that \

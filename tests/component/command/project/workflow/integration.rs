@@ -479,6 +479,7 @@ async fn an_already_reviewed_snapshot_resumes_even_when_the_original_design_cont
     s.finish();
 }
 
+#[cfg(unix)] // named-project Git metadata mounts are Unix-only
 #[tokio::test]
 async fn static_and_dynamic_launches_resolve_dirty_secondary_sources() {
     for dynamic in [false, true] {

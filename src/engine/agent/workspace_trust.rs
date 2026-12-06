@@ -11,13 +11,18 @@ pub(super) fn stage(
     private_roots: &[PathBuf],
 ) -> Result<(), EngineError> {
     let guest = home.join(&spec.file);
+    // A lease canonicalizes every final mount source, so compare resolved
+    // spellings: on Windows the canonical form of a private root is a
+    // verbatim `\\?\` path its lexical spelling never prefixes.
+    let resolve = crate::data::fs::path_guard::canonicalize_lenient;
+    let private_roots: Vec<PathBuf> = private_roots.iter().map(|root| resolve(root)).collect();
     let mount = overlays
         .iter()
         .filter(|mount| {
-            guest.starts_with(&mount.container_path)
-                && private_roots
-                    .iter()
-                    .any(|root| mount.host_path.starts_with(root))
+            guest.starts_with(&mount.container_path) && {
+                let host = resolve(&mount.host_path);
+                private_roots.iter().any(|root| host.starts_with(root))
+            }
         })
         .max_by_key(|mount| mount.container_path.components().count())
         .ok_or_else(|| {

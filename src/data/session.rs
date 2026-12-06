@@ -827,11 +827,17 @@ impl Session {
             SessionMountAuthority::Granted(authority) => {
                 let narrowed = authority.narrowed_to(dir)?;
                 (
-                    narrowed.root().to_path_buf(),
+                    narrowed.session_root(dir),
                     SessionMountAuthority::Granted(narrowed),
                 )
             }
-            other => (crate::data::mount_authority::canonical(dir)?, other.clone()),
+            other => (
+                crate::data::mount_authority::session_spelling(
+                    &crate::data::mount_authority::canonical(dir)?,
+                    dir,
+                ),
+                other.clone(),
+            ),
         };
         let mut session = Self::open_worktree_with_invoker_config(dir.clone(), dir, self)?;
         session.is_git_repo = false;
@@ -909,8 +915,9 @@ impl Session {
         };
         // Config access uses descriptor-relative no-follow traversal. Use the
         // same resolved root that admission authorized (including system path
-        // aliases such as macOS /var), not the caller's lexical spelling.
-        let git_root = authority.root().to_path_buf();
+        // aliases such as macOS /var), not the caller's lexical spelling
+        // (kept on Windows; see `MountAuthority::session_root`).
+        let git_root = authority.session_root(&git_root);
         let mount_authority = SessionMountAuthority::Granted(authority);
         if let Some(membership) = &opts.project {
             membership.validate()?;
