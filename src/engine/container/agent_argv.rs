@@ -2,7 +2,7 @@
 //! backend.
 //!
 //! Everything after the entrypoint (mode flags, tool restrictions, model,
-//! system prompt, add-dirs, user `agentFlags`, managed storage flags,
+//! system prompt, add-dirs, user `agents.flags`, managed storage flags,
 //! interactive seeded prompt) is
 //! the agent CLI's contract, not the runtime's: Docker and Apple append it
 //! after the image and entrypoint of a `run` argv, and builtin appends it to
@@ -24,7 +24,7 @@ pub struct AgentArgv(Vec<String>);
 impl AgentArgv {
     /// Build the tail from resolved options.
     ///
-    /// ACP launches yield only the user's `agentFlags`: everything else an ACP
+    /// ACP launches yield only the user's `agents.flags`: everything else an ACP
     /// agent needs travels over the JSON-RPC channel, and awman-generated argv
     /// past the entrypoint would corrupt the launch. An ACP launch carrying a tool restriction is
     /// refused, since nothing can deliver it.
@@ -107,7 +107,7 @@ impl AgentArgv {
         for (flag, container_path) in &options.agent_add_dirs {
             argv.extend([flag.clone(), paths.arg(container_path)?]);
         }
-        // User-configured extra agent args (`agentFlags` / `--agent-flag`): after
+        // User-configured extra agent args (`agents.flags` / `--agent-flag`): after
         // every awman-generated flag, before the seeded prompt positional.
         argv.extend(options.agent_flags.iter().cloned());
         argv.extend(options.managed_agent_flags.iter().cloned());

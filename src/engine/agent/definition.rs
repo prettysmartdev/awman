@@ -686,7 +686,9 @@ impl AgentDefinition {
             if run.agent_flags.as_ref().is_some_and(|f| !f.is_empty())
                 && route.agent_flags == SbxDelivery::Refused
             {
-                return Err(self.sbx_option_refusal("agentFlags"));
+                return Err(
+                    self.sbx_option_refusal("agent flags (`--agent-flag` or `agents.flags`)")
+                );
             }
             for (requested, option) in [
                 (matches!(run.yolo, Some(YoloMode::Enabled)), "--yolo"),
@@ -910,7 +912,7 @@ impl AgentDefinition {
                     r.is_supported() && r.mode == super::sbx_contract::SbxDelivery::ManagedFile
                 }) {
                     return Err(refuse(
-                        "the published workload owns its launch arguments and the agent has no awman-managed settings file; select a container runtime or launch without --plan",
+                        "the published workload owns its launch arguments and the agent has no awman-managed settings file; select a container runtime with `awman config set runtime.kind docker` (or `apple`), or launch without --plan",
                     ));
                 }
                 NativePlanDelivery {
@@ -1221,7 +1223,12 @@ impl AgentDefinition {
     }
 
     pub(crate) fn sbx_option_refusal(&self, option: &str) -> EngineError {
-        EngineError::Config(format!("{option} cannot be delivered to '{}' on Docker Sandboxes through its reviewed workload and policy route; select a container runtime or launch without it", self.name))
+        EngineError::Config(format!(
+            "{option} cannot be delivered to '{}' on Docker Sandboxes through its reviewed \
+             workload and policy route; select a container runtime with \
+             `awman config set runtime.kind docker` (or `apple`), or launch without it",
+            self.name
+        ))
     }
 
     /// The sanctioned host ping's `(binary, argv)` for this agent, with the
@@ -1237,7 +1244,7 @@ impl AgentDefinition {
 
     /// The flags [`Self::entrypoint_for`] itself adds for this launch shape,
     /// beyond the bare entrypoint and the headless form. A user
-    /// `agentFlags` entry naming one of them is dropped from that launch
+    /// `agents.flags` entry naming one of them is dropped from that launch
     /// rather than passed twice.
     pub fn entrypoint_managed_flags(&self, non_interactive: bool) -> &[String] {
         if non_interactive {

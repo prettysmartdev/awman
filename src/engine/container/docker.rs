@@ -1273,7 +1273,7 @@ pub(super) fn build_run_argv(
     // The agent's own argv tail, shared with Apple (same builder) and builtin.
     // ACP launches are complete at the entrypoint (`cline --acp`): everything an
     // ACP agent needs travels over the JSON-RPC channel, so the tail carries
-    // only the user's own `agentFlags`.
+    // only the user's own `agents.flags`.
     // A tool list the agent has no flag for refuses the launch (fail closed).
     Ok(AgentArgv::from_options(options)?.append_to(args))
 }

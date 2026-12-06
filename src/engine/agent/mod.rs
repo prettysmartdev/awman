@@ -384,7 +384,7 @@ pub struct AgentRunOptions {
     /// Resolved context-directory overlays for this run.
     pub context_overlays: Vec<ContextOverlay>,
     /// `--agent-flag` values the command has scoped to this agent. `Some`
-    /// replaces the configured `agentFlags` entry; `None` resolves it from the
+    /// replaces the configured `agents.flags` entry; `None` resolves it from the
     /// session (see [`resolve_agent_flags`]).
     pub agent_flags: Option<Vec<String>>,
     /// Non-secret `KEY=VALUE` env from the run's workflow prerequisite grants
@@ -396,7 +396,7 @@ pub struct AgentRunOptions {
 }
 
 /// Extra user arguments appended to `agent`'s launch command: the run's
-/// explicit `--agent-flag` list, else the session's effective `agentFlags`.
+/// explicit `--agent-flag` list, else the session's effective `agents.flags`.
 impl AgentRunOptions {
     pub fn secret_env(&self) -> Vec<(String, crate::data::secret::SecretString)> {
         let granted = granted_env_names(self);
@@ -1696,7 +1696,7 @@ impl AgentEngine {
         options.extend(launch_argv_options(&def, run)?);
         seeded_prompt::stage_large_argv_prompt(session.env(), &def, run, &mut options)?;
 
-        // User-configured extra agent args (`agentFlags` / `--agent-flag`). One
+        // User-configured extra agent args (`agents.flags` / `--agent-flag`). One
         // that the entrypoint already carries for this launch (codex
         // `--no-daemon` on an interactive launch, cursor `--trust` on a
         // headless one) is dropped, not doubled; the command layer warns
@@ -2416,7 +2416,7 @@ impl AgentEngine {
         // Refuse configured flags before filtering managed tokens: even a
         // seemingly redundant flag has no reviewed published-workload route.
         if !agent_flags.is_empty() && route.agent_flags != SbxDelivery::Argv {
-            return Err(def.sbx_option_refusal("agentFlags"));
+            return Err(def.sbx_option_refusal("agent flags (`--agent-flag` or `agents.flags`)"));
         }
         if route.agent_flags == SbxDelivery::Argv {
             let managed = def.entrypoint_managed_flags(run.non_interactive);

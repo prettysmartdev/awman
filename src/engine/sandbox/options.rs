@@ -70,7 +70,7 @@ pub enum SandboxOption {
     /// after the `--` delimiter; mixin kits launch through Docker's
     /// built-in template and use [`SandboxOption::PermissionMode`] instead.
     AgentModeFlags(Vec<String>),
-    /// User-configured extra agent arguments (`agentFlags` / `--agent-flag`).
+    /// User-configured extra agent arguments (`agents.flags` / `--agent-flag`).
     /// Like [`SandboxOption::AgentModeFlags`], only deliverable to `kind: agent`
     /// kits; appended after the model flag and before the seeded prompt.
     AgentFlags(Vec<String>),

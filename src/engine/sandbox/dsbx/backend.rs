@@ -239,7 +239,7 @@ fn refuse_undeliverable(
         ),
         (
             !options.agent_flags.is_empty() && route.agent_flags != SbxDelivery::Argv,
-            "agentFlags",
+            "agent flags (`--agent-flag` or `agents.flags`)",
         ),
         (
             options.model.is_some() && route.model == SbxDelivery::Refused,
@@ -1162,7 +1162,7 @@ mod adapter_tail_tests {
             "claude",
             vec![SandboxOption::AgentFlags(vec!["--x".into()])]
         )
-        .contains("agentFlags"));
+        .contains("agents.flags"));
         assert!(refused(
             "copilot",
             vec![SandboxOption::Model {

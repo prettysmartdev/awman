@@ -162,7 +162,7 @@ pub struct SbxRoute {
     /// Allowed and disallowed tool lists.
     pub tools: SbxDelivery,
     pub model: SbxDelivery,
-    /// User `agentFlags`.
+    /// User `agents.flags`.
     pub agent_flags: SbxDelivery,
     pub system_prompt: SbxDelivery,
     /// The `sbx` credential service whose secret authenticates this route.

@@ -302,7 +302,7 @@ pub enum ContainerOption {
     /// Per-agent mode flags (yolo, auto, plan) — emitted as literal argv
     /// strings after the entrypoint in `build_run_argv`.
     AgentModeFlags(Vec<String>),
-    /// User-configured extra agent arguments (`agentFlags` / `--agent-flag`) —
+    /// User-configured extra agent arguments (`agents.flags` / `--agent-flag`) —
     /// appended after every awman-generated agent flag and before the seeded
     /// prompt.
     AgentFlags(Vec<String>),
