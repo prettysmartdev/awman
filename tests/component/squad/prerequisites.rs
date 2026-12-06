@@ -54,6 +54,15 @@ const PARENT_IDENTITY: &str = "Parent Checkout Identity";
 /// A runtime the prerequisite checkpoints must never launch on.
 struct InertRuntime;
 impl AgentRuntimeEngine for InertRuntime {
+    fn probe_agent_cli_version(
+        &self,
+        _: &str,
+        _: &awman::engine::agent::definition::CliMajorRequirement,
+    ) -> awman::engine::container::agent_version::CliVersionStatus {
+        awman::engine::container::agent_version::CliVersionStatus::Unknown {
+            reason: "test runtime".into(),
+        }
+    }
     fn remove_agent_checked(
         &self,
         handle: &awman::data::session::AgentHandle,

@@ -80,8 +80,7 @@ fn check(
         &session,
         flags,
         &engines,
-        None,
-        true,
+        ProfileScope::Owner(None),
         WorkspaceAccess::ReadWrite,
     )?
     .check(&workflow, &mut Quiet)
@@ -128,12 +127,13 @@ fn an_on_failure_agent_defaults_to_the_configured_agent_and_is_admitted_too() {
         &session,
         &flags,
         &engines,
-        None,
-        true,
+        ProfileScope::Owner(None),
         WorkspaceAccess::ReadWrite,
     )
     .unwrap();
-    let agents = admission.agents_of(&workflow).unwrap();
+    let agents = admission
+        .agents_of(&workflow, &admission.launched(&workflow).unwrap())
+        .unwrap();
     let remediation = agents
         .iter()
         .find(|a| a.label == "setup step 0 on_failure agent")

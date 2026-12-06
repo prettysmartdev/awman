@@ -206,7 +206,6 @@ pub(crate) struct DynamicResumePlan {
 /// dynamic paths — leader-designed and resumed — fill one in.
 pub(crate) struct DynamicExecution {
     invocation_id: Option<uuid::Uuid>,
-    effective_flags: ExecWorkflowCommandFlags,
     workflow: Workflow,
     workflow_path: PathBuf,
     work_item_context: WorkItemContext,
@@ -407,15 +406,18 @@ impl ExecWorkflowCommand {
                 "leader",
                 leader_agent.clone(),
                 access,
+                leader_model.is_some(),
                 None,
             ),
         ];
+        // The leader may give any offered agent a model.
         for name in agents.iter().filter(|a| *a != leader_agent.as_str()) {
             admit.push(
                 crate::command::commands::workflow_admission::WorkflowAgent::named(
                     format!("agent '{name}' offered to the leader"),
                     crate::data::session::AgentName::new(name)?,
                     access,
+                    true,
                     self.settings_profile.clone(),
                 ),
             );
@@ -470,15 +472,9 @@ impl ExecWorkflowCommand {
         // one admission every workflow of this run is admitted against: the
         // leader and its offered agents, a resumed workflow, and each
         // generated workflow inside the repair loop.
-        let access = self.access();
-        let admission = crate::command::commands::workflow_admission::WorkflowAdmission::new(
-            &base_session,
-            &effective_flags,
-            &self.engines,
-            self.settings_profile.as_ref(),
-            self.profile_owner,
-            access,
-        )?;
+        let admission = self.admission(&effective_flags, self.access())?;
+        // The leader and the agents offered to it have no access field.
+        let access = admission.access().agent();
         let git_root_for_scope = base_session.git_root().to_path_buf();
         // An ambiguous item needs a complete summary before its choice.
         // A unique item can inspect saved state first and use the resume scope.
@@ -508,7 +504,7 @@ impl ExecWorkflowCommand {
         // Named projects (WI 0045 §12.2): every writable Git binding gets its
         // own worktree; a plain-directory binding is refused before any is
         // created. `--dynamic` implies a writable `--worktree` run.
-        let plan_access = project_plan_access(access, effective_flags.plan);
+        let plan_access = admission.access().plan();
         // Decided, not owned: planning names every checkout (and refuses a
         // writable plain-directory binding) without side effects. The run
         // lease is taken only after admission, below.
@@ -522,13 +518,11 @@ impl ExecWorkflowCommand {
                     .into(),
             });
         }
-        let lifecycle = self.run_lifecycle(
-            !remote_clone,
-            project_worktree_plan
-                .as_ref()
-                .map(ProjectWorktreePlan::primary_lifecycle),
-            &worktree_name,
-        )?;
+        let default_lifecycle = self.default_lifecycle(!remote_clone, &worktree_name)?;
+        let primary = project_worktree_plan
+            .as_ref()
+            .and_then(ProjectWorktreePlan::primary)
+            .or(default_lifecycle.as_ref());
 
         // ── Resumable previous run? (WI-0115 §2) ────────────────────────────
         //
@@ -540,11 +534,10 @@ impl ExecWorkflowCommand {
         // A dynamic run stashes its generated workflow.toml beside the engine's
         // state file inside its own worktree or remote clone. Both survive a
         // Ctrl-C abort and both die with that checkout.
-        let resume_root = lifecycle
-            .as_ref()
+        let resume_root = primary
             .map(|lifecycle| lifecycle.worktree_path())
             .unwrap_or(&git_root_for_scope);
-        let offer_resume = match lifecycle.as_ref() {
+        let offer_resume = match primary {
             Some(lifecycle) => frontend.with(|frontend| {
                 lifecycle.should_offer_resume(frontend, self.flags.on_existing_worktree)
             })?,
@@ -585,18 +578,15 @@ impl ExecWorkflowCommand {
         // Every agent this run may launch, deduplicated: the project plan
         // covers each of them.
         let (preflight, leader_plan, project_launch_agents) = if let Some(plan) = &resume_plan {
-            validate_workflow_agent_dockerfiles(
-                &plan.workflow,
-                admission.default_agent().as_deref(),
-                &paths,
-            )
-            .map_err(CommandError::Other)?;
+            let launched = admission.launched(&plan.workflow)?;
+            validate_workflow_agent_dockerfiles(&launched, &paths)?;
             let preflight =
                 crate::command::commands::workflow_prerequisites::WorkflowPreflightPlan::for_workflow(
                     &plan.workflow,
+                    &launched,
                     &base_session,
-                    &effective_flags,
-                )?;
+                    admission.default_agent(),
+                );
             let image_agents = preflight.image_agents()?;
             frontend.with(|f| {
                 crate::command::commands::agent_trust::ensure_workflow_agents_trusted(
@@ -648,7 +638,7 @@ impl ExecWorkflowCommand {
         let run = self
             .prepare_run_worktrees(
                 &mut frontend,
-                lifecycle,
+                default_lifecycle,
                 project_worktrees,
                 resume_plan.is_some(),
                 plan_access,
@@ -718,27 +708,29 @@ impl ExecWorkflowCommand {
             });
             let workflow_name = crate::engine::workflow::workflow_name_for(&workflow);
             let outcome = self
-                .execute_generated_workflow(DynamicExecution {
-                    invocation_id: None,
-                    effective_flags,
-                    workflow,
-                    workflow_path,
-                    work_item_context,
-                    work_item_overlay: prepared_input.overlay.clone(),
-                    git_root_for_scope,
-                    cwd,
-                    base_session,
-                    mount_path,
-                    worktree_path,
-                    lifecycle,
-                    worktree_git_mount,
-                    // The resume prompt already asked; execute_prepared must
-                    // not ask the same question in different words.
-                    skip_state_resume_prompt: true,
-                    prerequisites,
-                    frontend,
-                    project: project_run,
-                })
+                .execute_generated_workflow(
+                    &admission,
+                    DynamicExecution {
+                        invocation_id: None,
+                        workflow,
+                        workflow_path,
+                        work_item_context,
+                        work_item_overlay: prepared_input.overlay.clone(),
+                        git_root_for_scope,
+                        cwd,
+                        base_session,
+                        mount_path,
+                        worktree_path,
+                        lifecycle,
+                        worktree_git_mount,
+                        // The resume prompt already asked; execute_prepared must
+                        // not ask the same question in different words.
+                        skip_state_resume_prompt: true,
+                        prerequisites,
+                        frontend,
+                        project: project_run,
+                    },
+                )
                 .await?;
             // A resumed run that finishes clean is as done as a fresh one.
             if outcome.exit_code == Some(0) {
@@ -999,9 +991,7 @@ impl ExecWorkflowCommand {
 
             match repair.record(result) {
                 RepairDecision::Accepted(wf) => break *wf,
-                RepairDecision::Exhausted(message) => {
-                    return Err(CommandError::Other(message));
-                }
+                RepairDecision::Exhausted(error) => return Err(error),
                 RepairDecision::Retry { attempt, error } => {
                     shared.lock().unwrap().write_message(UserMessage {
                         level: MessageLevel::Warning,
@@ -1017,12 +1007,7 @@ impl ExecWorkflowCommand {
         // Project setup failures are terminal, outside the leader's repair
         // budget. An unprepared agent cannot create its project Dockerfile under
         // the mutation guard or expand the reviewed prerequisite scope.
-        validate_workflow_agent_dockerfiles(
-            &validated_workflow,
-            admission.default_agent().as_deref(),
-            &paths,
-        )
-        .map_err(CommandError::Other)?;
+        validate_workflow_agent_dockerfiles(&admission.launched(&validated_workflow)?, &paths)?;
 
         // Stash the generated workflow inside the checkout so a failed run can
         // be resumed without a second leader-design pass (WI-0115 §2).
@@ -1033,26 +1018,28 @@ impl ExecWorkflowCommand {
         let dynamic_workflow_name = crate::engine::workflow::workflow_name_for(&validated_workflow);
 
         let outcome = self
-            .execute_generated_workflow(DynamicExecution {
-                invocation_id: Some(invocation_id),
-                effective_flags: effective_flags.clone(),
-                workflow: validated_workflow,
-                workflow_path: generated_path,
-                work_item_context,
-                work_item_overlay: prepared_input.overlay.clone(),
-                git_root_for_scope,
-                cwd,
-                base_session,
-                mount_path,
-                worktree_path,
-                lifecycle,
-                worktree_git_mount,
-                // Fresh versus resume was settled before launching the leader.
-                skip_state_resume_prompt: true,
-                prerequisites,
-                frontend: shared,
-                project: project_run,
-            })
+            .execute_generated_workflow(
+                &admission,
+                DynamicExecution {
+                    invocation_id: Some(invocation_id),
+                    workflow: validated_workflow,
+                    workflow_path: generated_path,
+                    work_item_context,
+                    work_item_overlay: prepared_input.overlay.clone(),
+                    git_root_for_scope,
+                    cwd,
+                    base_session,
+                    mount_path,
+                    worktree_path,
+                    lifecycle,
+                    worktree_git_mount,
+                    // Fresh versus resume was settled before launching the leader.
+                    skip_state_resume_prompt: true,
+                    prerequisites,
+                    frontend: shared,
+                    project: project_run,
+                },
+            )
             .await?;
 
         // A clean finish means there is nothing left to resume; drop *both*
@@ -1154,12 +1141,8 @@ impl ExecWorkflowCommand {
                 })))
             }
             WorkflowResumeDecision::Fresh => {
-                // Refuse a fresh leader whose Dockerfile prerequisites fail
-                // before anything is discarded. The saved run is discarded
-                // only after admission (`AbandonedDynamicRun::discard`).
-                let dynamic = resolve_dynamic_workflows(&self.session, &self.flags)?;
-                let (leader, _) = resolve_leader_model(&self.flags, &self.session, &dynamic)?;
-                validate_dynamic_agent_dockerfiles(&self.session, &dynamic, &leader)?;
+                // The saved run is discarded only after the fresh run's
+                // preflight and admission (`AbandonedDynamicRun::discard`).
                 Ok(DynamicResumeOutcome::Fresh {
                     abandoned: Some(AbandonedDynamicRun {
                         state_root,
@@ -1210,11 +1193,11 @@ impl ExecWorkflowCommand {
     /// workflow; the resume path with the one recovered from disk.
     pub(crate) async fn execute_generated_workflow(
         &self,
+        admission: &crate::command::commands::workflow_admission::WorkflowAdmission<'_>,
         exec: DynamicExecution,
     ) -> Result<ExecWorkflowOutcome, CommandError> {
         let DynamicExecution {
             invocation_id,
-            effective_flags,
             workflow,
             workflow_path,
             work_item_context,
@@ -1234,13 +1217,12 @@ impl ExecWorkflowCommand {
         // Generation may only narrow the reviewed startup scope.
         let mut prerequisites = prerequisites;
         prerequisites.flow.set_worktree(worktree_path.clone());
+        let launched = admission.launched(&workflow)?;
         frontend.with(|frontend| {
-            prerequisites.narrow_to(&workflow, &base_session, &effective_flags, frontend)
+            prerequisites.narrow_to(&workflow, &launched, &base_session, frontend)
         })?;
+        drop(launched);
         self.record_prerequisite_report(&prerequisites.report).await;
-
-        // The CLI overlay list (includes the implied context(workflow)).
-        let cli_typed = parse_cli_overlays(&self.session, &effective_flags.overlay)?;
 
         let prepared = PreparedRun {
             invocation_id,
@@ -1248,7 +1230,9 @@ impl ExecWorkflowCommand {
             workflow_path,
             work_item_context: Some(work_item_context),
             work_item_overlay,
-            cli_typed,
+            // The CLI overlay list (includes the implied context(workflow)).
+            cli_typed: admission.overlays().to_vec(),
+            access: admission.access(),
             mount_path,
             worktree_path,
             worktree_lifecycle: lifecycle,
@@ -1261,7 +1245,7 @@ impl ExecWorkflowCommand {
             prerequisites,
             project,
         };
-        self.execute_prepared(&effective_flags, prepared, frontend)
+        self.execute_prepared(admission.flags(), prepared, frontend)
             .await
     }
 
@@ -1347,7 +1331,7 @@ impl ExecWorkflowCommand {
         };
 
         let collected = self.session.effective_config().collected_overlays(
-            parse_cli_overlays(&self.session, &self.flags.overlay)?,
+            admission.overlays().to_vec(),
             None,
             None,
         )?;
@@ -1357,14 +1341,15 @@ impl ExecWorkflowCommand {
         // The leader's modes by the policy step workflow admission already ran
         // for it (`--dynamic` implies yolo; only an explicit one authorizes a
         // strict agent, and an undeliverable default is not in effect).
-        let access = admission.access();
-        let outcome = crate::command::commands::workflow_admission::workflow_agent_policy(
+        let outcome = admission.policy(
             session,
-            admission.flags(),
-            &self.engines,
-            agent,
-            access,
-            model.is_some(),
+            &crate::command::commands::workflow_admission::WorkflowAgent::named(
+                "leader",
+                agent.clone(),
+                admission.access().agent(),
+                model.is_some(),
+                None,
+            ),
         )?;
         for note in &outcome.notices {
             shared.lock().unwrap().write_message(note.clone());

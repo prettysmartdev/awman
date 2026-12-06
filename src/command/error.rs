@@ -49,6 +49,35 @@ pub enum CommandError {
     ProjectRuntimeUnsupported { runtime: String },
     #[error("the {runtime} runtime cannot run workflow setup or teardown containers; remove the workflow's setup and teardown entries, or select a container runtime with `awman config set runtime.kind docker`")]
     WorkflowPhasesUnsupported { runtime: String },
+    /// A workflow `repo`/`repos` selector or an entry's overlays reach a
+    /// repository the entry may not use.
+    #[error("workflow: {location}: {reason}")]
+    WorkflowRepoScope { location: String, reason: String },
+    /// A worker lease's workflow refused by the lease policy (setup or
+    /// teardown phases, an overlay the lease was not granted).
+    #[error("{reason}")]
+    LeaseWorkflowRefused { reason: String },
+    /// `agents.launchMode: acp` with `agents.acpFallback: error`, for a
+    /// workflow agent that has no ACP.
+    #[error("{label}: agent '{agent}' does not support ACP; run workflows over stdio with `awman config set agents.launchMode stdio`, or let agents without ACP fall back to stdio with `awman config set agents.acpFallback stdio`")]
+    WorkflowAcpFallbackRefused { label: String, agent: String },
+    /// Agents a workflow launches that have no project Dockerfile.
+    #[error("{context} references agents with no Dockerfile in the project:\n{}Run init for each missing agent before retrying:\n{}", agents.iter().map(|a| format!("  - \"{a}\" (expected .awman/Dockerfile.{a})\n")).collect::<String>(), agents.iter().map(|a| format!("  awman init --agent {a}")).collect::<Vec<_>>().join("\n"))]
+    AgentDockerfilesMissing {
+        context: &'static str,
+        agents: Vec<String>,
+    },
+    /// The leader spent its repair budget; `error` is the last refusal,
+    /// whose class and code this error reports.
+    #[error("leader agent failed to produce a valid workflow.toml after {attempts} repair attempts; last error: {error}; file is at {}", path.display())]
+    WorkflowRepairExhausted {
+        attempts: usize,
+        path: PathBuf,
+        error: Box<CommandError>,
+    },
+    /// A squad task in a named project cannot run its generated workflow.
+    #[error("squad task {task} belongs to a named project, and squad cannot run a project task's generated workflow; remove it with `awman squad remove {task}` and add it again outside the project with `awman squad add`")]
+    SquadProjectWorkflowUnsupported { task: String },
     #[error("project prompt cannot be delivered to {agent}: {reason}; select an agent with project support, such as Claude, Codex or Copilot")]
     ProjectPromptUndeliverable { agent: String, reason: String },
     #[error("agent {agent} cannot access the required project directories; select an agent with project support, such as Claude, Codex or Copilot")]
@@ -742,6 +771,12 @@ impl CommandError {
         | CommandError::CommandSecretsLost => 1,
         CommandError::SettingsProfileBusy(_) | CommandError::NativeSessionNotFound | CommandError::ProfileOwnerRequired => 1,
         CommandError::WorkflowPhasesUnsupported { .. } => 1,
+        CommandError::WorkflowRepoScope { .. } => 2,
+        CommandError::LeaseWorkflowRefused { .. }
+        | CommandError::WorkflowAcpFallbackRefused { .. }
+        | CommandError::AgentDockerfilesMissing { .. }
+        | CommandError::SquadProjectWorkflowUnsupported { .. } => 1,
+        CommandError::WorkflowRepairExhausted { error, .. } => error.exit_code(),
         CommandError::Other(_) => 1,
     }
     }
@@ -756,6 +791,7 @@ impl CommandError {
     /// resource 404, anything else 500.
     pub fn http_status(&self) -> u16 {
         match self {
+            Self::WorkflowRepairExhausted { error, .. } => error.http_status(),
             Self::Project(e) => match e.code {
                 "project_not_found" => 404,
                 "project_name_conflict"
@@ -877,7 +913,13 @@ impl CommandError {
             CommandError::SettingsProfileBusy(_)
             | CommandError::NativeSessionNotFound
             | CommandError::ProfileOwnerRequired => PREFLIGHT,
-            CommandError::WorkflowPhasesUnsupported { .. } => PREFLIGHT,
+            CommandError::WorkflowPhasesUnsupported { .. }
+            | CommandError::WorkflowRepoScope { .. }
+            | CommandError::LeaseWorkflowRefused { .. }
+            | CommandError::WorkflowAcpFallbackRefused { .. }
+            | CommandError::AgentDockerfilesMissing { .. }
+            | CommandError::SquadProjectWorkflowUnsupported { .. } => PREFLIGHT,
+            CommandError::WorkflowRepairExhausted { error, .. } => error.stage(),
             CommandError::Data(DataError::ProfileLockBusy) => PREFLIGHT,
             CommandError::CommandSecretsLost => PREFLIGHT,
             CommandError::WorkItem(_) => PREFLIGHT,
@@ -1015,6 +1057,14 @@ impl CommandError {
             }
             CommandError::ProfileOwnerRequired => "forbidden",
             CommandError::WorkflowPhasesUnsupported { .. } => "workflow_phases_unsupported",
+            CommandError::WorkflowRepoScope { .. } => "workflow_repo_scope",
+            CommandError::LeaseWorkflowRefused { .. } => "lease_workflow_refused",
+            CommandError::WorkflowAcpFallbackRefused { .. } => "workflow_acp_fallback_refused",
+            CommandError::AgentDockerfilesMissing { .. } => "agent_dockerfiles_missing",
+            CommandError::SquadProjectWorkflowUnsupported { .. } => {
+                "squad_project_workflow_unsupported"
+            }
+            CommandError::WorkflowRepairExhausted { error, .. } => error.code(),
             CommandError::Engine(EngineError::UnknownAgent { .. }) => failure_codes::UNKNOWN_AGENT,
             CommandError::Engine(EngineError::AgentDefinitionUntrusted { .. }) => {
                 failure_codes::AGENT_UNTRUSTED

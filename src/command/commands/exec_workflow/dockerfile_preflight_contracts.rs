@@ -141,8 +141,7 @@ fn admission<'a>(
         session,
         flags,
         engines,
-        profile,
-        true,
+        crate::command::commands::workflow_admission::ProfileScope::Owner(profile),
         crate::data::workspace::WorkspaceAccess::ReadWrite,
     )
     .unwrap()
@@ -171,9 +170,13 @@ fn generated_workflow_missing_dockerfiles_do_not_consume_leader_repairs() {
     else {
         panic!("project setup must not be sent to the leader for repair");
     };
-    let error =
-        validate_workflow_agent_dockerfiles(&workflow, scope.default_agent().as_deref(), &paths)
-            .unwrap_err();
+    let error = validate_workflow_agent_dockerfiles(&scope.launched(&workflow).unwrap(), &paths)
+        .unwrap_err();
+    assert!(
+        matches!(&error, CommandError::AgentDockerfilesMissing { agents, .. } if agents == &["claude"]),
+        "{error:?}"
+    );
+    let error = error.to_string();
     assert!(error.starts_with("workflow.toml references agents with no Dockerfile in the project:"));
     assert!(error.contains("awman init --agent claude"));
     assert_eq!(repair.attempt(), 0);
@@ -207,6 +210,7 @@ fn a_leader_that_shares_a_settings_profile_across_parallel_steps_repairs_from_th
     else {
         panic!("a shared profile across parallel steps must go back to the leader");
     };
+    let error = error.to_string();
     assert!(error.contains("'parser' and 'writer'"), "{error}");
     assert!(error.contains("depends_on = [\"parser\"]"), "{error}");
     // The repair agent is told exactly what to change.

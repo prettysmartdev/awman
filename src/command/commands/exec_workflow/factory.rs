@@ -212,10 +212,10 @@ pub(crate) struct CommandLayerFactory {
     /// Mounted read-write at `/awman/output` into every step container
     /// (WI 0137 §3). `None` outside the API.
     pub(crate) output_dir: Option<PathBuf>,
-    /// The command-level `--read-only-workspace` (WI 0152). A step is
-    /// read-only when this, its own `read_only_workspace` or a read-only
-    /// lease engine says so.
-    pub(crate) workspace_access: crate::data::workspace::WorkspaceAccess,
+    /// The access workflow admission admitted every agent with (WI 0152): a
+    /// step is read-only when the command, its own `read_only_workspace`, a
+    /// read-only lease engine or a named `--plan` says so.
+    pub(crate) access: crate::command::commands::workflow_admission::WorkflowAccess,
     /// `GIT_AUTHOR_*`/`GIT_COMMITTER_*` for the run's fixed identity, set on
     /// every agent container this factory launches. Empty without one.
     pub(crate) grant_env: Vec<(String, String)>,
@@ -341,11 +341,7 @@ impl CommandLayerFactory {
         substitution: crate::data::workflow_prompt_template::Substitution,
     ) -> Result<crate::engine::agent_runtime::execution::AgentExecution, EngineError> {
         // The access workflow admission admitted this step with.
-        let workspace_access = crate::command::commands::workflow_admission::step_access(
-            step,
-            self.workspace_access,
-            self.project_plan.is_some() && self.flags.plan,
-        );
+        let workspace_access = self.access.step(step);
         let (step_plan, step_cwd) = step_project_view(
             self.project_plan.as_ref(),
             step.repo.as_deref(),
@@ -754,16 +750,15 @@ impl AgentExecutionFactory for CommandLayerFactory {
     async fn stop_agent(
         &self,
         handle: &crate::data::session::AgentHandle,
+        interrupt: Option<crate::engine::agent_runtime::execution::CancelHandle>,
     ) -> Result<(), EngineError> {
-        // The runtime's stop and remove are blocking CLI calls.
-        let runtime = Arc::clone(&self.engines.runtime);
-        let handle = handle.clone();
-        tokio::task::spawn_blocking(move || {
-            crate::engine::agent_runtime::session::stop_and_remove_agent(runtime.as_ref(), &handle)
-        })
+        crate::engine::agent_runtime::session::stop_cancelled_agent(
+            Arc::clone(&self.engines.runtime),
+            handle.clone(),
+            interrupt,
+            None,
+        )
         .await
-        .map_err(|e| EngineError::Other(format!("stopping the agent failed: {e}")))?
-        .map(|_removed| ())
     }
 }
 

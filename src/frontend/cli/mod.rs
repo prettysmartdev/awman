@@ -158,7 +158,13 @@ pub(crate) fn format_error(err: &CommandError) -> String {
     let body = match err {
         CommandError::ProjectNotFound { .. } | CommandError::ProjectUnavailable { .. } | CommandError::ProjectNeedsApproval { .. } | CommandError::ProjectRevisionConflict { .. } | CommandError::ProjectBindingUnauthorized { .. } | CommandError::ProjectBindingUnavailable { .. } | CommandError::ProjectSetupMissing { .. } | CommandError::ProjectSetupNotProjectOwned | CommandError::ProjectRuntimeUnsupported { .. } | CommandError::ProjectPromptUndeliverable { .. } | CommandError::ProjectAgentDirsUnsupported { .. } | CommandError::ProjectPlanMissing | CommandError::ProjectContextScope | CommandError::ProjectObserverForbidden | CommandError::ProjectRemoteMissing { .. } | CommandError::ProjectLeaseUnsupported | CommandError::ProjectInUse { .. } | CommandError::ProjectWorktreePlainDirectory { .. } | CommandError::Project(_) => err.to_string(),
         CommandError::SettingsProfileBusy(_) | CommandError::NativeSessionNotFound | CommandError::ProfileOwnerRequired => err.to_string(),
-        CommandError::WorkflowPhasesUnsupported { .. } => err.to_string(),
+        CommandError::WorkflowPhasesUnsupported { .. }
+        | CommandError::WorkflowRepoScope { .. }
+        | CommandError::LeaseWorkflowRefused { .. }
+        | CommandError::WorkflowAcpFallbackRefused { .. }
+        | CommandError::AgentDockerfilesMissing { .. }
+        | CommandError::WorkflowRepairExhausted { .. }
+        | CommandError::SquadProjectWorkflowUnsupported { .. } => err.to_string(),
         CommandError::NativeCapabilityUnavailable(_)
         | CommandError::AutomationFailed { .. }
         | CommandError::InvalidRequest(_) => err.to_string(),

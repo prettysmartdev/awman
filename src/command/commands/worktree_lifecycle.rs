@@ -610,12 +610,13 @@ impl WorktreeLifecycle {
         Ok(explicit != Some(ExistingWorktreeDecision::Recreate))
     }
 
-    pub async fn prepare(
+    /// Blocking (Git and the user's answers): async callers run it on the
+    /// blocking pool.
+    pub fn prepare(
         &mut self,
         frontend: &mut dyn WorktreeLifecycleFrontend,
     ) -> Result<PathBuf, CommandError> {
         self.prepare_with_existing(frontend, ExistingWorktreeChoice::Ask)
-            .await
     }
 
     /// [`Self::prepare`], with the existing-worktree question possibly
@@ -629,7 +630,7 @@ impl WorktreeLifecycle {
     /// `Recreate` deletes the worktree, and with it the state the accepted
     /// resume just rewound. Headless hosts still answer that case from their
     /// profile (WI 0134), so the API fails closed. `Ask` asks as usual.
-    pub async fn prepare_with_existing(
+    pub fn prepare_with_existing(
         &mut self,
         frontend: &mut dyn WorktreeLifecycleFrontend,
         choice: ExistingWorktreeChoice,
@@ -839,7 +840,7 @@ impl WorktreeLifecycle {
     /// worktree is kept and the merge left for the user, today's behaviour)
     /// or `Ok(MergeFixRequested)`, after which the caller runs the merge-fix
     /// agent and calls [`Self::complete_merge_after_fix`].
-    pub async fn finalize(
+    pub fn finalize(
         &self,
         frontend: &mut dyn WorktreeLifecycleFrontend,
         had_error: bool,
@@ -1013,7 +1014,7 @@ impl WorktreeLifecycle {
     /// unresolved merge is an error here, while a declined agent is `Ok`, is
     /// deliberate: declining is today's behaviour; a fix the user asked for
     /// that did not work must end the command as failed.
-    pub async fn complete_merge_after_fix(
+    pub fn complete_merge_after_fix(
         &self,
         frontend: &mut dyn WorktreeLifecycleFrontend,
         failure: &MergeFailure,
@@ -1410,9 +1411,14 @@ impl ProjectWorktreePlan {
         })
     }
 
-    /// The primary binding's lifecycle; `None` for a read-only run.
-    pub fn primary_lifecycle(&self) -> Option<WorktreeLifecycle> {
-        primary_lifecycle(&self.entries)
+    /// The primary binding's lifecycle, for the questions a run asks before
+    /// it owns anything; `None` for a read-only run. The leased set keeps the
+    /// one the run prepares and finalizes.
+    pub fn primary(&self) -> Option<&WorktreeLifecycle> {
+        self.entries
+            .iter()
+            .find(|e| e.is_primary)
+            .map(|e| &e.lifecycle)
     }
 
     /// Own the run before anything is created, resumed or adopted. A second
@@ -1435,13 +1441,6 @@ impl ProjectWorktreePlan {
     }
 }
 
-fn primary_lifecycle(entries: &[ProjectWorktreeEntry]) -> Option<WorktreeLifecycle> {
-    entries
-        .iter()
-        .find(|e| e.is_primary)
-        .map(|e| e.lifecycle.clone())
-}
-
 impl ProjectWorktreeSet {
     pub fn run_id(&self) -> uuid::Uuid {
         self.run_id
@@ -1452,10 +1451,13 @@ impl ProjectWorktreeSet {
         !self.entries.is_empty()
     }
 
-    /// The primary binding's lifecycle, for the existing prompting prepare
-    /// and finalize paths. `None` for a read-only run.
+    /// The primary binding's lifecycle, as [`Self::prepare`] left it, for
+    /// finalization. `None` for a read-only run.
     pub fn primary_lifecycle(&self) -> Option<WorktreeLifecycle> {
-        primary_lifecycle(&self.entries)
+        self.entries
+            .iter()
+            .find(|e| e.is_primary)
+            .map(|e| e.lifecycle.clone())
     }
 
     /// Every checkout prepared so far, in project binding order.
@@ -1476,36 +1478,42 @@ impl ProjectWorktreeSet {
         Ok(())
     }
 
-    /// Prepare every binding: the primary through [`WorktreeLifecycle::prepare_with_existing`]
-    /// (with its usual questions), then every secondary. On the first failure
-    /// everything this call created and left unused is removed again; dirty,
-    /// committed-to or pre-existing worktrees are kept and reported.
-    pub async fn prepare(
+    /// Prepare every binding, the one path a run takes: review every
+    /// source, prepare the primary through
+    /// [`WorktreeLifecycle::prepare_with_existing`] (with its usual
+    /// questions), then every secondary. `resumed` says the run resumes saved
+    /// work. Returns the primary checkout and the guard that records what this
+    /// attempt created until a container owns the checkouts
+    /// ([`Self::checkouts`]); on the first failure everything this call
+    /// created and left unused is removed again, and dirty, committed-to or
+    /// pre-existing worktrees are kept and reported. `None` for a read-only
+    /// run, which isolates nothing. Blocking: async callers run it on the
+    /// blocking pool.
+    pub fn prepare(
         &mut self,
         frontend: &mut dyn WorktreeLifecycleFrontend,
         choice: ExistingWorktreeChoice,
-    ) -> Result<Vec<crate::data::project::RepoCheckout>, CommandError> {
+        resumed: bool,
+    ) -> Result<Option<(PathBuf, PrelaunchWorktreeGuard)>, CommandError> {
         let Some(index) = self.entries.iter().position(|e| e.is_primary) else {
-            return Ok(Vec::new());
+            return Ok(None);
         };
         self.resolve_source_statuses(frontend)?;
         let path = self.entries[index]
             .lifecycle
-            .prepare_with_existing(frontend, choice)
-            .await?;
+            .prepare_with_existing(frontend, choice)?;
         let created = self.entries[index].lifecycle.created_worktree().cloned();
-        let (checkouts, guard) = self.after_primary_guarded(
+        let (_, guard) = self.after_primary_guarded(
             PrimaryWorktree {
-                path,
+                path: path.clone(),
                 reused: created.is_none(),
                 branch: Some(self.entries[index].lifecycle.branch().to_string()),
                 created,
-                resumed: choice == ExistingWorktreeChoice::ResumeAccepted,
+                resumed,
             },
             frontend,
         )?;
-        guard.transfer();
-        Ok(checkouts)
+        Ok(Some((path, guard)))
     }
 
     /// Record a primary worktree that the caller prepared through its own

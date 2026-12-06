@@ -24,15 +24,16 @@ impl TaskEvaluator for Evaluator {
                 WorkflowRepairLoop::new(request.task_dir.join("workflow.toml"), "leader prompt");
             for attempt in 1..=3 {
                 assert!(
-                    matches!(repair.record(Err(format!("invalid attempt {attempt}"))),RepairDecision::Retry{attempt:n,..} if n==attempt)
+                    matches!(repair.record(Err(awman::command::error::CommandError::Other(format!("invalid attempt {attempt}")))),RepairDecision::Retry{attempt:n,..} if n==attempt)
                 );
             }
-            let RepairDecision::Exhausted(error) = repair.record(Err("still invalid".into()))
-            else {
+            let RepairDecision::Exhausted(error) = repair.record(Err(
+                awman::command::error::CommandError::Other("still invalid".into()),
+            )) else {
                 panic!("unbounded repair")
             };
             EvaluationOutcome::Failed {
-                error,
+                error: error.to_string(),
                 reason: None,
             }
         } else {

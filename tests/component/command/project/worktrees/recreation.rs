@@ -50,11 +50,15 @@ async fn recreate(
     .and_then(ProjectWorktreePlan::lease)?;
     let bus = EventBus::new(64);
     let mut frontend = ApiDispatchFrontend::new("exec workflow", &[], bus.sender());
-    set.prepare(
-        &mut frontend,
-        ExistingWorktreeChoice::Explicit(ExistingWorktreeDecision::Recreate),
-    )
-    .await
+    let (_, guard) = set
+        .prepare(
+            &mut frontend,
+            ExistingWorktreeChoice::Explicit(ExistingWorktreeDecision::Recreate),
+            false,
+        )?
+        .expect("a writable run isolates");
+    guard.transfer();
+    Ok(set.checkouts().to_vec())
 }
 
 fn assert_preserved(git: &GitEngine, checkouts: &[RepoCheckout]) {

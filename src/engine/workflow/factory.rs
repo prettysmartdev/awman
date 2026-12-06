@@ -93,15 +93,18 @@ pub trait AgentExecutionFactory: Send + Sync {
         Ok(false)
     }
 
-    /// Stop and remove the agent behind `handle` through the runtime — the same
-    /// `AgentRuntimeEngine::stop` then `remove_agent` path `awman agents kill`
-    /// uses. A step's `CancelHandle` alone may only end the local client
-    /// process, so an external cancel calls this as well. Default: no-op, so
-    /// test factories and the squad path are unchanged. Async: stopping
-    /// makes blocking runtime calls, which the factory keeps off the executor.
-    async fn stop_agent(&self, _handle: &AgentHandle) -> Result<(), EngineError> {
-        Ok(())
-    }
+    /// Stop an agent the engine is cancelling or ending: its `interrupt`
+    /// (the execution's `CancelHandle`, which may only end the local client),
+    /// then stop and remove its runtime resource, by the one sequence every
+    /// cancellation uses (`agent_runtime::session::stop_cancelled_agent`).
+    /// An error means the agent may still be running; the engine shows it to
+    /// the user. No default: a factory that silently did nothing would leave
+    /// the agent running.
+    async fn stop_agent(
+        &self,
+        handle: &AgentHandle,
+        interrupt: Option<crate::engine::agent_runtime::execution::CancelHandle>,
+    ) -> Result<(), EngineError>;
 }
 
 /// Whether an agent wait ended in a successful exit, for

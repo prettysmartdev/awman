@@ -1004,28 +1004,27 @@ impl WorkflowEngine {
         Ok(outcome)
     }
 
-    /// Kill every container still in `active_steps` and stop it through the
-    /// runtime, the way `awman agents kill` does. The `CancelHandle` unblocks
-    /// the wait task; `stop_agent` is what makes the container actually die.
+    /// Stop every container still in `active_steps` by the factory's one
+    /// stop sequence (interrupt, then stop and remove); a failed stop is
+    /// shown to the user.
     async fn stop_active_agents(&mut self) {
         let slots: Vec<ActiveParallelStep> = self.active_steps.drain(..).collect();
         for slot in slots {
-            if let Some(ch) = &slot.cancel_handle {
-                let _ = ch.cancel();
-            } else if let Some(exec) = &slot.execution {
-                let _ = exec.cancel();
-            }
             if slot.yolo_deadline.is_some() {
                 self.frontend
                     .parallel_step_yolo_countdown_finished(&slot.step_name);
             }
-            if let Err(e) = self.agent_factory.stop_agent(&slot.handle).await {
-                tracing::warn!(
-                    step = %slot.step_name,
-                    container = %slot.container_name,
-                    error = %e,
-                    "cancel: stopping the step container failed"
-                );
+            let interrupt = slot.cancel_handle.or_else(|| {
+                slot.execution
+                    .as_ref()
+                    .and_then(AgentExecution::cancel_handle)
+            });
+            if let Err(e) = self.agent_factory.stop_agent(&slot.handle, interrupt).await {
+                let error = self.redaction.redact(&e.to_string());
+                self.msg_warning(format!(
+                    "cancel: stopping step '{}' ({}) failed; it may still be running: {error}",
+                    slot.step_name, slot.container_name
+                ));
             }
         }
     }

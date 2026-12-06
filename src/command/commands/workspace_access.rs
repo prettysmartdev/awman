@@ -107,35 +107,14 @@ pub(crate) fn check_workspace_access(
     Ok(())
 }
 
-/// The workflow-wide preflight of `exec workflow`, run once the workflow
-/// file is known and before setup, any worktree or any container.
-///
-/// `command` is the command-level flag. The strictest access any agent step
-/// of the run can have is checked against the runtime, so a workflow with a
-/// single read-only step fails before step 1 on a runtime that cannot honour
-/// it, not midway. With the command-level flag, a workflow that declares
-/// setup or teardown entries is refused: those run with a writable workspace.
-pub fn preflight_workflow_access(
-    workflow: &Workflow,
-    command: WorkspaceAccess,
-    allow_docker: bool,
-    runtime: &dyn AgentRuntimeEngine,
-) -> Result<(), CommandError> {
-    check_workflow_access(
-        workflow,
-        command,
-        allow_docker,
-        runtime.capabilities().read_only_workspace(),
-        runtime.display_name(),
-    )
-}
-
+/// The one workflow-wide access rule: with the command-level
+/// `--read-only-workspace`, a workflow that declares setup or teardown
+/// entries is refused, because those run with a writable workspace. Each
+/// agent's own access (a step's `read_only_workspace` included) is checked
+/// against the runtime by its policy step in workflow admission.
 pub(crate) fn check_workflow_access(
     workflow: &Workflow,
     command: WorkspaceAccess,
-    allow_docker: bool,
-    runtime_supports_read_only: bool,
-    runtime_name: &str,
 ) -> Result<(), CommandError> {
     if command.is_read_only() && (!workflow.setup.is_empty() || !workflow.teardown.is_empty()) {
         return Err(CommandError::InvalidFlagValue {
@@ -144,16 +123,7 @@ pub(crate) fn check_workflow_access(
             reason: SETUP_TEARDOWN_REFUSAL.to_string(),
         });
     }
-    let strictest = workflow
-        .steps
-        .iter()
-        .fold(command, |access, step| step.workspace_access(access));
-    check_workspace_access(
-        strictest,
-        allow_docker,
-        runtime_supports_read_only,
-        runtime_name,
-    )
+    Ok(())
 }
 
 /// The flag-level rule of `exec workflow`: `--read-only-workspace` and
@@ -337,33 +307,15 @@ mod tests {
     }
 
     #[test]
-    fn one_read_only_step_makes_the_whole_workflow_preflight_strict() {
-        let wf = workflow(
-            "[[step]]\nname = \"a\"\nprompt = \"x\"\n\n\
-             [[step]]\nname = \"b\"\nprompt = \"y\"\nread_only_workspace = true\n",
-        );
-        let err =
-            check_workflow_access(&wf, ReadWrite, false, false, "Docker Sandboxes").unwrap_err();
-        assert!(matches!(
-            err,
-            CommandError::ReadOnlyWorkspaceUnsupported { .. }
-        ));
-        check_workflow_access(&wf, ReadWrite, false, true, "Docker").unwrap();
-        // No read-only step and no flag: nothing to check on any runtime.
-        let plain = workflow("[[step]]\nname = \"a\"\nprompt = \"x\"\n");
-        check_workflow_access(&plain, ReadWrite, true, false, "Docker Sandboxes").unwrap();
-    }
-
-    #[test]
     fn command_flag_refuses_setup_and_teardown_but_the_step_field_does_not() {
         let wf = workflow(
             "[[step]]\nname = \"a\"\nprompt = \"x\"\nread_only_workspace = true\n\n\
              [[setup]]\ntype = \"checkout_create_branch\"\nbranch = \"x\"\n",
         );
         assert_eq!(wf.setup.len(), 1);
-        let err = check_workflow_access(&wf, ReadOnly, false, true, "Docker").unwrap_err();
+        let err = check_workflow_access(&wf, ReadOnly).unwrap_err();
         assert!(err.to_string().contains(SETUP_TEARDOWN_REFUSAL), "{err}");
-        check_workflow_access(&wf, ReadWrite, false, true, "Docker").unwrap();
+        check_workflow_access(&wf, ReadWrite).unwrap();
     }
 
     #[test]

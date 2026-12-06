@@ -95,11 +95,10 @@ pub use crate::data::config::leader_spec::LeaderSpec;
 /// The shape rule is [`LeaderSpec::parse`]'s, in Layer 0 (WI 0114 F-51); this
 /// is the flag's error message and nothing else.
 pub(crate) fn parse_leader_flag(raw: &str) -> Result<LeaderSpec, CommandError> {
-    LeaderSpec::parse(raw).map_err(|_| {
-        CommandError::Other(format!(
-            "invalid --leader value {raw:?}; expected agent::model \
-             (e.g. claude::claude-opus-4-8)"
-        ))
+    LeaderSpec::parse(raw).map_err(|_| CommandError::InvalidFlagValue {
+        command: vec!["exec".into(), "workflow".into()],
+        flag: "leader".into(),
+        reason: format!("expected agent::model (e.g. claude::claude-opus-4-8), got {raw:?}"),
     })
 }
 
