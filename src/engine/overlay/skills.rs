@@ -116,10 +116,14 @@ impl OverlayEngine {
         names
     }
 
-    /// Default-session delivery: one read-only mount per requested skill under
-    /// the agent's native skills directory, or the whole global skills
-    /// directory for `skill(*)`. Named projects use
-    /// [`Self::resolved_skill_overlays`] instead.
+    /// Default-session delivery: one read-only mount per delivered skill,
+    /// directly under the agent's native skills directory
+    /// (`<native>/<skill>/SKILL.md`, the one depth every agent discovers).
+    /// `skill(*)` delivers each hand-authored global skill; `skill(LIB)`
+    /// delivers each skill of a pulled library under its own name, and
+    /// `skill(LIB/SKILL)` that one skill. Two different skills that would
+    /// land on the same name are refused, never silently shadowed. Named
+    /// projects use [`Self::resolved_skill_overlays`] instead.
     pub(crate) fn skill_overlays_for_with_env(
         &self,
         env: &crate::data::config::env::EnvSnapshot,
@@ -132,94 +136,62 @@ impl OverlayEngine {
         if !include_all && names.is_empty() {
             return Ok(vec![]);
         }
-        let Some(native) = definition.and_then(|def| def.skills_mount.as_deref()) else {
-            tracing::warn!(
-                agent = agent.as_str(),
-                "agent has no skills directory; skill overlays are skipped"
-            );
-            return Ok(vec![]);
-        };
         let dirs = crate::data::fs::skill_dirs::SkillDirs::from_env(env, None)
             .map_err(EngineError::Data)?;
+        let global = dirs.global_dir();
+        let mut skills = Vec::new();
+        if include_all {
+            // The managed `.library` (a dot entry) is never part of `*`.
+            skills.extend(skill_children(&global, &global, None)?);
+        }
+        for name in names {
+            skills.extend(named_skill_sources(&dirs, name)?);
+        }
+        if skills.is_empty() {
+            tracing::warn!(
+                path = %global.display(),
+                "no global skills; skill(*) mounts nothing"
+            );
+            return Ok(vec![]);
+        }
+        let Some(native) = definition.and_then(|def| def.skills_mount.as_deref()) else {
+            return Err(EngineError::Config(format!(
+                "skill_delivery_unsupported: agent '{}' has no native skills directory, so its \
+                 skill() overlays cannot be delivered; remove the skill() overlay, or set \
+                 skills_dir in a custom agent definition",
+                agent.as_str()
+            )));
+        };
         let container_home = container_home_override
             .clone()
             .unwrap_or_else(|| crate::engine::container::DEFAULT_CONTAINER_HOME.into());
-        let destination = PathBuf::from(format!(
-            "{}/{}",
-            container_home.trim_end_matches('/'),
-            native.trim_start_matches('/')
-        ));
-        let mount = |host_path: PathBuf, container_path: PathBuf| OverlaySpec {
-            host_path,
-            container_path,
-            permission: OverlayPermission::ReadOnly,
-        };
-        let global = dirs.global_dir();
-        if include_all {
-            if !global.is_dir() {
-                tracing::warn!(
-                    path = %global.display(),
-                    "no global skills directory; skill(*) mounts nothing"
-                );
-                return Ok(vec![]);
-            }
-            return Ok(vec![mount(global.into(), destination)]);
-        }
-        let mut mounts = Vec::new();
-        for name in names {
-            let (library, skill) = match name.split_once('/') {
-                Some((library, skill)) => (library, Some(skill)),
-                None => (name.as_str(), None),
-            };
-            validate_skill_reference_segment(library, name)?;
-            if let Some(skill) = skill {
-                validate_skill_reference_segment(skill, name)?;
-            }
-            let plain = global.join(library);
-            // A hand-authored skill wins over a library of the same name.
-            let source = if skill.is_none() && plain.exists() {
-                plain
-            } else {
-                let library_dir = dirs.library_dir(library);
-                let meta = read_library_meta(&library_dir).map_err(|error| {
-                    EngineError::Other(format!(
-                        "named skill '{name}' not found: no skill or readable pulled library \
-                         '{library}' under {} ({error})",
-                        global.display()
-                    ))
-                })?;
-                let root = library_dir.join(validate_library_subdir(&meta.subdir)?);
-                match skill {
-                    None => root,
-                    Some(skill) => {
-                        let path = root.join(skill);
-                        if !path.join("SKILL.md").is_file() {
-                            return Err(EngineError::Other(format!(
-                                "named skill '{name}' not found: pulled library '{library}' has \
-                                 no skill '{skill}' with a SKILL.md"
-                            )));
-                        }
-                        path
-                    }
+        let destination = Path::new(&container_home).join(native.trim_start_matches('/'));
+        // Flat name -> (reference that delivered it, canonical source).
+        let mut delivered: std::collections::BTreeMap<String, (String, PathBuf)> =
+            Default::default();
+        for skill in skills {
+            match delivered.get(&skill.name) {
+                Some((_, source)) if *source == skill.source => {}
+                Some((other, _)) => {
+                    return Err(EngineError::Config(format!(
+                        "skill name collision: '{}' is delivered by both skill({other}) and \
+                         skill({}); an agent sees one skill per name, so request only one of them",
+                        skill.name, skill.reference
+                    )));
                 }
-            };
-            if !source.is_dir() || !skill_path_confined(&global, &source) {
-                return Err(EngineError::Other(format!(
-                    "named skill '{name}' is not a directory inside {}",
-                    global.display()
-                )));
+                None => {
+                    delivered.insert(skill.name, (skill.reference, skill.source));
+                }
             }
-            // Mount exactly the path that was checked: the canonical one, so
-            // an entry swapped for a link after the check is not followed.
-            let checked = source
-                .canonicalize()
-                .map_err(|e| EngineError::io(&source, e))?;
-            mounts.push(mount(
-                checked,
-                PathBuf::from(format!("{}/{}", destination.display(), name)),
-            ));
         }
-        Ok(mounts)
+        Ok(delivered
+            .into_iter()
+            .map(|(name, (_, source))| OverlaySpec {
+                host_path: source,
+                container_path: destination.join(name),
+                permission: OverlayPermission::ReadOnly,
+            })
+            .collect())
     }
 
     /// Named-project delivery. Both stdio and ACP use this native-directory
@@ -309,6 +281,131 @@ impl OverlayEngine {
             .lock()
             .map_or(0, |carriers| carriers.len())
     }
+}
+
+/// One skill a Default session delivers: its name in the agent's native
+/// skills directory, the `skill()` reference that asked for it, and the
+/// canonical directory its confinement check approved (mounted exactly, so
+/// an entry swapped for a link after the check is not followed).
+struct DefaultSkill {
+    name: String,
+    reference: String,
+    source: PathBuf,
+}
+
+/// The skill directories `name` (a `skill()` reference) delivers.
+fn named_skill_sources(
+    dirs: &crate::data::fs::skill_dirs::SkillDirs,
+    name: &str,
+) -> Result<Vec<DefaultSkill>, EngineError> {
+    let (library, skill) = match name.split_once('/') {
+        Some((library, skill)) => (library, Some(skill)),
+        None => (name, None),
+    };
+    validate_skill_reference_segment(library, name)?;
+    if let Some(skill) = skill {
+        validate_skill_reference_segment(skill, name)?;
+    }
+    let global = dirs.global_dir();
+    let plain = global.join(library);
+    // A hand-authored skill wins over a library of the same name.
+    if skill.is_none() && std::fs::symlink_metadata(&plain).is_ok() {
+        return Ok(vec![checked_skill(&global, &plain, library, name)?
+            .ok_or_else(|| {
+                EngineError::Config(format!(
+                    "named skill '{name}' is not a skill: {} has no SKILL.md",
+                    plain.display()
+                ))
+            })?]);
+    }
+    let library_dir = dirs.library_dir(library);
+    let meta = read_library_meta(&library_dir).map_err(|error| {
+        EngineError::Other(format!(
+            "named skill '{name}' not found: no skill or readable pulled library \
+             '{library}' under {} ({error})",
+            global.display()
+        ))
+    })?;
+    let root = library_dir.join(validate_library_subdir(&meta.subdir)?);
+    let skills = match skill {
+        Some(skill) => checked_skill(&library_dir, &root.join(skill), skill, name)?
+            .into_iter()
+            .collect(),
+        None => skill_children(&root, &library_dir, Some(name))?,
+    };
+    if skills.is_empty() {
+        return Err(EngineError::Other(match skill {
+            Some(skill) => format!(
+                "named skill '{name}' not found: pulled library '{library}' has no skill \
+                 '{skill}' with a SKILL.md"
+            ),
+            None => format!(
+                "named skill '{name}' not found: pulled library '{library}' has no skill \
+                 directories with a SKILL.md under {}",
+                root.display()
+            ),
+        }));
+    }
+    Ok(skills)
+}
+
+/// Every skill directly inside `root` (`<root>/<skill>/SKILL.md`), each
+/// confined to `confine`. Dot entries and entries without a SKILL.md (a
+/// README, a license, the managed `.library`) are not skills.
+fn skill_children(
+    root: &Path,
+    confine: &Path,
+    reference: Option<&str>,
+) -> Result<Vec<DefaultSkill>, EngineError> {
+    let entries = match std::fs::read_dir(root) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
+        Err(e) => return Err(EngineError::io(root, e)),
+    };
+    let mut names = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|e| EngineError::io(root, e))?;
+        if let Some(name) = entry.file_name().to_str() {
+            if !name.starts_with('.') {
+                names.push(name.to_owned());
+            }
+        }
+    }
+    names.sort();
+    let mut skills = Vec::new();
+    for name in names {
+        let reference = reference.map_or_else(|| name.clone(), |r| format!("{r}/{name}"));
+        if let Some(skill) = checked_skill(confine, &root.join(&name), &name, &reference)? {
+            skills.push(skill);
+        }
+    }
+    Ok(skills)
+}
+
+/// `path` as a skill named `name`: `None` when it is not a directory holding
+/// a SKILL.md; refused when it resolves outside `confine`.
+fn checked_skill(
+    confine: &Path,
+    path: &Path,
+    name: &str,
+    reference: &str,
+) -> Result<Option<DefaultSkill>, EngineError> {
+    if !path.is_dir() || !path.join("SKILL.md").is_file() {
+        return Ok(None);
+    }
+    if !skill_path_confined(confine, path) {
+        return Err(EngineError::Config(format!(
+            "named skill '{reference}' resolves outside {}; links out of the skill library \
+             are not followed",
+            confine.display()
+        )));
+    }
+    let source = path.canonicalize().map_err(|e| EngineError::io(path, e))?;
+    Ok(Some(DefaultSkill {
+        name: name.to_owned(),
+        reference: reference.to_owned(),
+        source,
+    }))
 }
 
 fn skill_path_confined(root: &Path, path: &Path) -> bool {

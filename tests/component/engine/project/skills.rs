@@ -61,13 +61,52 @@ fn global_library_all_and_named_delivery_share_one_namespace_without_git_metadat
     )
     .unwrap();
     let all = dirs.resolve(true, &[]).unwrap();
-    assert_eq!(all.names(), ["library/guide"]);
+    // Library skills sit at the native depth under their own name, where
+    // every agent discovers them (`<native>/guide/SKILL.md`).
+    assert_eq!(all.names(), ["guide"]);
     assert_eq!(dirs.resolve(false, &["library/guide".into()]).unwrap(), all);
     assert_eq!(dirs.resolve(false, &["library".into()]).unwrap(), all);
     assert!(!all
         .files
         .keys()
         .any(|p| p.starts_with(".library") || p.starts_with(".git")));
+    // Two different skills with one name are refused, never shadowed.
+    let other = dirs.library_dir("other");
+    std::fs::create_dir_all(other.join("skills/guide")).unwrap();
+    std::fs::write(other.join("skills/guide/SKILL.md"), "other guide").unwrap();
+    write_library_meta(
+        &other,
+        &SkillLibraryMeta {
+            source: "fixture".into(),
+            owner: "fixture".into(),
+            repo: "other".into(),
+            subdir: "skills".into(),
+            sparse: false,
+        },
+    )
+    .unwrap();
+    let error = dirs
+        .resolve(false, &["library".into(), "other".into()])
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("collision") && error.contains("library/guide"),
+        "{error}"
+    );
+    std::fs::create_dir_all(dirs.global_dir().join("guide")).unwrap();
+    std::fs::write(dirs.global_dir().join("guide/SKILL.md"), "plain").unwrap();
+    let error = dirs
+        .resolve(false, &["guide".into(), "library/guide".into()])
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("collision"), "{error}");
+    // One library requested twice delivers its skill once.
+    std::fs::remove_dir_all(dirs.global_dir().join("guide")).unwrap();
+    assert_eq!(
+        dirs.resolve(false, &["library".into(), "library/guide".into()])
+            .unwrap(),
+        all
+    );
 }
 
 #[test]
@@ -388,13 +427,16 @@ fn default_sessions_mount_each_requested_global_skill_from_its_own_directory() {
             OverlayPermission::ReadOnly
         )]
     );
+    // `skill(*)` mounts each hand-authored skill, never the managed
+    // `.library` beneath the global directory.
+    std::fs::create_dir_all(dirs.library_root()).unwrap();
     assert_eq!(
         skills(true, &[]).unwrap(),
-        [(
-            dirs.global_dir().into(),
-            Path::new("/home/agent/.codex/skills").to_path_buf(),
+        ["guide", "other"].map(|name| (
+            dirs.global_dir().join(name).canonicalize().unwrap(),
+            Path::new("/home/agent/.codex/skills").join(name),
             OverlayPermission::ReadOnly
-        )]
+        ))
     );
     // Nothing requested leaves the agent's own skills alone.
     assert!(skills(false, &[]).unwrap().is_empty());

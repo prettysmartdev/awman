@@ -1,8 +1,9 @@
 //! One selected setup source, plus explicitly requested global skills.
 //!
 //! Selected names win over global plain skills, which win over whole libraries.
-//! Library children retain their `library/skill` namespace. No bound-repo search
-//! occurs here. Delivery consumes these bytes, never reopens the mutable source.
+//! Library skills are delivered under their own name at the agent's native
+//! depth; two different global skills with one name are refused. No bound-repo
+//! search occurs here. Delivery consumes these bytes, never reopens the mutable source.
 use super::SkillDirs;
 use crate::data::{
     error::DataError,
@@ -133,6 +134,11 @@ impl SkillDirs {
                     libraries.push(name.clone());
                 }
             }
+            // Library skills land at the native depth under their own name
+            // (`<skill>/SKILL.md`), where every agent discovers them. Flat
+            // name -> the `library/skill` reference that supplied it.
+            let mut from_libraries = BTreeMap::new();
+            let mut origins: BTreeMap<String, String> = BTreeMap::new();
             for lib in libraries {
                 if std::time::Instant::now() > deadline {
                     return Err(bad(&self.library_root(), "resolution deadline exceeded"));
@@ -140,17 +146,17 @@ impl SkillDirs {
                 if !normal(Path::new(&lib)) || lib.contains('/') {
                     return Err(bad(Path::new(&lib), "invalid library name"));
                 }
-                if !include_all
-                    && !names
-                        .iter()
-                        .any(|n| n == &lib || n.starts_with(&format!("{lib}/")))
-                {
-                    continue;
-                }
-                if has_name(&selected, &lib)
-                    || (has_name(&global, &lib)
-                        && !names.iter().any(|n| n.starts_with(&format!("{lib}/"))))
-                {
+                let prefix = format!("{lib}/");
+                let children: Vec<&str> = names
+                    .iter()
+                    .filter_map(|n| n.strip_prefix(&prefix))
+                    .collect();
+                // A selected or plain global skill of the same name wins over
+                // the whole library; an explicit `library/skill` still reaches it.
+                let shadowed =
+                    has_name(&selected, &lib) || (has_name(&global, &lib) && children.is_empty());
+                let whole = !shadowed && (include_all || names.contains(&lib));
+                if shadowed || (!whole && children.is_empty()) {
                     continue;
                 }
                 let root = self.library_dir(&lib);
@@ -166,25 +172,53 @@ impl SkillDirs {
                     read_tree(&root.beneath(&meta.subdir), false, &TreeTrust::HostOwned)?;
                 retain_skills(&mut files);
                 for (path, bytes) in files {
-                    global.insert(PathBuf::from(&lib).join(path), bytes);
+                    let Some(skill) = path
+                        .components()
+                        .next()
+                        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                    else {
+                        continue;
+                    };
+                    if !whole && !children.contains(&skill.as_str()) {
+                        continue;
+                    }
+                    let reference = format!("{lib}/{skill}");
+                    if has_name(&global, &skill) {
+                        return Err(collision(&skill, &skill, &reference));
+                    }
+                    match origins.get(&skill) {
+                        Some(other) if *other != reference => {
+                            return Err(collision(&skill, other, &reference));
+                        }
+                        Some(_) => {}
+                        None => {
+                            origins.insert(skill, reference);
+                        }
+                    }
+                    from_libraries.insert(path, bytes);
                 }
-                if global.len() > MAX_ENTRIES
-                    || global.values().map(Vec::len).sum::<usize>() > MAX_BYTES
+                if from_libraries.len() > MAX_ENTRIES
+                    || from_libraries.values().map(Vec::len).sum::<usize>() > MAX_BYTES
                 {
                     return Err(bad(&self.global_dir(), "resolved set exceeds size limit"));
                 }
             }
-        }
-        if !include_all {
-            for name in names {
-                if !has_name(&selected, name) && !has_name(&global, name) {
-                    return Err(bad(
-                        Path::new(name),
-                        "named skill not found in selected setup or global library",
-                    ));
+            if !include_all {
+                for name in names {
+                    let found = has_name(&selected, name)
+                        || has_name(&global, name)
+                        || origins.values().any(|reference| {
+                            reference == name || reference.starts_with(&format!("{name}/"))
+                        });
+                    if !found {
+                        return Err(bad(
+                            Path::new(name),
+                            "named skill not found in selected setup or global library",
+                        ));
+                    }
                 }
             }
-            global.retain(|p, _| names.iter().any(|n| p.starts_with(n)));
+            global.extend(from_libraries);
         }
         let global = merge_selected(selected, global);
         if global.len() > MAX_ENTRIES || global.values().map(Vec::len).sum::<usize>() > MAX_BYTES {
@@ -205,6 +239,15 @@ fn merge_selected(
     });
     global.extend(selected);
     global
+}
+fn collision(skill: &str, first: &str, second: &str) -> DataError {
+    bad(
+        Path::new(skill),
+        format!(
+            "skill name collision: '{skill}' is delivered by both skill({first}) and \
+             skill({second}); an agent sees one skill per name, so request only one of them"
+        ),
+    )
 }
 fn has_name(files: &BTreeMap<PathBuf, Vec<u8>>, name: &str) -> bool {
     files

@@ -35,6 +35,7 @@ mod worktree_naming;
 
 mod native_resume;
 mod settings_profiles;
+mod skill_overlays;
 
 mod credential_rotation;
 
