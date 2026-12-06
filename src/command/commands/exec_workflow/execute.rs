@@ -68,18 +68,22 @@ impl Command for ExecWorkflowCommand {
         let discovery = resolver
             .discover_for_workflow(self.flags.work_item.as_deref(), check_only, &mut *frontend)
             .await?;
-        if (check_only || !frontend.can_ask_prerequisites())
-            && matches!(
-                discovery,
-                crate::command::work_item::WorkItemDiscovery::Ambiguous { .. }
-            )
-        {
-            return Err(crate::command::work_item::refuse_ambiguous_work_item(
-                discovery,
-                &resolver.project_name(),
-                &mut *frontend,
-            ));
-        }
+        let discovery = match discovery {
+            crate::command::work_item::WorkItemDiscovery::Ambiguous {
+                reference,
+                candidates,
+                unavailable,
+            } if check_only || !frontend.can_ask_prerequisites() => {
+                return Err(crate::command::work_item::refuse_ambiguous_work_item(
+                    &reference,
+                    &resolver.project_name(),
+                    &candidates,
+                    unavailable,
+                    &mut *frontend,
+                ));
+            }
+            discovery => discovery,
+        };
 
         // Dynamic mode: a leader agent designs the workflow, then it executes.
         if self.flags.dynamic {

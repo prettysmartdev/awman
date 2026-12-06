@@ -194,24 +194,6 @@ fn selection_error(
 /// check-only or a frontend that cannot ask): it names every verified
 /// candidate's exact reference. Shown, then returned.
 pub fn refuse_ambiguous_work_item(
-    discovery: WorkItemDiscovery,
-    project: &str,
-    sink: &mut dyn crate::data::message::UserMessageSink,
-) -> crate::command::error::CommandError {
-    let WorkItemDiscovery::Ambiguous {
-        reference,
-        candidates,
-        unavailable,
-    } = discovery
-    else {
-        return crate::command::error::CommandError::Other(
-            "the work item reference is not ambiguous".into(),
-        );
-    };
-    refuse_ambiguous(&reference, project, &candidates, unavailable, sink)
-}
-
-fn refuse_ambiguous(
     reference: &str,
     project: &str,
     candidates: &[WorkItemCandidate],
@@ -245,7 +227,7 @@ pub fn review_discovered_work_item(
             unavailable,
         } => {
             if check_only || !frontend.can_ask_prerequisites() {
-                return Err(refuse_ambiguous(
+                return Err(refuse_ambiguous_work_item(
                     &reference,
                     project,
                     &candidates,
