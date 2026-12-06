@@ -1573,7 +1573,7 @@ In command mode, the "same container" prompt is skipped entirely and the explana
 
 ### Manual vs. automatic opening
 
-Ctrl+W works at any time when a workflow is active in the current tab — there are no other preconditions. It works mid-step, between steps, during a yolo countdown, or while another dialog is open (the existing dialog is dismissed first).
+Ctrl+W works at any time when a workflow is active in the current tab — there are no other preconditions. It works mid-step, between steps, during a yolo countdown, or while another dialog is open (the existing dialog is dismissed first). It also reopens the end-of-workflow board after you dismiss it to review the last agent's output, for static and `--dynamic` workflows alike, and whether the tab runs the workflow itself or on the awman daemon.
 
 ### When a step fails
 
