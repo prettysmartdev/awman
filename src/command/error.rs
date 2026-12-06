@@ -8,13 +8,15 @@ use std::path::PathBuf;
 
 use thiserror::Error;
 
+use crate::data::project::ProjectErrorCode;
+
 use crate::data::error::DataError;
 use crate::engine::error::EngineError;
 
 #[derive(Debug, Error)]
 #[error("{message}")]
 pub struct ProjectOpErrorData {
-    pub code: &'static str,
+    pub code: ProjectErrorCode,
     pub message: String,
 }
 
@@ -27,7 +29,7 @@ pub enum CommandError {
     #[error("project {name} unavailable ({code}): {reason}; ask the local owner to inspect it with `awman project show NAME`, resolve the reported problem, then retry")]
     ProjectUnavailable {
         name: String,
-        code: &'static str,
+        code: ProjectErrorCode,
         reason: String,
     },
     #[error("project {name} needs metadata approval; ask the local owner to run `awman project approve NAME` to review its bindings and setup source before approving")]
@@ -194,48 +196,65 @@ pub enum CommandError {
     /// filled by whoever detects the unknown command — the catalogue knows
     /// the command list, and a frontend must not (WI 0114 F-43). A frontend
     /// chooses how to render them; it does not compute them.
-    #[error("unknown command: {path:?}")]
+    #[error("{}", unknown_command_text(path, suggestions))]
     UnknownCommand {
         path: Vec<String>,
         suggestions: Vec<String>,
     },
 
-    #[error("command '{command}' is not available via the {frontend} frontend")]
+    #[error("command `{command}` is not available via the {frontend} frontend")]
     NotAvailableForFrontend { command: String, frontend: String },
 
-    #[error("unknown flag '{flag}' for command {command:?}")]
+    #[error(
+        "unknown flag '--{flag}' for command `{}`\n  try `awman {} --help`",
+        command.join(" "),
+        command.join(" ")
+    )]
     UnknownFlag { command: Vec<String>, flag: String },
 
-    #[error("missing required flag '{flag}' for command {command:?}")]
+    #[error("missing required flag --{flag} for command `{}`", command.join(" "))]
     MissingRequiredFlag { command: Vec<String>, flag: String },
 
-    #[error("missing required argument '{argument}' for command {command:?}")]
+    #[error(
+        "missing required argument {argument} for command `{}`",
+        command.join(" ")
+    )]
     MissingRequiredArgument {
         command: Vec<String>,
         argument: String,
     },
 
-    #[error("unexpected argument '{argument}' for command {command:?}")]
+    #[error(
+        "unexpected argument '{argument}' for command `{}`\n  try `awman {} --help`",
+        command.join(" "),
+        command.join(" ")
+    )]
     UnexpectedArgument {
         command: Vec<String>,
         argument: String,
     },
 
-    #[error("flags '{a}' and '{b}' are mutually exclusive on {command:?}")]
+    #[error(
+        "flags --{a} and --{b} cannot be used together on `{}`",
+        command.join(" ")
+    )]
     MutuallyExclusive {
         command: Vec<String>,
         a: String,
         b: String,
     },
 
-    #[error("invalid value for flag '{flag}' on {command:?}: {reason}")]
+    #[error("{}", invalid_flag_value_text(command, flag, reason))]
     InvalidFlagValue {
         command: Vec<String>,
         flag: String,
         reason: String,
     },
 
-    #[error("invalid value for argument '{argument}' on {command:?}: {reason}")]
+    #[error(
+        "invalid value for {argument} on `{}`: {reason}",
+        command.join(" ")
+    )]
     InvalidArgumentValue {
         command: Vec<String>,
         argument: String,
@@ -253,7 +272,9 @@ pub enum CommandError {
     /// A failed worktree merge-back that is still unresolved after the
     /// merge-fix agent ran. The merge state is left in `git_root`.
     #[error(
-        "merge of branch {branch} is still unresolved in {git_root} (worktree at {worktree_path})"
+        "merge of branch {branch} is still unresolved in {}; resolve it there (worktree kept at {})",
+        git_root.display(),
+        worktree_path.display()
     )]
     MergeConflict {
         branch: String,
@@ -261,7 +282,10 @@ pub enum CommandError {
         git_root: PathBuf,
     },
 
-    #[error("merge target '{target_branch}' has uncommitted changes; worktree for '{branch}' kept at {worktree_path}")]
+    #[error(
+        "merge target '{target_branch}' has uncommitted changes; commit or stash them, then merge '{branch}' from the worktree at {}",
+        worktree_path.display()
+    )]
     MergeTargetDirty {
         target_branch: String,
         branch: String,
@@ -272,10 +296,14 @@ pub enum CommandError {
     WorktreeExists { path: PathBuf, branch: String },
 
     // ── Remote command ────────────────────────────────────────────────────
-    #[error("remote target address is missing or invalid")]
+    #[error(
+        "remote target address is missing or invalid; define a target with `awman config set --global remote.targets.NAME.url URL`, then pass `--remote NAME` or run `awman config set --global remote.default NAME`"
+    )]
     MissingRemoteAddress,
 
-    #[error("remote API key is missing")]
+    #[error(
+        "remote API key is missing; run `awman config set --global remote.targets.NAME.apiKey KEY` for the target you use"
+    )]
     MissingApiKey,
 
     #[error("remote request timed out")]
@@ -284,7 +312,7 @@ pub enum CommandError {
     #[error("remote connection refused: {0}")]
     RemoteConnectionRefused(String),
 
-    #[error("remote returned status {status}: {body}")]
+    #[error("remote returned HTTP {status}: {body}")]
     RemoteHttpStatus { status: u16, body: String },
 
     #[error("malformed SSE event from remote: {0}")]
@@ -399,7 +427,7 @@ pub enum CommandError {
     CommandSecretsLost,
 
     // ── Remote ────────────────────────────────────────────────────────────
-    #[error("no remote session id; pass --session <id> or run `awman remote session start`")]
+    #[error("no remote session id; pass --session <id> or run `awman remote session start` first")]
     RemoteSessionMissing,
 
     #[error("failed to kill remote session '{session_id}': {reason}")]
@@ -438,7 +466,10 @@ pub enum CommandError {
     // ── Workflow prerequisites (WI 0149) ──────────────────────────────────
     /// A prerequisite is still unsatisfied after prompts and policy, and the
     /// `unresolved` policy is `fail`. Raised before any container starts.
-    #[error("workflow prerequisites unresolved: {}", report.failure_summary())]
+    #[error(
+        "workflow prerequisites unresolved\n{}\n\nGrant them with the --prerequisite-identity, --prerequisite-ssh or --prerequisite-token options of `awman exec workflow`, or rerun it with `--prerequisite-unresolved warn` to continue anyway.",
+        report.render_lines().join("\n")
+    )]
     WorkflowPrerequisitesUnresolved {
         report: Box<crate::data::workflow_prerequisites::WorkflowPrerequisiteReport>,
     },
@@ -501,7 +532,7 @@ pub enum CommandError {
     AgentOwnerGone { name: String, runtime: String },
 
     // ── Catch-all ─────────────────────────────────────────────────────────
-    #[error("not implemented: {0}")]
+    #[error("not yet implemented: {0}")]
     NotImplemented(&'static str),
 
     #[error("{0}")]
@@ -520,6 +551,34 @@ fn option_pending_message(command: &[String], option: Option<&str>) -> String {
     }
 }
 
+/// An unknown command, its nearest catalogue match when there is one, and
+/// where the full command list is.
+fn unknown_command_text(path: &[String], suggestions: &[String]) -> String {
+    let mut text = format!("unknown command: {}", path.join(" "));
+    if let Some(nearest) = suggestions.first() {
+        text.push_str(&format!("\n  did you mean `awman {nearest}`?"));
+    }
+    text
+}
+
+/// An invalid flag value. A replaced flag's reason is already the whole
+/// message (`--issue was replaced by --work-item; use …`).
+fn invalid_flag_value_text(command: &[String], flag: &str, reason: &str) -> String {
+    if crate::command::dispatch::catalogue::CommandCatalogue::get()
+        .replaced_flag(flag)
+        .is_some()
+    {
+        reason.to_string()
+    } else if command.is_empty() {
+        format!("invalid value for --{flag}: {reason}")
+    } else {
+        format!(
+            "invalid value for --{flag} on `{}`: {reason}",
+            command.join(" ")
+        )
+    }
+}
+
 impl CommandError {
     /// The refusal for a declared-but-unwired flag (`option`) or command.
     pub fn option_pending(command: &[&str], option: Option<&str>) -> Self {
@@ -529,10 +588,6 @@ impl CommandError {
         }
     }
 
-    /// Kept for callers of the slice that introduced command secrets.
-    pub fn command_secrets_lost() -> Self {
-        Self::CommandSecretsLost
-    }
     /// A copy of an error `parse_raw_args` can produce, so a parse result held
     /// behind a shared handle can report it from every accessor. `None` for
     /// any other variant, most of which wrap uncloneable engine or data errors.
@@ -688,7 +743,7 @@ impl From<DataError> for CommandError {
         match err {
             e @ DataError::IncompatibleRepoPolicy { .. } => {
                 CommandError::Project(ProjectOpErrorData {
-                    code: "incompatible_repo_policy",
+                    code: ProjectErrorCode::IncompatibleRepoPolicy,
                     message: e.to_string(),
                 })
             }
@@ -716,7 +771,25 @@ impl CommandError {
     /// Shared process and API completion classification.
     pub fn exit_code(&self) -> u8 {
         match self {
-            Self::ProjectNotFound { .. } | Self::ProjectUnavailable { .. } | Self::ProjectNeedsApproval { .. } | Self::ProjectRevisionConflict { .. } | Self::ProjectBindingUnauthorized { .. } | Self::ProjectBindingUnavailable { .. } | Self::ProjectSetupMissing { .. } | Self::ProjectSetupNotProjectOwned | Self::ProjectRuntimeUnsupported { .. } | Self::ProjectPromptUndeliverable { .. } | Self::ProjectAgentDirsUnsupported { .. } | Self::ProjectPlanMissing | Self::ProjectContextScope | Self::ProjectObserverForbidden | Self::ProjectRemoteMissing { .. } | Self::ProjectLeaseUnsupported | Self::ProjectInUse { .. } | Self::ProjectWorktreePlainDirectory { .. } | Self::Project(_) => 2,
+            CommandError::ProjectNotFound { .. }
+            | CommandError::ProjectUnavailable { .. }
+            | CommandError::ProjectNeedsApproval { .. }
+            | CommandError::ProjectRevisionConflict { .. }
+            | CommandError::ProjectBindingUnauthorized { .. }
+            | CommandError::ProjectBindingUnavailable { .. }
+            | CommandError::ProjectSetupMissing { .. }
+            | CommandError::ProjectSetupNotProjectOwned
+            | CommandError::ProjectRuntimeUnsupported { .. }
+            | CommandError::ProjectPromptUndeliverable { .. }
+            | CommandError::ProjectAgentDirsUnsupported { .. }
+            | CommandError::ProjectPlanMissing
+            | CommandError::ProjectContextScope
+            | CommandError::ProjectObserverForbidden
+            | CommandError::ProjectRemoteMissing { .. }
+            | CommandError::ProjectLeaseUnsupported
+            | CommandError::ProjectInUse { .. }
+            | CommandError::ProjectWorktreePlainDirectory { .. }
+            | CommandError::Project(_) => 2,
         CommandError::Aborted => 130,
         CommandError::Edit(_) => 1,
         CommandError::WorkItem(e) => e.exit_code(),
@@ -774,7 +847,8 @@ impl CommandError {
         // Engine failures carry their own class (3 only for a missing or
         // failing Docker/Apple Containers backend, 1 otherwise).
         CommandError::Engine(e) => e.exit_code(),
-        CommandError::Data(_) | CommandError::RuntimeWaitFailed(_) => 1,
+        CommandError::Data(e) => e.exit_code(),
+        CommandError::RuntimeWaitFailed(_) => 1,
         CommandError::WorktreeGitMountUnsupported { .. } => 2,
         CommandError::ProfileOutputIncomplete => 1,
         CommandError::NativeCapabilityUnavailable(_) => 1,
@@ -828,21 +902,20 @@ impl CommandError {
     /// defined is "not found" (404), and a definition that has not been
     /// approved is "forbidden" (403) — the API never approves one. Everything
     /// else follows the exit-code class: invalid usage is 400, a missing
-    /// resource 404, anything else 500.
+    /// resource 404, anything else 500. A project failure's status is its
+    /// code's ([`ProjectErrorCode::http_status`]).
+    ///
+    /// [`ProjectErrorCode::http_status`]: crate::data::project::ProjectErrorCode::http_status
     pub fn http_status(&self) -> u16 {
+        if let Some(code) = self.project_code() {
+            return code.http_status();
+        }
         match self {
-            Self::WorkflowRepairExhausted { error, .. } | Self::LeaderConfigured { error, .. } => {
-                error.http_status()
-            }
+            CommandError::WorkflowRepairExhausted { error, .. }
+            | CommandError::LeaderConfigured { error, .. } => error.http_status(),
             // The agent supports ACP, which workflow steps cannot use: a
             // conflict with the configured launch mode.
-            Self::WorkflowAcpUnsupported { .. } => 409,
-            Self::Project(e) => crate::command::project::ops::project_status(e.code),
-            Self::ProjectNotFound { .. } => 404,
-            Self::ProjectBindingUnauthorized { .. } | Self::ProjectObserverForbidden => 403,
-            Self::ProjectNeedsApproval { .. }
-            | Self::ProjectRevisionConflict { .. }
-            | Self::ProjectInUse { .. } => 409,
+            CommandError::WorkflowAcpUnsupported { .. } => 409,
             CommandError::SettingsProfileBusy(_)
             | CommandError::Data(DataError::ProfileLockBusy) => 409,
             CommandError::ProcessScopedSetting { .. } => 409,
@@ -922,25 +995,25 @@ impl CommandError {
     pub fn stage(&self) -> &'static str {
         use failure_stages::*;
         match self {
-            Self::ProjectNotFound { .. }
-            | Self::ProjectUnavailable { .. }
-            | Self::ProjectNeedsApproval { .. }
-            | Self::ProjectRevisionConflict { .. }
-            | Self::ProjectBindingUnauthorized { .. }
-            | Self::ProjectBindingUnavailable { .. }
-            | Self::ProjectSetupMissing { .. }
-            | Self::ProjectSetupNotProjectOwned
-            | Self::ProjectRuntimeUnsupported { .. }
-            | Self::ProjectPromptUndeliverable { .. }
-            | Self::ProjectAgentDirsUnsupported { .. }
-            | Self::ProjectPlanMissing
-            | Self::ProjectContextScope
-            | Self::ProjectObserverForbidden
-            | Self::ProjectRemoteMissing { .. }
-            | Self::ProjectLeaseUnsupported
-            | Self::ProjectInUse { .. }
-            | Self::ProjectWorktreePlainDirectory { .. }
-            | Self::Project(_) => PREFLIGHT,
+            CommandError::ProjectNotFound { .. }
+            | CommandError::ProjectUnavailable { .. }
+            | CommandError::ProjectNeedsApproval { .. }
+            | CommandError::ProjectRevisionConflict { .. }
+            | CommandError::ProjectBindingUnauthorized { .. }
+            | CommandError::ProjectBindingUnavailable { .. }
+            | CommandError::ProjectSetupMissing { .. }
+            | CommandError::ProjectSetupNotProjectOwned
+            | CommandError::ProjectRuntimeUnsupported { .. }
+            | CommandError::ProjectPromptUndeliverable { .. }
+            | CommandError::ProjectAgentDirsUnsupported { .. }
+            | CommandError::ProjectPlanMissing
+            | CommandError::ProjectContextScope
+            | CommandError::ProjectObserverForbidden
+            | CommandError::ProjectRemoteMissing { .. }
+            | CommandError::ProjectLeaseUnsupported
+            | CommandError::ProjectInUse { .. }
+            | CommandError::ProjectWorktreePlainDirectory { .. }
+            | CommandError::Project(_) => PREFLIGHT,
             CommandError::WorkflowPrerequisitesUnresolved { .. } => WORKFLOW_PREREQUISITES,
 
             CommandError::GitAuthFailed { .. } | CommandError::CredentialsLost => {
@@ -972,7 +1045,17 @@ impl CommandError {
 
             CommandError::Engine(e)
                 if e.is_native_capability_unavailable()
-                    || matches!(e, EngineError::AgentModeConflict { .. }) =>
+                    || matches!(
+                        e,
+                        EngineError::AgentModeConflict { .. }
+                            | EngineError::AgentModeUnsupported { .. }
+                    ) =>
+            {
+                PREFLIGHT
+            }
+            // A workflow the user must fix is refused before anything runs.
+            CommandError::Data(e) | CommandError::Engine(EngineError::Data(e))
+                if e.refusal_code().is_some() =>
             {
                 PREFLIGHT
             }
@@ -1051,6 +1134,33 @@ impl CommandError {
         }
     }
 
+    /// The code of a project failure, `None` for every other failure.
+    pub fn project_code(&self) -> Option<ProjectErrorCode> {
+        use ProjectErrorCode as P;
+        Some(match self {
+            CommandError::ProjectNotFound { .. } => P::ProjectNotFound,
+            CommandError::ProjectUnavailable { code, .. } => *code,
+            CommandError::ProjectNeedsApproval { .. } => P::ProjectNeedsApproval,
+            CommandError::ProjectRevisionConflict { .. } => P::ProjectRevisionConflict,
+            CommandError::ProjectBindingUnauthorized { .. } => P::ProjectBindingUnauthorized,
+            CommandError::ProjectBindingUnavailable { .. } => P::ProjectBindingUnavailable,
+            CommandError::ProjectSetupMissing { .. } => P::ProjectSetupMissing,
+            CommandError::ProjectSetupNotProjectOwned => P::ProjectSetupNotProjectOwned,
+            CommandError::ProjectRuntimeUnsupported { .. } => P::ProjectRuntimeUnsupported,
+            CommandError::ProjectPromptUndeliverable { .. } => P::ProjectPromptUndeliverable,
+            CommandError::ProjectAgentDirsUnsupported { .. } => P::ProjectAgentDirsUnsupported,
+            CommandError::ProjectPlanMissing => P::ProjectPlanMissing,
+            CommandError::ProjectContextScope => P::ProjectContextScope,
+            CommandError::ProjectObserverForbidden => P::ProjectObserverForbidden,
+            CommandError::ProjectRemoteMissing { .. } => P::ProjectRemoteMissing,
+            CommandError::ProjectLeaseUnsupported => P::ProjectLeaseUnsupported,
+            CommandError::ProjectInUse { .. } => P::ProjectInUse,
+            CommandError::ProjectWorktreePlainDirectory { .. } => P::ProjectWorktreePlainDirectory,
+            CommandError::Project(e) => e.code,
+            _ => return None,
+        })
+    }
+
     /// A stable snake_case code for this failure, reported by the API as
     /// `result.failure.code` (WI 0137 §1) so clients stop matching message
     /// text.
@@ -1071,25 +1181,27 @@ impl CommandError {
     pub fn code(&self) -> &'static str {
         use crate::data::fs::api_db::failure_codes as outcome_codes;
         match self {
-            Self::ProjectNotFound { .. } => "project_not_found",
-            Self::ProjectNeedsApproval { .. } => "project_needs_approval",
-            Self::ProjectRevisionConflict { .. } => "project_revision_conflict",
-            Self::ProjectBindingUnauthorized { .. } => "project_binding_unauthorized",
-            Self::ProjectBindingUnavailable { .. } => "project_binding_unavailable",
-            Self::ProjectSetupMissing { .. } => "project_setup_missing",
-            Self::ProjectSetupNotProjectOwned => "project_setup_not_project_owned",
-            Self::ProjectRuntimeUnsupported { .. } => "project_runtime_unsupported",
-            Self::ProjectPromptUndeliverable { .. } => "project_prompt_undeliverable",
-            Self::ProjectAgentDirsUnsupported { .. } => "project_agent_dirs_unsupported",
-            Self::ProjectPlanMissing => "project_plan_missing",
-            Self::ProjectContextScope => "project_context_scope",
-            Self::ProjectObserverForbidden => "project_observer_forbidden",
-            Self::ProjectRemoteMissing { .. } => "project_remote_missing",
-            Self::ProjectLeaseUnsupported => "project_lease_unsupported",
-            Self::ProjectInUse { .. } => "project_in_use",
-            Self::ProjectWorktreePlainDirectory { .. } => "project_worktree_plain_directory",
-            Self::ProjectUnavailable { code, .. } => code,
-            Self::Project(e) => e.code,
+            CommandError::ProjectNotFound { .. }
+            | CommandError::ProjectUnavailable { .. }
+            | CommandError::ProjectNeedsApproval { .. }
+            | CommandError::ProjectRevisionConflict { .. }
+            | CommandError::ProjectBindingUnauthorized { .. }
+            | CommandError::ProjectBindingUnavailable { .. }
+            | CommandError::ProjectSetupMissing { .. }
+            | CommandError::ProjectSetupNotProjectOwned
+            | CommandError::ProjectRuntimeUnsupported { .. }
+            | CommandError::ProjectPromptUndeliverable { .. }
+            | CommandError::ProjectAgentDirsUnsupported { .. }
+            | CommandError::ProjectPlanMissing
+            | CommandError::ProjectContextScope
+            | CommandError::ProjectObserverForbidden
+            | CommandError::ProjectRemoteMissing { .. }
+            | CommandError::ProjectLeaseUnsupported
+            | CommandError::ProjectInUse { .. }
+            | CommandError::ProjectWorktreePlainDirectory { .. }
+            | CommandError::Project(_) => self
+                .project_code()
+                .map_or(outcome_codes::INTERNAL, ProjectErrorCode::as_str),
             CommandError::SettingsProfileBusy(_)
             | CommandError::Data(DataError::ProfileLockBusy) => {
                 crate::data::agent_failure::SETTINGS_PROFILE_BUSY
@@ -1124,9 +1236,13 @@ impl CommandError {
             CommandError::Engine(e) if e.is_native_capability_unavailable() => {
                 crate::data::agent_failure::NATIVE_CAPABILITY_UNAVAILABLE
             }
-            CommandError::Engine(_) | CommandError::Data(_) | CommandError::Other(_) => {
-                outcome_codes::INTERNAL
+            CommandError::Engine(EngineError::AgentModeUnsupported { .. }) => {
+                crate::data::agent_failure::AGENT_MODE_UNSUPPORTED
             }
+            CommandError::Data(e) | CommandError::Engine(EngineError::Data(e)) => {
+                e.refusal_code().unwrap_or(outcome_codes::INTERNAL)
+            }
+            CommandError::Engine(_) | CommandError::Other(_) => outcome_codes::INTERNAL,
 
             CommandError::ProcessScopedSetting { .. } => "process_scoped_setting",
             CommandError::RuntimeWaitFailed(_) => crate::data::agent_failure::RUNTIME_WAIT_FAILED,

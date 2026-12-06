@@ -14,6 +14,7 @@
 //! here supersede the draft there; see the "instance-backend-refactor"
 //! clarification in that file).
 
+use crate::data::project::ProjectErrorCode;
 use tokio_util::sync::CancellationToken;
 
 use crate::command::commands::squad::gateway::TaskGateway;
@@ -211,7 +212,7 @@ pub trait InstanceBackend: Send + Sync {
         _request: crate::data::frontend_protocol::ProjectRequest,
     ) -> crate::data::frontend_protocol::ProjectResult {
         crate::data::frontend_protocol::ProjectResult::error(
-            "project_unavailable",
+            ProjectErrorCode::ProjectUnavailable,
             "this engine does not support projects",
         )
     }

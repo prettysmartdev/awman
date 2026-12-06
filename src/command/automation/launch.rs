@@ -1049,15 +1049,9 @@ impl HeadlessRun {
             sink(&finished.automation, finished.final_message.as_deref());
         }
         if let Some(record) = &self.foreground {
-            let code = match exit_code {
-                Some(c) if finished.failure.is_some() && c != 0 => c,
-                Some(_) if finished.failure.is_some() => 1,
-                Some(c) => c,
-                None => 1,
-            };
-            if let Err(error) =
-                record.finish(&finished, if finished.cancelled { 130 } else { code })
-            {
+            let code =
+                foreground_exit_code(exit_code, finished.cancelled, finished.failure.is_some());
+            if let Err(error) = record.finish(&finished, code) {
                 finished.storage_failed(&error.to_string());
             }
             // The command result is stored: the execution is no longer live.
@@ -1067,6 +1061,18 @@ impl HeadlessRun {
             super::controller::global().hold_lease(&self.host.command_id, self.lease.take());
         }
         finished
+    }
+}
+
+/// The exit code a foreground automation run stores: the session's one exit
+/// rule ([`session_exit_code_of`]: a provider's nonzero exit first, then a
+/// cancellation), except that a failed automation never reports success.
+///
+/// [`session_exit_code_of`]: crate::engine::agent_runtime::session::session_exit_code_of
+fn foreground_exit_code(exit_code: Option<i32>, cancelled: bool, failed: bool) -> i32 {
+    match crate::engine::agent_runtime::session::session_exit_code_of(exit_code, cancelled) {
+        0 if failed => 1,
+        code => code,
     }
 }
 
@@ -1178,4 +1184,36 @@ fn bind_profile_completion(
     });
     cleanup_store.begin_profile_cleanup(&cleanup_id)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod foreground_exit_code_tests {
+    use super::foreground_exit_code;
+    use crate::data::command_status::CANCELLED_EXIT_CODE;
+
+    /// One exit rule: a provider's nonzero exit is reported even for a
+    /// cancelled run; a clean or unknown exit of a cancelled run is the
+    /// cancellation code; a failed automation is never 0.
+    #[test]
+    fn a_foreground_run_stores_the_session_exit_rule() {
+        for (exit, cancelled, failed, expected) in [
+            (Some(0), false, false, 0),
+            (Some(3), false, false, 3),
+            (Some(0), false, true, 1),
+            (Some(4), false, true, 4),
+            (None, false, false, 1),
+            (None, false, true, 1),
+            (Some(0), true, false, CANCELLED_EXIT_CODE),
+            (Some(0), true, true, CANCELLED_EXIT_CODE),
+            (None, true, true, CANCELLED_EXIT_CODE),
+            (Some(2), true, false, 2),
+            (Some(2), true, true, 2),
+        ] {
+            assert_eq!(
+                foreground_exit_code(exit, cancelled, failed),
+                expected,
+                "exit {exit:?}, cancelled {cancelled}, failed {failed}"
+            );
+        }
+    }
 }

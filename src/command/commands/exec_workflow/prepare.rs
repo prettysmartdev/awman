@@ -10,6 +10,7 @@ use super::merge_fix_prompt::{render_merge_fix_prompt, MergeFixPromptVars, MERGE
 use super::*;
 use crate::command::commands::worktree_lifecycle::{FinalizeOutcome, MergeFailure};
 use crate::data::config::effective::EffectiveConfig;
+use crate::data::project::ProjectErrorCode;
 use crate::data::session::AgentName;
 use crate::engine::workflow::{PhaseStepRef, RemediationAgentSpec};
 
@@ -2096,7 +2097,7 @@ pub(crate) async fn finish_cancelled_cleanup(
             let plan = crate::data::project::ResolvedProjectWorkspace::from_persisted(persisted)
                 .map_err(|e| CommandError::ProjectUnavailable {
                     name: "workflow cleanup".into(),
-                    code: "project_workspace_invalid",
+                    code: ProjectErrorCode::ProjectWorkspaceInvalid,
                     reason: e.to_string(),
                 })?;
             if original_session.project() != Some(plan.pin()) {

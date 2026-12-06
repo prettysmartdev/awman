@@ -12,7 +12,9 @@ pub(super) fn handle(app: &mut App, action: Action) {
             let engine_tx = app.active_tab().engine_tx.clone();
             if let Some(tx) = engine_tx {
                 if matches!(app.active_dialog, Some(Dialog::WorkflowStepConfirm(_))) {
-                    app.send_dialog_response(DialogResponse::Char('W'));
+                    app.send_dialog_response(DialogResponse::Workflow(
+                        crate::data::dialog::WorkflowChoice::OpenControlBoard,
+                    ));
                     app.active_dialog = None;
                     app.command_dialog_active = false;
                 } else if app.command_dialog_active {

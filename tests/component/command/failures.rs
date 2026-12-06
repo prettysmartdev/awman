@@ -64,37 +64,41 @@ fn failures_keep_their_exit_http_and_machine_code_classification() {
 }
 
 /// Guards: #144 all execution presenters must retain the agent's exit code.
+/// A launch always has one (a failed wait is an error, not an absent exit);
+/// a workflow may not.
 #[test]
 fn execution_outcomes_preserve_nonzero_and_absent_agent_exit_codes() {
-    for exit in [None, Some(0), Some(1), Some(17), Some(130), Some(255)] {
+    for exit in [0, 1, 17, 130, 255] {
         for outcome in [
             CommandOutcome::Chat(ChatOutcome {
                 automation: None,
                 automation_final_message: None,
-                agent: None,
+                agent: "claude".into(),
                 exit_code: exit,
             }),
             CommandOutcome::ExecPrompt(ExecPromptOutcome {
                 automation: None,
                 automation_final_message: None,
-                agent: None,
+                agent: "claude".into(),
                 exit_code: exit,
-            }),
-            CommandOutcome::ExecWorkflow(ExecWorkflowOutcome {
-                prerequisites: None,
-                workflow: "flow".into(),
-                exit_code: exit,
-                worktree_used: false,
             }),
         ] {
-            let expected = match &outcome {
-                CommandOutcome::Chat(_) | CommandOutcome::ExecPrompt(_) => exit.unwrap_or(1),
-                _ => exit.unwrap_or(0),
-            };
-            assert_eq!(outcome.exit_code(), expected);
+            assert_eq!(outcome.exit_code(), exit);
             let wire = serde_json::to_value(outcome).unwrap();
             assert_eq!(wire["payload"]["exit_code"], serde_json::json!(exit));
             assert!(wire["kind"].is_string());
         }
+    }
+    for exit in [None, Some(0), Some(1), Some(17), Some(130), Some(255)] {
+        let outcome = CommandOutcome::ExecWorkflow(ExecWorkflowOutcome {
+            prerequisites: None,
+            workflow: "flow".into(),
+            exit_code: exit,
+            worktree_used: false,
+        });
+        assert_eq!(outcome.exit_code(), exit.unwrap_or(0));
+        let wire = serde_json::to_value(outcome).unwrap();
+        assert_eq!(wire["payload"]["exit_code"], serde_json::json!(exit));
+        assert!(wire["kind"].is_string());
     }
 }

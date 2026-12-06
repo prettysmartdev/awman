@@ -695,45 +695,38 @@ pub(super) fn squad_edit_by_name(app: &mut App, name: &str) {
 /// Returns `true` if the key was consumed; `false` to let it fall through to
 /// the generic dialog handler (for char keys like 'a', Esc, etc.).
 ///
-/// Each arrow is gated on the engine's matching `can_*` flag: the board already
-/// renders an unavailable action greyed out with its reason, and sending the
-/// action anyway just makes the engine re-present the same board — a keystroke
-/// that looks broken. An unavailable arrow is swallowed instead, leaving the
-/// board up (WI-0115 §1).
+/// Each key is gated on the board offering its choice
+/// ([`WorkflowControlBoardState::choices`]): the board already renders an
+/// unavailable action greyed out with its reason, and sending the action
+/// anyway just makes the engine re-present the same board — a keystroke that
+/// looks broken. An unavailable arrow is swallowed instead, leaving the board
+/// up (WI-0115 §1).
 fn handle_workflow_control_board_key(app: &mut App, key: crossterm::event::KeyEvent) -> bool {
+    use crate::data::dialog::WorkflowChoice as C;
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
 
     let Some(Dialog::WorkflowControlBoard(state)) = &app.active_dialog else {
         return false;
     };
-    let (can_finish, can_launch_next, can_restart, can_go_back, can_continue, can_retry) = (
-        state.can_finish,
-        state.can_launch_next,
-        state.can_restart,
-        state.can_go_back,
-        state.can_continue_current,
-        state.retry_failed_step.is_some(),
-    );
+    let offered = state.choices();
+    let offers = |choice: C| offered.iter().any(|(c, _)| *c == choice);
 
-    let response = match key.code {
-        KeyCode::Right if can_launch_next => DialogResponse::Char('>'),
-        KeyCode::Down if can_continue => DialogResponse::Char('v'),
-        KeyCode::Up if can_restart => DialogResponse::Char('^'),
-        KeyCode::Left if can_go_back => DialogResponse::Char('<'),
+    let choice = match key.code {
+        KeyCode::Right if offers(C::LaunchNext) => C::LaunchNext,
+        KeyCode::Down if offers(C::ContinueCurrent) => C::ContinueCurrent,
+        KeyCode::Up if offers(C::RestartCurrent) => C::RestartCurrent,
+        KeyCode::Left if offers(C::CancelToPrevious) => C::CancelToPrevious,
         // An arrow for an action this board does not offer: consume it so it
         // cannot fall through to the generic handler, and leave the board up.
         KeyCode::Right | KeyCode::Down | KeyCode::Up | KeyCode::Left => return true,
         // Many terminals cannot distinguish Ctrl+Enter from bare Enter
         // without the kitty keyboard protocol, so accept plain Enter too.
-        KeyCode::Enter if can_finish => DialogResponse::Char('f'),
+        KeyCode::Enter if offers(C::FinishWorkflow) => C::FinishWorkflow,
         KeyCode::Enter if ctrl => return false,
-        KeyCode::Char('c') if ctrl => DialogResponse::Char('a'),
-        // Retry a failed parallel peer. Only claimed when the board offers it:
-        // otherwise `r` keeps falling through to the generic handler.
-        KeyCode::Char('r') if can_retry && !ctrl => DialogResponse::Char('r'),
+        KeyCode::Char('c') if ctrl => C::Abort,
         _ => return false,
     };
-    app.send_dialog_response(response);
+    app.send_dialog_response(DialogResponse::Workflow(choice));
     app.active_dialog = None;
     app.command_dialog_active = false;
     true
@@ -747,8 +740,6 @@ fn report_new_tab_failure(app: &mut App, message: String) {
     app.active_dialog = Some(Dialog::Notice {
         title: "could not open new tab".to_string(),
         body: message,
-        copy_key: None,
-        copy_zshrc_snippet: None,
     });
     app.command_dialog_active = false;
 }

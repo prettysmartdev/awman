@@ -3586,11 +3586,11 @@
       "title": "Open the Workflow Control Board",
       "tui": {
         "key": "Ctrl+W",
-        "interaction": "between steps or mid-step; from the step-confirm dialog it answers Char('W') first"
+        "interaction": "between steps or mid-step; from the step-confirm dialog it answers Workflow(open_control_board) first"
       },
       "daemon": {
         "kind": "frontend_frame",
-        "detail": "WorkflowRequest{tab_id, request: open_control_board{step_name}} (focused slot's step); DialogResponse::Char('W') when WorkflowStepConfirm is open"
+        "detail": "WorkflowRequest{tab_id, request: open_control_board{step_name}} (focused slot's step); DialogResponse::Workflow(open_control_board) when WorkflowStepConfirm is open"
       },
       "browser": {
         "availability": "available",
@@ -3624,7 +3624,7 @@
       },
       "daemon": {
         "kind": "frontend_frame",
-        "detail": "DialogResponse::Char('>')"
+        "detail": "DialogResponse::Workflow(launch_next)"
       },
       "browser": {
         "availability": "available",
@@ -3656,7 +3656,7 @@
       },
       "daemon": {
         "kind": "frontend_frame",
-        "detail": "DialogResponse::Char('v')"
+        "detail": "DialogResponse::Workflow(continue_current)"
       },
       "browser": {
         "availability": "available",
@@ -3688,7 +3688,7 @@
       },
       "daemon": {
         "kind": "frontend_frame",
-        "detail": "DialogResponse::Char('^')"
+        "detail": "DialogResponse::Workflow(restart_current)"
       },
       "browser": {
         "availability": "available",
@@ -3720,7 +3720,7 @@
       },
       "daemon": {
         "kind": "frontend_frame",
-        "detail": "DialogResponse::Char('<')"
+        "detail": "DialogResponse::Workflow(cancel_to_previous)"
       },
       "browser": {
         "availability": "available",
@@ -3752,7 +3752,7 @@
       },
       "daemon": {
         "kind": "frontend_frame",
-        "detail": "DialogResponse::Char('f')"
+        "detail": "DialogResponse::Workflow(finish_workflow)"
       },
       "browser": {
         "availability": "available",
@@ -3784,7 +3784,7 @@
       },
       "daemon": {
         "kind": "frontend_frame",
-        "detail": "DialogResponse::Char('r')"
+        "detail": "DialogResponse::Workflow(retry_failed_step)"
       },
       "browser": {
         "availability": "available",
@@ -3816,7 +3816,7 @@
       },
       "daemon": {
         "kind": "frontend_frame",
-        "detail": "DialogResponse::Char('p')"
+        "detail": "DialogResponse::Workflow(pause)"
       },
       "browser": {
         "availability": "available",
@@ -3848,7 +3848,7 @@
       },
       "daemon": {
         "kind": "frontend_frame",
-        "detail": "DialogResponse::Char('a')"
+        "detail": "DialogResponse::Workflow(abort)"
       },
       "browser": {
         "availability": "available",
@@ -3976,7 +3976,7 @@
       },
       "daemon": {
         "kind": "frontend_frame",
-        "detail": "DialogResponse::Char('>') to WorkflowStepConfirm"
+        "detail": "DialogResponse::Workflow(launch_next) to WorkflowStepConfirm"
       },
       "browser": {
         "availability": "available",
@@ -4036,11 +4036,11 @@
       "title": "Lightweight step-confirm: open the board",
       "tui": {
         "key": "Ctrl+W",
-        "interaction": "answers Char('W') then opens the board"
+        "interaction": "answers Workflow(open_control_board) then opens the board"
       },
       "daemon": {
         "kind": "frontend_frame",
-        "detail": "DialogResponse::Char('W') then WorkflowRequest open_control_board"
+        "detail": "DialogResponse::Workflow(open_control_board) then WorkflowRequest open_control_board"
       },
       "browser": {
         "availability": "available",
@@ -5221,38 +5221,6 @@
       "parity": "wire_frame"
     },
     {
-      "id": "dialog.yes_no_cancel",
-      "screen": "dialogs",
-      "title": "DialogRequest::yes_no_cancel",
-      "tui": {
-        "key": "y / n / Esc (Esc is the cancel; the TUI has no c key)",
-        "interaction": "rendered from the request; wording from the engine"
-      },
-      "daemon": {
-        "kind": "frontend_frame",
-        "detail": "DialogRequest{kind: yes_no_cancel} ⇒ Yes | No | Cancel | Dismissed"
-      },
-      "browser": {
-        "availability": "available",
-        "control": "Yes / No / Cancel buttons",
-        "shortcut": "y / n / c / Esc",
-        "alt_shortcut": null,
-        "reason": null
-      },
-      "goal": "Answer yes, no or cancel",
-      "web_entry": {
-        "surface": "dialog",
-        "location": "Dialog sheet",
-        "also": [],
-        "state": "present",
-        "gap": null
-      },
-      "capability": "frontend_protocol",
-      "feature": "engine",
-      "status": "required",
-      "parity": "wire_frame"
-    },
-    {
       "id": "dialog.text_input",
       "screen": "dialogs",
       "title": "DialogRequest::text_input",
@@ -5486,7 +5454,7 @@
       },
       "daemon": {
         "kind": "frontend_frame",
-        "detail": "DialogRequest{kind: workflow_control_board} ⇒ Char('>' | 'v' | '^' | '<' | 'f' | 'r' | 'p' | 'a') | Dismissed (see wfc.*)"
+        "detail": "DialogRequest{kind: workflow_control_board} ⇒ Workflow(launch_next | continue_current | restart_current | cancel_to_previous | finish_workflow | retry_failed_step | pause | abort) | Dismissed (see wfc.*)"
       },
       "browser": {
         "availability": "available",
@@ -5509,38 +5477,6 @@
       "parity": "wire_frame"
     },
     {
-      "id": "dialog.workflow_yolo_countdown",
-      "screen": "dialogs",
-      "title": "DialogRequest::workflow_yolo_countdown",
-      "tui": {
-        "key": "Esc / Ctrl+W / Ctrl+A / Ctrl+D / Ctrl+S",
-        "interaction": "rendered from the request; wording from the engine"
-      },
-      "daemon": {
-        "kind": "frontend_frame",
-        "detail": "DialogRequest{kind: workflow_yolo_countdown} ⇒ CancelCountdown | WorkflowRequest open_control_board | tab switch"
-      },
-      "browser": {
-        "availability": "available",
-        "control": "Nonmodal stage countdown banner preserves engine cancel/board buttons and timer text",
-        "shortcut": "Esc / Ctrl+W",
-        "alt_shortcut": "Alt+W",
-        "reason": null
-      },
-      "goal": "See and stop an automatic advance",
-      "web_entry": {
-        "surface": "dialog",
-        "location": "Countdown banner",
-        "also": [],
-        "state": "present",
-        "gap": null
-      },
-      "capability": "frontend_protocol",
-      "feature": "engine",
-      "status": "required",
-      "parity": "wire_frame"
-    },
-    {
       "id": "dialog.workflow_step_confirm",
       "screen": "dialogs",
       "title": "DialogRequest::workflow_step_confirm",
@@ -5550,7 +5486,7 @@
       },
       "daemon": {
         "kind": "frontend_frame",
-        "detail": "DialogRequest{kind: workflow_step_confirm} ⇒ Char('>') | Dismissed | Char('W')"
+        "detail": "DialogRequest{kind: workflow_step_confirm} ⇒ Workflow(launch_next | open_control_board) | Dismissed"
       },
       "browser": {
         "availability": "available",
@@ -5710,7 +5646,7 @@
       },
       "daemon": {
         "kind": "frontend_frame",
-        "detail": "DialogRequest{kind: workflow_cancel_confirm} ⇒ Char('a') | Dismissed"
+        "detail": "DialogRequest{kind: workflow_cancel_confirm} ⇒ Workflow(abort) | Dismissed"
       },
       "browser": {
         "availability": "available",
@@ -5755,38 +5691,6 @@
       "web_entry": {
         "surface": "dialog",
         "location": "Dialog sheet: configuration",
-        "also": [],
-        "state": "present",
-        "gap": null
-      },
-      "capability": "frontend_protocol",
-      "feature": "engine",
-      "status": "required",
-      "parity": "wire_frame"
-    },
-    {
-      "id": "dialog.loading",
-      "screen": "dialogs",
-      "title": "DialogRequest::loading",
-      "tui": {
-        "key": "Esc (closes the modal locally; no answer is sent)",
-        "interaction": "rendered from the request; wording from the engine"
-      },
-      "daemon": {
-        "kind": "frontend_frame",
-        "detail": "DialogRequest{kind: loading} ⇒ no answer (awaits_answer=false)"
-      },
-      "browser": {
-        "availability": "available",
-        "control": "spinner panel",
-        "shortcut": null,
-        "alt_shortcut": null,
-        "reason": null
-      },
-      "goal": "Know the engine is preparing something",
-      "web_entry": {
-        "surface": "display",
-        "location": "Dialog sheet",
         "also": [],
         "state": "present",
         "gap": null
@@ -5848,38 +5752,6 @@
         "reason": null
       },
       "goal": "Read a document and accept or reject it",
-      "web_entry": {
-        "surface": "dialog",
-        "location": "Dialog sheet",
-        "also": [],
-        "state": "present",
-        "gap": null
-      },
-      "capability": "frontend_protocol",
-      "feature": "engine",
-      "status": "required",
-      "parity": "wire_frame"
-    },
-    {
-      "id": "dialog.key_setup_notice",
-      "screen": "dialogs",
-      "title": "DialogRequest::key_setup_notice",
-      "tui": {
-        "key": "Enter / Esc, c / z copy",
-        "interaction": "rendered from the request; wording from the engine"
-      },
-      "daemon": {
-        "kind": "frontend_frame",
-        "detail": "DialogRequest{kind: key_setup_notice} ⇒ no answer; copy on gesture"
-      },
-      "browser": {
-        "availability": "available",
-        "control": "notice with Copy key / Copy snippet buttons",
-        "shortcut": "Enter / Esc / c / z",
-        "alt_shortcut": null,
-        "reason": null
-      },
-      "goal": "Copy the key or shell snippet the engine prepared",
       "web_entry": {
         "surface": "dialog",
         "location": "Dialog sheet",

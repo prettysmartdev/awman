@@ -8,6 +8,7 @@ use crate::command::{
     error::{CommandError, ProjectOpErrorData},
     session_create::SessionCreatePolicy,
 };
+use crate::data::project::ProjectErrorCode;
 use crate::data::{
     config::{EffectiveConfig, LaunchMode},
     fs::api_db::CommandRecord,
@@ -41,14 +42,14 @@ pub fn require_direct_job_admission(ctx: &BuildContext) -> Result<(), CommandErr
 pub fn refusal(reason: AdmissionRefusal) -> CommandError {
     CommandError::Project(ProjectOpErrorData {
         code: reason.code(),
-        message: reason.code().into(),
+        message: reason.code().as_str().into(),
     })
 }
 pub fn storage(error: AdmissionStoreError) -> CommandError {
     match error {
         AdmissionStoreError::Refused(reason) => refusal(reason),
         AdmissionStoreError::Storage(_) => CommandError::Project(ProjectOpErrorData {
-            code: "project_admission_storage",
+            code: ProjectErrorCode::ProjectAdmissionStorage,
             message: "private admission state unavailable".into(),
         }),
     }
@@ -71,7 +72,7 @@ impl ProjectAdmissions {
     fn owner(&self) -> Result<(), CommandError> {
         if !self.caller.local_owner || self.caller.principal != OWNER_CALLER {
             return Err(CommandError::Project(ProjectOpErrorData {
-                code: "project_admission_adoption_required",
+                code: ProjectErrorCode::ProjectAdmissionAdoptionRequired,
                 message: "project job admission requires the local owner; API-key adoption is not supported".into(),
             }));
         }
@@ -314,7 +315,7 @@ fn supported_delivery(
     // empty keychain today could acquire credentials before dequeue.
     if seed.effective_config().auth_mode() == crate::data::config::AgentAuthMode::Keychain {
         return Err(CommandError::Project(ProjectOpErrorData {
-            code: "project_admission_unsupported",
+            code: ProjectErrorCode::ProjectAdmissionUnsupported,
             message: "queued agent authentication requires frozen provider references; disable keychain delivery for credential-free jobs".into(),
         }));
     }
@@ -355,7 +356,7 @@ fn supported_delivery(
             .delivers_project_host_settings(agent, &definition)?
         {
             return Err(CommandError::Project(ProjectOpErrorData {
-                code: "project_admission_unsupported",
+                code: ProjectErrorCode::ProjectAdmissionUnsupported,
                 message: "queued agent settings and credentials need frozen provider delivery"
                     .into(),
             }));

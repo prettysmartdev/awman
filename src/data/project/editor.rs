@@ -271,7 +271,7 @@ pub enum ProjectEditorField {
 pub struct ProjectEditorIssue {
     /// Stable code (`project_revision_conflict`, `project_in_use`,
     /// `project_owner_only`, a validation code, ...).
-    pub code: String,
+    pub code: super::ProjectErrorCode,
     pub field: ProjectEditorField,
     pub message: String,
 }
@@ -454,7 +454,7 @@ mod tests {
     fn a_refused_save_is_not_saved_and_keeps_field_level_issues() {
         let refused = ProjectBatchSave::Refused {
             issues: vec![ProjectEditorIssue {
-                code: "project_revision_conflict".into(),
+                code: super::super::ProjectErrorCode::ProjectRevisionConflict,
                 field: ProjectEditorField::Revision,
                 message: "the project changed since the editor opened".into(),
             }],

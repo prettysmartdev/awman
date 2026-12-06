@@ -3,6 +3,7 @@ use super::*;
 use crate::command::instance::{OpenProjectTabRequest, OpenedTab};
 use crate::data::frontend_protocol::*;
 use crate::data::instance_snapshot::ProjectsProjection;
+use crate::data::project::ProjectErrorCode;
 use crate::data::project::RepoBindingId;
 use crate::data::project::{ProjectBatchSave, ProjectManagementAction};
 use crate::frontend::tui::dialogs::project_editor::{
@@ -35,7 +36,7 @@ fn operation_error(
             error.push_str(&project_wizard::field_label(issue.field));
             error.push_str(": ");
         }
-        error.push_str(&with_remediation(&issue.message, &issue.code));
+        error.push_str(&with_remediation(&issue.message, issue.code.as_str()));
     }
     error
 }
@@ -691,20 +692,23 @@ impl App {
                     // A failed operation needs the scrollable review, not a
                     // clipped one-line notice. Keep the entire draft intact,
                     // and mark each issue on its own field.
-                    let refused =
-                        std::iter::once(crate::data::project::ProjectEditorIssue {
-                            code,
-                            field: crate::data::project::ProjectEditorField::General,
-                            message,
-                        })
-                        .chain(issues.into_iter().map(|i| {
-                            crate::data::project::ProjectEditorIssue {
+                    let refused = std::iter::once(crate::data::project::ProjectEditorIssue {
+                        code: crate::data::project::ProjectErrorCode::from_wire(&code).unwrap_or(
+                            crate::data::project::ProjectErrorCode::ProjectOperationUnavailable,
+                        ),
+                        field: crate::data::project::ProjectEditorField::General,
+                        message,
+                    })
+                    .chain(
+                        issues
+                            .into_iter()
+                            .map(|i| crate::data::project::ProjectEditorIssue {
                                 code: i.code,
                                 field: project_wizard::editor_field(i.field),
                                 message: i.message,
-                            }
-                        }))
-                        .collect();
+                            }),
+                    )
+                    .collect();
                     editor.refused(refused, None);
                     return None;
                 }
@@ -797,7 +801,7 @@ impl App {
             Some(Ok(reply)) => reply,
             Some(Err(std::sync::mpsc::TryRecvError::Disconnected)) => {
                 Reply::Operation(ProjectResult::error(
-                    "project_unavailable",
+                    ProjectErrorCode::ProjectUnavailable,
                     "The project operation stopped before returning a result",
                 ))
             }

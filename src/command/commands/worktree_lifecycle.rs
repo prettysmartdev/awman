@@ -6,6 +6,7 @@
 //! directory and runs steps in it; it does not know whether that directory
 //! is a worktree or the main checkout.
 
+use crate::data::project::ProjectErrorCode;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -1289,7 +1290,7 @@ impl ProjectRunLease {
     pub fn acquire(git: &GitEngine, primary_worktree: &Path) -> Result<Self, CommandError> {
         let busy = || CommandError::ProjectUnavailable {
             name: primary_worktree.display().to_string(),
-            code: "workflow_run_in_progress",
+            code: ProjectErrorCode::WorkflowRunInProgress,
             reason: format!(
                 "another awman invocation is using the worktrees at {}; wait for it to finish",
                 primary_worktree.display()
@@ -1656,12 +1657,12 @@ impl ProjectWorktreeSet {
                     return Err(match error {
                         CommandError::WorktreeExists { .. } => error,
                         CommandError::ProjectUnavailable {
-                            code: "project_worktree_branch_mismatch",
+                            code: ProjectErrorCode::ProjectWorktreeBranchMismatch,
                             ..
                         } => error,
                         other => CommandError::ProjectUnavailable {
                             name: entry.slug.clone(),
-                            code: "project_worktree_failed",
+                            code: ProjectErrorCode::ProjectWorktreeFailed,
                             reason: format!(
                                 "preparing the worktree for repository '{}' failed: {other}",
                                 entry.slug
@@ -1729,7 +1730,7 @@ impl ProjectWorktreeSet {
             if on.as_deref() != Some(entry.lifecycle.branch()) {
                 return Err(CommandError::ProjectUnavailable {
                     name: entry.slug.clone(),
-                    code: "project_worktree_branch_mismatch",
+                    code: ProjectErrorCode::ProjectWorktreeBranchMismatch,
                     reason: format!(
                         "the worktree for repository '{}' at {} is on {} instead of the run branch {}; switch it back or remove it before resuming",
                         entry.slug,

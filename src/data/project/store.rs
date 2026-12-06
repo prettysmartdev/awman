@@ -4,6 +4,7 @@ use super::{
     lease::ProjectLeaseStore,
     *,
 };
+use crate::data::project::ProjectErrorCode;
 use crate::data::{
     config::{
         env::EnvSnapshot,
@@ -107,22 +108,22 @@ pub enum ProjectStoreError {
     InUse(String),
 }
 impl ProjectStoreError {
-    pub fn code(&self) -> &'static str {
+    pub fn code(&self) -> ProjectErrorCode {
         match self {
-            Self::NotFound(_) => "project_not_found",
-            Self::NameConflict(_) => "project_name_conflict",
-            Self::DirConflict(_) => "project_dir_conflict",
-            Self::DuplicateId(_) => "project_duplicate_id",
+            Self::NotFound(_) => ProjectErrorCode::ProjectNotFound,
+            Self::NameConflict(_) => ProjectErrorCode::ProjectNameConflict,
+            Self::DirConflict(_) => ProjectErrorCode::ProjectDirConflict,
+            Self::DuplicateId(_) => ProjectErrorCode::ProjectDuplicateId,
             Self::Validation(e) => e.code(),
-            Self::Malformed { .. } => "project_malformed",
-            Self::UnsupportedSchema { .. } => "project_schema_unsupported",
-            Self::RevisionConflict { .. } => "project_revision_conflict",
-            Self::SymlinkEscape { .. } => "project_symlink_escape",
-            Self::Io { .. } => "project_io",
-            Self::NeedsApproval(_) => "project_needs_approval",
-            Self::InUse(_) => "project_in_use",
-            Self::Integrity(_) => "project_integrity",
-            Self::Lease(_) => "project_io",
+            Self::Malformed { .. } => ProjectErrorCode::ProjectMalformed,
+            Self::UnsupportedSchema { .. } => ProjectErrorCode::ProjectSchemaUnsupported,
+            Self::RevisionConflict { .. } => ProjectErrorCode::ProjectRevisionConflict,
+            Self::SymlinkEscape { .. } => ProjectErrorCode::ProjectSymlinkEscape,
+            Self::Io { .. } => ProjectErrorCode::ProjectIo,
+            Self::NeedsApproval(_) => ProjectErrorCode::ProjectNeedsApproval,
+            Self::InUse(_) => ProjectErrorCode::ProjectInUse,
+            Self::Integrity(_) => ProjectErrorCode::ProjectIntegrity,
+            Self::Lease(_) => ProjectErrorCode::ProjectIo,
         }
     }
 

@@ -7,6 +7,7 @@
 //! [`BuiltCommand`] enum containing the constructed `*Command` struct.
 
 use crate::command::commands::link::{LinkCommand, LinkFrontend};
+use crate::data::project::ProjectErrorCode;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -414,7 +415,7 @@ impl<F: CommandFrontend> Dispatch<F> {
         if let SessionMountAuthority::RevalidationRequired { reason } = session.mount_authority() {
             return Err(CommandError::ProjectUnavailable {
                 name: project.to_string(),
-                code: "project_unavailable",
+                code: ProjectErrorCode::ProjectUnavailable,
                 reason: reason.clone(),
             });
         }
@@ -1280,7 +1281,7 @@ impl CliRelayConnection {
                         EngineFrame::Notice {text, ..} => {let _ = render_tx.send(CliRenderEvent::Notice(text));}
                         EngineFrame::DialogRequest {dialog_id, tab_id, request} if tab_id == self.tab_id => {
                             let interrupted = lifetime.child_token();
-                            if request.awaits_answer() {dialogs.insert(dialog_id.clone(), interrupted.clone());}
+                            dialogs.insert(dialog_id.clone(), interrupted.clone());
                             let _ = render_tx.send(CliRenderEvent::Dialog {id: dialog_id, request: Box::new(request), interrupted});
                         }
                         EngineFrame::DialogClosed {dialog_id, ..} => {

@@ -120,7 +120,17 @@ versions. Existing files are not deleted or renamed by path resolution.
 - A frontend that has its own way to do the fix appends that step itself,
   keyed by the error's stable code or type (for example
   `src/frontend/tui/project_remediation.rs`). It does not repeat a command the
-  core message already names.
+  core message already names. The CLI's own table
+  (`src/frontend/cli/mod.rs`, `cli_hint`) is keyed by code only, so a command
+  relayed from the daemon, which carries just its code and message, prints
+  the same text as one run in-process.
+- Error classification lives on the error: `exit_code`, `stage`, `code` and
+  `http_status` are methods of `CommandError` (and `exit_code` of
+  `EngineError` and `DataError`), with exhaustive matches. The API derives a
+  command failure's HTTP status from `CommandError::http_status` alone, for
+  admission errors and queued results alike. Project failures carry a typed
+  `ProjectErrorCode` (`src/data/project/error_code.rs`), whose wire spelling
+  and HTTP status are decided there once.
 
 ### Layer 3: Frontend (`src/frontend/`)
 - CLI (clap-based command-line interface)

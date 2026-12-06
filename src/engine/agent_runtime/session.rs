@@ -72,11 +72,17 @@ pub async fn run(
 /// as it is; a clean exit or a failed wait of a cancelled run is
 /// [`CANCELLED_EXIT_CODE`]; a failed wait otherwise is 1.
 pub fn session_exit_code(exit: &Result<AgentExitInfo, EngineError>, cancelled: bool) -> i32 {
-    match exit {
-        Ok(exit) if exit.exit_code != 0 => exit.exit_code,
+    session_exit_code_of(exit.as_ref().ok().map(|exit| exit.exit_code), cancelled)
+}
+
+/// [`session_exit_code`] over the provider's exit code alone (`None` when
+/// waiting for it failed), for a caller that has already reduced the wait.
+pub fn session_exit_code_of(exit_code: Option<i32>, cancelled: bool) -> i32 {
+    match exit_code {
+        Some(code) if code != 0 => code,
         _ if cancelled => CANCELLED_EXIT_CODE,
-        Ok(exit) => exit.exit_code,
-        Err(_) => 1,
+        Some(code) => code,
+        None => 1,
     }
 }
 

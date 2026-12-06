@@ -1,4 +1,5 @@
 use super::{ProjectId, ProjectName, RepoBindingId, RepoSlug};
+use crate::data::project::ProjectErrorCode;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::path::{Component, PathBuf};
@@ -96,22 +97,22 @@ pub enum ProjectValidationError {
     UnsupportedSchema(u32),
 }
 impl ProjectValidationError {
-    pub fn code(&self) -> &'static str {
+    pub fn code(&self) -> ProjectErrorCode {
         match self {
-            Self::NameEmpty => "project_name_empty",
-            Self::NameTooLong => "project_name_too_long",
-            Self::NameControlCharacter => "project_name_control_character",
-            Self::NameReserved => "project_name_reserved",
-            Self::DirNameInvalid(_) => "project_dir_name_invalid",
-            Self::SlugInvalid(_) => "project_slug_invalid",
-            Self::SlugDuplicate(_) => "project_slug_duplicate",
-            Self::BindingIdDuplicate(_) => "project_binding_id_duplicate",
-            Self::NoBindings => "project_no_bindings",
-            Self::PrimaryNotInProject(_) => "project_primary_not_in_project",
-            Self::RootNotAbsolute(_) => "project_root_not_absolute",
-            Self::RootOverlap { .. } => "project_binding_overlap",
-            Self::RemoteUrlInvalid(_) => "project_remote_url_invalid",
-            Self::UnsupportedSchema(_) => "project_schema_unsupported",
+            Self::NameEmpty => ProjectErrorCode::ProjectNameEmpty,
+            Self::NameTooLong => ProjectErrorCode::ProjectNameTooLong,
+            Self::NameControlCharacter => ProjectErrorCode::ProjectNameControlCharacter,
+            Self::NameReserved => ProjectErrorCode::ProjectNameReserved,
+            Self::DirNameInvalid(_) => ProjectErrorCode::ProjectDirNameInvalid,
+            Self::SlugInvalid(_) => ProjectErrorCode::ProjectSlugInvalid,
+            Self::SlugDuplicate(_) => ProjectErrorCode::ProjectSlugDuplicate,
+            Self::BindingIdDuplicate(_) => ProjectErrorCode::ProjectBindingIdDuplicate,
+            Self::NoBindings => ProjectErrorCode::ProjectNoBindings,
+            Self::PrimaryNotInProject(_) => ProjectErrorCode::ProjectPrimaryNotInProject,
+            Self::RootNotAbsolute(_) => ProjectErrorCode::ProjectRootNotAbsolute,
+            Self::RootOverlap { .. } => ProjectErrorCode::ProjectBindingOverlap,
+            Self::RemoteUrlInvalid(_) => ProjectErrorCode::ProjectRemoteUrlInvalid,
+            Self::UnsupportedSchema(_) => ProjectErrorCode::ProjectSchemaUnsupported,
         }
     }
 }

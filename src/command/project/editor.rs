@@ -20,6 +20,7 @@ use crate::data::config::{
     config_json::config_field_value,
     file::{ConfigFile, FileKind},
 };
+use crate::data::project::ProjectErrorCode;
 use crate::data::project::{
     lease::ProjectUseOwner, paths::repo_guest_path, reconcile::ReconcileReport, AffectedBinding,
     BindingEffect, BindingSource, CandidatePrimary, CandidateRepo, EditorRepo, PendingChange,
@@ -50,9 +51,13 @@ struct Evaluation {
     changed: bool,
 }
 
-fn issue(code: &str, field: ProjectEditorField, message: impl Into<String>) -> ProjectEditorIssue {
+fn issue(
+    code: ProjectErrorCode,
+    field: ProjectEditorField,
+    message: impl Into<String>,
+) -> ProjectEditorIssue {
     ProjectEditorIssue {
-        code: code.into(),
+        code,
         field,
         message: message.into(),
     }
@@ -199,7 +204,7 @@ impl<'a, 'o> ProjectEditor<'a, 'o> {
                 revision: saved.revision.to_string(),
                 baseline: Box::new(self.baseline_of(&saved)),
             }),
-            Err(e) if e.code == "project_not_found" => Err(e),
+            Err(e) if e.code == ProjectErrorCode::ProjectNotFound => Err(e),
             Err(e) => Ok(self.refused(id, vec![issue_of_error(&e)])),
         }
     }
@@ -232,7 +237,7 @@ impl<'a, 'o> ProjectEditor<'a, 'o> {
         let owner = self.ops.authorizer().is_local_owner();
         if self.ops.is_observer() {
             eval.issues.push(issue(
-                "project_observer_forbidden",
+                ProjectErrorCode::ProjectObserverForbidden,
                 ProjectEditorField::Authority,
                 "read-only observers cannot change projects; open an interactive owner session or ask the local owner to make the change",
             ));
@@ -242,7 +247,7 @@ impl<'a, 'o> ProjectEditor<'a, 'o> {
         // is not evaluated, let alone applied.
         if candidate.touches_owner_only_config() && !owner {
             eval.issues.push(issue(
-                "project_owner_only",
+                ProjectErrorCode::ProjectOwnerOnly,
                 ProjectEditorField::Authority,
                 "project settings can only be changed by the local owner; nothing was saved. \
                  Ask the owner to make this change on the machine that owns the project",
@@ -251,14 +256,14 @@ impl<'a, 'o> ProjectEditor<'a, 'o> {
         }
         if !same_revision(&candidate.opening_revision, record) {
             eval.issues.push(issue(
-                "project_revision_conflict",
+                ProjectErrorCode::ProjectRevisionConflict,
                 ProjectEditorField::Revision,
                 REVISION_CONFLICT,
             ));
         }
         if record.status != ProjectStatus::Ready {
             eval.issues.push(issue(
-                "project_needs_approval",
+                ProjectErrorCode::ProjectNeedsApproval,
                 ProjectEditorField::General,
                 format!(
                     "this project changed outside awman; the local owner must review and approve it with `awman project approve {}` before editing. Your draft has not been saved",
@@ -296,11 +301,11 @@ impl<'a, 'o> ProjectEditor<'a, 'o> {
                     )
                 };
                 eval.issues
-                    .push(issue("project_in_use", ProjectEditorField::Lease, message))
+                    .push(issue(ProjectErrorCode::ProjectInUse, ProjectEditorField::Lease, message))
             }
             Ok(_) => {}
             Err(e) => eval.issues.push(issue(
-                "project_in_use",
+                ProjectErrorCode::ProjectInUse,
                 ProjectEditorField::Lease,
                 format!("project use could not be checked: {e}; check access to awman's private state directory and retry; do not remove lease records to bypass the check"),
             )),
@@ -328,7 +333,7 @@ impl<'a, 'o> ProjectEditor<'a, 'o> {
                         && p.metadata.name.collation_key() == name.collation_key()
                 }) {
                     eval.issues.push(issue(
-                        "project_name_conflict",
+                        ProjectErrorCode::ProjectNameConflict,
                         ProjectEditorField::Name,
                         format!(
                             "a project named {name} already exists; choose a different name, for example with `awman project edit {} --name NEW-NAME`",
@@ -340,7 +345,7 @@ impl<'a, 'o> ProjectEditor<'a, 'o> {
             }
             Err(e) => {
                 eval.issues.push(issue(
-                    "project_name_invalid",
+                    ProjectErrorCode::ProjectNameInvalid,
                     ProjectEditorField::Name,
                     e.to_string(),
                 ));
@@ -359,7 +364,7 @@ impl<'a, 'o> ProjectEditor<'a, 'o> {
                 CandidateRepo::Existing { id, mount_scope } => {
                     if !seen.insert(*id) {
                         eval.issues.push(issue(
-                            "project_binding_duplicate",
+                            ProjectErrorCode::ProjectBindingDuplicate,
                             ProjectEditorField::Repo(i),
                             "this repository is listed twice; remove the duplicate entry before saving",
                         ));
@@ -367,7 +372,7 @@ impl<'a, 'o> ProjectEditor<'a, 'o> {
                     }
                     let Some(binding) = base.binding(*id) else {
                         eval.issues.push(issue(
-                            "project_binding_unavailable",
+                            ProjectErrorCode::ProjectBindingUnavailable,
                             ProjectEditorField::Repo(i),
                             "the project has no such repository; review the refreshed project and remove this stale entry or add the intended directory again",
                         ));
@@ -382,7 +387,7 @@ impl<'a, 'o> ProjectEditor<'a, 'o> {
                             }
                             Err(message) => {
                                 eval.issues.push(issue(
-                                    "project_mount_scope_invalid",
+                                    ProjectErrorCode::ProjectMountScopeInvalid,
                                     ProjectEditorField::Repo(i),
                                     message,
                                 ));
@@ -431,7 +436,7 @@ impl<'a, 'o> ProjectEditor<'a, 'o> {
         }
         if candidate.metadata.repos.is_empty() {
             eval.issues.push(issue(
-                "project_no_bindings",
+                ProjectErrorCode::ProjectNoBindings,
                 ProjectEditorField::General,
                 format!(
                     "keep at least one repository or working directory; add one with `awman project edit {} --add-repo PATH`",
@@ -450,7 +455,7 @@ impl<'a, 'o> ProjectEditor<'a, 'o> {
         };
         if primary.is_none() {
             eval.issues.push(issue(
-                "project_primary_required",
+                ProjectErrorCode::ProjectPrimaryRequired,
                 ProjectEditorField::Primary,
                 "choose one of the project's repositories as the default primary before saving",
             ));
@@ -498,7 +503,7 @@ impl<'a, 'o> ProjectEditor<'a, 'o> {
                     Err(_) if !metadata_valid => None,
                     Err(e) => {
                         eval.issues.push(issue(
-                            "project_config_invalid",
+                            ProjectErrorCode::ProjectConfigInvalid,
                             ProjectEditorField::General,
                             format!("{e}; {CONFIG_REMEDIATION}"),
                         ));
@@ -508,7 +513,7 @@ impl<'a, 'o> ProjectEditor<'a, 'o> {
             }
             Err(e) => {
                 eval.issues.push(issue(
-                    "project_config_invalid",
+                    ProjectErrorCode::ProjectConfigInvalid,
                     ProjectEditorField::General,
                     format!("{e}; {CONFIG_REMEDIATION}"),
                 ));
@@ -529,7 +534,7 @@ impl<'a, 'o> ProjectEditor<'a, 'o> {
                     &would_be,
                 ) {
                     eval.issues.push(issue(
-                        "project_config_invalid",
+                        ProjectErrorCode::ProjectConfigInvalid,
                         ProjectEditorField::General,
                         format!("{e}; correct the reported configuration in its source file or remove the conflicting project override, then retry"),
                     ));
@@ -603,7 +608,7 @@ fn authority_issue(
         .and_then(|slug| metadata.repos.iter().position(|r| r.slug.as_str() == slug))
         .filter(|i| *i < candidate.metadata.repos.len())
         .map_or(ProjectEditorField::Authority, ProjectEditorField::Repo);
-    issue(error.code(), field, error.to_string())
+    issue(ProjectOpError::code_of(error), field, error.to_string())
 }
 
 /// The editor's own wording for a stale draft.
@@ -616,15 +621,16 @@ const CONFIG_REMEDIATION: &str =
 /// A store or operation refusal at save time as a field-level issue.
 fn issue_of_error(e: &ProjectOpError) -> ProjectEditorIssue {
     let field = match e.code {
-        "project_revision_conflict" => ProjectEditorField::Revision,
-        "project_in_use" => ProjectEditorField::Lease,
-        "project_name_conflict" | "project_name_invalid" => ProjectEditorField::Name,
-        "project_binding_unauthorized" | "project_observer_forbidden" => {
-            ProjectEditorField::Authority
+        ProjectErrorCode::ProjectRevisionConflict => ProjectEditorField::Revision,
+        ProjectErrorCode::ProjectInUse => ProjectEditorField::Lease,
+        ProjectErrorCode::ProjectNameConflict | ProjectErrorCode::ProjectNameInvalid => {
+            ProjectEditorField::Name
         }
+        ProjectErrorCode::ProjectBindingUnauthorized
+        | ProjectErrorCode::ProjectObserverForbidden => ProjectEditorField::Authority,
         _ => ProjectEditorField::General,
     };
-    let message = if e.code == "project_revision_conflict" {
+    let message = if e.code == ProjectErrorCode::ProjectRevisionConflict {
         REVISION_CONFLICT.to_string()
     } else {
         e.message.clone()
@@ -889,14 +895,14 @@ mod tests {
 
     #[test]
     fn save_errors_map_to_the_field_the_editor_marks() {
-        let conflict = ProjectOpError::new("project_revision_conflict", "x");
+        let conflict = ProjectOpError::new(ProjectErrorCode::ProjectRevisionConflict, "x");
         assert_eq!(
             issue_of_error(&conflict).field,
             ProjectEditorField::Revision
         );
-        let lease = ProjectOpError::new("project_in_use", "x");
+        let lease = ProjectOpError::new(ProjectErrorCode::ProjectInUse, "x");
         assert_eq!(issue_of_error(&lease).field, ProjectEditorField::Lease);
-        let other = ProjectOpError::new("project_io", "x");
+        let other = ProjectOpError::new(ProjectErrorCode::ProjectIo, "x");
         assert_eq!(issue_of_error(&other).field, ProjectEditorField::General);
     }
 

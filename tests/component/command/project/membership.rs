@@ -6,6 +6,7 @@ use awman::command::project::ops::*;
 use awman::command::project::session::{BindingAuthorizer, ProjectSessionBinder};
 use awman::data::ids::TabId;
 use awman::data::instance_snapshot::ProjectEntryStatus;
+use awman::data::project::ProjectErrorCode;
 use awman::data::project::*;
 use awman::data::session::{Session, SessionId, SessionOpenOptions, StaticGitRootResolver};
 use awman::engine::git::GitEngine;
@@ -83,7 +84,10 @@ fn new_tabs_inherit_bindings_and_each_invocation_pins_the_current_record() {
             &BindingAuthorizer::LaunchContext { roots: &roots },
         )
         .unwrap_err();
-    assert_eq!(refused.code(), "project_binding_unauthorized");
+    assert_eq!(
+        refused.project_code(),
+        Some(ProjectErrorCode::ProjectBindingUnauthorized)
+    );
 
     // Pin onto a real session: config revision, bindings, setup source and
     // the primary's directory are fixed for the invocation.
@@ -139,7 +143,10 @@ fn new_tabs_inherit_bindings_and_each_invocation_pins_the_current_record() {
     )
     .unwrap();
     let gone = binder.pin_for_invocation(&mut session, &owner).unwrap_err();
-    assert_eq!(gone.code(), "project_binding_unavailable");
+    assert_eq!(
+        gone.project_code(),
+        Some(ProjectErrorCode::ProjectBindingUnavailable)
+    );
     assert_eq!(session.project_key(), ProjectKey::Named(record.metadata.id));
     s.finish();
 }
@@ -264,7 +271,7 @@ fn malformed_projects_are_isolated_and_labels_stay_unique() {
         "a malformed project still reveals the sidebar"
     );
     assert_eq!(p.malformed.len(), 1);
-    assert_eq!(p.malformed[0].code, "project_malformed");
+    assert_eq!(p.malformed[0].code, ProjectErrorCode::ProjectMalformed);
     let labels = abbreviations(&["Default", "Payments", "Platform", "payroll", "P"]);
     let unique: std::collections::BTreeSet<_> = labels.iter().map(|l| l.to_lowercase()).collect();
     assert_eq!(unique.len(), labels.len(), "{labels:?}");
@@ -317,8 +324,8 @@ fn api_session_requests_keep_default_unless_a_project_is_admitted_by_policy() {
         request
             .validate_project(&denied, &git, &env)
             .unwrap_err()
-            .code(),
-        "project_binding_unauthorized"
+            .project_code(),
+        Some(ProjectErrorCode::ProjectBindingUnauthorized)
     );
     let mixed = SessionCreateRequest {
         project: Some(launch_ref.clone()),
@@ -339,8 +346,8 @@ fn api_session_requests_keep_default_unless_a_project_is_admitted_by_policy() {
             request
                 .validate_project(&allowed, &git, &env)
                 .unwrap_err()
-                .code(),
-            "project_job_admission_required"
+                .project_code(),
+            Some(ProjectErrorCode::ProjectJobAdmissionRequired)
         );
     }
     let mut other = launch_ref;
@@ -353,8 +360,8 @@ fn api_session_requests_keep_default_unless_a_project_is_admitted_by_policy() {
         mismatch
             .validate_project(&allowed, &git, &env)
             .unwrap_err()
-            .code(),
-        "project_remote_mismatch"
+            .project_code(),
+        Some(ProjectErrorCode::ProjectRemoteMismatch)
     );
     s.finish();
 }

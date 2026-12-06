@@ -52,14 +52,14 @@ describe('matrix rows', () => {
     expect(screen.queryByText(/�/)).toBeNull();
   });
 
-  it('appr.step_confirm_advance: Next and Enter send Char(>)', () => {
+  it('appr.step_confirm_advance: Next and Enter send Workflow(launch_next)', () => {
     const h = dialog(request('workflow_step_confirm'));
     fireEvent.click(screen.getByRole('button', { name: 'Next' }));
-    expect(lastFrame(h.send)).toEqual({ type: 'dialog_response', dialog_id: 'dlg_row', response: { kind: 'char', value: '>' } });
+    expect(lastFrame(h.send)).toEqual({ type: 'dialog_response', dialog_id: 'dlg_row', response: { kind: 'workflow', value: 'launch_next' } });
     cleanup();
     const k = dialog(request('workflow_step_confirm'));
     fireEvent.keyDown(document, { key: 'Enter' });
-    expect(lastFrame(k.send)).toEqual({ type: 'dialog_response', dialog_id: 'dlg_row', response: { kind: 'char', value: '>' } });
+    expect(lastFrame(k.send)).toEqual({ type: 'dialog_response', dialog_id: 'dlg_row', response: { kind: 'workflow', value: 'launch_next' } });
   });
 
   it('appr.step_confirm_pause: Pause and Esc send Dismissed', () => {

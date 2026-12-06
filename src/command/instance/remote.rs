@@ -52,6 +52,7 @@
 //! [`BackendLoss`] and `poll` reports `BackendEvent::Detached` where there
 //! was one.
 
+use crate::data::project::ProjectErrorCode;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -662,12 +663,15 @@ impl InstanceBackend for RemoteInstanceBackend {
             let mut state = self.shared.lock();
             if !state.projects_supported {
                 return ProjectResult::error(
-                    "project_unavailable",
+                    ProjectErrorCode::ProjectUnavailable,
                     "the connected engine does not support projects; restart the daemon",
                 );
             }
             if let Some(loss) = &state.fatal {
-                return ProjectResult::error("project_unavailable", loss.to_string());
+                return ProjectResult::error(
+                    ProjectErrorCode::ProjectUnavailable,
+                    loss.to_string(),
+                );
             }
             state.project_waiters.insert(request_id, tx);
         }
@@ -680,7 +684,7 @@ impl InstanceBackend for RemoteInstanceBackend {
             Err(_) => {
                 self.shared.lock().project_waiters.remove(&request_id);
                 ProjectResult::error(
-                    "project_unavailable",
+                    ProjectErrorCode::ProjectUnavailable,
                     "the engine did not answer the project request",
                 )
             }
@@ -1990,9 +1994,7 @@ fn deliver_dialog(run: &mut RemoteRun, dialog_id: DialogId, request: DialogReque
     if !run.delivered.insert(dialog_id.clone()) {
         return;
     }
-    if request.awaits_answer() {
-        run.dialogs.push_back((dialog_id.clone(), Instant::now()));
-    }
+    run.dialogs.push_back((dialog_id.clone(), Instant::now()));
     if run.dialog_close_barrier {
         run.deferred_dialogs.push_back((dialog_id, request));
     } else {

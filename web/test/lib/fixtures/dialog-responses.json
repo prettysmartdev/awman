@@ -37,5 +37,9 @@
       "value": "codex",
       "global": false
     }
+  },
+  {
+    "kind": "workflow",
+    "value": "launch_next"
   }
 ]

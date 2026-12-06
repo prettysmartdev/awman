@@ -18,8 +18,9 @@ pub struct ApiError {
 macro_rules! constructors {
     ($($name:ident => ($code:expr, $status:ident)),+ $(,)?) => {
         impl ApiError {
-            /// Complete code/status mapping, including compatibility statuses.
-            /// A code can have several statuses where existing routes require it.
+            /// The codes routes raise themselves, with their statuses. A
+            /// `CommandError` is not listed: its code and status are its own
+            /// (`CommandError::code`, `CommandError::http_status`).
             pub const ALL: &'static [(&'static str, StatusCode)] = &[
                 $(($code, StatusCode::$status)),+
             ];
@@ -55,10 +56,6 @@ constructors! {
     invalid_secrets => ("invalid_secrets", BAD_REQUEST),
     // WI 0145 session Git credentials.
     invalid_git_auth => ("invalid_git_auth", BAD_REQUEST),
-    git_auth_unsupported_url => ("git_auth_unsupported_url", BAD_REQUEST),
-    git_auth_unsupported_platform => ("git_auth_unsupported_platform", BAD_REQUEST),
-    git_auth_failed => (crate::data::fs::api_db::failure_codes::GIT_AUTH_FAILED, UNPROCESSABLE_ENTITY),
-    credentials_lost => (crate::data::fs::api_db::failure_codes::CREDENTIALS_LOST, CONFLICT),
     host_mismatch => ("host_mismatch", MISDIRECTED_REQUEST),
     origin_not_allowed => ("origin_not_allowed", FORBIDDEN),
     browser_grant_required => ("browser_grant_required", UNAUTHORIZED),
@@ -76,7 +73,6 @@ constructors! {
     authorization_expired => ("authorization_expired", FORBIDDEN),
     authorization_revoked => ("authorization_revoked", FORBIDDEN),
     unauthorized => ("unauthorized", UNAUTHORIZED),
-    forbidden_workdir => (failure_codes::FORBIDDEN_WORKDIR, FORBIDDEN),
     invalid_request => (failure_codes::INVALID_REQUEST, BAD_REQUEST),
     request_forbidden => ("forbidden", FORBIDDEN),
     request_not_found => ("not_found", NOT_FOUND),
@@ -89,15 +85,12 @@ constructors! {
     grant_not_found => ("grant_not_found", NOT_FOUND),
     task_exists => ("task_exists", CONFLICT),
     conflict => ("conflict", CONFLICT),
-    prerequisite_widening_refused => ("prerequisite_widening_refused", FORBIDDEN),
     method_not_allowed => ("method_not_allowed", METHOD_NOT_ALLOWED),
     output_not_found => ("output_not_found", NOT_FOUND),
     request_too_large => ("request_too_large", PAYLOAD_TOO_LARGE),
     output_too_large => ("output_too_large", PAYLOAD_TOO_LARGE),
     unsupported_media_type => ("unsupported_media_type", UNSUPPORTED_MEDIA_TYPE),
     unprocessable_request => ("unprocessable_request", UNPROCESSABLE_ENTITY),
-    unknown_subcommand => (failure_codes::UNKNOWN_SUBCOMMAND, BAD_REQUEST),
-    unknown_flag => (failure_codes::UNKNOWN_FLAG, BAD_REQUEST),
     session_not_found => ("session_not_found", NOT_FOUND),
     session_closing => ("session_closing", CONFLICT),
     session_not_ready => ("session_not_ready", CONFLICT),
@@ -109,15 +102,6 @@ constructors! {
     idempotency_in_flight => ("idempotency_in_flight", CONFLICT),
     internal => (crate::data::fs::api_db::failure_codes::INTERNAL, INTERNAL_SERVER_ERROR),
     output_listing_unavailable => ("unavailable", SERVICE_UNAVAILABLE),
-    worktree_exists => (failure_codes::WORKTREE_EXISTS, CONFLICT),
-    merge_conflict => (failure_codes::MERGE_CONFLICT, CONFLICT),
-    merge_target_dirty => (failure_codes::MERGE_TARGET_DIRTY, CONFLICT),
-    workflow_prerequisites_unresolved => (failure_codes::WORKFLOW_PREREQUISITES_UNRESOLVED, CONFLICT),
-    unknown_agent => (failure_codes::UNKNOWN_AGENT, NOT_FOUND),
-    agent_untrusted => (failure_codes::AGENT_UNTRUSTED, FORBIDDEN),
-    // WI 0070 native plan mode.
-    agent_mode_conflict => (crate::data::agent_failure::AGENT_MODE_CONFLICT, BAD_REQUEST),
-    native_capability_unavailable => (crate::data::agent_failure::NATIVE_CAPABILITY_UNAVAILABLE, CONFLICT),
     // WI 0141: a command asked for an interaction mode its feature's
     // `allowOverride: false` forbids.
     interaction_override_refused => (crate::command::interaction::INTERACTION_OVERRIDE_REFUSED, BAD_REQUEST),
@@ -147,19 +131,15 @@ impl ApiError {
         Self::request_not_found(message)
     }
 
-    /// Central mapping from command failure codes to HTTP status and response
-    /// code. All API handlers should use this instead of maintaining mappings.
+    /// A command failure as an HTTP error: its own code and its own status
+    /// (`CommandError::http_status`, the rule a queued command's
+    /// `error_status` uses too). All API handlers use this instead of
+    /// maintaining mappings.
     pub fn from_command_error(error: &CommandError) -> Self {
-        let code = error.code();
-        let status = Self::ALL
-            .iter()
-            .find_map(|(registered, status)| (*registered == code).then_some(*status))
-            .unwrap_or_else(|| {
-                StatusCode::from_u16(error.http_status()).unwrap_or(StatusCode::BAD_REQUEST)
-            });
         Self {
-            status,
-            code,
+            status: StatusCode::from_u16(error.http_status())
+                .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+            code: error.code(),
             message: error.to_string(),
         }
     }
@@ -167,8 +147,9 @@ impl ApiError {
     /// Catalogue parsing always rejects at admission with HTTP 400.
     pub fn command_validation(error: &CommandError) -> Self {
         match error {
-            CommandError::UnknownCommand { .. } => Self::unknown_subcommand(error.to_string()),
-            CommandError::UnknownFlag { .. } => Self::unknown_flag(error.to_string()),
+            CommandError::UnknownCommand { .. } | CommandError::UnknownFlag { .. } => {
+                Self::from_command_error(error)
+            }
             _ => Self::invalid_request(error.to_string()),
         }
     }
@@ -177,16 +158,10 @@ impl ApiError {
     pub fn session_creation(error: &CommandError) -> Self {
         use crate::engine::error::EngineError;
         match error {
-            CommandError::SessionWorkdirNotAllowed { .. } => {
-                Self::forbidden_workdir(error.to_string())
-            }
-            CommandError::Engine(EngineError::AgentDefinitionUntrusted { .. }) => {
-                Self::agent_untrusted(error.to_string())
-            }
-            CommandError::Engine(EngineError::UnknownAgent { .. }) => {
-                Self::unknown_agent(error.to_string())
-            }
-            CommandError::GitAuthUnsupportedUrl { .. }
+            CommandError::SessionWorkdirNotAllowed { .. }
+            | CommandError::Engine(EngineError::AgentDefinitionUntrusted { .. })
+            | CommandError::Engine(EngineError::UnknownAgent { .. })
+            | CommandError::GitAuthUnsupportedUrl { .. }
             | CommandError::GitAuthUnsupportedPlatform
             | CommandError::GitAuthInvalid { .. }
             | CommandError::GitAuthFailed { .. }

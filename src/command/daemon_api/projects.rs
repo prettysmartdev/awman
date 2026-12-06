@@ -6,6 +6,7 @@
 //! may bind only directories inside the daemon's launch contexts; an API key
 //! may bind only directories its worker workdir policy admits. Approve and
 //! delete are local-owner only.
+use crate::data::project::ProjectErrorCode;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -89,8 +90,9 @@ impl<'a> ProjectsApi<'a> {
         git: &'a GitEngine,
         caller: ProjectCaller,
     ) -> Result<Self, ProjectOpError> {
-        let store = ProjectStore::from_env(env)
-            .map_err(|e| ProjectOpError::new("project_unavailable", e.to_string()))?;
+        let store = ProjectStore::from_env(env).map_err(|e| {
+            ProjectOpError::new(ProjectErrorCode::ProjectUnavailable, e.to_string())
+        })?;
         Ok(Self {
             store,
             env,
@@ -106,10 +108,9 @@ impl<'a> ProjectsApi<'a> {
         mut self,
         runtime: Arc<dyn AgentRuntimeEngine>,
     ) -> Result<Self, ProjectOpError> {
-        self.reconciler = Some(
-            LeaseReconciler::new(self.env, runtime)
-                .map_err(|e| ProjectOpError::new("project_unavailable", e.to_string()))?,
-        );
+        self.reconciler = Some(LeaseReconciler::new(self.env, runtime).map_err(|e| {
+            ProjectOpError::new(ProjectErrorCode::ProjectUnavailable, e.to_string())
+        })?);
         Ok(self)
     }
 
@@ -154,7 +155,7 @@ impl<'a> ProjectsApi<'a> {
         let run_audit = request.run_audit;
         if run_audit && request.draft.setup_source != SetupSource::Project {
             return Err(ProjectOpError::new(
-                "project_setup_not_project_owned",
+                ProjectErrorCode::ProjectSetupNotProjectOwned,
                 "the Dockerfile refresh agent runs only for project-owned setup",
             ));
         }

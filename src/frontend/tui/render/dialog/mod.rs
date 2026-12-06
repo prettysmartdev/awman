@@ -22,38 +22,6 @@ pub(super) fn render_dialog(dialog: &dialogs::Dialog, area: Rect, frame: &mut Fr
         dialogs::Dialog::YesNo { title, body } => {
             dialogs::render_yes_no(title, body, area, frame);
         }
-        dialogs::Dialog::YesNoCancel { title, body } => {
-            // Same dynamic sizing as render_yes_no, plus an explicit Cancel.
-            let max_w = area.width.saturating_sub(6).max(40);
-            let max_body_w = body
-                .lines()
-                .map(unicode_width::UnicodeWidthStr::width)
-                .max()
-                .unwrap_or(0) as u16;
-            let title_w = unicode_width::UnicodeWidthStr::width(title.as_str()) as u16 + 4;
-            let width = max_body_w.saturating_add(6).max(50).max(title_w).min(max_w);
-            let inner_w = width.saturating_sub(4) as usize;
-            let wrapped_lines: usize = body
-                .lines()
-                .map(|line| {
-                    let w = unicode_width::UnicodeWidthStr::width(line);
-                    if inner_w == 0 || w == 0 {
-                        1
-                    } else {
-                        w.div_ceil(inner_w)
-                    }
-                })
-                .sum();
-            let body_h = wrapped_lines as u16;
-            // `body_h + 6`: 4 rows of frame + a blank separator + the hint
-            // row. See `dialogs::render_yes_no` — a smaller height clips the
-            // key hints off the bottom of the dialog.
-            let height = (body_h + 6).min(area.height.saturating_sub(2)).max(8);
-            let dialog_area = dialogs::centered_fixed(width, height, area);
-            let inner = dialogs::render_dialog_frame(title, Color::Yellow, dialog_area, frame);
-            let text = format!("{body}\n\n  [y] Yes   [n] No   [Esc] Cancel");
-            frame.render_widget(Paragraph::new(text).wrap(Wrap { trim: false }), inner);
-        }
         dialogs::Dialog::TextInput {
             title,
             prompt,
@@ -115,19 +83,7 @@ pub(super) fn render_dialog(dialog: &dialogs::Dialog, area: Rect, frame: &mut Fr
         dialogs::Dialog::FatalError { title, body } => {
             misc::render_fatal_error(title, body, area, frame)
         }
-        dialogs::Dialog::Notice {
-            title,
-            body,
-            copy_key,
-            copy_zshrc_snippet,
-        } => misc::render_notice(
-            title,
-            body,
-            copy_key.as_ref(),
-            copy_zshrc_snippet.as_ref(),
-            area,
-            frame,
-        ),
+        dialogs::Dialog::Notice { title, body } => misc::render_notice(title, body, area, frame),
     }
 }
 

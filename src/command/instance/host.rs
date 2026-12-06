@@ -20,6 +20,7 @@
 //! never logged (its `Debug` is redacted, and nothing here logs it), never
 //! put in an event, a frame or the store.
 
+use crate::data::project::ProjectErrorCode;
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -1997,19 +1998,17 @@ impl EngineInstanceHost {
                 }
                 InstanceEvent::DialogRaised { tab_id, request } => {
                     let dialog_id = DialogId::new();
-                    if request.awaits_answer() {
-                        let pending = PendingDialog {
-                            dialog_id: dialog_id.clone(),
-                            tab_id: tab_id.clone(),
-                            request: request.clone(),
-                            raised_at: Utc::now(),
-                        };
-                        state.pending.push(pending.clone());
-                        state.broadcast(
-                            &EngineFrame::Delta(InstanceDelta::DialogPending(pending)),
-                            None,
-                        );
-                    }
+                    let pending = PendingDialog {
+                        dialog_id: dialog_id.clone(),
+                        tab_id: tab_id.clone(),
+                        request: request.clone(),
+                        raised_at: Utc::now(),
+                    };
+                    state.pending.push(pending.clone());
+                    state.broadcast(
+                        &EngineFrame::Delta(InstanceDelta::DialogPending(pending)),
+                        None,
+                    );
                     state.broadcast(
                         &EngineFrame::DialogRequest {
                             dialog_id,
@@ -2337,7 +2336,7 @@ fn log_instance_event(instance: &InstanceId, event: &InstanceEvent) {
         InstanceEvent::Delta(InstanceDelta::GroupFinished { tab_id }) => {
             tracing::info!(instance = %instance, tab = %tab_id, "parallel step group finished")
         }
-        InstanceEvent::DialogRaised { tab_id, request } if request.awaits_answer() => {
+        InstanceEvent::DialogRaised { tab_id, .. } => {
             tracing::debug!(instance = %instance, tab = %tab_id, "engine dialog awaiting an answer")
         }
         _ => {}
@@ -2792,12 +2791,12 @@ impl FrontendSession {
                     .await
                     .unwrap_or_else(|e| {
                         crate::data::frontend_protocol::ProjectResult::error(
-                            "project_unavailable",
+                            ProjectErrorCode::ProjectUnavailable,
                             e.to_string(),
                         )
                     }),
                     None => crate::data::frontend_protocol::ProjectResult::error(
-                        "not_found",
+                        ProjectErrorCode::NotFound,
                         "instance not found",
                     ),
                 };
@@ -3177,7 +3176,7 @@ mod workflow_dialog_contracts {
     use super::*;
     use crate::command::instance::feeds::{ContainerSlotIo, TabCommandFeeds, TabFeeds};
     use crate::data::{
-        dialog::{DialogRequest, WorkflowStepConfirmState},
+        dialog::{DialogRequest, WorkflowChoice, WorkflowStepConfirmState},
         session::Session,
     };
     use awman_test_support::{TestCase, TestSandbox};
@@ -3247,7 +3246,7 @@ mod workflow_dialog_contracts {
             EngineInstanceHost::answer_pending(
                 &mut state,
                 &dialog_id,
-                DialogResponse::Char('>'),
+                DialogResponse::Workflow(WorkflowChoice::LaunchNext),
                 AnsweredBy::Api
             )
             .unwrap(),
@@ -3273,11 +3272,14 @@ mod workflow_dialog_contracts {
         EngineInstanceHost::answer_pending(
             &mut state,
             &next_id,
-            DialogResponse::Char('W'),
+            DialogResponse::Workflow(WorkflowChoice::OpenControlBoard),
             AnsweredBy::Api,
         )
         .unwrap();
-        assert_eq!(response_rx.try_recv().unwrap(), DialogResponse::Char('W'));
+        assert_eq!(
+            response_rx.try_recv().unwrap(),
+            DialogResponse::Workflow(WorkflowChoice::OpenControlBoard)
+        );
         assert!(!feeds.signals.take_report_dialog_dismiss());
     }
     #[test]

@@ -17,6 +17,7 @@
 //! map them to transport-specific statuses (HTTP 400 vs 403) without inspecting
 //! error strings.
 
+use crate::data::project::ProjectErrorCode;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
@@ -446,7 +447,7 @@ impl SessionCreateRequest {
             // Never silently fall back to a Default session.
             return Err(CommandError::Project(
                 crate::command::error::ProjectOpErrorData {
-                    code: "invalid_request",
+                    code: ProjectErrorCode::InvalidRequest,
                     message: "a project session must be admitted with validate_project".into(),
                 },
             ));
@@ -766,7 +767,7 @@ impl SessionCreateRequest {
         };
         let invalid = |message: &str| {
             CommandError::Project(crate::command::error::ProjectOpErrorData {
-                code: "invalid_request",
+                code: ProjectErrorCode::InvalidRequest,
                 message: message.into(),
             })
         };
@@ -780,7 +781,7 @@ impl SessionCreateRequest {
         // be verified, so it is refused rather than silently ignored.
         if launch_ref.admission_token.is_some() {
             return Err(CommandError::Project(crate::command::error::ProjectOpErrorData {
-                code: "project_job_admission_required",
+                code: ProjectErrorCode::ProjectJobAdmissionRequired,
                 message: "this daemon does not issue or accept project admission tokens; send only the project reference".into(),
             }));
         }

@@ -16,6 +16,7 @@
 mod live;
 pub mod work_server_unlink;
 
+use crate::data::project::ProjectErrorCode;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -779,7 +780,7 @@ pub fn apply_project_config_changes(
     project: &crate::data::project::ProjectName,
     doc: &mut serde_json::Value,
     changes: &[crate::data::project::CandidateConfigChange],
-) -> Vec<(String, &'static str, String)> {
+) -> Vec<(String, ProjectErrorCode, String)> {
     use crate::data::project::CandidateConfigChange;
     let quoted = shell_quote(project.as_str());
     let mut refused = vec![];
@@ -788,7 +789,7 @@ pub fn apply_project_config_changes(
         if path == "project" || path.starts_with("project.") {
             refused.push((
                 path.to_string(),
-                "project_config_metadata",
+                ProjectErrorCode::ProjectConfigMetadata,
                 format!("project metadata cannot be changed as a setting; run `awman project edit {quoted}` to change the name, repositories, primary or setup source"),
             ));
             continue;
@@ -799,7 +800,7 @@ pub fn apply_project_config_changes(
                 Err(e) => {
                     refused.push((
                         path.to_string(),
-                        "project_config_key_invalid",
+                        ProjectErrorCode::ProjectConfigKeyInvalid,
                         format!(
                         "{e}; run `awman config show --project {quoted}` to see the supported keys"
                     ),
@@ -810,7 +811,7 @@ pub fn apply_project_config_changes(
         if key.kind == ValueKind::Object {
             refused.push((
                 path.to_string(),
-                "project_config_scope",
+                ProjectErrorCode::ProjectConfigScope,
                 format!(
                     "{path} is a group of settings; choose an individual setting within this group"
                 ),
@@ -820,7 +821,7 @@ pub fn apply_project_config_changes(
         if !FileKind::Project.admits(key.scope) {
             refused.push((
                 path.to_string(),
-                "project_config_scope",
+                ProjectErrorCode::ProjectConfigScope,
                 format!(
                     "{path} cannot be set for a project; remove it from this draft and set it in an allowed configuration layer instead (allowed in: {})",
                     key.scope.allowed_files()
@@ -840,7 +841,7 @@ pub fn apply_project_config_changes(
                     Ok(value) => set_config_field(doc, path, value),
                     Err(e) => refused.push((
                         path.to_string(),
-                        "project_config_value_invalid",
+                        ProjectErrorCode::ProjectConfigValueInvalid,
                         format!("{e}; correct the value for {path}, or remove this project override to inherit its value"),
                     )),
                 }

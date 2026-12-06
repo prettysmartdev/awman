@@ -16,7 +16,7 @@ use clap::ArgMatches;
 
 use crate::command::dispatch::catalogue::CommandCatalogue;
 use crate::command::dispatch::{Dispatch, RuntimeContext};
-use crate::command::error::CommandError;
+use crate::command::error::{failure_codes, CommandError};
 use crate::command::CommandOutcome;
 
 mod command_frontend;
@@ -177,222 +177,28 @@ pub(crate) fn format_outcome(outcome: &CommandOutcome, json: bool) -> Option<Str
     per_command::render::render(outcome, json)
 }
 
-/// Format a [`CommandError`] to the user-visible stderr string.
-///
-/// Each variant gets a friendly message + an optional "next step" hint
-/// where actionable. The "awman: " prefix is always present so user output
-/// is consistent across error types.
+/// Format a [`CommandError`] to the user-visible stderr string: the
+/// error's own text, which names every fix as an `awman` command, followed
+/// by the CLI's own next step for its code, when it has one.
 pub(crate) fn format_error(err: &CommandError) -> String {
-    let body = match err {
-        CommandError::ProjectNotFound { .. } | CommandError::ProjectUnavailable { .. } | CommandError::ProjectNeedsApproval { .. } | CommandError::ProjectRevisionConflict { .. } | CommandError::ProjectBindingUnauthorized { .. } | CommandError::ProjectBindingUnavailable { .. } | CommandError::ProjectSetupMissing { .. } | CommandError::ProjectSetupNotProjectOwned | CommandError::ProjectRuntimeUnsupported { .. } | CommandError::ProjectPromptUndeliverable { .. } | CommandError::ProjectAgentDirsUnsupported { .. } | CommandError::ProjectPlanMissing | CommandError::ProjectContextScope | CommandError::ProjectObserverForbidden | CommandError::ProjectRemoteMissing { .. } | CommandError::ProjectLeaseUnsupported | CommandError::ProjectInUse { .. } | CommandError::ProjectWorktreePlainDirectory { .. } | CommandError::Project(_) => err.to_string(),
-        CommandError::SettingsProfileBusy(_) | CommandError::NativeSessionNotFound | CommandError::ProfileOwnerRequired => err.to_string(),
-        CommandError::WorkflowPhasesUnsupported { .. }
-        | CommandError::WorkflowRepoScope { .. }
-        | CommandError::LeaseWorkflowRefused { .. }
-        | CommandError::WorkflowAcpFallbackRefused { .. }
-        | CommandError::WorkflowAcpUnsupported { .. }
-        | CommandError::AgentDockerfilesMissing { .. }
-        | CommandError::WorkflowRepairExhausted { .. }
-        | CommandError::LeaderConfigured { .. }
-        | CommandError::SquadProjectWorkflowUnsupported { .. } => err.to_string(),
-        CommandError::ProjectAgentImageUnavailable { .. }
-        | CommandError::AgentDefinitionDeclined { .. }
-        | CommandError::AuthoringWorkspaceReadOnly { .. }
-        | CommandError::SeedExists { .. }
-        | CommandError::RepoTree(_) => err.to_string(),
-        CommandError::NativeCapabilityUnavailable(_)
-        | CommandError::AutomationFailed { .. }
-        | CommandError::InvalidRequest(_) => err.to_string(),
-        CommandError::Aborted => "command aborted by user".to_string(),
-        CommandError::UnknownCommand { path, suggestions } => {
-            let mut body = format!("unknown command: {}", path.join(" "));
-            if let Some(nearest) = suggestions.first() {
-                body.push_str(&format!("\n  did you mean `awman {nearest}`?"));
-            }
-            body.push_str("\n  try `awman --help` for the full command list");
-            body
-        }
-        CommandError::UnknownFlag { command, flag } => {
-            format!(
-                "unknown flag '--{flag}' for command `{}`\n  try `awman {} --help`",
-                command.join(" "),
-                command.join(" ")
-            )
-        }
-        CommandError::MissingRequiredFlag { command, flag } => {
-            format!(
-                "missing required flag --{flag} for command `{}`",
-                command.join(" ")
-            )
-        }
-        CommandError::MissingRequiredArgument { command, argument } => {
-            format!(
-                "missing required argument {argument} for command `{}`",
-                command.join(" ")
-            )
-        }
-        CommandError::UnexpectedArgument { command, argument } => {
-            format!(
-                "unexpected argument '{argument}' for command `{}`\n  try `awman {} --help`",
-                command.join(" "),
-                command.join(" ")
-            )
-        }
-        CommandError::MutuallyExclusive { command, a, b } => {
-            format!(
-                "flags --{a} and --{b} cannot be used together on `{}`",
-                command.join(" ")
-            )
-        }
-        // A replaced flag's reason is already the whole message
-        // (`--issue was replaced by --work-item; use …`).
-        CommandError::InvalidFlagValue { flag, reason, .. }
-            if CommandCatalogue::get().replaced_flag(flag).is_some() =>
-        {
-            reason.clone()
-        }
-        CommandError::InvalidFlagValue { command, flag, reason } => {
-            if command.is_empty() {
-                format!("invalid value for --{flag}: {reason}")
-            } else {
-                format!(
-                    "invalid value for --{flag} on `{}`: {reason}",
-                    command.join(" ")
-                )
-            }
-        }
-        CommandError::InvalidArgumentValue {
-            command,
-            argument,
-            reason,
-        } => {
-            format!(
-                "invalid value for {argument} on `{}`: {reason}",
-                command.join(" ")
-            )
-        }
-        CommandError::CommandBoxParse(msg) => format!("could not parse command-box input: {msg}"),
-        CommandError::MergeConflict {
-            branch,
-            worktree_path,
-            git_root,
-        } => format!(
-            "merge of branch {branch} is still unresolved in {}; resolve it there (worktree kept at {})",
-            git_root.display(),
-            worktree_path.display()
-        ),
-        CommandError::MergeTargetDirty {
-            target_branch,
-            branch,
-            worktree_path,
-        } => format!(
-            "merge target '{target_branch}' has uncommitted changes; commit or stash them, then merge '{branch}' from the worktree at {}",
-            worktree_path.display()
-        ),
-        CommandError::MissingRemoteAddress => {
-            "remote target address is missing or invalid; pass --remote-addr or set defaultAddr in config".into()
-        }
-        CommandError::MissingApiKey => {
-            "remote API key is missing; pass --api-key or set defaultAPIKey in config".into()
-        }
-        CommandError::RemoteTimeout => "remote request timed out".into(),
-        CommandError::RemoteConnectionRefused(reason) => {
-            format!("remote connection refused: {reason}")
-        }
-        CommandError::RemoteHttpStatus { status, body } => {
-            format!("remote returned HTTP {status}: {body}")
-        }
-        CommandError::MalformedSseEvent(msg) => format!("malformed SSE event from remote: {msg}"),
-        CommandError::RemoteTransport(msg) => format!("remote transport error: {msg}"),
-        CommandError::ApiWorkdirNotFound { path } => {
-            format!("API workdir not found: {}", path.display())
-        }
-        CommandError::DaemonNotRunning
-        | CommandError::DaemonAlreadyRunning { .. }
-        | CommandError::DaemonNoFeatures
-        | CommandError::DaemonHttpStatus { .. }
-        | CommandError::ReadOnlyWorkspaceUnsupported { .. }
-        | CommandError::OptionPending { .. } => err.to_string(),
-        CommandError::RemoteSessionMissing => {
-            "no remote session id; pass --session <id> or run `awman remote session start` first".into()
-        }
-        CommandError::RemoteSessionKillFailed { session_id, reason } => {
-            format!("failed to kill remote session '{session_id}': {reason}")
-        }
-        CommandError::NotImplemented(msg) => format!("not yet implemented: {msg}"),
-        // WI 0147: work item errors carry their own actionable text.
-        CommandError::WorkItem(e) => e.to_string(),
-        CommandError::Edit(e) => e.to_string(),
-        CommandError::DraftSync(e) => e.to_string(),
-        CommandError::Other(msg) => msg.to_string(),
-        CommandError::RuntimeWaitFailed(message) => format!("runtime wait failed: {message}"),
-        CommandError::WorktreeGitMountUnsupported { .. } | CommandError::ProfileOutputIncomplete => {
-            err.to_string()
-        }
-        CommandError::WorkItemNotFound { number } => {
-            format!("work item {number} not found in aspec/work-items/")
-        }
-        CommandError::SpecTemplateMissing { .. } => err.to_string(),
-        CommandError::InvalidOverlaySpec { spec, reason } => {
-            format!("invalid overlay spec '{spec}': {reason}")
-        }
-        CommandError::UnknownConfigField { name, suggestions } => {
-            format!("unknown config field '{name}'; similar fields: {suggestions}")
-        }
-        CommandError::InteractiveInputUnavailable { prompt } => {
-            format!("stdin is not a TTY; provide --{prompt} on the command line")
-        }
-        CommandError::AmbiguousWorkflowFile { .. } => err.to_string(),
-        CommandError::WorkflowFileNotFound { path } => {
-            format!("workflow file not found: {}", path.display())
-        }
-        CommandError::WorkflowPrerequisitesUnresolved { report } => format!(
-            "workflow prerequisites unresolved\n{}\n\n\
-             Grant them with --prerequisite-identity / --prerequisite-ssh / --prerequisite-token, \
-             or pass --prerequisite-unresolved warn to continue anyway.",
-            report.render_lines().join("\n")
-        ),
-        CommandError::PrerequisiteWideningRefused { .. }
-        | CommandError::PrerequisiteFlagUnsupported { .. } => err.to_string(),
-        // The engine owns its user-facing text, guidance included (WI 0126
-        // F1), so the CLI, the TUI and the API print the same words. The
-        // five remote-transport variants are mapped onto their Layer 2 twins
-        // by `From<EngineError> for CommandError` and never land here.
-        CommandError::Engine(e) => e.to_string(),
-        CommandError::Data(e) => format!("{e}"),
-        CommandError::NotAvailableForFrontend { command, frontend } => {
-            format!("command `{command}` is not available via the {frontend} frontend")
-        }
-        // Session-creation validation errors (surfaced by multi-session
-        // frontends); their Display text is already user-appropriate.
-        CommandError::ProcessScopedSetting { .. }
-        | CommandError::SessionInvalidType { .. }
-        | CommandError::ApiWorkdirRootInvalid { .. }
-        | CommandError::WorktreeExists { .. }
-        | CommandError::SessionWorkdirRequired
-        | CommandError::SessionWorkdirUnresolvable { .. }
-        | CommandError::SessionWorkdirNotAllowed { .. }
-        | CommandError::SessionRepoUrlRequired
-        | CommandError::SessionRepoUrlEmpty
-        | CommandError::SessionRepoUrlInvalidScheme { .. }
-        | CommandError::SessionFieldRemoteOnly { .. }
-        | CommandError::SessionFieldRequiresBranch { .. }
-        | CommandError::SessionRefInvalid { .. }
-        | CommandError::GitAuthUnsupportedUrl { .. }
-        | CommandError::GitAuthUnsupportedPlatform
-        | CommandError::GitAuthInvalid { .. }
-        | CommandError::GitAuthFailed { .. }
-        | CommandError::CredentialsLost
-        | CommandError::CommandSecretsLost
-        | CommandError::AgentNotFound { .. }
-        | CommandError::AgentNoLongerRunning { .. }
-        | CommandError::AgentNotRunning { .. }
-        | CommandError::AgentReplaced { .. }
-        | CommandError::AgentAmbiguous { .. }
-        | CommandError::AgentReferenceEmpty
-        | CommandError::AgentOwnerGone { .. } => err.to_string(),
-    };
-    format!("awman: {body}")
+    format_error_text(err.code(), &err.to_string())
+}
+
+/// [`format_error`] over an error's code and text, which is all a relayed
+/// command's result carries.
+pub(crate) fn format_error_text(code: &str, message: &str) -> String {
+    match cli_hint(code) {
+        Some(hint) => format!("awman: {message}\n  {hint}"),
+        None => format!("awman: {message}"),
+    }
+}
+
+/// The CLI's own next step for a failure code: where its help is.
+fn cli_hint(code: &str) -> Option<&'static str> {
+    match code {
+        failure_codes::UNKNOWN_SUBCOMMAND => Some("try `awman --help` for the full command list"),
+        _ => None,
+    }
 }
 
 /// Render a successful [`CommandOutcome`] to stdout and return the

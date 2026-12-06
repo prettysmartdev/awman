@@ -284,7 +284,10 @@ async fn final_review_reopens_while_the_agent_output_stays_available() {
     app.poll_dialog_requests();
     assert!(draw(&mut app, 100, 40).contains("Finish workflow"));
     press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
-    assert_eq!(answer_rx.try_recv().unwrap(), DialogResponse::Char('f'));
+    assert_eq!(
+        answer_rx.try_recv().unwrap(),
+        DialogResponse::Workflow(crate::data::dialog::WorkflowChoice::FinishWorkflow)
+    );
     assert!(!app.active_tab().shared.command_cancel.is_cancelled());
 }
 
@@ -845,8 +848,6 @@ async fn squad_waiting_and_timeout_are_visible_and_ctrl_c_drops_dialogs() {
     app.active_dialog = Some(Dialog::Notice {
         title: "command dialog".into(),
         body: "pending".into(),
-        copy_key: None,
-        copy_zshrc_snippet: None,
     });
     app.command_dialog_active = true;
     press(&mut app, KeyCode::Char('c'), KeyModifiers::CONTROL);

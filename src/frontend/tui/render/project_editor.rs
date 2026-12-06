@@ -211,7 +211,7 @@ fn issues(editor: &ProjectEditor, field: &ProjectEditorField, lines: &mut Vec<St
     for issue in editor.issues_for(field) {
         lines.push(format!(
             "    ! {} ({})",
-            with_remediation(&issue.message, &issue.code),
+            with_remediation(&issue.message, issue.code.as_str()),
             issue.code
         ));
     }
@@ -273,7 +273,7 @@ fn review_lines(editor: &ProjectEditor, lines: &mut Vec<String>) {
         for issue in &editor.issues {
             lines.push(format!(
                 "! {} ({})",
-                with_remediation(&issue.message, &issue.code),
+                with_remediation(&issue.message, issue.code.as_str()),
                 issue.code
             ));
         }
@@ -397,7 +397,7 @@ fn approval_lines(editor: &ProjectEditor, lines: &mut Vec<String>) {
         for issue in &review.issues {
             lines.push(format!(
                 "! {} ({})",
-                with_remediation(&issue.message, &issue.code),
+                with_remediation(&issue.message, issue.code.as_str()),
                 issue.code
             ));
         }

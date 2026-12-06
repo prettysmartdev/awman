@@ -1,5 +1,7 @@
 //! Project identity, configuration records and private persistence (Layer 0).
+pub mod error_code;
 pub mod id;
+pub use error_code::ProjectErrorCode;
 pub mod metadata;
 pub mod paths;
 pub mod store;

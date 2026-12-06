@@ -67,9 +67,9 @@ impl CommandOutcome {
         match self {
             Self::Relayed(result) => result.exit_code,
             Self::Attach(outcome) => outcome.exit_code,
-            Self::Chat(outcome) => outcome.exit_code.unwrap_or(1),
+            Self::Chat(outcome) => outcome.exit_code,
             Self::ExecWorkflow(outcome) => outcome.exit_code.unwrap_or(0),
-            Self::ExecPrompt(outcome) => outcome.exit_code.unwrap_or(1),
+            Self::ExecPrompt(outcome) => outcome.exit_code,
             Self::QueuePick(outcome) => outcome.exit_code.unwrap_or(1),
             Self::Agents(outcome) => outcome.exit_code(),
             // `remote exec --follow` reports the remote command's result.
@@ -92,29 +92,5 @@ impl CommandOutcome {
     pub fn is_partial_failure(&self) -> bool {
         matches!(self, Self::New(crate::command::commands::new::NewOutcome::Skill(skill))
             if skill.libraries.iter().any(|library| library.error.is_some()))
-    }
-}
-
-#[cfg(test)]
-mod wait_failure_tests {
-    use super::*;
-
-    #[test]
-    fn missing_chat_or_exec_exit_code_is_a_failure_projection() {
-        let chat = CommandOutcome::Chat(crate::command::commands::chat::ChatOutcome {
-            automation: None,
-            automation_final_message: None,
-            agent: None,
-            exit_code: None,
-        });
-        let exec =
-            CommandOutcome::ExecPrompt(crate::command::commands::exec_prompt::ExecPromptOutcome {
-                automation: None,
-                automation_final_message: None,
-                agent: None,
-                exit_code: None,
-            });
-        assert_eq!(chat.exit_code(), 1);
-        assert_eq!(exec.exit_code(), 1);
     }
 }

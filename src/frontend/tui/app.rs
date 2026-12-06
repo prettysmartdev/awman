@@ -438,8 +438,6 @@ impl App {
         self.active_dialog = Some(Dialog::Notice {
             title: "could not open squad".to_string(),
             body: message,
-            copy_key: None,
-            copy_zshrc_snippet: None,
         });
     }
 
@@ -1068,7 +1066,6 @@ impl App {
         if let Some(request) = request {
             let dialog = match request {
                 DialogRequest::YesNo { title, body } => Dialog::YesNo { title, body },
-                DialogRequest::YesNoCancel { title, body } => Dialog::YesNoCancel { title, body },
                 DialogRequest::TextInput {
                     title,
                     prompt,
@@ -1123,7 +1120,6 @@ impl App {
                     Dialog::KindSelect { title, options }
                 }
                 DialogRequest::WorkflowControlBoard(state) => Dialog::WorkflowControlBoard(state),
-                DialogRequest::WorkflowYoloCountdown(state) => Dialog::WorkflowYoloCountdown(state),
                 DialogRequest::WorkflowStepConfirm(state) => Dialog::WorkflowStepConfirm(state),
                 DialogRequest::MountScope(state) => Dialog::MountScope(state),
                 DialogRequest::AgentAuth(state) => Dialog::AgentAuth(state),
@@ -1182,20 +1178,8 @@ impl App {
                     }
                     Dialog::ConfigShow(state)
                 }
-                DialogRequest::Loading { title } => Dialog::Loading { title },
                 DialogRequest::Custom { title, body, keys } => Dialog::Custom { title, body, keys },
                 DialogRequest::Review(state) => Dialog::Review(state.into()),
-                DialogRequest::KeySetupNotice {
-                    title,
-                    body,
-                    copy_key,
-                    copy_zshrc_snippet,
-                } => Dialog::Notice {
-                    title,
-                    body,
-                    copy_key: Some(copy_key),
-                    copy_zshrc_snippet: Some(copy_zshrc_snippet),
-                },
             };
             self.active_dialog = Some(dialog);
             self.command_dialog_active = true;

@@ -2,6 +2,7 @@
 //! discarding any of them. The owning ProjectWorktreeSet holds the run lease.
 
 use super::*;
+use crate::data::project::ProjectErrorCode;
 
 #[derive(Clone)]
 pub(super) struct RecreateCheckout {
@@ -15,7 +16,7 @@ impl RecreateCheckout {
     fn blocked(&self, reason: impl std::fmt::Display) -> CommandError {
         CommandError::ProjectUnavailable {
             name: self.slug.clone(),
-            code: "project_worktree_recreate_blocked",
+            code: ProjectErrorCode::ProjectWorktreeRecreateBlocked,
             reason: format!(
                 "cannot recreate repository '{}' at {}: {reason}",
                 self.slug,
