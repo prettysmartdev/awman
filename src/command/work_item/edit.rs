@@ -144,6 +144,7 @@ pub struct DraftRunOutcome {
 /// runner does. The caller releases PTY state and replays queued messages
 /// after this returns.
 pub async fn wait_with_draft_sync(
+    label: &str,
     execution: &mut AgentExecution,
     runtime: std::sync::Arc<dyn crate::engine::agent_runtime::AgentRuntimeEngine>,
     sync: RunningDraftSync,
@@ -179,7 +180,7 @@ pub async fn wait_with_draft_sync(
                 {
                     sink.write_message(
                         crate::command::commands::agent_setup::stop_failed_message(
-                            "edit", &error,
+                            label, &error,
                         ),
                     );
                 }

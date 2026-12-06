@@ -290,7 +290,8 @@ fn authoring_helpers_retain_mount_identity_until_runtime_creation() {
                 initial_prompt: Some("Write the specification".into()),
                 ..Default::default()
             },
-            credentials: None,
+            credentials: Default::default(),
+            policy: Default::default(),
         },
         &mut frontend("new spec"),
     );

@@ -1562,7 +1562,8 @@ impl ExecWorkflowCommand {
             });
         }
         let credentials = credentials.credentials;
-        // `label` names the role.
+        // The leader's modes come from the policy step above, which the
+        // build step reports. `label` names the role.
         let mut reports = super::factory::BufferedLaunchReports::default();
         let instance = crate::command::launch::build_agent(
             &self.engines,

@@ -1,7 +1,6 @@
 //! `ExecPromptCommand` — one-shot prompt injection.
 
 use async_trait::async_trait;
-use serde::Serialize;
 
 use crate::command::commands::launch_policy::ModeRequest;
 use crate::command::commands::Command;
@@ -15,16 +14,7 @@ mod flags;
 
 pub use flags::ExecPromptCommandFlags;
 
-#[derive(Debug, Clone, Serialize)]
-pub struct ExecPromptOutcome {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub automation: Option<crate::data::automation_records::CommandAutomationResult>,
-    /// The last accepted turn's native-confirmed answer (automation only).
-    #[serde(skip)]
-    pub automation_final_message: Option<String>,
-    pub agent: Option<String>,
-    pub exit_code: Option<i32>,
-}
+pub type ExecPromptOutcome = crate::command::launch::SessionLaunchOutcome;
 
 /// `exec prompt`'s frontend: the shared prompted-session launch surface.
 pub trait ExecPromptCommandFrontend: SessionLaunchFrontend {}
@@ -185,7 +175,6 @@ impl Command for ExecPromptCommand {
 
         let flags = self.flags;
         let intent = SessionLaunch {
-            label: "exec prompt",
             command,
             agent: flags.agent,
             model: flags.model,
@@ -212,20 +201,14 @@ impl Command for ExecPromptCommand {
             prerequisites: self.prerequisites,
             admitted_project: self.admitted_project,
         };
-        let outcome = launch_session(
+        launch_session(
             &self.engines,
             self.session,
             intent,
             self.cancel,
             frontend.as_mut(),
         )
-        .await?;
-        Ok(ExecPromptOutcome {
-            automation: outcome.automation,
-            automation_final_message: outcome.automation_final_message,
-            agent: outcome.agent,
-            exit_code: outcome.exit_code,
-        })
+        .await
     }
 }
 

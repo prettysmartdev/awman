@@ -67,15 +67,14 @@ pub(super) async fn run(
         AuthoringRequest {
             label: LABEL,
             agent: &flags.agent,
-            other_guest_paths: collected
-                .directories
-                .iter()
-                .map(|d| std::path::PathBuf::from(&d.container))
-                .collect(),
+            other_guest_paths: crate::command::commands::launch_policy::overlay_guest_paths(
+                &collected,
+            ),
             modes: flags.authoring_modes(),
         },
         frontend,
-    )?;
+    )
+    .await?;
     // Work items may live in the primary repository independently of setup.
     // The resolver confines the read; the admitted plan must mount the target.
     let resolved = match (resolved, &prepared.project) {
@@ -106,18 +105,15 @@ pub(super) async fn run(
     let mut run_opts = run_options(flags);
     prepared.apply(&mut run_opts);
     let workspace_access = prepared.workspace_access();
+    let agent_policy = prepared.policy();
     let PreparedAuthoring {
         credentials,
         project: _admission,
         ..
     } = prepared;
     run_opts.command_secrets = engines.command_secrets();
-    run_opts.directory_overlays = collected.directories;
-    run_opts.ssh_directories = collected.ssh_directories;
-    run_opts.include_all_skills = collected.include_all_skills;
-    run_opts.named_skills = collected.named_skills;
-    run_opts.env_passthrough =
-        (!collected.env_passthrough.is_empty()).then_some(collected.env_passthrough);
+    let context_specs = collected.context_overlays.clone();
+    crate::command::commands::launch_policy::apply_collected_overlays(collected, &mut run_opts);
 
     match resolved {
         SpecEditTarget::Local {
@@ -134,13 +130,8 @@ pub(super) async fn run(
                 Some(access) => policy.with_workspace_access(access),
                 None => policy,
             };
-            let (context_overlays, system_prompt) = policy.resolve_context_overlays(
-                &collected.context_overlays,
-                &agent,
-                None,
-                None,
-                frontend,
-            )?;
+            let (context_overlays, system_prompt) =
+                policy.resolve_context_overlays(&context_specs, &agent, None, None, frontend)?;
             run_opts.context_overlays = context_overlays;
             run_opts.system_prompt = system_prompt;
             run_opts.initial_prompt = Some(prompt(
@@ -168,7 +159,8 @@ pub(super) async fn run(
                     label: LABEL,
                     agent: &agent,
                     run_opts,
-                    credentials: Some(credentials),
+                    credentials,
+                    policy: agent_policy,
                 },
                 command.cancel(),
                 frontend,
@@ -209,7 +201,8 @@ pub(super) async fn run(
                 RemoteSpecEdit {
                     agent: &agent,
                     run_opts,
-                    credentials: Some(credentials),
+                    credentials,
+                    policy: agent_policy,
                     source,
                     mode: DraftSyncMode::Update { issue },
                     seed: seed.clone(),

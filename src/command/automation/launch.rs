@@ -422,6 +422,7 @@ pub async fn run_interactive(
     runtime: Arc<dyn crate::engine::agent_runtime::AgentRuntimeEngine>,
     cancel: tokio_util::sync::CancellationToken,
     cancel_timeout: std::time::Duration,
+    on_started: impl FnOnce(&crate::engine::agent_runtime::AgentExecution),
 ) -> (
     Result<crate::engine::agent_runtime::AgentExitInfo, crate::engine::error::EngineError>,
     FinishedExecution,
@@ -470,6 +471,7 @@ pub async fn run_interactive(
             return (exit, finished);
         }
     };
+    on_started(&execution);
     let handle = execution.handle().clone();
     let mut cancel_handle = execution.cancel_handle();
     let stuck = execution.stuck_sender();
@@ -512,7 +514,7 @@ pub async fn run_interactive(
                     let runtime = runtime.clone();
                     let handle = handle.clone();
                     drop(tokio::task::spawn_blocking(move || {
-                        crate::command::commands::agents::kill::stop_and_remove_agent(
+                        crate::engine::agent_runtime::session::stop_and_remove_agent(
                             runtime.as_ref(),
                             &handle,
                         )

@@ -10,31 +10,35 @@
 //! Order (all before a seed, a stage or a remote draft exists):
 //! 1. agent selection, then its definition trust (a pending custom definition
 //!    is reviewed through the frontend or refused);
-//! 2. [`resolve_launch_plan`]: runtime capability, every binding's current
-//!    authorization, the setup Dockerfile containment and the mount layout;
-//! 3. [`preflight_project_agent`]: the agent can launch with this layout;
+//! 2. the policy step every launch uses (strict modes, modes the agent
+//!    cannot deliver, mount access);
+//! 3. [`admit_launch_plan`]: runtime capability, every binding's current
+//!    authorization, the setup Dockerfile containment and the mount layout,
+//!    and that the agent can launch with this layout;
 //! 4. the project use lease and, for a project-owned setup mount, the
 //!    writable setup lease;
 //! 5. a fresh read of the project record under those leases: still Ready, at
 //!    the pinned revision and metadata digest;
 //! 6. agent credentials.
 //!
-//! Default sessions run only steps 1 (selection) and 6, exactly as before.
+//! Default sessions skip steps 3–5.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::command::commands::launch_policy::agent_session::{resolve_agent, resolve_credentials};
+use crate::command::commands::launch_policy::{
+    AgentPolicyOutcome, AgentPolicyRequest, LaunchModeDecision, LaunchPolicy, ModeRequest,
+};
 use crate::command::dispatch::Engines;
 use crate::command::error::CommandError;
 use crate::command::launch::LaunchReportFrontend;
-use crate::command::project::launch_plan::{
-    preflight_project_agent, resolve_launch_plan, LaunchPlanRequest,
-};
+use crate::command::project::launch_plan::{admit_launch_plan, LaunchPlanRequest};
+use crate::data::agent_policy::ResolvedAgentPolicy;
 use crate::data::config::LaunchMode;
 use crate::data::message::{MessageLevel, UserMessage};
 use crate::data::project::{
-    ProjectLeaseStore, ProjectStatus, ProjectStore, ProjectUseLease, ResolvedProjectWorkspace,
+    ProjectStatus, ProjectStore, ProjectUseLease, ProjectUseOwner, ResolvedProjectWorkspace,
     SetupRoot,
 };
 use crate::data::session::{AgentName, Session};
@@ -156,9 +160,8 @@ pub struct PreparedAuthoring {
     pub agent: AgentName,
     pub credentials: AgentCredentials,
     pub project: Option<AdmittedAuthoring>,
-    /// The effective permission modes the policy step decided.
-    yolo: bool,
-    auto: bool,
+    /// What the policy step decided.
+    policy: AgentPolicyOutcome,
 }
 
 impl PreparedAuthoring {
@@ -167,18 +170,18 @@ impl PreparedAuthoring {
         self.project.as_ref().map(AdmittedAuthoring::access)
     }
 
+    /// The policy step's decision, reported by the build step.
+    pub fn policy(&self) -> ResolvedAgentPolicy {
+        self.policy.policy
+    }
+
     /// Bind run options to the admission: the admitted plan (a named
     /// project) and the effective permission modes the policy step decided.
     pub fn apply(&self, run: &mut AgentRunOptions) {
         if let Some(project) = &self.project {
             project.apply(run);
         }
-        run.yolo = self
-            .yolo
-            .then_some(crate::engine::container::options::YoloMode::Enabled);
-        run.auto = self
-            .auto
-            .then_some(crate::engine::container::options::AutoMode::Enabled);
+        self.policy.apply_modes(run);
     }
 }
 
@@ -196,17 +199,32 @@ pub struct AuthoringRequest<'a> {
 /// The permission modes and route facts an authoring command requests.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct AuthoringModes {
-    pub yolo: crate::command::commands::launch_policy::ModeRequest,
-    pub auto: crate::command::commands::launch_policy::ModeRequest,
+    pub yolo: ModeRequest,
+    pub auto: ModeRequest,
     pub allow_docker: bool,
     pub non_interactive: bool,
     pub model_requested: bool,
 }
 
-/// Resolve the agent, admit a named-project launch (see the module docs) and
-/// resolve credentials. Nothing is created on disk except the private lease
-/// markers, which are released when the result is dropped.
-pub fn prepare_authoring(
+impl AuthoringModes {
+    /// A creation command's request: `--yolo` and the route, nothing else.
+    pub fn yolo_only(yolo: bool, yolo_authorized: bool, non_interactive: bool) -> Self {
+        Self {
+            yolo: ModeRequest {
+                value: yolo,
+                explicit: yolo_authorized,
+            },
+            non_interactive,
+            ..Default::default()
+        }
+    }
+}
+
+/// Resolve the agent, run the policy step, admit a named-project launch (see
+/// the module docs) and resolve credentials. Nothing is created on disk
+/// except the private lease markers, which are released when the result is
+/// dropped.
+pub async fn prepare_authoring(
     engines: &Engines,
     session: &Session,
     request: AuthoringRequest<'_>,
@@ -217,28 +235,19 @@ pub fn prepare_authoring(
     // Review a custom definition before anything resolves it, for every
     // session: a Default authoring launch prompts exactly as chat does.
     crate::command::commands::agent_trust::ensure_agent_trusted(session, &agent, frontend)?;
-    let project = admit_authoring(engines, session, &agent, request.other_guest_paths)
-        .inspect_err(|e| {
-            frontend.write_message(UserMessage {
-                level: MessageLevel::Error,
-                text: format!("{label}: project launch was not admitted: {e}"),
-            });
-        })?;
     // The policy step every launch uses: strict modes, modes the agent
-    // cannot deliver, mount access. Still before anything exists on disk.
-    let access = project
-        .as_ref()
-        .map_or(WorkspaceAccess::ReadWrite, AdmittedAuthoring::access);
+    // cannot deliver, mount access. Authoring writes, so it asks for a
+    // writable workspace; it runs before any lease marker exists.
     let modes = request.modes;
-    let outcome = crate::command::commands::launch_policy::LaunchPolicy::for_session(session)
+    let policy = LaunchPolicy::for_session(session)
         .resolve_agent_policy(
-            crate::command::commands::launch_policy::AgentPolicyRequest {
+            AgentPolicyRequest {
                 agent: &agent,
                 plan: false,
                 yolo: modes.yolo,
                 auto: modes.auto,
-                requested_access: access,
-                launch: crate::command::commands::launch_policy::LaunchModeDecision::Stdio,
+                requested_access: WorkspaceAccess::ReadWrite,
+                launch: LaunchModeDecision::Stdio,
                 allow_docker: modes.allow_docker,
                 non_interactive: modes.non_interactive,
                 model_requested: modes.model_requested,
@@ -251,16 +260,22 @@ pub fn prepare_authoring(
                 text: format!("{label}: {e}"),
             });
         })?;
-    for notice in outcome.notices {
-        frontend.write_message(notice);
+    let project = admit_authoring(engines, session, &agent, request.other_guest_paths)
+        .inspect_err(|e| {
+            frontend.write_message(UserMessage {
+                level: MessageLevel::Error,
+                text: format!("{label}: project launch was not admitted: {e}"),
+            });
+        })?;
+    for notice in &policy.notices {
+        frontend.write_message(notice.clone());
     }
-    let credentials = resolve_credentials(engines, session, &agent, label, frontend)?;
+    let credentials = resolve_credentials(engines, session, &agent, label, frontend).await?;
     Ok(PreparedAuthoring {
         agent,
         credentials,
         project,
-        yolo: outcome.yolo,
-        auto: outcome.auto,
+        policy,
     })
 }
 
@@ -288,9 +303,9 @@ pub fn admit_authoring(
                 .into(),
         ));
     }
-    let plan = resolve_launch_plan(
+    let plan = admit_launch_plan(
         session,
-        runtime,
+        &engines.agent_engine,
         &engines.git_engine,
         LaunchPlanRequest {
             access: WorkspaceAccess::ReadWrite,
@@ -298,33 +313,21 @@ pub fn admit_authoring(
             other_guest_paths,
             checkouts: &[],
         },
+        LaunchMode::Stdio,
     )?
     .ok_or(CommandError::ProjectPlanMissing)?;
-    preflight_project_agent(
-        &plan,
-        &engines.agent_engine,
-        session,
-        agent,
-        LaunchMode::Stdio,
-    )?;
     let setup_root = pin.setup_root.clone();
     if setup_root.is_project_owned() && plan.setup_mount().is_none() {
         return Err(refused(
             "the project-owned setup source is not mounted by the launch plan".into(),
         ));
     }
-    let store = ProjectLeaseStore::from_env(session.env())?;
-    // The authoring agent runs on this runtime; record its endpoint so crash
-    // recovery only trusts an absence proof from the same endpoint.
-    let endpoint = crate::command::project::agent_launch::launch_endpoint(runtime);
-    let mut leases = vec![store.acquire_launch_use(
-        plan.project_id(),
-        crate::data::project::ProjectUseOwner::Invocation(uuid::Uuid::new_v4()),
-        endpoint.clone(),
-    )?];
-    if plan.setup_mount().is_some() {
-        leases.push(store.acquire_writable_setup_on(plan.project_id(), endpoint)?);
-    }
+    let leases = crate::command::project::agent_launch::leases_for(
+        ProjectUseOwner::Invocation(uuid::Uuid::new_v4()),
+        session,
+        Some(&plan),
+        runtime,
+    )?;
     // Under the leases nothing can edit or delete the project; prove the pin
     // still names the current approved record.
     let record = ProjectStore::from_env(session.env())?

@@ -13,17 +13,16 @@ use std::pin::Pin;
 
 use tokio_util::sync::CancellationToken;
 
-use super::admit::Admitted;
+use super::admit::{Admitted, Transport};
 use super::tail::LaunchTail;
 use super::{SessionLaunch, SessionLaunchFrontend, SessionLaunchOutcome, Started};
 use crate::command::automation::launch::{HeadlessRun, StartRequest};
 use crate::command::commands::agent_setup::stop_failed_message;
-use crate::command::commands::launch_policy::{LaunchModeDecision, LaunchPolicy};
+use crate::command::commands::launch_policy::LaunchPolicy;
 use crate::command::dispatch::Engines;
 use crate::command::error::CommandError;
-use crate::data::command_status::CANCELLED_EXIT_CODE;
 use crate::data::message::{MessageLevel, UserMessage};
-use crate::engine::agent_runtime::session::stop_cancelled_agent;
+use crate::engine::agent_runtime::session::{session_exit_code, stop_cancelled_agent};
 use crate::engine::agent_runtime::AgentExitInfo;
 use crate::engine::container::options::{AutoMode, YoloMode};
 use crate::engine::error::EngineError;
@@ -51,13 +50,13 @@ pub(crate) async fn run(
         admitted,
         cancel,
     };
-    let ran = match (intent.automation, admitted.withhold_task) {
-        (Some(mode), true) => interactive_automation(&route, started, mode, tail, frontend).await?,
-        _ if admitted.launch == LaunchModeDecision::Acp => {
-            acp(&route, started, tail, frontend).await?
+    let ran = match admitted.transport {
+        Transport::Stdio => stdio(&route, started, tail, frontend).await?,
+        Transport::Acp => acp(&route, started, tail, frontend).await?,
+        Transport::InteractiveAutomation(mode) => {
+            interactive_automation(&route, started, mode, tail, frontend).await?
         }
-        (None, _) => stdio(&route, started, tail, frontend).await?,
-        (Some(mode), false) => {
+        Transport::HeadlessAutomation(mode) => {
             let io = frontend.begin_agent_session();
             let ran = headless_automation(&route, started, mode, io, tail, frontend).await;
             frontend.wait_output_drained().await;
@@ -65,7 +64,7 @@ pub(crate) async fn run(
             ran?
         }
     };
-    LaunchPolicy::report_session_end(frontend, intent.label, &ran.exit);
+    LaunchPolicy::report_session_end(frontend, &intent.label(), &ran.exit);
     if let Some(finished) = &tail.automation_finished {
         crate::command::automation::launch::into_command_result(finished)?;
     }
@@ -87,11 +86,7 @@ pub(crate) async fn run(
 impl Ran {
     /// The exit code a frontend's session window reports when released.
     fn code(&self) -> i32 {
-        match (&self.exit, self.cancelled) {
-            (_, true) => CANCELLED_EXIT_CODE,
-            (Ok(exit), false) => exit.exit_code,
-            (Err(_), false) => 1,
-        }
+        session_exit_code(&self.exit, self.cancelled)
     }
 }
 
@@ -149,15 +144,8 @@ async fn stdio(
         admitted,
         cancel,
     } = *route;
-    let mut io = frontend.begin_agent_session();
-    if tail.has_profile() && started.run_opts.non_interactive {
-        tail.observe_native = true;
-        io = crate::engine::agent_output::native_observation::with_native_observation(
-            io,
-            admitted.definition.output_format,
-            tail.native_stream.clone(),
-        );
-    }
+    let io = frontend.begin_agent_session();
+    let io = tail.observe_native_output(io, &started.run_opts, &admitted.definition);
     let mismatch = tail.native_stream.mismatch.clone();
     let launched = tail.launch_marker();
     let outcome = crate::engine::agent_runtime::session::run(
@@ -172,7 +160,7 @@ async fn stdio(
         },
         &mut crate::command::commands::agent_setup::LaunchSessionFrontend {
             frontend,
-            label: intent.label,
+            label: &intent.label(),
             on_started: || launched.mark(),
         },
     )
@@ -214,7 +202,7 @@ async fn acp(
     let mut session =
         crate::engine::acp::AcpSession::from_transport(execution, transport, permissions)
             .with_agent_name(admitted.agent.as_str());
-    let (cwd, dirs) = &started.acp;
+    let crate::command::project::agent_launch::AcpPaths { cwd, dirs } = &started.acp;
     let driven = tokio::select! {
         biased;
         _ = cancel.cancelled() => None,
@@ -234,19 +222,21 @@ async fn acp(
         },
         Some(Err(error)) => {
             // A failed handshake: reap the container, report what it said.
-            let _ = session.shutdown().await;
+            if let Err(reap) = session.shutdown().await {
+                frontend.write_message(stop_failed_message(&intent.label(), &reap));
+            }
             report_diagnostics(&mut session, frontend);
             return Err(error.into());
         }
         None => {
             frontend.write_message(UserMessage {
                 level: MessageLevel::Warning,
-                text: format!("{}: cancelled; stopping the agent", intent.label),
+                text: format!("{}: cancelled; stopping the agent", intent.label()),
             });
             if let Err(error) =
                 stop_cancelled_agent(engines.runtime.clone(), handle, None, None).await
             {
-                frontend.write_message(stop_failed_message(intent.label, &error));
+                frontend.write_message(stop_failed_message(&intent.label(), &error));
             }
             Ran {
                 exit: session.shutdown().await,
@@ -263,7 +253,7 @@ fn report_diagnostics(
     frontend: &mut dyn SessionLaunchFrontend,
 ) {
     for message in session.take_diagnostics() {
-        frontend.write_message(message);
+        frontend.report_diagnostic(message);
     }
 }
 
@@ -279,18 +269,18 @@ async fn interactive_automation(
     let Route {
         engines, cancel, ..
     } = *route;
-    let host = frontend.automation_host();
-    let run = crate::command::automation::launch::start(start_request(
-        route, &started, tail, mode, host, true,
-    )?)?;
     let cancel_timeout = started
         .session
         .effective_config()
         .automation_timeouts()?
         .cancel
         .to_duration();
+    let host = frontend.automation_host();
+    let run = crate::command::automation::launch::start(start_request(
+        route, &started, tail, mode, host, true,
+    )?)?;
     let io = frontend.begin_agent_session();
-    tail.launch_marker().mark();
+    let launched = tail.launch_marker();
     let (exit, finished) = crate::command::automation::launch::run_interactive(
         run,
         started.instance,
@@ -298,6 +288,10 @@ async fn interactive_automation(
         engines.runtime.clone(),
         cancel.clone(),
         cancel_timeout,
+        |execution| {
+            launched.mark();
+            frontend.set_stuck_sender(execution.stuck_sender());
+        },
     )
     .await;
     let ran = Ran {
@@ -318,7 +312,7 @@ async fn headless_automation(
     route: &Route<'_>,
     started: Started,
     mode: crate::data::automation::AutomationMode,
-    mut io: Box<dyn crate::engine::agent_runtime::AgentFrontend>,
+    io: Box<dyn crate::engine::agent_runtime::AgentFrontend>,
     tail: &mut LaunchTail,
     frontend: &mut dyn SessionLaunchFrontend,
 ) -> Result<Ran, CommandError> {
@@ -332,14 +326,7 @@ async fn headless_automation(
         .task
         .clone()
         .ok_or_else(|| CommandError::InvalidRequest("headless automation needs a task".into()))?;
-    if tail.has_profile() && started.run_opts.non_interactive {
-        tail.observe_native = true;
-        io = crate::engine::agent_output::native_observation::with_native_observation(
-            io,
-            admitted.definition.output_format,
-            tail.native_stream.clone(),
-        );
-    }
+    let io = tail.observe_native_output(io, &started.run_opts, &admitted.definition);
     let host = frontend.automation_host();
     let mut run = HeadlessRun::start(
         start_request(route, &started, tail, mode, host, false)?,
@@ -400,17 +387,17 @@ async fn headless_automation(
         Err(why) => {
             let text = match why {
                 Interrupt::Storage => {
-                    format!("{}: storage failed; stopping the agent", intent.label)
+                    format!("{}: storage failed; stopping the agent", intent.label())
                 }
                 Interrupt::Cancel => {
                     cancelled = true;
-                    format!("{}: cancelled; stopping the agent", intent.label)
+                    format!("{}: cancelled; stopping the agent", intent.label())
                 }
                 Interrupt::Startup => {
                     run.startup_expired();
                     format!(
                         "{}: the agent did not start before the automation startup deadline; stopping it",
-                        intent.label
+                        intent.label()
                     )
                 }
             };
@@ -428,7 +415,7 @@ async fn headless_automation(
             )
             .await
             {
-                frontend.write_message(stop_failed_message(intent.label, &error));
+                frontend.write_message(stop_failed_message(&intent.label(), &error));
             }
             match tokio::time::timeout_at(deadline, &mut wait_rx).await {
                 Ok(result) => result.unwrap_or_else(|_| dropped()),

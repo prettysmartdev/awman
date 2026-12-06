@@ -6,6 +6,7 @@ use super::LaunchPolicy;
 use crate::command::dispatch::Engines;
 use crate::command::error::CommandError;
 use crate::command::launch::LaunchReportFrontend;
+use crate::data::agent_policy::ResolvedAgentPolicy;
 use crate::data::message::{MessageLevel, UserMessage};
 use crate::data::session::{AgentName, Session};
 use crate::engine::agent::AgentRunOptions;
@@ -18,7 +19,9 @@ pub struct AgentSessionRequest<'a> {
     pub agent: &'a AgentName,
     /// The caller supplies the prompt, overlays and mode flags.
     pub run_opts: AgentRunOptions,
-    pub credentials: Option<AgentCredentials>,
+    pub credentials: AgentCredentials,
+    /// The policy step's decision (`PreparedAuthoring::policy`).
+    pub policy: ResolvedAgentPolicy,
 }
 
 #[derive(Debug)]
@@ -40,11 +43,11 @@ pub fn build_instance(
         agent,
         run_opts,
         credentials,
+        policy,
     } = request;
     // Helper commands launch real executions too: retain the same source
     // identity guard, session environment and credential delivery as chat,
     // workflow steps and audits. Preview option bags do not carry that guard.
-    let empty_credentials = AgentCredentials::default();
     // The build step every launch shares: notices, the read-only report, the
     // build, then the facts of what was built.
     crate::command::launch::build_agent(
@@ -54,14 +57,9 @@ pub fn build_instance(
             run_opts,
             session,
             launch_engine: &engines.agent_engine,
-            credentials: credentials.as_ref().unwrap_or(&empty_credentials),
-            policy: None,
-            access: run_opts
-                .workspace_plan
-                .as_ref()
-                .map_or(crate::data::workspace::WorkspaceAccess::ReadWrite, |plan| {
-                    plan.access()
-                }),
+            credentials,
+            policy: Some(policy),
+            access: policy.workspace_access,
             step: None,
             facts: crate::data::launch_metadata::LaunchFacts::agent(
                 (*agent).clone(),
@@ -98,7 +96,7 @@ pub fn resolve_agent(
         })
 }
 
-pub fn resolve_credentials(
+pub async fn resolve_credentials(
     engines: &Engines,
     session: &Session,
     agent: &AgentName,
@@ -106,19 +104,19 @@ pub fn resolve_credentials(
     frontend: &mut dyn LaunchReportFrontend,
 ) -> Result<AgentCredentials, CommandError> {
     // The credentials step every launch shares (refreshed near expiry).
-    let resolved = crate::command::launch::credentials::launch_credentials(
+    let resolved = crate::command::launch::credentials::launch_credentials_async(
         engines,
         &engines.agent_engine,
         session,
         None,
         agent,
     )
-    .map_err(|e| {
+    .await
+    .inspect_err(|e| {
         frontend.write_message(UserMessage {
             level: MessageLevel::Error,
             text: format!("{label}: failed to resolve agent auth: {e}"),
         });
-        CommandError::from(e)
     })?;
     if let Some(warning) = resolved.warning {
         frontend.write_message(UserMessage {
@@ -184,13 +182,10 @@ pub async fn run_agent_session(
         Ok(outcome) => outcome,
         Err(error) => return Err(launch_failed(frontend, error.into())),
     };
+    let exit_code =
+        crate::engine::agent_runtime::session::session_exit_code(&outcome.exit, outcome.cancelled);
     outcome
         .exit
-        .map(|mut exit| {
-            if outcome.cancelled && exit.exit_code == 0 {
-                exit.exit_code = crate::data::command_status::CANCELLED_EXIT_CODE;
-            }
-            exit
-        })
+        .map(|exit| AgentExitInfo { exit_code, ..exit })
         .map_err(AgentSessionError::Wait)
 }

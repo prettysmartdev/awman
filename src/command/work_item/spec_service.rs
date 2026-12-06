@@ -304,22 +304,18 @@ pub(crate) async fn create_new_spec(
         crate::command::project::authoring::AuthoringRequest {
             label: LABEL,
             agent: &None,
-            other_guest_paths: collected
-                .directories
-                .iter()
-                .map(|d| PathBuf::from(&d.container))
-                .collect(),
-            modes: crate::command::project::authoring::AuthoringModes {
-                yolo: crate::command::commands::launch_policy::ModeRequest {
-                    value: flags.yolo,
-                    explicit: flags.yolo_authorized,
-                },
+            other_guest_paths: crate::command::commands::launch_policy::overlay_guest_paths(
+                &collected,
+            ),
+            modes: crate::command::project::authoring::AuthoringModes::yolo_only(
+                flags.yolo,
+                flags.yolo_authorized,
                 non_interactive,
-                ..Default::default()
-            },
+            ),
         },
         frontend,
-    )?;
+    )
+    .await?;
     let agent = prepared.agent.clone();
     let mut run_opts = AgentRunOptions {
         non_interactive,
@@ -330,6 +326,7 @@ pub(crate) async fn create_new_spec(
     };
     prepared.apply(&mut run_opts);
     let workspace_access = prepared.workspace_access();
+    let agent_policy = prepared.policy();
     let crate::command::project::authoring::PreparedAuthoring {
         credentials,
         project: admission,
@@ -406,12 +403,10 @@ pub(crate) async fn create_new_spec(
             };
             run_opts.context_overlays = context_overlays;
             run_opts.system_prompt = system_prompt;
-            run_opts.directory_overlays = collected.directories;
-            run_opts.ssh_directories = collected.ssh_directories;
-            run_opts.include_all_skills = collected.include_all_skills;
-            run_opts.named_skills = collected.named_skills;
-            run_opts.env_passthrough =
-                (!collected.env_passthrough.is_empty()).then_some(collected.env_passthrough);
+            crate::command::commands::launch_policy::apply_collected_overlays(
+                collected,
+                &mut run_opts,
+            );
             run_opts.initial_prompt = Some(render_new_spec_prompt(
                 &path,
                 kind.as_str(),
@@ -427,7 +422,8 @@ pub(crate) async fn create_new_spec(
                     label: LABEL,
                     agent: &agent,
                     run_opts,
-                    credentials: Some(credentials),
+                    credentials,
+                    policy: agent_policy,
                 },
                 cancel,
                 frontend,
@@ -478,7 +474,8 @@ pub(crate) async fn create_new_spec(
                 RemoteSpecEdit {
                     agent: &agent,
                     run_opts,
-                    credentials: Some(credentials),
+                    credentials,
+                    policy: agent_policy,
                     source,
                     mode: DraftSyncMode::Create {
                         title: title.clone(),
@@ -521,7 +518,9 @@ pub struct RemoteSpecEdit<'a> {
     pub agent: &'a AgentName,
     /// The run's flags; the prompt and context overlays are filled in here.
     pub run_opts: AgentRunOptions,
-    pub credentials: Option<AgentCredentials>,
+    pub credentials: AgentCredentials,
+    /// The policy step's decision (`PreparedAuthoring::policy`).
+    pub policy: crate::data::agent_policy::ResolvedAgentPolicy,
     pub source: Arc<dyn IssueSource>,
     pub mode: DraftSyncMode,
     /// Initial creation content. Updates always take the raw body from the
@@ -566,6 +565,7 @@ pub async fn run_remote_spec_edit_with_overlays(
         agent,
         mut run_opts,
         credentials,
+        policy: agent_policy,
         source,
         mode,
         seed,
@@ -640,12 +640,10 @@ pub async fn run_remote_spec_edit_with_overlays(
             Ok((context_overlays, system_prompt)) => {
                 run_opts.context_overlays = context_overlays;
                 run_opts.system_prompt = system_prompt;
-                run_opts.directory_overlays = collected.directories;
-                run_opts.ssh_directories = collected.ssh_directories;
-                run_opts.include_all_skills = collected.include_all_skills;
-                run_opts.named_skills = collected.named_skills;
-                run_opts.env_passthrough =
-                    (!collected.env_passthrough.is_empty()).then_some(collected.env_passthrough);
+                crate::command::commands::launch_policy::apply_collected_overlays(
+                    collected,
+                    &mut run_opts,
+                );
                 run_opts.initial_prompt = Some(prompt(&container_path));
                 build_instance(
                     engines,
@@ -655,6 +653,7 @@ pub async fn run_remote_spec_edit_with_overlays(
                         agent,
                         run_opts,
                         credentials,
+                        policy: agent_policy,
                     },
                     frontend,
                 )
@@ -700,6 +699,7 @@ pub async fn run_remote_spec_edit_with_overlays(
         git_root,
     });
     let outcome = wait_with_draft_sync(
+        label,
         &mut execution,
         engines.runtime.clone(),
         running,

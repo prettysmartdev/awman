@@ -1,7 +1,6 @@
 //! `ChatCommand` — freeform chat with the configured agent.
 
 use async_trait::async_trait;
-use serde::Serialize;
 
 use crate::command::commands::launch_policy::ModeRequest;
 use crate::command::commands::Command;
@@ -13,16 +12,7 @@ use crate::data::session::Session;
 mod flags;
 pub use flags::ChatCommandFlags;
 
-#[derive(Debug, Clone, Serialize)]
-pub struct ChatOutcome {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub automation: Option<crate::data::automation_records::CommandAutomationResult>,
-    /// The last accepted turn's native-confirmed answer (automation only).
-    #[serde(skip)]
-    pub automation_final_message: Option<String>,
-    pub agent: Option<String>,
-    pub exit_code: Option<i32>,
-}
+pub type ChatOutcome = crate::command::launch::SessionLaunchOutcome;
 
 /// `chat`'s frontend: the shared prompted-session launch surface.
 pub trait ChatCommandFrontend: SessionLaunchFrontend {}
@@ -106,7 +96,6 @@ impl Command for ChatCommand {
     ) -> Result<Self::Outcome, CommandError> {
         let flags = self.flags;
         let intent = SessionLaunch {
-            label: "chat",
             command: &["chat"],
             agent: flags.agent,
             model: flags.model,
@@ -133,19 +122,13 @@ impl Command for ChatCommand {
             prerequisites: Default::default(),
             admitted_project: self.admitted_project,
         };
-        let outcome = launch_session(
+        launch_session(
             &self.engines,
             self.session,
             intent,
             self.cancel,
             frontend.as_mut(),
         )
-        .await?;
-        Ok(ChatOutcome {
-            automation: outcome.automation,
-            automation_final_message: outcome.automation_final_message,
-            agent: outcome.agent,
-            exit_code: outcome.exit_code,
-        })
+        .await
     }
 }

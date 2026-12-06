@@ -190,8 +190,6 @@ fn selection_error(
     }
 }
 
-/// Select only through the workflow prerequisite frontend. This function is
-/// shared by static and dynamic commands and never performs I/O or allocation.
 /// The refusal of an ambiguous work item when nobody can choose (headless,
 /// check-only or a frontend that cannot ask): it names every verified
 /// candidate's exact reference. Shown, then returned.
@@ -210,7 +208,17 @@ pub fn refuse_ambiguous_work_item(
             "the work item reference is not ambiguous".into(),
         );
     };
-    let error = selection_error(&reference, project, &candidates, unavailable);
+    refuse_ambiguous(&reference, project, &candidates, unavailable, sink)
+}
+
+fn refuse_ambiguous(
+    reference: &str,
+    project: &str,
+    candidates: &[WorkItemCandidate],
+    unavailable: Vec<(String, String)>,
+    sink: &mut dyn crate::data::message::UserMessageSink,
+) -> crate::command::error::CommandError {
+    let error = selection_error(reference, project, candidates, unavailable);
     sink.write_message(UserMessage {
         level: MessageLevel::Error,
         text: error.to_string(),
@@ -218,6 +226,8 @@ pub fn refuse_ambiguous_work_item(
     error.into()
 }
 
+/// Select only through the workflow prerequisite frontend. This function is
+/// shared by static and dynamic commands and never performs I/O or allocation.
 pub fn review_discovered_work_item(
     discovery: WorkItemDiscovery,
     project: &str,
@@ -234,6 +244,15 @@ pub fn review_discovered_work_item(
             mut candidates,
             unavailable,
         } => {
+            if check_only || !frontend.can_ask_prerequisites() {
+                return Err(refuse_ambiguous(
+                    &reference,
+                    project,
+                    &candidates,
+                    unavailable,
+                    frontend,
+                ));
+            }
             let rows = candidates
                 .iter()
                 .enumerate()
@@ -248,17 +267,6 @@ pub fn review_discovered_work_item(
                     body.push_str(&format!("\n  {}: {}", safe_line(source), safe_line(reason)));
                 }
                 body.push_str("\nOnly verified candidates are listed below.");
-            }
-            if check_only || !frontend.can_ask_prerequisites() {
-                return Err(refuse_ambiguous_work_item(
-                    WorkItemDiscovery::Ambiguous {
-                        reference,
-                        candidates,
-                        unavailable,
-                    },
-                    project,
-                    frontend,
-                ));
             }
             let count = candidates.len();
             let labels = rows

@@ -4,12 +4,12 @@
 //! Each resource is handed to the [`LaunchTail`](super::tail::LaunchTail)
 //! as soon as it exists, so a later failure still cleans it up.
 
-use std::path::PathBuf;
-
-use super::admit::{guest_paths, Admitted};
+use super::admit::{base_run_options, Admitted, Transport};
 use super::tail::LaunchTail;
 use super::{SessionLaunch, SessionLaunchFrontend};
-use crate::command::commands::launch_policy::{settings_profile, LaunchModeDecision, LaunchPolicy};
+use crate::command::commands::launch_policy::{
+    apply_collected_overlays, settings_profile, LaunchPolicy,
+};
 use crate::command::commands::session_worktree::{
     prepare_project_session_worktrees, resolve_session_worktree,
 };
@@ -21,15 +21,14 @@ use crate::data::message::{MessageLevel, UserMessage};
 use crate::data::session::{AgentName, Session};
 use crate::engine::agent::AgentRunOptions;
 use crate::engine::auth::AgentCredentials;
-use crate::engine::container::options::{AutoMode, PlanMode, YoloMode};
+use crate::engine::container::options::PlanMode;
 
 /// The workspace session and everything the start stage needs.
 pub(crate) struct Prepared {
     pub session: Session,
     pub run_opts: AgentRunOptions,
     pub credentials: AgentCredentials,
-    /// ACP session working directory and additional directories.
-    pub acp: (PathBuf, Vec<String>),
+    pub acp: agent_launch::AcpPaths,
     pub automation_channel: Option<crate::engine::agent::automation::observer::ChannelMount>,
 }
 
@@ -114,48 +113,20 @@ pub(crate) async fn prepare(
     let plan = if checkouts.is_empty() {
         admitted.plan.clone()
     } else {
-        let plan = crate::command::project::launch_plan::resolve_launch_plan(
-            &session,
-            runtime,
-            &engines.git_engine,
-            crate::command::project::launch_plan::LaunchPlanRequest {
-                access: admitted.workspace_access,
-                agent: Some(agent),
-                other_guest_paths: guest_paths(&admitted.collected),
-                checkouts: &checkouts,
-            },
-        )?;
-        if let Some(plan) = &plan {
-            crate::command::project::launch_plan::preflight_project_agent(
-                plan,
-                &admitted.launch_engine,
-                &session,
-                agent,
-                admitted.launch_mode(),
-            )?;
-        }
-        plan
+        admitted.resolve_plan(engines, &session, &checkouts)?
     };
     tail.hold_leases(agent_launch::leases(&session, plan.as_deref(), runtime)?);
     let acp = agent_launch::acp_paths(plan.as_ref(), agent)?;
     LaunchPolicy::for_session(&session).warn_config(frontend);
 
-    // Settings profile.
-    let profile_run = AgentRunOptions {
-        workspace_plan: plan.clone(),
-        non_interactive: intent.non_interactive,
-        model: intent.model.clone(),
-        agent_flags: intent.agent_flags.clone(),
-        launch_mode: admitted.launch_mode(),
-        initial_prompt: intent.task.clone(),
-        ..Default::default()
-    };
+    // Settings profile, entered against the run's base options.
+    let base = base_run_options(intent, plan.clone(), admitted.launch_mode());
     tail.enter_profile(
         settings_profile::enter(
             &session,
             agent,
             &intent.profile,
-            &profile_run,
+            &base,
             &admitted.definition,
             engines.runtime.clone(),
         )
@@ -171,26 +142,14 @@ pub(crate) async fn prepare(
         level: MessageLevel::Info,
         text: "Resolving agent credentials…".into(),
     });
-    let credentials = {
-        let (engines, launch_engine, session, plan, agent) = (
-            engines.clone(),
-            admitted.launch_engine.clone(),
-            session.clone(),
-            plan.clone(),
-            agent.clone(),
-        );
-        tokio::task::spawn_blocking(move || {
-            super::credentials::launch_credentials(
-                &engines,
-                &launch_engine,
-                &session,
-                plan.as_deref(),
-                &agent,
-            )
-        })
-        .await
-        .map_err(|e| CommandError::Other(format!("resolving credentials failed: {e}")))??
-    };
+    let credentials = super::credentials::launch_credentials_async(
+        engines,
+        &admitted.launch_engine,
+        &session,
+        plan.as_ref(),
+        agent,
+    )
+    .await?;
     if let Some(warning) = credentials.warning {
         frontend.write_message(UserMessage {
             level: MessageLevel::Warning,
@@ -200,7 +159,7 @@ pub(crate) async fn prepare(
     let credentials = credentials.credentials;
 
     // Context, outputs and the read-only section, in that order.
-    let access = admitted.workspace_access;
+    let access = admitted.workspace_access();
     let context_policy = LaunchPolicy::for_session(&session)
         .with_git(&engines.git_engine)
         .with_workspace_access(access);
@@ -208,9 +167,8 @@ pub(crate) async fn prepare(
         Some(job) => context_policy.with_context_identities(job.contexts.clone()),
         None => context_policy,
     };
-    let collected = admitted.collected.clone();
     let (context_overlays, system_prompt) = context_policy.resolve_context_overlays(
-        &collected.context_overlays,
+        &admitted.collected.context_overlays,
         agent,
         None,
         None,
@@ -240,37 +198,18 @@ pub(crate) async fn prepare(
     );
 
     // The complete run options. `--plan` suppresses inherited yolo/auto.
-    let policy = &admitted.policy;
     let mut run_opts = AgentRunOptions {
-        workspace_plan: plan,
         native_session: intent.profile.agent_session.clone(),
         profile_state: tail.profile_run_state(),
         command_secrets: engines.command_secrets(),
-        yolo: policy.yolo.then_some(YoloMode::Enabled),
         yolo_authorized: intent.yolo.explicit,
-        auto: policy.auto.then_some(AutoMode::Enabled),
         plan: intent.plan.then_some(PlanMode::Enabled),
         allow_docker: intent.allow_docker,
-        non_interactive: intent.non_interactive,
         structured_output: intent.output_dir.is_some() || tail.has_profile(),
-        model: intent.model.clone(),
-        agent_flags: intent.agent_flags.clone(),
-        // ACP sends the task as its first turn; interactive automation
-        // delivers it once, guarded, after readiness.
-        initial_prompt: intent
-            .task
-            .clone()
-            .filter(|_| admitted.launch != LaunchModeDecision::Acp && !admitted.withhold_task),
-        env_passthrough: (!collected.env_passthrough.is_empty())
-            .then_some(collected.env_passthrough),
-        directory_overlays: collected.directories,
-        ssh_directories: collected.ssh_directories,
         command_mounts,
-        include_all_skills: collected.include_all_skills,
-        named_skills: collected.named_skills,
         system_prompt,
         context_overlays,
-        launch_mode: admitted.launch_mode(),
+        image_tag_override: admitted.job_image_tag.clone(),
         // A granted fixed identity reaches the container as GIT_* env, over
         // any repository or global `user.name`. A read-only launch ignores it.
         grant_env: if access.is_read_only() {
@@ -285,8 +224,15 @@ pub(crate) async fn prepare(
             .map(|identity| crate::engine::overlay::prerequisite_grants::identity_env(&identity))
             .unwrap_or_default()
         },
-        ..Default::default()
+        ..base
     };
+    // ACP sends the task as its first turn; interactive automation delivers
+    // it once, guarded, after readiness.
+    if admitted.transport == Transport::Acp || admitted.transport.withholds_task() {
+        run_opts.initial_prompt = None;
+    }
+    admitted.policy.apply_modes(&mut run_opts);
+    apply_collected_overlays(admitted.collected.clone(), &mut run_opts);
 
     if let Some(worktree) = tail.worktree() {
         run_opts.image_tag_override = Some(crate::data::image_tags::agent_image_tag(
@@ -310,7 +256,7 @@ pub(crate) async fn prepare(
 
     // Interactive automation mounts its execution-private lifecycle channel.
     let automation_channel = match tail.profile() {
-        Some(profile) if admitted.withhold_task => {
+        Some(profile) if admitted.transport.withholds_task() => {
             crate::command::automation::launch::prepare_channel(
                 &session,
                 &admitted.definition,
@@ -321,10 +267,6 @@ pub(crate) async fn prepare(
         _ => None,
     };
     run_opts.automation_channel = automation_channel.clone();
-    if let Some(job) = &intent.admitted_project {
-        // Re-checked once more right before the build (start stage).
-        run_opts.image_tag_override = Some(job.image_tag(agent)?);
-    }
 
     Ok(Prepared {
         session,
