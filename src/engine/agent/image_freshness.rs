@@ -186,19 +186,15 @@ impl SessionImageInputs {
     }
 
     /// The inputs of awman's default project recipe in this root, which an
-    /// installed base is compared with when the root has no recipe. Reads
-    /// the build context: call it on the blocking pool.
-    pub(crate) fn default_project_inputs(&self) -> InputsHash {
-        crate::data::image_inputs::project_inputs_at(
-            None,
-            &crate::data::image_inputs::DirBuildContext::new(&self.git_root),
-            &self
-                .project_dockerfile
-                .strip_prefix(&self.git_root)
-                .unwrap_or(&self.project_dockerfile)
-                .to_string_lossy(),
-        )
-        .hash
+    /// installed base is compared with when the root has no recipe, read
+    /// through [`Self::recipes`] as a recipe is. Reads the build context:
+    /// call it on the blocking pool.
+    pub(crate) fn default_project_inputs(&self) -> Result<InputsHash, EngineError> {
+        Ok(self
+            .recipes()
+            .default_project(&self.project_dockerfile)?
+            .1
+            .hash)
     }
 
     /// The build-lease store and the `dev.awman.repo` label of these
@@ -220,19 +216,47 @@ impl SessionImageInputs {
         tag: &str,
         no_cache: bool,
     ) -> Result<Option<StagedBuild>, EngineError> {
-        let Some(staged) =
-            stage_project_recipe(&self.data_home, &self.recipes(), &self.project_dockerfile)?
-        else {
-            return Ok(None);
-        };
-        let request =
-            self.staged_request(tag, &self.project_dockerfile, staged.file.path(), no_cache)?;
-        Ok(Some(StagedBuild {
+        match self.recipes().read_project(&self.project_dockerfile)? {
+            Some(read) => self.stage_project_recipe(read, tag, no_cache).map(Some),
+            None => Ok(None),
+        }
+    }
+
+    /// Stage awman's default project recipe, as
+    /// [`Self::default_project_inputs`] hashes it, for a build of `tag` in
+    /// this root (a root without its own recipe, such as a worker lease's
+    /// checkout). File I/O: call it on the blocking pool.
+    pub(crate) fn stage_default_project(
+        &self,
+        tag: &str,
+        no_cache: bool,
+    ) -> Result<StagedBuild, EngineError> {
+        let read = self.recipes().default_project(&self.project_dockerfile)?;
+        self.stage_project_recipe(read, tag, no_cache)
+    }
+
+    /// Stage a project recipe read (or provided) through [`Self::recipes`]
+    /// with the inputs it hashes as.
+    fn stage_project_recipe(
+        &self,
+        (recipe, inputs): (Recipe, crate::data::image_inputs::ProjectInputs),
+        tag: &str,
+        no_cache: bool,
+    ) -> Result<StagedBuild, EngineError> {
+        let staged = StagedProjectRecipe::stage(&self.data_home, &recipe, inputs)?;
+        let request = self.staged_request(
+            tag,
+            &self.project_dockerfile,
+            staged.file.path(),
+            &recipe.context,
+            no_cache,
+        )?;
+        Ok(StagedBuild {
             request,
             inputs: staged.hash.clone(),
             unresolved: staged.unresolved.clone(),
             _recipe: StagedCopy::Project { _copy: staged },
-        }))
+        })
     }
 
     /// The one reader of these images' recipes: confined (never through a
@@ -283,7 +307,7 @@ impl SessionImageInputs {
         crate::data::image_inputs::agent_inputs_hash_with(
             &recipe.bytes,
             project_id,
-            &crate::data::image_inputs::DirBuildContext::new(&self.git_root),
+            &recipe.build_context(),
             &format!(".awman/Dockerfile.{agent}"),
             &recipe.ignores,
         )
@@ -309,7 +333,8 @@ impl SessionImageInputs {
             recipe,
             base,
         )?;
-        let request = self.staged_request(tag, &dockerfile, pinned.path(), no_cache)?;
+        let request =
+            self.staged_request(tag, &dockerfile, pinned.path(), &recipe.context, no_cache)?;
         Ok(StagedBuild {
             request,
             inputs,
@@ -318,17 +343,22 @@ impl SessionImageInputs {
         })
     }
 
-    /// A runtime build of `tag` from `dockerfile`'s staged copy `staged`.
+    /// A runtime build of `tag` from `dockerfile`'s staged copy `staged`,
+    /// sent `context`: the root the recipe was read and hashed in
+    /// ([`Recipe::context`]), so the builder copies from the context the
+    /// inputs label describes. A project-owned root's context is its
+    /// project folder exactly ([`BuildRequest::for_setup_root`]).
     fn staged_request(
         &self,
         tag: &str,
         dockerfile: &Path,
         staged: &Path,
+        context: &Path,
         no_cache: bool,
     ) -> Result<BuildRequest, EngineError> {
         let mut request = match &self.setup_root {
             Some(root) => BuildRequest::for_setup_root(tag, dockerfile, root, no_cache)?,
-            None => BuildRequest::runtime(tag, dockerfile, &self.git_root, no_cache),
+            None => BuildRequest::runtime(tag, dockerfile, context, no_cache),
         };
         request.use_staged_recipe(staged);
         Ok(request)
@@ -349,15 +379,15 @@ pub(crate) struct StagedBuild {
 }
 
 impl StagedBuild {
-    /// A build of a recipe awman wrote itself from its own template (a
-    /// worker lease's default project recipe), which `inputs` hashes. The
-    /// caller owns the written file and keeps it until the build ends.
-    pub(crate) fn template(request: BuildRequest, inputs: InputsHash) -> Self {
+    /// A test build of `request`, labelled `inputs`, with no staged copy:
+    /// the caller owns whatever file `request` names.
+    #[cfg(test)]
+    pub(crate) fn unstaged(request: BuildRequest, inputs: InputsHash) -> Self {
         Self {
             request,
             inputs,
             unresolved: Vec::new(),
-            _recipe: StagedCopy::Template,
+            _recipe: StagedCopy::Unstaged,
         }
     }
 
@@ -381,8 +411,9 @@ enum StagedCopy {
     Agent {
         _copy: PinnedRecipe,
     },
-    /// awman's own template, written and kept by the caller.
-    Template,
+    /// A test build whose recipe the caller keeps.
+    #[cfg(test)]
+    Unstaged,
 }
 
 /// What a freshness pass does with an image that is not installed at all.
@@ -680,12 +711,24 @@ const MAX_RECIPE_LINKS: usize = 40;
 
 /// A build recipe read once through a [`RecipeReader`], with the two ignore
 /// policies read beside it (the root's `.dockerignore` and the recipe's own
-/// `<recipe>.dockerignore`). Its inputs hash covers exactly these bytes and
-/// its staged build is given exactly these bytes.
+/// `<recipe>.dockerignore`) and the build context root it was read in. Its
+/// inputs hash covers exactly these bytes and the `COPY`/`ADD` sources under
+/// `context`; its staged build is given exactly these bytes and `context`.
 #[derive(Debug, Clone)]
 pub(crate) struct Recipe {
     pub(crate) bytes: Vec<u8>,
     pub(crate) ignores: crate::data::image_inputs::IgnorePolicies,
+    /// The root as [`RecipeReader::context_root`] resolved it: both the
+    /// context the inputs hash reads and the context the build is sent.
+    pub(crate) context: PathBuf,
+}
+
+impl Recipe {
+    /// The build context this recipe's `COPY`/`ADD` sources are hashed
+    /// from: held, no-follow reads below [`Self::context`].
+    pub(crate) fn build_context(&self) -> crate::data::image_inputs::DirBuildContext {
+        crate::data::image_inputs::DirBuildContext::new(&self.context)
+    }
 }
 
 /// The one reader of a root's build recipes (`Dockerfile.dev` or the
@@ -747,17 +790,42 @@ impl RecipeReader {
         RepoDockerfilePaths::new(&self.root)
     }
 
+    /// The build context root every read, hash and build of this root
+    /// uses, resolved once per recipe. A confined root is used exactly as
+    /// given: it is opened from `/` without following a link in any
+    /// component. A repository root is canonicalized (a link above the
+    /// checkout, such as macOS's `/tmp` or a linked workspace folder, is
+    /// resolved; the checkout's ancestors are not agent-writable), so its
+    /// `COPY`/`ADD` sources are read and hashed rather than left
+    /// unreadable; links below it are never followed by that resolution.
+    /// A repository root that does not exist is returned as given, and
+    /// nothing is found under it. File I/O: call it on the blocking pool.
+    pub(crate) fn context_root(&self) -> Result<PathBuf, EngineError> {
+        if self.confined {
+            return Ok(self.root.clone());
+        }
+        match std::fs::canonicalize(&self.root) {
+            Ok(base) => Ok(base),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(self.root.clone()),
+            Err(source) => Err(EngineError::ImageRecipeUnusable {
+                path: self.root.clone(),
+                source,
+            }),
+        }
+    }
+
     /// The file at `path`, or `Ok(None)` when it does not exist. File I/O:
     /// call it on the blocking pool.
     pub(crate) fn read(&self, path: &Path) -> Result<Option<Vec<u8>>, EngineError> {
-        read_in_root(&self.root, path, !self.confined)
+        read_in_root(&self.root, &self.context_root()?, path, !self.confined)
     }
 
     /// The recipe at `path` and both of its ignore policies, each read
     /// once. `Ok(None)` when there is no recipe.
     pub(crate) fn read_recipe(&self, path: &Path) -> Result<Option<Recipe>, EngineError> {
-        match self.read(path)? {
-            Some(bytes) => self.with_ignores(path, bytes).map(Some),
+        let context = self.context_root()?;
+        match read_in_root(&self.root, &context, path, !self.confined)? {
+            Some(bytes) => self.recipe_in(context, path, bytes).map(Some),
             None => Ok(None),
         }
     }
@@ -765,14 +833,28 @@ impl RecipeReader {
     /// `bytes` (the recipe at `path`, read or about to be written) with
     /// both of its ignore policies read through this reader.
     pub(crate) fn with_ignores(&self, path: &Path, bytes: Vec<u8>) -> Result<Recipe, EngineError> {
+        self.recipe_in(self.context_root()?, path, bytes)
+    }
+
+    /// `bytes` as the recipe at `path` in the resolved root `context`, with
+    /// both ignore policies read there.
+    fn recipe_in(
+        &self,
+        context: PathBuf,
+        path: &Path,
+        bytes: Vec<u8>,
+    ) -> Result<Recipe, EngineError> {
         let mut recipe_ignore = path.as_os_str().to_owned();
         recipe_ignore.push(".dockerignore");
+        let read = |path: &Path| read_in_root(&self.root, &context, path, !self.confined);
+        let ignores = crate::data::image_inputs::IgnorePolicies {
+            root: read(&self.root.join(".dockerignore"))?,
+            recipe: read(Path::new(&recipe_ignore))?,
+        };
         Ok(Recipe {
             bytes,
-            ignores: crate::data::image_inputs::IgnorePolicies {
-                root: self.read(&self.root.join(".dockerignore"))?,
-                recipe: self.read(Path::new(&recipe_ignore))?,
-            },
+            ignores,
+            context,
         })
     }
 
@@ -786,16 +868,47 @@ impl RecipeReader {
         let Some(recipe) = self.read_recipe(dockerfile)? else {
             return Ok(None);
         };
-        let inputs = crate::data::image_inputs::project_inputs_with(
-            Some(&recipe.bytes),
-            &crate::data::image_inputs::DirBuildContext::new(&self.root),
-            &dockerfile
-                .strip_prefix(&self.root)
-                .unwrap_or(dockerfile)
-                .to_string_lossy(),
-            &recipe.ignores,
-        );
+        let inputs = self.project_inputs_of(&recipe, dockerfile);
         Ok(Some((recipe, inputs)))
+    }
+
+    /// awman's default project recipe as a build of it at `dockerfile`
+    /// (where this root has none) would use it, with this root's ignore
+    /// policies read through this reader, and the inputs of that build. A
+    /// root without its own recipe is compared with, and built from, this.
+    pub(crate) fn default_project(
+        &self,
+        dockerfile: &Path,
+    ) -> Result<(Recipe, crate::data::image_inputs::ProjectInputs), EngineError> {
+        let recipe = self.with_ignores(
+            dockerfile,
+            crate::data::templates::project_dockerfile_dev()
+                .as_bytes()
+                .to_vec(),
+        )?;
+        let mut inputs = self.project_inputs_of(&recipe, dockerfile);
+        inputs.dockerfile_present = false;
+        Ok((recipe, inputs))
+    }
+
+    /// The inputs of a project build of `recipe` (the recipe at
+    /// `dockerfile`): its bytes, its ignore policies as read, and the
+    /// sources it copies from its own context root.
+    fn project_inputs_of(
+        &self,
+        recipe: &Recipe,
+        dockerfile: &Path,
+    ) -> crate::data::image_inputs::ProjectInputs {
+        let relative = dockerfile
+            .strip_prefix(&self.root)
+            .or_else(|_| dockerfile.strip_prefix(&recipe.context))
+            .unwrap_or(dockerfile);
+        crate::data::image_inputs::project_inputs_with(
+            Some(&recipe.bytes),
+            &recipe.build_context(),
+            &relative.to_string_lossy(),
+            &recipe.ignores,
+        )
     }
 }
 
@@ -806,16 +919,16 @@ impl RecipeReader {
 /// (unless `follow_in_root` and it resolves inside `root`) are refused with
 /// [`EngineError::ImageRecipeUnusable`].
 ///
-/// With `follow_in_root` (a repository), `root` is canonicalized first (the
-/// held root is opened no-follow, so a link above the checkout such as
-/// macOS's `/tmp` must be resolved; the checkout's ancestors are not
-/// agent-writable) and links below it are resolved lexically
+/// `base` is `root` as [`RecipeReader::context_root`] resolved it: the held
+/// root is opened there. With `follow_in_root` (a repository) that is the
+/// canonical root, and links below it are resolved lexically
 /// ([`resolve_in_root`]); the resolved path is then opened no-follow, so a
 /// link swapped in after resolution is refused rather than followed.
 ///
 /// [`DirBuildContext::open_file`]: crate::data::image_inputs::DirBuildContext::open_file
 fn read_in_root(
     root: &Path,
+    base: &Path,
     path: &Path,
     follow_in_root: bool,
 ) -> Result<Option<Vec<u8>>, EngineError> {
@@ -830,21 +943,12 @@ fn read_in_root(
             format!("it is not inside its root {}", root.display()),
         ))
     };
-    let base = if follow_in_root {
-        match std::fs::canonicalize(root) {
-            Ok(base) => base,
-            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(unusable(error)),
-        }
-    } else {
-        root.to_path_buf()
-    };
     let relative = path
         .strip_prefix(root)
-        .or_else(|_| path.strip_prefix(&base))
+        .or_else(|_| path.strip_prefix(base))
         .map_err(|_| outside())?;
     let parts = if follow_in_root {
-        match resolve_in_root(&base, root, relative).map_err(unusable)? {
+        match resolve_in_root(base, root, relative).map_err(unusable)? {
             Some(parts) => parts,
             None => return Ok(None),
         }
@@ -862,7 +966,7 @@ fn read_in_root(
         return Err(outside());
     }
     let rel = parts.join("/");
-    let file = match crate::data::image_inputs::DirBuildContext::new(&base).open_file(&rel) {
+    let file = match crate::data::image_inputs::DirBuildContext::new(base).open_file(&rel) {
         Ok(file) => file,
         // The no-follow open reports a link or a special file as its last
         // component as missing (and a directory as refused); tell those from
@@ -1006,32 +1110,31 @@ fn stage_ignore(staged: &Path, policy: &[u8]) -> Result<PinnedIgnore, EngineErro
     Ok(PinnedIgnore(target))
 }
 
-/// Read the project recipe at `dockerfile` and its ignore policies once
-/// through `recipes`, hash those bytes and copy them privately, with the
-/// effective ignore policy beside the copy.
-fn stage_project_recipe(
-    data_home: &Path,
-    recipes: &RecipeReader,
-    dockerfile: &Path,
-) -> Result<Option<StagedProjectRecipe>, EngineError> {
-    let Some((recipe, inputs)) = recipes.read_project(dockerfile)? else {
-        return Ok(None);
-    };
-    let crate::data::image_inputs::ProjectInputs {
-        hash, unresolved, ..
-    } = inputs;
-    let staging = data_home.join("image-recipes");
-    crate::data::fs::private_files::create_private_dir(&staging)?;
-    let file =
-        tempfile::NamedTempFile::new_in(&staging).map_err(|e| EngineError::io(&staging, e))?;
-    std::fs::write(file.path(), &recipe.bytes).map_err(|e| EngineError::io(file.path(), e))?;
-    let ignore = stage_ignore(file.path(), recipe.ignores.effective())?;
-    Ok(Some(StagedProjectRecipe {
-        file,
-        _ignore: ignore,
-        hash,
-        unresolved,
-    }))
+impl StagedProjectRecipe {
+    /// Copy `recipe` (read once through a [`RecipeReader`] and hashed as
+    /// `inputs`) privately under `data_home`, with its effective ignore
+    /// policy beside the copy.
+    fn stage(
+        data_home: &Path,
+        recipe: &Recipe,
+        inputs: crate::data::image_inputs::ProjectInputs,
+    ) -> Result<Self, EngineError> {
+        let crate::data::image_inputs::ProjectInputs {
+            hash, unresolved, ..
+        } = inputs;
+        let staging = data_home.join("image-recipes");
+        crate::data::fs::private_files::create_private_dir(&staging)?;
+        let file =
+            tempfile::NamedTempFile::new_in(&staging).map_err(|e| EngineError::io(&staging, e))?;
+        std::fs::write(file.path(), &recipe.bytes).map_err(|e| EngineError::io(file.path(), e))?;
+        let ignore = stage_ignore(file.path(), recipe.ignores.effective())?;
+        Ok(Self {
+            file,
+            _ignore: ignore,
+            hash,
+            unresolved,
+        })
+    }
 }
 
 /// Removes a staged recipe's ignore file when the build is done.
@@ -2221,6 +2324,68 @@ mod prepare_tests {
         assert!(c.inputs.read_agent_recipe("a").unwrap().is_none());
         symlink("missing", &recipe).unwrap();
         assert!(c.inputs.read_agent_recipe("a").unwrap().is_none());
+    }
+
+    /// A repository reached through a linked parent (macOS's `/tmp`, a
+    /// linked workspace folder) hashes its `COPY`/`ADD` sources instead of
+    /// leaving them unreadable, so changing one rebuilds; the hashed context
+    /// is the context the build is sent. A confined root reached the same
+    /// way follows no link, so its recipe is refused.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_repository_under_a_linked_parent_hashes_its_copy_sources() {
+        let c = case("engine::agent::image_freshness::prepare_tests::linked_parent");
+        let linked = c.root.parent().unwrap().join("linked-parent");
+        std::os::unix::fs::symlink(c.root.parent().unwrap(), &linked).unwrap();
+        let alias = linked.join("context");
+        let canonical = std::fs::canonicalize(&c.root).unwrap();
+        std::fs::write(
+            c.root.join("Dockerfile.dev"),
+            "FROM scratch\nCOPY tool /tool\n",
+        )
+        .unwrap();
+        std::fs::write(c.root.join("tool"), "v1").unwrap();
+        std::fs::write(
+            c.root.join(".awman/Dockerfile.a"),
+            "FROM awman-x\nCOPY tool /tool\n",
+        )
+        .unwrap();
+        let mut inputs = c.inputs.clone();
+        inputs.git_root = alias.clone();
+        inputs.project_dockerfile = alias.join("Dockerfile.dev");
+
+        let (recipe, read) = inputs
+            .recipes()
+            .read_project(&inputs.project_dockerfile)
+            .unwrap()
+            .unwrap();
+        assert_eq!(recipe.context, canonical);
+        assert_eq!(read.files, ["tool"]);
+        assert!(read.unresolved.is_empty(), "{:?}", read.unresolved);
+        let build = inputs.stage_project("t", false).unwrap().unwrap();
+        assert_eq!(build.inputs, read.hash);
+        assert_eq!(
+            build.request.context, canonical,
+            "built from the hashed root"
+        );
+        let agent = inputs.read_agent_recipe("a").unwrap().unwrap();
+        let agent_hash = inputs.agent_inputs("a", &agent, "sha256:1");
+        let agent_build = inputs
+            .stage_agent("a", "t", &agent, "awman-x", agent_hash.clone(), false)
+            .unwrap();
+        assert_eq!(agent_build.request.context, canonical);
+        drop((build, agent_build));
+
+        std::fs::write(c.root.join("tool"), "v2").unwrap();
+        assert_ne!(inputs.project_inputs().unwrap(), Some(read.hash));
+        let agent = inputs.read_agent_recipe("a").unwrap().unwrap();
+        assert_ne!(inputs.agent_inputs("a", &agent, "sha256:1"), agent_hash);
+
+        // A confined root keeps following no link anywhere in its path.
+        assert!(matches!(
+            inputs.confined().read_agent_recipe("a"),
+            Err(EngineError::ImageRecipeUnusable { .. })
+        ));
     }
 
     /// Round 7 finding 2: both ignore policies are read once with the

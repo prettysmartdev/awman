@@ -2,7 +2,6 @@
 //! These run inside the preflight's bounded probe workers. They never provision
 //! recipes, take build leases, acquire images or alter pending-build receipts.
 use super::*;
-use crate::data::image_inputs::{project_inputs_at, DirBuildContext};
 use crate::data::session::{AgentName, Session};
 use crate::engine::agent::{preview_agent_dockerfile, AgentRegistry};
 use crate::engine::agent_runtime::ImageAcquisition;
@@ -81,7 +80,6 @@ impl AgentImagePreparer {
         tag: &str,
         agent: &str,
     ) -> Result<Option<String>, EngineError> {
-        let root = self.context.git_root.clone();
         let project_tag = self.project_tag();
         if self.runtime.capabilities().image_acquisition == ImageAcquisition::Build {
             let project = self.runtime.inspect_image(&project_tag)?;
@@ -133,19 +131,11 @@ impl AgentImagePreparer {
             let builder = self.builder();
             let control = BuildControl::source_build(self.cancel.clone());
             // Source builds use the default project recipe when none exists.
-            let expected = self.session_inputs().project_inputs()?.unwrap_or_else(|| {
-                project_inputs_at(
-                    None,
-                    &DirBuildContext::new(&root),
-                    &self
-                        .context
-                        .project_dockerfile
-                        .strip_prefix(&root)
-                        .unwrap_or(&self.context.project_dockerfile)
-                        .to_string_lossy(),
-                )
-                .hash
-            });
+            let inputs = self.session_inputs();
+            let expected = match inputs.project_inputs()? {
+                Some(expected) => expected,
+                None => inputs.default_project_inputs()?,
+            };
             let parent = ImageFreshness::from_image(
                 builder.inspect_metadata(&target, &project_tag, &control)?,
                 &expected,

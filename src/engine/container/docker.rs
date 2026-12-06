@@ -464,8 +464,21 @@ impl ContainerBackend for DockerBackend {
         on_line: &mut dyn FnMut(&str),
     ) -> Result<(), EngineError> {
         request.require_runtime_build()?;
-
-        host_cli_backend::cli_build_image(self.cli(), request, on_line)
+        // The build runs with BuildKit forced on, so a CLI without it
+        // refuses rather than falling back to the classic builder; say why.
+        match host_cli_backend::cli_build_image(self.cli(), request, on_line) {
+            Err(EngineError::ImageBuildExitNonzero { .. })
+                if host_cli_backend::cli_buildx_available(&self.cli(), request.cancel.clone())
+                    == Some(false) =>
+            {
+                Err(EngineError::ImageBuilder(
+                    crate::engine::error::BuilderFailure::BuildKitUnavailable {
+                        builder: "Docker".into(),
+                    },
+                ))
+            }
+            other => other,
+        }
     }
 
     fn import_image(

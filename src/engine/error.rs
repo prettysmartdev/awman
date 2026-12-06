@@ -910,6 +910,13 @@ pub enum BuilderFailure {
     )]
     UnsupportedBuildxDriver { endpoint: String, driver: String },
 
+    #[error(
+        "{builder} cannot build with BuildKit: `docker buildx` is missing or broken. awman builds \
+         images only with BuildKit, never the classic builder; install the Docker Buildx plugin \
+         (part of Docker Desktop; the `docker-buildx-plugin` package on Linux) and retry"
+    )]
+    BuildKitUnavailable { builder: String },
+
     #[error("`docker buildx inspect default` failed for {endpoint} (exit {exit_code}): {output}")]
     BuildxInspectFailed {
         endpoint: String,

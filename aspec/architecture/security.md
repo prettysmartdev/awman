@@ -202,11 +202,25 @@ The following rules refine the project contract below:
   repository root; that path is then opened no-follow, so a link swapped in after resolution is
   refused, and a link (or a configured path) out of the root is refused, never read. The lease
   path reads its agent recipes through the same reader on the blocking pool.
+  Each recipe read resolves its root once (`RecipeReader::context_root`): a repository's root is
+  canonicalized (a link above the checkout, such as macOS's `/tmp` or a linked workspace folder,
+  is resolved; nothing below the root is followed by that step), and a project-owned or lease
+  root is used as given, with no link followed anywhere in its path. The recipe's `COPY`/`ADD`
+  sources are hashed below that resolved root, through the same held no-follow reads, and the
+  build is sent exactly that directory as its context, so the inputs label describes the
+  context that was built. awman's default project template is hashed and staged through the
+  same reader.
   The ignore policy is part of the same single read: both ignore files are read with the
   recipe, those bytes are what the inputs hash covers, and the effective policy (the
   recipe-specific one, else the root's, else empty) is always written beside the staged copy
   as `<staged>.dockerignore`, so the builder never reads a live ignore file that could have
-  changed after hashing.
+  changed after hashing. Only BuildKit reads a Dockerfile-specific ignore file, so awman's own
+  builds always use BuildKit: every Docker build command sets `DOCKER_BUILDKIT=1` over the
+  user's environment (a user's `DOCKER_BUILDKIT=0` never reaches it), the builtin local builder
+  builds through `docker buildx build`, and a Docker CLI that cannot use BuildKit refuses the
+  build with `BuildKitUnavailable` (naming the Docker Buildx fix) instead of falling back to
+  the classic builder, which would apply the live context-root `.dockerignore`. Apple's
+  `container build` always builds with BuildKit.
   Guest links do not grant host access; host readers never follow a link out of the setup root.
 - Approval binds UUID, canonical folder identity, metadata digest and authorizing principal/scope.
   Every typed edit requires an approved base and reauthorizes the entire result; a rename cannot

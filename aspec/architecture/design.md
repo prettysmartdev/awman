@@ -320,9 +320,10 @@ pass) or a custom definition's recipe was rewritten; API session setup
 same pass (a failed rebuild keeps it and reports `image_stale`), so session
 setup is one pass with no separate refresh before it. Every image is built as
 a staged `ImageBuildSpec` through `AgentImagePreparer::build_if_needed`
-(only a `StagedBuild` makes one: a recipe staged from the bytes it hashed, or
-a template awman wrote itself): its recipe read once through the root's one
-`RecipeReader`, hashed, and
+(only a `StagedBuild` makes one: a recipe staged from the bytes it hashed,
+including awman's default project template for a root without one,
+`SessionImageInputs::stage_default_project`): its recipe read once through the
+root's one `RecipeReader`, hashed, and
 built from a private copy of exactly those bytes (an agent's pinned to the
 base tag) with that hash as its inputs label, under the cross-process build
 lease (an agent's build also holds the base's lease, keeping the parent it is
@@ -345,15 +346,34 @@ worker lease's checkout (`SessionImageInputs::recipes` when `setup_root` is
 set or the inputs are `confined`) follows no link. A repository follows a
 link only when it resolves lexically to a path inside the canonical root
 (`resolve_in_root`), which is then opened no-follow; a link or configured
-path out of the root is refused. `RecipeReader::read_recipe` returns a
-`Recipe`: the recipe bytes and both ignore files (`IgnorePolicies`: the root
-`.dockerignore` and `<recipe>.dockerignore`), read once. The inputs hash
+path out of the root is refused. The root itself is resolved once per recipe
+by `RecipeReader::context_root`: a repository's is canonicalized (a link
+above the checkout, such as macOS's `/tmp`, is resolved; its ancestors are
+not agent-writable), a confined root is used exactly as given and opened from
+`/` with no link followed in any component. `RecipeReader::read_recipe`
+returns a `Recipe`: the recipe bytes, both ignore files (`IgnorePolicies`:
+the root `.dockerignore` and `<recipe>.dockerignore`), read once, and that
+resolved root as `Recipe::context`. The `COPY`/`ADD` sources are hashed from
+`Recipe::context` (`Recipe::build_context`) and the staged build is sent that
+same directory as its context, so the hashed context is the built one, and a
+repository under a linked parent hashes its copied files instead of leaving
+them unreadable. awman's default project template is hashed and staged
+through the same reader (`RecipeReader::default_project`), so there is one
+way ignore files are read for hashing. The inputs hash
 covers exactly those policy bytes (`project_inputs_with`,
 `agent_inputs_hash_with`, which answer the two ignore paths from the read
 bytes instead of the live tree; a recipe without local `COPY`/`ADD` sources
 keeps its old hash), and staging always writes the effective policy
 (recipe-specific, else root, else empty) beside the copy as
-`<staged>.dockerignore`, so the builder never reads a live ignore file. A
+`<staged>.dockerignore`, so the builder never reads a live ignore file. That
+file is a BuildKit feature, so awman builds only with BuildKit: every Docker
+build command sets `DOCKER_BUILDKIT=1` over the inherited environment
+(`ContainerCli::build_command`; the builtin local builder's Docker commands
+likewise, and it builds through `docker buildx build`), and a Docker CLI
+without buildx refuses the build as
+`BuilderFailure::BuildKitUnavailable`, which names the fix; awman never
+falls back to the classic builder. Apple's `container build` always builds
+with BuildKit. A
 downloaded recipe is fetched asynchronously, read in chunks up to the same
 1 MiB bound (an oversize body is a failed download: the bundled template, else
 `AgentDockerfileDownloadFailed`), and published (`AgentRecipeUnwritable` on
