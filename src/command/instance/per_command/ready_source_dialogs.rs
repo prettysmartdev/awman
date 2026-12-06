@@ -204,6 +204,7 @@ fn confirm(preview: &ImageSourcePreview, ask: &mut Ask<'_>) -> ImageSourceAnswer
             (DONT_SAVE_KEY, "Don't save".into()),
         ],
         vec![],
+        crate::command::prompts::ABORT_LABEL.into(),
     )));
     match response {
         Some(DialogResponse::Char(SAVE_KEY)) => ImageSourceAnswer::Confirmed,

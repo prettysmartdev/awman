@@ -164,7 +164,10 @@ versions. Existing files are not deleted or renamed by path resolution.
 - Hold a key, label or dismissal answer of their own: every keyed question
   is a Layer 2 `command::prompts` constructor, rendered by the instance
   frontend's `pick_from_keyed_prompt` (TUI, web, relayed CLI) or the CLI's
-  `pick_from_prompt`, which both decode the key through the prompt
+  `pick_from_prompt`, which both decode the key through the prompt. What
+  Esc is called comes from `prompts::dismiss_label` (the dismissal
+  answer's label, or `prompts::ABORT_LABEL` when dismissing aborts), so
+  `Custom` and `Review` requests always carry a `dismiss_label`
 
 **Interrupts.** Process signals belong to Layer 3; Layers 0–2 never read
 them. A frontend hands a command the invocation's cancellation token

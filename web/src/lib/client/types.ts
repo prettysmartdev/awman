@@ -1139,7 +1139,8 @@ export interface ReviewRequest {
   gated_keys: string[];
   /** The digit keys pick one of several long candidates (a frontend that pins short key hints may list their labels with the body). */
   candidates: boolean;
-  dismiss_label: string | null;
+  /** What Esc answers, always named by Layer 2 (prompts::dismiss_label). */
+  dismiss_label: string;
 }
 
 // Rust: data::dialog::DialogRequest (tag = "kind", rename_all = snake_case; newtype variants flatten their state)
@@ -1157,8 +1158,8 @@ export type DialogRequest =
   | ({ kind: 'workflow_step_confirm' } & WorkflowStepConfirmState)
   | ({ kind: 'mount_scope' } & MountScopeState)
   | { kind: 'config_show'; rows: ConfigShowRow[]; selected: number; rejected: ConfigShowRejectedEdit | null }
-  /** A Layer 2 prompt flattened to its keys; dismiss_label names what Esc answers (absent: Esc aborts). */
-  | { kind: 'custom'; title: string; body: string; keys: KeyChoice[]; dismiss_label?: string }
+  /** A Layer 2 prompt flattened to its keys; dismiss_label names what Esc answers (prompts::ABORT_LABEL when it aborts). */
+  | { kind: 'custom'; title: string; body: string; keys: KeyChoice[]; dismiss_label: string }
   | ({ kind: 'review' } & ReviewRequest);
 
 export type DialogRequestKind = DialogRequest['kind'];

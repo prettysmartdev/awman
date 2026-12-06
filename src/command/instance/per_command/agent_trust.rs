@@ -5,7 +5,7 @@
 use crate::command::commands::agent_trust::{AgentTrustFrontend, AgentTrustReview, TrustDecision};
 use crate::command::error::CommandError;
 use crate::command::instance::frontend::InstanceCommandFrontend;
-use crate::data::dialog::{DialogRequest, DialogResponse, ReviewRequest};
+use crate::data::dialog::{DialogRequest, DialogResponse, ReviewBody};
 use crate::data::prompt::Prompt;
 
 impl AgentTrustFrontend for InstanceCommandFrontend {
@@ -25,16 +25,13 @@ impl AgentTrustFrontend for InstanceCommandFrontend {
             .filter(|choice| choice.value == TrustDecision::Approve)
             .map(|choice| choice.key)
             .collect();
-        let response = self.ask_dialog(DialogRequest::Review(ReviewRequest::new(
-            prompt.title.clone(),
-            prompt.body.clone(),
-            prompt
-                .choices
-                .iter()
-                .map(|choice| (choice.key, choice.label.clone()))
-                .collect(),
-            gated_keys,
-        )))?;
+        let response = self.ask_dialog(DialogRequest::Review(
+            crate::command::prompts::review_request(
+                prompt,
+                ReviewBody::Exact(prompt.body.clone()),
+                gated_keys,
+            ),
+        ))?;
         let answer = match response {
             DialogResponse::Char(key) => prompt.answer_for_key(key),
             _ => None,

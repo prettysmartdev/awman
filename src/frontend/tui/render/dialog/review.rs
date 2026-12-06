@@ -384,8 +384,10 @@ pub(crate) fn render_review(state: &ReviewState, area: Rect, frame: &mut Frame) 
             )));
         }
     }
-    let dismiss = state.dismiss_label.as_deref().unwrap_or("cancel");
-    keys.push(Line::from(Span::styled(format!("[Esc] {dismiss}"), dim)));
+    keys.push(Line::from(Span::styled(
+        format!("[Esc] {}", state.dismiss_label),
+        dim,
+    )));
 
     // Lay out: the note sits in the footer (after a rule) unless that would
     // leave the body fewer than MIN_BODY_ROWS rows, in which case it is the
@@ -508,7 +510,11 @@ mod selection_tests {
         for (width, height) in [(100, 32), (80, 24), (48, 16)] {
             let mut state: ReviewState = ReviewRequest {
                 candidates: true,
-                ..ReviewRequest::question(&prompt, ReviewBody::Prose(prompt.body.clone()))
+                ..crate::command::prompts::review_request(
+                    &prompt,
+                    ReviewBody::Prose(prompt.body.clone()),
+                    Vec::new(),
+                )
             }
             .into();
             let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
@@ -527,7 +533,7 @@ mod selection_tests {
                 "{width}x{height}: {text}"
             );
             assert!(text.contains("[n] More choices"), "{text}");
-            assert!(text.contains("[Esc] cancel"), "{text}");
+            assert!(text.contains("[Esc] Cancel"), "{text}");
             assert!(state.max_scroll.get() > 0);
             assert!(state.accepts('7'));
             state.scroll = state.max_scroll.get();

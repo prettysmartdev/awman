@@ -40,9 +40,9 @@ describe('engine dialogs', () => {
   it.each([['Mount the Git root', 'mount_git_root'], ['Mount the current directory only', 'mount_current_dir_only'], ['Abort', 'abort']] as const)('mount scope %s answers the prompt decision %s', (label, value) => { const h = show(request('mount_scope')); expect(screen.getByText(request('mount_scope').prompt.body)).toBeTruthy(); fireEvent.click(screen.getByRole('button', { name: label })); answer(h, { kind: 'mount_scope', value }); });
   it.each([['r', 'mount_git_root'], ['c', 'mount_current_dir_only'], ['a', 'abort']] as const)('mount scope key %s is the prompt\'s own key for %s', (key, value) => { const h = show(request('mount_scope')); fireEvent.keyDown(screen.getByRole('button', { name: 'Abort' }), { key }); answer(h, { kind: 'mount_scope', value }); });
   it('mount scope has no web-owned key, and prompt keys are case-sensitive', () => { const h = show(request('mount_scope')); for (const key of ['g', 'R', 'C']) fireEvent.keyDown(screen.getByRole('button', { name: 'Abort' }), { key }); expect(h.send).not.toHaveBeenCalled(); });
-  it('names the custom dismissal after the prompt\'s answer', () => { const r = request('custom'); const h = show(r); fireEvent.click(screen.getByRole('button', { name: r.dismiss_label ?? 'missing' })); answer(h, { kind: 'dismissed' }); cleanup(); show({ ...r, dismiss_label: undefined }); expect(screen.getByRole('button', { name: 'Cancel' })).toBeTruthy(); });
+  it('names the custom dismissal after the prompt\'s answer', () => { const r = request('custom'); const h = show(r); fireEvent.click(screen.getByRole('button', { name: r.dismiss_label })); answer(h, { kind: 'dismissed' }); cleanup(); show({ ...r, dismiss_label: 'Stop here' }); expect(screen.getByRole('button', { name: 'Stop here' })).toBeTruthy(); expect(screen.queryByRole('button', { name: 'Cancel' })).toBeNull(); });
   it('renders offered custom choices', () => { const h = show(request('custom')); fireEvent.click(screen.getByRole('button', { name: 'Squash' })); answer(h, { kind: 'char', value: 's' }); });
-  it('uses request-provided character choices without interpreting body HTML', () => { const h = show({ kind: 'custom', title: '<script>bad</script>', body: '<img src=x onerror=bad()>', keys: [['x', 'Continue']] }); expect(document.querySelector('img,script')).toBeNull(); fireEvent.keyDown(screen.getByRole('button', { name: 'Continue' }), { key: 'x' }); answer(h, { kind: 'char', value: 'x' }); });
+  it('uses request-provided character choices without interpreting body HTML', () => { const h = show({ kind: 'custom', title: '<script>bad</script>', body: '<img src=x onerror=bad()>', keys: [['x', 'Continue']], dismiss_label: 'Cancel' }); expect(document.querySelector('img,script')).toBeNull(); fireEvent.keyDown(screen.getByRole('button', { name: 'Continue' }), { key: 'x' }); answer(h, { kind: 'char', value: 'x' }); });
   it('keeps review approval gated until the entire body is visible', () => {
     const original = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'scrollHeight'); Object.defineProperty(HTMLElement.prototype, 'scrollHeight', { configurable: true, get: () => 1000 });
     try { const h = show(request('review')); const approve = screen.getByRole('button', { name: 'Approve' }) as HTMLButtonElement; expect(approve.disabled).toBe(true); const body = screen.getByLabelText('Review body'); Object.defineProperty(body, 'clientHeight', { value: 400 }); Object.defineProperty(body, 'scrollTop', { value: 600, writable: true }); fireEvent.scroll(body); expect(approve.disabled).toBe(false); fireEvent.click(approve); answer(h, { kind: 'char', value: 'a' }); } finally { if (original) Object.defineProperty(HTMLElement.prototype, 'scrollHeight', original); else Reflect.deleteProperty(HTMLElement.prototype, 'scrollHeight'); }
@@ -77,4 +77,16 @@ it('labels work item candidates and submits the selected engine key', () => {
   const h = show({ ...request('review'), title: 'Choose the work item', body: { kind: 'prose', value: 'Choose the source for this run.' }, keys: [['1', 'API work item'], ['2', 'Web work item']], gated_keys: [], candidates: true });
   fireEvent.click(screen.getByRole('button', { name: 'Web work item' }));
   answer(h, { kind: 'char', value: '2' });
+});
+
+it('Enter answers a review\'s own Enter choice, and a gated one only once the body is read', () => {
+  const base = { ...request('review'), title: 'Prerequisite', body: { kind: 'prose' as const, value: 'Build the image?' }, keys: [['\n', 'Continue'], ['n', 'Skip']] as [string, string][], candidates: false };
+  let h = show({ ...base, gated_keys: [] });
+  fireEvent.keyDown(document, { key: 'Enter' }); answer(h, { kind: 'char', value: '\n' }); cleanup();
+  h = show({ ...base, gated_keys: ['\n'] });
+  fireEvent.keyDown(document, { key: 'Enter' });
+  // jsdom lays nothing out, so the body reads as scrolled to its end.
+  answer(h, { kind: 'char', value: '\n' }); cleanup();
+  h = show({ kind: 'custom', title: 'Pick', body: '', keys: [['a', 'One'], ['b', 'Two']], dismiss_label: 'Cancel' });
+  fireEvent.keyDown(document, { key: 'Enter' }); expect(h.send).not.toHaveBeenCalled();
 });

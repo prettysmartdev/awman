@@ -7,8 +7,9 @@
 //! | config home (`config.json`) | `$AWMAN_HOME` | `$XDG_CONFIG_HOME/awman` | `~/.awman` |
 //! | data home (everything else) | `$AWMAN_HOME` | `$XDG_DATA_HOME/awman` | `~/.awman` |
 //!
-//! Under the data home: `data/awman.db`, `data/repos/<hash>/state.json`,
-//! `api/`, `squad/`, `attach/`, `builtin/`, and the other data dirs.
+//! Under the data home: `data/awman.db`, `data/repos/<hash>/` (per-repo
+//! state such as owner-private agent profiles), `api/`, `squad/`, `attach/`,
+//! `builtin/`, and the other data dirs.
 use std::path::{Path, PathBuf};
 
 use crate::data::config::env::{Env, EnvSnapshot};

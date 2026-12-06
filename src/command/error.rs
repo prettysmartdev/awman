@@ -1245,6 +1245,7 @@ impl CommandError {
             CommandError::ProjectLeaseUnsupported => P::ProjectLeaseUnsupported,
             CommandError::ProjectInUse { .. } => P::ProjectInUse,
             CommandError::ProjectWorktreePlainDirectory { .. } => P::ProjectWorktreePlainDirectory,
+            CommandError::ProjectAgentImageUnavailable { .. } => P::ProjectAgentImageUnavailable,
             CommandError::Project(e) => e.code,
             _ => return None,
         })
@@ -1288,6 +1289,7 @@ impl CommandError {
             | CommandError::ProjectLeaseUnsupported
             | CommandError::ProjectInUse { .. }
             | CommandError::ProjectWorktreePlainDirectory { .. }
+            | CommandError::ProjectAgentImageUnavailable { .. }
             | CommandError::Project(_) => self
                 .project_code()
                 .map_or(outcome_codes::INTERNAL, ProjectErrorCode::as_str),
@@ -1319,7 +1321,6 @@ impl CommandError {
             CommandError::WorkflowRepairExhausted { error, .. }
             | CommandError::LeaderConfigured { error, .. }
             | CommandError::SquadImagePreparationFailed { error, .. } => error.code(),
-            CommandError::ProjectAgentImageUnavailable { .. } => "project_agent_image_unavailable",
             CommandError::AgentDefinitionDeclined { .. } => "agent_definition_declined",
             CommandError::AuthoringWorkspaceReadOnly { .. } => "authoring_workspace_read_only",
             CommandError::SeedExists { .. } => "seed_exists",
@@ -1465,5 +1466,84 @@ mod engine_crossing_tests {
             CommandError::from(engine),
             CommandError::ProfileOwnerRequired
         ));
+    }
+}
+
+#[cfg(test)]
+mod http_status_tests {
+    use super::*;
+
+    fn project_code_named(code: &str) -> Option<ProjectErrorCode> {
+        serde_json::from_value(serde_json::Value::String(code.into())).ok()
+    }
+
+    /// One code, one HTTP status: a command failure whose code is also a
+    /// project code reports that project code's status, whichever type
+    /// carries it.
+    #[test]
+    fn a_code_shared_with_a_project_code_has_its_status() {
+        let image = || CommandError::ProjectAgentImageUnavailable {
+            name: "demo".into(),
+            source: Box::new(EngineError::Other("build failed".into())),
+        };
+        let mut errors = vec![
+            image(),
+            CommandError::LeaderConfigured {
+                origin: "config".into(),
+                error: Box::new(image()),
+            },
+            CommandError::InvalidRequest("bad".into()),
+            CommandError::InvalidArgumentValue {
+                command: vec!["exec".into()],
+                argument: "prompt".into(),
+                reason: "empty".into(),
+            },
+            CommandError::OptionPending {
+                command: vec!["exec".into()],
+                option: None,
+            },
+            CommandError::ProjectPlanMissing,
+            CommandError::ProjectContextScope,
+            CommandError::ProjectObserverForbidden,
+            CommandError::ProjectLeaseUnsupported,
+            CommandError::ProjectSetupNotProjectOwned,
+            CommandError::ProjectInUse {
+                name: "demo".into(),
+                sessions: 1,
+            },
+            CommandError::Project(ProjectOpErrorData {
+                code: ProjectErrorCode::InvalidRequest,
+                message: "bad".into(),
+            }),
+            CommandError::Project(ProjectOpErrorData {
+                code: ProjectErrorCode::NotFound,
+                message: "gone".into(),
+            }),
+        ];
+        errors.extend(crate::data::agent_failure::ALL.iter().map(|code| {
+            CommandError::AutomationFailed {
+                code: (*code).into(),
+                message: String::new(),
+                automation: None,
+                final_message: None,
+            }
+        }));
+        let mut shared = 0;
+        for error in &errors {
+            let Some(project) = project_code_named(error.code()) else {
+                continue;
+            };
+            shared += 1;
+            assert_eq!(
+                error.http_status(),
+                project.http_status(),
+                "{} ({error:?})",
+                error.code()
+            );
+        }
+        assert!(
+            shared >= 13,
+            "every listed project-coded failure was checked"
+        );
     }
 }

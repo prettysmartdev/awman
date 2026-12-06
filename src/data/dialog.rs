@@ -68,9 +68,9 @@ pub enum DialogRequest {
         body: String,
         keys: Vec<(char, String)>,
         /// What Esc (`Dismissed`) is called: the label of the prompt's
-        /// `default_on_dismiss` choice. `None` when dismissal aborts.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        dismiss_label: Option<String>,
+        /// `default_on_dismiss` choice, or `prompts::ABORT_LABEL` when
+        /// dismissal aborts (`prompts::dismiss_label`).
+        dismiss_label: String,
     },
     /// A keyed question whose body scrolls under a footer that is always on
     /// screen (the note, the keys and the Esc hint). Used for the trust
@@ -408,7 +408,9 @@ pub struct ReviewRequest {
     /// body instead.
     #[serde(default)]
     pub candidates: bool,
-    pub dismiss_label: Option<String>,
+    /// What Esc (`Dismissed`) is called; always named by Layer 2
+    /// (`prompts::dismiss_label`).
+    pub dismiss_label: String,
 }
 impl ReviewRequest {
     pub fn new(
@@ -416,6 +418,7 @@ impl ReviewRequest {
         body: String,
         keys: Vec<(char, String)>,
         gated_keys: Vec<char>,
+        dismiss_label: String,
     ) -> Self {
         Self {
             title,
@@ -424,34 +427,8 @@ impl ReviewRequest {
             keys,
             gated_keys,
             candidates: false,
-            dismiss_label: None,
-        }
-    }
-
-    /// A question with no gated key: `body` scrolls, Esc answers
-    /// `default_on_dismiss` and is labelled with that choice.
-    pub fn question<D: PartialEq>(prompt: &Prompt<D>, body: ReviewBody) -> Self {
-        let dismiss_label = prompt.default_on_dismiss.as_ref().and_then(|default| {
-            prompt
-                .choices
-                .iter()
-                .find(|choice| &choice.value == default)
-                .map(|choice| choice.label.clone())
-        });
-        Self {
             dismiss_label,
-            ..Self::new(
-                prompt.title.clone(),
-                String::new(),
-                prompt
-                    .choices
-                    .iter()
-                    .map(|choice| (choice.key, choice.label.clone()))
-                    .collect(),
-                Vec::new(),
-            )
         }
-        .with_body(body)
     }
 
     pub fn with_body(mut self, body: ReviewBody) -> Self {

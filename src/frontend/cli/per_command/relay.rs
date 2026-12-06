@@ -103,7 +103,7 @@ fn render(
             dismiss_label,
         } => {
             eprintln!("awman: {}", safe_line(&title));
-            keyed(&safe_text(&body), &keys, dismiss_label.as_deref())?
+            keyed(&safe_text(&body), &keys, &dismiss_label)?
         }
         DialogRequest::Review(review) => {
             use crate::data::dialog::ReviewBody;
@@ -115,11 +115,7 @@ fn render(
             if !review.note.is_empty() {
                 eprintln!("awman: {}", safe_line(&review.note));
             }
-            keyed(
-                &safe_text(&body),
-                &review.keys,
-                review.dismiss_label.as_deref(),
-            )?
+            keyed(&safe_text(&body), &review.keys, &review.dismiss_label)?
         }
         DialogRequest::WorkflowStepConfirm(state) => {
             eprintln!("awman: {}", safe_line(&state.question));
@@ -162,19 +158,22 @@ fn safe_prompt<D: Clone>(
 fn keyed(
     body: &str,
     keys: &[(char, String)],
-    dismiss_label: Option<&str>,
+    dismiss_label: &str,
 ) -> Result<DialogResponse, CommandError> {
-    use super::helpers::{read_key_choice, KeyAnswer};
+    use super::helpers::{dismissal_answers, read_key_choice, KeyAnswer};
     eprintln!("awman: {body}");
     let keys: Vec<(char, String)> = keys
         .iter()
         .map(|(key, label)| (*key, safe_line(label)))
         .collect();
-    let dismiss_label = dismiss_label.map(safe_line);
-    Ok(match read_key_choice(&keys, dismiss_label.as_deref())? {
-        KeyAnswer::Key(key) => DialogResponse::Char(key),
-        KeyAnswer::Dismissed | KeyAnswer::Eof => DialogResponse::Dismissed,
-    })
+    let dismiss_label = safe_line(dismiss_label);
+    let empty_dismisses = dismissal_answers(&keys, &dismiss_label);
+    Ok(
+        match read_key_choice(&keys, &dismiss_label, empty_dismisses)? {
+            KeyAnswer::Key(key) => DialogResponse::Char(key),
+            KeyAnswer::Dismissed | KeyAnswer::Eof => DialogResponse::Dismissed,
+        },
+    )
 }
 
 /// Render the wire completion using the same outcome renderers as a builtin

@@ -432,11 +432,19 @@ code-keyed table to the relayed code and message.
   headless CLI answers from its profile without asking.
 - Every other keyed question (worktree, merge-back, resume, capacity, init
   and ready questions, queue checkout) is a Layer 2 `Prompt<D>` sent as a
-  `custom` dialog whose `dismiss_label` names what Esc answers, and decoded
-  through the same prompt, so a key means the same answer in the TUI, the
-  web, a relayed CLI and a local CLI. The CLI reads a typed key or its
-  number; an empty answer is the dismissal (or a `'\n'` choice when the
-  prompt has one), and anything else is asked again. Ctrl-C aborts the
+  `custom` dialog (or a scrolling `review`), and decoded through the same
+  prompt, so a key means the same answer in the TUI, the web, a relayed CLI
+  and a local CLI. Layer 2 always names Esc: `dismiss_label` is the label of
+  the prompt's dismissal answer, or `prompts::ABORT_LABEL` ("Cancel") when
+  dismissing aborts; every frontend shows that label and none has a
+  fallback of its own. A `'\n'` choice is answered with Enter in every
+  frontend (a gated one only once the review's body has been read); a
+  single-key `custom` question also takes Enter as its one choice, and any
+  other multi-key question requires its key. The CLI reads a typed key or
+  its number; an empty answer is the `'\n'` choice when the prompt has
+  one, otherwise the dismissal when it answers one of the choices, and
+  anything else (including an empty answer to a question whose dismissal
+  aborts) is asked again. Ctrl-C aborts the
   command (exit 130) and is never an answer. A commit message dismissed with
   Esc commits nothing.
   Workflow-control routing belongs to the command lifetime: replacing a

@@ -479,7 +479,7 @@ pub(super) fn read_workflow_choice(
         .collect();
     // The keys, the Esc line and the answer line.
     lines += keys.len() + 2;
-    let response = match read_key_choice(&keys, Some(dismiss_label))? {
+    let response = match read_key_choice(&keys, dismiss_label, true)? {
         KeyAnswer::Key(key) => workflow_choice_for_key(choices, key)
             .map(DialogResponse::Workflow)
             .unwrap_or(DialogResponse::Dismissed),

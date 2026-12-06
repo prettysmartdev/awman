@@ -229,10 +229,12 @@ impl ProjectErrorCode {
 
     /// The HTTP status of a failure with this code (WI 0045 §11.5): a
     /// missing project is 404, a refusal to act on someone else's project
-    /// 403, a conflict with the project's current state 409, and anything
-    /// else the project cannot do 422.
+    /// 403, a conflict with the project's current state 409, a malformed
+    /// request 400 (`invalid_request`, the API-wide code and status), and
+    /// anything else the project cannot do 422.
     pub fn http_status(self) -> u16 {
         match self {
+            Self::InvalidRequest => 400,
             Self::NotFound | Self::ProjectNotFound => 404,
             Self::ProjectBindingUnauthorized | Self::ProjectObserverForbidden => 403,
             Self::ProjectDirConflict
@@ -241,7 +243,6 @@ impl ProjectErrorCode {
             | Self::ProjectNeedsApproval
             | Self::ProjectRevisionConflict => 409,
             Self::IncompatibleRepoPolicy
-            | Self::InvalidRequest
             | Self::ProjectAdmissionAdoptionRequired
             | Self::ProjectAdmissionCallerMismatch
             | Self::ProjectAdmissionConfigChanged

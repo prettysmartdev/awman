@@ -6,8 +6,7 @@
 //!
 //! - `show`: one row per key in table order (map entries under their map's
 //!   header), with the global, repo and effective value, the layer the
-//!   effective value comes from, and the type; sensitive values masked. Then
-//!   a read-only `state` section naming the per-repo `state.json`.
+//!   effective value comes from, and the type; sensitive values masked.
 //! - `get`: the same row for one key.
 //! - `set` / `unset`: write one file — chosen by the key's scope unless
 //!   `--global`, `--repo` or `--task <name>` names one — print the file

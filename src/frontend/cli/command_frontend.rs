@@ -369,7 +369,7 @@ impl CliFrontend {
         &self,
         prompt: &Prompt<D>,
     ) -> Result<D, CommandError> {
-        use super::per_command::helpers::{dismiss_label, read_key_choice, KeyAnswer};
+        use super::per_command::helpers::{read_key_choice, KeyAnswer};
         let unavailable = || match prompt.default_on_dismiss.clone() {
             Some(value) => Ok(value),
             None => Err(CommandError::InteractiveInputUnavailable {
@@ -388,7 +388,8 @@ impl CliFrontend {
             .iter()
             .map(|choice| (choice.key, choice.label.clone()))
             .collect();
-        match read_key_choice(&keys, dismiss_label(prompt))? {
+        let dismiss_label = crate::command::prompts::dismiss_label(prompt);
+        match read_key_choice(&keys, &dismiss_label, prompt.default_on_dismiss.is_some())? {
             KeyAnswer::Key(key) => prompt.answer_for_key(key).ok_or(CommandError::Aborted),
             KeyAnswer::Dismissed => prompt
                 .default_on_dismiss

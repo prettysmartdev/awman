@@ -377,12 +377,15 @@ pub(crate) enum KeyAnswer {
 
 /// Show `keys` (a Layer 2 prompt's choices) and read one of them: the key
 /// itself or its 1-based position. An empty line takes the `'\n'` choice
-/// when there is one and dismisses when the question has a dismissal answer
-/// (`dismiss_label`); anything else is asked again, so a typo never answers.
-/// Every keyed question the CLI is asked, local or relayed, reads here.
+/// when there is one and dismisses when `empty_dismisses` (the dismissal
+/// answers the question rather than aborting it); anything else is asked
+/// again, so a typo never answers. Esc is always listed under the name
+/// Layer 2 gave it (`dismiss_label`). Every keyed question the CLI is asked,
+/// local or relayed, reads here.
 pub(crate) fn read_key_choice(
     keys: &[(char, String)],
-    dismiss_label: Option<&str>,
+    dismiss_label: &str,
+    empty_dismisses: bool,
 ) -> Result<KeyAnswer, CommandError> {
     for (key, label) in keys {
         match key {
@@ -390,9 +393,7 @@ pub(crate) fn read_key_choice(
             key => eprintln!("  [{key}] {label}"),
         }
     }
-    if let Some(label) = dismiss_label {
-        eprintln!("  [Esc] {label}");
-    }
+    eprintln!("  [Esc] {dismiss_label}");
     let typable: Vec<String> = keys
         .iter()
         .filter(|(key, _)| *key != '\n')
@@ -412,7 +413,7 @@ pub(crate) fn read_key_choice(
             if keys.iter().any(|(key, _)| *key == '\n') {
                 return Ok(KeyAnswer::Key('\n'));
             }
-            if dismiss_label.is_some() {
+            if empty_dismisses {
                 return Ok(KeyAnswer::Dismissed);
             }
             continue;
@@ -435,14 +436,12 @@ pub(crate) fn read_key_choice(
     }
 }
 
-/// The label of `prompt`'s dismissal answer, when it is one of its choices.
-pub(crate) fn dismiss_label<D: PartialEq>(prompt: &Prompt<D>) -> Option<&str> {
-    let default = prompt.default_on_dismiss.as_ref()?;
-    prompt
-        .choices
-        .iter()
-        .find(|choice| &choice.value == default)
-        .map(|choice| choice.label.as_str())
+/// Whether a relayed question's dismissal answers one of its choices: Layer
+/// 2 names the dismissal after its `default_on_dismiss` choice
+/// (`prompts::dismiss_label`), so a label that is one of `keys` is an answer
+/// and any other (`prompts::ABORT_LABEL`) aborts.
+pub(crate) fn dismissal_answers(keys: &[(char, String)], dismiss_label: &str) -> bool {
+    keys.iter().any(|(_, label)| label == dismiss_label)
 }
 
 /// A keyed question answered by a single key press, without Enter: a
@@ -455,9 +454,7 @@ pub(crate) fn press_key<D: Clone + PartialEq>(prompt: &Prompt<D>) -> Result<D, C
             key => eprintln!("  [{key}] {}", choice.label),
         }
     }
-    if let Some(label) = dismiss_label(prompt) {
-        eprintln!("  [Esc] {label}");
-    }
+    eprintln!("  [Esc] {}", crate::command::prompts::dismiss_label(prompt));
     let read = read_keys(|key| match key.code {
         KeyCode::Esc => Some(None),
         _ if is_ctrl(&key, 'd') => Some(None),
@@ -670,7 +667,7 @@ mod tests {
         ));
         let _keys = ScriptedKeys::install([ctrl('c')]);
         assert!(matches!(
-            read_key_choice(&[('y', "Yes".into())], Some("No")),
+            read_key_choice(&[('y', "Yes".into())], "No", true),
             Err(CommandError::Aborted)
         ));
     }
@@ -680,17 +677,17 @@ mod tests {
         let keys = [('c', "Commit".to_string()), ('a', "Abort".to_string())];
         let _script = ScriptedKeys::install(line("x").into_iter().chain(line("2")));
         assert_eq!(
-            read_key_choice(&keys, Some("Abort")).unwrap(),
+            read_key_choice(&keys, "Abort", true).unwrap(),
             KeyAnswer::Key('a')
         );
         let _script = ScriptedKeys::install(line(""));
         assert_eq!(
-            read_key_choice(&keys, Some("Abort")).unwrap(),
+            read_key_choice(&keys, "Abort", true).unwrap(),
             KeyAnswer::Dismissed
         );
         let _script = ScriptedKeys::install(line("").into_iter().chain(line("c")));
         assert_eq!(
-            read_key_choice(&keys, None).unwrap(),
+            read_key_choice(&keys, "Cancel", false).unwrap(),
             KeyAnswer::Key('c'),
             "no dismissal answer: an empty line asks again"
         );

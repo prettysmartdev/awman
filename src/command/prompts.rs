@@ -21,7 +21,7 @@ use crate::command::commands::workflow_prerequisites::{
 use crate::command::dispatch::catalogue::{CommandCatalogue, FlagDefault};
 use crate::command::dispatch::frontend_action::FrontendAction;
 use crate::command::work_item::spec_service::WorkItemKind;
-use crate::data::dialog::MountScopeDecision;
+use crate::data::dialog::{MountScopeDecision, ReviewBody, ReviewRequest};
 use crate::data::fs::task_store::MountScope;
 use crate::data::prompt::{Choice, Prompt, TextPrompt};
 use crate::data::workflow_prerequisites::{PrerequisiteCheck, Remediation};
@@ -44,6 +44,48 @@ pub use worktree::{
     commit_message, dirty_merge_target, existing_worktree, merge_fix_launch, merge_mode,
     post_workflow_action, pre_worktree_uncommitted, worktree_cleanup, worktree_commit_before_merge,
 };
+
+/// What Esc is called on a question whose dismissal aborts the command
+/// (`default_on_dismiss` is `None`). The one spelling every frontend shows.
+pub const ABORT_LABEL: &str = "Cancel";
+
+/// What Esc is called on `prompt`: the label of its `default_on_dismiss`
+/// choice, or [`ABORT_LABEL`] when dismissing aborts. Layer 2 always names
+/// the dismissal, so no frontend writes a fallback of its own.
+pub fn dismiss_label<D: PartialEq>(prompt: &Prompt<D>) -> String {
+    prompt
+        .default_on_dismiss
+        .as_ref()
+        .and_then(|default| {
+            prompt
+                .choices
+                .iter()
+                .find(|choice| &choice.value == default)
+        })
+        .map_or_else(|| ABORT_LABEL.to_string(), |choice| choice.label.clone())
+}
+
+/// `prompt` asked as a scrolling review: its choices under their own keys,
+/// `gated_keys` accepted only once the body has been read, and Esc named by
+/// [`dismiss_label`].
+pub fn review_request<D: PartialEq>(
+    prompt: &Prompt<D>,
+    body: ReviewBody,
+    gated_keys: Vec<char>,
+) -> ReviewRequest {
+    ReviewRequest::new(
+        prompt.title.clone(),
+        String::new(),
+        prompt
+            .choices
+            .iter()
+            .map(|choice| (choice.key, choice.label.clone()))
+            .collect(),
+        gated_keys,
+        dismiss_label(prompt),
+    )
+    .with_body(body)
+}
 
 /// Which kind of work item `awman new spec` is creating.
 ///
@@ -1117,6 +1159,28 @@ pub fn prerequisite_report(
         choices,
         Some(!matches!(next, PrerequisiteReportNext::Questions { .. })),
     )
+}
+
+#[cfg(test)]
+mod dismiss_label_tests {
+    use super::*;
+
+    /// Layer 2 always names Esc: the dismissal answer's label, or the one
+    /// abort label when dismissing aborts. No frontend writes its own.
+    #[test]
+    fn every_prompt_names_its_dismissal() {
+        assert_eq!(dismiss_label(&merge_mode("feature")), "Leave branch alone");
+        assert_eq!(dismiss_label(&work_item_kind()), ABORT_LABEL);
+
+        let review = review_request(
+            &work_item_kind(),
+            ReviewBody::Prose("Pick one".into()),
+            vec!['1'],
+        );
+        assert_eq!(review.dismiss_label, ABORT_LABEL);
+        assert_eq!(review.gated_keys, vec!['1']);
+        assert_eq!(review.keys.len(), work_item_kind().choices.len());
+    }
 }
 
 /// Choice values of [`frontend_prompt`] prompts: the wire contract the web

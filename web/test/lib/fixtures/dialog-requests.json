@@ -215,7 +215,7 @@
     ],
     "gated_keys": [],
     "candidates": false,
-    "dismiss_label": null
+    "dismiss_label": "Cancel"
   },
   {
     "kind": "review",

@@ -407,13 +407,6 @@ impl InstanceCommandFrontend {
         &self,
         prompt: &crate::data::prompt::Prompt<D>,
     ) -> Result<D, CommandError> {
-        let dismiss_label = prompt.default_on_dismiss.as_ref().and_then(|default| {
-            prompt
-                .choices
-                .iter()
-                .find(|choice| &choice.value == default)
-                .map(|choice| choice.label.clone())
-        });
         let response = self.ask_dialog(DialogRequest::Custom {
             title: prompt.title.clone(),
             body: prompt.body.clone(),
@@ -422,7 +415,7 @@ impl InstanceCommandFrontend {
                 .iter()
                 .map(|choice| (choice.key, choice.label.clone()))
                 .collect(),
-            dismiss_label,
+            dismiss_label: crate::command::prompts::dismiss_label(prompt),
         })?;
         let answer = match response {
             DialogResponse::Char(key) => prompt.answer_for_key(key),

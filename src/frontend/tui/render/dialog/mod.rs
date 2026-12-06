@@ -80,7 +80,7 @@ pub(super) fn render_dialog(dialog: &dialogs::Dialog, area: Rect, frame: &mut Fr
             body,
             keys,
             dismiss_label,
-        } => misc::render_custom(title, body, keys, dismiss_label.as_deref(), area, frame),
+        } => misc::render_custom(title, body, keys, dismiss_label, area, frame),
         dialogs::Dialog::Review(state) => review::render_review(state, area, frame),
         dialogs::Dialog::FatalError { title, body } => {
             misc::render_fatal_error(title, body, area, frame)

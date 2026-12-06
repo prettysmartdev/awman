@@ -17,12 +17,8 @@ pub(crate) fn render_mount_scope(state: &dialogs::MountScopeState, area: Rect, f
         .iter()
         .map(|c| (c.key, c.label.clone()))
         .collect();
-    let dismiss = prompt
-        .default_on_dismiss
-        .as_ref()
-        .and_then(|d| prompt.choices.iter().find(|c| &c.value == d))
-        .map(|c| c.label.as_str());
-    render_keyed(&prompt.title, &prompt.body, &keys, dismiss, area, frame);
+    let dismiss = crate::command::prompts::dismiss_label(prompt);
+    render_keyed(&prompt.title, &prompt.body, &keys, &dismiss, area, frame);
 }
 
 pub(crate) fn render_loading(title: &str, area: Rect, frame: &mut Frame) {
@@ -41,7 +37,7 @@ pub(crate) fn render_custom(
     title: &str,
     body: &str,
     keys: &[(char, String)],
-    dismiss_label: Option<&str>,
+    dismiss_label: &str,
     area: Rect,
     frame: &mut Frame,
 ) {
@@ -49,8 +45,8 @@ pub(crate) fn render_custom(
 }
 
 /// The one renderer for a keyed question: its body, one line per choice
-/// under its key, and the Esc hint, labelled with what a dismissal answers
-/// (`cancel` when dismissing aborts). A single-key question is an
+/// under its key, and the Esc hint, labelled as Layer 2 names the dismissal
+/// (`prompts::dismiss_label`). A single-key question is an
 /// acknowledgement, so Enter takes its one choice too (see
 /// `dialog_router::handle_dialog_submit`).
 ///
@@ -60,11 +56,10 @@ fn render_keyed(
     title: &str,
     body: &str,
     keys: &[(char, String)],
-    dismiss_label: Option<&str>,
+    dismiss: &str,
     area: Rect,
     frame: &mut Frame,
 ) {
-    let dismiss = dismiss_label.unwrap_or("cancel");
     let hint = match keys {
         [(_, only)] => format!("  [Enter] {only}   [Esc] {dismiss}"),
         _ => format!("  [Esc] {dismiss}"),
@@ -198,17 +193,24 @@ mod tests {
                     "Uncommitted files",
                     &long,
                     &keys,
-                    Some("Abort"),
+                    "Abort",
                     frame.area(),
                     frame,
                 )
             });
             assert!(text.contains("[Esc] Abort"), "{text}");
             let text = screen(width, height, |frame| {
-                render_custom("Note", &long, &keys[..1], None, frame.area(), frame)
+                render_custom(
+                    "Note",
+                    &long,
+                    &keys[..1],
+                    crate::command::prompts::ABORT_LABEL,
+                    frame.area(),
+                    frame,
+                )
             });
             assert!(
-                text.contains("[Enter] Commit first   [Esc] cancel"),
+                text.contains("[Enter] Commit first   [Esc] Cancel"),
                 "{text}"
             );
         }

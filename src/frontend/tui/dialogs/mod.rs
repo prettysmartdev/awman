@@ -104,8 +104,8 @@ pub enum Dialog {
         title: String,
         body: String,
         keys: Vec<(char, String)>,
-        /// What Esc answers, from the prompt's dismissal default.
-        dismiss_label: Option<String>,
+        /// What Esc is called, as Layer 2 named it.
+        dismiss_label: String,
     },
     Review(ReviewState),
     /// Unrecoverable startup error (e.g. an invalid `runtime:` value in the
@@ -405,25 +405,6 @@ pub struct ReviewState {
 }
 
 impl ReviewState {
-    pub fn new(
-        title: String,
-        body: String,
-        keys: Vec<(char, String)>,
-        gated_keys: Vec<char>,
-    ) -> Self {
-        ReviewRequest::new(title, body, keys, gated_keys).into()
-    }
-    pub fn question<D: PartialEq>(prompt: &Prompt<D>, body: ReviewBody) -> Self {
-        ReviewRequest::question(prompt, body).into()
-    }
-    pub fn with_body(mut self, body: ReviewBody) -> Self {
-        self.request.body = body;
-        self
-    }
-    pub fn with_note(mut self, note: String) -> Self {
-        self.request.note = note;
-        self
-    }
     /// Whether the end of the body has been on screen.
     pub fn fully_seen(&self) -> bool {
         self.scroll >= self.max_scroll.get()

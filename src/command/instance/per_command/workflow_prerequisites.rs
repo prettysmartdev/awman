@@ -35,7 +35,11 @@ impl InstanceCommandFrontend {
         &self,
         prompt: &Prompt<D>,
     ) -> Result<D, CommandError> {
-        let state = ReviewRequest::question(prompt, ReviewBody::Prose(prompt.body.clone()));
+        let state = crate::command::prompts::review_request(
+            prompt,
+            ReviewBody::Prose(prompt.body.clone()),
+            Vec::new(),
+        );
         self.ask_prerequisite_review(prompt, state)
     }
 
@@ -76,8 +80,12 @@ impl WorkflowPrerequisiteFrontend for InstanceCommandFrontend {
             return Ok(());
         }
         let prompt = crate::command::prompts::prerequisite_report(report, next);
-        let state = ReviewRequest::question(&prompt, ReviewBody::Prerequisites(report.clone()))
-            .with_note(prompt.body.clone());
+        let state = crate::command::prompts::review_request(
+            &prompt,
+            ReviewBody::Prerequisites(report.clone()),
+            Vec::new(),
+        )
+        .with_note(prompt.body.clone());
         match self.ask_dialog(DialogRequest::Review(state))? {
             DialogResponse::Dismissed
                 if matches!(next, PrerequisiteReportNext::Questions { .. }) =>
@@ -173,7 +181,11 @@ impl WorkflowPrerequisiteFrontend for InstanceCommandFrontend {
     ) -> Result<usize, CommandError> {
         let state = ReviewRequest {
             candidates: true,
-            ..ReviewRequest::question(prompt, ReviewBody::Prose(prompt.body.clone()))
+            ..crate::command::prompts::review_request(
+                prompt,
+                ReviewBody::Prose(prompt.body.clone()),
+                Vec::new(),
+            )
         };
         self.ask_prerequisite_review(prompt, state)
     }
@@ -197,16 +209,13 @@ impl WorkflowPrerequisiteFrontend for InstanceCommandFrontend {
             .filter(|choice| choice.value == TrustDecision::Approve)
             .map(|choice| choice.key)
             .collect();
-        let response = self.ask_dialog(DialogRequest::Review(ReviewRequest::new(
-            prompt.title.clone(),
-            prompt.body.clone(),
-            prompt
-                .choices
-                .iter()
-                .map(|choice| (choice.key, choice.label.clone()))
-                .collect(),
-            gated_keys,
-        )))?;
+        let response = self.ask_dialog(DialogRequest::Review(
+            crate::command::prompts::review_request(
+                prompt,
+                ReviewBody::Exact(prompt.body.clone()),
+                gated_keys,
+            ),
+        ))?;
         let answer = match response {
             DialogResponse::Char(key) => prompt.answer_for_key(key),
             _ => None,
