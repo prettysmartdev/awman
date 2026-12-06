@@ -32,7 +32,9 @@ pub use host_agent::{
 #[derive(Debug, Clone)]
 pub struct ReadyEngineOptions {
     pub agent: AgentName,
-    pub refresh: bool,
+    /// `--refresh`: refresh the templates and run the Dockerfile audit.
+    /// `None` never audits (session setup, plain `ready`).
+    pub refresh: Option<RefreshAudit>,
     pub build: bool,
     pub no_cache: bool,
     pub allow_docker: bool,
@@ -43,11 +45,19 @@ pub struct ReadyEngineOptions {
     /// (an explicit `ready --prepare-only`) prepares images and never
     /// runs either.
     pub preparation: PreparationPolicy,
+    /// The invocation's cancel (Ctrl-C, a closed tab or an API cancel
+    /// request): it stops builds, imports and the audit agent.
+    pub cancel: tokio_util::sync::CancellationToken,
+}
+
+/// What `ready --refresh` audits with.
+#[derive(Debug, Clone)]
+pub struct RefreshAudit {
     /// Launches the audit agent with the command layer's shared steps.
-    pub audit_launcher: Arc<dyn crate::engine::agent::audit::AuditLauncher>,
-    /// Cancels the audit agent (the invocation's cancel: Ctrl-C, a closed
-    /// tab or an API cancel request).
-    pub audit_cancel: tokio_util::sync::CancellationToken,
+    pub launcher: Arc<dyn crate::engine::agent::audit::AuditLauncher>,
+    /// A named project's audit scope: every bound repository mounted and the
+    /// project setup writable. `None` audits the single repository.
+    pub scope: Option<crate::engine::init::AuditScope>,
 }
 
 pub struct ReadyEngine {
@@ -71,7 +81,6 @@ pub struct ReadyEngine {
     preparer: crate::engine::image_prep::AgentImagePreparer,
     image_policy: crate::engine::image_prep::BuildPolicy,
     cancel: crate::engine::oci::CancelToken,
-    audit_scope: Option<crate::engine::init::AuditScope>,
 }
 
 impl ReadyEngine {
@@ -125,11 +134,12 @@ impl ReadyEngine {
         }
         .with_setup_root(crate::engine::image_prep::image_setup_root(&session))
         .with_definition_env(session.env().clone())
-        .with_default_source_agent(session.configured_agent().as_str());
+        .with_default_source_agent(session.configured_agent().as_str())
+        .with_cancel(&options.cancel);
         let image_policy = crate::engine::image_prep::BuildPolicy::Ready {
             build: options.build,
             no_cache: options.no_cache,
-            refresh: options.refresh,
+            refresh: options.refresh.is_some(),
         };
         let mut summary = ReadySummary::new(runtime_name);
         summary.preparation_policy = options.preparation;
@@ -166,12 +176,7 @@ impl ReadyEngine {
             preparer,
             image_policy,
             cancel,
-            audit_scope: None,
         }
-    }
-
-    pub(crate) fn set_audit_scope(&mut self, scope: Option<crate::engine::init::AuditScope>) {
-        self.audit_scope = scope;
     }
 
     #[cfg(test)]
@@ -191,21 +196,5 @@ impl ReadyEngine {
         let mut engine = Self::new(resolved, data_home, session, runtime, agent_engine, options);
         engine.image_policy = crate::engine::image_prep::BuildPolicy::SessionSetup;
         engine
-    }
-
-    async fn coordinated_build(
-        &self,
-        request: crate::engine::container::BuildRequest,
-        frontend: &mut dyn ReadyFrontend,
-    ) -> Result<(), EngineError> {
-        self.preparer
-            .build_runtime_coordinated(request, frontend)
-            .await
-    }
-
-    /// Cancellation handle for an in-flight ready import. Dropping an import
-    /// future also cancels it, so async deadlines work on a current-thread runtime.
-    pub fn cancel_token(&self) -> crate::engine::oci::CancelToken {
-        self.preparer.cancel_token()
     }
 }

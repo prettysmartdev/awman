@@ -110,6 +110,22 @@ impl<S: UserMessageSink + ?Sized> UserMessageSink for std::sync::Arc<std::sync::
     }
 }
 
+/// Forward a borrowed sink, so `&mut dyn Sink` can stand where a sized sink
+/// is needed (as another trait object, say) without a forwarding newtype.
+impl<S: UserMessageSink + ?Sized> UserMessageSink for &mut S {
+    fn write_message(&mut self, msg: UserMessage) {
+        (**self).write_message(msg);
+    }
+
+    fn replay_queued(&mut self) {
+        (**self).replay_queued();
+    }
+
+    fn report_image_stale(&mut self, warning: &crate::data::execution_event::ImageStaleWarning) {
+        (**self).report_image_stale(warning);
+    }
+}
+
 /// Test/utility sink that records every message passed to it. Used by engine
 /// unit tests in 0067 and by the CLI when it queues during PTY ownership.
 #[derive(Debug, Default)]

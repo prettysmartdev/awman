@@ -65,6 +65,18 @@ pub struct OverlayRequest {
     pub definition: Option<std::sync::Arc<AgentDefinition>>,
 }
 
+/// The overlays of a container without an agent (workflow setup and
+/// teardown phases): no agent settings, credentials, skills or contexts.
+#[derive(Debug, Default, Clone)]
+pub struct PhaseOverlayRequest {
+    /// Inline directory specs (host:container[:perm]).
+    pub directories: Vec<DirectorySpec>,
+    /// Read-only credential mounts produced only by `ssh()` expressions.
+    pub ssh_directories: Vec<DirectorySpec>,
+    /// Override container `$HOME` (defaults to `/root`).
+    pub container_home: Option<String>,
+}
+
 /// Resolved directory overlay (after canonicalization + tilde expansion).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DirectoryOverlay {
@@ -129,21 +141,6 @@ pub struct ResolvedOverlays {
     pub credentials: Vec<StagedCredentialFile>,
     pub settings: Vec<StagedSettings>,
     pub settings_skills: Vec<crate::engine::container::options::SettingsSkillMount>,
-}
-
-impl std::ops::Deref for ResolvedOverlays {
-    type Target = [OverlaySpec];
-    fn deref(&self) -> &[OverlaySpec] {
-        &self.overlays
-    }
-}
-
-impl IntoIterator for ResolvedOverlays {
-    type Item = OverlaySpec;
-    type IntoIter = std::vec::IntoIter<OverlaySpec>;
-    fn into_iter(self) -> Self::IntoIter {
-        self.overlays.into_iter()
-    }
 }
 
 pub struct OverlayEngine {
@@ -479,45 +476,37 @@ impl OverlayEngine {
         self
     }
 
-    /// Build the resolved overlay set for a request. Deduplicated by
-    /// canonicalized host path; most restrictive permission wins. In a named
-    /// project each context directory keeps its own mount instead (see
-    /// `project_contexts`). The result owns the agent's settings copies.
-    pub fn build_overlays(
-        &self,
-        session: &Session,
-        request: &OverlayRequest,
-    ) -> Result<ResolvedOverlays, EngineError> {
-        self.build_scoped_profile_overlays(session, request, None, &[], None)
-    }
-
     /// Directory expressions are untrusted; the separately supplied mounts
     /// are authored by the command (outputs and verified worktree metadata).
-    /// For requests without an agent (setup and teardown phases): an agent's
-    /// settings copies need [`Self::build_scoped_profile_overlays`], whose
-    /// result owns them.
+    /// An agent's overlays need [`Self::build_scoped_profile_overlays`],
+    /// whose result owns its settings copies.
     pub fn build_scoped_overlays(
         &self,
         session: &Session,
-        request: &OverlayRequest,
+        request: PhaseOverlayRequest,
         lease_scope: Option<&Path>,
         command_mounts: &[DirectorySpec],
-    ) -> Result<(Vec<OverlaySpec>, Vec<StagedCredentialFile>), EngineError> {
-        if request.agent.is_some() {
-            return Err(EngineError::Config(
-                "an agent's overlays must be resolved with their settings copies".into(),
-            ));
-        }
+    ) -> Result<Vec<OverlaySpec>, EngineError> {
+        let request = OverlayRequest {
+            directories: request.directories,
+            ssh_directories: request.ssh_directories,
+            container_home: request.container_home,
+            ..Default::default()
+        };
         let resolved = self.build_scoped_profile_overlays(
             session,
-            request,
+            &request,
             lease_scope,
             command_mounts,
             None,
         )?;
-        Ok((resolved.overlays, resolved.credentials))
+        Ok(resolved.overlays)
     }
 
+    /// Build the resolved overlay set for a request. Deduplicated by
+    /// canonicalized host path; most restrictive permission wins. In a named
+    /// project each context directory keeps its own mount instead (see
+    /// `project_contexts`). The result owns the agent's settings copies.
     /// Profile mounts replace only the provider settings delivery. Other
     /// overlays and skill resolution still use the common path.
     pub fn build_scoped_profile_overlays(

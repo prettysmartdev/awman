@@ -96,8 +96,6 @@ impl fmt::Display for ReadyStep {
 /// A step of the `awman init` phase machine.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InitStep {
-    /// The single combined build step init reports on failure.
-    BuildImage,
     BuildBaseImage,
     BuildAgentImage,
     RebuildingAfterAudit,
@@ -106,7 +104,6 @@ pub enum InitStep {
 impl fmt::Display for InitStep {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::BuildImage => f.write_str("Build image"),
             Self::BuildBaseImage => f.write_str("Build base image"),
             Self::BuildAgentImage => f.write_str("Build agent image"),
             Self::RebuildingAfterAudit => f.write_str("Rebuilding after audit"),

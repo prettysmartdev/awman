@@ -6,14 +6,13 @@ use crate::command::commands::launch_policy::{
     AgentPolicyRequest, LaunchModeDecision, LaunchPolicy, ModeRequest,
 };
 use crate::command::commands::workflow_admission::engine_refusal;
+use crate::command::commands::workspace_access::agent_engine_for;
 use crate::command::dispatch::Engines;
-use crate::data::launch_metadata::LaunchFacts;
-use crate::data::message::{MessageLevel, UserMessage, UserMessageSink};
+use crate::data::message::{MessageLevel, UserMessage};
 use crate::data::session::{AgentName, Session};
 use crate::data::workspace::WorkspaceAccess;
 use crate::engine::agent::audit::{AuditLauncher, BuiltAudit};
 use crate::engine::agent::{AgentImageFrontend, AgentRunOptions};
-use crate::engine::container::options::{AutoMode, YoloMode};
 use crate::engine::error::EngineError;
 
 /// [`AuditLauncher`] over the invocation's engines.
@@ -63,13 +62,12 @@ impl AuditLauncher for CommandAuditLauncher {
                 &engines.agent_engine,
             )
             .map_err(engine_refusal)?;
-        let mut reports = Reports(frontend);
+        let mut options = options.clone();
+        outcome.apply_modes(&mut options);
+        let mut reports = frontend;
         for notice in outcome.notices {
             reports.write_message(notice);
         }
-        let mut options = options.clone();
-        options.yolo = outcome.yolo.then_some(YoloMode::Enabled);
-        options.auto = outcome.auto.then_some(AutoMode::Enabled);
         // Resolving may refresh a near-expiry credential on the host: a
         // blocking step, kept off the async executor.
         let resolved_credentials = credentials::launch_credentials_async(
@@ -87,16 +85,17 @@ impl AuditLauncher for CommandAuditLauncher {
                 text: format!("audit: {warning}"),
             });
         }
-        let facts = LaunchFacts::agent(agent.clone(), options.model.clone())
-            .on_runtime(engines.runtime.runtime_kind())
-            .via(options.launch_mode);
+        let facts = super::launch_facts(engines, agent, &options);
         let instance = build_agent(
             engines,
             BuildRequest {
                 agent: agent.clone(),
                 run_opts: options,
                 session: session.clone(),
-                launch_engine: engines.agent_engine.clone(),
+                launch_engine: agent_engine_for(
+                    outcome.policy.workspace_access,
+                    &engines.agent_engine,
+                ),
                 credentials: resolved_credentials.credentials,
                 policy: outcome.policy,
                 step: None,
@@ -110,21 +109,10 @@ impl AuditLauncher for CommandAuditLauncher {
     }
 }
 
-/// The audit frontend's message sink. Its facts reach the frontend through
-/// `AgentImageFrontend::audit_session`, which pairs them with the agent's
-/// terminal once the build succeeded.
-struct Reports<'a>(&'a mut dyn AgentImageFrontend);
-
-impl UserMessageSink for Reports<'_> {
-    fn write_message(&mut self, message: UserMessage) {
-        self.0.write_message(message);
-    }
-    fn replay_queued(&mut self) {
-        self.0.replay_queued();
-    }
-}
-
-impl LaunchReports for Reports<'_> {}
+/// The audit frontend reports messages only. Its facts reach the frontend
+/// through `AgentImageFrontend::audit_session`, which pairs them with the
+/// agent's terminal once the build succeeded.
+impl LaunchReports for &mut dyn AgentImageFrontend {}
 
 /// Run `work` (an init or setup run that may launch an audit), cancelling
 /// `cancel` on Ctrl-C and then still waiting for `work`, which stops and

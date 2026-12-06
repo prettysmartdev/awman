@@ -58,47 +58,41 @@ impl OverlayEngine {
             )?;
             Ok((tmp, existed))
         };
-        match &definition.settings_mount {
-            SettingsMount::Claude => {
-                let (settings, _) = stage(".claude")?;
-                // With CLAUDE_CONFIG_DIR, Claude reads its global config from
-                // inside the settings directory.
-                crate::data::fs::private_files::write_private_json_atomic(
-                    &settings.path().join(".claude.json"),
-                    &claude_config(home)?,
-                    || Ok(()),
-                )?;
-                configure_claude_settings(settings.path(), delivery.yolo)
-                    .map_err(|e| EngineError::io(home.join(".claude/settings.json"), e))?;
-                self.plant_credential_file(
-                    agent,
-                    settings.path(),
-                    delivery.materialize_credentials,
-                    &mut staged_credentials,
-                )?;
-                out.push(staged(".claude", settings));
-            }
-            SettingsMount::Direct(root) => {
-                for relative in std::iter::once(root).chain(&definition.extra_settings_mounts) {
-                    let (tmp, existed) = stage(relative)?;
-                    // An optional settings source that does not exist must
-                    // not introduce a mount (notably in sealed queued jobs).
-                    if relative != root && !existed {
-                        continue;
+        for source in settings_sources(definition) {
+            let relative = source.relative();
+            let (tmp, existed) = stage(relative)?;
+            match source {
+                SettingsSource::Claude => {
+                    // With CLAUDE_CONFIG_DIR, Claude reads its global config
+                    // from inside the settings directory.
+                    crate::data::fs::private_files::write_private_json_atomic(
+                        &tmp.path().join(".claude.json"),
+                        &claude_config(home)?,
+                        || Ok(()),
+                    )?;
+                    configure_claude_settings(tmp.path(), delivery.yolo)
+                        .map_err(|e| EngineError::io(home.join(".claude/settings.json"), e))?;
+                    self.plant_credential_file(
+                        agent,
+                        tmp.path(),
+                        delivery.materialize_credentials,
+                        &mut staged_credentials,
+                    )?;
+                }
+                // An optional settings source that does not exist must not
+                // introduce a mount (notably in sealed queued jobs).
+                SettingsSource::Direct {
+                    required: false, ..
+                } if !existed => continue,
+                SettingsSource::Direct { .. } => {}
+                SettingsSource::Antigravity => {
+                    for secret in (self.secret_files_provider)(agent) {
+                        write_secret_file(tmp.path(), &secret)
+                            .map_err(|e| EngineError::io(tmp.path(), e))?;
                     }
-                    out.push(staged(relative, tmp));
                 }
             }
-            SettingsMount::Antigravity => {
-                let (tmp, _) = stage(".gemini")?;
-                let secrets = (self.secret_files_provider)(agent);
-                for secret in secrets {
-                    write_secret_file(tmp.path(), &secret)
-                        .map_err(|e| EngineError::io(tmp.path(), e))?;
-                }
-                out.push(staged(".gemini", tmp));
-            }
-            SettingsMount::None => {}
+            out.push(staged(relative, tmp));
         }
         Ok((out, staged_credentials))
     }
@@ -124,21 +118,17 @@ impl OverlayEngine {
                 true,
             )
         };
-        match &definition.settings_mount {
-            SettingsMount::None => Ok(false),
-            SettingsMount::Claude => Ok(true),
-            SettingsMount::Direct(root) => {
-                for relative in std::iter::once(root).chain(&definition.extra_settings_mounts) {
-                    if selects(relative)? {
-                        return Ok(true);
-                    }
-                }
-                Ok(false)
-            }
-            SettingsMount::Antigravity => {
-                Ok(!(self.secret_files_provider)(agent).is_empty() || selects(".gemini")?)
+        for source in settings_sources(definition) {
+            let generated = match source {
+                SettingsSource::Claude => true,
+                SettingsSource::Antigravity => !(self.secret_files_provider)(agent).is_empty(),
+                SettingsSource::Direct { .. } => false,
+            };
+            if generated || selects(source.relative())? {
+                return Ok(true);
             }
         }
+        Ok(false)
     }
 
     pub(crate) fn plant_credential_file(
@@ -167,6 +157,53 @@ impl OverlayEngine {
             fingerprint,
         });
         Ok(())
+    }
+}
+
+/// One private settings directory a definition's settings delivery stages,
+/// below HOME.
+#[derive(Debug, Clone, Copy)]
+enum SettingsSource<'a> {
+    /// `.claude`, with a generated global config and settings.
+    Claude,
+    /// A plain copy; an optional (extra) source is mounted only when it
+    /// exists on the host.
+    Direct { relative: &'a str, required: bool },
+    /// `.gemini`, with the agent's secret files planted.
+    Antigravity,
+}
+
+impl SettingsSource<'_> {
+    fn relative(&self) -> &str {
+        match self {
+            Self::Claude => ".claude",
+            Self::Direct { relative, .. } => relative,
+            Self::Antigravity => ".gemini",
+        }
+    }
+}
+
+/// The settings directories `definition` delivers, in mount order: the one
+/// reading of [`SettingsMount`] staging and inspection share.
+fn settings_sources(definition: &AgentDefinition) -> Vec<SettingsSource<'_>> {
+    match &definition.settings_mount {
+        SettingsMount::None => Vec::new(),
+        SettingsMount::Claude => vec![SettingsSource::Claude],
+        SettingsMount::Antigravity => vec![SettingsSource::Antigravity],
+        SettingsMount::Direct(root) => std::iter::once(SettingsSource::Direct {
+            relative: root,
+            required: true,
+        })
+        .chain(
+            definition
+                .extra_settings_mounts
+                .iter()
+                .map(|relative| SettingsSource::Direct {
+                    relative,
+                    required: false,
+                }),
+        )
+        .collect(),
     }
 }
 

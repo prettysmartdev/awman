@@ -4,7 +4,7 @@
 //! option requires one variant and one branch in `ResolvedContainerOptions::ingest`.
 
 mod project_skills;
-pub use project_skills::{ProjectSkillMask, SettingsSkillMount};
+pub use project_skills::{ProjectSkillMask, SettingsSkillMount, SkillMaskRefusal};
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;

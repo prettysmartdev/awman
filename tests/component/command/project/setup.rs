@@ -671,13 +671,18 @@ async fn builds_use_the_project_folder_as_context_and_project_image_names() {
             w.project_dir(),
             "the project folder is the only context"
         );
-        assert!(build.dockerfile.starts_with(w.project_dir()));
         assert!(build
             .setup_root
             .as_ref()
             .is_some_and(SetupRoot::is_project_owned));
         assert!(!build.context.starts_with(&w.api) && !build.context.starts_with(&w.web));
-        build.validate_setup_context().unwrap();
+        // An agent recipe is built from a private copy pinned to the base
+        // image under its build lease (gone once the build finished); the
+        // base recipe is the project's own.
+        if build.reference == base {
+            assert!(build.dockerfile.starts_with(w.project_dir()));
+            build.validate_setup_context().unwrap();
+        }
     }
     assert_eq!(outcome.summary.image_build, StepStatus::Done);
 }

@@ -1935,22 +1935,14 @@ pub(crate) fn collect_single_entry_overlays(
         (Some(tag), Some(rt)) => rt.image_home_dir(tag)?,
         _ => None,
     };
-    let request = crate::engine::overlay::OverlayRequest {
+    let request = crate::engine::overlay::PhaseOverlayRequest {
         directories: collected.directories,
         ssh_directories: collected.ssh_directories,
-        include_all_skills: false,
-        named_skills: Vec::new(),
-        agent: None,
-        yolo: false,
         container_home,
-        context_overlays: Vec::new(),
-        materialize_credentials: false,
-        definition: None,
     };
     let overlay_specs = engines
         .overlay_engine
-        .build_scoped_overlays(session, &request, None, command_mounts)
-        .map(|(overlays, _)| overlays)
+        .build_scoped_overlays(session, request, None, command_mounts)
         .map_err(|e| {
             CommandError::Other(format!(
                 "failed to resolve overlays for setup/teardown container: {e}",

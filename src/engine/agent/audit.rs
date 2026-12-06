@@ -135,6 +135,19 @@ pub(crate) async fn run(
     }
 }
 
+/// The audit step's status for `result`, the one mapping init and ready
+/// use: a launch failure is reported as [`report_launch_failure`] reports it.
+pub(crate) fn audit_status(
+    frontend: &mut dyn AgentImageFrontend,
+    result: &Result<(), AuditRunFailure>,
+) -> StepStatus {
+    match result {
+        Ok(()) => StepStatus::Done,
+        Err(failure @ AuditRunFailure::Launch(_)) => report_launch_failure(frontend, failure),
+        Err(failure) => failure.status(),
+    }
+}
+
 /// Report an audit that could not be launched (its image could not be
 /// prepared, its scope or options were refused, or its container did not
 /// start) and return the audit step's status. Init and ready report every

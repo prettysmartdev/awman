@@ -12,12 +12,13 @@ use crate::data::init_files::{
 use crate::data::project::{ResolvedProjectWorkspace, SetupRoot};
 use crate::data::prompt::Prompt;
 use crate::data::session::{AgentName, Session};
-use crate::data::setup_step::{InitStep, SetupStep};
+use crate::data::setup_step::InitStep;
 use crate::data::step_status::StepStatus;
 use crate::engine::agent::AgentEngine;
 use crate::engine::agent_runtime::AgentRuntimeEngine;
 use crate::engine::error::EngineError;
 use crate::engine::git::GitEngine;
+use crate::engine::image_prep::setup_images::AgentImageOutcome;
 use crate::engine::init::frontend::DockerfileSetupChoice;
 use tokio_util::sync::CancellationToken;
 
@@ -54,10 +55,6 @@ pub struct InitEngineOptions {
     /// uncommitted-files check; aspec and work-items setup are skipped for
     /// project-owned roots, and nothing is written to any bound repository.
     pub setup_root: SetupRoot,
-    /// Parameterizes the audit for a project: every bound repository mounted
-    /// and the project folder writable at `/awman/project`. `None` runs the
-    /// ordinary single-repository init audit.
-    pub audit: Option<AuditScope>,
     pub audit_non_interactive: bool,
     /// Builds and imports builtin images; `None` uses the host builder.
     pub local_builder: Option<Arc<dyn crate::engine::image_prep::builder::LocalImageBuilder>>,
@@ -85,7 +82,6 @@ impl InitEngineOptions {
             },
             git_root,
             dockerfile_setup_prompt,
-            audit: None,
             audit_non_interactive: false,
             local_builder: None,
             audit_launcher,
@@ -244,6 +240,11 @@ pub struct InitEngine {
     /// (project-owned roots only), for revision-checked settings writes.
     project_revision: Option<crate::data::project::ProjectRevision>,
     image_preparer: Option<crate::engine::image_prep::AgentImagePreparer>,
+    /// Parameterizes the audit for a project: every bound repository mounted
+    /// and the project folder writable at `/awman/project`. `None` runs the
+    /// ordinary single-repository init audit. Set once the audit is accepted
+    /// and its plan admitted ([`InitEngine::set_audit_scope`]).
+    audit_scope: Option<AuditScope>,
 }
 
 impl InitEngine {
@@ -277,6 +278,7 @@ impl InitEngine {
             audit_decision: None,
             project_revision: None,
             image_preparer: None,
+            audit_scope: None,
         }
     }
 
@@ -469,14 +471,18 @@ impl InitEngine {
     }
 
     pub(crate) fn set_audit_scope(&mut self, scope: Option<AuditScope>) {
-        self.options.audit = scope;
+        self.audit_scope = scope;
     }
 
-    /// The audit could not be launched (its image could not be prepared, or
-    /// its launch failed): every such case is reported the same way.
-    fn fail_audit_launch(&mut self, frontend: &mut dyn InitFrontend, failure: AuditRunFailure) {
-        self.summary.audit = crate::engine::agent::audit::report_launch_failure(frontend, &failure);
-        self.audit_failure = Some(failure);
+    /// Record the audit's result: its step status (every launch failure
+    /// reported the same way) and why it did not complete.
+    fn record_audit(
+        &mut self,
+        frontend: &mut dyn InitFrontend,
+        result: Result<(), AuditRunFailure>,
+    ) {
+        self.summary.audit = crate::engine::agent::audit::audit_status(frontend, &result);
+        self.audit_failure = result.err();
     }
 
     /// An accepted audit that cannot be launched at all (its scope could not
@@ -490,7 +496,7 @@ impl InitEngine {
         self.summary.image_build = StepStatus::Skipped;
         self.summary.agent_image_build = StepStatus::Skipped;
         self.summary.image_rebuild = StepStatus::Skipped;
-        self.fail_audit_launch(frontend, failure);
+        self.record_audit(frontend, Err(failure));
         self.phase = InitPhase::AwaitingWorkItemsDecision;
     }
 
@@ -897,123 +903,28 @@ impl InitEngine {
                     InitPhase::AwaitingWorkItemsDecision
                 }
             }
-            InitPhase::BuildingImage if self.imports_images() => {
-                let images = self.prepare_import_images(false, frontend).await;
-                let failure = images.failure().map(AuditRunFailure::launch);
-                self.summary.image_build = images.base;
-                self.summary.agent_image_build = images.agents;
-                if let Some(failure) = failure {
-                    self.fail_audit_launch(frontend, failure);
-                    self.summary.image_rebuild = StepStatus::Skipped;
-                    InitPhase::AwaitingWorkItemsDecision
-                } else {
-                    InitPhase::RunningAudit
-                }
-            }
             InitPhase::BuildingImage => {
-                // Issue 16: Docker daemon pre-check — soft failure allows
-                // run_to_completion to surface a summary rather than aborting.
-                if !self.runtime.is_available() {
-                    let msg = "Docker daemon is not running. Install Docker and retry.".to_string();
-                    self.summary.image_build = StepStatus::Failed(msg.clone());
-                    self.summary.agent_image_build = StepStatus::Skipped;
-                    self.summary.image_rebuild = StepStatus::Skipped;
-                    self.fail_audit_launch(frontend, AuditRunFailure::launch(msg.clone()));
-                    frontend
-                        .report_step_status(&InitStep::BuildImage.into(), StepStatus::Failed(msg));
-                    self.phase = InitPhase::AwaitingWorkItemsDecision;
-                    return Ok(self.phase.clone());
-                }
-
-                let dockerfile_path = self.dockerfile_path.clone();
-                let tag = crate::data::image_tags::setup_project_image_tag(&setup);
-                frontend.report_step_status(&InitStep::BuildBaseImage.into(), StepStatus::Running);
-                let mut sink = |line: &str| {
-                    frontend.report_step_status(&SetupStep::output(line), StepStatus::Running);
+                let images = self.bootstrap_images(frontend).await;
+                self.summary.image_build = images.base.clone();
+                self.summary.agent_image_build = images.agents_status();
+                let failure = match (&images.base, images.outcome(self.options.agent.as_str())) {
+                    (StepStatus::Failed(error), _) => Some(format!(
+                        "the bootstrap base image {} could not be built: {error}",
+                        crate::data::image_tags::setup_project_image_tag(&setup)
+                    )),
+                    (_, Some(AgentImageOutcome::Prepared(_))) => None,
+                    (_, Some(AgentImageOutcome::Failed(error))) => Some(error.clone()),
+                    _ => Some("the audit agent's image could not be prepared".into()),
                 };
-                let result = setup_build_request(&tag, &dockerfile_path, &setup)
-                    .and_then(|request| self.runtime.build_image(&request, &mut sink));
-                match result {
-                    Ok(()) => {
-                        self.summary.image_build = StepStatus::Done;
-                        frontend
-                            .report_step_status(&InitStep::BuildBaseImage.into(), StepStatus::Done);
-                        InitPhase::BuildingAgentImage
-                    }
-                    Err(e) => {
-                        let msg = e.to_string();
-                        self.summary.image_build = StepStatus::Failed(msg.clone());
-                        frontend.report_step_status(
-                            &InitStep::BuildBaseImage.into(),
-                            StepStatus::Failed(msg.clone()),
-                        );
-                        // Skip audit; nothing to audit without a base image.
-                        self.fail_audit_launch(
-                            frontend,
-                            AuditRunFailure::launch(format!(
-                                "the bootstrap base image {tag} could not be built: {msg}"
-                            )),
-                        );
-                        self.summary.agent_image_build = StepStatus::Skipped;
-                        self.summary.image_rebuild = StepStatus::Skipped;
-                        InitPhase::AwaitingWorkItemsDecision
-                    }
-                }
-            }
-            // Issue 11: Build the agent image after the base image.
-            InitPhase::BuildingAgentImage => {
-                let paths = RepoDockerfilePaths::new(&root);
-                let agent_dockerfile = paths.agent_dockerfile(self.options.agent.as_str());
-                let agent_tag = crate::data::image_tags::setup_agent_image_tag(
-                    &setup,
-                    self.options.agent.as_str(),
-                );
-
-                if agent_dockerfile.exists() {
-                    frontend
-                        .report_step_status(&InitStep::BuildAgentImage.into(), StepStatus::Running);
-                    let mut sink = |line: &str| {
-                        frontend.report_step_status(&SetupStep::output(line), StepStatus::Running);
+                if let Some(failure) = failure {
+                    // A cancelled bootstrap is a cancelled audit.
+                    let failure = if self.options.cancel.is_cancelled() {
+                        AuditRunFailure::Cancelled
+                    } else {
+                        AuditRunFailure::launch(failure)
                     };
-                    let result = setup_build_request(&agent_tag, &agent_dockerfile, &setup)
-                        .and_then(|request| self.runtime.build_image(&request, &mut sink));
-                    match result {
-                        Ok(()) => {
-                            self.summary.agent_image_build = StepStatus::Done;
-                            frontend.report_step_status(
-                                &InitStep::BuildAgentImage.into(),
-                                StepStatus::Done,
-                            );
-                        }
-                        Err(e) => {
-                            let msg = self
-                                .definition
-                                .as_ref()
-                                .map(|def| crate::engine::agent::custom_build_failure(def, &e))
-                                .unwrap_or_else(|| e.to_string());
-                            self.summary.agent_image_build = StepStatus::Failed(msg.clone());
-                            frontend.report_step_status(
-                                &InitStep::BuildAgentImage.into(),
-                                StepStatus::Failed(msg),
-                            );
-                        }
-                    }
-                } else {
-                    self.summary.agent_image_build = StepStatus::Skipped;
-                    frontend.write_message(crate::data::message::UserMessage {
-                        level: crate::data::message::MessageLevel::Warning,
-                        text: "Agent Dockerfile not found; skipping agent image build.".to_string(),
-                    });
-                }
-                if let StepStatus::Failed(reason) = &self.summary.agent_image_build {
-                    let failure = AuditRunFailure::launch(reason.clone());
-                    self.fail_audit_launch(frontend, failure);
-                    InitPhase::AwaitingWorkItemsDecision
-                } else if self.summary.agent_image_build == StepStatus::Skipped {
-                    self.fail_audit_launch(
-                        frontend,
-                        AuditRunFailure::launch("the audit agent's Dockerfile is missing"),
-                    );
+                    self.record_audit(frontend, Err(failure));
+                    self.summary.image_rebuild = StepStatus::Skipped;
                     InitPhase::AwaitingWorkItemsDecision
                 } else {
                     InitPhase::RunningAudit
@@ -1031,11 +942,11 @@ impl InitEngine {
                 // it, and the request names every repository and the project
                 // Dockerfile as its output target.
                 let request =
-                    AuditScope::request(self.options.audit.as_ref(), &self.dockerfile_path, &root);
+                    AuditScope::request(self.audit_scope.as_ref(), &self.dockerfile_path, &root);
                 let (initial_prompt, workspace_plan) = match request {
                     Ok(request) => request,
                     Err(error) => {
-                        self.fail_audit_launch(frontend, AuditRunFailure::Launch(Arc::new(error)));
+                        self.record_audit(frontend, Err(AuditRunFailure::Launch(Arc::new(error))));
                         self.phase = InitPhase::RebuildingAfterAudit;
                         return Ok(self.phase.clone());
                     }
@@ -1046,7 +957,7 @@ impl InitEngine {
                     workspace_plan,
                     ..Default::default()
                 };
-                match crate::engine::agent::audit::run(
+                let result = crate::engine::agent::audit::run(
                     self.options.audit_launcher.as_ref(),
                     &self.runtime,
                     &self.session,
@@ -1055,53 +966,19 @@ impl InitEngine {
                     &self.options.cancel,
                     frontend,
                 )
-                .await
-                {
-                    Ok(()) => self.summary.audit = StepStatus::Done,
-                    Err(failure @ AuditRunFailure::Launch(_)) => {
-                        self.fail_audit_launch(frontend, failure)
-                    }
-                    Err(failure) => {
-                        self.summary.audit = failure.status();
-                        self.audit_failure = Some(failure);
-                    }
-                }
+                .await;
+                self.record_audit(frontend, result);
                 // Issue 12: After the audit, rebuild images if audit succeeded.
                 InitPhase::RebuildingAfterAudit
             }
-            // Issue 12: Post-audit image rebuild in init.
-            InitPhase::RebuildingAfterAudit if self.imports_images() => {
-                if matches!(self.summary.audit, StepStatus::Done) {
-                    let images = self.rebuild_import_images(frontend).await;
-                    self.summary.image_rebuild = images.base;
-                    self.summary.agent_image_build = images.agents;
-                } else {
-                    self.summary.image_rebuild = StepStatus::Skipped;
-                }
-                InitPhase::AwaitingWorkItemsDecision
-            }
             InitPhase::RebuildingAfterAudit => {
                 if matches!(self.summary.audit, StepStatus::Done) {
-                    let images = crate::engine::image_prep::setup_images::build_setup_images(
-                        crate::engine::image_prep::setup_images::SetupImageBuild {
-                            runtime: self.runtime.as_ref(),
-                            session: &self.session,
-                            setup: &setup,
-                            dockerfile: &self.dockerfile_path,
-                            selected: self.options.agent.as_str(),
-                            no_cache: false,
-                            steps: Some(crate::engine::image_prep::setup_images::SetupImageSteps {
-                                base: InitStep::RebuildingAfterAudit.into(),
-                                agent: |_| InitStep::BuildAgentImage.into(),
-                            }),
-                        },
-                        frontend,
-                    )
-                    .await;
-                    self.summary.image_rebuild = images.base;
+                    let images = self.rebuild_after_audit(frontend).await;
+                    self.summary.image_rebuild = images.base.clone();
                     // The bootstrap's agent status stands unless a rebuild failed.
-                    if matches!(images.agents, StepStatus::Failed(_)) {
-                        self.summary.agent_image_build = images.agents;
+                    let agents = images.agents_status();
+                    if matches!(agents, StepStatus::Failed(_)) {
+                        self.summary.agent_image_build = agents;
                     }
                 } else {
                     self.summary.image_rebuild = StepStatus::Skipped;
@@ -1157,15 +1034,4 @@ impl InitEngine {
         }
         Ok(self.summary.clone())
     }
-}
-
-/// A runtime build of `dockerfile` for `setup`'s image family, with the
-/// setup root as the build context (asserted to be the exact project folder
-/// for project-owned setup).
-fn setup_build_request(
-    tag: &str,
-    dockerfile: &std::path::Path,
-    setup: &SetupRoot,
-) -> Result<crate::engine::container::BuildRequest, EngineError> {
-    crate::engine::container::BuildRequest::for_setup_root(tag, dockerfile, setup, false)
 }

@@ -283,6 +283,27 @@ pub enum EngineError {
     #[error("invalid configuration: {0}")]
     Config(String),
 
+    #[error(transparent)]
+    SkillMaskRefused(#[from] crate::engine::container::options::SkillMaskRefusal),
+
+    /// An agent's host settings could not be delivered.
+    #[error("{agent} host settings (~/{relative}): {source}")]
+    HostSettings {
+        agent: String,
+        relative: String,
+        source: Box<EngineError>,
+    },
+
+    /// A host entry the copy's security contract refuses (security.md "Host
+    /// settings delivery"), named with the reason and the fix.
+    #[cfg(unix)]
+    #[error("{} {reason}", path.display())]
+    HostEntryRefused {
+        path: std::path::PathBuf,
+        #[source]
+        reason: crate::data::fs::safe_tree::StableReadError,
+    },
+
     #[error(
         "container runtime '{binary}' not found on PATH; {}",
         container_runtime_install_hint(binary)

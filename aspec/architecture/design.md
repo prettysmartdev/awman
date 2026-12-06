@@ -228,13 +228,28 @@ runtime's direct build operation.
 Only agent images are imported; the base stays in the selected source store.
 Bootstrap preparation must complete before the audit launches, and a successful
 audit forces a new preparation pass for every trusted project agent Dockerfile.
-On a building runtime that pass is one engine helper
-(`image_prep::setup_images::build_setup_images`) shared by `init`, `ready
---refresh` and `project setup --build`: the base image, then every trusted
-agent Dockerfile (the selected agent first), each definition resolved again and
-its generated Dockerfile synchronized before the build. Callers differ only in
-the progress steps they report and in `--no-cache`; every agent failure is
-kept, never only the last.
+Every setup-image pass is one engine helper
+(`image_prep::setup_images::prepare_setup_images`) on either kind of runtime:
+`init`'s audit bootstrap (the base, then the selected agent), the post-audit
+passes of `init`, `ready --refresh` and `project setup`, `project setup
+--build` (the base, then the selected agent and every other trusted agent
+Dockerfile), and the other agents of `ready --build`. Each agent's definition is
+resolved again (an audit may have edited setup files) and its generated
+Dockerfile synchronized first. A building runtime builds through the
+preparer's coordinated build (the blocking pool, the cross-process base and
+agent build leases and the pinned parent recipe, the same path as `ready`'s own
+builds), so no build blocks the executor and the invocation's cancel is seen
+between builds; an importing runtime prepares each agent image through
+`AgentImagePreparer::prepare`. The pass returns each agent's outcome
+(prepared, failed, or skipped as untrusted); callers differ only in the
+progress steps they report, the build policy and how they read the outcomes
+(`ready --build` counts an untrusted requested Dockerfile as a failure; the
+others warn and skip it). Every agent failure is kept, never only the last.
+`InitEngine::rebuild_setup_images` is the one entry for `init`'s post-audit
+pass and `project setup --build`, so the command layer never chooses between
+building and importing. The invocation's cancel reaches the preparer as a
+child token: a cancelled invocation stops builds and imports, and a dropped
+preparation never cancels the invocation.
 With an enabled compatible local builder, `SessionSetup` checks source input
 hashes and builds missing or stale images,
 even when an older copy is installed. Workflow prerequisite solves (static,
@@ -480,7 +495,13 @@ mount genuinely differs:
   terminal return `AuditSession::detached`, and wrappers forward it. Its cancellation is the
   invocation's token, handed down in the engine options like the launcher
   (a closed tab or an API cancel request; `init`, `project setup` and `ready`
-  also cancel it on Ctrl-C). A launch failure (including an audit image that
+  also cancel it on Ctrl-C through `launch::audit::cancel_on_ctrl_c`). Ready
+  carries the launcher and its project scope as
+  `ReadyEngineOptions::refresh: Option<RefreshAudit>`, so a run that cannot
+  audit (session setup, plain `ready`) has neither; init, which may always
+  audit, sets its project scope once the audit is accepted and its plan
+  admitted. Both engines map an audit's result to its step status with
+  `agent::audit::audit_status`. A launch failure (including an audit image that
   could not be prepared), an agent failure and a cancellation are reported
   as distinct `AuditRunFailure`s with one step status each.
 

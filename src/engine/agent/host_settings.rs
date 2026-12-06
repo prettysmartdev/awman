@@ -112,8 +112,9 @@ fn selected(definition: &AgentDefinition, relative: &str, project: bool, path: &
 }
 
 fn named(definition: &AgentDefinition, relative: &str, error: EngineError) -> EngineError {
-    EngineError::Config(format!(
-        "{} host settings (~/{relative}): {error}",
-        definition.name
-    ))
+    EngineError::HostSettings {
+        agent: definition.name.to_string(),
+        relative: relative.to_string(),
+        source: Box::new(error),
+    }
 }

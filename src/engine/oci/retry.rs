@@ -30,8 +30,6 @@
 //! or the credentials between attempts, and nothing runs a credential
 //! helper: a retry is the same request again.
 
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
 use std::time::Duration;
 
 use crate::engine::error::{EngineError, ImageRetryClass};
@@ -91,20 +89,26 @@ impl Default for RetryPolicy {
 /// acquisition. Cheap to clone; checked between attempts and inside every
 /// transfer loop.
 #[derive(Debug, Clone, Default)]
-pub struct CancelToken(Arc<AtomicBool>);
+pub struct CancelToken(tokio_util::sync::CancellationToken);
 
 impl CancelToken {
     pub fn new() -> Self {
         Self::default()
     }
 
+    /// A token cancelled with `parent` (the invocation's cancel). Cancelling
+    /// it, as a dropped preparation does, never cancels `parent`.
+    pub fn child_of(parent: &tokio_util::sync::CancellationToken) -> Self {
+        Self(parent.child_token())
+    }
+
     /// Request cancellation. Idempotent.
     pub fn cancel(&self) {
-        self.0.store(true, Ordering::SeqCst);
+        self.0.cancel();
     }
 
     pub fn is_cancelled(&self) -> bool {
-        self.0.load(Ordering::SeqCst)
+        self.0.is_cancelled()
     }
 
     /// `Err(cancelled)` once cancellation was requested.

@@ -192,7 +192,7 @@ fn open_seed_source(
         Ok(dir) => Ok(Some((dir, source))),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {
-            Err(refused(&source, &safe_tree::StableReadError::LinkOrSpecial))
+            Err(refused(&source, safe_tree::StableReadError::LinkOrSpecial))
         }
         Err(e) => Err(EngineError::io(&source, e)),
     }
@@ -387,7 +387,7 @@ fn copy_selected_dir(
                 {
                     return Err(budget.over_bytes())
                 }
-                Err(e) => return Err(refused(&from, &e)),
+                Err(e) => return Err(refused(&from, e)),
             };
             budget.bytes = budget.bytes.saturating_add(file.bytes.len() as u64);
             let bytes = transform(&rel, file.bytes)?;
@@ -395,7 +395,7 @@ fn copy_selected_dir(
             continue;
         }
         if kind != SFlag::S_IFDIR {
-            return Err(refused(&from, &StableReadError::LinkOrSpecial));
+            return Err(refused(&from, StableReadError::LinkOrSpecial));
         }
         // Open relative to the held directory, then inspect the opened inode.
         // A swap to a symlink fails, including between enumeration and open.
@@ -407,7 +407,7 @@ fn copy_selected_dir(
         ) {
             Ok(input) => input,
             Err(nix::errno::Errno::ELOOP | nix::errno::Errno::ENOTDIR) => {
-                return Err(refused(&from, &StableReadError::Changed))
+                return Err(refused(&from, StableReadError::Changed))
             }
             Err(e) => return Err(EngineError::io(&from, e.into())),
         };
@@ -430,10 +430,10 @@ fn check_dir(
 ) -> Result<(), EngineError> {
     let meta = nix::sys::stat::fstat(input).map_err(|e| EngineError::io(from, e.into()))?;
     if meta.st_ino != stat.st_ino || meta.st_dev != stat.st_dev {
-        return Err(refused(from, &safe_tree::StableReadError::Changed));
+        return Err(refused(from, safe_tree::StableReadError::Changed));
     }
     if matches!(trust, TreeTrust::HostOwned) && meta.st_uid != nix::unistd::geteuid().as_raw() {
-        return Err(refused(from, &safe_tree::StableReadError::ForeignOwner));
+        return Err(refused(from, safe_tree::StableReadError::ForeignOwner));
     }
     Ok(())
 }
@@ -441,8 +441,11 @@ fn check_dir(
 /// A selected entry the security contract refuses (security.md "Host
 /// settings delivery"), named with the reason and what the person can do.
 #[cfg(unix)]
-fn refused(path: &Path, reason: &safe_tree::StableReadError) -> EngineError {
-    EngineError::Config(format!("{} {reason}", path.display()))
+fn refused(path: &Path, reason: safe_tree::StableReadError) -> EngineError {
+    EngineError::HostEntryRefused {
+        path: path.to_path_buf(),
+        reason,
+    }
 }
 
 #[cfg(unix)]

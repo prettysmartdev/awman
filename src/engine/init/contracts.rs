@@ -30,7 +30,7 @@ impl UserMessageSink for Headless {
     fn replay_queued(&mut self) {}
 }
 impl crate::engine::agent::AgentImageFrontend for Headless {
-    fn report_step_status(&mut self, _: &SetupStep, _: StepStatus) {}
+    fn report_step_status(&mut self, _: &crate::data::setup_step::SetupStep, _: StepStatus) {}
     fn container_frontend(
         &mut self,
     ) -> Box<dyn crate::engine::agent_runtime::frontend::AgentFrontend> {

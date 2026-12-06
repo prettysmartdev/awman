@@ -313,6 +313,11 @@ impl AgentImagePreparer {
         Self::with_inputs(ImageSources::default(), false, runtime, data_home, context)
     }
 
+    /// Stop builds and imports when the invocation's `cancel` fires.
+    pub(crate) fn with_cancel(mut self, cancel: &tokio_util::sync::CancellationToken) -> Self {
+        self.cancel = crate::engine::oci::CancelToken::child_of(cancel);
+        self
+    }
     pub fn cancel_token(&self) -> crate::engine::oci::CancelToken {
         self.cancel.clone()
     }

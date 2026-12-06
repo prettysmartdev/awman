@@ -302,17 +302,9 @@ impl AuditOutcome {
 
 /// The refresh audit's scope for `session`: the project's multi-repository
 /// launch plan with every binding mounted read-only and the project folder
-/// writable at `/awman/project`, preflighted for `agent` (prompt delivery and
+/// writable at `/awman/project` (or, for a primary-repository project, its
+/// Dockerfile writable there), preflighted for `agent` (prompt delivery and
 /// additional-directory support) before anything is built or launched.
-pub fn project_audit_scope(
-    session: &Session,
-    engines: &Engines,
-    agent: &AgentName,
-) -> Result<AuditScope, CommandError> {
-    require_project_owned(session)?;
-    project_refresh_scope(session, engines, agent)
-}
-
 pub(crate) fn project_refresh_scope(
     session: &Session,
     engines: &Engines,
@@ -529,7 +521,9 @@ impl ProjectSetupCommand {
             engine.run_until_audit_decision(&mut setup).await? == AuditDecision::Accepted;
         let mut _setup_lease = None;
         if accepted {
-            match project_audit_scope(engine.session(), &self.engines, &agent) {
+            // Settings writes keep the pin's setup source, which was checked
+            // on entry.
+            match project_refresh_scope(engine.session(), &self.engines, &agent) {
                 Ok(scope) => {
                     if scope.plan.setup_mount().is_some() && !scope.plan.access().is_read_only() {
                         _setup_lease = Some(
@@ -555,31 +549,9 @@ impl ProjectSetupCommand {
         // `--build` without an audit still prepares the project images,
         // from the project folder, under the same build rules.
         if self.flags.build && !accepted {
-            if engine.imports_images() {
-                let images = engine.prepare_import_images(true, frontend).await;
-                summary.image_build = images.base;
-                summary.agent_image_build = images.agents;
-            } else {
-                let dockerfile = engine
-                    .session()
-                    .effective_config()
-                    .dockerfile_path(setup_root.path());
-                let images = crate::engine::image_prep::setup_images::build_setup_images(
-                    crate::engine::image_prep::setup_images::SetupImageBuild {
-                        runtime: runtime.as_ref(),
-                        session: engine.session(),
-                        setup: &setup_root,
-                        dockerfile: &dockerfile,
-                        selected: agent.as_str(),
-                        no_cache: false,
-                        steps: None,
-                    },
-                    frontend,
-                )
-                .await;
-                summary.image_build = images.base;
-                summary.agent_image_build = images.agents;
-            }
+            let images = engine.rebuild_setup_images(frontend).await;
+            summary.image_build = images.base.clone();
+            summary.agent_image_build = images.agents_status();
         }
         frontend.report_summary(&summary);
         frontend.replay_queued();

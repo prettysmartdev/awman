@@ -342,8 +342,11 @@ fn claude_keeps_policy_and_executable_hooks_but_never_host_credentials() {
         agent: Some(AgentName::new("claude").unwrap()),
         ..Default::default()
     };
-    let mounts = engine.build_overlays(&session, &request).unwrap();
+    let mounts = engine
+        .build_scoped_profile_overlays(&session, &request, None, &[], None)
+        .unwrap();
     let mount = mounts
+        .overlays
         .iter()
         .find(|m| m.container_path.ends_with(".claude"))
         .unwrap();
@@ -362,15 +365,21 @@ fn claude_keeps_policy_and_executable_hooks_but_never_host_credentials() {
     assert!(!mount.host_path.join("hooks/.CREDENTIALS.JSON").exists());
     fs::write(source.join("settings.json"), "broken JSON").unwrap();
     assert!(
-        engine.build_overlays(&session, &request).is_err(),
+        engine
+            .build_scoped_profile_overlays(&session, &request, None, &[], None)
+            .is_err(),
         "must not discard unreadable policy"
     );
     fs::remove_file(source.join("settings.json")).unwrap();
     std::os::unix::fs::symlink(world.s.work(), source.join("settings.json")).unwrap();
-    assert!(engine.build_overlays(&session, &request).is_err());
+    assert!(engine
+        .build_scoped_profile_overlays(&session, &request, None, &[], None)
+        .is_err());
     fs::remove_file(source.join("settings.json")).unwrap();
     fs::hard_link(source.join("hooks/check.sh"), source.join("settings.json")).unwrap();
-    assert!(engine.build_overlays(&session, &request).is_err());
+    assert!(engine
+        .build_scoped_profile_overlays(&session, &request, None, &[], None)
+        .is_err());
 }
 
 #[test]

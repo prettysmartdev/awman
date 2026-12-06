@@ -49,7 +49,9 @@ fn private_work_item_is_available_to_phase_as_command_mount_but_not_as_user_dire
         directories: vec![mount.clone()],
         ..Default::default()
     };
-    let refused = engine.build_overlays(&session, &request).unwrap_err();
+    let refused = engine
+        .build_scoped_profile_overlays(&session, &request, None, &[], None)
+        .unwrap_err();
     assert!(
         refused.to_string().contains("protected host state"),
         "{refused}"
@@ -57,12 +59,11 @@ fn private_work_item_is_available_to_phase_as_command_mount_but_not_as_user_dire
     let resolved = engine
         .build_scoped_overlays(
             &session,
-            &OverlayRequest::default(),
+            awman::engine::overlay::PhaseOverlayRequest::default(),
             None,
             std::slice::from_ref(mount),
         )
-        .unwrap()
-        .0;
+        .unwrap();
     assert_eq!(resolved.len(), 1);
     assert_eq!(
         resolved[0].host_path.as_path(),
@@ -114,18 +115,19 @@ fn private_squad_run_directory_is_available_as_command_mount() {
         directories: vec![mount.clone()],
         ..Default::default()
     };
-    let refused = engine.build_overlays(&session, &request).unwrap_err();
+    let refused = engine
+        .build_scoped_profile_overlays(&session, &request, None, &[], None)
+        .unwrap_err();
     assert!(refused.to_string().contains("protected host state"));
 
     let resolved = engine
         .build_scoped_overlays(
             &session,
-            &OverlayRequest::default(),
+            awman::engine::overlay::PhaseOverlayRequest::default(),
             None,
             std::slice::from_ref(&mount),
         )
-        .unwrap()
-        .0;
+        .unwrap();
     assert_eq!(resolved.len(), 1);
     assert_eq!(resolved[0].host_path, run_dir.canonicalize().unwrap());
     assert_eq!(
