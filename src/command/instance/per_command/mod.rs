@@ -16,7 +16,6 @@ mod config;
 mod container_frontend;
 mod daemon;
 mod edit;
-mod exec_prompt;
 mod exec_workflow;
 mod init;
 mod launch;

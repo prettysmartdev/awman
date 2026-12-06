@@ -21,7 +21,6 @@ pub(crate) mod squad;
 mod chat;
 mod clean;
 mod daemon;
-mod exec_prompt;
 mod exec_workflow;
 mod init;
 // WI 0118: project management rendering.

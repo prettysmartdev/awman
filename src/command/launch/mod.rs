@@ -20,12 +20,14 @@ mod admit;
 pub(crate) mod audit;
 mod build;
 pub(crate) mod credentials;
+mod flags;
 mod prepare;
 mod run;
 mod tail;
 
 pub(crate) use build::{build_agent, build_agent_checked, launch_facts, BuildRequest};
 pub use build::{LaunchReportFrontend, LaunchReports};
+pub use flags::SessionLaunchFlags;
 pub(crate) use prepare::ensure_image;
 pub(crate) use tail::turn_state;
 

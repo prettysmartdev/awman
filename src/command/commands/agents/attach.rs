@@ -85,21 +85,24 @@ impl Command for AgentsAttachCommand {
             crate::data::launch_metadata::LaunchFacts::default().on_runtime(runtime.runtime_kind()),
         );
         let cancel = frontend.attach_cancel();
-        frontend.set_pty_active(true);
-        let container_frontend = frontend.container_frontend_for_pty();
-        let mut execution = match instance.run_with_frontend(container_frontend) {
+        // The same terminal lifecycle every launcher uses: take the agent's
+        // I/O, and release it only after its output drained, on every path.
+        let io = frontend.begin_agent_session();
+        let mut execution = match instance.run_with_frontend(io) {
             Ok(execution) => execution,
             Err(e) => {
-                frontend.set_pty_active(false);
-                frontend.replay_queued();
+                frontend.wait_output_drained().await;
+                frontend.finish_agent_session(1);
                 return Err(map_action_error(runtime, &handle, e.into()));
             }
         };
         frontend.set_stuck_sender(execution.stuck_sender());
         // An attach execution's cancel ends only the local attach client
-        // (the `docker attach` child, or the attach-socket connection).
-        // Poll wait once even if already cancelled. Its RAII guard is the sole
-        // owner of cancellation; dropping it detaches the local client once.
+        // (the `docker attach` child, or the attach-socket connection), so
+        // this does not use the shared session runner, which stops the agent
+        // on cancel. Poll wait once even if already cancelled. Its RAII guard
+        // is the sole owner of cancellation; dropping it detaches the local
+        // client once.
         let exit = {
             let wait = execution.wait();
             tokio::pin!(wait);
@@ -109,17 +112,17 @@ impl Command for AgentsAttachCommand {
                 _ = cancel.cancelled() => None,
             }
         };
-        let exit_code = match exit {
+        drop(execution);
+        let exit_code = match &exit {
             None => 0,
             Some(Ok(info)) => info.exit_code,
-            Some(Err(e)) => {
-                frontend.set_pty_active(false);
-                frontend.replay_queued();
-                return Err(map_action_error(runtime, &handle, e.into()));
-            }
+            Some(Err(_)) => 1,
         };
-        frontend.set_pty_active(false);
-        frontend.replay_queued();
+        frontend.wait_output_drained().await;
+        frontend.finish_agent_session(exit_code);
+        if let Some(Err(e)) = exit {
+            return Err(map_action_error(runtime, &handle, e.into()));
+        }
 
         Ok(AgentsAttachOutcome {
             id: handle.id,

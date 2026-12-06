@@ -404,6 +404,17 @@ pipeline as one module. A caller describes *what* it wants as a
    profile. The first error always wins; later cleanup failures become
    warnings attached to it.
 
+Both commands read their shared flags once (`launch::SessionLaunchFlags`)
+and describe the launch with `SessionLaunch::from_flags`; `exec prompt` adds
+only its task, output directory and prerequisites. Both present through the
+one `SessionLaunchFrontend` trait.
+
+`agents attach` builds nothing, but binds a running agent's terminal through
+the same `begin_agent_session` / `wait_output_drained` /
+`finish_agent_session` calls, so it presents and releases the terminal like
+every launcher. Its cancel ends only the local attach client, never the
+agent, so it does not use `session::run`, which stops a cancelled agent.
+
 Callers that launch several agents admit all of them before any side effect
 and then assemble each launch's run options themselves, because what they
 mount genuinely differs:

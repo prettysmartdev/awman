@@ -2,7 +2,6 @@
 
 use async_trait::async_trait;
 
-use crate::command::commands::launch_policy::ModeRequest;
 use crate::command::commands::Command;
 use crate::command::dispatch::Engines;
 use crate::command::error::CommandError;
@@ -13,9 +12,6 @@ mod flags;
 pub use flags::ChatCommandFlags;
 
 pub type ChatOutcome = crate::command::launch::SessionLaunchOutcome;
-
-/// `chat`'s frontend: the shared prompted-session launch surface.
-pub trait ChatCommandFrontend: SessionLaunchFrontend {}
 
 pub struct ChatCommand {
     admitted_project: Option<Box<crate::command::worker::project::AdmittedProjectJob>>,
@@ -77,7 +73,7 @@ impl ChatCommand {
 
 #[async_trait]
 impl Command for ChatCommand {
-    type Frontend = Box<dyn ChatCommandFrontend>;
+    type Frontend = Box<dyn SessionLaunchFrontend>;
     type Outcome = ChatOutcome;
 
     /// A blank conversation through the shared launch pipeline
@@ -86,34 +82,13 @@ impl Command for ChatCommand {
         self,
         mut frontend: Self::Frontend,
     ) -> Result<Self::Outcome, CommandError> {
-        let flags = self.flags;
-        let intent = SessionLaunch {
-            command: &["chat"],
-            agent: flags.agent,
-            model: flags.model,
-            agent_flags: flags.agent_flags,
-            launch_mode: flags.launch_mode,
-            plan: flags.plan,
-            yolo: ModeRequest {
-                value: flags.yolo,
-                explicit: flags.yolo_authorized,
-            },
-            auto: ModeRequest {
-                value: flags.auto,
-                explicit: flags.auto_explicit,
-            },
-            workspace_access: self.workspace_access,
-            allow_docker: flags.allow_docker,
-            non_interactive: flags.non_interactive,
-            automation: flags.automation,
-            overlays: flags.overlay,
-            worktree: flags.session_worktree,
-            profile: self.profile_request,
-            task: None,
-            output_dir: None,
-            prerequisites: Default::default(),
-            admitted_project: self.admitted_project,
-        };
+        let intent = SessionLaunch::from_flags(
+            &["chat"],
+            self.flags,
+            self.profile_request,
+            self.workspace_access,
+            self.admitted_project,
+        );
         launch_session(
             &self.engines,
             self.session,

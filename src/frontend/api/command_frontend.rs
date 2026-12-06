@@ -34,10 +34,8 @@ use crate::command::commands::agent_setup::{
     AgentSetupDecision, AgentSetupFrontend, HasAgentFrontend,
 };
 use crate::command::commands::agents::AgentsCommandFrontend;
-use crate::command::commands::chat::ChatCommandFrontend;
 use crate::command::commands::config::{ConfigCommandFrontend, ConfigEditRequest, ConfigFieldRow};
 use crate::command::commands::edit::EditCommandFrontend;
-use crate::command::commands::exec_prompt::ExecPromptCommandFrontend;
 use crate::command::commands::exec_workflow::{
     ExecWorkflowCommandFrontend, WorkflowResumeDecision, WorkflowResumePrompt, WorkflowSummary,
 };
@@ -1857,8 +1855,6 @@ impl crate::command::commands::daemon::lifecycle::DaemonCommandFrontend for ApiD
     }
 }
 
-impl ChatCommandFrontend for ApiDispatchFrontend {}
-
 /// The resolved native start mode / workspace access of one launch (WI
 /// 0070) as a `status_message` with phase `agent_policy` whose message is
 /// the JSON object `{native_start_mode, workspace_access, launch_mode, step}`.
@@ -1968,8 +1964,6 @@ impl AcpFrontend for ApiDispatchFrontend {
         None
     }
 }
-
-impl ExecPromptCommandFrontend for ApiDispatchFrontend {}
 
 /// One prompted-session surface for `chat` and `exec prompt` over the API.
 impl crate::command::launch::SessionLaunchFrontend for ApiDispatchFrontend {}

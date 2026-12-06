@@ -173,7 +173,6 @@ struct CellState {
     close_request: Option<Uuid>,
     startup_deadline: Instant,
     ack_deadline: Option<(TurnId, Instant)>,
-    identity_hook: Option<Arc<dyn Fn(NativeSessionId) + Send + Sync>>,
     finished: bool,
 }
 
@@ -301,7 +300,6 @@ impl ExecutionController {
                 close_request: None,
                 startup_deadline: Instant::now() + startup,
                 ack_deadline: None,
-                identity_hook: None,
                 finished: false,
             }),
             stop: CancellationToken::new(),
@@ -1336,9 +1334,6 @@ fn apply_effects(cell: &Arc<Cell>, state: &mut CellState, effects: Vec<Effect>) 
                         native_session_id: id.clone(),
                     },
                 );
-                if let Some(hook) = &state.identity_hook {
-                    hook(id);
-                }
             }
             Effect::TurnCompleted { turn_id, result } => {
                 if !completion_committed || state.persist_failed {
@@ -1540,11 +1535,6 @@ impl OwnedExecution {
     /// acknowledgement expiry, protocol failure, close, cancel).
     pub fn stop_requested(&self) -> CancellationToken {
         self.cell.stop.clone()
-    }
-
-    /// Called with the native identity when it is first observed.
-    pub fn on_identity(&self, hook: Arc<dyn Fn(NativeSessionId) + Send + Sync>) {
-        self.state().identity_hook = Some(hook);
     }
 
     /// The runtime launch operation begins: start the absolute startup

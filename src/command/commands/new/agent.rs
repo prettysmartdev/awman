@@ -80,17 +80,7 @@ pub(super) async fn run(
             .ok_or_else(|| CommandError::Other("no repository definition directory".into()))?,
     };
     // Admit the launch before any definition file exists (WI 0118).
-    let prepared = prepare_new(
-        command,
-        "new agent",
-        crate::command::project::authoring::AuthoringModes::yolo_only(
-            f.yolo,
-            f.yolo_authorized,
-            f.non_interactive,
-        ),
-        frontend,
-    )
-    .await?;
+    let prepared = prepare_new(command, "new agent", NewModes::from(&f), frontend).await?;
     require_destination(&prepared, f.global, &destination, "new agent", frontend)?;
     let created_dirs = missing_dirs(&destination);
     let paths = dirs.publish(scope, &bodies)?;
@@ -111,9 +101,7 @@ pub(super) async fn run(
         &path,
         f.global,
         NewSession {
-            headless: f.non_interactive,
-            yolo: f.yolo,
-            yolo_authorized: f.yolo_authorized,
+            modes: NewModes::from(&f),
             summary,
         },
         prepared,

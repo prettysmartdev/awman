@@ -124,7 +124,7 @@ pub trait AgentLaunchFrontend:
     ///
     /// **Required, with no default.** The two frontends that previously took
     /// the no-op default — `NewSpecFrontend` and
-    /// `ExecPromptCommandFrontend` — were the CLI and API, and both already
+    /// the `exec prompt` frontend — were the CLI and API, and both already
     /// had a real implementation through their `chat` / `exec workflow` impls;
     /// the default only ever hid the fact that the same type answered the same
     /// question two different ways depending on which command was running. A

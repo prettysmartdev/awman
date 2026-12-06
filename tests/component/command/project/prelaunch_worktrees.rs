@@ -236,21 +236,23 @@ fn branches(git: &GitEngine, f: &Fixture, binding: usize) -> Vec<String> {
 fn prompt_flags(target: SessionWorktreeTarget) -> ExecPromptCommandFlags {
     ExecPromptCommandFlags {
         prompt: Some("change both repositories".into()),
-        non_interactive: true,
-        plan: false,
-        allow_docker: false,
-        yolo: false,
-        yolo_authorized: false,
-        auto: false,
-        auto_explicit: false,
-        agent: Some("codex".into()),
-        model: None,
-        launch_mode: None,
-        overlay: vec![],
-        agent_flags: None,
         work_item: None,
-        session_worktree: Some(target),
-        automation: None,
+        session: awman::command::launch::SessionLaunchFlags {
+            non_interactive: true,
+            plan: false,
+            allow_docker: false,
+            yolo: false,
+            yolo_authorized: false,
+            auto: false,
+            auto_explicit: false,
+            agent: Some("codex".into()),
+            model: None,
+            launch_mode: None,
+            overlay: vec![],
+            agent_flags: None,
+            session_worktree: Some(target),
+            automation: None,
+        },
     }
 }
 
@@ -568,9 +570,9 @@ async fn knowable_refusals_happen_before_any_worktree_is_allocated() {
 
     // A malformed overlay, and an agent that does not exist.
     let mut overlay = prompt_flags(topic());
-    overlay.overlay = vec!["not-an-overlay(".into()];
+    overlay.session.overlay = vec!["not-an-overlay(".into()];
     let mut unknown = prompt_flags(topic());
-    unknown.agent = Some("no-such-agent".into());
+    unknown.session.agent = Some("no-such-agent".into());
     for flags in [overlay, unknown] {
         let frontend = ApiDispatchFrontend::new("exec prompt", &[], EventBus::new(64).sender());
         ExecPromptCommand::new(flags, engines(&s, &f, runtime.clone()), f.session.clone())

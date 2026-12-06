@@ -2,7 +2,6 @@
 
 use async_trait::async_trait;
 
-use crate::command::commands::launch_policy::ModeRequest;
 use crate::command::commands::Command;
 use crate::command::dispatch::Engines;
 use crate::command::error::CommandError;
@@ -15,9 +14,6 @@ mod flags;
 pub use flags::ExecPromptCommandFlags;
 
 pub type ExecPromptOutcome = crate::command::launch::SessionLaunchOutcome;
-
-/// `exec prompt`'s frontend: the shared prompted-session launch surface.
-pub trait ExecPromptCommandFrontend: SessionLaunchFrontend {}
 
 /// Build the final prompt string by combining an optional user-provided text
 /// and optional resolved work item content. Content is prompt data only.
@@ -126,7 +122,7 @@ impl ExecPromptCommand {
 
 #[async_trait]
 impl Command for ExecPromptCommand {
-    type Frontend = Box<dyn ExecPromptCommandFrontend>;
+    type Frontend = Box<dyn SessionLaunchFrontend>;
     type Outcome = ExecPromptOutcome;
 
     /// Resolve the task, then launch through the shared pipeline
@@ -165,33 +161,17 @@ impl Command for ExecPromptCommand {
         )
         .ok_or_else(|| flags::missing_task(command))?;
 
-        let flags = self.flags;
         let intent = SessionLaunch {
-            command,
-            agent: flags.agent,
-            model: flags.model,
-            agent_flags: flags.agent_flags,
-            launch_mode: flags.launch_mode,
-            plan: flags.plan,
-            yolo: ModeRequest {
-                value: flags.yolo,
-                explicit: flags.yolo_authorized,
-            },
-            auto: ModeRequest {
-                value: flags.auto,
-                explicit: flags.auto_explicit,
-            },
-            workspace_access: self.workspace_access,
-            allow_docker: flags.allow_docker,
-            non_interactive: flags.non_interactive,
-            automation: flags.automation,
-            overlays: flags.overlay,
-            worktree: flags.session_worktree,
-            profile: self.profile_request,
             task: Some(task),
             output_dir: self.output_dir,
             prerequisites: self.prerequisites,
-            admitted_project: self.admitted_project,
+            ..SessionLaunch::from_flags(
+                command,
+                self.flags.session,
+                self.profile_request,
+                self.workspace_access,
+                self.admitted_project,
+            )
         };
         launch_session(
             &self.engines,

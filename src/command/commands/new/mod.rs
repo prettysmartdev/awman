@@ -69,10 +69,42 @@ fn answer(
     Ok(value.trim().to_owned())
 }
 
-struct NewSession {
+/// The launch modes `new workflow`, `new skill` and `new agent` share: the
+/// route and `--yolo`, read once from whichever flags struct ran.
+#[derive(Debug, Clone, Copy)]
+struct NewModes {
     headless: bool,
     yolo: bool,
     yolo_authorized: bool,
+}
+
+impl NewModes {
+    fn authoring(self) -> crate::command::project::authoring::AuthoringModes {
+        crate::command::project::authoring::AuthoringModes::yolo_only(
+            self.yolo,
+            self.yolo_authorized,
+            self.headless,
+        )
+    }
+}
+
+macro_rules! new_modes_from {
+    ($($flags:ty),*) => {$(
+        impl From<&$flags> for NewModes {
+            fn from(f: &$flags) -> Self {
+                Self {
+                    headless: f.non_interactive,
+                    yolo: f.yolo,
+                    yolo_authorized: f.yolo_authorized,
+                }
+            }
+        }
+    )*};
+}
+new_modes_from!(NewWorkflowFlags, NewSkillFlags, NewAgentFlags);
+
+struct NewSession {
+    modes: NewModes,
     summary: String,
 }
 
@@ -89,7 +121,7 @@ struct CreatedSeed {
 async fn prepare_new(
     command: &NewCommand,
     label: &str,
-    modes: crate::command::project::authoring::AuthoringModes,
+    modes: NewModes,
     frontend: &mut dyn NewCommandFrontend,
 ) -> Result<PreparedAuthoring, CommandError> {
     let collected =
@@ -106,7 +138,7 @@ async fn prepare_new(
             other_guest_paths: crate::command::commands::launch_policy::overlay_guest_paths(
                 &collected,
             ),
-            modes,
+            modes: modes.authoring(),
         },
         frontend,
     )
@@ -150,9 +182,9 @@ async fn author_artifact(
     let flags = EditArtifactFlags {
         common: EditCommonFlags {
             reference: path.display().to_string(),
-            headless: authoring.headless,
-            yolo: authoring.yolo,
-            yolo_authorized: authoring.yolo_authorized,
+            headless: authoring.modes.headless,
+            yolo: authoring.modes.yolo,
+            yolo_authorized: authoring.modes.yolo_authorized,
             prompt: Some(authoring.summary),
             ..Default::default()
         },

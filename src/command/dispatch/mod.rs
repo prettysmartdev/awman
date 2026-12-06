@@ -14,13 +14,13 @@ use tokio::sync::RwLock;
 
 use crate::command::commands::agents::{AgentsCommand, AgentsCommandFrontend};
 use crate::command::commands::attach::{AttachCommand, AttachCommandFrontend};
-use crate::command::commands::chat::{ChatCommand, ChatCommandFrontend};
+use crate::command::commands::chat::ChatCommand;
 use crate::command::commands::clean::{CleanCommand, CleanCommandFrontend};
 use crate::command::commands::config::{ConfigCommand, ConfigCommandFrontend};
 use crate::command::commands::daemon::api::{DaemonApiCommand, DaemonApiCommandFrontend};
 use crate::command::commands::daemon::lifecycle::{DaemonCommand, DaemonCommandFrontend};
 use crate::command::commands::edit::{EditCommand, EditCommandFrontend};
-use crate::command::commands::exec_prompt::{ExecPromptCommand, ExecPromptCommandFrontend};
+use crate::command::commands::exec_prompt::ExecPromptCommand;
 use crate::command::commands::exec_workflow::{ExecWorkflowCommand, ExecWorkflowCommandFrontend};
 use crate::command::commands::init::{InitCommand, InitCommandFrontend};
 use crate::command::commands::new::{NewCommand, NewCommandFrontend};
@@ -34,6 +34,7 @@ use crate::command::commands::worker::WorkerLinkCommand;
 use crate::command::commands::Command;
 use crate::command::dispatch::catalogue::{CommandCatalogue, FrontendKind, GatewayNeed};
 use crate::command::error::CommandError;
+use crate::command::launch::SessionLaunchFrontend;
 use crate::data::message::UserMessageSink;
 use crate::data::session::{Session, SessionMountAuthority};
 
@@ -214,11 +215,10 @@ pub trait DispatchFrontend:
     CommandFrontend
     + InitCommandFrontend
     + ReadyCommandFrontend
-    + ChatCommandFrontend
+    + SessionLaunchFrontend
     + AttachCommandFrontend
     + AgentsCommandFrontend
     + ConfigCommandFrontend
-    + ExecPromptCommandFrontend
     + ExecWorkflowCommandFrontend
     + DaemonCommandFrontend
     + DaemonApiCommandFrontend
@@ -236,11 +236,10 @@ impl<T> DispatchFrontend for T where
     T: CommandFrontend
         + InitCommandFrontend
         + ReadyCommandFrontend
-        + ChatCommandFrontend
+        + SessionLaunchFrontend
         + AttachCommandFrontend
         + AgentsCommandFrontend
         + ConfigCommandFrontend
-        + ExecPromptCommandFrontend
         + ExecWorkflowCommandFrontend
         + DaemonCommandFrontend
         + DaemonApiCommandFrontend
@@ -1429,12 +1428,12 @@ impl BuiltCommand {
         run_built_command!(self, frontend, {
             Init => InitCommandFrontend,
             Ready => ReadyCommandFrontend,
-            Chat => ChatCommandFrontend,
+            Chat => SessionLaunchFrontend,
             Attach => AttachCommandFrontend,
             Agents => AgentsCommandFrontend,
             Config => ConfigCommandFrontend,
             WorkerLink => CommandFrontend,
-            ExecPrompt => ExecPromptCommandFrontend,
+            ExecPrompt => SessionLaunchFrontend,
             Daemon => DaemonCommandFrontend,
             DaemonApi => DaemonApiCommandFrontend,
             Link => LinkFrontend,

@@ -1,31 +1,15 @@
 //! Catalogue input adapter and flags for `exec prompt`.
 
-use crate::command::dispatch::catalogue::SessionWorktreeTarget;
 use crate::command::dispatch::BuildContext;
 use crate::command::error::CommandError;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct ExecPromptCommandFlags {
     pub prompt: Option<String>,
-    pub non_interactive: bool,
-    pub plan: bool,
-    pub allow_docker: bool,
-    pub yolo: bool,
-    pub yolo_authorized: bool,
-    pub auto: bool,
-    /// `--auto` was supplied by the caller, not a frontend default.
-    pub auto_explicit: bool,
-    pub agent: Option<String>,
-    pub model: Option<String>,
-    pub launch_mode: Option<crate::data::config::agents::LaunchMode>,
-    pub overlay: Vec<String>,
-    /// `--agent-flag` values; `None` lets config `agentFlags` apply.
-    pub agent_flags: Option<Vec<String>>,
     /// Raw `--work-item` reference, resolved at run time (WI 0147).
     pub work_item: Option<String>,
-    pub session_worktree: Option<SessionWorktreeTarget>,
-    /// `--automation[=auto|require_full]` (WI 0070); `None` when omitted.
-    pub automation: Option<crate::data::automation::AutomationMode>,
+    /// The prompted-session flags shared with `chat`.
+    pub session: crate::command::launch::SessionLaunchFlags,
 }
 
 impl super::ExecPromptCommand {
@@ -55,31 +39,8 @@ impl super::ExecPromptCommand {
         Ok(Self::new(
             ExecPromptCommandFlags {
                 prompt,
-                non_interactive: ctx.flags.bool("headless"),
-                plan: ctx.flags.bool("plan"),
-                allow_docker: ctx.flags.bool("allow-docker"),
-                yolo: ctx.flags.bool("yolo"),
-                yolo_authorized: ctx.flags.explicit("yolo"),
-                auto: ctx.flags.bool("auto"),
-                auto_explicit: ctx.flags.explicit("auto"),
-                agent: ctx.flags.string("agent"),
-                model: ctx.flags.string("model"),
-                launch_mode: None, // `--set agents.launchMode=…` (WI 0139)
-                overlay: ctx.flags.strs("overlay").to_vec(),
-                agent_flags: crate::command::dispatch::parse_agent_flags(
-                    ctx.flags.strs("agent-flag"),
-                    &ctx.path(),
-                )?,
                 work_item: ctx.flags.string("work-item"),
-                session_worktree: parse_session_worktree(
-                    ctx.flags.string("branch"),
-                    ctx.flags.string("pr"),
-                    ctx.flags.string("worktree"),
-                ),
-                automation: ctx
-                    .flags
-                    .r#enum(crate::data::automation::AUTOMATION_FLAG)
-                    .and_then(crate::data::automation::AutomationMode::parse),
+                session: crate::command::launch::SessionLaunchFlags::from_context(ctx)?,
             },
             ctx.engines.clone(),
             ctx.session.clone(),
@@ -93,17 +54,6 @@ impl super::ExecPromptCommand {
         ))
         .with_prerequisites(prerequisites))
     }
-}
-
-fn parse_session_worktree(
-    branch: Option<String>,
-    pull_request: Option<String>,
-    existing: Option<String>,
-) -> Option<SessionWorktreeTarget> {
-    branch
-        .map(SessionWorktreeTarget::Branch)
-        .or_else(|| pull_request.map(SessionWorktreeTarget::PullRequest))
-        .or_else(|| existing.map(SessionWorktreeTarget::Existing))
 }
 
 /// Task presence is independent of interaction mode and provider selection.

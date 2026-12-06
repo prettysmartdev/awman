@@ -42,8 +42,9 @@ pub use status::{AgentsStatusCommand, AgentsStatusFlags, AgentsStatusOutcome, WA
 /// through the result callbacks.
 ///
 /// The supertrait is what CLI, TUI and API already implement for `chat`; it
-/// supplies `container_frontend_for_pty()` and `set_pty_active()`, which
-/// `attach` uses to bind the agent's terminal.
+/// supplies the shared session calls (`begin_agent_session`,
+/// `wait_output_drained`, `finish_agent_session`) `attach` uses to bind and
+/// release the agent's terminal, like every other launcher.
 pub trait AgentsCommandFrontend:
     crate::command::launch::LaunchReportFrontend + Send + Sync
 {

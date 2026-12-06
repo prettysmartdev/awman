@@ -399,21 +399,23 @@ async fn exec_planning_clamps_every_project_mount_and_context() {
     let e = engines(&s, &f.session, rt.clone());
     let flags = ExecPromptCommandFlags {
         prompt: Some("inspect all repos".into()),
-        non_interactive: true,
-        plan: true,
-        allow_docker: false,
-        yolo: false,
-        yolo_authorized: false,
-        auto: false,
-        auto_explicit: false,
-        agent: Some("codex".into()),
-        model: None,
-        launch_mode: None,
-        overlay: vec!["context(project),context(repo)".into()],
-        agent_flags: None,
         work_item: None,
-        session_worktree: None,
-        automation: None,
+        session: awman::command::launch::SessionLaunchFlags {
+            non_interactive: true,
+            plan: true,
+            allow_docker: false,
+            yolo: false,
+            yolo_authorized: false,
+            auto: false,
+            auto_explicit: false,
+            agent: Some("codex".into()),
+            model: None,
+            launch_mode: None,
+            overlay: vec!["context(project),context(repo)".into()],
+            agent_flags: None,
+            session_worktree: None,
+            automation: None,
+        },
     };
     // Retain the overlay engine while inspecting its staged settings after
     // the recording runtime deliberately refuses the launch.

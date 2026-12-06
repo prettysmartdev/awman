@@ -165,17 +165,7 @@ pub(super) async fn run(
                 setup.path().to_path_buf()
             };
             // Admit the launch before the seed exists (WI 0118).
-            let prepared = prepare_new(
-                command,
-                "new skill",
-                crate::command::project::authoring::AuthoringModes::yolo_only(
-                    f.yolo,
-                    f.yolo_authorized,
-                    f.non_interactive,
-                ),
-                frontend,
-            )
-            .await?;
+            let prepared = prepare_new(command, "new skill", NewModes::from(&f), frontend).await?;
             require_destination(&prepared, f.global, &path, "new skill", frontend)?;
             let created_dirs = missing_dirs(&dir);
             write_seed(&root, &path, &seed)?;
@@ -185,9 +175,7 @@ pub(super) async fn run(
                 &path,
                 f.global,
                 NewSession {
-                    headless: f.non_interactive,
-                    yolo: f.yolo,
-                    yolo_authorized: f.yolo_authorized,
+                    modes: NewModes::from(&f),
                     summary,
                 },
                 prepared,

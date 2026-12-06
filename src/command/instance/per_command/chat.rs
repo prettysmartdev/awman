@@ -1,9 +1,6 @@
-//! `ChatCommandFrontend` impl for the TUI.
+//! The prompted-session frontend (`chat`, `exec prompt`) for the TUI.
 
-use crate::command::commands::chat::ChatCommandFrontend;
 use crate::command::instance::frontend::InstanceCommandFrontend;
-
-impl ChatCommandFrontend for InstanceCommandFrontend {}
 
 /// One prompted-session surface for `chat` and `exec prompt` in the TUI.
 impl crate::command::launch::SessionLaunchFrontend for InstanceCommandFrontend {

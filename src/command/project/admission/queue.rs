@@ -40,25 +40,27 @@ pub fn build(
     admitted.output_dir = Some(output.clone());
     let flags = ExecPromptCommandFlags {
         prompt: Some(args[1].clone()),
-        non_interactive: true,
-        plan: false,
-        allow_docker: false,
-        // The frontend's default, as ordinary dispatch applies it. A default
-        // never authorizes a strict-mode agent.
-        yolo: crate::command::dispatch::projections::raw_args::frontend_bool_default(
-            frontend, "yolo",
-        ),
-        yolo_authorized: false,
-        auto: false,
-        auto_explicit: false,
-        agent: Some(agent),
-        model: None,
-        launch_mode: Some(LaunchMode::Stdio),
-        overlay: Vec::new(),
-        agent_flags: None,
         work_item: None,
-        session_worktree: None,
-        automation: None,
+        session: crate::command::launch::SessionLaunchFlags {
+            non_interactive: true,
+            plan: false,
+            allow_docker: false,
+            // The frontend's default, as ordinary dispatch applies it. A default
+            // never authorizes a strict-mode agent.
+            yolo: crate::command::dispatch::projections::raw_args::frontend_bool_default(
+                frontend, "yolo",
+            ),
+            yolo_authorized: false,
+            auto: false,
+            auto_explicit: false,
+            agent: Some(agent),
+            model: None,
+            launch_mode: Some(LaunchMode::Stdio),
+            overlay: Vec::new(),
+            agent_flags: None,
+            session_worktree: None,
+            automation: None,
+        },
     };
     Ok(BuiltCommand::ExecPrompt(
         ExecPromptCommand::new(flags, engines, admitted.session.clone())

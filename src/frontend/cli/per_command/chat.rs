@@ -1,12 +1,11 @@
-//! `ChatCommandFrontend` impl for the CLI.
+//! The prompted-session frontend (`chat`, `exec prompt`) for the CLI.
 //!
-//! `ChatCommandFrontend` requires a `container_frontend()` accessor on
+//! `SessionLaunchFrontend` requires a `container_frontend()` accessor on
 //! top of `UserMessageSink + MountScopeFrontend + AgentSetupFrontend +
 //! AgentAuthFrontend`. The supertraits are already implemented on
 //! `CliFrontend`; we only need to provide the accessor here.
 
 use crate::command::commands::agent_setup::{AgentLaunchFrontend, HasAgentFrontend};
-use crate::command::commands::chat::ChatCommandFrontend;
 use crate::engine::agent_runtime::frontend::AgentFrontend;
 
 use crate::frontend::cli::command_frontend::CliFrontend;
@@ -47,8 +46,6 @@ impl HasAgentFrontend for CliFrontend {
         crate::engine::agent_runtime::frontend::with_stuck_timeout(inner, self.agent_stuck_timeout)
     }
 }
-
-impl ChatCommandFrontend for CliFrontend {}
 
 /// One prompted-session surface for `chat` and `exec prompt` on the CLI.
 impl crate::command::launch::SessionLaunchFrontend for CliFrontend {}
