@@ -21,7 +21,7 @@ use crate::command::commands::workflow_prerequisites::{
 use crate::command::dispatch::catalogue::{CommandCatalogue, FlagDefault};
 use crate::command::dispatch::frontend_action::FrontendAction;
 use crate::command::work_item::spec_service::WorkItemKind;
-use crate::data::dialog::{AgentAuthDecision, MountScopeDecision};
+use crate::data::dialog::MountScopeDecision;
 use crate::data::fs::task_store::MountScope;
 use crate::data::prompt::{Choice, Prompt, TextPrompt};
 use crate::data::workflow_prerequisites::{PrerequisiteCheck, Remediation};
@@ -32,6 +32,18 @@ use crate::engine::workflow::actions::{
     GroupExit, GroupMember, ParallelGroupDecision, ParallelGroupPrompts,
 };
 use std::path::{Path, PathBuf};
+
+mod workflow;
+mod worktree;
+
+pub use workflow::{
+    board_action, confirm_resume, dynamic_resume_unavailable, step_confirm_action,
+    workflow_control_board, workflow_resume, workflow_step_confirm, yolo_countdown,
+};
+pub use worktree::{
+    commit_message, dirty_merge_target, existing_worktree, merge_fix_launch, merge_mode,
+    post_workflow_action, pre_worktree_uncommitted, worktree_cleanup, worktree_commit_before_merge,
+};
 
 /// Which kind of work item `awman new spec` is creating.
 ///
@@ -167,6 +179,108 @@ pub fn dockerfile_setup() -> Prompt<DockerfileSetupChoice> {
     )
 }
 
+/// `awman init` found an `aspec/` folder. `default_on_dismiss` is `false`:
+/// walking away keeps the user's specification files.
+pub fn replace_aspec() -> Prompt<bool> {
+    Prompt::new(
+        "Replace aspec?",
+        "An aspec/ folder already exists. It holds your project specification files \
+         (architecture docs, design decisions and work item templates), and replacing it \
+         overwrites any customisations you have made. Replace it with fresh templates?",
+        vec![
+            Choice::new('y', "Replace it", true),
+            Choice::new('n', "Keep it", false),
+        ],
+        Some(false),
+    )
+}
+
+/// `awman init`: run the agent audit. `default_on_dismiss` is `false`: an
+/// audit starts an agent, which walking away must not do.
+pub fn run_audit() -> Prompt<bool> {
+    Prompt::new(
+        "Run audit?",
+        "The agent audit scans your repository and tailors Dockerfile.dev for its language, \
+         build tools and dependencies. It runs inside a container and changes only the \
+         generated Dockerfile. Run it now?",
+        vec![
+            Choice::new('y', "Run the audit", true),
+            Choice::new('n', "Skip it", false),
+        ],
+        Some(false),
+    )
+}
+
+/// `awman ready` found no project Dockerfile at `path`.
+/// `default_on_dismiss` is `false`: walking away writes no file.
+pub fn create_dockerfile(path: &Path) -> Prompt<bool> {
+    Prompt::new(
+        "Create Dockerfile?",
+        format!(
+            "No Dockerfile found at {}. Create one from the default template?",
+            path.display()
+        ),
+        vec![
+            Choice::new('y', "Create it", true),
+            Choice::new('n', "Do not create it", false),
+        ],
+        Some(false),
+    )
+}
+
+/// A picked work item belongs to this checkout's repository.
+/// `default_on_dismiss` is `FreshClone`: a fresh clone never touches the
+/// user's checkout.
+pub fn queue_checkout(title: &str) -> Prompt<crate::data::worker::queue::CheckoutChoice> {
+    use crate::data::worker::queue::CheckoutChoice;
+    Prompt::new(
+        "Run in your checkout?",
+        format!("{title} belongs to this repository."),
+        vec![
+            Choice::new(
+                'w',
+                "Run in a worktree of this checkout",
+                CheckoutChoice::Worktree,
+            ),
+            Choice::new('f', "Run in a fresh clone", CheckoutChoice::FreshClone),
+        ],
+        Some(CheckoutChoice::FreshClone),
+    )
+}
+
+/// The daemon's engine capacity is used up and this command has not started.
+/// `default_on_dismiss` is `Cancel`: walking away starts nothing and changes
+/// no setting.
+pub(crate) fn engine_capacity(
+    engine_running: usize,
+    engine_share: usize,
+    all_running: usize,
+    cap: usize,
+    settings: &[(&str, usize)],
+) -> Prompt<crate::command::instance::capacity::CapacityChoice> {
+    use crate::command::instance::capacity::CapacityChoice;
+    let settings = settings
+        .iter()
+        .map(|(key, value)| format!("{key} = {value}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    Prompt::new(
+        "Engine capacity reached",
+        format!(
+            "This command has not started.\nEngine jobs: {engine_running} / {engine_share}\n\
+             All daemon jobs: {all_running} / {cap}\n\nIncrease capacity and continue?\nThese \
+             limits will be saved globally and applied now:\n{settings}\n\nOr wait for a job \
+             to finish, or cancel this command."
+        ),
+        vec![
+            Choice::new('i', "Increase and continue", CapacityChoice::Increase),
+            Choice::new('w', "Wait for a slot", CapacityChoice::Wait),
+            Choice::new('c', "Cancel", CapacityChoice::Cancel),
+        ],
+        Some(CapacityChoice::Cancel),
+    )
+}
+
 /// The confirmation a frontend puts before a squad task action.
 ///
 /// `None` for an action that acts at once: `squad resume` is reversible with
@@ -279,29 +393,6 @@ pub fn mount_scope(git_root: &Path, cwd: &Path) -> Prompt<MountScopeDecision> {
             Choice::new('a', "Abort", MountScopeDecision::Abort),
         ],
         Some(MountScopeDecision::Abort),
-    )
-}
-
-/// The first-run consent to inject an agent's host credentials into its
-/// container.
-///
-/// `default_on_dismiss` is `Some(DeclineOnce)`: walking away injects nothing
-/// and remembers nothing, so the question is asked again next time.
-pub fn agent_auth(agent: &str, env_vars: &[&str]) -> Prompt<AgentAuthDecision> {
-    let vars = if env_vars.is_empty() {
-        "no environment variables".to_string()
-    } else {
-        env_vars.join(", ")
-    };
-    Prompt::new(
-        "Agent credentials?",
-        format!("Inject host credentials ({vars}) into the {agent} container?"),
-        vec![
-            Choice::new('y', "Accept", AgentAuthDecision::Accept),
-            Choice::new('n', "Decline", AgentAuthDecision::Decline),
-            Choice::new('o', "Decline once", AgentAuthDecision::DeclineOnce),
-        ],
-        Some(AgentAuthDecision::DeclineOnce),
     )
 }
 
@@ -945,7 +1036,10 @@ pub fn prerequisite_report(
         PrerequisiteReportNext::Decided => vec![Choice::new('c', "Continue", true)],
         PrerequisiteReportNext::Questions { .. } if attention.is_empty() => {
             body.push("Everything this workflow needs is available.".into());
-            vec![Choice::new('\n', "Start the workflow", true)]
+            vec![
+                Choice::new('\n', "Start the workflow", true),
+                Choice::new('q', "Cancel", false),
+            ]
         }
         PrerequisiteReportNext::Questions { unresolved } => {
             let count = attention
@@ -997,7 +1091,10 @@ pub fn prerequisite_report(
                      agent starts (workflows.prerequisites.unresolved is \"fail\")."
                     .to_string(),
             });
-            vec![Choice::new('\n', "Configure missing prerequisites", true)]
+            vec![
+                Choice::new('\n', "Configure missing prerequisites", true),
+                Choice::new('q', "Cancel", false),
+            ]
         }
     };
     let unknown = report

@@ -44,7 +44,6 @@ use crate::data::config::overrides::ConfigOverrides;
 use crate::data::config::remote::ResolvedRemoteTarget;
 use crate::data::config::resolved_builtin::ResolvedBuiltinConfig;
 use crate::data::config::runtime::{RuntimeSelection, UnknownRuntimeValue};
-use crate::data::config::state::RepoState;
 use crate::data::config::work_items::{
     parse_linear_team_id, WorkItemConfigError, WorkItemProviderConfig, WorkItemSource,
     WorkItemsConfig, DEFAULT_WORK_ITEMS_DIR, DEFAULT_WORK_ITEM_TEMPLATE,
@@ -1278,13 +1277,6 @@ impl EffectiveConfig {
             .clone()
             .unwrap_or_default()
             .resolve_target(name)
-    }
-
-    /// Per-repo state (not config) for `git_root`.
-    pub fn repo_state(&self, git_root: &Path) -> RepoState {
-        crate::data::fs::DataPaths::from_env(&self.env)
-            .and_then(|data| RepoState::load(&data, git_root))
-            .unwrap_or_default()
     }
 
     /// Workflow prerequisite policy: global (with env and `--set` leaves,

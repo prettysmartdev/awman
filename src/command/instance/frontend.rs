@@ -284,6 +284,8 @@ impl InstanceCommandFrontend {
                 return Err(CommandError::Aborted);
             }
             match rx.recv_timeout(Duration::from_millis(100)) {
+                // An interrupted question is aborted, never answered.
+                Ok(DialogResponse::Interrupted) => return Err(CommandError::Aborted),
                 Ok(response) => return Ok(response),
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
                     return Err(CommandError::Aborted)
@@ -325,6 +327,9 @@ impl InstanceCommandFrontend {
                     // Also clear here: the resume check can race with the
                     // presenter's answer and set the flag just before receipt.
                     self.signals.take_report_dialog_dismiss();
+                    if response == DialogResponse::Interrupted {
+                        return Err(CommandError::Aborted);
+                    }
                     return Ok(response);
                 }
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
@@ -392,15 +397,23 @@ impl InstanceCommandFrontend {
         }
     }
 
-    /// Draw a `Prompt<D>` as a `Custom` dialog — title, body, and one line per
-    /// choice under its own hotkey — and map the answer back. For questions
-    /// whose body carries the substance (confirmations), which a
-    /// `KindSelect` would drop. A dismissal means `default_on_dismiss`, and
-    /// `Aborted` when the prompt has none, exactly as in `pick_from_prompt`.
-    pub(crate) fn pick_from_keyed_prompt<D: Clone>(
+    /// Draw a `Prompt<D>` as a `Custom` dialog — title, body, one line per
+    /// choice under its own hotkey, and Esc named after the dismissal answer
+    /// — and map the answer back. The one renderer for every keyed question
+    /// the TUI, the web and a relayed CLI are asked. A dismissal means
+    /// `default_on_dismiss`, and `Aborted` when the prompt has none, exactly
+    /// as in `pick_from_prompt`; an interrupt is `Aborted` (`ask_dialog`).
+    pub(crate) fn pick_from_keyed_prompt<D: Clone + PartialEq>(
         &self,
         prompt: &crate::data::prompt::Prompt<D>,
     ) -> Result<D, CommandError> {
+        let dismiss_label = prompt.default_on_dismiss.as_ref().and_then(|default| {
+            prompt
+                .choices
+                .iter()
+                .find(|choice| &choice.value == default)
+                .map(|choice| choice.label.clone())
+        });
         let response = self.ask_dialog(DialogRequest::Custom {
             title: prompt.title.clone(),
             body: prompt.body.clone(),
@@ -409,6 +422,7 @@ impl InstanceCommandFrontend {
                 .iter()
                 .map(|choice| (choice.key, choice.label.clone()))
                 .collect(),
+            dismiss_label,
         })?;
         let answer = match response {
             DialogResponse::Char(key) => prompt.answer_for_key(key),
@@ -418,6 +432,25 @@ impl InstanceCommandFrontend {
             Some(value) => Ok(value),
             None => Err(CommandError::Aborted),
         }
+    }
+
+    /// Ask a `TextPrompt` as a text box opening on its default. The resolved
+    /// answer (an empty one is the default), or `None` when it was dismissed
+    /// or left empty with no default.
+    pub(crate) fn ask_text_prompt(
+        &self,
+        prompt: &crate::data::prompt::TextPrompt,
+    ) -> Result<Option<String>, CommandError> {
+        Ok(
+            match self.ask_dialog(DialogRequest::TextInput {
+                title: prompt.title.clone(),
+                prompt: prompt.body.clone(),
+                default_text: prompt.default.clone(),
+            })? {
+                DialogResponse::Text(text) => prompt.resolve(&text),
+                _ => None,
+            },
+        )
     }
 }
 
@@ -614,9 +647,11 @@ impl CommandFrontend for InstanceCommandFrontend {
     fn confirm_queue_checkout(
         &mut self,
         prompt: &crate::data::prompt::Prompt<crate::command::worker::queue_source::CheckoutChoice>,
-    ) -> crate::command::worker::queue_source::CheckoutChoice {
+    ) -> Result<crate::command::worker::queue_source::CheckoutChoice, CommandError> {
+        if let Some(defaults) = self.cli_defaults() {
+            return Ok(defaults.queue_checkout());
+        }
         self.pick_from_keyed_prompt(prompt)
-            .unwrap_or(crate::command::worker::queue_source::CheckoutChoice::FreshClone)
     }
     fn bind_worker_run(
         &mut self,
@@ -738,7 +773,7 @@ mod cancellation_contracts {
             std::thread::scope(|scope| {
                 let worker = scope.spawn(move || {
                     let request = DialogRequest::WorkflowStepConfirm(
-                        crate::data::dialog::WorkflowStepConfirmState::new("build", "test"),
+                        crate::command::prompts::workflow_step_confirm("build", "test"),
                     );
                     if report {
                         frontend.ask_report_dialog("build", request)

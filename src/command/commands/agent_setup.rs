@@ -96,12 +96,11 @@ impl<F: ?Sized + HasAgentFrontend> crate::engine::agent::AgentImageFrontend
 /// The surface every command that launches an agent needs from its frontend.
 ///
 /// `chat`, `exec prompt`, `exec workflow` and `new spec` each declared the same
-/// mount-scope / agent-auth / trust / container-frontend bounds plus
+/// mount-scope / trust / container-frontend bounds plus
 /// their own copy of `set_pty_active` and `set_stuck_sender`. This trait is
 /// that shared surface, declared once (F-35).
 pub trait AgentLaunchFrontend:
     crate::command::commands::mount_scope::MountScopeFrontend
-    + crate::command::commands::agent_auth::AgentAuthFrontend
     + HasAgentFrontend
     + crate::command::commands::agent_trust::AgentTrustFrontend
 {

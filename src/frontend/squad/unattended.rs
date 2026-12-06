@@ -28,7 +28,6 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 
-use crate::command::commands::agent_auth::{AgentAuthDecision, AgentAuthFrontend};
 use crate::command::commands::exec_workflow::{
     ExecWorkflowCommandFrontend, WorkflowResumeDecision, WorkflowResumePrompt, WorkflowSummary,
 };
@@ -43,7 +42,6 @@ use crate::command::headless::HeadlessDefaults;
 use crate::command::interaction::InteractionDecision;
 use crate::data::fs::{RunId, SharedSquadRunLog, SquadRunLog, SquadRunLogError, SquadRunLogs};
 use crate::data::message::{MessageLevel, UserMessage, UserMessageSink};
-use crate::data::session::AgentName;
 use crate::data::workflow_definition::WorkflowStep;
 use crate::data::workflow_state::{PhaseKind, WorkflowState};
 use crate::engine::agent_runtime::frontend::{AgentFrontend, AgentIo, AgentProgress, AgentStatus};
@@ -639,16 +637,6 @@ impl MountScopeFrontend for UnattendedFrontend {
         _cwd: &Path,
     ) -> Result<MountScopeDecision, CommandError> {
         Ok(self.headless.mount_scope())
-    }
-}
-
-impl AgentAuthFrontend for UnattendedFrontend {
-    fn ask_agent_auth_consent(
-        &mut self,
-        _agent: &AgentName,
-        _env_var_names: &[&str],
-    ) -> Result<AgentAuthDecision, CommandError> {
-        Ok(self.headless.agent_auth_consent())
     }
 }
 

@@ -388,7 +388,7 @@ mod contracts {
 
     #[test]
     fn the_step_confirm_renders_layer_two_words() {
-        let state = dialogs::WorkflowStepConfirmState::new("plan", "build");
+        let state = crate::command::prompts::workflow_step_confirm("plan", "build");
         let mut terminal = Terminal::new(TestBackend::new(100, 20)).unwrap();
         terminal
             .draw(|frame| render_step_confirm(&state, frame.area(), frame))

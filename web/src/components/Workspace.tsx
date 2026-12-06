@@ -16,9 +16,9 @@ import type { ProjectEntry, ProjectRequestWire, ProjectViewWire, Uuid } from '@/
 import type { InspectorKind, NarrowPanel } from '@/lib/shell/panels';
 import { isTextInput } from '@/lib/keys/useShortcuts';
 import { useScreenShortcuts as useShortcuts } from './ui';
-import { map as mapKey, shortcutSheet } from '@/lib/keys/keymap';
+import { map as mapKey, shortcutSheet, type PromptKey } from '@/lib/keys/keymap';
 import { clearResume, writeResume, readResume } from '@/lib/state/session';
-import { DialogRenderer, dialogScope, PromptButtons, usePrompt } from './Dialogs';
+import { DialogRenderer, dialogScope, PromptButtons, promptKeys, usePrompt } from './Dialogs';
 import { Composer } from './Composer';
 import { AgentSelector, ContainerArea, MediaQuery, ExecutionLog, GitPanel, NoticeExpiry, SlotBar, StageSwitch, TabBar, WorkflowPanel } from './Panels';
 import { estimatePtySize } from '@/terminal/geometry';
@@ -97,8 +97,8 @@ function LocalConfirm({ client, kind, confirm, dismiss, readOnly }: { client: Da
   });
   return <Modal title={prompt?.title ?? 'Loading prompt…'}>{error && <p role="alert">{error}</p>}{prompt && <><p className="prose">{prompt.body}</p>{kind === 'quit_confirm' && <p className="hint">Closing the browser tab disconnects this frontend. The engine allows 60 seconds to reconnect before applying its primary exit policy.</p>}<fieldset className="panel-guard" disabled={readOnly}><PromptButtons prompt={prompt} choose={confirm} /></fieldset></>}<button className="secondary" onClick={dismiss}>Cancel</button></Modal>;
 }
-export function Shortcuts({ close }: { close: () => void }) {
-  return <Modal title="Keyboard shortcuts" onDismiss={close}><p>Browser and OS reserved keys keep their normal behavior. Use the alternatives or visible controls.</p><div className="shortcut-list">{shortcutSheet().map((s, i) => <div key={i}><strong>{s.label}</strong><span>{s.alternates.length ? s.alternates.join(' / ') : s.keys.join(' / ') || 'Button'}{s.reserved.length ? ` · reserved: ${s.reserved.join(', ')}` : ''} · {s.group}</span></div>)}</div></Modal>;
+export function Shortcuts({ close, keys = [] }: { close: () => void; keys?: readonly PromptKey[] }) {
+  return <Modal title="Keyboard shortcuts" onDismiss={close}><p>Browser and OS reserved keys keep their normal behavior. Use the alternatives or visible controls.</p><div className="shortcut-list">{shortcutSheet(keys).map((s, i) => <div key={i}><strong>{s.label}</strong><span>{s.alternates.length ? s.alternates.join(' / ') : s.keys.join(' / ') || 'Button'}{s.reserved.length ? ` · reserved: ${s.reserved.join(', ')}` : ''} · {s.group}</span></div>)}</div></Modal>;
 }
 
 export function Workspace({ client, connection, launchContext, listenerName, squadAvailable, queueAvailable = true, reconnect }: { client: DaemonClient; connection: FrontendConnection; launchContext: string | null; listenerName: string; squadAvailable: boolean; queueAvailable?: boolean; reconnect: () => void }) {
@@ -428,7 +428,7 @@ export function Workspace({ client, connection, launchContext, listenerName, squ
     : confirm ? <LocalConfirm readOnly={readOnly} client={client} kind={confirm.kind} confirm={confirmChoice} dismiss={() => setConfirm(null)} />
     : dialog && !countdown ? <DialogRenderer key={`${view.generation}:${dialog.dialogId}`} dialog={dialog} client={client} connection={connection} readOnly={readOnly} />
     : newTab ? <NewTab readOnly={readOnly} client={client} connection={connection} cwd={tab.session.cwd} squadId={tabs.find(t => t.kind === 'squad')?.tab_id} focus={select} dismiss={dismissNewTab} />
-    : shortcuts ? <Shortcuts close={() => setShortcuts(false)} />
+    : shortcuts ? <Shortcuts close={() => setShortcuts(false)} keys={dialog ? promptKeys(dialog.request) : []} />
     : commands ? <CommandMenu actions={actions} close={() => setCommands(false)} />
     : projectCreate ? <ProjectCreateDialog connection={connection} readOnly={readOnly} close={() => setProjectCreate(false)} created={openCreatedProject} />
     : projectTab ? <ProjectFirstTab project={projects.entries.find(entry => entry.id === projectTab.id) ?? projectTab.entry} audit={projectTab.audit} connection={connection} close={() => setProjectTab(null)} />

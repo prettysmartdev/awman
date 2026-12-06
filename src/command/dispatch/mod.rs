@@ -110,11 +110,14 @@ pub trait CommandFrontend: UserMessageSink + Send + Sync {
             "this frontend has no queue picker".into(),
         ))
     }
+    /// Run a picked item in this checkout or a fresh clone. The default asks
+    /// nobody and answers `prompt`'s dismissal (a fresh clone); `Aborted`
+    /// stops the pick.
     fn confirm_queue_checkout(
         &mut self,
-        _prompt: &crate::data::prompt::Prompt<crate::command::worker::queue_source::CheckoutChoice>,
-    ) -> crate::command::worker::queue_source::CheckoutChoice {
-        crate::command::worker::queue_source::CheckoutChoice::FreshClone
+        prompt: &crate::data::prompt::Prompt<crate::command::worker::queue_source::CheckoutChoice>,
+    ) -> Result<crate::command::worker::queue_source::CheckoutChoice, CommandError> {
+        prompt.default_on_dismiss.ok_or(CommandError::Aborted)
     }
     fn bind_worker_run(
         &mut self,

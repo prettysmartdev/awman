@@ -203,7 +203,7 @@ awman queue pick ITEM_ID --json
 envelope for `queue`, or the completed `CommandResult` for `queue pick`, and
 disables prompts. Without an item ID, `queue pick` opens an interactive picker
 when stdin is a terminal; use the arrow keys, `/` to filter, and Enter to
-select. JSON mode or non-interactive stdin requires an item ID. The list
+select. Esc or Ctrl-C at the picker stops the command with exit 130. JSON mode or non-interactive stdin requires an item ID. The list
 contains summary metadata and, when supplied by the server, a Markdown body
 preview and source URL. The claim remains authoritative for executable work.
 The CLI runs the picked item in the foreground and waits for completion,
@@ -222,7 +222,9 @@ it. See [Using the TUI](02-using-the-tui.md#work-queue-panel).
 ### Using the current checkout
 
 When the invoking checkout's origin matches the work item's repository,
-foreground CLI and TUI runs offer a worktree in that checkout or a fresh clone.
+foreground CLI and TUI runs offer a worktree in that checkout (`w`) or a fresh
+clone (`f`, also what Esc answers). Ctrl-C at that question releases the lease
+back to the queue and stops the command (exit 130).
 The worktree uses the lease branch and keeps the private inline body and Git
 credentials outside the checkout. JSON mode selects a fresh clone without
 prompting. Automatic daemon jobs always use isolated lease workspaces.

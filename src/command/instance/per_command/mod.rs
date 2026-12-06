@@ -5,7 +5,6 @@
 //! pattern as `src/frontend/cli/per_command/`.
 
 mod acp_frontend;
-mod agent_auth;
 mod agent_setup;
 mod agent_trust;
 mod agents;

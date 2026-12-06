@@ -490,7 +490,7 @@ async fn capacity_dialog_scenario(s: &TestSandbox) {
         "[i] Increase and continue",
         "[w] Wait for a slot",
         "[c] Cancel",
-        "[Esc] cancel",
+        "[Esc] Cancel",
     ] {
         assert!(screen.contains(text), "missing {text}: {screen}");
     }
@@ -523,7 +523,7 @@ async fn closed_remote_dialog_is_discarded_without_losing_the_next_dialog() {
     let (tx, rx) = std::sync::mpsc::channel();
     app.tabs[0].dialog_request_rx = Some(rx);
     tx.send(DialogRequest::WorkflowStepConfirm(
-        dialogs::WorkflowStepConfirmState::new("plan", "build"),
+        crate::command::prompts::workflow_step_confirm("plan", "build"),
     ))
     .unwrap();
     remote_tab::RemoteTabView::apply(
@@ -556,7 +556,7 @@ async fn resumed_report_clears_builtin_dialog_ownership_and_deadline() {
     let (tx, rx) = std::sync::mpsc::channel();
     app.tabs[0].dialog_response_tx = Some(tx);
     app.active_dialog = Some(Dialog::WorkflowStepConfirm(
-        dialogs::WorkflowStepConfirmState::new("plan", "build"),
+        crate::command::prompts::workflow_step_confirm("plan", "build"),
     ));
     app.command_dialog_active = true;
     app.command_dialog_deadline = Some(std::time::Instant::now());
@@ -578,7 +578,7 @@ async fn board_activity_belongs_to_its_step_instead_of_the_focused_peer() {
     ));
     let mut app = app(&s);
     app.active_dialog = Some(Dialog::WorkflowStepConfirm(
-        dialogs::WorkflowStepConfirmState::new("build", "test"),
+        crate::command::prompts::workflow_step_confirm("build", "test"),
     ));
     press(&mut app, KeyCode::Left, KeyModifiers::NONE);
     assert_eq!(
@@ -890,6 +890,160 @@ async fn squad_new_tab_cancel_opens_nothing_and_relative_confirm_uses_home() {
     );
     drop(app);
     s.finish();
+}
+
+/// Ask through the instance frontend (the TUI's, the web's and a relayed
+/// CLI's) and answer each dialog it raises with `answer`.
+fn instance_answer<T: Send>(
+    ask: impl FnOnce(
+            &mut crate::command::instance::frontend::InstanceCommandFrontend,
+        ) -> Result<T, crate::command::error::CommandError>
+        + Send,
+    mut answer: impl FnMut(crate::data::dialog::DialogRequest) -> crate::data::dialog::DialogResponse,
+) -> Result<T, crate::command::error::CommandError> {
+    use crate::command::instance::{feeds::TabCommandFeeds, frontend::DialogChannels};
+    let (request_tx, request_rx) = std::sync::mpsc::channel();
+    let (response_tx, response_rx) = std::sync::mpsc::channel();
+    let (stdout, _) = tokio::sync::mpsc::unbounded_channel();
+    let (stdin_tx, stdin_rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut frontend = crate::command::instance::frontend::InstanceCommandFrontend::new(
+        crate::command::dispatch::parsed_input::parse("ready", CommandCatalogue::get()).unwrap(),
+        DialogChannels::new(request_tx, response_rx),
+        crate::engine::agent_runtime::frontend::AgentIo {
+            stdout: stdout.clone(),
+            stderr: stdout,
+            stdin_tx,
+            stdin_rx,
+            resize: None,
+            initial_size: None,
+        },
+        TabCommandFeeds::new(),
+    );
+    std::thread::scope(|scope| {
+        let asked = scope.spawn(move || ask(&mut frontend));
+        // The frontend (and its request sender) drops when the question ends.
+        while let Ok(request) = request_rx.recv_timeout(std::time::Duration::from_secs(5)) {
+            let _ = response_tx.send(answer(request));
+        }
+        asked.join().unwrap()
+    })
+}
+
+/// The same key gives the same answer to a worktree question in the local
+/// CLI, a relayed CLI and the TUI, and so does Esc: every one renders the
+/// question Layer 2 built and decodes the key through it.
+#[tokio::test]
+async fn a_worktree_key_means_the_same_answer_in_every_frontend() {
+    use crate::command::commands::worktree_lifecycle::{
+        PostWorkflowWorktreePrompt, WorktreeLifecycleFrontend as _,
+    };
+    use crate::frontend::cli::per_command::helpers::script::{key, line, ScriptedKeys};
+    use crate::frontend::cli::per_command::prompt_contracts::interactive_cli;
+    let s = TestSandbox::for_test(TestCase::component(
+        "frontend::tui::contracts::a_worktree_key_means_the_same_answer_in_every_frontend",
+    ));
+    let mut app = app(&s);
+    let path = std::path::Path::new("/repo/.awman/worktrees/wi-1");
+    let post = PostWorkflowWorktreePrompt {
+        branch: "awman/wi-1".into(),
+        target_branch: "main".into(),
+        had_error: false,
+        title: "Workflow Complete — Worktree Action".into(),
+        body: "Workflow completed successfully.".into(),
+        merge_label: "Merge into 'main'".into(),
+        discard_label: "Discard worktree".into(),
+        keep_label: "Keep worktree for later".into(),
+    };
+
+    // The TUI's answer to `request` when the person presses `pressed`.
+    let mut tui = |request: crate::data::dialog::DialogRequest, pressed: KeyCode| {
+        let (request_tx, request_rx) = std::sync::mpsc::channel();
+        let (response_tx, response_rx) = std::sync::mpsc::channel();
+        app.tabs[0].dialog_request_rx = Some(request_rx);
+        app.tabs[0].dialog_response_tx = Some(response_tx);
+        request_tx.send(request).unwrap();
+        app.poll_dialog_requests();
+        press(&mut app, pressed, KeyModifiers::NONE);
+        response_rx.try_recv().expect("the TUI answered")
+    };
+
+    macro_rules! same_everywhere {
+        (|$f:ident| $ask:expr, $keys:expr) => {{
+            for pressed in $keys.into_iter().map(KeyCode::Char).chain([KeyCode::Esc]) {
+                let typed = || match pressed {
+                    KeyCode::Char(ch) => line(&ch.to_string()),
+                    _ => vec![key(KeyCode::Esc)],
+                };
+                let mut cli = interactive_cli();
+                let local = {
+                    let _keys = ScriptedKeys::install(typed());
+                    let $f = &mut cli;
+                    $ask
+                };
+                let relayed = instance_answer(
+                    |$f| $ask,
+                    |request| {
+                        let _keys = ScriptedKeys::install(typed());
+                        crate::frontend::cli::per_command::relay::render_dialog(
+                            &mut cli,
+                            request,
+                            &tokio_util::sync::CancellationToken::new(),
+                        )
+                    },
+                );
+                let in_tui = instance_answer(|$f| $ask, |request| tui(request, pressed));
+                assert!(local.is_ok(), "{pressed:?}");
+                assert_eq!(local.as_ref().ok(), relayed.as_ref().ok(), "{pressed:?}");
+                assert_eq!(local.as_ref().ok(), in_tui.as_ref().ok(), "{pressed:?}");
+            }
+        }};
+    }
+
+    same_everywhere!(|f| f.ask_existing_worktree(path, "awman/wi-1"), ['r', 'n']);
+    same_everywhere!(|f| f.ask_post_workflow_action(&post), ['m', 'd', 'k']);
+    same_everywhere!(|f| f.ask_merge_mode("awman/wi-1"), ['m', 's', 'l']);
+    same_everywhere!(
+        |f| f.confirm_worktree_cleanup("awman/wi-1", path),
+        ['y', 'n']
+    );
+    drop(app);
+    s.finish();
+}
+
+/// Esc (or any dismissal) on the commit-message box commits nothing; only a
+/// submitted message does, and an empty one keeps the suggestion.
+#[test]
+fn a_dismissed_commit_message_commits_nothing() {
+    use crate::command::commands::worktree_lifecycle::WorktreeLifecycleFrontend as _;
+    use crate::data::dialog::{DialogRequest as Q, DialogResponse as A};
+    let files = ["a.rs".to_string()];
+    for (message, expected) in [
+        (A::Dismissed, None),
+        (A::Cancel, None),
+        (A::Text(String::new()), Some("Implement b")),
+        (A::Text("fix".into()), Some("fix")),
+    ] {
+        let committed = instance_answer(
+            |f| f.ask_worktree_commit_before_merge("b", &files, "Implement b"),
+            |request| match request {
+                Q::Custom { .. } => A::Char('y'),
+                Q::TextInput { .. } => message.clone(),
+                other => panic!("unexpected {other:?}"),
+            },
+        );
+        assert_eq!(committed.unwrap().as_deref(), expected);
+    }
+    let interrupted = instance_answer(
+        |f| f.ask_worktree_commit_before_merge("b", &files, "Implement b"),
+        |request| match request {
+            Q::Custom { .. } => A::Char('y'),
+            _ => A::Interrupted,
+        },
+    );
+    assert!(matches!(
+        interrupted,
+        Err(crate::command::error::CommandError::Aborted)
+    ));
 }
 
 mod launch_frames;

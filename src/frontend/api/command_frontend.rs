@@ -29,7 +29,6 @@ use crate::engine::agent_output::{FinalMessageSink, OutputStream, Translated};
 
 use async_trait::async_trait;
 
-use crate::command::commands::agent_auth::{AgentAuthDecision, AgentAuthFrontend};
 use crate::command::commands::agent_setup::HasAgentFrontend;
 use crate::command::commands::agents::AgentsCommandFrontend;
 use crate::command::commands::config::{ConfigCommandFrontend, ConfigEditRequest, ConfigFieldRow};
@@ -56,7 +55,6 @@ use crate::data::fs::api_db::{FailedStep, FailedStepPhase};
 use crate::data::message::{UserMessage, UserMessageSink};
 use crate::data::ready_phase::ReadyPhase;
 use crate::data::ready_summary::ReadySummary;
-use crate::data::session::AgentName;
 use crate::data::step_status::StepStatus;
 use crate::data::workflow_definition::WorkflowStep;
 use crate::data::workflow_state::{PhaseKind, WorkflowState};
@@ -1021,18 +1019,6 @@ impl MountScopeFrontend for ApiDispatchFrontend {
         _cwd: &Path,
     ) -> Result<MountScopeDecision, CommandError> {
         Ok(self.headless.mount_scope())
-    }
-}
-
-// ─── AgentAuthFrontend ──────────────────────────────────────────────────────
-
-impl AgentAuthFrontend for ApiDispatchFrontend {
-    fn ask_agent_auth_consent(
-        &mut self,
-        _agent: &AgentName,
-        _env_var_names: &[&str],
-    ) -> Result<AgentAuthDecision, CommandError> {
-        Ok(self.headless.agent_auth_consent())
     }
 }
 

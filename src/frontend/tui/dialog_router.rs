@@ -585,13 +585,6 @@ pub(super) fn handle_dialog_char(app: &mut App, c: char) {
                 app.command_dialog_active = false;
             }
         }
-        Some(Dialog::AgentAuth(ref state)) => {
-            if let Some(decision) = state.prompt.answer_for_key(c) {
-                app.send_dialog_response(DialogResponse::AgentAuth(decision));
-                app.active_dialog = None;
-                app.command_dialog_active = false;
-            }
-        }
         // A gated choice (approve) is ignored until the whole review has
         // been on screen; the others (decline) are always accepted.
         Some(Dialog::Review(ref state)) => {

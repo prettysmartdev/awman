@@ -52,7 +52,6 @@ pub(super) fn render_dialog(dialog: &dialogs::Dialog, area: Rect, frame: &mut Fr
             workflow::render_yolo_countdown(state, area, frame)
         }
         dialogs::Dialog::MountScope(state) => misc::render_mount_scope(state, area, frame),
-        dialogs::Dialog::AgentAuth(state) => misc::render_agent_auth(state, area, frame),
         dialogs::Dialog::ConfigShow(state) => {
             render_config_show(state, area, frame);
         }
@@ -76,9 +75,12 @@ pub(super) fn render_dialog(dialog: &dialogs::Dialog, area: Rect, frame: &mut Fr
         dialogs::Dialog::WorkflowStepConfirm(state) => {
             workflow::render_step_confirm(state, area, frame)
         }
-        dialogs::Dialog::Custom { title, body, keys } => {
-            misc::render_custom(title, body, keys, area, frame)
-        }
+        dialogs::Dialog::Custom {
+            title,
+            body,
+            keys,
+            dismiss_label,
+        } => misc::render_custom(title, body, keys, dismiss_label.as_deref(), area, frame),
         dialogs::Dialog::Review(state) => review::render_review(state, area, frame),
         dialogs::Dialog::FatalError { title, body } => {
             misc::render_fatal_error(title, body, area, frame)

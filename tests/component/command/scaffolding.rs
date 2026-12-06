@@ -1,16 +1,11 @@
 use awman::command::commands::new::{NewCommand, NewOutcome, NewSkillFlags, NewSubcommand};
 use awman::command::commands::Command;
-use awman::command::commands::{
-    agent_auth::*, agent_setup::*, agent_trust::AgentTrustFrontend, mount_scope::*,
-};
+use awman::command::commands::{agent_setup::*, agent_trust::AgentTrustFrontend, mount_scope::*};
 use awman::command::dispatch::Engines;
 use awman::command::error::CommandError;
 use awman::command::work_item::spec_service::NewSpecFrontend;
+use awman::data::message::{UserMessage, UserMessageSink};
 use awman::data::session::{Session, SessionOpenOptions};
-use awman::data::{
-    message::{UserMessage, UserMessageSink},
-    session::AgentName,
-};
 
 struct Scaffolder;
 impl UserMessageSink for Scaffolder {
@@ -24,15 +19,6 @@ impl MountScopeFrontend for Scaffolder {
         _: &std::path::Path,
     ) -> Result<MountScopeDecision, CommandError> {
         panic!("scaffolding must not mount a runtime")
-    }
-}
-impl AgentAuthFrontend for Scaffolder {
-    fn ask_agent_auth_consent(
-        &mut self,
-        _: &AgentName,
-        _: &[&str],
-    ) -> Result<AgentAuthDecision, CommandError> {
-        panic!("scaffolding must not request credentials")
     }
 }
 impl HasAgentFrontend for Scaffolder {

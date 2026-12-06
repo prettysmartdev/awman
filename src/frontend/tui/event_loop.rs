@@ -603,7 +603,6 @@ fn emit_input(app: &App) -> EmitInput {
                     }
                 };
                 let queued = match app.pending_dialog_requests.get(&tab.session_id) {
-                    Some(DialogRequest::AgentAuth(_)) => Some(AwmanState::AuthDialog),
                     Some(
                         DialogRequest::TerminalRelease { .. } | DialogRequest::TerminalRestore,
                     )
@@ -612,7 +611,6 @@ fn emit_input(app: &App) -> EmitInput {
                 };
                 let dialog = if index == app.active_tab {
                     match app.active_dialog.as_ref() {
-                        Some(Dialog::AgentAuth(_)) => Some(AwmanState::AuthDialog),
                         Some(Dialog::Loading { .. } | Dialog::WorkflowYoloCountdown(_)) | None => {
                             None
                         }

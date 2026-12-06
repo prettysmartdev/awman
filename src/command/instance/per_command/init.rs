@@ -15,22 +15,14 @@ impl InitFrontend for InstanceCommandFrontend {
         if let Some(defaults) = self.cli_defaults() {
             return Ok(defaults.replace_aspec());
         }
-        let response = self.ask_dialog(DialogRequest::YesNo {
-            title: "Replace aspec?".into(),
-            body: "An aspec/ folder already exists. Replace it with fresh templates?".into(),
-        })?;
-        Ok(matches!(response, DialogResponse::Yes))
+        Ok(self.pick_from_keyed_prompt(&crate::command::prompts::replace_aspec())?)
     }
 
     fn ask_run_audit(&mut self) -> Result<bool, EngineError> {
         if let Some(defaults) = self.cli_defaults() {
             return Ok(defaults.run_audit());
         }
-        let response = self.ask_dialog(DialogRequest::YesNo {
-            title: "Run audit?".into(),
-            body: "Run the audit to check the project setup?".into(),
-        })?;
-        Ok(matches!(response, DialogResponse::Yes))
+        Ok(self.pick_from_keyed_prompt(&crate::command::prompts::run_audit())?)
     }
 
     fn ask_work_items_setup(&mut self) -> Result<Option<WorkItemsConfig>, EngineError> {

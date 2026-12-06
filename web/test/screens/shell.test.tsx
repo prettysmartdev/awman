@@ -44,7 +44,7 @@ it('all shell shortcuts have visible command menu entries, including disabled ac
   const menu = screen.getByRole('dialog', { name: 'Actions' });
   await within(menu).findByRole('button', { name: 'ready' });
   const present = new Set([...menu.querySelectorAll('[data-shortcut]')].map(e => e.getAttribute('data-shortcut')));
-  const componentActions = /^(dialog\.|newTab\.|mountScope\.|keySetup\.|config\.newEntry|wfc\.|squad\.|nav\.|terminal\.|composer\.(submit|newline|complete))/;
+  const componentActions = /^(dialog\.|newTab\.|keySetup\.|config\.newEntry|wfc\.|squad\.|nav\.|terminal\.|composer\.(submit|newline|complete))/;
   // Keyboard accelerators of controls that are visible where they apply
   // (scrolling the log, moving through workflow steps) stay out of Actions.
   const accelerators = /^(exec\.(scrollUp|scrollDown|pageUp|pageDown|top|bottom)|workflow\.overview(Left|Right))$/;

@@ -29,7 +29,6 @@ pub mod resolved_builtin;
 pub mod runtime;
 pub mod show;
 pub mod squad;
-pub mod state;
 pub mod tui;
 pub mod units;
 pub mod work_items;
@@ -68,7 +67,6 @@ pub use runtime::{
     RuntimeConfig, RuntimeIsolation, RuntimeKind, RuntimeSelection, UnknownRuntimeValue,
 };
 pub use squad::SquadConfig;
-pub use state::RepoState;
 pub use tui::TuiConfig;
 pub use work_items::{
     validate_provider_name, LinearWorkItemsConfig, WorkItemConfigError, WorkItemProviderConfig,

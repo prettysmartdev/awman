@@ -1,11 +1,11 @@
 //! CLI queue listing and manual picker.
 use std::io::Write;
-use std::time::Duration;
 
-use crossterm::event::{self, Event, KeyCode, KeyEventKind};
+use crossterm::event::KeyCode;
 use crossterm::{cursor, execute, terminal};
 
 use crate::command::daemon_api::worker_pull::QueueRow;
+use crate::command::error::CommandError;
 
 fn age(ms: u64) -> String {
     let seconds = ms / 1000;
@@ -17,19 +17,6 @@ fn age(ms: u64) -> String {
         format!("{}h", seconds / 3600)
     } else {
         format!("{}d", seconds / 86400)
-    }
-}
-
-struct RawModeGuard;
-impl RawModeGuard {
-    fn enter() -> std::io::Result<Self> {
-        terminal::enable_raw_mode()?;
-        Ok(Self)
-    }
-}
-impl Drop for RawModeGuard {
-    fn drop(&mut self) {
-        let _ = terminal::disable_raw_mode();
     }
 }
 
@@ -83,52 +70,43 @@ impl PickerState {
 }
 
 /// Arrow-key picker. `/` opens the filter prompt; Enter closes the prompt or
-/// picks; Esc closes the prompt, then cancels.
-pub(crate) fn picker(rows: &[QueueRow]) -> Result<QueueRow, String> {
+/// picks; Esc closes the prompt, then cancels (`None`). Keys come from the
+/// CLI's one key source, so Ctrl-C cancels the invocation and is `Aborted`.
+pub(crate) fn picker(rows: &[QueueRow]) -> Result<Option<QueueRow>, CommandError> {
     if rows.is_empty() {
-        return Err("there are no eligible work items to pick".into());
+        return Err(CommandError::Other(
+            "there are no eligible work items to pick".into(),
+        ));
     }
-    let _raw = RawModeGuard::enter().map_err(|e| format!("could not enter picker mode: {e}"))?;
-    let mut out = std::io::stdout();
     let mut state = PickerState::default();
-    loop {
-        execute!(
-            out,
-            terminal::Clear(terminal::ClearType::All),
-            cursor::MoveTo(0, 0)
-        )
-        .map_err(|e| e.to_string())?;
-        // Raw mode does not translate a bare line feed into CR LF.
-        write!(
-            out,
-            "{}",
-            picker_snapshot(rows, &state).replace('\n', "\r\n")
-        )
-        .map_err(|e| e.to_string())?;
-        out.flush().map_err(|e| e.to_string())?;
-        if !event::poll(Duration::from_millis(250)).map_err(|e| e.to_string())? {
-            continue;
+    draw(rows, &state);
+    let read = super::helpers::read_keys(|key| match state.handle(key.code, rows) {
+        PickerOutcome::Continue => {
+            draw(rows, &state);
+            None
         }
-        let Event::Key(key) = event::read().map_err(|e| e.to_string())? else {
-            continue;
-        };
-        if key.kind == KeyEventKind::Release {
-            continue;
-        }
-        // Raw mode turns Ctrl-C into a key press instead of a signal.
-        if key.modifiers.contains(event::KeyModifiers::CONTROL)
-            && matches!(key.code, event::KeyCode::Char('c' | 'd'))
-        {
-            return Err("picker cancelled".into());
-        }
-        match state.handle(key.code, rows) {
-            PickerOutcome::Continue => {}
-            PickerOutcome::Cancelled => return Err("picker cancelled".into()),
-            PickerOutcome::Picked(index) => {
-                return Ok(filtered(rows, &state.filter)[index].clone());
-            }
-        }
-    }
+        PickerOutcome::Cancelled => Some(None),
+        PickerOutcome::Picked(index) => Some(Some(filtered(rows, &state.filter)[index].clone())),
+    })
+    .map_err(|e| CommandError::Other(format!("could not enter picker mode: {e}")))?;
+    read.ok_or(CommandError::Aborted)
+}
+
+/// Redraw the picker. Raw mode does not translate a bare line feed into CR
+/// LF, so lines end in both.
+fn draw(rows: &[QueueRow], state: &PickerState) {
+    let mut out = std::io::stdout();
+    let _ = execute!(
+        out,
+        terminal::Clear(terminal::ClearType::All),
+        cursor::MoveTo(0, 0)
+    );
+    let _ = write!(
+        out,
+        "{}",
+        picker_snapshot(rows, state).replace('\n', "\r\n")
+    );
+    let _ = out.flush();
 }
 
 fn filtered<'a>(rows: &'a [QueueRow], filter: &str) -> Vec<&'a QueueRow> {

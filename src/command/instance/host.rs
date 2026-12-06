@@ -3176,7 +3176,7 @@ mod workflow_dialog_contracts {
     use super::*;
     use crate::command::instance::feeds::{ContainerSlotIo, TabCommandFeeds, TabFeeds};
     use crate::data::{
-        dialog::{DialogRequest, WorkflowChoice, WorkflowStepConfirmState},
+        dialog::{DialogRequest, WorkflowChoice},
         session::Session,
     };
     use awman_test_support::{TestCase, TestSandbox};
@@ -3228,7 +3228,7 @@ mod workflow_dialog_contracts {
         state.tabs.push(relay);
         request_tx
             .send(DialogRequest::WorkflowStepConfirm(
-                WorkflowStepConfirmState::new("plan", "build"),
+                crate::command::prompts::workflow_step_confirm("plan", "build"),
             ))
             .unwrap();
         let events = state.tabs[0].pump(None);
@@ -3256,7 +3256,7 @@ mod workflow_dialog_contracts {
         // behind that could close the expanded board opened by Ctrl-W.
         request_tx
             .send(DialogRequest::WorkflowStepConfirm(
-                WorkflowStepConfirmState::new("plan", "build"),
+                crate::command::prompts::workflow_step_confirm("plan", "build"),
             ))
             .unwrap();
         let events = state.tabs[0].pump(None);

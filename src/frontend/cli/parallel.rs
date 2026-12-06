@@ -29,7 +29,6 @@ use crate::engine::workflow::actions::{
 };
 use crate::engine::workflow::frontend::{EngineHandles, WorkflowFrontend};
 
-use crate::command::commands::agent_auth::{AgentAuthDecision, AgentAuthFrontend};
 use crate::command::commands::exec_workflow::{
     ExecWorkflowCommandFrontend, WorkflowResumeDecision, WorkflowResumePrompt, WorkflowSummary,
 };
@@ -39,7 +38,6 @@ use crate::command::commands::worktree_lifecycle::{
     PostWorkflowWorktreePrompt, PreWorktreeDecision, WorktreeLifecycleFrontend, WorktreeMergeMode,
 };
 use crate::command::error::CommandError;
-use crate::data::session::AgentName;
 use crate::engine::agent_runtime::frontend::{AgentFrontend, AgentProgress, AgentStatus};
 use crate::frontend::cli::command_frontend::CliFrontend;
 
@@ -317,16 +315,6 @@ impl MountScopeFrontend for CliParallelFrontend {
     }
 }
 
-impl AgentAuthFrontend for CliParallelFrontend {
-    fn ask_agent_auth_consent(
-        &mut self,
-        agent: &AgentName,
-        env_var_names: &[&str],
-    ) -> Result<AgentAuthDecision, CommandError> {
-        self.inner.ask_agent_auth_consent(agent, env_var_names)
-    }
-}
-
 impl WorktreeLifecycleFrontend for CliParallelFrontend {
     fn ask_pre_worktree_uncommitted_files(
         &mut self,
@@ -544,6 +532,15 @@ impl WorkflowFrontend for CliParallelFrontend {
 
     fn confirm_resume(&mut self, mismatch: &ResumeMismatch) -> Result<bool, EngineError> {
         self.inner.confirm_resume(mismatch)
+    }
+
+    fn ask_parallel_group(
+        &mut self,
+        prompt: &crate::data::prompt::Prompt<
+            crate::engine::workflow::actions::ParallelGroupDecision,
+        >,
+    ) -> Result<crate::engine::workflow::actions::ParallelGroupDecision, EngineError> {
+        self.inner.ask_parallel_group(prompt)
     }
 
     fn supports_interactive_recovery(&self) -> bool {

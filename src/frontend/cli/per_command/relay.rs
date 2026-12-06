@@ -1,6 +1,7 @@
 //! CLI rendering of an engine's dialog requests. Dispatch owns the socket,
 //! submission, cancellation and backend policy.
 
+use crate::command::error::CommandError;
 use crate::data::dialog::{DialogRequest, DialogResponse};
 use crate::frontend::cli::command_frontend::CliFrontend;
 use crate::frontend::render_helpers::{
@@ -8,41 +9,41 @@ use crate::frontend::render_helpers::{
 };
 use tokio_util::sync::CancellationToken;
 
+/// Answer one relayed dialog on this terminal. Every question reads through
+/// the CLI's one input path (`helpers`), so a key means what it means to a
+/// local run, and an interrupt (Ctrl-C, or the daemon closing the dialog) is
+/// `Interrupted`, never an answer.
 pub(crate) fn render_dialog(
     frontend: &mut CliFrontend,
     request: DialogRequest,
     interrupted: &CancellationToken,
 ) -> DialogResponse {
+    if interrupted.is_cancelled() {
+        return DialogResponse::Interrupted;
+    }
+    render(frontend, request).unwrap_or(DialogResponse::Interrupted)
+}
+
+fn render(
+    frontend: &mut CliFrontend,
+    request: DialogRequest,
+) -> Result<DialogResponse, CommandError> {
     use super::helpers;
     use DialogResponse as R;
-    if interrupted.is_cancelled() {
-        return R::Interrupted;
-    }
-    match request {
-        // Both questions are answered with the prompt's own decision; a
-        // headless run gives the CLI profile's answer, as a local one does.
+    Ok(match request {
+        // Answered with the prompt's own decision; a headless run gives the
+        // CLI profile's answer, as a local one does.
         DialogRequest::MountScope(state) => R::MountScope(if frontend.non_interactive {
             frontend.headless.mount_scope()
         } else {
-            match frontend.pick_from_prompt(&safe_prompt(&state.prompt)) {
-                Ok(decision) => decision,
-                Err(_) => return R::Dismissed,
-            }
-        }),
-        DialogRequest::AgentAuth(state) => R::AgentAuth(if frontend.non_interactive {
-            frontend.headless.agent_auth_consent()
-        } else {
-            match frontend.pick_from_prompt(&safe_prompt(&state.prompt)) {
-                Ok(decision) => decision,
-                Err(_) => return R::Dismissed,
-            }
+            frontend.pick_from_prompt(&safe_prompt(&state.prompt))?
         }),
         DialogRequest::TerminalRestore => R::Dismissed,
         DialogRequest::TerminalRelease { .. } => R::Yes,
         // Headless answers are resolved by Layer 2 from the CLI profile.
         // A generic dialog renderer never invents an affirmative answer.
         _ if frontend.non_interactive => R::Dismissed,
-        DialogRequest::YesNo { body, .. } => match helpers::yes_no_required(&safe_text(&body)) {
+        DialogRequest::YesNo { body, .. } => match helpers::yes_no_required(&safe_text(&body))? {
             Some(true) => R::Yes,
             Some(false) => R::No,
             None => R::Dismissed,
@@ -51,7 +52,7 @@ pub(crate) fn render_dialog(
             prompt,
             default_text,
             ..
-        } => helpers::read_line(&safe_line(&prompt))
+        } => helpers::read_line(&safe_line(&prompt))?
             .map(|text| {
                 R::Text(if text.is_empty() {
                     default_text.unwrap_or_default()
@@ -64,7 +65,7 @@ pub(crate) fn render_dialog(
             prompt,
             default_text,
             ..
-        } => helpers::read_multiline(&prompt)
+        } => helpers::read_multiline(&prompt)?
             .map(|text| {
                 R::Text(if text.is_empty() {
                     default_text.unwrap_or_default()
@@ -74,16 +75,14 @@ pub(crate) fn render_dialog(
             })
             .unwrap_or(R::Dismissed),
         DialogRequest::SecretInput { title, prompt } => {
-            helpers::read_secret_line(&format!("{title}: {prompt}"))
-                .ok()
-                .flatten()
+            helpers::read_secret_line(&format!("{title}: {prompt}"))?
                 .map(R::Secret)
                 .unwrap_or(R::Dismissed)
         }
         DialogRequest::ListPicker { title, items } => {
             let shown: Vec<String> = items.iter().map(|item| safe_line(item)).collect();
             let shown: Vec<&str> = shown.iter().map(String::as_str).collect();
-            helpers::pick_numbered(&safe_line(&title), &shown, 1)
+            helpers::pick_numbered(&safe_line(&title), &shown, 1)?
                 .and_then(|n| n.checked_sub(1))
                 .filter(|n| *n < items.len())
                 .map(R::Index)
@@ -91,15 +90,20 @@ pub(crate) fn render_dialog(
         }
         DialogRequest::KindSelect { title, options } => {
             let labels: Vec<&str> = options.iter().map(|(_, label)| label.as_str()).collect();
-            helpers::pick_numbered(&title, &labels, 1)
+            helpers::pick_numbered(&title, &labels, 1)?
                 .and_then(|n| n.checked_sub(1))
                 .filter(|n| *n < options.len())
                 .map(R::Index)
                 .unwrap_or(R::Dismissed)
         }
-        DialogRequest::Custom { title, body, keys } => {
+        DialogRequest::Custom {
+            title,
+            body,
+            keys,
+            dismiss_label,
+        } => {
             eprintln!("awman: {}", safe_line(&title));
-            keyed(&safe_text(&body), &keys)
+            keyed(&safe_text(&body), &keys, dismiss_label.as_deref())?
         }
         DialogRequest::Review(review) => {
             use crate::data::dialog::ReviewBody;
@@ -111,17 +115,33 @@ pub(crate) fn render_dialog(
             if !review.note.is_empty() {
                 eprintln!("awman: {}", safe_line(&review.note));
             }
-            keyed(&safe_text(&body), &review.keys)
+            keyed(
+                &safe_text(&body),
+                &review.keys,
+                review.dismiss_label.as_deref(),
+            )?
         }
         DialogRequest::WorkflowStepConfirm(state) => {
-            workflow_keyed(&safe_line(&state.question), &state.choices)
+            eprintln!("awman: {}", safe_line(&state.question));
+            super::workflow_frontend_marker::read_workflow_choice(
+                &state.choices,
+                &state.dismiss_label,
+            )?
+            .0
         }
-        DialogRequest::WorkflowControlBoard(state) => workflow_keyed(
-            &safe_line(&format!("{}: {}", state.title, state.step_name)),
-            &state.choices,
-        ),
+        DialogRequest::WorkflowControlBoard(state) => {
+            eprintln!(
+                "awman: {}",
+                safe_line(&format!("{}: {}", state.title, state.step_name))
+            );
+            super::workflow_frontend_marker::read_workflow_choice(
+                &state.choices,
+                &state.dismiss_label,
+            )?
+            .0
+        }
         DialogRequest::ConfigShow { .. } => R::Dismissed,
-    }
+    })
 }
 
 /// A relayed prompt with its text made safe for the terminal.
@@ -137,39 +157,24 @@ fn safe_prompt<D: Clone>(
     safe
 }
 
-/// Ask a keyed question and answer the key typed, `Dismissed` otherwise.
-fn keyed(body: &str, keys: &[(char, String)]) -> DialogResponse {
-    eprintln!("awman: {body}");
-    for (key, label) in keys {
-        eprintln!("  [{key}] {label}");
-    }
-    super::helpers::read_line("choice:")
-        .and_then(|line| {
-            let mut chars = line.chars();
-            let ch = chars.next()?;
-            (chars.next().is_none() && keys.iter().any(|(key, _)| *key == ch)).then_some(ch)
-        })
-        .map(DialogResponse::Char)
-        .unwrap_or(DialogResponse::Dismissed)
-}
-
-/// Ask a workflow question with the keys and labels Layer 2 gives each
-/// choice, and answer the choice typed.
-fn workflow_keyed(
+/// Ask a keyed question the way a local prompt is asked, and answer the key
+/// typed, `Dismissed` otherwise.
+fn keyed(
     body: &str,
-    choices: &[crate::data::dialog::WorkflowChoiceOption],
-) -> DialogResponse {
-    let keys: Vec<(char, String)> = choices
+    keys: &[(char, String)],
+    dismiss_label: Option<&str>,
+) -> Result<DialogResponse, CommandError> {
+    use super::helpers::{read_key_choice, KeyAnswer};
+    eprintln!("awman: {body}");
+    let keys: Vec<(char, String)> = keys
         .iter()
-        .filter(|option| option.available)
-        .map(|option| (option.choice.key(), safe_line(&option.label)))
+        .map(|(key, label)| (*key, safe_line(label)))
         .collect();
-    match keyed(body, &keys) {
-        DialogResponse::Char(key) => crate::data::dialog::workflow_choice_for_key(choices, key)
-            .map(DialogResponse::Workflow)
-            .unwrap_or(DialogResponse::Dismissed),
-        other => other,
-    }
+    let dismiss_label = dismiss_label.map(safe_line);
+    Ok(match read_key_choice(&keys, dismiss_label.as_deref())? {
+        KeyAnswer::Key(key) => DialogResponse::Char(key),
+        KeyAnswer::Dismissed | KeyAnswer::Eof => DialogResponse::Dismissed,
+    })
 }
 
 /// Render the wire completion using the same outcome renderers as a builtin

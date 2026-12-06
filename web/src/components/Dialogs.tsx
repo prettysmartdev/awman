@@ -3,15 +3,22 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNo
 import type { DaemonClient } from '@/lib/client/daemonClient';
 import type { FrontendConnection } from '@/lib/client/frontendSocket';
 import type { CountdownView, ShownDialog } from '@/lib/client/countdown';
-import type { DialogRequest, DialogRequestOf, DialogResponse, KeyChoice, MountScopeDecision, PromptKind, PromptView, WorkflowChoice } from '@/lib/client/types';
+import type { DialogRequest, DialogRequestOf, DialogResponse, KeyChoice, PromptKind, PromptView, WorkflowChoice } from '@/lib/client/types';
 import { FRONTEND_CHOICE } from '@/lib/client/types';
-import type { DialogScope, WebAction } from '@/lib/keys/keymap';
+import type { DialogScope, PromptKey, WebAction } from '@/lib/keys/keymap';
 import { isTextInput } from '@/lib/keys/useShortcuts';
 import { useScreenShortcuts as useShortcuts } from './ui';
 import { countdownPresentation } from './presentation';
 import { ConfigEditor } from './ConfigEditor';
 import { TerminalPanel } from './TerminalPanel';
 import { Modal, VirtualList, errorText } from './ui';
+
+/** An engine question's own keys, as the request carries them (a Layer 2 prompt's choices); the web adds none. */
+export function promptKeys(r: DialogRequest | CountdownView): PromptKey[] {
+  if (r.kind === 'mount_scope') return r.prompt.choices.map(c => ({ key: c.key, label: c.label }));
+  if (r.kind === 'custom' || r.kind === 'review') return r.keys.filter(([key]) => key !== '\n').map(([key, label]) => ({ key, label }));
+  return [];
+}
 
 export function dialogScope(r: DialogRequest | CountdownView): DialogScope {
   switch (r.kind) {
@@ -115,13 +122,11 @@ export function DialogRenderer({ dialog, client, connection, readOnly = false }:
   // Every label, and which choices are available, is the engine's
   // (WorkflowControlBoardState::choices); the web adds its keys and glyphs.
   const boardChoices = r.kind === 'workflow_control_board' ? r.choices : [];
-  // A Layer 2 prompt's choices, answered with the prompt's own decision.
+  // A Layer 2 prompt's choices under its own keys, answered with the
+  // prompt's own decision. The web holds no key or label of its own.
   const promptChoices: { key: string; label: string; send: () => void }[] =
-    r.kind === 'mount_scope' ? r.prompt.choices.map(c => ({ key: c.key, label: c.label, send: () => answer({ kind: 'mount_scope', value: c.value }) }))
-    : r.kind === 'agent_auth' ? r.prompt.choices.map(c => ({ key: c.key, label: c.label, send: () => answer({ kind: 'agent_auth', value: c.value }) }))
-    : [];
+    r.kind === 'mount_scope' ? r.prompt.choices.map(c => ({ key: c.key, label: c.label, send: () => answer({ kind: 'mount_scope', value: c.value }) })) : [];
   const offered: { key: string; label: string; send: () => void }[] = r.kind === 'custom' || r.kind === 'review' ? r.keys.map(([key, label]: KeyChoice) => ({ key, label, send: () => char(key) })) : promptChoices;
-  function mountScope(value: MountScopeDecision) { if (r.kind === 'mount_scope' && r.prompt.choices.some(c => c.value === value)) answer({ kind: 'mount_scope', value }); }
   function submit() {
     if (r.kind === 'text_input' || r.kind === 'multiline_input' || r.kind === 'secret_input') answer({ kind: r.kind === 'secret_input' ? 'secret' : 'text', value: input.current?.value ?? '' });
     if (r.kind === 'list_picker' || r.kind === 'kind_select') { const length = r.kind === 'list_picker' ? r.items.length : r.options.length; if (length) answer({ kind: 'index', value: selected }); }
@@ -134,8 +139,6 @@ export function DialogRenderer({ dialog, client, connection, readOnly = false }:
     if (action === 'dialog.submit') { submit(); return; }
     if (action === 'dialog.yes') { answer({ kind: 'yes' }); return; }
     if (action === 'dialog.no') { answer({ kind: 'no' }); return; }
-    if (action === 'mountScope.gitRoot') { mountScope('mount_git_root'); return; }
-    if (action === 'mountScope.cwd') { mountScope('mount_current_dir_only'); return; }
     if (action === 'workflow.control') { board(); return; }
     if (r.kind === 'workflow_control_board' && BOARD_CHOICE_ACTIONS.has(action)) { const choice = boardChoices.find(c => BOARD_ACTION[c.choice] === action); if (choice?.available) workflow(choice.choice); return; }
     if ((action === 'nav.up' || action === 'nav.down') && (r.kind === 'list_picker' || r.kind === 'kind_select')) { const length = r.kind === 'list_picker' ? r.items.length : r.options.length; setSelected(i => Math.max(0, Math.min(length - 1, i + (action === 'nav.up' ? -1 : 1)))); return; }
@@ -148,8 +151,8 @@ export function DialogRenderer({ dialog, client, connection, readOnly = false }:
     case 'yes_no': content = <><p className="prose">{r.body}</p><div className="actions"><button disabled={disabled} onClick={() => answer({ kind: 'yes' })}>Yes</button><button disabled={disabled} className="secondary" onClick={() => answer({ kind: 'no' })}>No</button></div></>; break;
     case 'text_input': case 'multiline_input': case 'secret_input': content = <form onSubmit={e => { e.preventDefault(); submit(); }}><label>{r.prompt}{r.kind === 'multiline_input' ? <textarea ref={input} defaultValue={r.default_text ?? ''} disabled={disabled} aria-label={r.prompt} /> : <input ref={input} type={r.kind === 'secret_input' ? 'password' : 'text'} autoComplete="off" defaultValue={r.kind === 'text_input' ? r.default_text ?? '' : ''} disabled={disabled} aria-label={r.prompt} />}</label><div className="actions">{cancel}<button disabled={disabled}>{r.kind === 'multiline_input' ? 'Submit' : 'OK'}</button></div></form>; break;
     case 'list_picker': case 'kind_select': { const items = r.kind === 'list_picker' ? r.items : r.options.map(o => o[1]); content = <><VirtualList label="Choices" activeIndex={selected} items={items} render={(item, i) => <button className="secondary choice" aria-pressed={selected === i} onClick={() => setSelected(i)}>{item}</button>} /><div className="actions">{cancel}<button disabled={disabled || !items.length} onClick={submit}>Select</button></div></>; break; }
-    case 'mount_scope': case 'agent_auth': title = r.prompt.title; content = <><p className="prose">{r.prompt.body}</p>{r.kind === 'agent_auth' && r.env_vars.length > 0 && <ul>{r.env_vars.map(v => <li key={v}>{v}</li>)}</ul>}<div className="actions">{promptChoices.map((c, i) => <button className={i === 0 ? '' : 'secondary'} key={c.key} disabled={disabled} onClick={c.send}>{c.label}</button>)}</div></>; break;
-    case 'custom': content = <><p className="prose">{r.body}</p><div className="actions">{r.keys.map(([key, label], i) => <button className={i === 0 ? '' : 'secondary'} key={key} disabled={disabled} onClick={() => char(key)}>{label}</button>)}{cancel}</div></>; break;
+    case 'mount_scope': title = r.prompt.title; content = <><p className="prose">{r.prompt.body}</p><div className="actions">{promptChoices.map((c, i) => <button className={i === 0 ? '' : 'secondary'} key={c.key} disabled={disabled} onClick={c.send}>{c.label}</button>)}</div></>; break;
+    case 'custom': content = <><p className="prose">{r.body}</p><div className="actions">{r.keys.map(([key, label], i) => <button className={i === 0 ? '' : 'secondary'} key={key} disabled={disabled} onClick={() => char(key)}>{label}</button>)}<button type="button" className="secondary" disabled={disabled} onClick={dismiss}>{r.dismiss_label ?? 'Cancel'}</button></div></>; break;
     case 'review': content = <><ReviewBody request={r} onEnd={markReviewed} />{!reviewed && r.gated_keys.length > 0 && <p className="hint">Scroll to the end to continue.</p>}<p>{r.note}</p><div className="actions"><button className="secondary danger" disabled={disabled} onClick={() => answer({ kind: 'interrupted' })}>Stop</button><button className="secondary" disabled={disabled} onClick={dismiss}>{r.dismiss_label ?? 'Cancel'}</button>{r.keys.map(([key, label], i) => <button className={i === 0 ? '' : 'secondary'} key={key} disabled={disabled || (r.gated_keys.includes(key) && !reviewed)} onClick={() => char(key)}>{label}</button>)}</div></>; break;
     case 'config_show': title = 'Configuration'; content = <ConfigEditor request={r} answer={answer} disabled={disabled} />; break;
     case 'workflow_control_board': title = r.title; content = <><p>Step: {r.step_name}</p><p>Focused step: {r.focused_step_name} · {r.parallel_peers_running}/{r.parallel_peer_count} peers running{r.in_parallel_group ? ' · parallel group' : ''}</p>{r.status_line && <p role="status">{r.status_line}</p>}{r.failure_lines.map((line, i) => <p role={r.failed ? 'alert' : 'status'} key={i}>{line}</p>)}<div className="board-actions">{boardChoices.map(c => { const danger = DANGER_CHOICES.has(c.choice); const glyph = BOARD_GLYPH[c.choice]; return <div className={danger ? 'board-danger' : ''} key={c.choice}><button className={danger ? 'secondary danger' : c.choice === 'launch_next' ? '' : 'secondary'} disabled={disabled || !c.available} onClick={() => workflow(c.choice)}>{glyph ? `${glyph} ${c.label}` : c.label}</button>{c.unavailable_reason && <p className="hint">{c.unavailable_reason}</p>}</div>; })}</div>{r.can_dismiss && <button className="secondary" disabled={disabled} onClick={dismiss}>{r.dismiss_label}</button>}</>; break;
@@ -160,7 +163,8 @@ export function DialogRenderer({ dialog, client, connection, readOnly = false }:
   }
   return <Modal title={title}><div className={`dialog-content dialog-${r.kind}`} onKeyDown={event => {
     if (event.ctrlKey || event.altKey || event.metaKey || isTextInput(event.target) || disabled) return;
-    const key = event.key.toLowerCase(); const choice = offered.find(c => c.key === key);
+    // Prompt keys are case-sensitive, as in the TUI and the CLI.
+    const key = event.key; const choice = offered.find(c => c.key === key);
     if (choice && (r.kind !== 'review' || !r.gated_keys.includes(key) || reviewed)) { choice.send(); event.preventDefault(); }
   }}>{readOnly && <p>Read only: answers belong to the primary frontend.</p>}{error && <p role="alert">{error}</p>}{sent && <p role="status">Waiting for the engine to confirm the answer…</p>}{content}</div></Modal>;
 }

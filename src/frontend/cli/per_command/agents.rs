@@ -33,18 +33,21 @@ fn install_watch_panic_hook() {
     });
 }
 
+/// End a watch on SIGTERM or SIGHUP. Ctrl-C is the CLI's own interrupt
+/// (`frontend::cli::interrupt`), whose token `cancel` is a child of.
 fn watch_signals(cancel: CancellationToken) -> tokio::task::JoinHandle<()> {
     #[cfg(unix)]
     {
         use tokio::signal::unix::{signal, SignalKind};
-        let interrupt = signal(SignalKind::interrupt());
         let terminate = signal(SignalKind::terminate());
         let hangup = signal(SignalKind::hangup());
         tokio::spawn(async move {
-            if let (Ok(mut interrupt), Ok(mut terminate), Ok(mut hangup)) =
-                (interrupt, terminate, hangup)
-            {
-                tokio::select! { _ = interrupt.recv() => {}, _ = terminate.recv() => {}, _ = hangup.recv() => {} }
+            if let (Ok(mut terminate), Ok(mut hangup)) = (terminate, hangup) {
+                tokio::select! {
+                    _ = cancel.cancelled() => return,
+                    _ = terminate.recv() => {}
+                    _ = hangup.recv() => {}
+                }
                 cancel.cancel();
             }
         })
@@ -52,9 +55,7 @@ fn watch_signals(cancel: CancellationToken) -> tokio::task::JoinHandle<()> {
     #[cfg(not(unix))]
     {
         tokio::spawn(async move {
-            if tokio::signal::ctrl_c().await.is_ok() {
-                cancel.cancel();
-            }
+            let _ = cancel;
         })
     }
 }
@@ -132,7 +133,7 @@ impl AgentsCommandFrontend for CliFrontend {
     }
 
     fn begin_watch(&mut self) -> CancellationToken {
-        let cancel = CancellationToken::new();
+        let cancel = self.interrupt.cancel_token().child_token();
         // Register eagerly, before the alternate screen becomes visible.
         let signal_task = watch_signals(cancel.clone());
         install_watch_panic_hook();

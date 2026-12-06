@@ -26,7 +26,7 @@
 
 pub mod admission;
 pub mod backend;
-mod capacity;
+pub(crate) mod capacity;
 pub mod feeds;
 pub mod frontend;
 pub mod host;

@@ -220,19 +220,6 @@ fn render_config_show(o: &ConfigShowOutcome) -> String {
     let mut out = String::from("AWMAN CONFIG\n\n");
     out.push_str(&format_table(&headers, &rows));
     out.push_str(&format!("\n\n{}", o.resolved_backend));
-    if let Some(state) = &o.state {
-        let accepted = state
-            .auto_agent_auth_accepted
-            .map_or_else(|| na.to_string(), |b| b.to_string());
-        out.push_str(&format!(
-            "\n\nSTATE (read-only, not config: {})\n\n",
-            state.path
-        ));
-        out.push_str(&format_table(
-            &["Item", "Value"],
-            &[vec!["autoAgentAuthAccepted".to_string(), accepted]],
-        ));
-    }
     for note in &o.notes {
         out.push_str(&format!("\n\nNote: {note}"));
     }

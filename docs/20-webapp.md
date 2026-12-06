@@ -343,6 +343,12 @@ switch tabs. The in-app shortcut list shows available alternatives. The web
 app does not use the TUI's **Ctrl+P** for projects; the browser keeps it, and
 you use the [project strip](#the-project-strip) instead.
 
+An engine question answers to its own keys, the same ones the TUI and the CLI
+use (for the mount-scope question, **r** mounts the Git root, **c** the current
+directory and **a** aborts). Keys are case-sensitive, and while a question is
+open the shortcut list shows its keys first. Esc gives the question's
+dismissal answer, which its button names.
+
 The **Stop** button in the command box and **Actions → Stop command** always
 stop the running command (a workflow asks for confirmation first). **Ctrl+C** copies selected
 text when there is a selection and stops otherwise. **Escape** acts on what has

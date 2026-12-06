@@ -135,13 +135,16 @@ pub(super) async fn run(
             let prepared = prepare_new(command, "new skill", f.global, frontend).await?;
             let headless = command.modes.non_interactive;
             let title = f.input.title(headless, || frontend.ask_skill_name())?;
-            let summary = f.input.summary(headless, || frontend.ask_skill_summary())?;
+            // Refuse a name that is too long before asking anything else.
             let name = crate::command::work_item::spec_service::slugify(&title);
             if name.len() > 64 {
-                return Err(CommandError::Other(
-                    "skill name must be at most 64 characters".into(),
-                ));
+                return Err(CommandError::InvalidArgumentValue {
+                    command: vec!["new".into(), "skill".into()],
+                    argument: "title".into(),
+                    reason: "the skill name must be at most 64 characters".into(),
+                });
             }
+            let summary = f.input.summary(headless, || frontend.ask_skill_summary())?;
             // Project-owned setup keeps skills in the project folder's
             // `.awman/skills`; a repository setup uses its `.claude/skills`.
             let setup = crate::command::project::authoring::authoring_setup_root(&command.session);

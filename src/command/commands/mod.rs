@@ -6,7 +6,6 @@
 //! `Command` impl whose `run_with_frontend(frontend) -> *Outcome` body holds
 //! all of the command's business logic.
 
-pub mod agent_auth;
 pub mod agent_setup;
 pub mod agent_trust;
 pub mod agents;

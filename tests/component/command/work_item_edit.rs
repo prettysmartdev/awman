@@ -16,14 +16,14 @@ use awman::command::commands::prompt_templates::edit::{
 };
 use awman::command::commands::prompt_templates::render_new_spec_prompt;
 use awman::command::commands::{
-    agent_auth::*, agent_setup::*, agent_trust::AgentTrustFrontend, mount_scope::*, Command,
+    agent_setup::*, agent_trust::AgentTrustFrontend, mount_scope::*, Command,
 };
 use awman::command::dispatch::Engines;
 use awman::command::error::CommandError;
 use awman::command::work_item::spec_service::NewSpecFrontend;
 use awman::command::work_item::WorkItemError;
 use awman::data::message::{MessageLevel, UserMessage, UserMessageSink};
-use awman::data::session::{AgentName, Session, SessionOpenOptions};
+use awman::data::session::{Session, SessionOpenOptions};
 use awman::engine::agent_runtime::frontend::{AgentFrontend, AgentIo, AgentProgress, AgentStatus};
 use awman_test_support::fakes::FakeCli;
 use awman_test_support::fixtures::{ConfigTree, RepoBuilder};
@@ -91,15 +91,6 @@ impl UserMessageSink for Front {
 impl MountScopeFrontend for Front {
     fn ask_mount_scope(&mut self, _: &Path, _: &Path) -> Result<MountScopeDecision, CommandError> {
         Ok(MountScopeDecision::MountGitRoot)
-    }
-}
-impl AgentAuthFrontend for Front {
-    fn ask_agent_auth_consent(
-        &mut self,
-        _: &AgentName,
-        _: &[&str],
-    ) -> Result<AgentAuthDecision, CommandError> {
-        Ok(AgentAuthDecision::DeclineOnce)
     }
 }
 impl HasAgentFrontend for Front {
