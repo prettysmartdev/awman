@@ -85,7 +85,7 @@ fn project_skills_refuse_a_colliding_user_mount() {
     let def = AgentRegistry::resolve_for_session(&session, &agent).unwrap();
     let engine = OverlayEngine::with_auth_resolver(AuthPathResolver::at_home(world.s.home()));
     let err = engine
-        .build_overlays(
+        .build_scoped_profile_overlays(
             &session,
             &OverlayRequest {
                 directories: vec![DirectorySpec {
@@ -98,6 +98,9 @@ fn project_skills_refuse_a_colliding_user_mount() {
                 container_home: Some("/home/agent".into()),
                 ..Default::default()
             },
+            None,
+            &[],
+            None,
         )
         .unwrap_err();
     assert!(err.to_string().contains("collid"), "{err}");
@@ -195,13 +198,16 @@ fn check_codex_settings_exclude_runtime_state(test_name: &'static str, setup_sou
         container_home: Some("/home/agent".into()),
         ..Default::default()
     };
-    let mounts = engine.build_overlays(&session, &request).unwrap();
+    let mounts = engine
+        .build_scoped_profile_overlays(&session, &request, None, &[], None)
+        .unwrap();
     for (name, content) in [
         ("config.toml", "approval_policy = 'on-request'\n"),
         ("auth.json", "fixture credential"),
         ("rules", "fixture policy"),
     ] {
         let mount = mounts
+            .overlays
             .iter()
             .find(|m| m.container_path == Path::new("/home/agent/.codex"))
             .unwrap();
@@ -214,6 +220,7 @@ fn check_codex_settings_exclude_runtime_state(test_name: &'static str, setup_sou
         assert_eq!(std::fs::read_to_string(file).unwrap(), content);
     }
     let names: Vec<_> = mounts
+        .overlays
         .iter()
         .filter_map(|m| m.container_path.strip_prefix("/home/agent/.codex").ok())
         .collect();
@@ -225,6 +232,7 @@ fn check_codex_settings_exclude_runtime_state(test_name: &'static str, setup_sou
     for (relative, content) in extra_settings {
         let guest = Path::new("/home/agent/.codex").join(relative);
         let mount = mounts
+            .overlays
             .iter()
             .find(|m| guest.starts_with(&m.container_path))
             .unwrap();
@@ -239,7 +247,7 @@ fn check_codex_settings_exclude_runtime_state(test_name: &'static str, setup_sou
     let unsafe_policy = settings.join("rules/unsafe.sock");
     plant_settings_socket(&world.s, &unsafe_policy);
     let error = engine
-        .build_overlays(&session, &request)
+        .build_scoped_profile_overlays(&session, &request, None, &[], None)
         .unwrap_err()
         .to_string();
     assert!(
@@ -248,20 +256,23 @@ fn check_codex_settings_exclude_runtime_state(test_name: &'static str, setup_sou
     );
     std::fs::remove_file(unsafe_policy).unwrap();
     let skills = mounts
+        .overlays
         .iter()
         .find(|m| m.container_path == Path::new("/home/agent/.codex/skills"))
         .unwrap();
     assert_eq!(skills.permission, OverlayPermission::ReadOnly);
     std::fs::remove_file(settings.join("config.toml")).unwrap();
     std::os::unix::fs::symlink(world.s.work(), settings.join("config.toml")).unwrap();
-    assert!(engine.build_overlays(&session, &request).is_err());
+    assert!(engine
+        .build_scoped_profile_overlays(&session, &request, None, &[], None)
+        .is_err());
     std::fs::remove_file(settings.join("config.toml")).unwrap();
     std::fs::File::create(settings.join("config.toml"))
         .unwrap()
         .set_len(64 * 1024 * 1024)
         .unwrap();
     let error = engine
-        .build_overlays(&session, &request)
+        .build_scoped_profile_overlays(&session, &request, None, &[], None)
         .unwrap_err()
         .to_string();
     assert!(
@@ -292,6 +303,7 @@ fn check_codex_settings_exclude_runtime_state(test_name: &'static str, setup_sou
         .build_scoped_profile_overlays(&session, &request, None, &[], Some(&profile))
         .unwrap();
     let history = mounts
+        .overlays
         .iter()
         .find(|m| m.container_path == Path::new("/home/agent/.codex"))
         .unwrap();
@@ -300,6 +312,7 @@ fn check_codex_settings_exclude_runtime_state(test_name: &'static str, setup_sou
         "profile history"
     );
     let database = mounts
+        .overlays
         .iter()
         .find(|m| m.container_path == Path::new("/home/agent/.codex"))
         .unwrap();
@@ -344,7 +357,7 @@ fn default_sessions_mount_each_requested_global_skill_from_its_own_directory() {
     let engine = OverlayEngine::with_auth_resolver(AuthPathResolver::at_home(s.home()));
     let skills = |include_all: bool, names: &[&str]| {
         engine
-            .build_overlays(
+            .build_scoped_profile_overlays(
                 &session,
                 &OverlayRequest {
                     include_all_skills: include_all,
@@ -354,9 +367,13 @@ fn default_sessions_mount_each_requested_global_skill_from_its_own_directory() {
                     container_home: Some("/home/agent".into()),
                     ..Default::default()
                 },
+                None,
+                &[],
+                None,
             )
             .map(|mounts| {
                 mounts
+                    .overlays
                     .into_iter()
                     .filter(|m| m.container_path.starts_with("/home/agent/.codex/skills"))
                     .map(|m| (m.host_path, m.container_path, m.permission))
@@ -464,7 +481,7 @@ fn a_named_skill_is_mounted_from_its_checked_canonical_path() {
     let def = AgentRegistry::resolve_for_session(&session, &agent).unwrap();
     let engine = OverlayEngine::with_auth_resolver(AuthPathResolver::at_home(s.home()));
     let mounts = engine
-        .build_overlays(
+        .build_scoped_profile_overlays(
             &session,
             &OverlayRequest {
                 named_skills: vec!["guide".into()],
@@ -473,9 +490,13 @@ fn a_named_skill_is_mounted_from_its_checked_canonical_path() {
                 container_home: Some("/home/agent".into()),
                 ..Default::default()
             },
+            None,
+            &[],
+            None,
         )
         .unwrap();
     let guide = mounts
+        .overlays
         .iter()
         .find(|m| m.container_path == Path::new("/home/agent/.codex/skills/guide"))
         .unwrap();

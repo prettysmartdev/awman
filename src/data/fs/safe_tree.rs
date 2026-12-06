@@ -43,7 +43,7 @@ pub(crate) struct StableFile {
 /// the reason and how to fix it (security.md "Host settings delivery").
 #[cfg(unix)]
 #[derive(Debug, thiserror::Error)]
-pub(crate) enum StableReadError {
+pub enum StableReadError {
     #[error(
         "is a symlink or special file. awman never follows or copies links or special \
          files: replace it with a regular file (for example, copy the link target in place) \

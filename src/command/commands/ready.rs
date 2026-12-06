@@ -13,7 +13,9 @@ use crate::data::preparation::{AuthenticationCheck, PreparationPolicy};
 use crate::data::ready_image::{ReadyBaseImageResult, ReadyImageResult};
 use crate::data::ready_summary::AgentCredentialHealth;
 use crate::data::step_status::StepStatus;
-use crate::engine::ready::{ReadyEngine, ReadyEngineOptions, ReadyFrontend, ReadySummary};
+use crate::engine::ready::{
+    ReadyEngine, ReadyEngineOptions, ReadyFrontend, ReadySummary, RefreshAudit,
+};
 
 mod source_setup;
 #[cfg(test)]
@@ -422,21 +424,6 @@ impl Command for ReadyCommand {
             return Err(e);
         }
 
-        let options = ReadyEngineOptions {
-            agent: agent.clone(),
-            refresh: self.flags.refresh,
-            build: self.flags.build,
-            no_cache: self.flags.no_cache,
-            allow_docker: self.flags.allow_docker,
-            non_interactive: self.flags.non_interactive,
-            env_passthrough: None,
-            preparation: PreparationPolicy::from_prepare_only(self.flags.prepare_only),
-            audit_launcher: crate::command::launch::audit::CommandAuditLauncher::shared(
-                self.engines.clone(),
-            ),
-            audit_cancel: self.cancel.clone(),
-        };
-
         frontend.write_message(UserMessage {
             level: MessageLevel::Info,
             text: format!(
@@ -485,6 +472,22 @@ impl Command for ReadyCommand {
             audit_scope.as_ref().map(|scope| scope.plan.as_ref()),
             runtime.as_ref(),
         )?;
+        let options = ReadyEngineOptions {
+            agent: agent.clone(),
+            refresh: self.flags.refresh.then(|| RefreshAudit {
+                launcher: crate::command::launch::audit::CommandAuditLauncher::shared(
+                    self.engines.clone(),
+                ),
+                scope: audit_scope,
+            }),
+            build: self.flags.build,
+            no_cache: self.flags.no_cache,
+            allow_docker: self.flags.allow_docker,
+            non_interactive: self.flags.non_interactive,
+            env_passthrough: None,
+            preparation: PreparationPolicy::from_prepare_only(self.flags.prepare_only),
+            cancel: self.cancel.clone(),
+        };
         let mut engine = ReadyEngine::new(
             resolved_builtin,
             crate::data::fs::data_paths::data_home(session.effective_config().env())?.into(),
@@ -493,7 +496,6 @@ impl Command for ReadyCommand {
             self.engines.agent_engine.clone(),
             options,
         );
-        engine.set_audit_scope(audit_scope);
         #[cfg(test)]
         if let Some(ping) = self.host_ping {
             engine.set_host_ping(ping);
@@ -502,24 +504,15 @@ impl Command for ReadyCommand {
         if !self.flags.prepare_only {
             engine.set_agent_credentials(credential_health(&self.engines.auth_engine, &agent));
         }
-        let cancel = engine.cancel_token();
-        let audit_cancel = self.cancel;
         let mut answering = HeadlessReadyFrontend {
             inner: frontend.as_mut(),
             defaults: self.headless.clone(),
         };
-        let result = {
-            let run = engine.run_to_completion(&mut answering);
-            tokio::pin!(run);
-            tokio::select! {
-                result = &mut run => result,
-                _ = tokio::signal::ctrl_c() => {
-                    cancel.cancel();
-                    audit_cancel.cancel();
-                    run.await
-                }
-            }
-        };
+        let result = crate::command::launch::audit::cancel_on_ctrl_c(
+            &self.cancel,
+            engine.run_to_completion(&mut answering),
+        )
+        .await;
         let summary = match result {
             Ok(s) => s,
             Err(e) => {

@@ -150,15 +150,14 @@ fn engine_with(
         agent_engine,
         ReadyEngineOptions {
             agent: AgentName::new(selected).unwrap(),
-            refresh: false,
+            refresh: None,
             build: false,
             no_cache: false,
             allow_docker: false,
             non_interactive: true,
             env_passthrough: None,
             preparation,
-            audit_launcher: Arc::new(NoAudits),
-            audit_cancel: Default::default(),
+            cancel: Default::default(),
         },
     );
     engine.host_agent = pinger;
@@ -463,15 +462,14 @@ async fn ready_build_failure_is_still_a_failed_stage_not_an_image_stale_warning(
         Arc::new(AgentEngine::new(overlay, runtime.clone())),
         ReadyEngineOptions {
             agent: AgentName::new("claude").unwrap(),
-            refresh: false,
+            refresh: None,
             build: true,
             no_cache: true,
             allow_docker: false,
             non_interactive: true,
             env_passthrough: None,
             preparation: crate::data::preparation::PreparationPolicy::Full,
-            audit_launcher: Arc::new(NoAudits),
-            audit_cancel: Default::default(),
+            cancel: Default::default(),
         },
     );
     engine.phase = ReadyPhase::BuildingBaseImage;
@@ -721,7 +719,7 @@ async fn prepare_only_never_reaches_the_template_audit() {
     // Even a forced `refresh` flag at the audit phase must not prompt for or
     // run the audit (the test frontend panics if it is asked).
     engine.phase = ReadyPhase::RunningAudit;
-    engine.options.refresh = false;
+    engine.options.refresh = None;
     let mut frontend = Frontend::default();
     assert_eq!(
         engine.step(&mut frontend).await.unwrap(),
@@ -738,7 +736,10 @@ async fn prepare_only_rejects_an_audit_request() {
     ));
     let pinger = Arc::new(Pinger::default());
     let mut engine = images_only(&sandbox, "claude", pinger.clone());
-    engine.options.refresh = true;
+    engine.options.refresh = Some(super::RefreshAudit {
+        launcher: Arc::new(NoAudits),
+        scope: None,
+    });
     let mut frontend = Frontend::default();
     let error = engine.step(&mut frontend).await.unwrap_err().to_string();
     assert!(
@@ -913,15 +914,14 @@ fn importing_engine(
         agent_engine,
         ReadyEngineOptions {
             agent: AgentName::new("claude").unwrap(),
-            refresh: false,
+            refresh: None,
             build,
             no_cache: false,
             allow_docker: false,
             non_interactive: true,
             env_passthrough: None,
             preparation: PreparationPolicy::Full,
-            audit_launcher: Arc::new(NoAudits),
-            audit_cancel: Default::default(),
+            cancel: Default::default(),
         },
     )
 }
@@ -935,7 +935,7 @@ async fn missing_source_failure_text_names_tag_and_config_fields() {
     let mut engine = importing_engine(&sandbox, store.clone(), false);
     let tag = crate::data::image_tags::agent_image_tag(&sandbox.work(), "claude");
     engine
-        .import_default_agent_image(&mut Frontend::default(), &sandbox.work())
+        .import_default_agent_image(&mut Frontend::default())
         .await;
     let summary = engine.summary();
     let Some(StepStatus::Failed(text)) = &summary.image_source else {
@@ -981,7 +981,7 @@ async fn an_installed_image_without_a_source_stays_done() {
     );
     let mut engine = importing_engine(&sandbox, store.clone(), false);
     engine
-        .import_default_agent_image(&mut Frontend::default(), &sandbox.work())
+        .import_default_agent_image(&mut Frontend::default())
         .await;
     let summary = engine.summary();
     assert_eq!(summary.agent_image, StepStatus::Done);

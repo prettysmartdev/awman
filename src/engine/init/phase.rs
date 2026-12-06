@@ -14,7 +14,6 @@ pub enum InitPhase {
     WritingConfig,
     AwaitingAuditDecision,
     BuildingImage,
-    BuildingAgentImage,
     RunningAudit,
     RebuildingAfterAudit,
     AwaitingWorkItemsDecision,

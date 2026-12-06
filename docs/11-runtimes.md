@@ -267,7 +267,7 @@ Warnings and failures still include the details needed to act on them.
 
 There is no default source. In an interactive CLI or TUI session, `awman ready` offers to configure one when the requested builtin image has no usable source. In headless or other non-interactive flows, it does not guess a registry or daemon: readiness fails with a message naming the missing config fields (see [Interactive image-source setup](#interactive-image-source-setup)).
 
-**`awman init` and `builtin`.** `awman init` builds images through the configured runtime, so with `runtime.kind` set to `builtin` its build step fails (`image building; build externally and import with ready is not supported on the builtin runtime`) and the agent audit is skipped. Run `awman init` before selecting `builtin` (or with `docker` or `apple` temporarily selected), then switch the runtime and run `awman ready` after building externally.
+**`awman init` and `builtin`.** `awman init` prepares the audit agent's image the way `awman ready --build` does: with `runtime.builtin.builder.enabled` and an `apple-local` or `docker-local` source it builds in that source's store and imports the agent image; otherwise it imports the image from the configured source. If the image cannot be prepared, the agent audit is skipped. After a successful audit, rebuilding the changed images needs the enabled local builder; without it, init reports that the images could not be rebuilt.
 
 ### Interactive image-source setup
 

@@ -519,16 +519,20 @@ fn mounts(
 ) -> Result<Vec<(PathBuf, PathBuf, OverlayPermission)>, String> {
     OverlayEngine::new(session)
         .unwrap()
-        .build_overlays(
+        .build_scoped_profile_overlays(
             session,
             &OverlayRequest {
                 context_overlays: contexts,
                 directories,
                 ..Default::default()
             },
+            None,
+            &[],
+            None,
         )
         .map(|overlays| {
             overlays
+                .overlays
                 .into_iter()
                 .map(|o| (o.host_path, o.container_path, o.permission))
                 .collect()
@@ -760,23 +764,29 @@ fn dir_overlays_never_mount_awman_state_or_credential_stores() {
     assert_eq!(collected.ssh_directories.len(), 1);
     let ssh_mounts = OverlayEngine::new(&named)
         .unwrap()
-        .build_overlays(
+        .build_scoped_profile_overlays(
             &named,
             &OverlayRequest {
                 ssh_directories: collected.ssh_directories,
                 ..Default::default()
             },
+            None,
+            &[],
+            None,
         )
         .unwrap();
-    assert_eq!(ssh_mounts.len(), 1);
+    assert_eq!(ssh_mounts.overlays.len(), 1);
     assert_eq!(
-        ssh_mounts[0].host_path,
+        ssh_mounts.overlays[0].host_path,
         home.join(".ssh").canonicalize().unwrap()
     );
-    assert_eq!(ssh_mounts[0].permission, OverlayPermission::ReadOnly);
+    assert_eq!(
+        ssh_mounts.overlays[0].permission,
+        OverlayPermission::ReadOnly
+    );
     let forged = OverlayEngine::new(&named)
         .unwrap()
-        .build_overlays(
+        .build_scoped_profile_overlays(
             &named,
             &OverlayRequest {
                 ssh_directories: vec![dir(
@@ -786,6 +796,9 @@ fn dir_overlays_never_mount_awman_state_or_credential_stores() {
                 )],
                 ..Default::default()
             },
+            None,
+            &[],
+            None,
         )
         .unwrap_err();
     assert!(forged.to_string().contains("invalid ssh() mount grant"));
@@ -795,7 +808,7 @@ fn dir_overlays_never_mount_awman_state_or_credential_stores() {
         std::os::unix::fs::symlink(home.join(".gnupg"), home.join(".ssh")).unwrap();
         let alias = OverlayEngine::new(&named)
             .unwrap()
-            .build_overlays(
+            .build_scoped_profile_overlays(
                 &named,
                 &OverlayRequest {
                     ssh_directories: vec![dir(
@@ -805,6 +818,9 @@ fn dir_overlays_never_mount_awman_state_or_credential_stores() {
                     )],
                     ..Default::default()
                 },
+                None,
+                &[],
+                None,
             )
             .unwrap_err();
         assert!(alias.to_string().contains("must be a real directory"));

@@ -809,7 +809,7 @@ impl SessionSetup {
         };
         let ready_options = ReadyEngineOptions {
             agent,
-            refresh: false,
+            refresh: None,
             build: false,
             no_cache: false,
             allow_docker: true,
@@ -818,10 +818,7 @@ impl SessionSetup {
             // Default session setup keeps its full checks; only an explicit
             // `ready --prepare-only` selects image-only preparation.
             preparation: crate::data::preparation::PreparationPolicy::Full,
-            audit_launcher: crate::command::launch::audit::CommandAuditLauncher::shared(
-                self.engines.clone(),
-            ),
-            audit_cancel: tokio_util::sync::CancellationToken::new(),
+            cancel: self.cancel.clone(),
         };
         let (resolved_builtin, data_home) = match ReadyEngine::builtin_inputs(
             &session_guard,

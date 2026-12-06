@@ -23,7 +23,6 @@ impl AgentImagePreparer {
         frontend: &mut (impl ImagePreparationSink + ?Sized),
         git_root: &std::path::Path,
         agent: &str,
-        _agent_dockerfile: &std::path::Path,
     ) -> Result<crate::engine::agent::DockerfilePreview, EngineError> {
         let def = self.definition(agent)?;
         let sync = crate::engine::agent::provision_agent_dockerfile(

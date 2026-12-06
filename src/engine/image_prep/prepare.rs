@@ -38,7 +38,7 @@ impl AgentImagePreparer {
             && self.plan(&tag, agent).error.is_none()
         {
             let sync = self
-                .provision_agent_dockerfile(frontend, git_root, agent, &hint.agent_dockerfile)
+                .provision_agent_dockerfile(frontend, git_root, agent)
                 .await?;
             if sync == crate::engine::agent::DockerfileSync::Written
                 && matches!(policy, BuildPolicy::Ready { .. })
@@ -161,13 +161,8 @@ impl AgentImagePreparer {
                 // The error carries the external build instruction; make
                 // sure the Dockerfile it names exists.
                 if policy.allows_build() {
-                    self.provision_agent_dockerfile(
-                        frontend,
-                        git_root,
-                        agent,
-                        &hint.agent_dockerfile,
-                    )
-                    .await?;
+                    self.provision_agent_dockerfile(frontend, git_root, agent)
+                        .await?;
                 }
                 let text = e.to_string();
                 if policy.allows_build() && !matches!(policy, BuildPolicy::Ready { .. }) {
@@ -417,13 +412,8 @@ impl AgentImagePreparer {
                     // A missing source image is the common case; say how to
                     // produce it rather than only that it is missing.
                     if policy.allows_build() {
-                        self.provision_agent_dockerfile(
-                            frontend,
-                            git_root,
-                            agent,
-                            &hint.agent_dockerfile,
-                        )
-                        .await?;
+                        self.provision_agent_dockerfile(frontend, git_root, agent)
+                            .await?;
                     }
                     frontend.write_message(UserMessage {
                         level: MessageLevel::Warning,

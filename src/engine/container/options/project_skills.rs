@@ -1,7 +1,8 @@
 //! Narrow exception for hiding native repository skills. Arbitrary overlays
 //! still cannot cover any part of a project repository.
 use super::{MountGuard, OverlayPermission, OverlaySpec};
-use crate::{data::project::ProjectLaunchView, engine::error::EngineError};
+use crate::data::project::{MountedRepo, ProjectLaunchView};
+use crate::engine::error::EngineError;
 use std::path::{Path, PathBuf};
 
 /// The only permitted settings/skills overlap. Constructed from owned staged
@@ -30,12 +31,46 @@ impl SettingsSkillMount {
     }
 }
 
+/// Why a project skill mask is refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum SkillMaskRefusal {
+    #[error("skill mask is outside project repositories")]
+    OutsideRepositories,
+    #[error("skill mask would hide a whole project repository")]
+    WholeRepository,
+    #[error("skill mask would hide the working directory")]
+    WorkingDirectory,
+    #[error("project skill mask source or destination changed")]
+    Changed,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct ProjectSkillMask {
     overlay: OverlaySpec,
     guard: MountGuard,
     source: PathBuf,
     repository: PathBuf,
+}
+
+/// Where a mask of `source`, inside `repo`, is mounted: its path below the
+/// repository and its guest path. The one rule `prepare` and `verify` share:
+/// never the whole repository, never over the working directory.
+fn mask_target(
+    view: &ProjectLaunchView,
+    repo: &MountedRepo,
+    source: &Path,
+) -> Result<(PathBuf, PathBuf), SkillMaskRefusal> {
+    let relative = source
+        .strip_prefix(&repo.host_path)
+        .map_err(|_| SkillMaskRefusal::OutsideRepositories)?;
+    if relative.as_os_str().is_empty() {
+        return Err(SkillMaskRefusal::WholeRepository);
+    }
+    let guest = repo.guest_path.join(relative);
+    if view.cwd().starts_with(&guest) {
+        return Err(SkillMaskRefusal::WorkingDirectory);
+    }
+    Ok((relative.to_path_buf(), guest))
 }
 
 impl ProjectSkillMask {
@@ -49,25 +84,9 @@ impl ProjectSkillMask {
             .repos()
             .iter()
             .find(|repo| source.starts_with(&repo.host_path))
-            .ok_or_else(|| {
-                EngineError::Config("skill mask is outside project repositories".into())
-            })?;
-        let relative = source
-            .strip_prefix(&repo.host_path)
-            .expect("matched repository");
-        // `verify` refuses a mask over a whole repository; so does this,
-        // before anything is created.
-        if relative.as_os_str().is_empty() {
-            return Err(EngineError::Config(
-                "skill mask would hide a whole project repository".into(),
-            ));
-        }
-        let guest = repo.guest_path.join(relative);
-        if view.cwd().starts_with(&guest) {
-            return Err(EngineError::Config(
-                "skill mask would hide the working directory".into(),
-            ));
-        }
+            .ok_or(SkillMaskRefusal::OutsideRepositories)?;
+        // Refused before anything is created.
+        let (_, guest) = mask_target(view, repo, source)?;
         let dir = tempfile::Builder::new()
             .prefix("awman-skill-mask-")
             .tempdir_in(temp)
@@ -93,32 +112,26 @@ impl ProjectSkillMask {
     }
 
     pub(super) fn verify(&self, view: &ProjectLaunchView) -> Result<(), EngineError> {
-        let bad = || EngineError::Config("project skill mask source or destination changed".into());
+        let bad = || SkillMaskRefusal::Changed;
         let repo = view
             .plan()
             .repos()
             .iter()
             .find(|r| r.host_path == self.repository)
             .ok_or_else(bad)?;
-        let relative = self
-            .source
-            .strip_prefix(&repo.host_path)
-            .map_err(|_| bad())?;
-        if relative.as_os_str().is_empty()
-            || self.overlay.container_path != repo.guest_path.join(relative)
-            || view.cwd().starts_with(&self.overlay.container_path)
-        {
-            return Err(bad());
+        let (relative, guest) = mask_target(view, repo, &self.source).map_err(|_| bad())?;
+        if self.overlay.container_path != guest {
+            return Err(bad().into());
         }
         let mut cursor = repo.host_path.clone();
         for part in relative.components() {
             if !matches!(part, std::path::Component::Normal(_)) {
-                return Err(bad());
+                return Err(bad().into());
             }
             cursor.push(part);
             let meta = std::fs::symlink_metadata(&cursor).map_err(|_| bad())?;
             if !meta.is_dir() || meta.file_type().is_symlink() {
-                return Err(bad());
+                return Err(bad().into());
             }
         }
         if std::fs::read_dir(self.guard.host_path())
@@ -126,7 +139,7 @@ impl ProjectSkillMask {
             .next()
             .is_some()
         {
-            return Err(bad());
+            return Err(bad().into());
         }
         Ok(())
     }

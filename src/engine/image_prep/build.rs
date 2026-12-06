@@ -468,7 +468,7 @@ impl AgentImagePreparer {
             self.prepared_bases.insert(base_key, Ok(()));
         }
         let dockerfile = RepoDockerfilePaths::new(git_root).agent_dockerfile(agent);
-        self.provision_agent_dockerfile(frontend, git_root, agent, &dockerfile)
+        self.provision_agent_dockerfile(frontend, git_root, agent)
             .await
             .map_err(diagnostic)?;
         if !dockerfile.exists() {
