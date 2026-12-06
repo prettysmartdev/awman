@@ -257,7 +257,7 @@ impl<'a> WorkflowAdmission<'a> {
         workflow: &'w Workflow,
     ) -> Result<Vec<LaunchedAgent<'w>>, CommandError> {
         let paths = crate::data::RepoDockerfilePaths::new(
-            crate::command::commands::workflow_preflight::workflow_setup_root(self.session),
+            crate::engine::image_prep::image_setup_root(self.session).path(),
         );
         Ok(workflow.launched_agents(self.default_agent(), &paths)?)
     }
@@ -326,21 +326,51 @@ impl<'a> WorkflowAdmission<'a> {
         Ok(agents)
     }
 
-    /// Admit a dynamic or squad run before its leader runs: the leader and
-    /// every agent it may choose, and the command's context scopes. The
-    /// generated workflow is admitted later by [`check`].
+    /// Admit a dynamic or squad run before its leader runs: the `leader`,
+    /// every agent it may choose (`offered`), and the command's context
+    /// scopes. The generated workflow is admitted later by [`check`]. A
+    /// refusal of the leader itself (its definition, transport, modes,
+    /// profile or project support) names where it was configured
+    /// (`origin`); the run's own refusals and an offered agent's do not.
     ///
     /// [`check`]: Self::check
     pub(crate) fn check_dynamic(
         &self,
-        agents: &[WorkflowAgent],
+        leader: &WorkflowAgent,
+        offered: &[WorkflowAgent],
+        origin: &crate::command::commands::workflow_preflight::LeaderOrigin,
         sink: &mut dyn UserMessageSink,
     ) -> Result<(), CommandError> {
         self.check_runtime(None)?;
         LaunchPolicy::for_session(self.session)
             .require_context_scopes(&self.collected_overlays()?.context_overlays)?;
-        self.check_agents(agents, sink)?;
-        self.check_project(agents)
+        self.check_agents(std::slice::from_ref(leader), sink)
+            .map_err(|error| origin.attribute(error))?;
+        self.check_agents(offered, sink)?;
+        if self.session.project_membership().is_none() {
+            return Ok(());
+        }
+        let Some(plan) =
+            resolve_workflow_plan(self.engines, self.session, self.access.plan(), &[], &[])?
+        else {
+            return Ok(());
+        };
+        let engine = crate::command::commands::workspace_access::agent_engine_for(
+            self.access.plan(),
+            &self.engines.agent_engine,
+        );
+        // Workflow agents run over stdio (workflow admission).
+        let preflight = |agent: &WorkflowAgent| {
+            crate::command::project::launch_plan::preflight_project_agent(
+                &plan,
+                &engine,
+                self.session,
+                &agent.agent,
+                crate::data::config::agents::LaunchMode::Stdio,
+            )
+        };
+        preflight(leader).map_err(|error| origin.attribute(error))?;
+        offered.iter().try_for_each(preflight)
     }
 
     /// The policy of one admitted agent, resolved for `session` (a leader's
@@ -352,7 +382,10 @@ impl<'a> WorkflowAdmission<'a> {
         agent: &WorkflowAgent,
     ) -> Result<AgentPolicyOutcome, CommandError> {
         workflow_agent_policy(
-            session,
+            &self
+                .engines
+                .agent_engine
+                .resolve_definition(session, &agent.agent)?,
             self.flags,
             self.engines,
             &agent.agent,
@@ -534,20 +567,21 @@ fn policy_request<'r>(
 /// Admission decides it for every agent up front; the step factory resolves
 /// it again for the run options and reports, where it can no longer refuse.
 pub(crate) fn workflow_agent_policy(
-    session: &Session,
+    definition: &crate::engine::agent::registry::ResolvedAgent,
     flags: &ExecWorkflowCommandFlags,
     engines: &Engines,
     agent: &AgentName,
     access: WorkspaceAccess,
     model_requested: bool,
 ) -> Result<AgentPolicyOutcome, CommandError> {
-    LaunchPolicy::for_session(session).resolve_agent_policy(
+    LaunchPolicy::resolve_agent_policy_for(
         policy_request(
             flags,
             agent,
             admit_workspace_access(access, flags.allow_docker, &engines.agent_engine)?,
             model_requested,
         ),
+        definition,
         &engines.agent_engine,
     )
 }

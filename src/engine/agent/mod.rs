@@ -1446,7 +1446,7 @@ impl AgentEngine {
 
     /// Whether `tag` is installed, asked on the blocking pool. A failed
     /// lookup fails closed with [`EngineError::ImageUnverifiable`].
-    async fn image_installed(&self, tag: &str) -> Result<bool, EngineError> {
+    pub(crate) async fn image_installed(&self, tag: &str) -> Result<bool, EngineError> {
         let (runtime, lookup) = (self.runtime.clone(), tag.to_string());
         on_blocking_pool(move || runtime.image_exists(&lookup))
             .await?
@@ -1458,7 +1458,7 @@ impl AgentEngine {
 
     /// [`Self::resolve_definition`] on the blocking pool: resolution reads
     /// definition and trust files.
-    async fn resolve_definition_off_executor(
+    pub(crate) async fn resolve_definition_off_executor(
         &self,
         session: &Session,
         agent: &AgentName,

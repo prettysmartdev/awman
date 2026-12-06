@@ -70,7 +70,7 @@ fn missing_project_dockerfiles_list_every_agent_and_init_action_without_writes()
     let dynamic = resolve_dynamic_workflows(&session, &flags).unwrap();
     let config_path = s.work().join(".awman/config.json");
     let before = std::fs::read(&config_path).unwrap();
-    let (leader, _) = resolve_leader_model(&flags, &session, &dynamic).unwrap();
+    let leader = resolve_leader_model(&flags, &session, &dynamic).unwrap();
     let error = validate_dynamic_agent_dockerfiles(&session, &dynamic, &leader)
         .unwrap_err()
         .to_string();
@@ -115,7 +115,7 @@ fn prepared_agents_pass_and_global_model_maps_still_skip_missing_agents() {
     let session = session(&s);
     let flags = flags();
     let dynamic = resolve_dynamic_workflows(&session, &flags).unwrap();
-    let (leader, _) = resolve_leader_model(&flags, &session, &dynamic).unwrap();
+    let leader = resolve_leader_model(&flags, &session, &dynamic).unwrap();
     validate_dynamic_agent_dockerfiles(&session, &dynamic, &leader).unwrap();
     let paths = crate::data::RepoDockerfilePaths::new(s.work());
     let warnings = agents_section_for_leader(&dynamic, &paths.discover_agent_dockerfiles())
@@ -125,7 +125,7 @@ fn prepared_agents_pass_and_global_model_maps_still_skip_missing_agents() {
     assert!(!paths.agent_dockerfile("codex").exists());
     let mut flags = flags;
     flags.leader = Some("codex::model".into());
-    let (leader, _) = resolve_leader_model(&flags, &session, &dynamic).unwrap();
+    let leader = resolve_leader_model(&flags, &session, &dynamic).unwrap();
     assert!(validate_dynamic_agent_dockerfiles(&session, &dynamic, &leader).is_err());
     std::fs::write(paths.agent_dockerfile("codex"), "FROM scratch\n").unwrap();
     validate_dynamic_agent_dockerfiles(&session, &dynamic, &leader).unwrap();
@@ -141,8 +141,8 @@ fn a_configured_leaders_refusal_keeps_its_code_and_names_where_the_leader_came_f
     let session = session(&s);
     let flags = flags();
     let dynamic = resolve_dynamic_workflows(&session, &flags).unwrap();
-    let (leader, _) = resolve_leader_model(&flags, &session, &dynamic).unwrap();
-    assert_eq!(leader.as_str(), "codex");
+    let leader = resolve_leader_model(&flags, &session, &dynamic).unwrap();
+    assert_eq!(leader.agent.as_str(), "codex");
     let error = validate_dynamic_agent_dockerfiles(&session, &dynamic, &leader).unwrap_err();
     assert!(
         matches!(&error, CommandError::LeaderConfigured { error, .. }
@@ -243,7 +243,7 @@ fn generated_workflow_missing_dockerfiles_do_not_consume_leader_repairs() {
     let flags = flags();
     let scope = admission(&session, &flags, &engines, None);
     let RepairDecision::Accepted(workflow) =
-        repair.record(validate_generated_workflow(&path, &scope, &mut Quiet))
+        repair.record(validate_generated_workflow(&path, &scope, &mut Quiet).map(|(w, _)| w))
     else {
         panic!("project setup must not be sent to the leader for repair");
     };
@@ -263,7 +263,7 @@ fn generated_workflow_missing_dockerfiles_do_not_consume_leader_repairs() {
     // Invalid leader output still consumes a repair, preserving the budget.
     std::fs::write(&path, "invalid TOML").unwrap();
     assert!(matches!(
-        repair.record(validate_generated_workflow(&path, &scope, &mut Quiet)),
+        repair.record(validate_generated_workflow(&path, &scope, &mut Quiet).map(|(w, _)| w)),
         RepairDecision::Retry { attempt: 1, .. }
     ));
     s.finish();
@@ -283,7 +283,7 @@ fn a_leader_that_shares_a_settings_profile_across_parallel_steps_repairs_from_th
     let scope = admission(&session, &flags, &engines, Some(&profile));
     let mut repair = WorkflowRepairLoop::new(&path, "design");
     let RepairDecision::Retry { attempt: 1, error } =
-        repair.record(validate_generated_workflow(&path, &scope, &mut Quiet))
+        repair.record(validate_generated_workflow(&path, &scope, &mut Quiet).map(|(w, _)| w))
     else {
         panic!("a shared profile across parallel steps must go back to the leader");
     };
@@ -295,7 +295,7 @@ fn a_leader_that_shares_a_settings_profile_across_parallel_steps_repairs_from_th
     // The repaired workflow orders the two steps and is accepted.
     std::fs::write(&path, format!("{parallel}depends_on = ['parser']\n")).unwrap();
     assert!(matches!(
-        repair.record(validate_generated_workflow(&path, &scope, &mut Quiet)),
+        repair.record(validate_generated_workflow(&path, &scope, &mut Quiet).map(|(w, _)| w)),
         RepairDecision::Accepted(_)
     ));
     s.finish();

@@ -74,6 +74,38 @@ pub enum CommandError {
         context: &'static str,
         agents: Vec<String>,
     },
+    /// Two keys of a configured agent pool (`key_label`) name the same agent
+    /// once case is folded.
+    #[error("{key_label} contains keys {first:?} and {second:?} that both refer to agent {agent:?} after case folding; remove one so model lists are not ambiguously merged: `awman config set {key_label}.{second} \"\"`")]
+    AgentPoolKeysCollide {
+        key_label: &'static str,
+        first: String,
+        second: String,
+        agent: String,
+    },
+    /// A repository's configured agent pool (`key_label`) names agents with
+    /// no Dockerfile in it; `available` are the agents that have one.
+    #[error("{key_label} references agents that have no Dockerfile in this repo: [{}].\nAvailable agents: [{}].\nRun init for each missing agent before retrying:\n{}\nOr remove it from the pool: {}", agents.join(", "), available.join(", "), agents.iter().map(|a| format!("  awman init --agent {a}")).collect::<Vec<_>>().join("\n"), agents.iter().map(|a| format!("`awman config set {key_label}.{a} \"\"`")).collect::<Vec<_>>().join(", "))]
+    AgentPoolDockerfilesMissing {
+        key_label: &'static str,
+        agents: Vec<String>,
+        available: Vec<String>,
+    },
+    /// A configured `defaultLeader` (named by `origin`) is not `agent::model`.
+    #[error("{origin}: invalid value {value:?} ({reason}); expected agent::model; set it with `awman config set workflows.dynamic.defaultLeader <agent::model>`")]
+    DefaultLeaderInvalid {
+        origin: String,
+        value: String,
+        reason: String,
+    },
+    /// A squad directory task's run uses an agent whose image was not
+    /// prepared from its task-owned recipes before the leader ran.
+    #[error("agent '{agent}' has no image prepared for this run: add its recipe at {} (or add the agent with `awman config set squad.agentsToModels.{agent} <model>`) and run the task again with `awman squad trigger {task}`", recipe.display())]
+    SquadAgentImageNotPrepared {
+        task: String,
+        agent: String,
+        recipe: PathBuf,
+    },
     /// The leader spent its repair budget; `error` is the last refusal,
     /// whose class and code this error reports.
     #[error("leader agent failed to produce a valid workflow.toml after {attempts} repair attempts; last error: {error}; file is at {}", path.display())]
@@ -884,6 +916,10 @@ impl CommandError {
         | CommandError::WorkflowAcpFallbackRefused { .. }
         | CommandError::WorkflowAcpUnsupported { .. }
         | CommandError::AgentDockerfilesMissing { .. }
+        | CommandError::AgentPoolKeysCollide { .. }
+        | CommandError::AgentPoolDockerfilesMissing { .. }
+        | CommandError::DefaultLeaderInvalid { .. }
+        | CommandError::SquadAgentImageNotPrepared { .. }
         | CommandError::SquadProjectWorkflowUnsupported { .. } => 1,
         CommandError::WorkflowRepairExhausted { error, .. }
         | CommandError::LeaderConfigured { error, .. } => error.exit_code(),
@@ -1028,6 +1064,10 @@ impl CommandError {
             | CommandError::WorkflowAcpFallbackRefused { .. }
             | CommandError::WorkflowAcpUnsupported { .. }
             | CommandError::AgentDockerfilesMissing { .. }
+            | CommandError::AgentPoolKeysCollide { .. }
+            | CommandError::AgentPoolDockerfilesMissing { .. }
+            | CommandError::DefaultLeaderInvalid { .. }
+            | CommandError::SquadAgentImageNotPrepared { .. }
             | CommandError::SquadProjectWorkflowUnsupported { .. } => PREFLIGHT,
             CommandError::WorkflowRepairExhausted { error, .. }
             | CommandError::LeaderConfigured { error, .. } => error.stage(),
@@ -1216,6 +1256,10 @@ impl CommandError {
             CommandError::WorkflowAcpFallbackRefused { .. } => "workflow_acp_fallback_refused",
             CommandError::WorkflowAcpUnsupported { .. } => "workflow_acp_unsupported",
             CommandError::AgentDockerfilesMissing { .. } => "agent_dockerfiles_missing",
+            CommandError::AgentPoolKeysCollide { .. } => "agent_pool_keys_collide",
+            CommandError::AgentPoolDockerfilesMissing { .. } => "agent_pool_dockerfiles_missing",
+            CommandError::DefaultLeaderInvalid { .. } => "default_leader_invalid",
+            CommandError::SquadAgentImageNotPrepared { .. } => "squad_agent_image_not_prepared",
             CommandError::SquadProjectWorkflowUnsupported { .. } => {
                 "squad_project_workflow_unsupported"
             }

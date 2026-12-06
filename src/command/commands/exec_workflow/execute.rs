@@ -140,11 +140,20 @@ impl Command for ExecWorkflowCommand {
         // profiles, a named project's selectors, scopes and plan, mount
         // access, transport, every agent's modes), before any question that
         // follows, prerequisites, worktrees, images or any step.
-        let launch_agents = workflow_launch_agents(
-            &frontend
+        // A caller that admitted this very workflow (a squad run's
+        // evaluator) is not admitted twice.
+        let caller = self
+            .caller_admission
+            .as_ref()
+            .filter(|caller| caller.workflow == workflow);
+        let admitted = match caller {
+            Some(caller) => caller.agents.clone(),
+            None => frontend
                 .with(|frontend| admission.check(&workflow, &launched, frontend))
                 .or_report(&mut frontend, "")?,
-        );
+        };
+        let images_prepared = caller.is_some_and(|caller| caller.images_prepared);
+        let launch_agents = workflow_launch_agents(&admitted);
 
         let (frozen_work_item, reviewed) =
             frontend.with(|f| self.review_work_item(&preflight, discovery, f))?;
@@ -257,6 +266,7 @@ impl Command for ExecWorkflowCommand {
                 frozen_work_item.as_ref(),
                 reviewed,
                 crate::engine::workflow::workflow_name_for(&workflow),
+                images_prepared,
                 &frontend,
             )
             .await?

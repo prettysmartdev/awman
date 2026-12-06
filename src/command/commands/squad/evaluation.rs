@@ -114,43 +114,15 @@ pub struct ResolvedLeader {
     pub model: Option<String>,
 }
 
-/// Every agent a directory-workspace task might launch a container for, in a
-/// stable order: the task's own agent, the configured default leader, the
-/// session default, and the whole configured agent pool.
-///
-/// The pool matters as much as the leader: the leader's *generated workflow*
-/// picks its step agents from that listing, and every one of them needs a
-/// Dockerfile in the task root to validate and to build.
-pub fn directory_workspace_agents(
-    task: &Task,
-    default_leader: Option<&str>,
-    agents_to_models: Option<&std::collections::HashMap<String, Vec<String>>>,
-    session_default_agent: Option<&str>,
-) -> Vec<String> {
-    let mut agents: Vec<String> = Vec::new();
-    let mut push = |candidate: Option<String>| {
-        if let Some(value) = candidate {
-            if !value.is_empty() && !agents.contains(&value) {
-                agents.push(value);
-            }
-        }
-    };
-    push(task.agent.clone());
-    push(default_leader.map(|spec| {
-        spec.split_once("::")
-            .map(|(agent, _)| agent)
-            .unwrap_or(spec)
-            .to_string()
-    }));
-    push(session_default_agent.map(str::to_string));
-    if let Some(pool) = agents_to_models {
-        let mut names: Vec<&String> = pool.keys().collect();
-        names.sort();
-        for name in names {
-            push(Some(name.clone()));
-        }
-    }
-    agents
+/// One run's agent pool, computed once ([`LocalTaskEvaluator::run_pool`]):
+/// the leader, the `{{available_agents}}` section its prompt shows, and the
+/// agents admitted and prepared for it (the leader first, then every agent
+/// it is offered, lowercase as matched).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunPool {
+    pub leader: ResolvedLeader,
+    pub section: String,
+    pub agents: Vec<String>,
 }
 
 /// What one run's leader verdict tells the evaluator to do.
@@ -416,6 +388,103 @@ impl LocalTaskEvaluator {
         Ok(session)
     }
 
+    /// The run's agent pool, computed once before admission: the leader
+    /// (task, then `squad.defaultLeader`, then the session default), and the
+    /// agents it is offered, from `squad.agentsToModels` where one is set
+    /// (matched case-insensitively), else every usable recipe in the image
+    /// root. What the leader is shown, what is admitted and what is prepared
+    /// are this one list.
+    ///
+    /// A Git-backed task's pool agents need their Dockerfile in the
+    /// repository. A directory task's recipes are task-owned and written by
+    /// image preparation ([`Self::prepare_run_images`]), so its configured
+    /// agents (and, without a pool, the leader candidates) are checked by
+    /// their definitions instead, and its first run is not refused for
+    /// recipes it has not written yet.
+    pub async fn run_pool(
+        &self,
+        request: &EvaluationRequest,
+        session: &Session,
+        image_source: &ImageSource,
+        sink: &mut dyn UserMessageSink,
+    ) -> Result<RunPool, CommandError> {
+        let task = &request.task;
+        let leader = resolve_leader(
+            task,
+            request.default_leader.as_deref(),
+            request.agents_to_models.as_ref(),
+            session.default_agent().map(|a| a.as_str()),
+        )?;
+        let dockerfiles = crate::data::RepoDockerfilePaths::new(image_source.root());
+        let (mut available, warnings) = self
+            .engines
+            .agent_engine
+            .filter_available_agents(session, dockerfiles.discover_agent_dockerfiles());
+        for warning in warnings {
+            sink.write_message(UserMessage {
+                level: MessageLevel::Warning,
+                text: warning,
+            });
+        }
+        let pool = request
+            .agents_to_models
+            .as_ref()
+            .filter(|pool| !pool.is_empty());
+        if image_source.task_context().is_some() {
+            let mut candidates = vec![leader.agent.clone()];
+            match pool {
+                Some(pool) => candidates.extend(pool.keys().map(|k| k.to_ascii_lowercase())),
+                None => candidates.extend(
+                    request
+                        .default_leader
+                        .as_deref()
+                        .map(|spec| spec.split_once("::").map_or(spec, |(agent, _)| agent))
+                        .into_iter()
+                        .chain(session.default_agent().map(|a| a.as_str()))
+                        .map(str::to_string),
+                ),
+            }
+            candidates.sort();
+            candidates.dedup();
+            for name in candidates {
+                if available.iter().any(|(known, _)| *known == name) {
+                    continue;
+                }
+                let agent = AgentName::new(name.as_str()).map_err(CommandError::Data)?;
+                self.engines
+                    .agent_engine
+                    .resolve_definition_off_executor(session, &agent)
+                    .await?;
+                let recipe = dockerfiles.agent_dockerfile(&name);
+                available.push((name, recipe));
+            }
+            available.sort();
+        }
+        let offered = offered_agents(
+            pool,
+            "squad.agentsToModels",
+            MissingDockerfilePolicy::Fail,
+            &available,
+        )?;
+        for warning in offered.warnings {
+            sink.write_message(UserMessage {
+                level: MessageLevel::Warning,
+                text: warning,
+            });
+        }
+        let mut agents = vec![leader.agent.clone()];
+        for name in offered.agents {
+            if !agents.contains(&name) {
+                agents.push(name);
+            }
+        }
+        Ok(RunPool {
+            leader,
+            section: offered.section,
+            agents,
+        })
+    }
+
     /// Prepare a directory task's images for this run from its task-owned
     /// context, before its leader, and pin them on `session` (WI 0105).
     ///
@@ -430,6 +499,7 @@ impl LocalTaskEvaluator {
         request: &EvaluationRequest,
         session: &mut Session,
         context: &crate::data::fs::squad_paths::TaskImageContext,
+        pool: &RunPool,
         sink: &mut dyn UserMessageSink,
         build_logs: &mut SquadBuildLogs,
     ) -> Result<Option<PreparedImages>, CommandError> {
@@ -446,19 +516,13 @@ impl LocalTaskEvaluator {
                 context.root().display()
             )));
         }
-        let agents = directory_workspace_agents(
-            task,
-            request.default_leader.as_deref(),
-            request.agents_to_models.as_ref(),
-            session.default_agent().map(|a| a.as_str()),
-        );
         let _preparation = PreparationGuard::new(&request.progress, &request.run_id);
         let prepared = prepare_task_images(
             &self.engines,
             session,
             task,
             context,
-            &agents,
+            &pool.agents,
             sink,
             Some(build_logs),
         )
@@ -553,43 +617,15 @@ impl LocalTaskEvaluator {
             )?
         };
         let image_root = image_source.root().to_path_buf();
-
         let dockerfiles = crate::data::RepoDockerfilePaths::new(&image_root);
-        let (available_agents, warnings) = self
-            .engines
-            .agent_engine
-            .filter_available_agents(&session, dockerfiles.discover_agent_dockerfiles());
-        for warning in warnings {
-            sink.write_message(UserMessage {
-                level: MessageLevel::Warning,
-                text: warning,
-            });
-        }
 
-        // The agents the leader is offered: the configured pool where one is
-        // set (validated against the repo's Dockerfiles, case-insensitively),
-        // else discovery. The listing it sees and the pool admitted and
-        // prepared below are the one list, as for a dynamic leader.
-        let offered = offered_agents(
-            request.agents_to_models.as_ref(),
-            "squad.agentsToModels",
-            MissingDockerfilePolicy::Fail,
-            &available_agents,
-        )?;
-        for warning in offered.warnings {
-            sink.write_message(UserMessage {
-                level: MessageLevel::Warning,
-                text: warning,
-            });
-        }
-        let agents_section = offered.section;
-
-        let leader = resolve_leader(
-            task,
-            request.default_leader.as_deref(),
-            request.agents_to_models.as_ref(),
-            session.default_agent().map(|a| a.as_str()),
-        )?;
+        // The leader and the agents it is offered, once: the listing it sees
+        // and the pool admitted and prepared below are the one list.
+        let pool = self
+            .run_pool(request, &session, &image_source, &mut sink)
+            .await?;
+        let agents_section = pool.section.clone();
+        let leader = pool.leader.clone();
         let agent = AgentName::new(leader.agent.clone()).map_err(CommandError::Data)?;
         let generated_path = request.task_dir.join("workflow.toml");
         // The flags the generated workflow runs with: squad's implied yolo,
@@ -600,12 +636,7 @@ impl LocalTaskEvaluator {
         // leader picks its generated workflow's step agents from the listing
         // it was shown, so each is admitted and has its image before the
         // leader runs.
-        let mut pool_agents = vec![agent.as_str().to_string()];
-        for name in offered.agents {
-            if !pool_agents.contains(&name) {
-                pool_agents.push(name);
-            }
-        }
+        let pool_agents = pool.agents.clone();
 
         // Lease images, set on the session by image preparation below,
         // change nothing admission or context resolution reads, so both use
@@ -651,7 +682,14 @@ impl LocalTaskEvaluator {
         // below, so the inventory the leader is shown is literally the set
         // its container is started with, not a second resolution that could
         // drift from it (WI 0117).
-        admission.check_dynamic(&admit, &mut sink)?;
+        // A squad leader is chosen by the task and `squad.*` settings, never
+        // by `workflows.dynamic.defaultLeader`: nothing to attribute.
+        admission.check_dynamic(
+            &admit[0],
+            &admit[1..],
+            &crate::command::commands::workflow_preflight::LeaderOrigin::default(),
+            &mut sink,
+        )?;
         let collected = admission.collected_overlays()?;
         let leader_policy = admission.policy(&session, &admit[0])?;
         for notice in &leader_policy.notices {
@@ -692,8 +730,15 @@ impl LocalTaskEvaluator {
             .with_progress(Arc::clone(&request.progress));
         let prepared = match image_source.task_context() {
             Some(context) => {
-                self.prepare_run_images(request, &mut session, context, &mut sink, &mut build_logs)
-                    .await?
+                self.prepare_run_images(
+                    request,
+                    &mut session,
+                    context,
+                    &pool,
+                    &mut sink,
+                    &mut build_logs,
+                )
+                .await?
             }
             None => None,
         };
@@ -715,7 +760,7 @@ impl LocalTaskEvaluator {
             // the leader; nothing is refreshed or built again in this run.
             Some(prepared) => {
                 for pool_agent in &pool_agents {
-                    prepared.require(pool_agent)?;
+                    prepared.require(&task.name, pool_agent)?;
                 }
             }
             None => {
@@ -828,6 +873,9 @@ impl LocalTaskEvaluator {
         // The first attempt's verdict reason, kept for the run row once the
         // workflow has run. Repair attempts never re-decide, so never replace it.
         let mut verdict_reason: Option<String> = None;
+        // The accepted workflow's agents as admission admitted them, handed
+        // to the workflow command so it is not admitted twice.
+        let mut admitted_agents = Vec::new();
         let workflow = loop {
             let label = repair.label();
             tracing::info!(
@@ -1010,11 +1058,12 @@ impl LocalTaskEvaluator {
                 }
             }
 
-            match repair.record(validate_generated_workflow(
-                &generated_path,
-                &admission,
-                &mut sink,
-            )) {
+            let validation = validate_generated_workflow(&generated_path, &admission, &mut sink)
+                .map(|(workflow, agents)| {
+                    admitted_agents = agents;
+                    workflow
+                });
+            match repair.record(validation) {
                 RepairDecision::Accepted(workflow) => break *workflow,
                 RepairDecision::Exhausted(error) => {
                     return Ok(EvaluationOutcome::Failed {
@@ -1042,19 +1091,38 @@ impl LocalTaskEvaluator {
         // Build any missing step-agent images before execution, exactly as the
         // dynamic path does (WI-0092 §9b) — the generated workflow may pick
         // agents other than the leader. Build output goes to the per-build log
-        // files, not the daemon log.
-        let workflow_agents =
+        // files, not the daemon log. The agents are the workflow command's
+        // own image scope, so it has nothing left to refresh or build.
+        let launched = admission.launched(&workflow)?;
+        let step_agents =
             crate::command::commands::workflow_preflight::validate_workflow_agent_dockerfiles(
-                &admission.launched(&workflow)?,
+                &launched,
                 &dockerfiles,
             )?;
-        match &prepared {
+        let workflow_agents: Vec<String> =
+            crate::command::commands::workflow_prerequisites::WorkflowPreflightPlan::for_workflow(
+                &workflow,
+                &launched,
+                &session,
+                admission.default_agent(),
+            )
+            .image_agents()?
+            .into_iter()
+            .map(|agent| agent.as_str().to_owned())
+            .collect();
+        drop(launched);
+        // Whether this run made every step image ready itself (refreshing a
+        // stale one once, reported against the run), so the workflow command
+        // only reports their readiness.
+        let images_prepared = match &prepared {
             // WI 0105: one generation per run. A step agent the leader picked
             // that was not prepared fails here; it is never built mid-run.
+            // The workflow command still checks the pinned images' CLIs.
             Some(prepared) => {
-                for step_agent in &workflow_agents {
-                    prepared.require(step_agent)?;
+                for step_agent in &step_agents {
+                    prepared.require(&task.name, step_agent)?;
                 }
+                false
             }
             None => {
                 let _preparation = PreparationGuard::new(&request.progress, &request.run_id);
@@ -1088,8 +1156,14 @@ impl LocalTaskEvaluator {
                     )
                     .await?;
                 }
+                admitted.is_none()
             }
-        }
+        };
+        let caller_admission = crate::command::commands::exec_workflow::CallerAdmission {
+            workflow: workflow.clone(),
+            agents: admitted_agents,
+            images_prepared,
+        };
 
         // Record the engine's own state file on the run row *before* the
         // workflow starts, so the daemon's workflow route can serve live state.
@@ -1113,7 +1187,13 @@ impl LocalTaskEvaluator {
         );
 
         let outcome = self
-            .execute_generated_workflow(request, session, &generated_path, interaction)
+            .execute_admitted_workflow(
+                request,
+                session,
+                &generated_path,
+                interaction,
+                Some(caller_admission),
+            )
             .await?;
 
         tracing::info!(
@@ -1133,12 +1213,28 @@ impl LocalTaskEvaluator {
 
     /// Execute the validated leader output through the ordinary workflow
     /// command, retaining the task's captured scope, policy and overlays.
+    /// The workflow command admits it and prepares its images itself.
     pub async fn execute_generated_workflow(
         &self,
         request: &EvaluationRequest,
         session: Session,
         generated_path: &Path,
         interaction: InteractionDecision,
+    ) -> Result<crate::command::commands::exec_workflow::ExecWorkflowOutcome, CommandError> {
+        self.execute_admitted_workflow(request, session, generated_path, interaction, None)
+            .await
+    }
+
+    /// [`Self::execute_generated_workflow`] for a workflow this run already
+    /// admitted (and, with `images_prepared`, made the images of): the
+    /// workflow command neither admits it nor prepares its images again.
+    async fn execute_admitted_workflow(
+        &self,
+        request: &EvaluationRequest,
+        session: Session,
+        generated_path: &Path,
+        interaction: InteractionDecision,
+        admitted: Option<crate::command::commands::exec_workflow::CallerAdmission>,
     ) -> Result<crate::command::commands::exec_workflow::ExecWorkflowOutcome, CommandError> {
         let session_has_prepared_images = session.lease_images().is_some();
         let task = &request.task;
@@ -1183,6 +1279,9 @@ impl LocalTaskEvaluator {
             // instead. Must agree with `workflow_state_path` above, which is
             // what the run row records for the daemon's workflow route.
             command = command.with_workflow_state_root(request.run_log_dir.clone());
+        }
+        if let Some(admitted) = admitted {
+            command = command.with_caller_admission(admitted);
         }
         if task.mount_scope == MountScope::Directory && session_has_prepared_images {
             // WI 0105: setup/teardown containers use the project image

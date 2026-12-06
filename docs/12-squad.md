@@ -281,10 +281,17 @@ narrow its agent pool while keeping the standing `guidance` every task gets; see
 [Configuration: Per-task squad settings](07-configuration.md#per-task-squad-settings).
 
 The leader is offered exactly the agents in the task's effective pool (pool
-names match the agents' Dockerfiles regardless of case), or, when there is no
-pool, every agent with a Dockerfile in the task's repository. Every offered
-agent is prepared before the leader launches, so it can choose one for a
-workflow step without pausing later for image setup.
+names match agents regardless of case, so `Claude` is `claude`), or, when
+there is no pool, every agent with a Dockerfile in the task's repository or
+image context. In a repository task every pool agent needs its
+`.awman/Dockerfile.<agent>` (`awman init --agent <agent>` creates it). A
+directory task writes its own recipes, so its pool only needs agents awman
+knows: the first run with a pool prepares every pool agent, and a recipe in
+the task context that the pool does not list is neither offered nor built.
+Every offered agent is prepared before the leader launches, so it can choose
+one for a workflow step without pausing later for image setup. The generated
+workflow's images are made ready once per run, so a failed rebuild is
+attempted and reported once.
 On Docker and Apple Containers, fresh images are reused; stale or unlabelled
 images are rebuilt, and missing images are built. If a refresh of an existing
 image fails, the run keeps that image and records a stale-image warning. The

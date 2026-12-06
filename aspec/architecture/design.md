@@ -290,8 +290,16 @@ Making one agent's image ready to run has one Layer 1 entry,
 `ensure_available_for_session`; workflow prerequisites and squad steps
 through `workflow_preflight::ensure_agent_image`, a thin caller whose build
 output target maps onto `ImagePreparationSink::build_started`/`build_output`/
-`build_finished`). It is keyed on the session's image setup root
-(`image_prep::image_setup_root`). A kit runtime is skipped (the kit `awman
+`build_finished`). Workflow prerequisites
+(`WorkflowPreflightPlan::prepare_images`) add no image rule of their own:
+after the pool's one stale refresh they call that entry for every image
+check (keeping only the headless agent-setup gate, the import provenance
+re-check and the source guidance of their report), so a workflow prepares
+exactly what `chat` would, and every lookup they make runs on the blocking
+pool. It is keyed on the session's image setup root
+(`image_prep::image_setup_root`), the one rule every recipe read, provision,
+hash and build uses (the Dockerfile checks and the workflow refresh
+included): recipes are read from the root the image is built from. A kit runtime is skipped (the kit `awman
 ready` prepared runs); a lease session runs its provisioned content-keyed
 images and refuses an agent outside them. Otherwise the agent's generated
 Dockerfile is synchronized (a changed custom definition whose image was
@@ -642,7 +650,20 @@ mount genuinely differs:
   the task's context scopes and a project job's agent, before any lease,
   image, credential or container; then the shared credentials and build
   steps run in the squad evaluator, and each generated workflow is admitted
-  inside the repair loop. A named-project task's leader may decide its
+  inside the repair loop. A run's pool is computed once
+  (`LocalTaskEvaluator::run_pool`): the leader, then the agents offered to
+  it (`offered_agents` over `squad.agentsToModels`, matched
+  case-insensitively, or discovery). A Git-backed task's pool agents need
+  their repository Dockerfile; a directory task's recipes are task-owned and
+  written by its image preparation, so its configured agents (and, without
+  a pool, its leader candidates) are checked by definition, and that one
+  list is what `prepare_run_images` prepares: a recipe the pool does not
+  offer is not built. The evaluator makes the generated workflow's images
+  ready (refreshing a stale one once, reported against the run) and hands
+  the workflow to `ExecWorkflowCommand` with its admission
+  (`with_caller_admission`: the workflow as admitted, its agents and whether
+  its images are prepared); the command uses it only while the file still
+  holds that workflow, so the run is neither admitted nor prepared twice. A named-project task's leader may decide its
   verdict, but a triggered project task is refused
   (`SquadProjectWorkflowUnsupported`) before its workflow is validated or
   any step image is built. The squad engine only seeds the task directory
@@ -707,7 +728,13 @@ admission.
 A dynamic run whose leader comes from `workflows.dynamic.defaultLeader`
 reports a leader that is unavailable as `LeaderConfigured`, naming the key
 and file and the `--leader` override; it keeps the refusal's class, stage and
-code.
+code. The leader's origin travels with it (`LeaderChoice`/`LeaderOrigin`,
+carried in `LeaderSelection` and in the dynamic `WorkflowPreflightPlan`), and
+each of the leader's own failures is attributed where it arises: its trust
+review, its missing Dockerfile, its admission (`check_dynamic` admits the
+leader, attributed, then the offered agents, which are not) and its image
+preparation. A refusal of the run itself, or of an offered agent, is never
+attributed to the leader.
 
 A Default worktree run mounts the repository's common Git directory into
 every step (restricted by the step's access) and read-only into the dynamic
