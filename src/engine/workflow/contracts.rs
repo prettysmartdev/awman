@@ -70,8 +70,9 @@ struct Runtime {
     hold: bool,
     started: tokio::sync::mpsc::UnboundedSender<String>,
 }
+#[async_trait::async_trait]
 impl AgentExecutionFactory for Runtime {
-    fn execution_for_step(
+    async fn execution_for_step(
         &self,
         step: &WorkflowStep,
         _: &Session,

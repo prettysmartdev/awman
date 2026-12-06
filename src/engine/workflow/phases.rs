@@ -956,6 +956,7 @@ impl WorkflowEngine {
         let execution = self
             .agent_factory
             .execution_for_rendered_step(&synthetic_step, session, &runtime)
+            .await
             .map_err(RemediationAgentError::Launch)?;
 
         self.wait_on_failure_agent(execution, &spec.label)

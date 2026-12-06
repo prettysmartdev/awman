@@ -25,7 +25,9 @@ mod prepare;
 mod run;
 mod tail;
 
-pub(crate) use build::{build_agent, build_agent_checked, launch_facts, BuildRequest};
+pub(crate) use build::{
+    build_agent, build_agent_checked, launch_facts, BufferedLaunchReports, BuildRequest,
+};
 pub use build::{LaunchReportFrontend, LaunchReports};
 pub use flags::SessionLaunchFlags;
 pub(crate) use prepare::ensure_image;
@@ -85,7 +87,7 @@ pub struct SessionLaunch {
     /// Prerequisite grants (the fixed Git identity) for this invocation.
     pub prerequisites: crate::data::config::flags::PrerequisiteFlags,
     /// A queued project job's admission, re-verified instead of resolved.
-    pub admitted_project: Option<Box<AdmittedProjectJob>>,
+    pub admitted_project: Option<std::sync::Arc<AdmittedProjectJob>>,
 }
 
 impl SessionLaunch {
@@ -123,7 +125,8 @@ pub async fn launch_session(
             prepare::prepare(engines, &invoker, &intent, &admitted, &mut tail, frontend).await?;
         let started = start(
             engines, &intent, &admitted, prepared, &mut tail, &cancel, frontend,
-        )?;
+        )
+        .await?;
         run::run(
             engines, &intent, &admitted, started, &mut tail, &cancel, frontend,
         )
@@ -164,7 +167,7 @@ pub(crate) struct Started {
 
 /// Stage 3: check for cancellation, then [`build_agent_checked`]: resolve
 /// the paradigm options, re-check a queued job against them, build.
-fn start(
+async fn start(
     engines: &Engines,
     intent: &SessionLaunch,
     admitted: &admit::Admitted,
@@ -184,30 +187,33 @@ fn start(
     if cancel.is_cancelled() {
         return Err(CommandError::Aborted);
     }
+    let job = intent.admitted_project.clone();
+    let agent = admitted.agent.clone();
     let instance = build_agent_checked(
         engines,
         BuildRequest {
-            agent: &admitted.agent,
-            run_opts: &run_opts,
-            session: &session,
-            launch_engine: &admitted.launch_engine,
-            credentials: &credentials,
-            policy: &admitted.policy.policy,
+            agent: admitted.agent.clone(),
+            run_opts: run_opts.clone(),
+            session: session.clone(),
+            launch_engine: admitted.launch_engine.clone(),
+            credentials,
+            policy: admitted.policy.policy,
             step: None,
             facts: build::launch_facts(engines, &admitted.agent, &run_opts),
             squad: None,
         },
         // A queued project job re-verifies its admission against exactly
         // what is about to be built.
-        |resolved| match &intent.admitted_project {
+        move |engines, resolved| match &job {
             Some(job) => {
-                job.recheck_launch(engines, &admitted.agent)?;
+                job.recheck_launch(engines, &agent)?;
                 job.validate_mount_union(resolved)
             }
             None => Ok(()),
         },
         frontend,
-    )?;
+    )
+    .await?;
     tail.bind_instance(instance.as_ref())?;
     frontend.write_message(launching_message(engines));
     Ok(Started {

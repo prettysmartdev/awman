@@ -83,7 +83,7 @@ impl WorkflowEngine {
     /// container; record Failed and attempt to save it before returning the
     /// factory error. A failed save is logged and resume handles the prior
     /// interrupted Running checkpoint.
-    pub(super) fn spawn_prepared_step(
+    pub(super) async fn spawn_prepared_step(
         &mut self,
         step: &WorkflowStep,
         prepared: PreparedStepLaunch,
@@ -91,11 +91,11 @@ impl WorkflowEngine {
         self.state
             .set_status(&step.name, StepState::Running { container_id: None });
         self.persist()?;
-        let execution = match self.agent_factory.execution_for_step(
-            step,
-            &self.session,
-            &prepared.runtime,
-        ) {
+        let execution = match self
+            .agent_factory
+            .execution_for_step(step, &self.session, &prepared.runtime)
+            .await
+        {
             Ok(execution) => execution,
             Err(error) => {
                 self.state.set_status(
@@ -299,7 +299,7 @@ impl WorkflowEngine {
             .report_step_launching(&step.name, prepared.attempt);
         self.frontend
             .report_step_status(&step, WorkflowStepStatus::Running);
-        let launch = match self.spawn_prepared_step(&step, prepared) {
+        let launch = match self.spawn_prepared_step(&step, prepared).await {
             Ok(launch) => launch,
             Err(error) => {
                 if matches!(

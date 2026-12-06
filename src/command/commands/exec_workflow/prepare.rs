@@ -2248,8 +2248,9 @@ fn report_cancelled_checkouts(
 }
 
 struct CleanupOnlyFactory;
+#[async_trait::async_trait]
 impl crate::engine::workflow::factory::AgentExecutionFactory for CleanupOnlyFactory {
-    fn execution_for_step(
+    async fn execution_for_step(
         &self,
         _: &WorkflowStep,
         _: &Session,

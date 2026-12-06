@@ -657,6 +657,7 @@ pub async fn run_remote_spec_edit_with_overlays(
                     },
                     frontend,
                 )
+                .await
             }
             Err(e) => Err(e),
         }

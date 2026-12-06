@@ -6,16 +6,20 @@
 //! not: the same notices, the same read-only and native-mode reports, the
 //! build, and only then the launch facts, which describe what was built.
 
+use std::sync::Arc;
+
 use crate::command::commands::launch_policy::LaunchPolicy;
 use crate::command::dispatch::Engines;
 use crate::data::agent_policy::ResolvedAgentPolicy;
 use crate::data::launch_metadata::LaunchFacts;
 use crate::data::message::{UserMessage, UserMessageSink};
-use crate::data::session::AgentName;
+use crate::data::session::{AgentName, Session};
 use crate::data::workspace::WorkspaceAccess;
-use crate::engine::agent::AgentRunOptions;
+use crate::engine::agent::{AgentEngine, AgentRunOptions};
 use crate::engine::agent_runtime::{AgentInstance, ResolvedAgentOptions};
+use crate::engine::auth::AgentCredentials;
 use crate::engine::error::EngineError;
+use crate::engine::squad::launcher::SquadContainerIdentity;
 
 /// What a frontend presents about one agent launch: messages and the three
 /// launch reports. Every launcher reports through this, including those with
@@ -49,25 +53,26 @@ impl<T> LaunchReportFrontend for T where
 {
 }
 
-/// One resolved launch, ready to build.
-pub(crate) struct BuildRequest<'a> {
-    pub agent: &'a AgentName,
-    pub run_opts: &'a AgentRunOptions,
+/// One resolved launch, ready to build. It owns its inputs, so the build can
+/// run on the blocking pool.
+pub(crate) struct BuildRequest {
+    pub agent: AgentName,
+    pub run_opts: AgentRunOptions,
     /// The workspace session the agent runs in.
-    pub session: &'a crate::data::session::Session,
+    pub session: Session,
     /// The agent engine enforcing the launch's workspace access.
-    pub launch_engine: &'a crate::engine::agent::AgentEngine,
+    pub launch_engine: Arc<AgentEngine>,
     /// From the shared credentials step ([`super::credentials`]).
-    pub credentials: &'a crate::engine::auth::AgentCredentials,
+    pub credentials: AgentCredentials,
     /// The policy step's decision: reported before the build, and its
     /// mount access is the one the launch reports.
-    pub policy: &'a ResolvedAgentPolicy,
+    pub policy: ResolvedAgentPolicy,
     /// The workflow step that names messages and reports.
-    pub step: Option<&'a str>,
+    pub step: Option<String>,
     /// What was launched. Reported only once the instance exists.
     pub facts: LaunchFacts,
     /// A squad-generated run stamps its task's container identity.
-    pub squad: Option<&'a crate::engine::squad::launcher::SquadContainerIdentity>,
+    pub squad: Option<SquadContainerIdentity>,
 }
 
 /// The facts of an ordinary (non-step) launch of `agent` with `run_opts` on
@@ -83,22 +88,56 @@ pub(crate) fn launch_facts(
 }
 
 /// Resolve, report, build, then report what was built.
-pub(crate) fn build_agent(
+pub(crate) async fn build_agent(
     engines: &Engines,
-    request: BuildRequest<'_>,
+    request: BuildRequest,
     frontend: &mut dyn LaunchReports,
 ) -> Result<Box<dyn AgentInstance>, EngineError> {
-    build_agent_checked(engines, request, |_| Ok(()), frontend)
+    build_agent_checked(engines, request, |_, _| Ok(()), frontend).await
 }
 
 /// [`build_agent`] with a last check of the resolved options before anything
 /// is reported or built (a queued project job re-verifies its admission).
-pub(crate) fn build_agent_checked<E: From<EngineError>>(
+///
+/// Resolving the options inspects the image and stages settings files, and
+/// the build talks to the runtime, so all of it runs on the blocking pool.
+/// Its reports are held meanwhile and replayed into `frontend` afterwards,
+/// in order, including those written before a failure.
+pub(crate) async fn build_agent_checked<E>(
     engines: &Engines,
-    request: BuildRequest<'_>,
-    check: impl FnOnce(&ResolvedAgentOptions) -> Result<(), E>,
+    request: BuildRequest,
+    check: impl FnOnce(&Engines, &ResolvedAgentOptions) -> Result<(), E> + Send + 'static,
     frontend: &mut dyn LaunchReports,
-) -> Result<Box<dyn AgentInstance>, E> {
+) -> Result<Box<dyn AgentInstance>, E>
+where
+    E: From<EngineError> + Send + 'static,
+{
+    let engines = engines.clone();
+    let (reports, built) = tokio::task::spawn_blocking(move || {
+        let mut reports = BufferedLaunchReports::default();
+        let built = resolve_and_build(&engines, request, check, &mut reports);
+        (reports, built)
+    })
+    .await
+    .map_err(|e| {
+        E::from(EngineError::Other(format!(
+            "building the agent failed: {e}"
+        )))
+    })?;
+    reports.replay(frontend);
+    let (instance, facts) = built?;
+    frontend.report_launch(facts);
+    Ok(instance)
+}
+
+/// The blocking part of [`build_agent_checked`], up to the built instance.
+/// The facts come back for the caller to report.
+fn resolve_and_build<E: From<EngineError>>(
+    engines: &Engines,
+    request: BuildRequest,
+    check: impl FnOnce(&Engines, &ResolvedAgentOptions) -> Result<(), E>,
+    reports: &mut dyn LaunchReports,
+) -> Result<(Box<dyn AgentInstance>, LaunchFacts), E> {
     let BuildRequest {
         agent,
         run_opts,
@@ -110,14 +149,16 @@ pub(crate) fn build_agent_checked<E: From<EngineError>>(
         facts,
         squad,
     } = request;
-    let resolved = launch_engine.resolve_agent_options(session, agent, run_opts, credentials)?;
+    let step = step.as_deref();
+    let resolved =
+        launch_engine.resolve_agent_options(&session, &agent, &run_opts, &credentials)?;
     let resolved = match squad {
         Some(identity) => identity.stamp(resolved)?,
         None => resolved,
     };
-    check(&resolved)?;
-    for note in LaunchPolicy::launch_notices(agent, run_opts) {
-        frontend.write_message(match step {
+    check(engines, &resolved)?;
+    for note in LaunchPolicy::launch_notices(&agent, &run_opts) {
+        reports.write_message(match step {
             Some(step) => UserMessage {
                 level: note.level,
                 text: format!("workflow step '{step}': {}", note.text),
@@ -127,14 +168,67 @@ pub(crate) fn build_agent_checked<E: From<EngineError>>(
     }
     let access = policy.workspace_access;
     if access.is_read_only() {
-        frontend.write_message(crate::command::commands::workspace_access::read_only_message(step));
-        frontend.report_workspace_access(access, step);
+        reports.write_message(crate::command::commands::workspace_access::read_only_message(step));
+        reports.report_workspace_access(access, step);
     }
-    if let Some(message) = LaunchPolicy::native_mode_message(agent, policy, step) {
-        frontend.write_message(message);
+    if let Some(message) = LaunchPolicy::native_mode_message(&agent, &policy, step) {
+        reports.write_message(message);
     }
-    frontend.report_agent_policy(*policy, step);
+    reports.report_agent_policy(policy, step);
     let instance = engines.runtime.build(resolved)?;
-    frontend.report_launch(facts);
-    Ok(instance)
+    Ok((instance, facts))
+}
+
+/// A launch's reports, held while it builds and replayed afterwards. The
+/// build step holds its own; workflow launchers hold theirs too, so parallel
+/// steps' output is never blocked behind another step's build.
+#[derive(Default)]
+pub(crate) struct BufferedLaunchReports(Vec<BufferedReport>);
+
+enum BufferedReport {
+    Message(UserMessage),
+    WorkspaceAccess(WorkspaceAccess, Option<String>),
+    AgentPolicy(ResolvedAgentPolicy, Option<String>),
+    Launch(LaunchFacts),
+}
+
+impl BufferedLaunchReports {
+    /// Replay every report into `frontend`, in order.
+    pub(crate) fn replay(self, frontend: &mut dyn LaunchReports) {
+        for report in self.0 {
+            match report {
+                BufferedReport::Message(m) => frontend.write_message(m),
+                BufferedReport::WorkspaceAccess(access, step) => {
+                    frontend.report_workspace_access(access, step.as_deref())
+                }
+                BufferedReport::AgentPolicy(policy, step) => {
+                    frontend.report_agent_policy(policy, step.as_deref())
+                }
+                BufferedReport::Launch(facts) => frontend.report_launch(facts),
+            }
+        }
+    }
+}
+
+impl UserMessageSink for BufferedLaunchReports {
+    fn write_message(&mut self, message: UserMessage) {
+        self.0.push(BufferedReport::Message(message));
+    }
+    fn replay_queued(&mut self) {}
+}
+
+impl LaunchReports for BufferedLaunchReports {
+    fn report_workspace_access(&mut self, access: WorkspaceAccess, step: Option<&str>) {
+        self.0.push(BufferedReport::WorkspaceAccess(
+            access,
+            step.map(str::to_owned),
+        ));
+    }
+    fn report_agent_policy(&mut self, policy: ResolvedAgentPolicy, step: Option<&str>) {
+        self.0
+            .push(BufferedReport::AgentPolicy(policy, step.map(str::to_owned)));
+    }
+    fn report_launch(&mut self, facts: LaunchFacts) {
+        self.0.push(BufferedReport::Launch(facts));
+    }
 }

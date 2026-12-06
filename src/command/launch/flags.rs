@@ -109,7 +109,7 @@ impl SessionLaunch {
             task: None,
             output_dir: None,
             prerequisites: Default::default(),
-            admitted_project,
+            admitted_project: admitted_project.map(std::sync::Arc::from),
         }
     }
 }
