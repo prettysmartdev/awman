@@ -218,9 +218,8 @@ pub fn decide(
         label: label.into(),
         hint,
     };
-    // Interface-neutral: every frontend reviews a draft before saving it.
     let busy_setup_hint = || {
-        "You can edit a draft now. Reviewing it before saving shows what is blocking the setup lease; finish active runs or follow the recovery steps shown there, then check again.".to_string()
+        format!("You can edit a draft now, but saving waits for the setup lease. `awman project edit {quoted} --dry-run` shows what holds it; finish active runs or follow the recovery steps it shows, then retry.")
     };
     let observer_hint = || {
         "Read-only observers can view projects but not change them. Ask the local owner to make the change.".to_string()
@@ -393,7 +392,8 @@ pub fn not_a_named_project() -> ProjectActionProjection {
     }
 }
 
-fn shell_quote(name: &str) -> String {
+/// `name` quoted for a shell command line, when it needs quoting.
+pub(crate) fn shell_quote(name: &str) -> String {
     if !name.is_empty()
         && name
             .chars()

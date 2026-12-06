@@ -67,19 +67,14 @@ fn a_draft_spanning_several_sections_is_previewed_then_saved_in_one_write() {
     assert!(baseline
         .actions
         .is_available(ProjectManagementAction::EditConfig));
-    // Ordinary configuration with effective value and provenance, never
-    // `project.*` metadata.
+    // Ordinary configuration a project file may hold, with effective value
+    // and provenance: never `project.*` metadata or global-only keys.
     assert!(!baseline.config.is_empty());
     assert!(baseline
         .config
         .iter()
-        .all(|c| !c.key.starts_with("project")));
-    let runtime = baseline
-        .config
-        .iter()
-        .find(|c| c.key == "runtime.kind")
-        .unwrap();
-    assert_eq!(runtime.provenance, "global");
+        .all(|c| !c.key.starts_with("project") && c.key != "runtime.kind"));
+    assert!(baseline.config.iter().all(|c| !c.provenance.is_empty()));
 
     let web = record.metadata.binding_by_slug("web").unwrap().id;
     let mut draft = candidate_from_baseline(&baseline);

@@ -81,18 +81,9 @@ impl CommandOutcome {
             // A requested refresh agent that did not finish its work, or a
             // failed image build, is not successful preparation (WI 0045 §3a).
             Self::ProjectSetup(outcome) => {
-                i32::from(outcome.audit.is_failure() || project_setup_images_failed(outcome))
+                i32::from(outcome.audit.is_failure() || outcome.summary.failed())
             }
-            Self::Init(outcome) => {
-                let s = &outcome.summary;
-                let steps = [
-                    &s.audit,
-                    &s.image_build,
-                    &s.agent_image_build,
-                    &s.image_rebuild,
-                ];
-                i32::from(any_failed(&steps))
-            }
+            Self::Init(outcome) => i32::from(outcome.failed),
             _ if self.is_partial_failure() => 1,
             _ => 0,
         }
@@ -102,20 +93,6 @@ impl CommandOutcome {
         matches!(self, Self::New(crate::command::commands::new::NewOutcome::Skill(skill))
             if skill.libraries.iter().any(|library| library.error.is_some()))
     }
-}
-
-/// Whether a project setup run failed to prepare one of its images, whatever
-/// became of its refresh agent.
-pub(crate) fn project_setup_images_failed(
-    outcome: &crate::command::project::setup::ProjectSetupOutcome,
-) -> bool {
-    let s = &outcome.summary;
-    any_failed(&[&s.image_build, &s.agent_image_build, &s.image_rebuild])
-}
-
-/// Whether any of an init or setup run's steps failed.
-fn any_failed(steps: &[&crate::data::step_status::StepStatus]) -> bool {
-    steps.iter().any(|step| step.is_failed())
 }
 
 #[cfg(test)]

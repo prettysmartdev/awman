@@ -447,7 +447,10 @@ fn render_compact_summary(
     out
 }
 
-fn truncate_display(text: &str, width: usize) -> String {
+/// Truncate `text` to at most `width` display cells, ending in an ellipsis
+/// when anything was cut. Width-aware, so wide characters never overflow a
+/// border and long text never changes a row's height.
+pub(crate) fn truncate_display(text: &str, width: usize) -> String {
     if text.width() <= width {
         return text.to_string();
     }

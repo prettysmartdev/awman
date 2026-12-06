@@ -441,7 +441,7 @@ again. In the editor, **Esc** returns to the sections; fix the field and reopen
 | Invalid project setting | Follow the field's format help, or unset its project override to inherit a value. Global-only settings must be changed in global configuration. |
 | Project changed while editing | Your draft is kept. Review the latest project, then press **r** in **Review and save** to recheck the draft against it. |
 | Approval required | The local owner reviews the bindings and setup source before approving. Missing or changed paths must be repaired before approval. |
-| Previous container or VM remains | Finish or cancel its run. For stopped resources, review `awman clean --dry-run`, then run `awman clean` and confirm only after checking the list. Check the draft again afterwards. |
+| Previous container or VM remains | Finish or cancel its run. For stopped resources, review `awman clean --dry-run`, then run `awman clean` and confirm only after checking the list. Then retry the save. |
 | Runtime cannot be inspected | Restore access to the runtime that started the run, including its Docker daemon or builtin state directory. An idle tab alone is not evidence that an old VM is gone. |
 | Refresh or image build failed after creation | The project is kept. Fix the reported launch or build error; use `ready --refresh` in its tab to retry the refresh, or `ready` to retry preparation without requesting another refresh. |
 

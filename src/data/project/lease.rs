@@ -10,7 +10,34 @@ use crate::data::{
     session::SessionId,
 };
 use serde::{Deserialize, Serialize};
-use std::{fs::File, path::PathBuf, time::Duration};
+use std::{
+    fs::File,
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+/// The two per-project lock files. Lifecycle is shared by every use and
+/// exclusive for deletion; setup is shared by writable setup mounts and
+/// exclusive for setup mutation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LeaseLock {
+    Lifecycle,
+    Setup,
+}
+impl LeaseLock {
+    fn path(self, root: &Path, id: ProjectId) -> PathBuf {
+        let name = match self {
+            Self::Lifecycle => "lifecycle",
+            Self::Setup => "setup",
+        };
+        root.join(format!("{id}.{name}.lock"))
+    }
+}
+
+/// A lease that another use holds: the store's in-use refusal.
+fn in_use(reason: &str) -> DataError {
+    DataError::Project(super::ProjectStoreError::InUse(reason.into()))
+}
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "id", rename_all = "snake_case")]
 pub enum ProjectUseOwner {
@@ -68,17 +95,17 @@ impl ProjectLeaseStore {
             root: data_paths::data_home(env)?.join("project-leases"),
         })
     }
-    fn lock(&self, id: ProjectId, suffix: &str, mode: LockMode) -> Result<File, DataError> {
+    /// Take `lock` without waiting. Contention is a
+    /// [`super::ProjectStoreError::InUse`]; anything else is the I/O error.
+    fn lock(&self, id: ProjectId, lock: LeaseLock, mode: LockMode) -> Result<File, DataError> {
         private_files::create_private_dir(&self.root)?;
         private_files::lock_private_timeout(
-            &self.root.join(format!("{id}.{suffix}.lock")),
+            &lock.path(&self.root, id),
             mode,
             Duration::ZERO,
             || Ok(()),
         )?
-        .ok_or_else(|| {
-            DataError::Other("project is in use; retry after its active lease closes".into())
-        })
+        .ok_or_else(|| in_use("another session, run or edit holds its lease"))
     }
     fn records_dir(&self, id: ProjectId) -> PathBuf {
         self.root.join(id.to_string())
@@ -117,9 +144,9 @@ impl ProjectLeaseStore {
         setup: bool,
         runtime: Option<String>,
     ) -> Result<ProjectUseLease, DataError> {
-        let lifecycle = self.lock(id, "lifecycle", LockMode::Shared)?;
+        let lifecycle = self.lock(id, LeaseLock::Lifecycle, LockMode::Shared)?;
         let setup = if setup {
-            Some(self.lock(id, "setup", LockMode::Shared)?)
+            Some(self.lock(id, LeaseLock::Setup, LockMode::Shared)?)
         } else {
             None
         };
@@ -181,21 +208,23 @@ impl ProjectLeaseStore {
         )
     }
     pub fn acquire_delete(&self, id: ProjectId) -> Result<File, DataError> {
-        let lock = self.lock(id, "lifecycle", LockMode::Exclusive)?;
+        let lock = self.lock(id, LeaseLock::Lifecycle, LockMode::Exclusive)?;
         if !self.outstanding_uses(id)?.is_empty() {
-            return Err(DataError::Other("project has unreconciled lifecycle uses; recover those sessions/jobs/runs before deletion".into()));
+            return Err(in_use(
+                "sessions, jobs or runs that ended without closing still hold leases",
+            ));
         }
         Ok(lock)
     }
     pub(crate) fn acquire_mutation(&self, id: ProjectId) -> Result<File, DataError> {
-        let lock = self.lock(id, "setup", LockMode::Exclusive)?;
+        let lock = self.lock(id, LeaseLock::Setup, LockMode::Exclusive)?;
         if self
             .outstanding_uses(id)?
             .iter()
             .any(|r| matches!(r.owner, ProjectUseOwner::WritableSetup(_)))
         {
-            return Err(DataError::Other(
-                "project has an unreconciled writable setup mount".into(),
+            return Err(in_use(
+                "a writable setup mount that ended without closing still holds its lease",
             ));
         }
         Ok(lock)
@@ -243,15 +272,13 @@ impl ProjectLeaseStore {
         // Idle project tabs hold lifecycle leases. They must not prevent
         // recovery of an abandoned writer. The exclusive setup lock excludes
         // every new or live writable mount while its runtime is checked.
-        let suffix = if matches!(record.owner, ProjectUseOwner::WritableSetup(_)) {
-            "setup"
+        let lock = if matches!(record.owner, ProjectUseOwner::WritableSetup(_)) {
+            LeaseLock::Setup
         } else {
-            "lifecycle"
+            LeaseLock::Lifecycle
         };
         let Some(_lifecycle) = private_files::lock_private_timeout(
-            &self
-                .root
-                .join(format!("{}.{suffix}.lock", record.project_id)),
+            &lock.path(&self.root, record.project_id),
             LockMode::Exclusive,
             Duration::ZERO,
             || Ok(()),

@@ -4,9 +4,7 @@
 
 pub mod audit_prompts;
 
-pub use audit_prompts::{
-    init_audit_prompt, project_audit_prompt, ready_audit_prompt, ProjectAuditRepo,
-};
+pub use audit_prompts::{project_audit_prompt, ProjectAuditRepo};
 
 /// The project base Dockerfile. Written by `awman init` and `awman ready`
 /// when no `Dockerfile.dev` exists at the git root.

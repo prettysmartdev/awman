@@ -40,6 +40,9 @@ pub struct InitOutcome {
     pub agent: String,
     pub aspec_requested: bool,
     pub summary: SerializableInitSummary,
+    /// Whether a step failed ([`InitSummary::failed`]).
+    #[serde(skip)]
+    pub failed: bool,
     /// Each project file init created, updated or kept — and the project
     /// Dockerfile if it was skipped, with why — relative to the git root:
     /// the project Dockerfile (`Dockerfile.dev` or the configured
@@ -219,6 +222,7 @@ impl InitCommand {
                 agent: self.flags.agent,
                 aspec_requested: self.flags.aspec,
                 summary: SerializableInitSummary::from(&outcome.summary),
+                failed: outcome.summary.failed(),
                 files: outcome.summary.files,
             });
         }
@@ -344,6 +348,7 @@ impl InitCommand {
             agent: self.flags.agent,
             aspec_requested: self.flags.aspec,
             summary: SerializableInitSummary::from(&summary),
+            failed: summary.failed(),
             files: summary.files,
         })
     }

@@ -11,10 +11,11 @@ pub(crate) fn remediation(code: &str) -> Option<&'static str> {
         "project_owner_only" => {
             Some("Ask the owner to open Project settings on the machine that owns the project.")
         }
-        "project_revision_conflict" => {
-            Some("An open editor keeps your draft; review the latest changes before saving.")
-        }
-        "project_setup_not_project_owned" => {
+        "project_name_conflict" => Some("Or change the name in Project details."),
+        "project_binding_duplicate" => Some("Remove the duplicate entry from Project details."),
+        "project_no_bindings" => Some("Or use Add repository in Project details."),
+        "project_needs_approval" => Some("Or approve it from Review changes in the project."),
+        "project_setup_not_project_owned" | "project_default_agent_scope" => {
             Some("Or choose Project folder as Setup source in Project details.")
         }
         _ => None,

@@ -87,21 +87,10 @@ impl InitFrontend for InstanceCommandFrontend {
     }
 
     fn report_summary(&mut self, summary: &InitSummary) {
-        let mut failed = false;
-        for (label, status) in [
-            ("Configuration", &summary.config),
-            ("Dockerfile", &summary.dockerfile),
-            ("Base image", &summary.image_build),
-            ("Agent image", &summary.agent_image_build),
-            ("Refresh agent", &summary.audit),
-            ("Rebuild", &summary.image_rebuild),
-        ] {
-            if let crate::data::step_status::StepStatus::Failed(reason) = status {
-                self.messages.error_msg(format!("{label} failed: {reason}"));
-                failed = true;
-            }
+        for (label, reason) in summary.failed_steps() {
+            self.messages.error_msg(format!("{label} failed: {reason}"));
         }
-        if failed {
+        if summary.failed() {
             self.messages
                 .error_msg("Setup did not complete; review the errors above.");
         } else if summary.audit == crate::data::step_status::StepStatus::Done {

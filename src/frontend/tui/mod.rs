@@ -61,6 +61,7 @@ pub mod squad_indicator;
 pub mod squad_poll;
 pub mod tabs;
 pub mod text_edit;
+mod tips;
 pub mod user_message;
 pub mod workflow_view;
 

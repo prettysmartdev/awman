@@ -3,6 +3,7 @@ import { useCallback, useEffect, useRef, useState, useSyncExternalStore, type Ke
 import type { DaemonClient } from '@/lib/client/daemonClient';
 import type { FrontendConnection, OutboundFrame } from '@/lib/client/frontendSocket';
 import type { ContainerWindowStateWire, EffectiveStatus, LaunchContextSummary, PickRun, PromptKind, UiRequest } from '@/lib/client/types';
+import { FRONTEND_CHOICE } from '@/lib/client/types';
 import { hasRunningWork } from '@/lib/client/reducers';
 import { liveCountdownDialog } from '@/lib/client/countdown';
 import type { OpenDialog } from '@/lib/client/instanceStore';
@@ -92,8 +93,8 @@ function LocalConfirm({ client, kind, confirm, dismiss, readOnly }: { client: Da
   useShortcuts(() => ({ context: 'dialog', opts: { dialog: kind === 'close_tab_confirm' ? 'close_tab_confirm' : kind === 'quit_confirm' ? 'quit_confirm' : 'yes_no' } }), a => {
     if (a === 'dialog.dismiss' || a === 'dialog.no') { dismiss(); return; }
     if (!prompt || readOnly) return false;
-    if (a === 'dialog.quit') { confirm('quit'); return; } if (a === 'dialog.closeTab') { confirm('close_tab'); return; }
-    if (a === 'dialog.yes') { confirm('abort'); return; } return false;
+    if (a === 'dialog.quit') { confirm(FRONTEND_CHOICE.quit); return; } if (a === 'dialog.closeTab') { confirm(FRONTEND_CHOICE.closeTab); return; }
+    if (a === 'dialog.yes') { confirm(FRONTEND_CHOICE.cancelWorkflow); return; } return false;
   });
   return <Modal title={prompt?.title ?? 'Loading prompt…'}>{error && <p role="alert">{error}</p>}{prompt && <><p className="prose">{prompt.body}</p>{kind === 'quit_confirm' && <p className="hint">Closing the browser tab disconnects this frontend. The engine allows 60 seconds to reconnect before applying its primary exit policy.</p>}<fieldset className="panel-guard" disabled={readOnly}><PromptButtons prompt={prompt} choose={confirm} /></fieldset></>}<button className="secondary" onClick={dismiss}>Cancel</button></Modal>;
 }
@@ -275,9 +276,9 @@ export function Workspace({ client, connection, launchContext, listenerName, squ
   }
   function confirmChoice(choice: string) {
     if (!confirm) return;
-    if (choice === 'quit' || (choice === 'yes' && confirm.kind === 'quit_confirm')) send({ type: 'quit' });
-    if (choice === 'close_tab' || choice === 'close') { send({ type: 'close_tab', tab_id: confirm.tabId }); ui({ request: 'close_tab', tab_id: confirm.tabId }); }
-    if ((choice === 'abort' || choice === 'yes' || choice === 'cancel_workflow') && confirm.kind === 'workflow_cancel_confirm') send({ type: 'cancel', tab_id: confirm.tabId, repeat: false });
+    if (choice === FRONTEND_CHOICE.quit) send({ type: 'quit' });
+    if (choice === FRONTEND_CHOICE.closeTab) { send({ type: 'close_tab', tab_id: confirm.tabId }); ui({ request: 'close_tab', tab_id: confirm.tabId }); }
+    if (choice === FRONTEND_CHOICE.cancelWorkflow && confirm.kind === 'workflow_cancel_confirm') send({ type: 'cancel', tab_id: confirm.tabId, repeat: false });
     setConfirm(null);
   }
   function askCloseTab(id: string) {

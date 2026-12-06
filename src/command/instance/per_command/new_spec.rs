@@ -21,7 +21,7 @@ impl NewSpecFrontend for InstanceCommandFrontend {
     fn ask_spec_summary(&mut self) -> Result<String, CommandError> {
         let response = self.ask_dialog(DialogRequest::MultilineInput {
             title: "Spec summary".into(),
-            prompt: "Enter a brief summary (Ctrl+Enter to submit):".into(),
+            prompt: "Enter a brief summary:".into(),
             default_text: None,
         })?;
         match response {

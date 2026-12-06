@@ -1,33 +1,26 @@
-//! Static audit prompt strings used by `init` and `ready`.
+//! Seeded prompts for the Dockerfile refresh agents.
 //!
-//! These strings are sent to the agent as the seeded prompt for the
-//! Dockerfile.dev audit run. Live in Layer 0 so both Layer-1 engines
-//! (`InitEngine`, `ReadyEngine`) can consume them without crossing
-//! into Layer 2.
+//! [`dockerfile_audit_prompt`] is the single-repository audit that `init` and
+//! `ready --refresh` run; [`project_audit_prompt`] is the project-creation
+//! audit across every bound repository. They live in Layer 0 so the Layer-1
+//! engines can use them without crossing into Layer 2.
 
-/// Prompt used by `awman ready --build` and the init audit phase.
-pub fn ready_audit_prompt() -> &'static str {
-    "scan this project and determine every tool needed to build, run, \
-and test it per the local development workflows defined in the aspec. Modify Dockerfile.dev \
-to ensure that all of those tools, at the correct version, get installed when the Dockerfile \
-is built. Pin to specific versions wherever possible. Ensure all relevant tools are in $PATH \
-and can be executed by the container entrypoint command. Only modify Dockerfile.dev; do not \
-modify any other files. Do not add any new files."
-}
-
-/// Prompt used by `awman init` for the post-build audit. Same as the ready
-/// prompt today; isolated so it can diverge if the user-facing flow changes.
-pub fn init_audit_prompt() -> &'static str {
-    ready_audit_prompt()
-}
-
-/// The configured recipe is data, never an interpolated instruction. Both
-/// init and ready must audit the same file that image preparation builds.
+/// The single-repository audit of the Dockerfile image preparation builds.
+/// The configured path is data, never an interpolated instruction.
 pub fn dockerfile_audit_prompt(
     path: &std::path::Path,
 ) -> Result<String, crate::data::error::DataError> {
     let target = super::super::project::prompt_data::prompt_literal(&path.to_string_lossy())?;
-    Ok(format!("{}\n\nThe Dockerfile referred to above is at this JSON-encoded absolute path: {target}. Use that exact file; preserve useful existing customizations.", ready_audit_prompt().replace("Dockerfile.dev", "the selected Dockerfile")))
+    Ok(format!(
+        "scan this project and determine every tool needed to build, run, and test it per the \
+local development workflows defined in the aspec. Modify the selected Dockerfile to ensure that \
+all of those tools, at the correct version, get installed when the Dockerfile is built. Pin to \
+specific versions wherever possible. Ensure all relevant tools are in $PATH and can be executed \
+by the container entrypoint command. Only modify the selected Dockerfile; do not modify any \
+other files. Do not add any new files.\n\n\
+The Dockerfile referred to above is at this JSON-encoded absolute path: {target}. Use that \
+exact file; preserve useful existing customizations."
+    ))
 }
 
 /// One bound repository as the project refresh audit sees it: its slug and

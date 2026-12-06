@@ -127,15 +127,7 @@ pub struct ProjectEditor {
 }
 
 impl ProjectEditor {
-    pub fn new(mut baseline: ProjectEditorBaseline) -> Self {
-        // Scope comes from the shared catalogue, not a second key allowlist.
-        baseline.config.retain(|entry| {
-            crate::data::config::fields::resolve(&entry.key).is_ok_and(|resolved| {
-                use crate::data::config::fields::{FileKind, KeyScope};
-                resolved.key.scope != KeyScope::ProjectMeta
-                    && FileKind::Project.admits(resolved.key.scope)
-            })
-        });
+    pub fn new(baseline: ProjectEditorBaseline) -> Self {
         let pristine = crate::command::project::editor::candidate_from_baseline(&baseline);
         // A repair entry opens on the overview too; the review is its first
         // section.

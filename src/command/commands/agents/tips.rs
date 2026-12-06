@@ -1,5 +1,9 @@
 //! Tips shown in the `awman agents status` footer.
 //!
+//! Every interface shows these, so they name only commands, flags, config
+//! and behavior, never interface keys. TUI key tips live in
+//! `src/frontend/tui/tips.rs`.
+//!
 //! Reviewed and refreshed before every release (see the `release-prep`
 //! skill). Check named commands and flags against the `CommandCatalogue`
 //! during that review.
@@ -19,7 +23,8 @@ pub const TIPS: &[&str] = &[
     "`awman ready --prepare-only` prepares images without checking agent authentication.",
     "Run `awman` from any subdirectory of a Git repo — it locates the root automatically.",
     "Run `awman` with no arguments to open the TUI; add a subcommand to run it once and exit.",
-    "Built-in agents include Claude, Codex, OpenCode 1.x and 2.x, Cursor, Copilot and Cline.",
+    "Mistyped a command? awman suggests the closest match, subcommands included.",
+    "Built-in agents: Claude, Codex, OpenCode 1.x and 2.x, Cursor, Copilot, Cline and Antigravity.",
     // ── Agent sessions ───────────────────────────────────────────────────────
     "`awman chat` opens an interactive chat session with your configured agent.",
     "`awman chat --plan` starts the agent in read-only plan mode.",
@@ -44,9 +49,6 @@ pub const TIPS: &[&str] = &[
     "Workflow files can be TOML or YAML, with optional setup and teardown phases.",
     "`awman new workflow` asks for a title and summary, then an agent authors the workflow.",
     "`awman new workflow --global` saves the workflow to `~/.awman/workflows/` for every repo.",
-    "Press Ctrl+W during a workflow to open the workflow control board.",
-    "Press Ctrl+O to minimize or maximize the workflow overview.",
-    "Use Shift+← / Shift+→ to scroll workflow stages that don't fit on screen.",
     // ── Specs and skills ─────────────────────────────────────────────────────
     "`awman new spec` creates a work item from `aspec/work-items/0000-template.md`.",
     "`awman new spec --work-item github:42` turns a GitHub issue into a work item spec.",
@@ -68,7 +70,7 @@ pub const TIPS: &[&str] = &[
     "Overlays from config, `AWMAN_OVERLAYS`, `--overlay` flags and workflow steps all combine.",
     // ── Monitoring and cleanup ───────────────────────────────────────────────
     "`awman agents status` prints a one-shot summary of every running code agent.",
-    "`awman agents status --watch` keeps the dashboard refreshing. Press Ctrl-C to stop.",
+    "`awman agents status --watch` keeps the dashboard refreshing until you stop it.",
     "`awman agents ls` (or `ps`) lists running agents; add `-a` to include stopped ones.",
     "`awman agents ls -q` prints only agent IDs, handy for scripting.",
     "`awman agents detail <id>` (or `inspect`) shows one agent in depth; an ID prefix works too.",
@@ -78,24 +80,6 @@ pub const TIPS: &[&str] = &[
     "`awman clean` removes stopped agents, finished workflow data and dangling images.",
     "`awman clean --dry-run` shows what would be removed without deleting anything.",
     "`awman clean -y` skips the confirmation prompt, which is handy in cron jobs.",
-    "A yellow tab or container bar means the agent has been silent for over 30 seconds.",
-    // ── TUI ──────────────────────────────────────────────────────────────────
-    "Press Ctrl+T in the TUI to open a new tab with its own working directory.",
-    "Use Ctrl+A and Ctrl+D to switch between tabs in the TUI.",
-    "Press Ctrl+M to cycle the container window through maximized, minimized and hidden.",
-    "Press Ctrl+Q to open the work queue panel when `tui.worker.enabled` is on.",
-    "Press Ctrl+\\ to detach from a container view without sending anything to the agent.",
-    "Press Ctrl+S to move focus to the next running container when several are running.",
-    "Press Ctrl+G to toggle the Git sidebar with live staged and unstaged changes.",
-    "Press Ctrl+, anywhere in the TUI to open the config editor.",
-    "Click and drag to select output, then press Ctrl+Y to copy it.",
-    "Press the Up arrow in the command box to focus the execution window.",
-    "In the execution window, press `b` / `e` to jump to the beginning / end of output.",
-    "In the execution window, press `l` to expand or collapse awman's status log.",
-    "Press Tab in the command box to cycle through command and flag suggestions.",
-    "Mistyped a command? awman suggests the closest match, subcommands included.",
-    "Press `q` in an empty command box to quit, or Ctrl+C to open the quit dialog.",
-    "In the New Tab dialog (Ctrl+T), press Ctrl+S to open a squad tab.",
     // ── Configuration ────────────────────────────────────────────────────────
     "Per-repo config lives at `<git-root>/.awman/config.json`.",
     "Global config lives at `~/.awman/config.json`; repo values override it.",
@@ -118,7 +102,6 @@ pub const TIPS: &[&str] = &[
     "`awman squad add --name triage --interval 6h` creates a task your squad evaluates every 6 hours.",
     "`awman squad trigger <task>` evaluates a task now, ignoring its schedule.",
     "`awman squad attach <task>` attaches to the agent running a squad task.",
-    "Press `a` on a squad task card to follow its current run across workflow steps.",
     "Squad run history shows image builds, the task verdict and saved workflow steps.",
     "Directory squad tasks keep editable image recipes in their task-owned workspace.",
     "`awman squad pause <task>` and `awman squad resume <task>` toggle a task's schedule.",

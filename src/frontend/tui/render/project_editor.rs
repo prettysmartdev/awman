@@ -22,6 +22,29 @@ fn scope_label(scope: BindingMountScope) -> &'static str {
         BindingMountScope::Directory => "directory only",
     }
 }
+/// The repository menu's actions with their help text, in menu order (the
+/// order `ProjectEditor::repository_action` indexes).
+fn repository_actions(primary: bool, scope: BindingMountScope) -> [(String, &'static str); 3] {
+    [
+        (
+            if primary {
+                "Primary repository ✓"
+            } else {
+                "Make primary repository"
+            }
+            .into(),
+            "The default working directory for new sessions.",
+        ),
+        (
+            format!("Mount scope: {}", scope_label(scope)),
+            "Choose this directory only or the full Git root.",
+        ),
+        (
+            "Remove from project".into(),
+            "Keeps the repository and its files on disk.",
+        ),
+    ]
+}
 fn setup_label(source: SetupSource) -> &'static str {
     match source {
         SetupSource::PrimaryRepo => "primary repository",
@@ -40,26 +63,9 @@ fn body(editor: &ProjectEditor) -> (Vec<String>, usize) {
             lines.push(String::new());
             lines.push("Choose how this repository is used by the project.".into());
             lines.push(String::new());
-            let actions = [
-                (
-                    if primary {
-                        "Primary repository ✓"
-                    } else {
-                        "Make primary repository"
-                    }
-                    .to_string(),
-                    "The default working directory for new sessions.".to_string(),
-                ),
-                (
-                    format!("Mount scope: {}", scope_label(scope)),
-                    "Choose this directory only or the full Git root.".to_string(),
-                ),
-                (
-                    "Remove from project".to_string(),
-                    "Keeps the repository and its files on disk.".to_string(),
-                ),
-            ];
-            for (i, (label, description)) in actions.into_iter().enumerate() {
+            for (i, (label, description)) in
+                repository_actions(primary, scope).into_iter().enumerate()
+            {
                 if i == editor.repository_action {
                     cursor_line = lines.len();
                 }

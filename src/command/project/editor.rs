@@ -11,7 +11,7 @@
 //!
 //! The frame protocol (`ProjectRequest::EditorOpen|EditorPreview|EditorSave`)
 //! and the HTTP routes (`/v1/projects/{id}/editor[...]`) call [`ProjectEditor`].
-use super::actions::ProjectActions;
+use super::actions::{shell_quote, ProjectActions};
 use super::approval_diff::ApprovalReview;
 use super::ops::{revision_from_wire, ProjectOpError, ProjectOperations, RepoDraft, HIDDEN_PATH};
 use crate::command::commands::mount_scope::MountScope;
@@ -260,7 +260,10 @@ impl<'a, 'o> ProjectEditor<'a, 'o> {
             eval.issues.push(issue(
                 "project_needs_approval",
                 ProjectEditorField::General,
-                "this project changed outside awman; the local owner must open its approval review, check the repository bindings and setup source, and approve it before editing. Your draft has not been saved",
+                format!(
+                    "this project changed outside awman; the local owner must review and approve it with `awman project approve {}` before editing. Your draft has not been saved",
+                    shell_quote(record.metadata.name.as_str())
+                ),
             ));
         }
         match self
@@ -326,7 +329,10 @@ impl<'a, 'o> ProjectEditor<'a, 'o> {
                     eval.issues.push(issue(
                         "project_name_conflict",
                         ProjectEditorField::Name,
-                        format!("a project named {name} already exists; choose a different name in Project details or open the existing project"),
+                        format!(
+                            "a project named {name} already exists; choose a different name, for example with `awman project edit {} --name NEW-NAME`",
+                            shell_quote(base.name.as_str())
+                        ),
                     ));
                 }
                 Some(name)
@@ -354,7 +360,7 @@ impl<'a, 'o> ProjectEditor<'a, 'o> {
                         eval.issues.push(issue(
                             "project_binding_duplicate",
                             ProjectEditorField::Repo(i),
-                            "this repository is listed twice; remove the duplicate entry from Project details before saving",
+                            "this repository is listed twice; remove the duplicate entry before saving",
                         ));
                         continue;
                     }
@@ -426,7 +432,10 @@ impl<'a, 'o> ProjectEditor<'a, 'o> {
             eval.issues.push(issue(
                 "project_no_bindings",
                 ProjectEditorField::General,
-                "keep at least one repository or working directory; use Add repository in Project details before saving",
+                format!(
+                    "keep at least one repository or working directory; add one with `awman project edit {} --add-repo PATH`",
+                    shell_quote(base.name.as_str())
+                ),
             ));
         }
 
@@ -521,7 +530,7 @@ impl<'a, 'o> ProjectEditor<'a, 'o> {
                     eval.issues.push(issue(
                         "project_config_invalid",
                         ProjectEditorField::General,
-                        format!("{e}; correct the reported configuration in its source file or remove the conflicting project override, then check the draft again"),
+                        format!("{e}; correct the reported configuration in its source file or remove the conflicting project override, then retry"),
                     ));
                 }
             }
@@ -596,13 +605,12 @@ fn authority_issue(
     issue(error.code(), field, error.to_string())
 }
 
-/// The editor's own wording for a stale draft. Frontends add how to review
-/// it (the TUI shows its `r` key), so this stays interface-neutral.
-const REVISION_CONFLICT: &str = "the project changed since the editor opened; your draft is kept. Review the latest project and recheck your draft before saving";
+/// The editor's own wording for a stale draft.
+const REVISION_CONFLICT: &str = "the project changed since this edit started; your draft is kept. Review the latest project, then save again";
 
 /// How to fix a project configuration document that does not validate.
 const CONFIG_REMEDIATION: &str =
-    "correct the reported setting or remove its project override, then check the draft again";
+    "correct the reported setting or remove its project override, then retry";
 
 /// A store or operation refusal at save time as a field-level issue.
 fn issue_of_error(e: &ProjectOpError) -> ProjectEditorIssue {

@@ -48,7 +48,7 @@ impl WorktreeLifecycleFrontend for InstanceCommandFrontend {
             DialogResponse::Char('c') => {
                 let msg_response = self.ask_dialog(DialogRequest::TextInput {
                     title: "Commit message".into(),
-                    prompt: "Enter commit message (or press Enter to accept):".into(),
+                    prompt: DIRTY_COMMIT_PROMPT.into(),
                     default_text: Some(suggested_message.to_string()),
                 })?;
                 match msg_response {
@@ -150,7 +150,7 @@ impl WorktreeLifecycleFrontend for InstanceCommandFrontend {
         if matches!(response, DialogResponse::Yes | DialogResponse::Char('y')) {
             let msg_response = self.ask_dialog(DialogRequest::TextInput {
                 title: "Commit message".into(),
-                prompt: "Enter commit message (or press Enter to accept):".into(),
+                prompt: DIRTY_COMMIT_PROMPT.into(),
                 default_text: Some(suggested_message.to_string()),
             })?;
             match msg_response {

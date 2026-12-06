@@ -242,13 +242,28 @@ fn report_lines(
     lines
 }
 
+/// A candidate selection's digit keys and their labels.
+fn candidate_keys(state: &ReviewState) -> impl Iterator<Item = (char, &str)> {
+    state
+        .keys
+        .iter()
+        .filter(|(key, _)| state.candidates && key.is_ascii_digit())
+        .map(|(key, label)| (*key, label.as_str()))
+}
+
 /// The review dialog. Sized to its content, up to the terminal; the body
 /// scrolls under the footer. A gated choice is shown as unavailable until
 /// the end of the body has been on screen.
 pub(crate) fn render_review(state: &ReviewState, area: Rect, frame: &mut Frame) {
     let gated = !state.gated_keys.is_empty();
+    // Long candidate labels scroll with the body, with their short keys
+    // pinned below it so the choices cannot squeeze the explanation away.
+    let candidates: String = candidate_keys(state)
+        .map(|(key, label)| format!("\n\n[{key}] {label}"))
+        .collect();
     let natural = match &state.body {
-        ReviewBody::Exact(text) | ReviewBody::Prose(text) => natural_width(text),
+        ReviewBody::Exact(text) => natural_width(text),
+        ReviewBody::Prose(text) => natural_width(&format!("{text}{candidates}")),
         ReviewBody::Prerequisites(_) => MAX_TEXT_WIDTH,
     }
     .max(natural_width(&state.note).min(80))
@@ -291,9 +306,11 @@ pub(crate) fn render_review(state: &ReviewState, area: Rect, frame: &mut Frame) 
                 .flat_map(|line| hard_wrap(line, text_w))
                 .map(Line::from),
         ),
-        ReviewBody::Prose(text) => {
-            body.extend(prose_rows(text, text_w).into_iter().map(Line::from))
-        }
+        ReviewBody::Prose(text) => body.extend(
+            prose_rows(&format!("{text}{candidates}"), text_w)
+                .into_iter()
+                .map(Line::from),
+        ),
         ReviewBody::Prerequisites(report) => {
             body.extend(report_lines(report, text_w, state.satisfied_expanded))
         }
@@ -311,7 +328,9 @@ pub(crate) fn render_review(state: &ReviewState, area: Rect, frame: &mut Frame) 
             .collect()
     };
     let mut keys: Vec<Line<'static>> = Vec::new();
-    let selection_keys: Vec<_> = state.compact_keys.iter().map(char::to_string).collect();
+    let selection_keys: Vec<_> = candidate_keys(state)
+        .map(|(key, _)| key.to_string())
+        .collect();
     if !selection_keys.is_empty() {
         keys.extend(
             wrap_words(
@@ -325,7 +344,7 @@ pub(crate) fn render_review(state: &ReviewState, area: Rect, frame: &mut Frame) 
         );
     }
     for (ch, label) in &state.keys {
-        if state.compact_keys.contains(ch) {
+        if candidate_keys(state).any(|(key, _)| key == *ch) {
             continue;
         }
         let (text, style) = if state.accepts(*ch) {
@@ -487,7 +506,11 @@ mod selection_tests {
             None,
         );
         for (width, height) in [(100, 32), (80, 24), (48, 16)] {
-            let mut state: ReviewState = ReviewRequest::selection(&prompt).into();
+            let mut state: ReviewState = ReviewRequest {
+                candidates: true,
+                ..ReviewRequest::question(&prompt, ReviewBody::Prose(prompt.body.clone()))
+            }
+            .into();
             let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
             terminal
                 .draw(|frame| render_review(&state, frame.area(), frame))

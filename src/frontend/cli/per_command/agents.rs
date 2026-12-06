@@ -1,7 +1,7 @@
 //! CLI presentation for `awman agents`.
 
 use std::io::{IsTerminal, Write};
-use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+use unicode_width::UnicodeWidthStr;
 
 use tokio_util::sync::CancellationToken;
 
@@ -360,29 +360,8 @@ fn fit_rows(
             .saturating_sub(overflow)
             .max(headers[column].width());
         for row in &mut rows {
-            row[column] = truncate(&row[column], target);
+            row[column] = crate::frontend::render_helpers::truncate_display(&row[column], target);
         }
     }
     rows
-}
-
-fn truncate(value: &str, width: usize) -> String {
-    if value.width() <= width {
-        return value.to_string();
-    }
-    if width == 0 {
-        return String::new();
-    }
-    let mut result = String::new();
-    let mut used = 0;
-    for character in value.chars() {
-        let character_width = character.width().unwrap_or(0);
-        if used + character_width >= width {
-            break;
-        }
-        result.push(character);
-        used += character_width;
-    }
-    result.push('…');
-    result
 }
