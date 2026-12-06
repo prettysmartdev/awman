@@ -420,7 +420,13 @@ Every agent launch is assembled from the same Layer 2 steps in
 - **Run and stop** (`agent_runtime::session::run` for stdio,
   `session::stop_cancelled_agent` for every cancellation): a cancelled agent
   is interrupted, stopped and removed off the executor, and a failed stop is
-  shown to the user. Both native automation routes stop through
+  shown to the user. The workflow engine stops a step, a parallel group's
+  survivors or an `on_failure` agent through
+  `AgentExecutionFactory::stop_agent`, which takes the execution's
+  `CancelHandle` and delegates to `stop_cancelled_agent` (no default; the
+  engine reports a failed stop through its `WorkflowFrontend`); the squad
+  countdown stops an expired leader the same way. Both native automation
+  routes stop through
   `automation::launch::stop_by_deadline`: the same interrupt-then-stop,
   then the agent's exit, both bounded by the one saved cancellation budget.
 
@@ -482,31 +488,50 @@ Callers that launch several agents admit all of them before any side effect
 and then assemble each launch's run options themselves, because what they
 mount genuinely differs:
 
-- **Workflows** (`command::commands::workflow_admission`). A static workflow
-  is admitted once, after one preflight plan names its agents for the trust
+- **Workflows** (`command::commands::workflow_admission`). One
+  `WorkflowAdmission` per invocation holds what every workflow of it is
+  admitted against: the flags, the `--overlay`s (parsed once and reused by
+  the run), the caller's `ProfileScope` (an unowned caller, or the owner with
+  the command's profile) and the `WorkflowAccess` (the command's access and a
+  named `--plan`), which it hands to the step factory so each step launches
+  with exactly the access it was admitted with. A static workflow is
+  admitted once, after one preflight plan names its agents for the trust
   review: runtime (a named project on the daemon that owns its bindings,
-  setup/teardown containers, worktree Git mounts), owner-local settings
+  setup/teardown containers and never with a command-level read-only
+  workspace, worktree Git mounts, and a worker lease's workflow policy:
+  no setup or teardown, only granted overlays), owner-local settings
   profiles, a named project's `repo`/`repos` selectors, context scopes and
-  overlays (with the command's `--overlay`s), mount access, transport,
-  concurrent settings profiles, every step and `on_failure` agent through the
-  policy step and the settings profile's checks that need nothing on disk
-  (`settings_profile::admit`), and a named project's launch plan for every
-  agent. Every agent is named by one precedence
-  (`Workflow::launched_agents`: step, workflow, then the invocation's
-  configured agent; an `on_failure` agent that resolves to none runs the
-  fallback agent), and an `on_failure` agent is admitted with the access the
-  step factory launches it with. A dynamic run admits its leader and every
-  agent offered to it before the leader runs, then admits the generated
-  workflow with the same `check` inside the leader's repair loop, so the
-  leader gets every refusal back to correct; a resumed workflow is admitted
-  the same way. Only a missing project Dockerfile is checked after the loop:
+  overlays (with the command's `--overlay`s), concurrent settings profiles,
+  every step and `on_failure` agent from its one resolved definition
+  (transport, the policy step with its mount access, and the settings
+  profile's checks that need nothing on disk, `settings_profile::admit`),
+  and a named project's launch plan for every agent. Every agent is named by
+  one precedence (`Workflow::launched_agents`: step, workflow, then the
+  invocation's configured agent; an `on_failure` agent that resolves to none
+  runs the fallback agent), returned as one `LaunchedAgent` list (label,
+  agent, and the step or remediation it came from) that admission, the
+  prerequisite plan and the Dockerfile check all read; an `on_failure` agent
+  is admitted with the access the step factory launches it with. A dynamic
+  run admits its leader and every agent offered to it (`check_dynamic`)
+  before the leader runs, then admits the generated workflow with the same
+  `check` inside the leader's repair loop, so the leader gets every refusal
+  back to correct, typed (`WorkflowRepairLoop::record` takes the
+  `CommandError` and renders it only for the repair prompt; an exhausted
+  budget is `WorkflowRepairExhausted`, which keeps the last refusal's class
+  and code); a resumed workflow is admitted the same way. Only a missing
+  project Dockerfile (`AgentDockerfilesMissing`) is checked after the loop:
   the leader may not create one. Because the resume answer decides what is
   admitted, a run plans its worktrees without side effects
   (`ProjectWorktreePlan`, `WorktreeLifecycle::open` only compute paths and
-  names), asks its existing-worktree and resume questions from the saved state
-  at that path, admits, and only then takes the run lease, discards a saved run
-  the user chose not to resume, and prepares worktrees. Static and dynamic
-  runs share that preparation (`prepare_run_worktrees`, then
+  names), asks its mount-scope, existing-worktree and resume questions from
+  the saved state at that path, admits, and only then takes the run lease,
+  discards a saved run the user chose not to resume, prepares
+  prerequisites and prepares worktrees, so a cancelled question leaves
+  nothing behind. The questions read the plan's primary; the leased set owns
+  it. Static and dynamic runs share that preparation
+  (`prepare_run_worktrees`: a named project's whole set through
+  `ProjectWorktreeSet::prepare`, the one path tests exercise too, or a
+  Default run's one worktree, both on the blocking pool; then
   `ProjectRun::open` for the one immutable project plan and its leases). The
   step factory resolves the same policy again for its run options (where it
   can no longer refuse), then uses the shared credentials and build steps;
@@ -524,10 +549,16 @@ mount genuinely differs:
   runs, which the shared runner's exclusive hold on the frontend does not
   allow. It uses the same launching message, terminal hand-off and
   cancellation stop (`session::stop_cancelled_agent`) as every launch.
-- **Squad leaders** run the policy step (squad's implied yolo), then the
-  shared credentials and build steps in the squad evaluator; the squad
-  engine only seeds the task directory and drives the built leader
-  unattended.
+- **Squad leaders** are admitted with their pool by the same
+  `WorkflowAdmission::check_dynamic` (squad's implied yolo), together with
+  the task's context scopes and a project job's agent, before any lease,
+  image, credential or container; then the shared credentials and build
+  steps run in the squad evaluator, and each generated workflow is admitted
+  inside the repair loop. A named-project task's leader may decide its
+  verdict, but a triggered project task is refused
+  (`SquadProjectWorkflowUnsupported`) before its workflow is validated or
+  any step image is built. The squad engine only seeds the task directory
+  and drives the built leader unattended.
 - **Readiness/setup audits.** The init and ready engines (Layer 1) own the
   audit phase but not how its agent launches: Layer 2 hands them an
   `AuditLauncher` (`launch::audit::CommandAuditLauncher`) through their
@@ -602,7 +633,8 @@ with the same agent and profile, with an error naming both steps and the
 
 Runtime wrappers (`DeferredBackend`, `CommandOwnedRuntime`) implement every
 backend operation explicitly. Operations whose absence changes behavior
-(`remove_agent_checked`, `import_image_in`) have no trait default, so the
+(`remove_agent_checked`, `import_image_in`, `probe_agent_cli_version`) have
+no trait default, so the
 compiler requires every runtime, wrapper and test double to implement or
 forward them.
 

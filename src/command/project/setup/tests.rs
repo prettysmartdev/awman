@@ -195,6 +195,15 @@ impl AgentRuntimeEngine for Runtime {
     ) -> Result<(), EngineError> {
         Ok(())
     }
+    fn probe_agent_cli_version(
+        &self,
+        _tag: &str,
+        _pin: &crate::engine::agent::definition::CliMajorRequirement,
+    ) -> crate::engine::container::agent_version::CliVersionStatus {
+        crate::engine::container::agent_version::CliVersionStatus::Unknown {
+            reason: format!("{} cannot probe images", self.runtime_name()),
+        }
+    }
     fn image_exists(&self, tag: &str) -> Result<bool, EngineError> {
         match &self.source_store {
             Some(store) => store.image_exists(tag),

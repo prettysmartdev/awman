@@ -254,6 +254,9 @@ pub(crate) struct PreparedRun {
     pub(crate) work_item_context: Option<WorkItemContext>,
     pub(crate) work_item_overlay: Option<TypedOverlay>,
     pub(crate) cli_typed: Vec<TypedOverlay>,
+    /// The access admission admitted every agent with; the step factory
+    /// launches each with the same.
+    pub(crate) access: crate::command::commands::workflow_admission::WorkflowAccess,
     pub(crate) mount_path: PathBuf,
     pub(crate) worktree_path: Option<PathBuf>,
     pub(crate) worktree_lifecycle: Option<WorktreeLifecycle>,
@@ -375,26 +378,10 @@ impl ExecWorkflowCommand {
         let profile_owner = self.profile_owner;
         let publication_owner = self.publication_owner;
         // Every workflow reaching here was admitted (`WorkflowAdmission::check`:
-        // static, resumed and generated alike) under this access.
-        let workspace_access = self.access();
-        let uses_profiles = settings_profile.is_some()
-            || prepared
-                .workflow
-                .steps
-                .iter()
-                .any(|s| s.settings_profile.is_some());
-        if engines.agent_engine.is_lease_workspace() {
-            crate::command::worker::policy::validate_workflow(&prepared.workflow)
-                .map_err(CommandError::Other)?;
-            // Freshly generated and saved/resumed definitions both enter here,
-            // before any generated step or factory can resolve its overlays.
-            let review = engines.lease_workflow_review.as_ref().ok_or_else(|| {
-                CommandError::Other("lease workflow overlay review is unavailable".into())
-            })?;
-            review
-                .review(&prepared.workflow, prepared.original_session.env())
-                .map_err(CommandError::Other)?;
-        }
+        // static, resumed and generated alike, a lease's workflow policy
+        // included) under this access.
+        let workspace_access = prepared.access.command();
+        let uses_profiles = prepared.workflow.uses_settings_profiles(settings_profile);
         if let Some(dir) = output_dir {
             crate::data::fs::command_outputs::prepare_output_dir(dir, false).map_err(|e| {
                 CommandError::Other(format!(
@@ -410,6 +397,7 @@ impl ExecWorkflowCommand {
             work_item_context,
             work_item_overlay,
             cli_typed,
+            access,
             mount_path,
             worktree_path,
             worktree_lifecycle,
@@ -714,7 +702,7 @@ impl ExecWorkflowCommand {
                 task_workspace: task_workspace.map(Path::to_path_buf),
                 agent_flags: workflow_agent_flags,
                 output_dir: output_dir.map(Path::to_path_buf),
-                workspace_access,
+                access,
                 grant_env: crate::engine::overlay::prerequisite_grants::agent_container_env(
                     &prerequisites.grants,
                 ),
@@ -2312,6 +2300,14 @@ impl crate::engine::workflow::factory::AgentExecutionFactory for CleanupOnlyFact
         _: &str,
     ) -> Result<Option<()>, EngineError> {
         Ok(None)
+    }
+    async fn stop_agent(
+        &self,
+        _: &crate::data::session::AgentHandle,
+        _: Option<crate::engine::agent_runtime::execution::CancelHandle>,
+    ) -> Result<(), EngineError> {
+        // It launches nothing, so it has nothing to stop.
+        Ok(())
     }
 }
 

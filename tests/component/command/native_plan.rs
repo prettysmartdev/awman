@@ -105,6 +105,15 @@ fn capabilities(container: bool) -> Capabilities {
 }
 
 impl AgentRuntimeEngine for Runtime {
+    fn probe_agent_cli_version(
+        &self,
+        _: &str,
+        _: &awman::engine::agent::definition::CliMajorRequirement,
+    ) -> awman::engine::container::agent_version::CliVersionStatus {
+        awman::engine::container::agent_version::CliVersionStatus::Unknown {
+            reason: "test runtime".into(),
+        }
+    }
     fn remove_agent_checked(
         &self,
         handle: &awman::data::session::AgentHandle,

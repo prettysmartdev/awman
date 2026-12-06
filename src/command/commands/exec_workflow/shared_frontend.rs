@@ -54,49 +54,56 @@ impl SharedWorkflowFrontend {
         Box::new(self.0)
     }
 
-    /// Git probes and interactive answers use the same blocking boundary as
-    /// worktree creation, so waiting for a person cannot stall the runtime.
-    /// Review a named project's source statuses, then return the run's
-    /// primary lifecycle: the project's, else `fallback` (a Default run's).
-    pub(crate) async fn review_sources_for_primary(
+    /// Git probes and interactive answers block, so worktree preparation and
+    /// finalization run on the blocking pool with the frontend locked;
+    /// waiting for a person never stalls the runtime.
+    async fn blocking<T: Send + 'static>(
         &self,
-        set: &mut Option<ProjectWorktreeSet>,
-        fallback: WorktreeLifecycle,
-    ) -> Result<WorktreeLifecycle, CommandError> {
-        if let Some(mut project) = set.take() {
-            let frontend = self.clone();
-            *set = Some(
-                tokio::task::spawn_blocking(move || {
-                    frontend.with(|frontend| project.resolve_source_statuses(frontend))?;
-                    Ok::<_, CommandError>(project)
-                })
-                .await
-                .map_err(|error| {
-                    CommandError::Other(format!("repository status review task failed: {error}"))
-                })??,
-            );
-        }
-        Ok(set
-            .as_ref()
-            .and_then(|set| set.primary_lifecycle())
-            .unwrap_or(fallback))
+        task: &'static str,
+        operation: impl FnOnce(&mut dyn ExecWorkflowCommandFrontend) -> Result<T, CommandError>
+            + Send
+            + 'static,
+    ) -> Result<T, CommandError> {
+        let frontend = self.clone();
+        tokio::task::spawn_blocking(move || frontend.with(operation))
+            .await
+            .map_err(|error| CommandError::Other(format!("{task} task failed: {error}")))?
     }
 
+    /// Prepare a Default run's worktree.
     pub(crate) async fn prepare_worktree(
         &self,
         mut lifecycle: WorktreeLifecycle,
         choice: ExistingWorktreeChoice,
     ) -> Result<(WorktreeLifecycle, PathBuf), CommandError> {
-        let frontend = self.clone();
-        tokio::task::spawn_blocking(move || {
-            let path = frontend.with(|frontend| {
-                tokio::runtime::Handle::current()
-                    .block_on(lifecycle.prepare_with_existing(frontend, choice))
-            })?;
+        self.blocking("worktree prepare", move |frontend| {
+            let path = lifecycle.prepare_with_existing(frontend, choice)?;
             Ok((lifecycle, path))
         })
         .await
-        .map_err(|error| CommandError::Other(format!("worktree prepare task failed: {error}")))?
+    }
+
+    /// Prepare a named project's worktrees ([`ProjectWorktreeSet::prepare`]).
+    pub(crate) async fn prepare_project_worktrees(
+        &self,
+        mut set: ProjectWorktreeSet,
+        choice: ExistingWorktreeChoice,
+        resumed: bool,
+    ) -> Result<
+        (
+            ProjectWorktreeSet,
+            Option<(
+                PathBuf,
+                crate::command::project::worktree_guard::PrelaunchWorktreeGuard,
+            )>,
+        ),
+        CommandError,
+    > {
+        self.blocking("worktree prepare", move |frontend| {
+            let prepared = set.prepare(frontend, choice, resumed)?;
+            Ok((set, prepared))
+        })
+        .await
     }
 
     /// Runs `finalize` with the frontend locked. A requested merge-fix agent
@@ -109,16 +116,11 @@ impl SharedWorkflowFrontend {
         had_error: bool,
         policy: FinalizePolicy,
     ) -> Result<FinalizeOutcome, CommandError> {
-        let frontend = self.clone();
         let lifecycle = lifecycle.clone();
-        tokio::task::spawn_blocking(move || {
-            frontend.with(|frontend| {
-                tokio::runtime::Handle::current()
-                    .block_on(lifecycle.finalize(frontend, had_error, policy))
-            })
+        self.blocking("worktree finalize", move |frontend| {
+            lifecycle.finalize(frontend, had_error, policy)
         })
         .await
-        .map_err(|error| CommandError::Other(format!("worktree finalize task failed: {error}")))?
     }
 
     pub(crate) async fn complete_merge_after_fix(
@@ -127,17 +129,12 @@ impl SharedWorkflowFrontend {
         failure: &MergeFailure,
         agent_ran: bool,
     ) -> Result<(), CommandError> {
-        let frontend = self.clone();
         let lifecycle = lifecycle.clone();
         let failure = failure.clone();
-        tokio::task::spawn_blocking(move || {
-            frontend.with(|frontend| {
-                tokio::runtime::Handle::current()
-                    .block_on(lifecycle.complete_merge_after_fix(frontend, &failure, agent_ran))
-            })
+        self.blocking("merge completion", move |frontend| {
+            lifecycle.complete_merge_after_fix(frontend, &failure, agent_ran)
         })
         .await
-        .map_err(|error| CommandError::Other(format!("merge completion task failed: {error}")))?
     }
 
     pub(crate) fn report_workflow_context_path(&self, path: &std::path::Path) {

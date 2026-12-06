@@ -51,6 +51,15 @@ impl Runtime {
     }
 }
 impl AgentRuntimeEngine for Runtime {
+    fn probe_agent_cli_version(
+        &self,
+        _: &str,
+        _: &awman::engine::agent::definition::CliMajorRequirement,
+    ) -> awman::engine::container::agent_version::CliVersionStatus {
+        awman::engine::container::agent_version::CliVersionStatus::Unknown {
+            reason: "test runtime".into(),
+        }
+    }
     fn import_image_in(
         &self,
         request: &awman::engine::agent_runtime::ImageImportRequest,

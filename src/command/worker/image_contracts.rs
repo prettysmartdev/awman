@@ -102,6 +102,15 @@ impl AgentRuntimeEngine for Runtime {
     ) -> Result<(), EngineError> {
         panic!("no agents run")
     }
+    fn probe_agent_cli_version(
+        &self,
+        _tag: &str,
+        _pin: &crate::engine::agent::definition::CliMajorRequirement,
+    ) -> crate::engine::container::agent_version::CliVersionStatus {
+        crate::engine::container::agent_version::CliVersionStatus::Unknown {
+            reason: format!("{} cannot probe images", self.runtime_name()),
+        }
+    }
     fn image_exists(&self, tag: &str) -> Result<bool, EngineError> {
         Ok(self.images.lock().unwrap().contains_key(tag))
     }

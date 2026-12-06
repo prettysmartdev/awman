@@ -34,7 +34,10 @@ pub(crate) fn preflight_project_workflow(
             slugs.as_ref().map(|(s, _)| s.as_slice()),
             slugs.as_ref().map(|(_, p)| p.as_str()),
         )
-        .map_err(|e| CommandError::Other(format!("workflow: {e}")))?;
+        .map_err(|e| CommandError::WorkflowRepoScope {
+            location: e.location,
+            reason: e.reason,
+        })?;
     let policy = LaunchPolicy::for_session(session);
     let config = session.effective_config();
     // Same order as `Workflow::repo_scopes`: steps, setup, teardown.
@@ -54,7 +57,12 @@ pub(crate) fn preflight_project_workflow(
                 workflow.overlays.as_deref(),
                 step_overlays.flatten(),
             )
-            .map_err(|e| CommandError::Other(format!("overlay collection failed: {e}")))?;
+            .map_err(|e| CommandError::WorkflowRepoScope {
+                location: scope
+                    .as_ref()
+                    .map_or_else(|| "overlays".to_string(), |s| s.location.clone()),
+                reason: format!("overlay collection failed: {e}"),
+            })?;
         policy.require_context_scopes(&collected.context_overlays)?;
         if let (Some(scope), Some(pin)) = (scope, session.project()) {
             reject_overlays_into_omitted(pin, &scope, &collected, session.working_dir())?;
@@ -106,12 +114,15 @@ fn reject_shared_repo_context(
             .filter(|b| mounted(b))
             .find(|b| store(b) == omitted_store)
         {
-            return Err(CommandError::Other(format!(
-                "workflow: {}: context(repo): repositories `{}` and `{}` share one repository \
-                 context store (same origin or directory name), and this entry omits `{}`; \
-                 mount both with `repos`, or give the repositories distinct origins",
-                scope.location, holder.slug, omitted.slug, omitted.slug
-            )));
+            return Err(CommandError::WorkflowRepoScope {
+                location: scope.location.clone(),
+                reason: format!(
+                    "context(repo): repositories `{}` and `{}` share one repository context \
+                     store (same origin or directory name), and this entry omits `{}`; mount \
+                     both with `repos`, or give the repositories distinct origins",
+                    holder.slug, omitted.slug, omitted.slug
+                ),
+            });
         }
     }
     Ok(())
@@ -155,27 +166,17 @@ fn reject_overlays_into_omitted(
                     .iter()
                     .any(|root| h.starts_with(root) || root.starts_with(h))
             }) {
-                return Err(CommandError::Other(format!(
-                    "workflow: {}: overlay {} exposes project repository `{}`, which this entry does not mount",
-                    scope.location, overlay.host, binding.slug
-                )));
+                return Err(CommandError::WorkflowRepoScope {
+                    location: scope.location.clone(),
+                    reason: format!(
+                        "overlay {} exposes project repository `{}`, which this entry does not mount",
+                        overlay.host, binding.slug
+                    ),
+                });
             }
         }
     }
     Ok(())
-}
-
-/// The access the invocation's plan is resolved with: a named `--plan` run
-/// narrows every repository and the setup mount to read-only (§22.6).
-pub(crate) fn project_plan_access(
-    access: crate::data::workspace::WorkspaceAccess,
-    plan_mode: bool,
-) -> crate::data::workspace::WorkspaceAccess {
-    if plan_mode {
-        crate::data::workspace::WorkspaceAccess::ReadOnly
-    } else {
-        access
-    }
 }
 
 /// Resolve the invocation's plan from the session pin and the prepared
@@ -236,26 +237,6 @@ pub(crate) fn parse_cli_overlays(
         );
     }
     Ok(cli_typed)
-}
-
-/// Refuse a named-project run for what is knowable without a checkout — the
-/// command's overlays and context scopes, the project layout, runtime
-/// capability and every agent it can launch — before any worktree is
-/// allocated. The run resolves its real plan from the prepared checkouts.
-pub(crate) fn preflight_before_worktrees(
-    engines: &Engines,
-    session: &Session,
-    access: crate::data::workspace::WorkspaceAccess,
-    agents: &[crate::data::session::AgentName],
-    overlays: &[String],
-) -> Result<(), CommandError> {
-    let cli_typed = parse_cli_overlays(session, overlays)?;
-    let collected = session
-        .effective_config()
-        .collected_overlays(cli_typed, None, None)?;
-    LaunchPolicy::for_session(session).require_context_scopes(&collected.context_overlays)?;
-    resolve_workflow_plan(engines, session, access, &[], agents)?;
-    Ok(())
 }
 
 /// The distinct agents a workflow launches, from its admitted agents.

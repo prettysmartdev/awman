@@ -26,23 +26,16 @@ pub(crate) struct WorkflowPreflightPlan {
 }
 
 impl WorkflowPreflightPlan {
+    /// The scope of a workflow file: `launched` is its
+    /// [`Workflow::launched_agents`] list (the one admission reads), and
+    /// `default_agent` the invocation's configured agent.
     pub fn for_workflow(
         workflow: &Workflow,
+        launched: &[crate::data::workflow_definition::LaunchedAgent<'_>],
         session: &Session,
-        flags: &ExecWorkflowCommandFlags,
-    ) -> Result<Self, CommandError> {
-        let config = workflow_effective_config(session, flags)?;
-        let default = config.agent();
-        // Every agent the workflow launches, by the precedence admission and
-        // the engine use (`Workflow::launched_agents`).
-        let paths = crate::data::RepoDockerfilePaths::new(
-            crate::command::commands::workflow_preflight::workflow_setup_root(session),
-        );
-        let mut agents: Vec<String> = workflow
-            .launched_agents(default.as_deref(), &paths)?
-            .into_iter()
-            .map(|(_, agent)| agent.to_owned())
-            .collect();
+        default_agent: Option<&str>,
+    ) -> Self {
+        let mut agents: Vec<String> = launched.iter().map(|a| a.agent.to_owned()).collect();
         if (!workflow.setup.is_empty() || !workflow.teardown.is_empty())
             && session.effective_config().base_image().is_none()
             && session.effective_config().runtime_selection()
@@ -50,16 +43,19 @@ impl WorkflowPreflightPlan {
         {
             agents.push(session.configured_agent().as_str().to_owned());
         }
-        Ok(Self::new(
+        Self::new(
             WorkflowPrerequisites::from_workflow(
                 &crate::command::commands::exec_workflow::project::primary_prerequisite_workflow(
                     workflow, session,
                 ),
             ),
             agents,
-            default.unwrap_or_else(|| session.configured_agent().as_str().to_owned()),
+            default_agent.map_or_else(
+                || session.configured_agent().as_str().to_owned(),
+                str::to_owned,
+            ),
             session,
-        ))
+        )
     }
 
     pub fn dynamic(
@@ -276,11 +272,11 @@ impl super::PreparedPrerequisites {
     pub(crate) fn narrow_to(
         &mut self,
         workflow: &Workflow,
+        launched: &[crate::data::workflow_definition::LaunchedAgent<'_>],
         session: &Session,
-        flags: &ExecWorkflowCommandFlags,
         frontend: &mut dyn super::WorkflowPrerequisiteFrontend,
     ) -> Result<(), CommandError> {
-        let concrete = WorkflowPreflightPlan::for_workflow(workflow, session, flags)?;
+        let concrete = WorkflowPreflightPlan::for_workflow(workflow, launched, session, None);
         let mut images = Vec::new();
         for need in &concrete.needs.needs {
             if let WorkflowPrerequisite::AgentImage { agent, .. } = &need.prerequisite {

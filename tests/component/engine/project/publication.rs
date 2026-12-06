@@ -60,6 +60,13 @@ impl AgentExec for Shell {
 struct NoAgents;
 #[async_trait::async_trait]
 impl AgentExecutionFactory for NoAgents {
+    async fn stop_agent(
+        &self,
+        _: &awman::data::session::AgentHandle,
+        _: Option<awman::engine::agent_runtime::execution::CancelHandle>,
+    ) -> Result<(), EngineError> {
+        Ok(())
+    }
     async fn execution_for_step(
         &self,
         _: &WorkflowStep,

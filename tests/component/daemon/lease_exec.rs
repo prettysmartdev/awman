@@ -1620,8 +1620,15 @@ async fn generated_overlay_review(
     } else {
         assert_eq!(result["result"]["outcome"], "error", "{result}");
         assert!(result.to_string().contains("lease overlay"), "{result}");
-        assert_eq!(runs.len(), 1, "only the leader may launch");
-        assert!(!env_args(&runs[0]).contains(&"LEASE_EXEC_DENIED"));
+        // The refusal goes back to the leader's repair loop: only the leader
+        // and its repairs launch, never a step.
+        assert_eq!(runs.len(), 4, "the leader and three repairs");
+        for run in &runs {
+            assert!(!env_args(run).contains(&"LEASE_EXEC_DENIED"));
+            assert!(mounts(run)
+                .iter()
+                .any(|mount| mount.ends_with(":/awman/context/workflow")));
+        }
     }
     host.finish(|_, _| {}).await;
 }

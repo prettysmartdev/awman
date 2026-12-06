@@ -1234,6 +1234,15 @@ mod linear_execution {
         inputs: Mutex<Vec<(std::path::PathBuf, String)>>,
     }
     impl AgentRuntimeEngine for Runtime {
+        fn probe_agent_cli_version(
+            &self,
+            _: &str,
+            _: &awman::engine::agent::definition::CliMajorRequirement,
+        ) -> awman::engine::container::agent_version::CliVersionStatus {
+            awman::engine::container::agent_version::CliVersionStatus::Unknown {
+                reason: "test runtime".into(),
+            }
+        }
         fn remove_agent_checked(
             &self,
             handle: &awman::data::session::AgentHandle,
@@ -2024,7 +2033,6 @@ mod linear_execution {
                     &mut frontend,
                     ExistingWorktreeChoice::Explicit(ExistingWorktreeDecision::Resume),
                 )
-                .await
                 .unwrap();
             assert_eq!(std::fs::read_to_string(&marker).unwrap(), "retain me");
             let output = execute(&session, &engines, &reference, "static").await;

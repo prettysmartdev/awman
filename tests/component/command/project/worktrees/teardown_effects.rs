@@ -54,6 +54,13 @@ impl AgentExec for Shell {
 struct NoAgents;
 #[async_trait::async_trait]
 impl AgentExecutionFactory for NoAgents {
+    async fn stop_agent(
+        &self,
+        _: &awman::data::session::AgentHandle,
+        _: Option<awman::engine::agent_runtime::execution::CancelHandle>,
+    ) -> Result<(), EngineError> {
+        Ok(())
+    }
     async fn execution_for_step(
         &self,
         _: &WorkflowStep,
@@ -1045,28 +1052,16 @@ async fn recreate_resets_every_repository_and_tracks_the_new_checkouts() {
     let mut again = plan();
     let bus = EventBus::new(64);
     let mut frontend = ApiDispatchFrontend::new("exec workflow", &[], bus.sender());
-    // The production static/dynamic commands prepare a cloned primary
-    // lifecycle, then hand its creation evidence back to the set.
-    let mut primary = again.primary_lifecycle().unwrap();
-    let path = primary
-        .prepare_with_existing(
+    // The one path the static and dynamic commands take.
+    let (_, guard) = again
+        .prepare(
             &mut frontend,
             ExistingWorktreeChoice::Explicit(ExistingWorktreeDecision::Recreate),
+            false,
         )
-        .await
-        .unwrap();
-    let (fresh, guard) = again
-        .after_primary_guarded(
-            awman::command::commands::worktree_lifecycle::PrimaryWorktree {
-                path,
-                reused: true,
-                branch: Some(primary.branch().into()),
-                created: primary.created_worktree().cloned(),
-                resumed: false,
-            },
-            &mut sink,
-        )
-        .unwrap();
+        .unwrap()
+        .expect("a writable run isolates");
+    let fresh = again.checkouts().to_vec();
     for (old, new) in c.iter().zip(&fresh) {
         assert_eq!(old.binding, new.binding);
         assert_eq!(old.run_checkout, new.run_checkout);

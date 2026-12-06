@@ -742,10 +742,12 @@ async fn every_dirty_binding_is_reviewed_before_allocation_with_independent_deci
     )
     .and_then(ProjectWorktreePlan::lease)
     .unwrap();
-    let checkouts = set
-        .prepare(&mut review, ExistingWorktreeChoice::Ask)
-        .await
+    let (_, guard) = set
+        .prepare(&mut review, ExistingWorktreeChoice::Ask, false)
+        .unwrap()
         .unwrap();
+    guard.transfer();
+    let checkouts = set.checkouts().to_vec();
     assert_eq!(review.asked, roots[..3]);
     assert!(review.decisions.is_empty());
     assert_eq!(checkouts.len(), 4);
@@ -801,7 +803,7 @@ async fn aborting_a_secondary_status_review_creates_no_worktrees() {
     .and_then(ProjectWorktreePlan::lease)
     .unwrap();
     assert!(matches!(
-        set.prepare(&mut review, ExistingWorktreeChoice::Ask).await,
+        set.prepare(&mut review, ExistingWorktreeChoice::Ask, false),
         Err(CommandError::Aborted)
     ));
     assert_eq!(review.asked, roots[..2]);

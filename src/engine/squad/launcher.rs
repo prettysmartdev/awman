@@ -173,10 +173,18 @@ async fn provision_agent_recipes(
 /// its own (an OOM kill, an external `docker kill`) looks identical.
 pub async fn drive_unattended_agent(
     execution: AgentExecution,
+    runtime: std::sync::Arc<dyn crate::engine::agent_runtime::AgentRuntimeEngine>,
     task: &str,
     label: &str,
 ) -> Result<UnattendedExit, EngineError> {
-    drive_unattended_agent_with(execution, task, label, CountdownDurations::current()).await
+    drive_unattended_agent_with(
+        execution,
+        runtime,
+        task,
+        label,
+        CountdownDurations::current(),
+    )
+    .await
 }
 
 /// Launch and await the built leader agent, returning its exit, the
@@ -186,6 +194,7 @@ pub async fn drive_unattended_agent(
 /// the leader that mounts it.
 pub async fn run_leader(
     instance: Box<dyn AgentInstance>,
+    runtime: std::sync::Arc<dyn crate::engine::agent_runtime::AgentRuntimeEngine>,
     task_name: &str,
     frontend: Box<dyn AgentFrontend>,
 ) -> Result<LeaderExit, EngineError> {
@@ -200,7 +209,7 @@ pub async fn run_leader(
         exit,
         killed_by_countdown,
         ..
-    } = drive_unattended_agent(execution, task_name, "leader").await?;
+    } = drive_unattended_agent(execution, runtime, task_name, "leader").await?;
     Ok(LeaderExit {
         exit,
         container_name,
@@ -308,11 +317,13 @@ impl CountdownDurations {
 /// lengths.
 async fn drive_unattended_agent_with(
     mut execution: AgentExecution,
+    runtime: std::sync::Arc<dyn crate::engine::agent_runtime::AgentRuntimeEngine>,
     task: &str,
     label: &str,
     durations: CountdownDurations,
 ) -> Result<UnattendedExit, EngineError> {
-    let cancel = execution.cancel_handle();
+    let mut cancel = execution.cancel_handle();
+    let handle = execution.handle().clone();
     let mut stuck_rx = execution.subscribe_stuck();
     let tracker = execution.program_status_tracker();
     let (wait_tx, mut wait_rx) =
@@ -417,23 +428,33 @@ async fn drive_unattended_agent_with(
                          auto-advancing past the idle agent",
                     );
                 }
-                if let Some(cancel) = &cancel {
-                    let _ = cancel.cancel();
+                // The one stop every cancellation uses: interrupt, then
+                // stop and remove the container, while the wait resolves.
+                let (waited, stopped) = tokio::join!(
+                    &mut wait_rx,
+                    crate::engine::agent_runtime::session::stop_cancelled_agent(
+                        runtime.clone(),
+                        handle.clone(),
+                        cancel.take(),
+                        None,
+                    )
+                );
+                if let Err(error) = stopped {
+                    tracing::error!(
+                        task,
+                        agent = label,
+                        %error,
+                        "squad countdown could not stop the agent; it may still be running"
+                    );
                 }
-                // The kill makes the real wait resolve; fall back to
-                // a synthetic killed exit if the backend errors.
+                // Fall back to a synthetic killed exit if the backend errors.
                 let now = chrono::Utc::now();
-                let exit =
-                    (&mut wait_rx)
-                        .await
-                        .ok()
-                        .and_then(Result::ok)
-                        .unwrap_or(AgentExitInfo {
-                            exit_code: KILLED_EXIT_CODE,
-                            signal: None,
-                            started_at: now,
-                            ended_at: now,
-                        });
+                let exit = waited.ok().and_then(Result::ok).unwrap_or(AgentExitInfo {
+                    exit_code: KILLED_EXIT_CODE,
+                    signal: None,
+                    started_at: now,
+                    ended_at: now,
+                });
                 return Ok(if fails {
                     settle_problem(&mut problem, &mut stuck_rx, tracker.as_ref());
                     UnattendedExit::own_exit(exit, problem)

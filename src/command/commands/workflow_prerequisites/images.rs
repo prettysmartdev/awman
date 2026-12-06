@@ -29,6 +29,10 @@ mod contracts {
             ));
         }
         let workflow = Workflow::parse(&source, WorkflowFormat::Toml)?;
+        let launched = workflow.launched_agents(
+            None,
+            &crate::data::RepoDockerfilePaths::new(session.git_root()),
+        )?;
         let flags = crate::command::commands::exec_workflow::ExecWorkflowCommandFlags {
             workflow: None,
             work_item: None,
@@ -57,7 +61,7 @@ mod contracts {
         let plan = if origin == PrerequisiteOrigin::AssumedAll {
             WorkflowPreflightPlan::dynamic(agents.to_vec(), session, &flags)?
         } else {
-            WorkflowPreflightPlan::for_workflow(&workflow, session, &flags)?
+            WorkflowPreflightPlan::for_workflow(&workflow, &launched, session, None)
         };
         // These contracts exercise image lifecycle independently of credentials.
         let mut plan = plan;
@@ -84,7 +88,7 @@ mod contracts {
         plan.prepare_images(&mut prepared.report, engines, session, headless, frontend)
             .await?;
         if origin == PrerequisiteOrigin::AssumedAll {
-            prepared.narrow_to(&workflow, session, &flags, frontend)?;
+            prepared.narrow_to(&workflow, &launched, session, frontend)?;
         }
         frontend.show_workflow_prerequisites(&prepared.report, PrerequisiteReportNext::Decided)?;
         Ok(prepared.report)

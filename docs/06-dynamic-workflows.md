@@ -423,9 +423,9 @@ A dynamic run that finishes cleanly deletes both its saved workflow and its stat
 | `--dynamic` without `--work-item` | `--dynamic requires --work-item` |
 | `--leader` without `--dynamic` | `--leader is only valid with --dynamic` |
 | `--dynamic --plan` | `--dynamic cannot be used with --plan because dynamic mode enforces --yolo` |
-| Malformed `--leader` value | `invalid --leader value "<value>"; expected agent::model (e.g. claude::claude-opus-4-8)` |
+| Malformed `--leader` value | `expected agent::model (e.g. claude::claude-opus-4-8), got "<value>"` |
 
-All flag errors are surfaced before any container work begins.
+Each is reported as an invalid value for the named flag and exits with code 2 (invalid usage), before any container work begins.
 
 ---
 

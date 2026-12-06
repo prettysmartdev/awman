@@ -28,25 +28,29 @@ pub(crate) fn validate_dynamic_flags(
     flags: &ExecWorkflowCommandFlags,
     has_inline_work_item: bool,
 ) -> Result<(), CommandError> {
+    let invalid = |flag: &str, reason: &str| CommandError::InvalidFlagValue {
+        command: vec!["exec".into(), "workflow".into()],
+        flag: flag.into(),
+        reason: reason.into(),
+    };
     if flags.dynamic && flags.workflow.is_some() {
-        return Err(CommandError::Other(
-            "cannot specify a workflow file path with --dynamic; the path is \
-             created automatically"
-                .into(),
+        return Err(invalid(
+            "dynamic",
+            "cannot specify a workflow file path with --dynamic; the path is created \
+             automatically",
         ));
     }
     if flags.leader.is_some() && !flags.dynamic {
-        return Err(CommandError::Other(
-            "--leader is only valid with --dynamic".into(),
-        ));
+        return Err(invalid("leader", "--leader is only valid with --dynamic"));
     }
     // A pushed inline work item (API `work_item`) stands in for `--work-item`.
     if flags.dynamic && flags.work_item.is_none() && !has_inline_work_item {
-        return Err(CommandError::Other("--dynamic requires --work-item".into()));
+        return Err(invalid("dynamic", "--dynamic requires --work-item"));
     }
     if flags.dynamic && flags.plan {
-        return Err(CommandError::Other(
-            "--dynamic cannot be used with --plan because dynamic mode enforces --yolo".into(),
+        return Err(invalid(
+            "plan",
+            "--dynamic cannot be used with --plan because dynamic mode enforces --yolo",
         ));
     }
     // Parse --leader eagerly so a malformed value fails before any container work.
@@ -118,8 +122,13 @@ pub(crate) fn resolve_leader_model(
     //    and file the user wrote.
     if let Some(leader) = &resolved.default_leader {
         let label = leader.source.describe("defaultLeader");
-        let spec = parse_leader_flag(&leader.value)
-            .map_err(|e| CommandError::Other(format!("{label}: {e}")))?;
+        let spec =
+            crate::data::config::leader_spec::LeaderSpec::parse(&leader.value).map_err(|_| {
+                CommandError::Other(format!(
+                    "{label}: invalid value {:?}; expected agent::model",
+                    leader.value
+                ))
+            })?;
         let agent = crate::data::session::AgentName::new(&spec.agent)
             .map_err(|e| CommandError::Other(format!("{label}: {e}")))?;
         return Ok((agent, Some(spec.model)));
@@ -162,26 +171,24 @@ pub(crate) fn workflow_setup_root(session: &Session) -> std::path::PathBuf {
 /// leader's repair loop, so the leader can correct what it got wrong:
 /// everything [`WorkflowAdmission::check`] refuses (repository selectors and
 /// context scopes, unknown agents, runtime, access, transport, settings
-/// profiles, agent modes, a named project's plan). Missing project
-/// Dockerfiles are setup failures, checked outside the repair loop
-/// ([`validate_workflow_agent_dockerfiles`]): a leader cannot fix them.
+/// profiles, agent modes, a lease's workflow policy, a named project's
+/// plan). Missing project Dockerfiles are setup failures, checked outside
+/// the repair loop ([`validate_workflow_agent_dockerfiles`]): a leader cannot
+/// fix them.
 ///
 /// [`WorkflowAdmission::check`]: crate::command::commands::workflow_admission::WorkflowAdmission::check
 pub(crate) fn validate_generated_workflow(
     generated_path: &std::path::Path,
     admission: &crate::command::commands::workflow_admission::WorkflowAdmission<'_>,
     sink: &mut dyn UserMessageSink,
-) -> Result<Workflow, String> {
+) -> Result<Workflow, CommandError> {
     if !generated_path.exists() {
-        return Err(format!(
-            "leader agent did not produce workflow.toml at {}",
-            generated_path.display()
-        ));
+        return Err(CommandError::WorkflowFileNotFound {
+            path: generated_path.to_path_buf(),
+        });
     }
-    let workflow = Workflow::load(generated_path).map_err(|e| e.to_string())?;
-    admission
-        .check(&workflow, sink)
-        .map_err(|e| e.to_string())?;
+    let workflow = Workflow::load(generated_path)?;
+    admission.check(&workflow, sink)?;
     Ok(workflow)
 }
 
@@ -373,22 +380,19 @@ pub(crate) fn agents_section_for_leader(
     Ok((format_agents_with_models(&effective), agents, warnings))
 }
 
-/// Every agent `workflow` launches ([`Workflow::launched_agents`]) has a
-/// project Dockerfile. Returns the distinct agents. Call outside the leader
-/// repair loop: the leader is not allowed to create project Dockerfiles
-/// (WI 0148), so a missing one is a setup error with the init remedy.
+/// Every agent a workflow launches (its [`Workflow::launched_agents`] list)
+/// has a project Dockerfile. Returns the distinct agents. Call outside the
+/// leader repair loop: the leader is not allowed to create project
+/// Dockerfiles (WI 0148), so a missing one is a setup error with the init
+/// remedy.
 pub(crate) fn validate_workflow_agent_dockerfiles(
-    workflow: &Workflow,
-    default_agent: Option<&str>,
+    launched: &[crate::data::workflow_definition::LaunchedAgent<'_>],
     paths: &crate::data::RepoDockerfilePaths,
-) -> Result<Vec<String>, String> {
+) -> Result<Vec<String>, CommandError> {
     let mut resolved: Vec<String> = Vec::new();
-    for (_, agent) in workflow
-        .launched_agents(default_agent, paths)
-        .map_err(|e| e.to_string())?
-    {
-        if !resolved.iter().any(|r| r == agent) {
-            resolved.push(agent.to_string());
+    for launched in launched {
+        if !resolved.iter().any(|r| r == launched.agent) {
+            resolved.push(launched.agent.to_string());
         }
     }
     validate_agent_dockerfiles(&resolved, paths, "workflow.toml")?;
@@ -412,7 +416,6 @@ pub(crate) fn validate_dynamic_agent_dockerfiles(
     }
     let paths = crate::data::RepoDockerfilePaths::new(workflow_setup_root(session));
     validate_agent_dockerfiles(&agents, &paths, "dynamic workflow").map_err(|error| {
-        let error = CommandError::Other(error);
         if !paths.agent_dockerfile(leader.as_str()).is_file() {
             attribute_leader_error(dynamic, error)
         } else {
@@ -432,10 +435,10 @@ fn missing_agent_init_actions(missing: &[String]) -> String {
 fn validate_agent_dockerfiles(
     agents: &[String],
     paths: &crate::data::RepoDockerfilePaths,
-    context: &str,
-) -> Result<(), String> {
+    context: &'static str,
+) -> Result<(), CommandError> {
     for agent in agents {
-        crate::data::session::AgentName::new(agent).map_err(|e| e.to_string())?;
+        crate::data::session::AgentName::new(agent)?;
     }
     let mut missing: Vec<String> = agents
         .iter()
@@ -447,15 +450,10 @@ fn validate_agent_dockerfiles(
     if missing.is_empty() {
         return Ok(());
     }
-    let mut message = format!("{context} references agents with no Dockerfile in the project:\n");
-    for agent in &missing {
-        message.push_str(&format!(
-            "  - \"{agent}\" (expected .awman/Dockerfile.{agent})\n"
-        ));
-    }
-    message.push_str("Run init for each missing agent before retrying:\n");
-    message.push_str(&missing_agent_init_actions(&missing));
-    Err(message)
+    Err(CommandError::AgentDockerfilesMissing {
+        context,
+        agents: missing,
+    })
 }
 
 /// Where an image build's raw output stream goes when it is not wanted in the

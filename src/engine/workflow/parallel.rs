@@ -1049,14 +1049,12 @@ impl WorkflowEngine {
         // The next stage must not launch until the last container is stopped.
         // A cancel handle may only signal its wait task, so also use the
         // factory's stop operation before recording success.
-        let first = self.active_steps.first().map(|slot| {
-            if let Some(handle) = &slot.cancel_handle {
-                let _ = handle.cancel();
-            }
-            slot.handle.clone()
-        });
-        if let Some(handle) = first {
-            self.agent_factory.stop_agent(&handle).await?;
+        let first = self
+            .active_steps
+            .first_mut()
+            .map(|slot| (slot.handle.clone(), slot.cancel_handle.take()));
+        if let Some((handle, interrupt)) = first {
+            self.agent_factory.stop_agent(&handle, interrupt).await?;
         }
         let active = self.kill_active_parallel_steps();
         for name in active {
@@ -1290,14 +1288,15 @@ impl WorkflowEngine {
         let live: Vec<ActiveParallelStep> = self.active_steps.drain(..).collect();
         let mut stop_error = None;
         for slot in live {
-            if let Some(handle) = &slot.cancel_handle {
-                let _ = handle.cancel();
-            }
             if slot.yolo_deadline.is_some() {
                 self.frontend
                     .parallel_step_yolo_countdown_finished(&slot.step_name);
             }
-            if let Err(error) = self.agent_factory.stop_agent(&slot.handle).await {
+            if let Err(error) = self
+                .agent_factory
+                .stop_agent(&slot.handle, slot.cancel_handle)
+                .await
+            {
                 tracing::error!(step = %self.redaction.redact(&slot.step_name), error = %self.redaction.redact(&error.to_string()),
                     "final workflow agent could not be stopped");
                 stop_error.get_or_insert(error);

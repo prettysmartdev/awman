@@ -113,7 +113,14 @@ impl AgentExecutionFactory for Runtime {
     fn inject_prompt(&self, _: &AgentExecution, _: &str) -> Result<Option<()>, EngineError> {
         Ok(None)
     }
-    async fn stop_agent(&self, handle: &AgentHandle) -> Result<(), EngineError> {
+    async fn stop_agent(
+        &self,
+        handle: &AgentHandle,
+        interrupt: Option<crate::engine::agent_runtime::execution::CancelHandle>,
+    ) -> Result<(), EngineError> {
+        if let Some(interrupt) = interrupt {
+            interrupt.cancel()?;
+        }
         self.trace.lock().unwrap().stopped.push(handle.id.clone());
         Ok(())
     }

@@ -6,11 +6,11 @@
 //! Static workflows are admitted once before preparation. A dynamic run
 //! admits its leader and every agent the leader may choose before the leader
 //! runs, then admits the generated workflow inside the leader's repair loop,
-//! so the leader can correct anything it got wrong.
+//! so the leader can correct anything it got wrong. Squad evaluation admits
+//! its leader and pool the same way.
 
 use crate::command::commands::exec_workflow::project::{
-    parse_cli_overlays, preflight_before_worktrees, preflight_project_workflow,
-    project_plan_access, workflow_launch_agents,
+    parse_cli_overlays, preflight_project_workflow, resolve_workflow_plan, workflow_launch_agents,
 };
 use crate::command::commands::exec_workflow::{
     workflow_effective_config, ExecWorkflowCommandFlags,
@@ -22,11 +22,12 @@ use crate::command::commands::launch_policy::{
 use crate::command::dispatch::Engines;
 use crate::command::error::CommandError;
 use crate::data::config::agents::{AcpFallback, LaunchMode};
+use crate::data::config::overlays::TypedOverlay;
 use crate::data::config::EffectiveConfig;
 use crate::data::message::{MessageLevel, UserMessage, UserMessageSink};
 use crate::data::session::{AgentName, Session};
 use crate::data::settings_profile::SettingsProfileName;
-use crate::data::workflow_definition::{Workflow, WorkflowStep};
+use crate::data::workflow_definition::{AgentSource, LaunchedAgent, Workflow, WorkflowStep};
 use crate::data::workspace::WorkspaceAccess;
 use crate::engine::error::EngineError;
 
@@ -34,6 +35,99 @@ const WORKFLOW_ACP_UNSUPPORTED: &str =
     "ACP launch mode is not yet supported for workflow steps; run the agent over ACP \
      with `awman chat` or `awman exec prompt`, or run workflows over stdio with \
      `awman config set agents.launchMode stdio`";
+
+/// Whether the caller may use owner-local settings profiles, and the
+/// command's own profile when it may.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ProfileScope<'a> {
+    /// A caller that does not own the profiles (an API or remote client):
+    /// any profile, the command's or a step's, is refused.
+    Unowned,
+    /// The local owner, with the command's `--settings-profile`, if any.
+    Owner(Option<&'a SettingsProfileName>),
+}
+
+impl<'a> ProfileScope<'a> {
+    /// The scope of a caller: an unowned caller that asked for a profile is
+    /// refused here, before anything else.
+    pub(crate) fn for_caller(
+        owner: bool,
+        requested: Option<&'a SettingsProfileName>,
+    ) -> Result<Self, CommandError> {
+        match (owner, requested) {
+            (true, requested) => Ok(Self::Owner(requested)),
+            (false, None) => Ok(Self::Unowned),
+            (false, Some(_)) => Err(CommandError::ProfileOwnerRequired),
+        }
+    }
+
+    /// The command's settings profile.
+    pub(crate) fn command_profile(self) -> Option<&'a SettingsProfileName> {
+        match self {
+            Self::Unowned => None,
+            Self::Owner(profile) => profile,
+        }
+    }
+}
+
+/// The access every agent of a run gets, decided once by admission and
+/// handed to the step factory, so a step launches with exactly the access it
+/// was admitted with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct WorkflowAccess {
+    /// The command's effective access, already narrowed by a read-only
+    /// lease engine.
+    command: WorkspaceAccess,
+    /// A named project's `--plan` makes every project mount read-only
+    /// (§22.6).
+    named_plan: bool,
+}
+
+impl WorkflowAccess {
+    pub(crate) fn new(
+        session: &Session,
+        flags: &ExecWorkflowCommandFlags,
+        command: WorkspaceAccess,
+    ) -> Self {
+        Self {
+            command,
+            named_plan: session.project_membership().is_some() && flags.plan,
+        }
+    }
+
+    /// The command's access, before a step's own field narrows it.
+    pub(crate) fn command(self) -> WorkspaceAccess {
+        self.command
+    }
+
+    /// What a named project's plan is resolved with.
+    pub(crate) fn plan(self) -> WorkspaceAccess {
+        self.under_plan(self.command)
+    }
+
+    /// A step's agent: its own field and the command's access combine
+    /// (read-only wins), then a named `--plan`.
+    pub(crate) fn step(self, step: &WorkflowStep) -> WorkspaceAccess {
+        self.under_plan(step.workspace_access(self.command))
+    }
+
+    /// A named `--plan` run narrows every repository and the setup mount to
+    /// read-only (§22.6).
+    fn under_plan(self, access: WorkspaceAccess) -> WorkspaceAccess {
+        if self.named_plan {
+            WorkspaceAccess::ReadOnly
+        } else {
+            access
+        }
+    }
+
+    /// An agent with no access field of its own: an `on_failure`
+    /// remediation (launched as a synthetic step), the dynamic leader, and
+    /// the agents offered to it.
+    pub(crate) fn agent(self) -> WorkspaceAccess {
+        self.plan()
+    }
+}
 
 /// One agent a workflow may launch.
 pub(crate) struct WorkflowAgent {
@@ -47,19 +141,20 @@ pub(crate) struct WorkflowAgent {
 }
 
 impl WorkflowAgent {
-    /// An agent named outside a workflow file: a dynamic run's leader (no
+    /// An agent named outside a workflow file: a dynamic or squad leader (no
     /// settings profile), or an agent offered to it (the command's).
     pub(crate) fn named(
         label: impl Into<String>,
         agent: AgentName,
         access: WorkspaceAccess,
+        model_requested: bool,
         settings_profile: Option<SettingsProfileName>,
     ) -> Self {
         Self {
             label: label.into(),
             agent,
             access,
-            model_requested: true,
+            model_requested,
             settings_profile,
         }
     }
@@ -70,11 +165,13 @@ pub(crate) struct WorkflowAdmission<'a> {
     session: &'a Session,
     flags: &'a ExecWorkflowCommandFlags,
     engines: &'a Engines,
-    settings_profile: Option<&'a SettingsProfileName>,
-    /// Whether the caller may use owner-local settings profiles.
-    profile_owner: bool,
-    access: WorkspaceAccess,
+    profiles: ProfileScope<'a>,
+    access: WorkflowAccess,
     config: EffectiveConfig,
+    /// The invocation's configured agent (`--agent`, then repo, then global).
+    default_agent: Option<String>,
+    /// The command's `--overlay`s, parsed once for admission and the run.
+    overlays: Vec<TypedOverlay>,
 }
 
 impl<'a> WorkflowAdmission<'a> {
@@ -84,18 +181,19 @@ impl<'a> WorkflowAdmission<'a> {
         session: &'a Session,
         flags: &'a ExecWorkflowCommandFlags,
         engines: &'a Engines,
-        settings_profile: Option<&'a SettingsProfileName>,
-        profile_owner: bool,
+        profiles: ProfileScope<'a>,
         access: WorkspaceAccess,
     ) -> Result<Self, CommandError> {
+        let config = workflow_effective_config(session, flags)?;
         Ok(Self {
             session,
             flags,
             engines,
-            settings_profile,
-            profile_owner,
-            access,
-            config: workflow_effective_config(session, flags)?,
+            profiles,
+            access: WorkflowAccess::new(session, flags, access),
+            default_agent: config.agent(),
+            overlays: parse_cli_overlays(session, &flags.overlay)?,
+            config,
         })
     }
 
@@ -104,9 +202,14 @@ impl<'a> WorkflowAdmission<'a> {
         self.flags
     }
 
-    /// The command's access, before a step's own field narrows it.
-    pub(crate) fn access(&self) -> WorkspaceAccess {
+    /// The access every agent of the run is admitted and launched with.
+    pub(crate) fn access(&self) -> WorkflowAccess {
         self.access
+    }
+
+    /// The command's `--overlay`s, parsed.
+    pub(crate) fn overlays(&self) -> &[TypedOverlay] {
+        &self.overlays
     }
 
     /// How many steps may run at once.
@@ -117,94 +220,87 @@ impl<'a> WorkflowAdmission<'a> {
     /// The invocation's configured agent (`--agent`, then repo, then global):
     /// what a step or remediation that names no agent, in a workflow that
     /// names none, runs.
-    pub(crate) fn default_agent(&self) -> Option<String> {
-        self.config.agent()
+    pub(crate) fn default_agent(&self) -> Option<&str> {
+        self.default_agent.as_deref()
     }
 
-    /// A named project's `--plan` makes every project mount read-only.
-    fn named_plan(&self) -> bool {
-        self.session.project_membership().is_some() && self.flags.plan
-    }
-
-    /// Every step and `on_failure` agent of `workflow`
-    /// ([`Workflow::launched_agents`]), each with the access and settings
-    /// profile it will run with.
-    pub(crate) fn agents_of(
-        &self,
-        workflow: &Workflow,
-    ) -> Result<Vec<WorkflowAgent>, CommandError> {
-        let default = self.default_agent();
-        let default_model = self.config.model().is_some() || workflow.model.is_some();
+    /// Every agent `workflow` launches ([`Workflow::launched_agents`]): the
+    /// one list admission, the prerequisite plan and the Dockerfile check
+    /// read.
+    pub(crate) fn launched<'w>(
+        &'w self,
+        workflow: &'w Workflow,
+    ) -> Result<Vec<LaunchedAgent<'w>>, CommandError> {
         let paths = crate::data::RepoDockerfilePaths::new(
             crate::command::commands::workflow_preflight::workflow_setup_root(self.session),
         );
-        let launched = workflow.launched_agents(default.as_deref(), &paths)?;
-        // In `launched_agents` order: the steps, then the remediations. A
-        // remediation runs as a synthetic step with no access or profile
-        // field of its own, as the step factory launches it.
-        let steps = workflow.steps.iter().map(|s| (Some(s), s.model.is_some()));
-        let remediations = workflow
-            .remediations()
-            .map(|(_, r)| (None, r.model.is_some()));
+        Ok(workflow.launched_agents(self.default_agent(), &paths)?)
+    }
+
+    /// Each launched agent with the access and settings profile it will run
+    /// with. A remediation runs as a synthetic step with no access or profile
+    /// field of its own, as the step factory launches it.
+    fn agents_of(
+        &self,
+        workflow: &Workflow,
+        launched: &[LaunchedAgent<'_>],
+    ) -> Result<Vec<WorkflowAgent>, CommandError> {
+        let default_model = self.config.model().is_some() || workflow.model.is_some();
+        let command_profile = self.profiles.command_profile();
         launched
-            .into_iter()
-            .zip(steps.chain(remediations))
-            .map(|((label, name), (step, model))| {
+            .iter()
+            .map(|launched| {
+                let (access, profile) = match launched.source {
+                    AgentSource::Step(step) => (
+                        self.access.step(step),
+                        step.settings_profile.as_ref().or(command_profile),
+                    ),
+                    AgentSource::Remediation(_) => (self.access.agent(), command_profile),
+                };
                 Ok(WorkflowAgent {
-                    label,
-                    agent: AgentName::new(name)?,
-                    access: match step {
-                        Some(step) => step_access(step, self.access, self.named_plan()),
-                        None => project_plan_access(self.access, self.named_plan()),
-                    },
-                    model_requested: model || default_model,
-                    settings_profile: step
-                        .and_then(|s| s.settings_profile.as_ref())
-                        .or(self.settings_profile)
-                        .cloned(),
+                    label: launched.label.clone(),
+                    agent: AgentName::new(launched.agent)?,
+                    access,
+                    model_requested: launched.model().is_some() || default_model,
+                    settings_profile: profile.cloned(),
                 })
             })
             .collect()
     }
 
-    /// Admit a workflow file: runtime, settings profiles, a named project's
-    /// selectors, scopes and plan, mount access, transport and every agent
-    /// it launches. Returns the admitted agents.
+    /// Admit a workflow file: runtime (phases and a lease's workflow policy
+    /// included), settings profiles, a named project's selectors, scopes and
+    /// plan, and every agent it launches (transport, modes, access, profile).
+    /// Returns the admitted agents.
     pub(crate) fn check(
         &self,
         workflow: &Workflow,
         sink: &mut dyn UserMessageSink,
     ) -> Result<Vec<WorkflowAgent>, CommandError> {
         self.check_runtime(Some(workflow))?;
-        self.check_profile_owner(Some(workflow))?;
+        if workflow.uses_settings_profiles(self.profiles.command_profile())
+            && self.profiles == ProfileScope::Unowned
+        {
+            return Err(CommandError::ProfileOwnerRequired);
+        }
         // Named projects (WI 0045): `repo` selectors and the context scopes
         // of every overlay list, with the command's `--overlay`s, so none can
         // reach a repository an entry omits.
-        preflight_project_workflow(
-            workflow,
-            self.session,
-            &parse_cli_overlays(self.session, &self.flags.overlay)?,
-        )?;
-        crate::command::commands::workspace_access::preflight_workflow_access(
-            workflow,
-            self.access,
-            self.flags.allow_docker,
-            self.engines.runtime.as_ref(),
-        )?;
-        let agents = self.agents_of(workflow)?;
-        self.check_transport(&agents, sink)?;
+        preflight_project_workflow(workflow, self.session, &self.overlays)?;
+        let agents = self.agents_of(workflow, &self.launched(workflow)?)?;
         workflow.validate_concurrent_profiles(
-            self.default_agent().as_deref(),
-            self.settings_profile,
+            self.default_agent(),
+            self.profiles.command_profile(),
             self.config.max_concurrent_steps(),
         )?;
-        self.check_agents(&agents)?;
+        self.check_agents(&agents, sink)?;
         self.check_project(&agents)?;
         Ok(agents)
     }
 
-    /// Admit a dynamic run before its leader runs: the leader and every agent
-    /// it may choose. The generated workflow is admitted later by [`check`].
+    /// Admit a dynamic or squad run before its leader runs: the leader and
+    /// every agent it may choose, and the command's context scopes. The
+    /// generated workflow is admitted later by [`check`].
     ///
     /// [`check`]: Self::check
     pub(crate) fn check_dynamic(
@@ -213,15 +309,39 @@ impl<'a> WorkflowAdmission<'a> {
         sink: &mut dyn UserMessageSink,
     ) -> Result<(), CommandError> {
         self.check_runtime(None)?;
-        self.check_profile_owner(None)?;
-        self.check_transport(agents, sink)?;
-        self.check_agents(agents)?;
+        let collected = self.session.effective_config().collected_overlays(
+            self.overlays.clone(),
+            None,
+            None,
+        )?;
+        LaunchPolicy::for_session(self.session)
+            .require_context_scopes(&collected.context_overlays)?;
+        self.check_agents(agents, sink)?;
         self.check_project(agents)
     }
 
+    /// The policy of one admitted agent, resolved for `session` (a leader's
+    /// worktree session): what its launch applies. It cannot refuse what
+    /// admission accepted.
+    pub(crate) fn policy(
+        &self,
+        session: &Session,
+        agent: &WorkflowAgent,
+    ) -> Result<AgentPolicyOutcome, CommandError> {
+        workflow_agent_policy(
+            session,
+            self.flags,
+            self.engines,
+            &agent.agent,
+            agent.access,
+            agent.model_requested,
+        )
+    }
+
     /// The runtime can host the run: a named project's workspace (on the
-    /// daemon that owns its bindings), setup and teardown containers, and a
-    /// linked worktree's Git directory.
+    /// daemon that owns its bindings), setup and teardown containers (never
+    /// with a command-level read-only workspace), a linked worktree's Git
+    /// directory, and a worker lease's workflow policy.
     fn check_runtime(&self, workflow: Option<&Workflow>) -> Result<(), CommandError> {
         if self.session.project_membership().is_some() && self.session.session_type().is_remote() {
             return Err(CommandError::ProjectRemoteMissing {
@@ -235,25 +355,31 @@ impl<'a> WorkflowAdmission<'a> {
             self.flags.worktree,
             runtime,
         )?;
-        let caps = runtime.capabilities();
-        let name = runtime.display_name();
-        if workflow.is_some_and(|w| !w.setup.is_empty() || !w.teardown.is_empty())
-            && caps.kit_declarative
+        let Some(workflow) = workflow else {
+            return Ok(());
+        };
+        if (!workflow.setup.is_empty() || !workflow.teardown.is_empty())
+            && runtime.capabilities().kit_declarative
         {
             return Err(CommandError::WorkflowPhasesUnsupported {
-                runtime: name.into(),
+                runtime: runtime.display_name().into(),
             });
         }
-        Ok(())
-    }
-
-    /// Owner-local settings profiles (the command's, or a step's) need a
-    /// caller that owns them.
-    fn check_profile_owner(&self, workflow: Option<&Workflow>) -> Result<(), CommandError> {
-        let uses_profiles = self.settings_profile.is_some()
-            || workflow.is_some_and(|w| w.steps.iter().any(|s| s.settings_profile.is_some()));
-        if uses_profiles && !self.profile_owner {
-            return Err(CommandError::ProfileOwnerRequired);
+        crate::command::commands::workspace_access::check_workflow_access(
+            workflow,
+            self.access.command(),
+        )?;
+        // A worker lease's workflow (static, generated or resumed) passes its
+        // lease's overlay review; lease workflows have no setup or teardown.
+        if self.engines.agent_engine.is_lease_workspace() {
+            let review = self.engines.lease_workflow_review.as_ref().ok_or_else(|| {
+                CommandError::LeaseWorkflowRefused {
+                    reason: "lease workflow overlay review is unavailable".into(),
+                }
+            })?;
+            review
+                .review(workflow, self.session.env())
+                .map_err(|reason| CommandError::LeaseWorkflowRefused { reason })?;
         }
         Ok(())
     }
@@ -265,78 +391,50 @@ impl<'a> WorkflowAdmission<'a> {
         if self.session.project_membership().is_none() {
             return Ok(());
         }
-        preflight_before_worktrees(
+        resolve_workflow_plan(
             self.engines,
             self.session,
-            project_plan_access(self.access, self.flags.plan),
+            self.access.plan(),
+            &[],
             &workflow_launch_agents(agents),
-            &self.flags.overlay,
-        )
+        )?;
+        Ok(())
     }
 
-    /// Workflow agents run over stdio: the workflow engine owns each step's
-    /// execution, which ACP's driver would need to own. With
+    /// Each agent, from its one resolved definition (trust and paradigm):
+    /// transport, the native plan route, strict modes, modes it cannot
+    /// deliver, mount access and the settings profile's side-effect-free
+    /// refusals. Workflow agents run over stdio: the workflow engine owns
+    /// each step's execution, which ACP's driver would need to own. With
     /// `agents.launchMode: acp`, an agent that supports ACP refuses the run;
     /// one that does not follows `agents.acpFallback` as `chat` does.
-    fn check_transport(
+    fn check_agents(
         &self,
         agents: &[WorkflowAgent],
         sink: &mut dyn UserMessageSink,
     ) -> Result<(), CommandError> {
-        let config = &self.config;
-        if config.launch_mode() != LaunchMode::Acp {
-            return Ok(());
-        }
+        let engine = &self.engines.agent_engine;
+        let acp = self.config.launch_mode() == LaunchMode::Acp;
         for a in agents {
-            let definition =
-                crate::engine::agent::AgentRegistry::resolve_for_session(self.session, &a.agent)?;
-            if definition.supports_acp {
-                return Err(EngineError::NotImplemented(WORKFLOW_ACP_UNSUPPORTED).into());
-            }
-            if config.acp_fallback() == AcpFallback::Error {
-                return Err(CommandError::Other(format!(
-                    "{}: agent '{}' does not support ACP; run workflows over stdio with \
-                     `awman config set agents.launchMode stdio`, or let agents without ACP \
-                     fall back to stdio with `awman config set agents.acpFallback stdio`",
-                    a.label,
-                    a.agent.as_str()
-                )));
-            }
-            sink.write_message(UserMessage {
-                level: MessageLevel::Warning,
-                text: format!(
-                    "{}: agent '{}' does not support ACP; falling back to stdio — see \
-                     agents.acpFallback",
-                    a.label,
-                    a.agent.as_str()
-                ),
-            });
-        }
-        Ok(())
-    }
-
-    /// Native plan route, strict modes, modes an agent cannot deliver, mount
-    /// access and the settings profile's side-effect-free refusals, for each
-    /// agent.
-    fn check_agents(&self, agents: &[WorkflowAgent]) -> Result<(), CommandError> {
-        let runtime = self.engines.runtime.as_ref();
-        for a in agents {
-            workflow_agent_policy(
-                self.session,
-                self.flags,
-                self.engines,
-                &a.agent,
-                a.access,
-                a.model_requested,
-            )
-            .and_then(|_| {
+            let admit = || -> Result<(), CommandError> {
+                let resolved = engine.resolve_definition(self.session, &a.agent)?;
+                if acp && resolved.supports_acp {
+                    return Err(EngineError::NotImplemented(WORKFLOW_ACP_UNSUPPORTED).into());
+                }
+                if acp && self.config.acp_fallback() == AcpFallback::Error {
+                    return Err(CommandError::WorkflowAcpFallbackRefused {
+                        label: a.label.clone(),
+                        agent: a.agent.as_str().into(),
+                    });
+                }
+                LaunchPolicy::resolve_agent_policy_for(
+                    policy_request(self.flags, &a.agent, a.access, a.model_requested),
+                    &resolved,
+                    engine,
+                )?;
                 let Some(name) = &a.settings_profile else {
                     return Ok(());
                 };
-                let definition = self
-                    .engines
-                    .agent_engine
-                    .resolve_definition(self.session, &a.agent)?;
                 settings_profile::admit(
                     self.session,
                     &a.agent,
@@ -345,19 +443,56 @@ impl<'a> WorkflowAdmission<'a> {
                         agent_session: None,
                     },
                     &Default::default(),
-                    &definition,
-                    runtime,
+                    &resolved,
+                    self.engines.runtime.as_ref(),
                 )
-            })
-            .map_err(|e| name_refusal(e, &a.label))?;
+            };
+            admit().map_err(|e| name_refusal(e, &a.label))?;
+            if acp {
+                sink.write_message(UserMessage {
+                    level: MessageLevel::Warning,
+                    text: format!(
+                        "{}: agent '{}' does not support ACP; falling back to stdio — see \
+                         agents.acpFallback",
+                        a.label,
+                        a.agent.as_str()
+                    ),
+                });
+            }
         }
         Ok(())
     }
 }
 
+/// The policy request of one workflow agent, fed the command's flags.
+fn policy_request<'r>(
+    flags: &ExecWorkflowCommandFlags,
+    agent: &'r AgentName,
+    access: WorkspaceAccess,
+    model_requested: bool,
+) -> AgentPolicyRequest<'r> {
+    AgentPolicyRequest {
+        agent,
+        plan: flags.plan,
+        yolo: ModeRequest {
+            value: flags.yolo,
+            explicit: flags.yolo_authorized,
+        },
+        auto: ModeRequest {
+            value: flags.auto,
+            explicit: flags.auto_explicit,
+        },
+        requested_access: access,
+        launch: LaunchModeDecision::Stdio,
+        allow_docker: flags.allow_docker,
+        non_interactive: flags.non_interactive,
+        model_requested,
+    }
+}
+
 /// The policy of one agent a workflow launches, fed the command's flags.
-/// Admission runs it for every agent up front; the step factory runs it again
-/// for the run options and reports, where it can no longer refuse.
+/// Admission decides it for every agent up front; the step factory resolves
+/// it again for the run options and reports, where it can no longer refuse.
 pub(crate) fn workflow_agent_policy(
     session: &Session,
     flags: &ExecWorkflowCommandFlags,
@@ -367,38 +502,9 @@ pub(crate) fn workflow_agent_policy(
     model_requested: bool,
 ) -> Result<AgentPolicyOutcome, CommandError> {
     LaunchPolicy::for_session(session).resolve_agent_policy(
-        AgentPolicyRequest {
-            agent,
-            plan: flags.plan,
-            yolo: ModeRequest {
-                value: flags.yolo,
-                explicit: flags.yolo_authorized,
-            },
-            auto: ModeRequest {
-                value: flags.auto,
-                explicit: flags.auto_explicit,
-            },
-            requested_access: access,
-            launch: LaunchModeDecision::Stdio,
-            allow_docker: flags.allow_docker,
-            non_interactive: flags.non_interactive,
-            model_requested,
-        },
+        policy_request(flags, agent, access, model_requested),
         &engines.agent_engine,
     )
-}
-
-/// The access one workflow step's agent runs with: the step's own field and
-/// the command's access combine (read-only wins), and a named project's
-/// `--plan` makes every project mount read-only (§22.6). Admission and the
-/// step factory both use this, so a refusal admission would raise is never
-/// first met mid-run.
-pub(crate) fn step_access(
-    step: &WorkflowStep,
-    command: WorkspaceAccess,
-    named_plan: bool,
-) -> WorkspaceAccess {
-    project_plan_access(step.workspace_access(command), named_plan)
 }
 
 /// A refusal names the agent it refused; typed refusals keep their type.
@@ -440,7 +546,8 @@ pub(crate) fn name_refusal(error: CommandError, label: &str) -> CommandError {
             })
         }
         // Every other refusal either names the agent itself
-        // (`PlanModeUnsupported`) or is not about one agent.
+        // (`PlanModeUnsupported`, `WorkflowAcpFallbackRefused`) or is not
+        // about one agent.
         other => other,
     }
 }

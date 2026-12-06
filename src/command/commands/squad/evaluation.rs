@@ -522,11 +522,6 @@ impl LocalTaskEvaluator {
             workspace_access,
             &self.engines.agent_engine,
         );
-        let _project_leases = crate::command::project::agent_launch::leases(
-            &session,
-            workspace_plan.as_deref(),
-            self.engines.runtime.as_ref(),
-        )?;
         // One decision per run: every agent this run spawns (leader, repairs,
         // workflow steps) runs the same way, sized as configured now.
         let interaction = self.interaction();
@@ -541,11 +536,6 @@ impl LocalTaskEvaluator {
             .transpose()?;
 
         let mut sink = TracingSink::new(&task.name);
-        // Raw container image build output goes to per-build files under
-        // `<squad root>/builds/<task>/`, never into the daemon log; the daemon
-        // log gets one lifecycle line per build naming the file instead.
-        let mut build_logs = SquadBuildLogs::new(&self.env, &task.name, &request.run_id)?
-            .with_progress(Arc::clone(&request.progress));
 
         // WI 0105: a directory task's images come from its task-owned image
         // context, never from a custom task's runtime workspace (a custom
@@ -564,13 +554,6 @@ impl LocalTaskEvaluator {
             )?
         };
         let image_root = image_source.root().to_path_buf();
-        let prepared = match image_source.task_context() {
-            Some(context) => {
-                self.prepare_run_images(request, &mut session, context, &mut sink, &mut build_logs)
-                    .await?
-            }
-            None => None,
-        };
 
         let dockerfiles = crate::data::RepoDockerfilePaths::new(&image_root);
         let (available_agents, warnings) = self
@@ -623,44 +606,10 @@ impl LocalTaskEvaluator {
         // which never authorizes a strict-mode agent and is not in effect for
         // an agent with no yolo flags.
         let run_flags = squad_workflow_flags(&generated_path, task, interaction);
-        // The policy step every launch uses, before any image, overlay or
-        // credential work, fed the same flags as the workflow's agents.
-        let leader_policy = crate::command::commands::workflow_admission::workflow_agent_policy(
-            &session,
-            &run_flags,
-            &self.engines,
-            &agent,
-            workspace_access,
-            leader.model.is_some(),
-        )
-        .map_err(|e| {
-            crate::command::commands::workflow_admission::name_refusal(e, "squad leader")
-        })?;
-        for notice in &leader_policy.notices {
-            sink.write_message(notice.clone());
-        }
-        // Tell the scheduler which agent/model this run actually uses, so its
-        // running-agent log reports the resolution rather than re-deriving it
-        // (F-46).
-        request.progress.leader_resolved(
-            &task.name,
-            leader.agent.as_str(),
-            leader.model.as_deref(),
-        );
-        // WI 0110: build an image for every agent in the task's effective pool,
-        // not just the leader's. The leader picks its generated workflow's step
-        // agents from the listing it was shown, so an unbuilt pool agent would
-        // otherwise cost a build in the middle of the run — or, for a pool
-        // configured after the workspace was scaffolded, fail validation. The
-        // leader's own image is built first so it starts as soon as it can.
-        //
-        // On a building runtime `ensure_agent_image*` is an `image_exists` fast
-        // path. On an importing runtime (builtin) every pool agent goes through
-        // provenance-checked acquisition, which for an installed image from an
-        // unchanged source is a cache hit; an image from a different source is
-        // re-acquired. It starts with `BuildPolicy::ImportOnly`; a missing
-        // Apple Containers content blob can trigger one source-matched rebuild
-        // when the builtin builder is enabled.
+        // WI 0110: every agent in the task's effective pool, the leader's
+        // first. The leader picks its generated workflow's step agents from
+        // the listing it was shown, so each is admitted and has its image
+        // before the leader runs.
         let mut pool_agents = vec![agent.as_str().to_string()];
         if let Some(map) = request.agents_to_models.as_ref() {
             let mut names: Vec<&String> = map.keys().collect();
@@ -671,6 +620,109 @@ impl LocalTaskEvaluator {
                 }
             }
         }
+
+        // The overlay set is collected once, here, and reused for the prompt
+        // and for every launch below — so the inventory the leader is shown is
+        // literally the set its container is started with, not a second
+        // resolution that could drift from it (WI 0117).
+        let collected = collect_task_overlays(&session, task)?;
+        // Lease images, set on the session by image preparation below,
+        // change nothing admission or context resolution reads, so both use
+        // a copy taken now.
+        let admission_session = session.clone();
+        let policy = crate::command::commands::LaunchPolicy::for_session(&admission_session)
+            .with_git(&self.engines.git_engine)
+            .with_workspace_access(workspace_access);
+        policy.require_context_scopes(&collected.context_overlays)?;
+
+        // Admission, before any lease, image, credential or container: the
+        // leader and every pool agent, by the same policy step as every
+        // launch (squad's implied yolo), and a named project's plan.
+        let admission = crate::command::commands::workflow_admission::WorkflowAdmission::new(
+            &admission_session,
+            &run_flags,
+            &self.engines,
+            crate::command::commands::workflow_admission::ProfileScope::Owner(None),
+            workspace_access,
+        )?;
+        let access = admission.access().agent();
+        let mut admit = vec![
+            crate::command::commands::workflow_admission::WorkflowAgent::named(
+                "squad leader",
+                agent.clone(),
+                access,
+                leader.model.is_some(),
+                None,
+            ),
+        ];
+        for name in &pool_agents[1..] {
+            admit.push(
+                crate::command::commands::workflow_admission::WorkflowAgent::named(
+                    format!("agent '{name}' offered to the squad leader"),
+                    AgentName::new(name.as_str()).map_err(CommandError::Data)?,
+                    access,
+                    true,
+                    None,
+                ),
+            );
+        }
+        admission.check_dynamic(&admit, &mut sink)?;
+        let leader_policy = admission.policy(&session, &admit[0])?;
+        for notice in &leader_policy.notices {
+            sink.write_message(notice.clone());
+        }
+        if let Some(plan) = &workspace_plan {
+            crate::command::project::launch_plan::preflight_project_agent(
+                plan,
+                &launch_engine,
+                &session,
+                &agent,
+                crate::data::config::LaunchMode::Stdio,
+            )?;
+        }
+        // A queued project job launches exactly the image it was admitted with.
+        let admitted_image = admitted
+            .as_ref()
+            .map(|admitted| admitted.image_tag(&agent))
+            .transpose()?;
+        // Tell the scheduler which agent/model this run actually uses, so its
+        // running-agent log reports the resolution rather than re-deriving it
+        // (F-46).
+        request.progress.leader_resolved(
+            &task.name,
+            leader.agent.as_str(),
+            leader.model.as_deref(),
+        );
+
+        let _project_leases = crate::command::project::agent_launch::leases(
+            &session,
+            workspace_plan.as_deref(),
+            self.engines.runtime.as_ref(),
+        )?;
+        // Raw container image build output goes to per-build files under
+        // `<squad root>/builds/<task>/`, never into the daemon log; the daemon
+        // log gets one lifecycle line per build naming the file instead.
+        let mut build_logs = SquadBuildLogs::new(&self.env, &task.name, &request.run_id)?
+            .with_progress(Arc::clone(&request.progress));
+        let prepared = match image_source.task_context() {
+            Some(context) => {
+                self.prepare_run_images(request, &mut session, context, &mut sink, &mut build_logs)
+                    .await?
+            }
+            None => None,
+        };
+
+        // The leader's own image is built first so it starts as soon as it
+        // can; an unbuilt pool agent would otherwise cost a build in the
+        // middle of the run.
+        //
+        // On a building runtime `ensure_agent_image*` is an `image_exists` fast
+        // path. On an importing runtime (builtin) every pool agent goes through
+        // provenance-checked acquisition, which for an installed image from an
+        // unchanged source is a cache hit; an image from a different source is
+        // re-acquired. It starts with `BuildPolicy::ImportOnly`; a missing
+        // Apple Containers content blob can trigger one source-matched rebuild
+        // when the builtin builder is enabled.
         match &prepared {
             None if admitted.is_some() => {}
             // WI 0105: a directory task's whole set was prepared above, before
@@ -709,15 +761,6 @@ impl LocalTaskEvaluator {
             }
         }
 
-        // The overlay set is collected once, here, and reused for the prompt
-        // and for every launch below — so the inventory the leader is shown is
-        // literally the set its container is started with, not a second
-        // resolution that could drift from it (WI 0117).
-        let collected = collect_task_overlays(&session, task)?;
-        let policy = crate::command::commands::LaunchPolicy::for_session(&session)
-            .with_git(&self.engines.git_engine)
-            .with_workspace_access(workspace_access);
-        policy.require_context_scopes(&collected.context_overlays)?;
         let (resolved_contexts, context_prompt) = if let Some(admitted) = &admitted {
             policy
                 .with_context_identities(admitted.contexts.clone())
@@ -736,15 +779,6 @@ impl LocalTaskEvaluator {
         } else {
             (Vec::new(), None)
         };
-        if let Some(plan) = &workspace_plan {
-            crate::command::project::launch_plan::preflight_project_agent(
-                plan,
-                &launch_engine,
-                &session,
-                &agent,
-                crate::data::config::LaunchMode::Stdio,
-            )?;
-        }
 
         // WI 0105: a directory task is told where its task-owned recipes are
         // and that edits apply from the next run's preparation.
@@ -776,7 +810,9 @@ impl LocalTaskEvaluator {
 
         // The squad daemon resolves the same credentials a foreground launch
         // would. A daemon without access to them (for example, started where
-        // the keychain is locked) fails the evaluation with that reason.
+        // the keychain is locked) fails the evaluation with that reason; the
+        // typed error keeps its class and code, and the daemon log says
+        // where it happened.
         // The credentials step every launch shares (refreshed near expiry).
         let credentials = crate::command::launch::credentials::launch_credentials_async(
             &self.engines,
@@ -786,11 +822,13 @@ impl LocalTaskEvaluator {
             &agent,
         )
         .await
-        .map_err(|e| {
-            CommandError::Other(format!(
-                "squad leader '{}': cannot resolve agent credentials in the squad daemon: {e}",
-                agent.as_str()
-            ))
+        .inspect_err(|error| {
+            tracing::error!(
+                task = %task.name,
+                agent = %agent.as_str(),
+                %error,
+                "squad leader: cannot resolve agent credentials in the squad daemon"
+            );
         })?;
         if let Some(warning) = &credentials.warning {
             tracing::warn!(task = %task.name, "squad leader: {warning}");
@@ -801,16 +839,6 @@ impl LocalTaskEvaluator {
             session.id().to_string(),
         );
 
-        // Each generated workflow is admitted with the flags it will run
-        // with, so the leader repairs every refusal before the run starts.
-        let admission = crate::command::commands::workflow_admission::WorkflowAdmission::new(
-            &session,
-            &run_flags,
-            &self.engines,
-            None,
-            true,
-            workspace_access,
-        )?;
         // Seeded once, before the leader that mounts it is built. Idempotent:
         // leader-written files, including a prior `workflow.toml`, are kept;
         // only the static reference assets are rewritten.
@@ -847,15 +875,8 @@ impl LocalTaskEvaluator {
             run_options
                 .context_overlays
                 .extend(resolved_contexts.clone());
-            if let Some(admitted) = &admitted {
-                run_options.image_tag_override = Some(
-                    admitted
-                        .snapshot
-                        .image_for(agent.as_str())
-                        .ok_or(CommandError::ProjectPlanMissing)?
-                        .identity
-                        .clone(),
-                );
+            if let Some(image) = &admitted_image {
+                run_options.image_tag_override = Some(image.clone());
             }
             leader_policy.apply_modes(&mut run_options);
             // The shared build step: notices, the identity stamp, the build,
@@ -883,6 +904,7 @@ impl LocalTaskEvaluator {
             .await?;
             let exit = crate::engine::squad::launcher::run_leader(
                 instance,
+                Arc::clone(&self.engines.runtime),
                 &task.name,
                 self.frontends.leader_frontend(
                     &task.name,
@@ -995,6 +1017,14 @@ impl LocalTaskEvaluator {
                             reason = reason.as_deref().unwrap_or("(none given)"),
                             "squad evaluation decided triggered"
                         );
+                        // Its verdict is the leader's to give; a project
+                        // task's generated workflow cannot run, so nothing
+                        // is validated, repaired or built for it.
+                        if admitted.is_some() {
+                            return Err(CommandError::SquadProjectWorkflowUnsupported {
+                                task: task.name.clone(),
+                            });
+                        }
                         verdict_reason = reason;
                     }
                 }
@@ -1006,9 +1036,9 @@ impl LocalTaskEvaluator {
                 &mut sink,
             )) {
                 RepairDecision::Accepted(workflow) => break *workflow,
-                RepairDecision::Exhausted(message) => {
+                RepairDecision::Exhausted(error) => {
                     return Ok(EvaluationOutcome::Failed {
-                        error: message,
+                        error: error.to_string(),
                         reason: None,
                     });
                 }
@@ -1035,11 +1065,9 @@ impl LocalTaskEvaluator {
         // files, not the daemon log.
         let workflow_agents =
             crate::command::commands::workflow_preflight::validate_workflow_agent_dockerfiles(
-                &workflow,
-                admission.default_agent().as_deref(),
+                &admission.launched(&workflow)?,
                 &dockerfiles,
-            )
-            .map_err(CommandError::Other)?;
+            )?;
         match &prepared {
             // WI 0105: one generation per run. A step agent the leader picked
             // that was not prepared fails here; it is never built mid-run.
@@ -1083,10 +1111,6 @@ impl LocalTaskEvaluator {
                     .await?;
                 }
             }
-        }
-
-        if admitted.is_some() {
-            return Err(CommandError::ProjectRemoteMissing {reason:"project squad workflow execution requires the shared admitted-snapshot workflow input".into()});
         }
 
         // Record the engine's own state file on the run row *before* the
@@ -1158,9 +1182,6 @@ impl LocalTaskEvaluator {
             )?;
         }
         let workflow_flags = squad_workflow_flags(generated_path, task, interaction);
-        if session.project_membership().is_some() {
-            return Err(CommandError::ProjectRemoteMissing {reason:"project squad workflow execution requires the shared admitted-snapshot workflow input".into()});
-        }
         let mut command = ExecWorkflowCommand::new(workflow_flags, self.engines.clone(), session)
             .with_frontend_kind(crate::command::dispatch::catalogue::FrontendKind::SQUAD_LOCAL)
             .with_squad_identity(squad_identity)
