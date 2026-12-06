@@ -348,7 +348,8 @@ pub enum WorkflowResumeDecision {
 /// A workflow admitted by the caller that runs it ([`ExecWorkflowCommand::with_caller_admission`]).
 #[derive(Debug, Clone)]
 pub(crate) struct CallerAdmission {
-    /// The workflow as it was admitted.
+    /// The workflow as it was admitted: what the command runs. The
+    /// workflow path only names the run's worktree and state.
     pub workflow: Workflow,
     /// Its agents as admission admitted them.
     pub agents: Vec<crate::command::commands::workflow_admission::WorkflowAgent>,
@@ -384,8 +385,9 @@ pub struct ExecWorkflowCommand {
     /// derives images from the session root as before.
     image_root: Option<PathBuf>,
     /// The workflow its caller already admitted (a squad run's generated
-    /// workflow), used instead of admitting it again when the file still
-    /// holds that workflow. `None` admits as usual.
+    /// workflow, through [`Self::run_admission`]): the command runs it
+    /// without reading the workflow file or admitting it again. `None`
+    /// reads and admits the file as usual.
     caller_admission: Option<Box<CallerAdmission>>,
     /// Which workflow prerequisites apply to this run's root (WI 0088).
     /// `Repository` for an ordinary `awman exec workflow`; a squad task
@@ -580,6 +582,16 @@ impl ExecWorkflowCommand {
         self
     }
 
+    /// Pin the images its caller prepared for this run (a squad directory
+    /// task's, WI 0105): every step launches exactly those.
+    pub(crate) fn with_lease_images(
+        mut self,
+        images: crate::data::worker::lease_images::LeaseImageBinding,
+    ) -> Self {
+        self.session.set_lease_images(images);
+        self
+    }
+
     /// The root this run's images were prepared from (WI 0105), used for
     /// the setup/teardown phase image. Squad directory tasks only.
     pub fn with_image_root(mut self, image_root: PathBuf) -> Self {
@@ -588,10 +600,9 @@ impl ExecWorkflowCommand {
     }
 
     /// Run `admission.workflow` as its caller admitted it (a squad run's
-    /// evaluator, inside its repair loop) instead of admitting it a second
-    /// time, which would repeat every check and its warnings. Honoured only
-    /// while the workflow file still holds that workflow; anything else is
-    /// admitted as usual.
+    /// evaluator, inside its repair loop, through [`Self::run_admission`])
+    /// instead of reading the workflow file and admitting it a second time,
+    /// which would repeat every check and its warnings.
     pub(crate) fn with_caller_admission(mut self, admission: CallerAdmission) -> Self {
         self.caller_admission = Some(Box::new(admission));
         self

@@ -18,7 +18,7 @@ impl Command for ExecWorkflowCommand {
     type Outcome = ExecWorkflowOutcome;
 
     async fn run_with_frontend(
-        self,
+        mut self,
         mut frontend: Self::Frontend,
     ) -> Result<Self::Outcome, CommandError> {
         if self.output_dir.is_some() && !self.engines.runtime.capabilities().arbitrary_host_mounts {
@@ -102,9 +102,25 @@ impl Command for ExecWorkflowCommand {
                 frontend,
             )
         })?;
-        let workflow = Workflow::load(&workflow_path)
-            .map_err(CommandError::from)
-            .or_report(&mut frontend, "loading workflow: ")?;
+        // A caller that admitted this run's workflow (a squad run's
+        // evaluator) hands it over as it admitted it: the file only names
+        // the run's worktree and state and is never read again. Anything
+        // else reads the file, off the executor.
+        let (workflow, caller) = match self.caller_admission.take().map(|caller| *caller) {
+            Some(CallerAdmission {
+                workflow,
+                agents,
+                images_prepared,
+            }) => (workflow, Some((agents, images_prepared))),
+            None => {
+                let path = workflow_path.clone();
+                let workflow =
+                    crate::command::launch::off_executor(move || Ok(Workflow::load(&path)?))
+                        .await
+                        .or_report(&mut frontend, "loading workflow: ")?;
+                (workflow, None)
+            }
+        };
 
         // What this invocation admits every agent against (its flags,
         // `--overlay`s, settings profile and access).
@@ -139,20 +155,25 @@ impl Command for ExecWorkflowCommand {
         // Admission: every refusal this workflow can meet (runtime, settings
         // profiles, a named project's selectors, scopes and plan, mount
         // access, transport, every agent's modes), before any question that
-        // follows, prerequisites, worktrees, images or any step.
-        // A caller that admitted this very workflow (a squad run's
-        // evaluator) is not admitted twice.
-        let caller = self
-            .caller_admission
-            .as_ref()
-            .filter(|caller| caller.workflow == workflow);
-        let admitted = match caller {
-            Some(caller) => caller.agents.clone(),
-            None => frontend
-                .with(|frontend| admission.check(&workflow, &launched, frontend))
-                .or_report(&mut frontend, "")?,
+        // follows, prerequisites, worktrees, images or any step. The agents'
+        // definitions are read off the executor first. A caller's workflow
+        // was admitted by its caller, through this command's own admission
+        // ([`ExecWorkflowCommand::run_admission`]), and is not admitted twice.
+        let (admitted, images_prepared) = match caller {
+            Some(caller) => caller,
+            None => {
+                let mut definitions = admission
+                    .launched_definitions(&launched)
+                    .await
+                    .or_report(&mut frontend, "")?;
+                let admitted = frontend
+                    .with(|frontend| {
+                        admission.check(&workflow, &launched, &mut definitions, frontend)
+                    })
+                    .or_report(&mut frontend, "")?;
+                (admitted, false)
+            }
         };
-        let images_prepared = caller.is_some_and(|caller| caller.images_prepared);
         let launch_agents = workflow_launch_agents(&admitted);
 
         let (frozen_work_item, reviewed) =
@@ -193,20 +214,13 @@ impl Command for ExecWorkflowCommand {
             .and_then(ProjectWorktreePlan::primary)
             .or(default_lifecycle.as_ref());
 
-        // Keep the frozen input alive through steps, teardown and cancellation.
-        // Named projects stage local items too, independently of worktree HEAD.
-        // `--check-prerequisites` stages nothing.
-        let prepared_input = frozen_work_item
+        // What the resume question and the saved state are keyed on. The
+        // input itself is staged once the run is admitted and owns its
+        // worktrees, below; `--check-prerequisites` stages nothing.
+        let work_item_context = frozen_work_item
             .as_ref()
-            .filter(|_| !check_only)
-            .map(|item| {
-                crate::command::work_item::prepare_frozen_work_item_input(item, &self.session)
-            })
+            .map(|item| crate::command::work_item::frozen_work_item_context(item, &self.session))
             .transpose()?;
-        let work_item_context = prepared_input.as_ref().map(|input| input.context.clone());
-        let work_item_overlay = prepared_input
-            .as_ref()
-            .and_then(|input| input.overlay.clone());
 
         // Set once the resume question below was asked, so `execute_prepared`
         // does not ask it a second time (WI-0115 §2). A run without a worktree
@@ -274,6 +288,17 @@ impl Command for ExecWorkflowCommand {
             PrerequisiteStart::Run(prepared) => prepared,
             PrerequisiteStart::CheckOnly(outcome) => return Ok(outcome),
         };
+        // Keep the frozen input alive through steps, teardown and cancellation.
+        // Named projects stage local items too, independently of worktree HEAD.
+        let prepared_input = frozen_work_item
+            .as_ref()
+            .map(|item| {
+                crate::command::work_item::prepare_frozen_work_item_input(item, &self.session)
+            })
+            .transpose()?;
+        let work_item_overlay = prepared_input
+            .as_ref()
+            .and_then(|input| input.overlay.clone());
 
         // One vendor deprecation warning at most: `--agent` first, then the
         // agents admission resolved for this workflow.
@@ -366,6 +391,17 @@ pub(crate) struct RunWorktrees {
 }
 
 impl ExecWorkflowCommand {
+    /// The admission a caller that hands this command an admitted workflow
+    /// ([`Self::with_caller_admission`]) admits it with: this command's own
+    /// flags, settings profiles and access, through the one constructor
+    /// ([`Self::admission`]) the command itself uses.
+    pub(crate) fn run_admission(
+        &self,
+    ) -> Result<crate::command::commands::workflow_admission::WorkflowAdmission<'_>, CommandError>
+    {
+        self.admission(&self.flags, self.access())
+    }
+
     /// The admission every workflow of this invocation is admitted against.
     pub(crate) fn admission<'a>(
         &'a self,

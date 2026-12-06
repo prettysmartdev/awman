@@ -414,6 +414,23 @@ pub async fn prepare_session_images<S>(
 where
     S: ImagePreparationSink + ?Sized,
 {
+    let cancel = tokio_util::sync::CancellationToken::new();
+    prepare_session_images_until(runtime, inputs, agents, missing, &cancel, sink).await
+}
+
+/// [`prepare_session_images`] that stops its builds when the invocation's
+/// `cancel` fires, failing with [`EngineError::ImageAcquisitionCancelled`].
+pub async fn prepare_session_images_until<S>(
+    runtime: Arc<dyn AgentRuntimeEngine>,
+    inputs: &SessionImageInputs,
+    agents: &[String],
+    missing: MissingImages,
+    cancel: &tokio_util::sync::CancellationToken,
+    sink: &mut S,
+) -> Result<StaleImageRefresh, EngineError>
+where
+    S: ImagePreparationSink + ?Sized,
+{
     let mut refresh = StaleImageRefresh::default();
     if runtime.capabilities().image_acquisition != ImageAcquisition::Build {
         return Ok(refresh);
@@ -431,7 +448,8 @@ where
     let preparer = match &inputs.setup_root {
         Some(root) => preparer.with_setup_root(root.clone()),
         None => preparer,
-    };
+    }
+    .with_cancel(cancel);
     let (store, repo) = {
         let (inputs, runtime) = (inputs.clone(), runtime.clone());
         preparer

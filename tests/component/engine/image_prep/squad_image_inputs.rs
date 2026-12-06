@@ -404,7 +404,14 @@ async fn failed_refresh_keeps_the_old_image_as_stale_and_a_missing_build_fails()
     // A task whose images were never built has nothing to fall back to.
     let root = seed_default(&f, "gamma");
     let missing = prepare(&f, &task_named("gamma", &root)).await;
-    let error = missing.prepared.unwrap_err().to_string();
+    let failure = missing.prepared.unwrap_err();
+    // The build failure keeps its type; the wrapper only names its log.
+    assert!(
+        matches!(&failure, CommandError::SquadImagePreparationFailed { error, .. }
+            if matches!(**error, CommandError::Engine(_))),
+        "{failure:?}"
+    );
+    let error = failure.to_string();
     assert!(error.contains("failed to build project image"), "{error}");
     assert!(error.contains("build log:"), "{error}");
     finished_once(&missing.events);
@@ -507,7 +514,10 @@ async fn unmovable_legacy_recipe_fails_before_any_build_and_changes_nothing() {
     let custom = std::fs::canonicalize(&custom).unwrap();
     let task = task("epsilon", &custom);
     let run = prepare(&f, &task).await;
-    let error = run.prepared.unwrap_err().to_string();
+    let failure = run.prepared.unwrap_err();
+    assert_eq!(failure.code(), "squad_legacy_recipes_refused");
+    let error = failure.to_string();
+    assert!(error.contains("`awman squad trigger epsilon`"), "{error}");
     assert!(error.contains("Nothing was changed"), "{error}");
     assert!(error.contains("copies the whole directory"), "{error}");
     let context = f.paths.task_dir("epsilon").unwrap();

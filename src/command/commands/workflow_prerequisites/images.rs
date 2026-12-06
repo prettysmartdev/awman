@@ -908,11 +908,12 @@ mod contracts {
     /// its images ready once. The workflow command it hands that workflow to
     /// neither admits it again (no second ACP fallback warning) nor refreshes
     /// a stale image a second time; without the caller's admission it does
-    /// both.
+    /// both. Round 6 finding 2: the caller admits through the command's own
+    /// admission, and the command runs the workflow it was handed without
+    /// reading the file again, even when the file changed afterwards.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_caller_admitted_workflow_is_not_admitted_or_prepared_twice() {
         use crate::command::commands::exec_workflow::{CallerAdmission, ExecWorkflowCommand};
-        use crate::command::commands::workflow_admission::{ProfileScope, WorkflowAdmission};
         use crate::command::commands::Command as _;
         let s = TestSandbox::for_test(TestCase::component("command::commands::workflow_prerequisites::images::contracts::a_caller_admitted_workflow_is_not_admitted_or_prepared_twice"));
         awman_test_support::fixtures::ConfigTree::new()
@@ -958,23 +959,16 @@ mod contracts {
         };
         let workflow = Workflow::load(&path).unwrap();
         let mut caller = Frontend::default();
+        let command = ExecWorkflowCommand::new(flags.clone(), engines.clone(), session.clone());
         let agents = {
-            let admission = WorkflowAdmission::new(
-                &session,
-                &flags,
-                &engines,
-                ProfileScope::Owner(None),
-                crate::data::workspace::WorkspaceAccess::ReadWrite,
-            )
-            .unwrap();
+            let admission = command.run_admission().unwrap();
+            let launched = admission.launched(&workflow).unwrap();
+            let mut definitions = admission.launched_definitions(&launched).await.unwrap();
             admission
-                .check(
-                    &workflow,
-                    &admission.launched(&workflow).unwrap(),
-                    &mut caller,
-                )
+                .check(&workflow, &launched, &mut definitions, &mut caller)
                 .unwrap()
         };
+        drop(command);
         let run = |admitted: Option<CallerAdmission>| {
             let (flags, engines, session) = (flags.clone(), engines.clone(), session.clone());
             async move {
@@ -996,21 +990,37 @@ mod contracts {
                 while let Ok(event) = log.try_recv() {
                     output.push_str(&serde_json::to_string(&event).unwrap());
                 }
-                output.matches("acpFallback").count()
+                output
             }
         };
-        let warnings = run(Some(CallerAdmission {
+        // The file changes after admission: the command runs what was
+        // admitted and never reads it again.
+        std::fs::write(&path, "this is no longer a workflow").unwrap();
+        let output = run(Some(CallerAdmission {
             workflow: workflow.clone(),
             agents,
             images_prepared: true,
         }))
         .await;
-        assert_eq!(warnings, 0, "admitted again");
+        assert_eq!(output.matches("acpFallback").count(), 0, "admitted again");
+        assert!(!output.contains("loading workflow"), "read again: {output}");
+        assert!(
+            output.contains(r#""step_name":"work""#),
+            "the admitted workflow ran: {output}"
+        );
         assert!(runtime.built().is_empty(), "prepared again");
 
-        // Without the caller's admission the command does both itself.
-        let warnings = run(None).await;
-        assert_eq!(warnings, 1);
+        // Without the caller's admission the command reads the file and does
+        // both itself.
+        let output = run(None).await;
+        assert!(output.contains("loading workflow"), "{output}");
+        std::fs::write(
+            &path,
+            "[[steps]]\nname = 'work'\nagent = 'claude'\nprompt = 'literal'\n",
+        )
+        .unwrap();
+        let output = run(None).await;
+        assert_eq!(output.matches("acpFallback").count(), 1);
         assert_eq!(runtime.built(), [session.agent_image_tag("claude")]);
         s.finish();
     }

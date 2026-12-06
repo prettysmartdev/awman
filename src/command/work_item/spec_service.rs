@@ -580,7 +580,7 @@ pub async fn run_remote_spec_edit_with_overlays(
     }
     // The image is ready, then the credentials resolved, before a draft
     // exists, exactly as for chat.
-    crate::command::launch::ensure_image(engines, session, agent, frontend).await?;
+    crate::command::launch::ensure_image(engines, session, agent, cancel, frontend).await?;
     let credentials =
         resolve_credentials(engines, session, agent, &agent_policy, label, frontend).await?;
     let git_root = session.git_root().to_path_buf();

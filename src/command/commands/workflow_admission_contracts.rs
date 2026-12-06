@@ -3,6 +3,34 @@
 use super::*;
 use awman_test_support::{TestCase, TestSandbox};
 
+/// The definitions an admission check reads, resolved off the executor as
+/// production resolves them.
+fn definitions(
+    admission: &WorkflowAdmission<'_>,
+    agents: impl IntoIterator<Item = AgentName>,
+) -> AgentDefinitions {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(admission.definitions(agents))
+        .unwrap()
+}
+
+/// [`definitions`] of every agent `workflow` launches.
+fn launched_definitions(
+    admission: &WorkflowAdmission<'_>,
+    workflow: &Workflow,
+) -> AgentDefinitions {
+    let names = admission
+        .launched(workflow)
+        .unwrap()
+        .iter()
+        .filter_map(|launched| AgentName::new(launched.agent).ok())
+        .collect::<Vec<_>>();
+    definitions(admission, names)
+}
+
 fn sandbox(id: &'static str) -> TestSandbox {
     TestSandbox::for_test(TestCase::component(id))
 }
@@ -84,7 +112,12 @@ fn check(
         WorkspaceAccess::ReadWrite,
     )?;
     admission
-        .check(&workflow, &admission.launched(&workflow)?, &mut Quiet)
+        .check(
+            &workflow,
+            &admission.launched(&workflow)?,
+            &mut launched_definitions(&admission, &workflow),
+            &mut Quiet,
+        )
         .map(drop)
 }
 
@@ -196,6 +229,7 @@ fn acp_launch_mode_refuses_an_acp_agent_typed_and_warns_once_per_fallback_agent(
         .check(
             &workflow,
             &admission.launched(&workflow).unwrap(),
+            &mut launched_definitions(&admission, &workflow),
             &mut sink,
         )
         .unwrap();
@@ -204,6 +238,7 @@ fn acp_launch_mode_refuses_an_acp_agent_typed_and_warns_once_per_fallback_agent(
         .check(
             &workflow,
             &admission.launched(&workflow).unwrap(),
+            &mut launched_definitions(&admission, &workflow),
             &mut sink,
         )
         .unwrap();
@@ -218,6 +253,7 @@ fn acp_launch_mode_refuses_an_acp_agent_typed_and_warns_once_per_fallback_agent(
             ),
             &[],
             &Default::default(),
+            &mut definitions(&admission, [AgentName::new("codex").unwrap()]),
             &mut sink,
         )
         .unwrap();
@@ -239,6 +275,7 @@ fn acp_launch_mode_refuses_an_acp_agent_typed_and_warns_once_per_fallback_agent(
         .check(
             &workflow,
             &admission.launched(&workflow).unwrap(),
+            &mut launched_definitions(&admission, &workflow),
             &mut sink,
         )
         .unwrap_err();
@@ -301,7 +338,13 @@ fn a_configured_leaders_admission_refusal_names_its_origin() {
         )
         .unwrap();
         let error = admission
-            .check_dynamic(&leader, &[], &choice.origin, &mut Quiet)
+            .check_dynamic(
+                &leader,
+                &[],
+                &choice.origin,
+                &mut definitions(&admission, [leader.agent.clone()]),
+                &mut Quiet,
+            )
             .unwrap_err();
         assert!(
             matches!(&error, CommandError::LeaderConfigured { origin, error }
@@ -340,6 +383,10 @@ fn a_configured_leaders_admission_refusal_names_its_origin() {
             &leader,
             &[agent("agent 'opencode' offered to the leader", "opencode")],
             &choice.origin,
+            &mut definitions(
+                &admission,
+                [leader.agent.clone(), AgentName::new("opencode").unwrap()],
+            ),
             &mut Quiet,
         )
         .unwrap_err();

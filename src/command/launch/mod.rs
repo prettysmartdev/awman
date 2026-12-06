@@ -10,6 +10,8 @@
 //! 2. [`prepare`] — side effects in a fixed order: outputs, worktrees, the
 //!    launch plan and leases, settings profile, image, credentials, context
 //!    and the complete run options. Each is owned by the [`tail`] or a guard.
+//!    A cancel stops it between steps and inside image readiness and
+//!    credential resolution.
 //! 3. [`start`](self::start) — check for cancellation, resolve paradigm
 //!    options (a queued job's mount union is checked against them) and
 //!    build, then report what was built.
@@ -125,8 +127,10 @@ pub async fn launch_session(
         .inspect_err(|e| report(frontend, &intent.label(), e))?;
     let mut tail = tail::LaunchTail::new(&intent, &admitted.agent);
     let outcome = async {
-        let prepared =
-            prepare::prepare(engines, &invoker, &intent, &admitted, &mut tail, frontend).await?;
+        let prepared = prepare::prepare(
+            engines, &invoker, &intent, &admitted, &mut tail, &cancel, frontend,
+        )
+        .await?;
         let started = start(
             engines, &intent, &admitted, prepared, &mut tail, &cancel, frontend,
         )
@@ -149,6 +153,28 @@ fn report(frontend: &mut dyn SessionLaunchFrontend, label: &str, error: &Command
             text: format!("{label}: {error}"),
         });
     }
+}
+
+/// A launch cancelled before its agent started: the one cancellation
+/// warning, then [`CommandError::Aborted`] for the tail to undo what was
+/// prepared.
+pub(crate) fn cancelled(label: &str, frontend: &mut dyn SessionLaunchFrontend) -> CommandError {
+    frontend.write_message(crate::command::commands::agent_setup::cancelled_message(
+        label,
+    ));
+    CommandError::Aborted
+}
+
+/// [`cancelled`] when `cancel` has fired.
+pub(crate) fn check_cancelled(
+    cancel: &CancellationToken,
+    label: &str,
+    frontend: &mut dyn SessionLaunchFrontend,
+) -> Result<(), CommandError> {
+    if cancel.is_cancelled() {
+        return Err(cancelled(label, frontend));
+    }
+    Ok(())
 }
 
 /// Run blocking Git and filesystem work on the blocking pool, so a slow disk
@@ -197,9 +223,7 @@ async fn start(
         acp,
     } = prepared;
     // Cancelled while preparing: start nothing, so unused worktrees go.
-    if cancel.is_cancelled() {
-        return Err(CommandError::Aborted);
-    }
+    check_cancelled(cancel, &intent.label(), frontend)?;
     let job = intent.admitted_project.clone();
     let instance = build_agent_checked(
         engines,

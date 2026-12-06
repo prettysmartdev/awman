@@ -1953,7 +1953,7 @@ The `202` response means "stopping", not "stopped":
 
 Poll `GET /v1/worker/commands/<command-id>` until `status` is `cancelled`. Repeating the cancel while the command is still stopping returns `202` again and keeps the original `cancel_requested_at`. A command that finishes cleanly before the stop takes effect stays `done`; the cancel does not rewrite a completed result.
 
-A cancelled command has `status: "cancelled"` and `exit_code: 130`. Its `result` has `outcome: "cancelled"`, `failure.code: "cancelled"` (with the stage it was cancelled in) and the legacy `error: "cancelled"`. A command cancelled while running also carries `cancelled_at`.
+A cancelled command has `status: "cancelled"` and `exit_code: 130`, unless its agent had already exited with its own nonzero code, which is kept. Its `result` has `outcome: "cancelled"`, `failure.code: "cancelled"` (with the stage it was cancelled in) and the legacy `error: "cancelled"`. A command cancelled while running also carries `cancelled_at`.
 
 **Cancellation is not a failure.** A workflow's `on_failure` retry and remediation handling is not triggered, and `abort_on_failure` is not applied. For a workflow command that is cancelled partway through:
 

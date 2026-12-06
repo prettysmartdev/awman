@@ -126,20 +126,12 @@ pub(crate) fn resolve_leader_model(
     //    and file the user wrote.
     if let Some(leader) = &resolved.default_leader {
         let label = leader.source.describe("defaultLeader");
-        let invalid = |reason: String| CommandError::DefaultLeaderInvalid {
-            origin: label.clone(),
-            value: leader.value.clone(),
-            reason,
-        };
-        let spec = crate::data::config::leader_spec::LeaderSpec::parse(&leader.value)
-            .map_err(|_| invalid("not two non-empty parts separated by `::`".into()))?;
-        let agent = crate::data::session::AgentName::new(&spec.agent)
-            .map_err(|e| invalid(e.to_string()))?;
-        let origin =
-            LeaderOrigin((leader.source != DynamicWorkflowsSource::Flag).then(|| label.clone()));
+        let (agent, model) =
+            parse_default_leader("workflows.dynamic.defaultLeader", &label, &leader.value)?;
+        let origin = LeaderOrigin((leader.source != DynamicWorkflowsSource::Flag).then_some(label));
         return Ok(LeaderChoice {
             agent,
-            model: Some(spec.model),
+            model: Some(model),
             origin,
         });
     }
@@ -150,6 +142,30 @@ pub(crate) fn resolve_leader_model(
         model: flags.model.clone(),
         origin: LeaderOrigin::default(),
     })
+}
+
+/// The one parse of a configured default leader (`agent::model`), for a
+/// dynamic run's `workflows.dynamic.defaultLeader` and a squad run's
+/// default leader (both `workflows.dynamic.defaultLeader`, a squad task's
+/// from its own config file or the global one). A malformed value or agent name is refused as
+/// [`CommandError::DefaultLeaderInvalid`], naming the `key` to set and the
+/// `origin` it was read from.
+pub(crate) fn parse_default_leader(
+    key: &'static str,
+    origin: &str,
+    value: &str,
+) -> Result<(crate::data::session::AgentName, String), CommandError> {
+    let invalid = |reason: String| CommandError::DefaultLeaderInvalid {
+        key,
+        origin: origin.to_string(),
+        value: value.to_string(),
+        reason,
+    };
+    let spec = crate::data::config::leader_spec::LeaderSpec::parse(value)
+        .map_err(|_| invalid("not two non-empty parts separated by `::`".into()))?;
+    let agent =
+        crate::data::session::AgentName::new(&spec.agent).map_err(|e| invalid(e.to_string()))?;
+    Ok((agent, spec.model))
 }
 
 /// The leader a dynamic run selected ([`resolve_leader_model`]).
@@ -193,8 +209,55 @@ impl LeaderOrigin {
 /// fix them.
 ///
 /// [`WorkflowAdmission::check`]: crate::command::commands::workflow_admission::WorkflowAdmission::check
-pub(crate) fn validate_generated_workflow(
+pub(crate) async fn validate_generated_workflow(
     generated_path: &std::path::Path,
+    admission: &crate::command::commands::workflow_admission::WorkflowAdmission<'_>,
+    sink: &mut (dyn UserMessageSink + Send),
+) -> Result<
+    (
+        Workflow,
+        Vec<crate::command::commands::workflow_admission::WorkflowAgent>,
+    ),
+    CommandError,
+> {
+    let generated = load_generated_workflow(generated_path, admission).await?;
+    admit_generated_workflow(generated, admission, sink)
+}
+
+/// A leader's `workflow.toml`, read and with its agents' definitions
+/// resolved on the blocking pool, ready for [`admit_generated_workflow`].
+pub(crate) struct GeneratedWorkflow {
+    workflow: Workflow,
+    definitions: crate::command::commands::workflow_admission::AgentDefinitions,
+}
+
+/// The blocking half of [`validate_generated_workflow`]: read the file and
+/// resolve its agents' definitions, off the executor.
+pub(crate) async fn load_generated_workflow(
+    generated_path: &std::path::Path,
+    admission: &crate::command::commands::workflow_admission::WorkflowAdmission<'_>,
+) -> Result<GeneratedWorkflow, CommandError> {
+    let path = generated_path.to_path_buf();
+    let workflow = crate::command::launch::off_executor(move || {
+        if !path.exists() {
+            return Err(CommandError::WorkflowFileNotFound { path });
+        }
+        Ok(Workflow::load(&path)?)
+    })
+    .await?;
+    let definitions = admission
+        .launched_definitions(&admission.launched(&workflow)?)
+        .await?;
+    Ok(GeneratedWorkflow {
+        workflow,
+        definitions,
+    })
+}
+
+/// The admission half of [`validate_generated_workflow`], which never
+/// blocks: what a caller holding its frontend's lock runs.
+pub(crate) fn admit_generated_workflow(
+    generated: GeneratedWorkflow,
     admission: &crate::command::commands::workflow_admission::WorkflowAdmission<'_>,
     sink: &mut dyn UserMessageSink,
 ) -> Result<
@@ -204,13 +267,16 @@ pub(crate) fn validate_generated_workflow(
     ),
     CommandError,
 > {
-    if !generated_path.exists() {
-        return Err(CommandError::WorkflowFileNotFound {
-            path: generated_path.to_path_buf(),
-        });
-    }
-    let workflow = Workflow::load(generated_path)?;
-    let admitted = admission.check(&workflow, &admission.launched(&workflow)?, sink)?;
+    let GeneratedWorkflow {
+        workflow,
+        mut definitions,
+    } = generated;
+    let admitted = admission.check(
+        &workflow,
+        &admission.launched(&workflow)?,
+        &mut definitions,
+        sink,
+    )?;
     Ok((workflow, admitted))
 }
 
@@ -696,6 +762,9 @@ pub(crate) async fn ensure_agent_image_with_build_output(
             session,
             &name,
             crate::engine::agent::ImageReadiness::WorkflowStep,
+            // A step's preparation is dropped (and its builds stopped) when
+            // its run is cancelled.
+            &tokio_util::sync::CancellationToken::new(),
             &mut sink,
         )
         .await
@@ -706,18 +775,19 @@ pub(crate) async fn ensure_agent_image_with_build_output(
 /// the task's own recipe (`project_dockerfile`) is used, never
 /// `runtime.dockerfile` from session configuration, and every stale-image
 /// warning the preparer reports is returned so the run records it.
+/// `definition` is the agent's, already resolved off the executor.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn import_task_agent_image(
     engines: &Engines,
     root: &std::path::Path,
     project_dockerfile: &std::path::Path,
     agent: &str,
+    definition: crate::engine::agent::ResolvedAgent,
     session: &crate::data::session::Session,
     sink: &mut dyn UserMessageSink,
     build_output: Option<&mut dyn BuildOutputTarget>,
 ) -> Result<Vec<crate::data::execution_event::ImageStaleWarning>, CommandError> {
     use crate::engine::image_prep::{AgentImagePreparer, BuildPolicy};
-    let name = crate::data::session::AgentName::new(agent).map_err(EngineError::Data)?;
-    let definition = engines.agent_engine.resolve_definition(session, &name)?;
     // The context's default agent is the session's configured one, not the
     // agent being prepared: a non-default agent must not reuse a
     // single-image default source, exactly as `ready` refuses it.

@@ -230,8 +230,8 @@ impl crate::data::message::UserMessageSink for Quiet {
     fn replay_queued(&mut self) {}
 }
 
-#[test]
-fn generated_workflow_missing_dockerfiles_do_not_consume_leader_repairs() {
+#[tokio::test]
+async fn generated_workflow_missing_dockerfiles_do_not_consume_leader_repairs() {
     let s = sandbox("command::commands::exec_workflow::dockerfile_preflight_contracts::generated_workflow_missing_dockerfiles_do_not_consume_leader_repairs");
     let session = session(&s);
     let path = s.work().join("workflow.toml");
@@ -242,9 +242,11 @@ fn generated_workflow_missing_dockerfiles_do_not_consume_leader_repairs() {
     let engines = crate::command::dispatch::Engines::for_env(session.env().clone()).unwrap();
     let flags = flags();
     let scope = admission(&session, &flags, &engines, None);
-    let RepairDecision::Accepted(workflow) =
-        repair.record(validate_generated_workflow(&path, &scope, &mut Quiet).map(|(w, _)| w))
-    else {
+    let RepairDecision::Accepted(workflow) = repair.record(
+        validate_generated_workflow(&path, &scope, &mut Quiet)
+            .await
+            .map(|(w, _)| w),
+    ) else {
         panic!("project setup must not be sent to the leader for repair");
     };
     let error = validate_workflow_agent_dockerfiles(&scope.launched(&workflow).unwrap(), &paths)
@@ -263,14 +265,18 @@ fn generated_workflow_missing_dockerfiles_do_not_consume_leader_repairs() {
     // Invalid leader output still consumes a repair, preserving the budget.
     std::fs::write(&path, "invalid TOML").unwrap();
     assert!(matches!(
-        repair.record(validate_generated_workflow(&path, &scope, &mut Quiet).map(|(w, _)| w)),
+        repair.record(
+            validate_generated_workflow(&path, &scope, &mut Quiet)
+                .await
+                .map(|(w, _)| w)
+        ),
         RepairDecision::Retry { attempt: 1, .. }
     ));
     s.finish();
 }
 
-#[test]
-fn a_leader_that_shares_a_settings_profile_across_parallel_steps_repairs_from_the_error() {
+#[tokio::test]
+async fn a_leader_that_shares_a_settings_profile_across_parallel_steps_repairs_from_the_error() {
     let s = sandbox("command::commands::exec_workflow::dockerfile_preflight_contracts::a_leader_that_shares_a_settings_profile_across_parallel_steps_repairs_from_the_error");
     let session = session(&s);
     let path = s.work().join("workflow.toml");
@@ -282,9 +288,11 @@ fn a_leader_that_shares_a_settings_profile_across_parallel_steps_repairs_from_th
     let flags = flags();
     let scope = admission(&session, &flags, &engines, Some(&profile));
     let mut repair = WorkflowRepairLoop::new(&path, "design");
-    let RepairDecision::Retry { attempt: 1, error } =
-        repair.record(validate_generated_workflow(&path, &scope, &mut Quiet).map(|(w, _)| w))
-    else {
+    let RepairDecision::Retry { attempt: 1, error } = repair.record(
+        validate_generated_workflow(&path, &scope, &mut Quiet)
+            .await
+            .map(|(w, _)| w),
+    ) else {
         panic!("a shared profile across parallel steps must go back to the leader");
     };
     let error = error.to_string();
@@ -295,7 +303,11 @@ fn a_leader_that_shares_a_settings_profile_across_parallel_steps_repairs_from_th
     // The repaired workflow orders the two steps and is accepted.
     std::fs::write(&path, format!("{parallel}depends_on = ['parser']\n")).unwrap();
     assert!(matches!(
-        repair.record(validate_generated_workflow(&path, &scope, &mut Quiet).map(|(w, _)| w)),
+        repair.record(
+            validate_generated_workflow(&path, &scope, &mut Quiet)
+                .await
+                .map(|(w, _)| w)
+        ),
         RepairDecision::Accepted(_)
     ));
     s.finish();

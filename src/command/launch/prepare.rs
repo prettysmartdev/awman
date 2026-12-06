@@ -22,6 +22,8 @@ use crate::data::session::{AgentName, Session};
 use crate::engine::agent::AgentRunOptions;
 use crate::engine::auth::AgentCredentials;
 use crate::engine::container::options::PlanMode;
+use crate::engine::error::EngineError;
+use tokio_util::sync::CancellationToken;
 
 /// The workspace session and everything the start stage needs.
 pub(crate) struct Prepared {
@@ -31,17 +33,24 @@ pub(crate) struct Prepared {
     pub acp: agent_launch::AcpPaths,
 }
 
+/// Every step checks `cancel` first: a launch cancelled while preparing
+/// stops at the next step (or at once, inside image readiness and credential
+/// resolution), shows the cancellation once and leaves what it prepared to
+/// the tail to undo.
 pub(crate) async fn prepare(
     engines: &Engines,
     invoker: &Session,
     intent: &SessionLaunch,
     admitted: &Admitted,
     tail: &mut LaunchTail,
+    cancel: &CancellationToken,
     frontend: &mut dyn SessionLaunchFrontend,
 ) -> Result<Prepared, CommandError> {
     let runtime = engines.runtime.as_ref();
     let caps = runtime.capabilities();
     let agent = &admitted.agent;
+    let label = intent.label();
+    super::check_cancelled(cancel, &label, frontend)?;
 
     // Outputs: each attempt starts from an empty directory (WI 0137 §3).
     if let Some(dir) = &intent.output_dir {
@@ -86,6 +95,8 @@ pub(crate) async fn prepare(
             tail.keep_worktree(worktree);
         }
     }
+
+    super::check_cancelled(cancel, &label, frontend)?;
 
     // The workspace session the agent runs in, and the session whose
     // repository keys the agent image.
@@ -132,17 +143,27 @@ pub(crate) async fn prepare(
         .await?,
     );
 
-    // Image, then credentials. A queued project job launches the immutable
-    // image it was admitted with, which was prepared before admission.
+    // Image, then credentials, each stopped by a cancel. A queued project
+    // job launches the immutable image it was admitted with, which was
+    // prepared before admission.
+    super::check_cancelled(cancel, &label, frontend)?;
     if intent.admitted_project.is_none() {
-        ensure_image(engines, &image_session, agent, frontend).await?;
+        ensure_image(engines, &image_session, agent, cancel, frontend)
+            .await
+            .map_err(|error| match error {
+                CommandError::Aborted => super::cancelled(&label, frontend),
+                error => error,
+            })?;
     }
     frontend.write_message(UserMessage {
         level: MessageLevel::Info,
         text: "Resolving agent credentials…".into(),
     });
-    let credentials =
-        super::credentials::resolve(engines, &admitted.launch_engine, &session, agent).await?;
+    let credentials = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Err(super::cancelled(&label, frontend)),
+        resolved = super::credentials::resolve(engines, &admitted.launch_engine, &session, agent) => resolved?,
+    };
 
     // Context, outputs and the read-only section, in that order. Context
     // resolution reads Git and creates directories, so it runs off the
@@ -174,6 +195,7 @@ pub(crate) async fn prepare(
         messages.replay(frontend);
         resolved?
     };
+    super::check_cancelled(cancel, &label, frontend)?;
     let mut command_mounts = Vec::new();
     let outputs_dir = intent
         .output_dir
@@ -279,10 +301,15 @@ pub(crate) async fn prepare(
 /// root's agent image (a repository's, or a project's owned family), built
 /// or imported when missing or stale, through the one engine entry. A kit
 /// runtime launches the kit `awman ready` prepared.
+///
+/// The invocation's `cancel` stops a build or import in progress: the
+/// readiness is dropped (which stops its builder) and the launch is
+/// [`CommandError::Aborted`]. The caller reports the cancellation.
 pub(crate) async fn ensure_image(
     engines: &Engines,
     image_session: &Session,
     agent: &AgentName,
+    cancel: &CancellationToken,
     frontend: &mut dyn crate::command::commands::agent_setup::AgentLaunchFrontend,
 ) -> Result<(), CommandError> {
     if engines.runtime.capabilities().kit_declarative {
@@ -299,10 +326,24 @@ pub(crate) async fn ensure_image(
         level: MessageLevel::Info,
         text: "Checking agent availability…".into(),
     });
+    if cancel.is_cancelled() {
+        return Err(CommandError::Aborted);
+    }
     let mut adapter = crate::command::commands::agent_setup::AgentFrontendAdapter::new(frontend);
-    engines
-        .agent_engine
-        .ensure_available_for_session(image_session, agent, &mut adapter)
-        .await
-        .map_err(|error| agent_launch::image_error(image_session, error))
+    let ready = engines.agent_engine.ensure_available_for_session(
+        image_session,
+        agent,
+        cancel,
+        &mut adapter,
+    );
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => Err(CommandError::Aborted),
+        ready = ready => match ready {
+            Err(EngineError::ImageAcquisitionCancelled) if cancel.is_cancelled() => {
+                Err(CommandError::Aborted)
+            }
+            ready => ready.map_err(|error| agent_launch::image_error(image_session, error)),
+        },
+    }
 }
