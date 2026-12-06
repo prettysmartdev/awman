@@ -164,10 +164,18 @@ versions. Existing files are not deleted or renamed by path resolution.
 - Hold a key, label or dismissal answer of their own: every keyed question
   is a Layer 2 `command::prompts` constructor, rendered by the instance
   frontend's `pick_from_keyed_prompt` (TUI, web, relayed CLI) or the CLI's
-  `pick_from_prompt`, which both decode the key through the prompt. What
+  `pick_from_prompt`, which both decode the key through the prompt, and
+  every text question a `TextPrompt` asked through `ask_text_prompt`. What
   Esc is called comes from `prompts::dismiss_label` (the dismissal
   answer's label, or `prompts::ABORT_LABEL` when dismissing aborts), so
-  `Custom` and `Review` requests always carry a `dismiss_label`
+  `Custom` and `Review` requests always carry a `dismiss_label`. A question
+  is never a numbered list with a default row: a list of data rows
+  (`ListPicker`, e.g. the queue's work items) has no default, and a relayed
+  CLI asks again on a typo and treats an empty line as the dismissal. A
+  multi-question exchange (`ready`'s image-source setup) is sequenced once in
+  Layer 2 (`commands::ready::source_questions`) over each frontend's
+  renderers. Dismissing never writes: a dismissed question gives the
+  prompt's non-writing answer (init's Dockerfile question: `Skip`)
 
 **Interrupts.** Process signals belong to Layer 3; Layers 0–2 never read
 them. A frontend hands a command the invocation's cancellation token
@@ -189,8 +197,12 @@ through one source (`per_command::helpers`), so Ctrl-C means the same
 everywhere; Esc is the prompt's dismissal answer and Ctrl-D the end of input.
 A command that waits on its own (`attach`, `agents --watch`) ends on a child of
 the same token and reads no SIGINT of its own; it may still read SIGTERM and
-SIGHUP. An instance dialog answered `Interrupted` (a relayed Ctrl-C) is
-`Aborted` too (`InstanceCommandFrontend::ask_dialog`). The daemon itself reads
+SIGHUP. An instance dialog answered `Interrupted` (a relayed Ctrl-C, or
+Ctrl-C at any TUI command dialog — Esc is that dialog's dismissal) is
+`Aborted` too (`InstanceCommandFrontend::ask_dialog`). A question asked from
+async command code that blocks on the person's input (browser-link approval)
+is asked off the executor (`spawn_blocking`), as is blocking file I/O on a
+launch path (`launch::off_executor`). The daemon itself reads
 only SIGTERM, from a service manager.
 
 ### Layer 4: Binary (`src/main.rs`)

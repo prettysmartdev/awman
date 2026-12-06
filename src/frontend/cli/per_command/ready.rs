@@ -21,15 +21,21 @@ impl ReadyFrontend for CliFrontend {
         Ok(self.pick_from_prompt(&crate::command::prompts::create_dockerfile(dockerfile_path))?)
     }
 
-    fn ask_image_source(&mut self, prompt: &ImageSourcePrompt) -> ImageSourceAnswer {
+    /// The questions are `command::prompts`' and asked in Layer 2's order
+    /// (`source_questions::ask`), through the CLI's one keyed and text
+    /// renderers: a typo asks again, Esc or ended input leaves the source
+    /// unconfigured, and Ctrl-C stops `ready`.
+    fn ask_image_source(
+        &mut self,
+        prompt: &ImageSourcePrompt,
+    ) -> Result<ImageSourceAnswer, EngineError> {
         if self.non_interactive {
-            return ImageSourceAnswer::Unavailable;
+            return Ok(ImageSourceAnswer::Unavailable);
         }
-        super::ready_source_prompt::ask(
+        Ok(crate::command::commands::ready::source_questions::ask(
             prompt,
-            &mut super::helpers::read_input_line,
-            &mut std::io::stderr(),
-        )
+            &mut CliSourceQuestions(self),
+        )?)
     }
 
     fn report_phase(&mut self, _phase: &ReadyPhase) {
@@ -55,6 +61,24 @@ impl ReadyFrontend for CliFrontend {
             crate::frontend::render_helpers::stderr_render_width(),
             &mut std::io::stderr(),
         );
+    }
+}
+
+/// The CLI's renderers for the image-source questions.
+struct CliSourceQuestions<'a>(&'a CliFrontend);
+
+impl crate::command::commands::ready::source_questions::SourceQuestions for CliSourceQuestions<'_> {
+    fn pick<D: Clone + PartialEq>(
+        &mut self,
+        prompt: &crate::data::prompt::Prompt<D>,
+    ) -> Result<D, crate::command::error::CommandError> {
+        self.0.pick_from_prompt(prompt)
+    }
+    fn text(
+        &mut self,
+        prompt: &crate::data::prompt::TextPrompt,
+    ) -> Result<Option<String>, crate::command::error::CommandError> {
+        self.0.ask_text_prompt(prompt)
     }
 }
 

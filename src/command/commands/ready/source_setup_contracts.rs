@@ -46,12 +46,15 @@ macro_rules! sandbox {
 // ─── Scripted frontend ────────────────────────────────────────────────────
 
 /// Answers image-source prompts from a script and records every prompt.
-/// Panics when asked more often than scripted, so "at most once" holds.
+/// Panics when asked more often than scripted, so "at most once" holds —
+/// unless `interrupted`, when the question after the script is interrupted
+/// (Ctrl-C) instead.
 #[derive(Default)]
 struct Scripted {
     answers: VecDeque<ImageSourceAnswer>,
     prompts: Vec<ImageSourcePrompt>,
     messages: Vec<UserMessage>,
+    interrupted: bool,
 }
 
 impl Scripted {
@@ -113,11 +116,16 @@ impl ReadyFrontend for Scripted {
     }
     fn report_phase(&mut self, _: &crate::data::ready_phase::ReadyPhase) {}
     fn report_summary(&mut self, _: &crate::data::ready_summary::ReadySummary) {}
-    fn ask_image_source(&mut self, prompt: &ImageSourcePrompt) -> ImageSourceAnswer {
+    fn ask_image_source(
+        &mut self,
+        prompt: &ImageSourcePrompt,
+    ) -> Result<ImageSourceAnswer, crate::engine::error::EngineError> {
         self.prompts.push(prompt.clone());
-        self.answers
-            .pop_front()
-            .unwrap_or_else(|| panic!("unexpected image-source prompt: {prompt:?}"))
+        match self.answers.pop_front() {
+            Some(answer) => Ok(answer),
+            None if self.interrupted => Err(crate::command::error::CommandError::Aborted.into()),
+            None => panic!("unexpected image-source prompt: {prompt:?}"),
+        }
     }
 }
 
@@ -727,16 +735,11 @@ fn declining_the_preview_writes_nothing() {
 }
 
 #[tokio::test]
-async fn cancel_at_either_stage_writes_nothing_and_ready_reports_the_missing_source() {
-    let s = sandbox!("cancel_at_either_stage_writes_nothing_and_ready_reports_the_missing_source");
+async fn an_answer_out_of_its_stage_writes_nothing_and_ready_reports_the_missing_source() {
+    let s =
+        sandbox!("an_answer_out_of_its_stage_writes_nothing_and_ready_reports_the_missing_source");
     let store = Arc::new(Store::default());
     for script in [
-        vec![ImageSourceAnswer::Cancelled],
-        vec![
-            docker_local(ImageSourceScope::Global),
-            ImageSourceAnswer::Cancelled,
-        ],
-        // An answer that does not belong to its stage is a cancel too.
         vec![ImageSourceAnswer::Confirmed],
         vec![
             docker_local(ImageSourceScope::Global),
@@ -765,25 +768,33 @@ async fn cancel_at_either_stage_writes_nothing_and_ready_reports_the_missing_sou
     s.finish();
 }
 
+/// Ctrl-C at either stage is not an answer: `ready` stops with `Aborted`
+/// and nothing is written.
 #[test]
-fn eof_at_either_stage_writes_nothing() {
-    let s = sandbox!("eof_at_either_stage_writes_nothing");
+fn an_interrupt_at_either_stage_stops_ready_and_writes_nothing() {
+    let s = sandbox!("an_interrupt_at_either_stage_stops_ready_and_writes_nothing");
     let store = Arc::new(Store::default());
-    for script in [
-        vec![ImageSourceAnswer::Eof],
-        vec![
-            docker_local(ImageSourceScope::Global),
-            ImageSourceAnswer::Eof,
-        ],
-    ] {
+    for script in [vec![], vec![docker_local(ImageSourceScope::Global)]] {
         let mut session = session(&s, true);
         let mut frontend = Scripted::new(script);
-        let resolved = resolve_local(&mut session, &store, &flags(), &mut frontend);
-        assert_eq!(
-            frontend.texts(MessageLevel::Info),
-            ["ready: input ended; configuration unchanged."]
+        frontend.interrupted = true;
+        let name = agent("claude");
+        let result = resolve_builtin_inputs(
+            &mut session,
+            store.as_ref(),
+            &name,
+            SourceSetupPolicy {
+                flags: &flags(),
+                headless: None,
+                local_user: true,
+            },
+            &mut frontend,
         );
-        assert_eq!(resolved.image_source, None);
+        assert!(matches!(
+            result,
+            Err(crate::command::error::CommandError::Aborted)
+        ));
+        assert!(frontend.texts(MessageLevel::Info).is_empty());
         assert_eq!(bytes(&global_path(&s)), None);
         assert_eq!(bytes(&repo_path(&s)), None);
     }

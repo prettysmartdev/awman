@@ -79,20 +79,20 @@ fn render(
                 .map(R::Secret)
                 .unwrap_or(R::Dismissed)
         }
+        // A list's rows are data with no keys of their own: a number picks
+        // one, a typo asks again, and an empty line or Esc dismisses —
+        // nothing is picked on the person's behalf.
         DialogRequest::ListPicker { title, items } => {
             let shown: Vec<String> = items.iter().map(|item| safe_line(item)).collect();
             let shown: Vec<&str> = shown.iter().map(String::as_str).collect();
-            helpers::pick_numbered(&safe_line(&title), &shown, 1)?
-                .and_then(|n| n.checked_sub(1))
-                .filter(|n| *n < items.len())
+            helpers::pick_numbered(&safe_line(&title), &shown)?
                 .map(R::Index)
                 .unwrap_or(R::Dismissed)
         }
         DialogRequest::KindSelect { title, options } => {
-            let labels: Vec<&str> = options.iter().map(|(_, label)| label.as_str()).collect();
-            helpers::pick_numbered(&title, &labels, 1)?
-                .and_then(|n| n.checked_sub(1))
-                .filter(|n| *n < options.len())
+            let shown: Vec<String> = options.iter().map(|(_, label)| safe_line(label)).collect();
+            let shown: Vec<&str> = shown.iter().map(String::as_str).collect();
+            helpers::pick_numbered(&safe_line(&title), &shown)?
                 .map(R::Index)
                 .unwrap_or(R::Dismissed)
         }

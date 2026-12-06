@@ -63,13 +63,14 @@ pub(crate) async fn prepare(
             });
         }
         // The command's own outputs directory exists (and is listed by the
-        // API) whether or not this runtime can mount it.
-        crate::data::fs::command_outputs::prepare_output_dir(dir, true).map_err(|source| {
-            crate::data::error::DataError::Io {
-                path: dir.clone(),
-                source,
-            }
-        })?;
+        // API) whether or not this runtime can mount it. Clearing a previous
+        // attempt's tree is blocking file I/O, so it runs off the executor.
+        let dir = dir.clone();
+        super::off_executor(move || {
+            crate::data::fs::command_outputs::prepare_output_dir(&dir, true)
+                .map_err(|source| crate::data::error::DataError::Io { path: dir, source }.into())
+        })
+        .await?;
     }
 
     // Worktrees. A named project's are held by the tail until a container

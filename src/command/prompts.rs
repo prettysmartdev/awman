@@ -33,9 +33,20 @@ use crate::engine::workflow::actions::{
 };
 use std::path::{Path, PathBuf};
 
+mod confirm;
+mod image_source;
 mod workflow;
 mod worktree;
 
+pub use confirm::{
+    browser_link_approval, clean_confirm, delete_task_dir, squad_non_git_workspace,
+    squad_parent_directory_workspace, squad_replace_agent_pool, squad_replace_overlays,
+    squad_use_global_config,
+};
+pub use image_source::{
+    image_source_builder, image_source_field, image_source_kind, image_source_save,
+    image_source_scope,
+};
 pub use workflow::{
     board_action, confirm_resume, dynamic_resume_unavailable, step_confirm_action,
     workflow_control_board, workflow_resume, workflow_step_confirm, yolo_countdown,
@@ -186,12 +197,12 @@ pub fn squad_task_mount_scope() -> Prompt<MountScope> {
 
 /// How `awman init` should proceed when it finds no project Dockerfile.
 ///
-/// `default_on_dismiss` is `Some(CreateNew)`: the bundled template is what
-/// every headless profile answers here
-/// ([`HeadlessDefaults::dockerfile_setup`](crate::command::headless::HeadlessDefaults::dockerfile_setup)),
-/// it is the only choice that leaves init able to finish, and it writes a
-/// file the user can replace or delete. Walking away from the question is not
-/// a reason to leave a repository half-initialised.
+/// `default_on_dismiss` is `Some(Skip)`: walking away from a question writes
+/// no file, so a dismissal leaves the repository without a Dockerfile and init
+/// reports the step as skipped. A headless run that cannot ask is a different
+/// thing — the profile's answer
+/// ([`HeadlessDefaults::dockerfile_setup`](crate::command::headless::HeadlessDefaults::dockerfile_setup))
+/// is `CreateNew`, so scripted inits still finish with the template.
 ///
 /// The title names no path: the resolved Dockerfile path is a fact the engine
 /// hands the frontend separately, and a frontend shows it beside the
@@ -217,9 +228,44 @@ pub fn dockerfile_setup() -> Prompt<DockerfileSetupChoice> {
                 DockerfileSetupChoice::Skip,
             ),
         ],
-        Some(DockerfileSetupChoice::CreateNew),
+        Some(DockerfileSetupChoice::Skip),
     )
 }
+
+/// The path asked after "use an existing Dockerfile". No default: an empty or
+/// dismissed answer names no file, which
+/// [`DockerfileSetupChoice::decide`] reads as the setup question's dismissal
+/// (`Skip`), so nothing is written.
+pub fn existing_dockerfile_path() -> TextPrompt {
+    TextPrompt::new(
+        "Dockerfile path",
+        "Path to your Dockerfile, relative to the repository root.",
+        None,
+    )
+}
+
+/// `awman init`: an optional work items directory. Empty skips it.
+pub fn work_items_dir() -> TextPrompt {
+    TextPrompt::new(
+        "Work items directory",
+        "Configure a work items directory? Path relative to the repository root; \
+         leave empty to skip.",
+        None,
+    )
+}
+
+/// `awman init`: the template new work items start from. Empty means none.
+pub fn work_item_template() -> TextPrompt {
+    TextPrompt::new(
+        "Work item template",
+        "Path to the work item template; leave empty for none.",
+        None,
+    )
+}
+
+/// The title of the foreground queue's work-item picker. The rows are the
+/// queue's own; a frontend lists them and returns the picked index.
+pub const QUEUE_ITEM_PICKER_TITLE: &str = "Pick a work item";
 
 /// `awman init` found an `aspec/` folder. `default_on_dismiss` is `false`:
 /// walking away keeps the user's specification files.

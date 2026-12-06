@@ -53,8 +53,9 @@ pub trait ReadyFrontend: AgentImageFrontend {
     /// Called only by Layer 2's `ReadyCommand`, at most once per stage per
     /// run. A frontend displays the request and returns what the person
     /// chose; it never validates, picks a destination, or writes
-    /// configuration. Infallible on purpose: an I/O or channel failure is
-    /// `Cancelled` (or `Eof` for ended input).
+    /// configuration. A dismissal or ended input is a non-writing answer;
+    /// an interrupt (Ctrl-C, a cancelled command, a closed dialog channel)
+    /// is an error, never an answer, and `ready` stops.
     ///
     /// The default never prompts: every frontend that does not override this
     /// (API, session setup, test fakes, the headless wrapper) answers
@@ -62,7 +63,7 @@ pub trait ReadyFrontend: AgentImageFrontend {
     fn ask_image_source(
         &mut self,
         _prompt: &crate::data::config::image_source_prompt::ImageSourcePrompt,
-    ) -> crate::data::config::image_source_prompt::ImageSourceAnswer {
-        crate::data::config::image_source_prompt::ImageSourceAnswer::Unavailable
+    ) -> Result<crate::data::config::image_source_prompt::ImageSourceAnswer, EngineError> {
+        Ok(crate::data::config::image_source_prompt::ImageSourceAnswer::Unavailable)
     }
 }

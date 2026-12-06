@@ -77,50 +77,24 @@ impl WorkflowFrontend for CliFrontend {
         // instead of being forwarded into the container. The container is
         // left running; we rebind below if the user keeps it running.
         let was_bound = self.unbind_container_stdio();
-        let step_name = available.focused_step_label().to_string();
-        let mut lines_printed = 0;
-        let mut action = None;
-        if let Some(advance) = &available.simple_advance {
-            let confirm = prompts::workflow_step_confirm(
-                advance.completed_step.clone(),
-                advance.next_step.clone(),
-            );
-            eprintln!("awman: {}", confirm.question);
-            let (response, lines) = read_workflow_choice(&confirm.choices, &confirm.dismiss_label)?;
-            lines_printed += lines + 1;
-            action = prompts::step_confirm_action(&response, available);
-        }
-        let action = match action {
-            Some(action) => action,
-            None => {
-                let board = prompts::workflow_control_board(
-                    &step_name,
-                    available,
-                    available
-                        .reported_status
-                        .as_ref()
-                        .map(crate::frontend::program_status_text::status_line),
-                );
-                let heading = control_board_heading(&board);
-                for line in &heading {
-                    eprintln!("{line}");
+        let (action, lines_printed) = match read_board_action(available) {
+            Ok(read) => read,
+            Err(error) => {
+                // A failed read must not leave a running container's PTY
+                // unbound. Ctrl-C (`Aborted`) stops the command, which tears
+                // the container down, so there is nothing to rebind to.
+                if was_bound && rebinds_after(&error) {
+                    self.rebind_container_stdio();
                 }
-                let (response, lines) = read_workflow_choice(&board.choices, &board.dismiss_label)?;
-                lines_printed += heading.len() + lines;
-                prompts::board_action(response, available)
+                return Err(error.into());
             }
         };
 
-        // If the user chose to keep the still-running container (Dismiss, or
-        // Continue which injects a prompt and keeps the container alive),
-        // erase the menu we printed and rebind stdio. For any other action,
-        // the engine will cancel the container or transition to a new step,
-        // so leaving stdio unbound is correct.
-        let resumes_container = matches!(
-            &action,
-            NextAction::Dismiss | NextAction::ContinueInCurrentContainer { .. }
-        );
-        if was_bound && resumes_container {
+        // If the user chose to keep the still-running container, erase the
+        // menu we printed and rebind stdio. For any other action, the engine
+        // will cancel the container or transition to a new step, so leaving
+        // stdio unbound is correct.
+        if was_bound && resumes_container(&action) {
             erase_lines_above(lines_printed);
             self.rebind_container_stdio();
         }
@@ -454,6 +428,59 @@ fn control_board_heading(board: &WorkflowControlBoardState) -> Vec<String> {
     lines
 }
 
+/// Ask the step-complete question (when the engine offers a simple advance)
+/// and, unless it settled the action, the Workflow Control Board. The action
+/// and how many lines were printed.
+fn read_board_action(available: &AvailableActions) -> Result<(NextAction, usize), CommandError> {
+    let step_name = available.focused_step_label().to_string();
+    let mut lines_printed = 0;
+    if let Some(advance) = &available.simple_advance {
+        let confirm = prompts::workflow_step_confirm(
+            advance.completed_step.clone(),
+            advance.next_step.clone(),
+        );
+        eprintln!("awman: {}", confirm.question);
+        let (response, lines) = read_workflow_choice(&confirm.choices, &confirm.dismiss_label)?;
+        lines_printed += lines + 1;
+        if let Some(action) = prompts::step_confirm_action(&response, available) {
+            return Ok((action, lines_printed));
+        }
+    }
+    let board = prompts::workflow_control_board(
+        &step_name,
+        available,
+        available
+            .reported_status
+            .as_ref()
+            .map(crate::frontend::program_status_text::status_line),
+    );
+    let heading = control_board_heading(&board);
+    for line in &heading {
+        eprintln!("{line}");
+    }
+    let (response, lines) = read_workflow_choice(&board.choices, &board.dismiss_label)?;
+    lines_printed += heading.len() + lines;
+    Ok((prompts::board_action(response, available), lines_printed))
+}
+
+/// Whether `action` keeps the still-running container, so the CLI rebinds
+/// its PTY: Dismiss, Continue (which injects a prompt), and a retry of a
+/// failed step, which the engine also waits on in the same container.
+fn resumes_container(action: &NextAction) -> bool {
+    matches!(
+        action,
+        NextAction::Dismiss
+            | NextAction::ContinueInCurrentContainer { .. }
+            | NextAction::RetryFailedStep { .. }
+    )
+}
+
+/// Whether a failed board read leaves the container running, so its PTY is
+/// rebound before the error returns. An interrupt stops the command.
+fn rebinds_after(error: &CommandError) -> bool {
+    !matches!(error, CommandError::Aborted)
+}
+
 /// Show a workflow question's choices under their Layer 2 keys and read
 /// one. Unavailable choices are listed with their reasons and cannot be
 /// typed. Returns the answer as the dialog response the TUI would send
@@ -503,4 +530,34 @@ fn erase_lines_above(n: usize) {
     let mut err = std::io::stderr().lock();
     let _ = write!(err, "\x1b[{n}F\x1b[J");
     let _ = err.flush();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A retry waits on the same container, as Dismiss and Continue do, so
+    /// the CLI rebinds its PTY; actions that end or replace it do not.
+    #[test]
+    fn a_retried_step_rebinds_the_container_like_dismiss() {
+        assert!(resumes_container(&NextAction::RetryFailedStep {
+            step_name: "build".into()
+        }));
+        assert!(resumes_container(&NextAction::Dismiss));
+        assert!(resumes_container(&NextAction::ContinueInCurrentContainer {
+            prompt: "go on".into()
+        }));
+        assert!(!resumes_container(&NextAction::Abort));
+    }
+
+    /// A board read that fails for any reason but Ctrl-C leaves the
+    /// container running, so its PTY is rebound before the error returns.
+    #[test]
+    fn a_failed_board_read_rebinds_unless_interrupted() {
+        assert!(!rebinds_after(&CommandError::Aborted));
+        assert!(rebinds_after(&CommandError::InteractiveInputUnavailable {
+            prompt: "Workflow Control".into()
+        }));
+        assert!(rebinds_after(&CommandError::Other("stdin closed".into())));
+    }
 }

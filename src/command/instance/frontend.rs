@@ -368,41 +368,13 @@ impl InstanceCommandFrontend {
             .is_none_or(|s| s.state == ProgramState::Working)
     }
 
-    /// Draw a `Prompt<D>` as a `KindSelect` dialog and map the answer back.
-    ///
-    /// The one place the TUI turns a prompt into a modal: the title and the
-    /// keyed labels come from `command::prompts`, and a dismissal means
-    /// `default_on_dismiss` — or `Aborted` when the prompt has none (F-19).
-    /// Nothing here is copy, and no `D` is constructed from a string.
-    pub(crate) fn pick_from_prompt<D: Clone>(
-        &self,
-        prompt: &crate::data::prompt::Prompt<D>,
-    ) -> Result<D, CommandError> {
-        let response = self.ask_dialog(DialogRequest::KindSelect {
-            title: prompt.title.clone(),
-            options: prompt
-                .choices
-                .iter()
-                .map(|choice| (choice.key.to_string(), choice.label.clone()))
-                .collect(),
-        })?;
-        let answer = match response {
-            DialogResponse::Char(key) => prompt.answer_for_key(key),
-            DialogResponse::Index(index) => prompt.answer_at(index),
-            _ => None,
-        };
-        match answer.or_else(|| prompt.default_on_dismiss.clone()) {
-            Some(value) => Ok(value),
-            None => Err(CommandError::Aborted),
-        }
-    }
-
     /// Draw a `Prompt<D>` as a `Custom` dialog — title, body, one line per
     /// choice under its own hotkey, and Esc named after the dismissal answer
     /// — and map the answer back. The one renderer for every keyed question
     /// the TUI, the web and a relayed CLI are asked. A dismissal means
-    /// `default_on_dismiss`, and `Aborted` when the prompt has none, exactly
-    /// as in `pick_from_prompt`; an interrupt is `Aborted` (`ask_dialog`).
+    /// `default_on_dismiss`, and `Aborted` when the prompt has none; an
+    /// interrupt is `Aborted` (`ask_dialog`). There is no other prompt
+    /// renderer, so a question is never a numbered list with a default row.
     pub(crate) fn pick_from_keyed_prompt<D: Clone + PartialEq>(
         &self,
         prompt: &crate::data::prompt::Prompt<D>,
@@ -625,11 +597,13 @@ impl CommandFrontend for InstanceCommandFrontend {
         &mut self,
         items: &[crate::command::daemon_api::worker_pull::QueueRow],
     ) -> Result<Option<String>, CommandError> {
-        let answer = self.ask_dialog(DialogRequest::KindSelect {
-            title: "Pick a work item".into(),
-            options: items
+        // The rows are data, not keyed choices: a list the person moves
+        // through. A dismissal picks nothing.
+        let answer = self.ask_dialog(DialogRequest::ListPicker {
+            title: crate::command::prompts::QUEUE_ITEM_PICKER_TITLE.into(),
+            items: items
                 .iter()
-                .map(|row| (row.id.clone(), format!("{} · {}", row.title, row.server)))
+                .map(|row| format!("{} · {}", row.title, row.server))
                 .collect(),
         })?;
         Ok(match answer {

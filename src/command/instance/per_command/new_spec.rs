@@ -37,7 +37,7 @@ impl NewSpecFrontend for InstanceCommandFrontend {
         prompt: &crate::data::prompt::Prompt<WorkItemKind>,
     ) -> Result<WorkItemKind, CommandError> {
         // No dismissal default on this prompt: abandoning the interview
-        // abandons it, which is what `pick_from_prompt` does with a `None`.
-        self.pick_from_prompt(prompt)
+        // abandons it, which is what `pick_from_keyed_prompt` does with a `None`.
+        self.pick_from_keyed_prompt(prompt)
     }
 }

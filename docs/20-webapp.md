@@ -39,7 +39,7 @@ interactive terminal on the daemon's computer:
 awman link web-<code>
 ```
 
-Review the requesting origin and approve the request at the CLI prompt. A
+Review the requesting origin and approve the request at the CLI prompt by typing **y**. Typing **n**, an empty answer, Esc or the end of input denies it; anything else is asked again. Ctrl+C stops `awman link` without sending a decision. A
 browser grant authorizes that browser for the engine on that listener. Grants
 last twelve hours and are dropped when the daemon stops. Within those twelve
 hours, reloading the page does not need a new approval; see

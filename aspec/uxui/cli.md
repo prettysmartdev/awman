@@ -437,16 +437,34 @@ code-keyed table to the relayed code and message.
   and a local CLI. Layer 2 always names Esc: `dismiss_label` is the label of
   the prompt's dismissal answer, or `prompts::ABORT_LABEL` ("Cancel") when
   dismissing aborts; every frontend shows that label and none has a
-  fallback of its own. A `'\n'` choice is answered with Enter in every
+  fallback of its own. A `'
+'` choice is answered with Enter in every
   frontend (a gated one only once the review's body has been read); a
   single-key `custom` question also takes Enter as its one choice, and any
   other multi-key question requires its key. The CLI reads a typed key or
-  its number; an empty answer is the `'\n'` choice when the prompt has
+  its number; an empty answer is the `'
+'` choice when the prompt has
   one, otherwise the dismissal when it answers one of the choices, and
   anything else (including an empty answer to a question whose dismissal
-  aborts) is asked again. Ctrl-C aborts the
-  command (exit 130) and is never an answer. A commit message dismissed with
-  Esc commits nothing.
+  aborts) is asked again. Ctrl-C aborts the command (exit 130) and is never
+  an answer — in the TUI too, where Ctrl-C at any command dialog interrupts
+  the command and Esc is the dismissal. A commit message dismissed with Esc
+  commits nothing. A text question prints its title once, its body, the
+  default an empty line takes, and the CLI's own dismissal key; Layer 2 text
+  names no key.
+- Init's Dockerfile question, `new spec`'s kind, the squad interview's
+  workspace, mount-scope and yes/no steps, `squad remove`'s directory
+  question, `clean`'s confirmation, browser-link approval and `ready`'s
+  image-source questions are all such keyed prompts. Dismissing init's
+  Dockerfile question (or the path after "use an existing one") skips the
+  step and writes no file; a headless run still answers `CreateNew`.
+  Dismissing any image-source question leaves the source unconfigured and
+  writes nothing. Browser-link approval grants only on its approve key; any
+  dismissal or ended input denies, a stdin that is not a terminal is refused,
+  and Ctrl-C aborts without sending a decision.
+- A relayed list of data rows (`ListPicker`, the queue's work-item picker)
+  is numbered with no default: an empty line or Esc dismisses and a typo is
+  asked again.
   Workflow-control routing belongs to the command lifetime: replacing a
   container must neither invalidate its sender nor discard queued Ctrl-W
   requests. Container-specific status feeds remain scoped to their launch.

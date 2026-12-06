@@ -47,14 +47,14 @@ pub(in crate::frontend::tui) fn handle(app: &mut App, action: Action) {
         Action::PreviousTab => app.switch_to_prev_tab(),
         Action::NextTab => app.switch_to_next_tab(),
         Action::CloseTabOrQuit => {
+            // Ctrl-C at a command's question interrupts the command: it is
+            // never an answer, so no dialog takes its dismissal default here
+            // (`ask_dialog` maps `Interrupted` to `Aborted`). Esc stays the
+            // dismissal.
             if app.command_dialog_active {
-                if matches!(app.active_dialog, Some(Dialog::Review(_))) {
-                    app.send_dialog_response(DialogResponse::Interrupted);
-                    app.active_dialog = None;
-                    app.command_dialog_active = false;
-                } else {
-                    dialog_router::dismiss_dialog(app);
-                }
+                app.send_dialog_response(DialogResponse::Interrupted);
+                app.active_dialog = None;
+                app.command_dialog_active = false;
                 return;
             }
             // Second Ctrl-C while QuitConfirm or CloseTabConfirm is open
