@@ -154,18 +154,10 @@ pub(crate) fn render_fatal_error(title: &str, body: &str, area: Rect, frame: &mu
     frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
 }
 
-pub(crate) fn render_notice(
-    title: &str,
-    body: &str,
-    copy_key: Option<&String>,
-    copy_zshrc_snippet: Option<&String>,
-    area: Rect,
-    frame: &mut Frame,
-) {
+pub(crate) fn render_notice(title: &str, body: &str, area: Rect, frame: &mut Frame) {
     let body_lines = body.lines().count() as u16;
     let title_w = unicode_width::UnicodeWidthStr::width(title) as u16 + 4;
-    // The squad key snippet contains a box-drawn banner and an indented
-    // export line; size to the widest line so neither wraps.
+    // Size to the widest line so none wraps.
     let max_body_width = body
         .lines()
         .map(unicode_width::UnicodeWidthStr::width)
@@ -176,28 +168,12 @@ pub(crate) fn render_notice(
         .saturating_add(6)
         .max(55)
         .min(area.width.saturating_sub(4));
-    // One hint line always ("[Enter] dismiss"), plus one more for
-    // each copy action this notice actually offers.
-    let hint_lines = 1 + copy_key.is_some() as u16 + copy_zshrc_snippet.is_some() as u16;
-    let height = (body_lines + 5 + hint_lines)
-        .min(area.height.saturating_sub(2))
-        .max(8);
+    // One hint line: "[Enter] dismiss".
+    let height = (body_lines + 6).min(area.height.saturating_sub(2)).max(8);
     let dialog_area = dialogs::centered_fixed(width, height, area);
     let inner = dialogs::render_dialog_frame(title, Color::Yellow, dialog_area, frame);
     let mut lines: Vec<Line> = body.lines().map(Line::from).collect();
     lines.push(Line::from(""));
-    if copy_key.is_some() {
-        lines.push(Line::from(Span::styled(
-            "  [c] copy key",
-            Style::default().fg(Color::DarkGray),
-        )));
-    }
-    if copy_zshrc_snippet.is_some() {
-        lines.push(Line::from(Span::styled(
-            "  [z] copy .zshrc snippet",
-            Style::default().fg(Color::DarkGray),
-        )));
-    }
     lines.push(Line::from(Span::styled(
         "  [Enter] dismiss",
         Style::default().fg(Color::DarkGray),

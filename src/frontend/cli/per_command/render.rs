@@ -115,17 +115,11 @@ fn render_clean(_o: &crate::command::commands::clean::CleanOutcome) -> Option<St
 // confirmation, only when there's something interesting to say.
 
 fn render_chat(o: &ChatOutcome) -> Option<String> {
-    match o.exit_code {
-        Some(0) | None => None,
-        Some(code) => Some(format!("Chat session ended with exit code {code}.")),
-    }
+    (o.exit_code != 0).then(|| format!("Chat session ended with exit code {}.", o.exit_code))
 }
 
 fn render_exec_prompt(o: &ExecPromptOutcome) -> Option<String> {
-    match o.exit_code {
-        Some(0) | None => None,
-        Some(code) => Some(format!("exec prompt ended with exit code {code}.")),
-    }
+    (o.exit_code != 0).then(|| format!("exec prompt ended with exit code {}.", o.exit_code))
 }
 
 fn render_exec_workflow(o: &ExecWorkflowOutcome) -> Option<String> {

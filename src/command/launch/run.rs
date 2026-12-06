@@ -82,8 +82,8 @@ pub(crate) async fn run(
             .automation_finished
             .as_ref()
             .and_then(|f| f.final_message.clone()),
-        agent: Some(admitted.agent.as_str().to_string()),
-        exit_code: Some(exit_code),
+        agent: admitted.agent.as_str().to_string(),
+        exit_code,
     })
 }
 

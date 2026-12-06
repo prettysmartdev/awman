@@ -418,7 +418,7 @@ pub enum EngineError {
     #[error("remote connection refused: {0}")]
     RemoteConnectionRefused(String),
 
-    #[error("remote returned status {status}: {body}")]
+    #[error("remote returned HTTP {status}: {body}")]
     RemoteHttpStatus { status: u16, body: String },
 
     #[error("malformed SSE event from remote: {0}")]
@@ -901,7 +901,8 @@ impl EngineError {
     /// `aspec/uxui/cli.md`: 3 only when a Docker or Apple Containers CLI
     /// backend is missing or failing, 2 for input/runtime refusals, 4 for missing
     /// agents, and 1 for other engine failures. It
-    /// lives beside `Display` so every frontend reads the same mapping.
+    /// lives beside `Display` so every frontend reads the same mapping, and
+    /// is exhaustive on purpose: a new variant must pick its class here.
     pub fn exit_code(&self) -> u8 {
         match self {
             // A referenced agent that does not exist is "resource missing",
@@ -920,17 +921,112 @@ impl EngineError {
             | EngineError::SbxSandboxBusy { .. }
             | EngineError::AgentDefinitionUntrusted { .. }
             | EngineError::CustomAgentRuntimeUnsupported { .. }
-            // A contradictory mode selector is invalid usage (WI 0070).
-            | EngineError::AgentModeConflict { .. } => 2,
-            // A refused or failed in-place catalog upgrade is an ordinary
-            // engine failure, never "Docker is missing" (3).
-            EngineError::BuiltinCatalogMismatch { .. }
+            // A contradictory or unsupported mode selection is invalid usage
+            // (WI 0070), refused before anything is prepared.
+            | EngineError::AgentModeConflict { .. }
+            | EngineError::AgentModeUnsupported { .. } => 2,
+            // A workflow definition the user must fix is invalid usage; any
+            // other Layer 0 failure is an engine failure.
+            EngineError::Data(e) => e.exit_code(),
+            // Every other engine failure, including a refused or failed
+            // in-place catalog upgrade (never "Docker is missing", 3) and a
+            // failed sandbox policy apply.
+            EngineError::ProjectPlanMissing
+            | EngineError::ProjectPromptUndeliverable { .. }
+            | EngineError::ProjectAgentDirsUnsupported { .. }
+            | EngineError::ProjectWorkspace(..)
+            | EngineError::NativeResumeUnsupported { .. }
+            | EngineError::ExecutionStreamFailed { .. }
+            | EngineError::Io { .. }
+            | EngineError::Git(..)
+            | EngineError::GitLocalTimeout
+            | EngineError::GitAuth { .. }
+            | EngineError::GitTransport { .. }
+            | EngineError::GitRejected { .. }
+            | EngineError::MergeFailed(..)
+            | EngineError::MergeRefConflict { .. }
+            | EngineError::AgentTerminalStarting { .. }
+            | EngineError::Sandbox(..)
+            | EngineError::AcpUnsupported { .. }
+            | EngineError::Acp(..)
+            | EngineError::AcpOverflow { .. }
+            | EngineError::OptionVariantMismatch { .. }
+            | EngineError::ContainerImageNotFound { .. }
+            | EngineError::ConflictingOptions(..)
+            | EngineError::MissingRequiredOption(..)
+            | EngineError::OptionNotSupportedByBackend { .. }
+            | EngineError::BackendUnsupportedOnPlatform { .. }
+            | EngineError::SbxPolicyApplyFailed { .. }
+            | EngineError::InvalidAdvanceAction(..)
+            | EngineError::UnsupportedWorkflowSchemaVersion { .. }
+            | EngineError::WorkflowResumeIncompatible(..)
+            | EngineError::PlanModeUnsupported { .. }
+            | EngineError::NativePlanRouteUnsupported { .. }
+            | EngineError::AgentRequiresProjectImage { .. }
+            | EngineError::Network(..)
+            | EngineError::ImageSourceFailure { .. }
+            | EngineError::Auth(..)
+            | EngineError::Config(..)
+            | EngineError::SkillMaskRefused(..)
+            | EngineError::HostSettings { .. }
+            | EngineError::HostEntryRefused { .. }
+            | EngineError::AgentDockerfileDownloadFailed { .. }
+            | EngineError::AgentImageBuildFailed { .. }
+            | EngineError::ImageBuildExitNonzero { .. }
+            | EngineError::CustomAgentImageFailed { .. }
+            | EngineError::BaseImageBuildFailed { .. }
+            | EngineError::RepoTree(..)
+            | EngineError::LocalDockerUnavailable(..)
+            | EngineError::SquadRuntimeUnsupported { .. }
+            | EngineError::SquadDaemonConflict(..)
+            | EngineError::SquadDaemonStartup(..)
+            | EngineError::SquadDaemonUnreachable(..)
+            | EngineError::NotImplemented(..)
+            | EngineError::UnsupportedOnRuntime { .. }
+            | EngineError::ImageHomeUnknown { .. }
+            | EngineError::RemoteTimeout
+            | EngineError::RemoteConnectionRefused(..)
+            | EngineError::RemoteHttpStatus { .. }
+            | EngineError::MalformedSseEvent(..)
+            | EngineError::RemoteTransport(..)
+            | EngineError::RemoteProtocol(..)
+            | EngineError::BuiltinRuntimeUnavailable { .. }
+            | EngineError::AmbientRuntimeOverride { .. }
+            | EngineError::MountOutsideAuthority { .. }
+            | EngineError::MountAuthorityRevalidationRequired { .. }
+            | EngineError::ToolRestrictionFlagMissing { .. }
+            | EngineError::YoloDisallowedToolsUnsupported { .. }
+            | EngineError::UnsupportedImageSource { .. }
+            | EngineError::ImageSourceBlocked { .. }
+            | EngineError::ImageSourceUnconfigured { .. }
+            | EngineError::ImageDigestMismatch { .. }
+            | EngineError::ImagePlatformMismatch { .. }
+            | EngineError::ImageArchiveRejected { .. }
+            | EngineError::InsufficientDiskSpace { .. }
+            | EngineError::UnsupportedResourceRequest { .. }
+            | EngineError::SocketPathTooLong { .. }
+            | EngineError::WorkerProtocolMismatch { .. }
+            | EngineError::BuiltinCatalogMismatch { .. }
             | EngineError::BuiltinCatalogUpgradeBlocked { .. }
             | EngineError::BuiltinCatalogBackupExists { .. }
-            | EngineError::MergeRefConflict { .. } => 1,
-            // A failed policy apply is an engine failure of this launch.
-            EngineError::SbxPolicyApplyFailed { .. } => 1,
-            _ => 1,
+            | EngineError::BuiltinAgentReplaced { .. }
+            | EngineError::BuiltinTargetUnreleased { .. }
+            | EngineError::BuiltinAttachUnavailable { .. }
+            | EngineError::BuiltinImageNotImported { .. }
+            | EngineError::BuiltinImageNeedsPreparation { .. }
+            | EngineError::BuiltinBlockingContextUnsupported
+            | EngineError::BuiltinSandboxExists { .. }
+            | EngineError::ImageNotCached { .. }
+            | EngineError::SourceImageNotFound { .. }
+            | EngineError::AppleImageStoreFailed { .. }
+            | EngineError::AppleImageContentMissing { .. }
+            | EngineError::ImageAcquisitionCancelled
+            | EngineError::ImageBuildTimedOut
+            | EngineError::BuilderUnavailable { .. }
+            | EngineError::ImageBuilder(..)
+            | EngineError::AgentDefinitionInvalid { .. }
+            | EngineError::Caller(..)
+            | EngineError::Other(..) => 1,
         }
     }
 

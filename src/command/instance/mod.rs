@@ -39,6 +39,7 @@ mod queue;
 pub mod relay;
 pub mod remote;
 
+use crate::data::project::ProjectErrorCode;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -1161,7 +1162,9 @@ impl EngineInstance {
         let env = (self.env)();
         let store = match ProjectStore::from_env(&env) {
             Ok(store) => store,
-            Err(e) => return ProjectResult::error("project_unavailable", e.to_string()),
+            Err(e) => {
+                return ProjectResult::error(ProjectErrorCode::ProjectUnavailable, e.to_string())
+            }
         };
         let roots = self.project_launch_roots();
         let authorizer = match &roots {
@@ -1185,7 +1188,7 @@ impl EngineInstance {
         let revision = crate::command::project::ops::revision_from_wire;
         let live = self.live_sessions();
         let ok = |response| ProjectResult::Ok { response };
-        let command_error = |e: CommandError| ProjectOpError::from(e).to_result();
+        let command_error = |e: CommandError| ProjectResult::failed(e.code(), e.to_string());
         let result = match request {
             ProjectRequest::List => ok(ProjectResponse::List {
                 projects: ops.list().to_wire(&view_authorizer),

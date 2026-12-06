@@ -257,9 +257,10 @@ pub async fn agent_selects_its_own_definition(
         let (exit, text) = run(&s, &env, &repo, &args);
         let calls = calls_since(&w.docker, m);
         let launched = launches(&calls);
-        // OpenCode 1.x has no --yolo: an explicit one is refused before launch.
+        // OpenCode 1.x has no --yolo: an explicit one is refused before
+        // launch, as invalid usage.
         if agent == "opencode" && !extra.is_empty() {
-            assert_eq!(exit, Exit::Code(1), "{text}");
+            assert_eq!(exit, Exit::Code(2), "{text}");
             assert!(text.contains("no equivalent of --yolo"), "{text}");
             assert!(launched.is_empty(), "{calls:#?}");
             continue;

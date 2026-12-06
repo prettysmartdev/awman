@@ -28,10 +28,6 @@ pub enum Dialog {
         title: String,
         body: String,
     },
-    YesNoCancel {
-        title: String,
-        body: String,
-    },
     TextInput {
         title: String,
         prompt: String,
@@ -119,20 +115,22 @@ pub enum Dialog {
         body: String,
     },
     /// One-shot informational modal with no command thread behind it: Enter and
-    /// Esc simply dismiss it. Used for the squad key-setup snippet, which must
-    /// be readable long enough to copy and must not scroll away in a status bar.
+    /// Esc simply dismiss it (e.g. a new tab that could not open).
     Notice {
         title: String,
         body: String,
-        /// The raw squad bearer key, when this notice is the key-setup
-        /// snippet — `[c]` copies it to the clipboard. `None` for notices
-        /// unrelated to a key (e.g. "daemon did not start"), which shows no
-        /// copy hint.
-        copy_key: Option<String>,
-        /// The bare shell export line alone, so `[z]` can copy just what
-        /// belongs in the rc file, without the banner and notes around it.
-        copy_zshrc_snippet: Option<String>,
     },
+}
+
+/// The TUI's own view of a running yolo countdown, derived each tick from
+/// the tab's (or focused slot's) countdown state. The engine never asks it
+/// as a question: it shows the countdown and lets the user cancel it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkflowYoloCountdownState {
+    pub step_name: String,
+    pub remaining_secs: u64,
+    /// Why the countdown runs; selects the wording.
+    pub kind: crate::data::workflow_state::CountdownKind,
 }
 
 /// The typed characters of a [`Dialog::SecretInput`]. Append-only editing, a

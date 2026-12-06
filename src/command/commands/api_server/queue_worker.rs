@@ -2211,7 +2211,7 @@ fn command_succeeded_for_push(
 ) -> bool {
     match result {
         Ok(CommandOutcome::ExecWorkflow(outcome)) => outcome.exit_code == Some(0),
-        Ok(CommandOutcome::ExecPrompt(outcome)) => outcome.exit_code == Some(0),
+        Ok(CommandOutcome::ExecPrompt(outcome)) => outcome.exit_code == 0,
         _ => false,
     }
 }
@@ -2756,8 +2756,8 @@ mod automation_completion_tests {
                     crate::command::commands::chat::ChatOutcome {
                         automation: Some(finished.automation.clone()),
                         automation_final_message: finished.final_message.clone(),
-                        agent: None,
-                        exit_code: Some(0),
+                        agent: "claude".into(),
+                        exit_code: 0,
                     },
                 ))
             };

@@ -749,14 +749,118 @@ export type InstanceDelta =
   | { delta: 'dialog_pending'; value: PendingDialog }
   | { delta: 'dialog_resolved'; value: { dialog_id: DialogId } };
 
-export type ProjectEntryStatus = { state: 'ready' | 'needs_approval' } | { state: 'unavailable'; code: string; message: string };
+// Rust: data::project::ProjectErrorCode (rename_all = snake_case)
+export type ProjectErrorCode =
+  | 'incompatible_repo_policy'
+  | 'invalid_request'
+  | 'not_found'
+  | 'project_admission_adoption_required'
+  | 'project_admission_caller_mismatch'
+  | 'project_admission_config_changed'
+  | 'project_admission_expired'
+  | 'project_admission_image_changed'
+  | 'project_admission_job_mismatch'
+  | 'project_admission_project_changed'
+  | 'project_admission_replayed'
+  | 'project_admission_revoked'
+  | 'project_admission_run_mismatch'
+  | 'project_admission_source_changed'
+  | 'project_admission_storage'
+  | 'project_admission_target_mismatch'
+  | 'project_admission_unauthorized'
+  | 'project_admission_unavailable'
+  | 'project_admission_unknown'
+  | 'project_admission_unsupported'
+  | 'project_admission_version_unsupported'
+  | 'project_admission_would_widen'
+  | 'project_agent_dirs_unsupported'
+  | 'project_agent_image_unavailable'
+  | 'project_already_approved'
+  | 'project_approval_baseline_invalid'
+  | 'project_authoring_refused'
+  | 'project_binding_duplicate'
+  | 'project_binding_id_duplicate'
+  | 'project_binding_not_git_root'
+  | 'project_binding_overlap'
+  | 'project_binding_submodule'
+  | 'project_binding_symlink'
+  | 'project_binding_unauthorized'
+  | 'project_binding_unavailable'
+  | 'project_config_invalid'
+  | 'project_config_key_invalid'
+  | 'project_config_metadata'
+  | 'project_config_scope'
+  | 'project_config_value_invalid'
+  | 'project_context_scope'
+  | 'project_default_agent_invalid'
+  | 'project_default_agent_scope'
+  | 'project_dir_conflict'
+  | 'project_dir_name_invalid'
+  | 'project_duplicate_id'
+  | 'project_in_use'
+  | 'project_integrity'
+  | 'project_invalid'
+  | 'project_io'
+  | 'project_job_admission_required'
+  | 'project_lease_unsupported'
+  | 'project_malformed'
+  | 'project_mount_scope_invalid'
+  | 'project_mount_scope_required'
+  | 'project_name_conflict'
+  | 'project_name_control_character'
+  | 'project_name_empty'
+  | 'project_name_invalid'
+  | 'project_name_reserved'
+  | 'project_name_too_long'
+  | 'project_needs_approval'
+  | 'project_no_bindings'
+  | 'project_not_found'
+  | 'project_observer_forbidden'
+  | 'project_operation_unavailable'
+  | 'project_order_invalid'
+  | 'project_owner_only'
+  | 'project_plan_missing'
+  | 'project_primary_not_in_project'
+  | 'project_primary_required'
+  | 'project_prompt_undeliverable'
+  | 'project_remote_mismatch'
+  | 'project_remote_missing'
+  | 'project_remote_url_invalid'
+  | 'project_repo_config_invalid'
+  | 'project_revision_conflict'
+  | 'project_root_not_absolute'
+  | 'project_runtime_unsupported'
+  | 'project_schema_unsupported'
+  | 'project_selector_conflict'
+  | 'project_selector_invalid'
+  | 'project_setup_missing'
+  | 'project_setup_not_project_owned'
+  | 'project_setup_source_invalid'
+  | 'project_slug_conflict'
+  | 'project_slug_duplicate'
+  | 'project_slug_invalid'
+  | 'project_symlink_escape'
+  | 'project_unavailable'
+  | 'project_use_marker_changed'
+  | 'project_use_owner_ambiguous'
+  | 'project_use_owner_live'
+  | 'project_use_runtime_live'
+  | 'project_use_runtime_unqueryable'
+  | 'project_workspace_invalid'
+  | 'project_worktree_branch_mismatch'
+  | 'project_worktree_failed'
+  | 'project_worktree_plain_directory'
+  | 'project_worktree_recreate_blocked'
+  | 'workflow_run_in_progress';
+
+export type ProjectEntryStatus = { state: 'ready' | 'needs_approval' } | { state: 'unavailable'; code: ProjectErrorCode; message: string };
 export type ProjectSetupSource = 'primaryRepo' | 'project';
 export interface ProjectRepoView { id: Uuid; slug: string; root_display: string; mount_scope: 'gitRoot' | 'directory'; guest_path: string; is_primary: boolean; available: boolean }
 export interface ProjectEntry { id: Uuid | null; name: string; abbreviation: string; status: ProjectEntryStatus; tabs: TabId[]; last_tab: TabId | null; attention: number; setup_source: ProjectSetupSource | null; revision: string | null; repos: ProjectRepoView[]; actions?: ProjectActionProjection }
-export interface MalformedProjectView { dir_name: string; code: string; message: string }
+export interface MalformedProjectView { dir_name: string; code: ProjectErrorCode; message: string }
 export interface ProjectsProjection { revision: number; sidebar_visible: boolean; selected: Uuid | null; entries: ProjectEntry[]; malformed: MalformedProjectView[] }
 export type ProjectIssueField = { field: 'name' | 'primary' | 'setup_source' | 'default_agent' | 'general' } | { field: 'repo' | 'slug'; index: number };
-export interface ProjectIssue { code: string; field: ProjectIssueField; message: string }
+export interface ProjectIssue { code: ProjectErrorCode; field: ProjectIssueField; message: string }
 export type RepoDraftSource = { kind: 'local'; path: string } | { kind: 'remote'; repo_url: string; branch?: string };
 export interface RepoDraft { slug?: string; source: RepoDraftSource; mount_scope?: 'gitRoot' | 'directory' }
 export interface ProjectDraft { name: string; repos: RepoDraft[]; primary: number; setup_source: ProjectSetupSource }
@@ -779,7 +883,7 @@ export type ProjectResponseWire = { kind: 'list'; projects: ProjectListWire } | 
   | { kind: 'editor_save'; result: ProjectBatchSave }
   | { kind: 'approval_review'; review: ProjectBindingDiff }
   | { kind: 'project'; project: ProjectViewWire; next: ('first_tab' | 'refresh_audit')[] } | { kind: 'selected'; focus_tab?: TabId | null } | { kind: 'done' };
-export type ProjectResultWire = { status: 'ok'; response: ProjectResponseWire } | { status: 'error'; code: string; message: string; issues: ProjectIssue[] };
+export type ProjectResultWire = { status: 'ok'; response: ProjectResponseWire } | { status: 'error'; /** A ProjectErrorCode, or the code of the command failure that stopped the request. */ code: string; message: string; issues: ProjectIssue[] };
 
 // Mirrors data::project::{editor,binding_diff}; authority is projected by Layer 2.
 export type ProjectManagementAction = 'open_editor' | 'edit_metadata' | 'edit_config' | 'approve' | 'delete';
@@ -795,7 +899,7 @@ export interface CandidateMetadata { name: string; repos: CandidateRepo[]; prima
 export type CandidateConfigChange = { op: 'set'; key: string; value: unknown } | { op: 'unset'; key: string };
 export interface ProjectEditorCandidate { opening_revision: string; metadata: CandidateMetadata; config: CandidateConfigChange[] }
 export type ProjectEditorField = { field: 'name' | 'primary' | 'setup_source' | 'revision' | 'authority' | 'lease' | 'general' } | { field: 'repo'; at: number } | { field: 'config'; at: string };
-export interface ProjectEditorIssue { code: string; field: ProjectEditorField; message: string }
+export interface ProjectEditorIssue { code: ProjectErrorCode; field: ProjectEditorField; message: string }
 export interface PendingChange { field: ProjectEditorField; label: string; from?: string | null; to?: string | null }
 export interface AffectedBinding { id?: Uuid | null; slug: string; source: string; mount_scope: ProjectMountScope; guest_path: string; effect: 'added' | 'removed' | 'reauthorized' | 'changed' }
 export interface ProjectEditorPreview { ok: boolean; baseline_revision: string; issues: ProjectEditorIssue[]; metadata_changes: PendingChange[]; config_changes: PendingChange[]; affected_bindings: AffectedBinding[] }
@@ -808,7 +912,7 @@ export type BindingChange = { change: 'added' | 'removed'; binding: BindingDiffE
   | { change: 'primary_changed'; from: Uuid; to: Uuid }
   | { change: 'setup_source_changed'; from: ProjectSetupSource; to: ProjectSetupSource }
   | { change: 'renamed'; from: string; to: string };
-export interface ProjectBindingDiff { baseline: 'recorded' | 'legacy_unavailable' | 'never_approved'; approved_digest?: string | null; current_digest: string; current_revision: string; changes: BindingChange[]; current: BindingDiffEntry[]; current_setup_source: ProjectSetupSource; issues: { binding?: Uuid | null; code: string; message: string }[] }
+export interface ProjectBindingDiff { baseline: 'recorded' | 'legacy_unavailable' | 'never_approved'; approved_digest?: string | null; current_digest: string; current_revision: string; changes: BindingChange[]; current: BindingDiffEntry[]; current_setup_source: ProjectSetupSource; issues: { binding?: Uuid | null; code: ProjectErrorCode; message: string }[] }
 
 export type InstanceDeltaType = InstanceDelta['delta'];
 export type InstanceDeltaOf<T extends InstanceDeltaType> = Extract<InstanceDelta, { delta: T }>;
@@ -872,13 +976,6 @@ export interface WorkflowControlBoardState {
   status_line?: string | null;
   retry_failed_step: string | null;
   in_parallel_group: boolean;
-}
-
-// Rust: data::dialog::WorkflowYoloCountdownState — field `kind` is renamed `countdown_kind`
-export interface WorkflowYoloCountdownState {
-  step_name: string;
-  remaining_secs: number;
-  countdown_kind: CountdownKind;
 }
 
 // Rust: data::dialog::WorkflowStepConfirmState
@@ -1029,7 +1126,6 @@ export interface ReviewRequest {
 // Rust: data::dialog::DialogRequest (tag = "kind", rename_all = snake_case; newtype variants flatten their state)
 export type DialogRequest =
   | { kind: 'yes_no'; title: string; body: string }
-  | { kind: 'yes_no_cancel'; title: string; body: string }
   | { kind: 'text_input'; title: string; prompt: string; default_text: string | null }
   | { kind: 'secret_input'; title: string; prompt: string }
   | { kind: 'terminal_release'; title: string; terminal_id: TerminalId | null }
@@ -1039,17 +1135,12 @@ export type DialogRequest =
   /** options: [value, label] pairs; answered with Index. */
   | { kind: 'kind_select'; title: string; options: [string, string][] }
   | ({ kind: 'workflow_control_board' } & WorkflowControlBoardState)
-  | ({ kind: 'workflow_yolo_countdown' } & WorkflowYoloCountdownState)
   | ({ kind: 'workflow_step_confirm' } & WorkflowStepConfirmState)
   | ({ kind: 'mount_scope' } & MountScopeState)
   | ({ kind: 'agent_auth' } & AgentAuthState)
   | { kind: 'config_show'; rows: ConfigShowRow[]; selected: number; rejected: ConfigShowRejectedEdit | null }
-  /** Not awaited: never answer. */
-  | { kind: 'loading'; title: string }
   | { kind: 'custom'; title: string; body: string; keys: KeyChoice[] }
-  | ({ kind: 'review' } & ReviewRequest)
-  /** Not awaited: never answer. */
-  | { kind: 'key_setup_notice'; title: string; body: string; copy_key: string; copy_zshrc_snippet: string };
+  | ({ kind: 'review' } & ReviewRequest);
 
 export type DialogRequestKind = DialogRequest['kind'];
 export type DialogRequestOf<K extends DialogRequestKind> = Extract<DialogRequest, { kind: K }>;
@@ -1067,7 +1158,21 @@ export type DialogResponse =
   /** exactly one Unicode scalar value */
   | { kind: 'char'; value: string }
   | { kind: 'dismissed' }
-  | { kind: 'config_edit'; value: ConfigEditRequest };
+  | { kind: 'config_edit'; value: ConfigEditRequest }
+  /** The answer to a workflow control board or step-complete question. */
+  | { kind: 'workflow'; value: WorkflowChoice };
+
+// Rust: data::dialog::WorkflowChoice (rename_all = snake_case)
+export type WorkflowChoice =
+  | 'launch_next'
+  | 'continue_current'
+  | 'restart_current'
+  | 'cancel_to_previous'
+  | 'finish_workflow'
+  | 'retry_failed_step'
+  | 'pause'
+  | 'abort'
+  | 'open_control_board';
 
 export type DialogResponseKind = DialogResponse['kind'];
 
@@ -1757,7 +1862,6 @@ export const INSTANCE_DELTA_TYPES = [
 
 export const DIALOG_REQUEST_TYPES = [
   'yes_no',
-  'yes_no_cancel',
   'text_input',
   'secret_input',
   'terminal_release',
@@ -1766,19 +1870,13 @@ export const DIALOG_REQUEST_TYPES = [
   'list_picker',
   'kind_select',
   'workflow_control_board',
-  'workflow_yolo_countdown',
   'workflow_step_confirm',
   'mount_scope',
   'agent_auth',
   'config_show',
-  'loading',
   'custom',
   'review',
-  'key_setup_notice',
 ] as const;
-
-/** Rust: DialogRequest::awaits_answer — these are shown but never answered. */
-export const UNANSWERED_DIALOG_TYPES = ['loading', 'key_setup_notice'] as const;
 
 export const DIALOG_RESPONSE_KINDS = [
   'interrupted',
@@ -1791,6 +1889,7 @@ export const DIALOG_RESPONSE_KINDS = [
   'char',
   'dismissed',
   'config_edit',
+  'workflow',
 ] as const;
 
 export const UI_REQUEST_NAMES = [

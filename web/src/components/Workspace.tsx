@@ -5,8 +5,7 @@ import type { FrontendConnection, OutboundFrame } from '@/lib/client/frontendSoc
 import type { ContainerWindowStateWire, EffectiveStatus, LaunchContextSummary, PickRun, PromptKind, UiRequest } from '@/lib/client/types';
 import { FRONTEND_CHOICE } from '@/lib/client/types';
 import { hasRunningWork } from '@/lib/client/reducers';
-import { liveCountdownDialog } from '@/lib/client/countdown';
-import type { OpenDialog } from '@/lib/client/instanceStore';
+import { liveCountdownDialog, type ShownDialog } from '@/lib/client/countdown';
 import { ShellLayout, isNarrowLayout } from '@/lib/shell/ShellLayout';
 import { StagePanes } from '@/lib/shell/StagePanes';
 import { CommandMenu } from '@/lib/shell/CommandMenu';
@@ -144,22 +143,16 @@ export function Workspace({ client, connection, launchContext, listenerName, squ
   const [leaseConfirm, setLeaseConfirm] = useState<{ tabId: string; leaseId: string; title: string } | null>(null);
   const [squadAttached, setSquadAttached] = useState(false);
   const [focused, setFocused] = useState<Record<string, string>>({}); const [windows, setWindows] = useState<Record<string, ContainerWindowStateWire>>({});
-  const [dismissedNotices, setDismissedNotices] = useState<Set<string>>(new Set());
   const [copyNotice, setCopyNotice] = useState(''); const [forceCancel, setForceCancel] = useState(false);
   const [dismissedAnswers, setDismissedAnswers] = useState<ReadonlySet<string>>(new Set());
   const activityAt = useRef(0);
   // Keep engine order within the active tab. Background prompts stay pending
   // and become visible on tab selection, without answering or reordering them.
   const focusedSlot = tab?.slots.find(s => s.slot_id === focused[tab.tab_id]) ?? tab?.slots.find(s => s.slot_id === tab.focused_slot) ?? tab?.slots[0];
-  // Precedence: answering engine dialogs first (engine order), then a
-  // countdown for the focused slot's step, then the live countdown derived
-  // from Yolo/SlotYolo state (TUI parity), then any other countdown request.
-  const tabDialogs = view.dialogs.filter(d => d.tabId === tab?.tab_id && !dismissedNotices.has(d.dialogId));
-  const isCountdown = (d: OpenDialog) => d.request.kind === 'workflow_yolo_countdown';
-  const dialog = tabDialogs.find(d => !isCountdown(d))
-    ?? tabDialogs.find(d => d.request.kind === 'workflow_yolo_countdown' && d.request.step_name === focusedSlot?.step_name)
-    ?? (tab ? liveCountdownDialog(tab, focusedSlot, id => windows[id] ?? 'maximized') : null)
-    ?? tabDialogs[0];
+  // Precedence: engine dialogs first (engine order), then the live countdown
+  // derived from Yolo/SlotYolo state (TUI parity).
+  const dialog: ShownDialog | null = view.dialogs.find(d => d.tabId === tab?.tab_id)
+    ?? (tab ? liveCountdownDialog(tab, focusedSlot, id => windows[id] ?? 'maximized') : null);
   const countdown = dialog?.request.kind === 'workflow_yolo_countdown';
   // The countdown is a nonmodal banner: only a real engine dialog blocks the
   // workspace (navigation, Actions, Queue, Squad, Stop, Cancel workflow).
@@ -433,7 +426,7 @@ export function Workspace({ client, connection, launchContext, listenerName, squ
   const dialogUi = projectEditor ? <ProjectEditor key={projectEditor} connection={connection} projectId={projectEditor} readOnly={readOnly} close={closeProjectEditor} /> : leaseConfirm
     ? <Modal title="Close running work item"><p>{leaseConfirm.title}</p><p>Choose what to do with the claimed work item.</p><div className="actions"><button disabled={readOnly} onClick={() => void finishLease('release')}>Release</button><button className="secondary danger" disabled={readOnly} onClick={() => void finishLease('cancel')}>Cancel run</button><button className="secondary" onClick={() => void finishLease('keep_running')}>Keep running</button></div></Modal>
     : confirm ? <LocalConfirm readOnly={readOnly} client={client} kind={confirm.kind} confirm={confirmChoice} dismiss={() => setConfirm(null)} />
-    : dialog && !countdown ? <DialogRenderer key={`${view.generation}:${dialog.dialogId}`} dialog={dialog} client={client} connection={connection} readOnly={readOnly} onLocalDismiss={() => setDismissedNotices(ids => new Set(ids).add(dialog.dialogId))} />
+    : dialog && !countdown ? <DialogRenderer key={`${view.generation}:${dialog.dialogId}`} dialog={dialog} client={client} connection={connection} readOnly={readOnly} />
     : newTab ? <NewTab readOnly={readOnly} client={client} connection={connection} cwd={tab.session.cwd} squadId={tabs.find(t => t.kind === 'squad')?.tab_id} focus={select} dismiss={dismissNewTab} />
     : shortcuts ? <Shortcuts close={() => setShortcuts(false)} />
     : commands ? <CommandMenu actions={actions} close={() => setCommands(false)} />
@@ -461,7 +454,7 @@ export function Workspace({ client, connection, launchContext, listenerName, squ
         const minimizeContainer = <button className="secondary panel-minimize" aria-label="Minimize container" title="Minimize container" onClick={() => { if (focusedSlot) { setWindow(focusedSlot.slot_id, 'minimized'); setNarrowPanel('output'); } }}>−</button>;
         const stageSwitch = <StageSwitch agent={agentVisible} agentDisabled={!focusedSlot} showAgent={() => choosePanel('agent')} showOutput={() => choosePanel('output')} />;
         const selector = (slots: typeof tab.slots) => <AgentSelector slots={slots} value={focusedSlot?.slot_id ?? ''} choose={id => { setFocused(v => ({ ...v, [tab.tab_id]: id })); choosePanel('agent', id); }} />;
-        const banner = countdown && dialog ? <SheetPresentation.Provider value="banner"><DialogRenderer key={`${view.generation}:${dialog.dialogId}`} dialog={dialog} client={client} connection={connection} readOnly={readOnly} onLocalDismiss={() => setDismissedNotices(ids => new Set(ids).add(dialog.dialogId))} /></SheetPresentation.Provider> : null;
+        const banner = countdown && dialog ? <SheetPresentation.Provider value="banner"><DialogRenderer key={`${view.generation}:${dialog.dialogId}`} dialog={dialog} client={client} connection={connection} readOnly={readOnly} /></SheetPresentation.Provider> : null;
         const interactive = !modal && !countdown && agentVisible && (narrowPanel === 'agent' || !narrow);
         // Terminals of every tab stay mounted (hidden) so switching keeps their connection and control.
         const agentTabs = tabs.filter(t => t.kind !== 'squad' && t.slots.length);

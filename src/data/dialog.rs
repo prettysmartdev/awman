@@ -11,10 +11,6 @@ pub enum DialogRequest {
         title: String,
         body: String,
     },
-    YesNoCancel {
-        title: String,
-        body: String,
-    },
     TextInput {
         title: String,
         prompt: String,
@@ -52,7 +48,6 @@ pub enum DialogRequest {
         options: Vec<(String, String)>,
     },
     WorkflowControlBoard(WorkflowControlBoardState),
-    WorkflowYoloCountdown(WorkflowYoloCountdownState),
     WorkflowStepConfirm(WorkflowStepConfirmState),
     MountScope(MountScopeState),
     AgentAuth(AgentAuthState),
@@ -66,9 +61,6 @@ pub enum DialogRequest {
         /// and the reason displayed.
         rejected: Option<ConfigShowRejectedEdit>,
     },
-    Loading {
-        title: String,
-    },
     Custom {
         title: String,
         body: String,
@@ -80,15 +72,6 @@ pub enum DialogRequest {
     /// has been read in full, and for every question whose body can outgrow
     /// the terminal (workflow prerequisites, `config migrate`).
     Review(ReviewRequest),
-    /// The one-shot squad key disclosure, raised as a [`Dialog::Notice`].
-    /// Sent, never awaited: a notice has no answer to give back, and the
-    /// command thread must not block on the user dismissing it.
-    KeySetupNotice {
-        title: String,
-        body: String,
-        copy_key: String,
-        copy_zshrc_snippet: String,
-    },
 }
 
 /// A dialog response returned from the event loop to the command thread.
@@ -115,6 +98,64 @@ pub enum DialogResponse {
     /// between two files, with a silent `Ok(None)` whenever the split did not
     /// yield three parts.
     ConfigEdit(ConfigEditRequest),
+    /// The answer to a `WorkflowControlBoard` or `WorkflowStepConfirm`, as
+    /// the engine's own choice rather than a key a frontend picked.
+    Workflow(WorkflowChoice),
+}
+
+/// One answer to the Workflow Control Board or the step-complete question.
+///
+/// Layer 2 owns this table: which choices a board offers
+/// ([`WorkflowControlBoardState::choices`]), what each is called, and the key
+/// a keyed frontend types for it ([`WorkflowChoice::key`]). Frontends send
+/// the choice itself, so no frontend can invent a key the engine misreads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkflowChoice {
+    /// Run the next step in a new container (`→`).
+    LaunchNext,
+    /// Run the next step in the current container (`↓`).
+    ContinueCurrent,
+    /// Run the current step again (`↑`).
+    RestartCurrent,
+    /// Cancel back to the previous step (`←`).
+    CancelToPrevious,
+    FinishWorkflow,
+    /// Relaunch the failed parallel peer the board names.
+    RetryFailedStep,
+    Pause,
+    Abort,
+    /// From the step-complete question: open the full control board instead.
+    OpenControlBoard,
+}
+
+impl WorkflowChoice {
+    /// The key a keyed frontend (the CLI, the TUI's character keys) types
+    /// for this choice.
+    pub fn key(self) -> char {
+        match self {
+            Self::LaunchNext => '>',
+            Self::ContinueCurrent => 'v',
+            Self::RestartCurrent => '^',
+            Self::CancelToPrevious => '<',
+            Self::FinishWorkflow => 'f',
+            Self::RetryFailedStep => 'r',
+            Self::Pause => 'p',
+            Self::Abort => 'a',
+            Self::OpenControlBoard => 'W',
+        }
+    }
+}
+
+/// The choice among `choices` whose key is `key`.
+pub fn workflow_choice_for_key(
+    choices: &[(WorkflowChoice, String)],
+    key: char,
+) -> Option<WorkflowChoice> {
+    choices
+        .iter()
+        .map(|(choice, _)| *choice)
+        .find(|choice| choice.key() == key)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -173,19 +214,80 @@ pub struct WorkflowControlBoardState {
     pub in_parallel_group: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct WorkflowYoloCountdownState {
-    pub step_name: String,
-    pub remaining_secs: u64,
-    /// Why the countdown runs; selects the wording.
-    #[serde(rename = "countdown_kind")]
-    pub kind: crate::data::workflow_state::CountdownKind,
+impl WorkflowControlBoardState {
+    /// The choices this board offers, in display order, each with its label.
+    /// Esc (`Dismissed`) is always available besides these: it dismisses a
+    /// running step's board and pauses otherwise.
+    pub fn choices(&self) -> Vec<(WorkflowChoice, String)> {
+        let group = self.in_parallel_group;
+        let mut choices = Vec::new();
+        if self.can_launch_next {
+            let label = self.launch_next_label.clone().unwrap_or_else(|| {
+                if group {
+                    "Next (cancel group)".into()
+                } else {
+                    "Next: new container".into()
+                }
+            });
+            choices.push((WorkflowChoice::LaunchNext, label));
+        }
+        if self.can_continue_current {
+            choices.push((
+                WorkflowChoice::ContinueCurrent,
+                "Next: same container".into(),
+            ));
+        }
+        if self.can_restart && self.restart_unavailable_reason.is_none() {
+            let label = if group {
+                "Restart group / agent"
+            } else {
+                "Restart current step"
+            };
+            choices.push((WorkflowChoice::RestartCurrent, label.into()));
+        }
+        if self.can_go_back {
+            let label = if group {
+                "Back (cancel group)"
+            } else {
+                "Cancel to previous step"
+            };
+            choices.push((WorkflowChoice::CancelToPrevious, label.into()));
+        }
+        if self.can_finish {
+            choices.push((WorkflowChoice::FinishWorkflow, "Finish workflow".into()));
+        }
+        if let Some(step) = &self.retry_failed_step {
+            choices.push((
+                WorkflowChoice::RetryFailedStep,
+                format!("Retry failed step '{step}'"),
+            ));
+        }
+        choices.push((WorkflowChoice::Pause, "Pause".into()));
+        choices.push((WorkflowChoice::Abort, "Abort".into()));
+        choices
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct WorkflowStepConfirmState {
     pub completed_step: String,
     pub next_step: String,
+}
+
+impl WorkflowStepConfirmState {
+    /// The choices the step-complete question offers besides Esc (pause).
+    pub fn choices(&self) -> Vec<(WorkflowChoice, String)> {
+        vec![
+            (
+                WorkflowChoice::LaunchNext,
+                format!("Advance to '{}'", self.next_step),
+            ),
+            (
+                WorkflowChoice::OpenControlBoard,
+                "Workflow control board".into(),
+            ),
+        ]
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -214,13 +316,9 @@ pub enum ReviewBody {
 }
 
 impl DialogRequest {
-    pub fn awaits_answer(&self) -> bool {
-        !matches!(self, Self::KeySetupNotice { .. } | Self::Loading { .. })
-    }
     pub fn kind_name(&self) -> &'static str {
         match self {
             Self::YesNo { .. } => "yes_no",
-            Self::YesNoCancel { .. } => "yes_no_cancel",
             Self::TextInput { .. } => "text_input",
             Self::SecretInput { .. } => "secret_input",
             Self::TerminalRelease { .. } => "terminal_release",
@@ -229,31 +327,22 @@ impl DialogRequest {
             Self::ListPicker { .. } => "list_picker",
             Self::KindSelect { .. } => "kind_select",
             Self::WorkflowControlBoard(_) => "workflow_control_board",
-            Self::WorkflowYoloCountdown(_) => "workflow_yolo_countdown",
             Self::WorkflowStepConfirm(_) => "workflow_step_confirm",
             Self::MountScope(_) => "mount_scope",
             Self::AgentAuth(_) => "agent_auth",
             Self::ConfigShow { .. } => "config_show",
-            Self::Loading { .. } => "loading",
             Self::Custom { .. } => "custom",
             Self::Review(_) => "review",
-            Self::KeySetupNotice { .. } => "key_setup_notice",
         }
     }
     /// Validates the answer shape and the set of choices offered by this request.
     pub fn accepts(&self, response: &DialogResponse) -> bool {
         use DialogResponse as R;
-        if !self.awaits_answer() {
-            return false;
-        }
         if matches!(response, R::Interrupted) {
             return true;
         }
         match self {
             Self::YesNo { .. } => {
-                matches!(response, R::Yes | R::No | R::Cancel | R::Dismissed)
-            }
-            Self::YesNoCancel { .. } => {
                 matches!(response, R::Yes | R::No | R::Cancel | R::Dismissed)
             }
             Self::TextInput { .. } | Self::MultilineInput { .. } => {
@@ -281,12 +370,17 @@ impl DialogRequest {
                 matches!(response,R::Char(key) if review.keys.iter().any(|(k,_)| k == key))
                     || matches!(response, R::Cancel | R::Dismissed)
             }
-            Self::MountScope(_)
-            | Self::WorkflowControlBoard(_)
-            | Self::WorkflowYoloCountdown(_)
-            | Self::WorkflowStepConfirm(_)
-            | Self::AgentAuth(_) => matches!(response, R::Char(_) | R::Cancel | R::Dismissed),
-            Self::Loading { .. } | Self::KeySetupNotice { .. } => false,
+            Self::WorkflowControlBoard(board) => {
+                matches!(response, R::Workflow(choice) if board.choices().iter().any(|(c, _)| c == choice))
+                    || matches!(response, R::Cancel | R::Dismissed)
+            }
+            Self::WorkflowStepConfirm(confirm) => {
+                matches!(response, R::Workflow(choice) if confirm.choices().iter().any(|(c, _)| c == choice))
+                    || matches!(response, R::Cancel | R::Dismissed)
+            }
+            Self::MountScope(_) | Self::AgentAuth(_) => {
+                matches!(response, R::Char(_) | R::Cancel | R::Dismissed)
+            }
         }
     }
 }

@@ -104,8 +104,8 @@ pub struct SessionLaunchOutcome {
     /// The last accepted turn's native-confirmed answer (automation only).
     #[serde(skip)]
     pub automation_final_message: Option<String>,
-    pub agent: Option<String>,
-    pub exit_code: Option<i32>,
+    pub agent: String,
+    pub exit_code: i32,
 }
 
 /// Run one prompted-session launch through every stage.

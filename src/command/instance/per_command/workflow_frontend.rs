@@ -4,7 +4,9 @@ use std::time::Duration;
 
 use crate::command::instance::feeds::{ContainerSlotEvent, StepViewStatus, WorkflowStepKind};
 use crate::command::instance::frontend::InstanceCommandFrontend;
-use crate::data::dialog::{DialogRequest, DialogResponse, WorkflowControlBoardState};
+use crate::data::dialog::{
+    DialogRequest, DialogResponse, WorkflowChoice, WorkflowControlBoardState,
+};
 use crate::data::message::UserMessageSink;
 use crate::data::program_status::{EffectiveStatus, ProgramState};
 use crate::data::prompt::Prompt;
@@ -103,20 +105,13 @@ impl WorkflowFrontend for InstanceCommandFrontend {
                     completed_step: advance.completed_step.clone(),
                     next_step: advance.next_step.clone(),
                 },
-            ))
-            .map_err(|e| EngineError::Other(e.to_string()))?;
+            ))?;
             return Ok(match response {
-                DialogResponse::Char('>') => NextAction::LaunchNext,
-                DialogResponse::Char('W') => {
-                    let response2 = self
-                        .ask_dialog(DialogRequest::WorkflowControlBoard(
-                            control_board_state_with(
-                                &step_name,
-                                available,
-                                self.presentation.as_ref(),
-                            ),
-                        ))
-                        .map_err(|e| EngineError::Other(e.to_string()))?;
+                DialogResponse::Workflow(WorkflowChoice::LaunchNext) => NextAction::LaunchNext,
+                DialogResponse::Workflow(WorkflowChoice::OpenControlBoard) => {
+                    let response2 = self.ask_dialog(DialogRequest::WorkflowControlBoard(
+                        control_board_state_with(&step_name, available, self.presentation.as_ref()),
+                    ))?;
                     wcb_response_to_action(response2, available)
                 }
                 // Esc on a board opened by the agent's own done/idle report
@@ -124,15 +119,13 @@ impl WorkflowFrontend for InstanceCommandFrontend {
                 DialogResponse::Dismissed if reported_done && available.can_dismiss => {
                     NextAction::Dismiss
                 }
-                DialogResponse::Dismissed => NextAction::Pause,
                 _ => NextAction::Pause,
             });
         }
 
         let response = ask(DialogRequest::WorkflowControlBoard(
             control_board_state_with(&step_name, available, presentation.as_ref()),
-        ))
-        .map_err(|e| EngineError::Other(e.to_string()))?;
+        ))?;
         Ok(wcb_response_to_action(response, available))
     }
 
@@ -142,8 +135,7 @@ impl WorkflowFrontend for InstanceCommandFrontend {
         &mut self,
         prompt: &Prompt<ParallelGroupDecision>,
     ) -> Result<ParallelGroupDecision, EngineError> {
-        self.pick_from_keyed_prompt(prompt)
-            .map_err(|e| EngineError::Other(e.to_string()))
+        Ok(self.pick_from_keyed_prompt(prompt)?)
     }
 
     fn yolo_countdown_tick(
@@ -364,15 +356,13 @@ impl WorkflowFrontend for InstanceCommandFrontend {
         if let Some(defaults) = self.cli_defaults() {
             return Ok(defaults.confirm_resume());
         }
-        let response = self
-            .ask_dialog(DialogRequest::YesNo {
-                title: "Resume workflow?".into(),
-                body: format!(
-                    "Workflow '{}' has changed since last run.\n{}\n\nResume anyway?",
-                    mismatch.workflow_name, mismatch.message
-                ),
-            })
-            .map_err(|e| EngineError::Other(e.to_string()))?;
+        let response = self.ask_dialog(DialogRequest::YesNo {
+            title: "Resume workflow?".into(),
+            body: format!(
+                "Workflow '{}' has changed since last run.\n{}\n\nResume anyway?",
+                mismatch.workflow_name, mismatch.message
+            ),
+        })?;
         Ok(matches!(
             response,
             DialogResponse::Yes | DialogResponse::Char('y')
@@ -618,24 +608,26 @@ fn control_board_state_with(
 }
 
 fn wcb_response_to_action(response: DialogResponse, available: &AvailableActions) -> NextAction {
+    use WorkflowChoice as C;
     match response {
-        DialogResponse::Char('>') => NextAction::LaunchNext,
-        DialogResponse::Char('v') => {
+        DialogResponse::Workflow(C::LaunchNext) => NextAction::LaunchNext,
+        DialogResponse::Workflow(C::ContinueCurrent) => {
             let prompt = available.continue_prompt.clone().unwrap_or_default();
             NextAction::ContinueInCurrentContainer { prompt }
         }
-        DialogResponse::Char('^') => NextAction::RestartCurrentStep,
-        DialogResponse::Char('<') => NextAction::CancelToPreviousStep,
-        DialogResponse::Char('f') if available.can_finish_workflow => NextAction::FinishWorkflow,
-        DialogResponse::Char('a') => NextAction::Abort,
-        DialogResponse::Char('r') if available.retry_failed_step.is_some() => {
-            NextAction::RetryFailedStep {
-                step_name: available.retry_failed_step.clone().unwrap_or_default(),
-            }
+        DialogResponse::Workflow(C::RestartCurrent) => NextAction::RestartCurrentStep,
+        DialogResponse::Workflow(C::CancelToPrevious) => NextAction::CancelToPreviousStep,
+        DialogResponse::Workflow(C::FinishWorkflow) if available.can_finish_workflow => {
+            NextAction::FinishWorkflow
         }
-        DialogResponse::Char('p') if available.can_dismiss => NextAction::Pause,
+        DialogResponse::Workflow(C::Abort) => NextAction::Abort,
+        DialogResponse::Workflow(C::RetryFailedStep) => match &available.retry_failed_step {
+            Some(step_name) => NextAction::RetryFailedStep {
+                step_name: step_name.clone(),
+            },
+            None => NextAction::Pause,
+        },
         DialogResponse::Dismissed if available.can_dismiss => NextAction::Dismiss,
-        DialogResponse::Dismissed => NextAction::Pause,
         _ => NextAction::Pause,
     }
 }
@@ -683,8 +675,14 @@ mod control_board_contracts {
         assert!(!board.can_launch_next);
         for (response, expected) in [
             (DialogResponse::Dismissed, NextAction::Dismiss),
-            (DialogResponse::Char('p'), NextAction::Pause),
-            (DialogResponse::Char('f'), NextAction::FinishWorkflow),
+            (
+                DialogResponse::Workflow(WorkflowChoice::Pause),
+                NextAction::Pause,
+            ),
+            (
+                DialogResponse::Workflow(WorkflowChoice::FinishWorkflow),
+                NextAction::FinishWorkflow,
+            ),
         ] {
             let decoded = serde_json::from_slice(&serde_json::to_vec(&response).unwrap()).unwrap();
             assert_eq!(wcb_response_to_action(decoded, &available), expected);
@@ -784,11 +782,89 @@ mod control_board_contracts {
         assert!(!board.can_dismiss);
         assert!(!board.can_finish);
         assert_eq!(board.failure_lines[0], "Exit status unavailable");
-        let response = DialogResponse::Char('^');
+        let response = DialogResponse::Workflow(WorkflowChoice::RestartCurrent);
         let decoded = serde_json::from_slice(&serde_json::to_vec(&response).unwrap()).unwrap();
         assert_eq!(
             wcb_response_to_action(decoded, &available),
             NextAction::RestartCurrentStep
         );
+    }
+
+    /// The keys the CLI prints for a board are Layer 2's: each one, typed
+    /// back, decodes to the action its label names, and the host accepts it.
+    #[test]
+    fn every_keyed_board_choice_decodes_to_its_action() {
+        use crate::data::dialog::workflow_choice_for_key;
+        let available = AvailableActions {
+            can_launch_next: true,
+            can_continue_in_current_container: true,
+            can_restart_current_step: true,
+            can_cancel_to_previous_step: true,
+            can_finish_workflow: true,
+            can_dismiss: true,
+            continue_prompt: Some("go on".into()),
+            retry_failed_step: Some("peer".into()),
+            ..Default::default()
+        };
+        let board = control_board_state_with("build", &available, &PlainPresentation);
+        let request = DialogRequest::WorkflowControlBoard(board.clone());
+        let choices = board.choices();
+        let expected = [
+            ('>', NextAction::LaunchNext),
+            (
+                'v',
+                NextAction::ContinueInCurrentContainer {
+                    prompt: "go on".into(),
+                },
+            ),
+            ('^', NextAction::RestartCurrentStep),
+            ('<', NextAction::CancelToPreviousStep),
+            ('f', NextAction::FinishWorkflow),
+            (
+                'r',
+                NextAction::RetryFailedStep {
+                    step_name: "peer".into(),
+                },
+            ),
+            ('p', NextAction::Pause),
+            ('a', NextAction::Abort),
+        ];
+        assert_eq!(choices.len(), expected.len());
+        for (key, action) in expected {
+            let choice = workflow_choice_for_key(&choices, key)
+                .unwrap_or_else(|| panic!("the board offers no choice for {key:?}"));
+            let response = DialogResponse::Workflow(choice);
+            assert!(request.accepts(&response), "{key:?}");
+            let decoded = serde_json::from_slice(&serde_json::to_vec(&response).unwrap()).unwrap();
+            assert_eq!(
+                wcb_response_to_action(decoded, &available),
+                action,
+                "{key:?}"
+            );
+        }
+        // A key the board does not offer is not an answer.
+        assert_eq!(workflow_choice_for_key(&choices, 'n'), None);
+        let bare = DialogRequest::WorkflowControlBoard(control_board_state_with(
+            "build",
+            &AvailableActions::default(),
+            &PlainPresentation,
+        ));
+        assert!(!bare.accepts(&DialogResponse::Workflow(WorkflowChoice::LaunchNext)));
+        assert!(!bare.accepts(&DialogResponse::Char('n')));
+
+        let confirm = crate::data::dialog::WorkflowStepConfirmState {
+            completed_step: "plan".into(),
+            next_step: "build".into(),
+        };
+        let confirm_choices = confirm.choices();
+        let confirm = DialogRequest::WorkflowStepConfirm(confirm);
+        for (key, choice) in [
+            ('>', WorkflowChoice::LaunchNext),
+            ('W', WorkflowChoice::OpenControlBoard),
+        ] {
+            assert_eq!(workflow_choice_for_key(&confirm_choices, key), Some(choice));
+            assert!(confirm.accepts(&DialogResponse::Workflow(choice)));
+        }
+        assert!(!confirm.accepts(&DialogResponse::Workflow(WorkflowChoice::Pause)));
     }
 }

@@ -157,6 +157,27 @@ impl DataError {
             source,
         }
     }
+
+    /// The stable code of a failure that refuses what the user wrote (a
+    /// workflow the user must fix before anything runs), reported as
+    /// `result.failure.code` with stage `preflight`; `None` for every other
+    /// Layer 0 failure, which is internal.
+    pub fn refusal_code(&self) -> Option<&'static str> {
+        match self {
+            DataError::WorkflowStepWithoutAgent { .. } => Some("workflow_step_without_agent"),
+            DataError::ConcurrentSettingsProfile(_) => Some("concurrent_settings_profile"),
+            _ => None,
+        }
+    }
+
+    /// The process exit code: 2 (invalid usage) for a refusal, 1 otherwise.
+    pub fn exit_code(&self) -> u8 {
+        if self.refusal_code().is_some() {
+            2
+        } else {
+            1
+        }
+    }
 }
 
 /// Two workflow steps that may run at once (neither depends on the other)

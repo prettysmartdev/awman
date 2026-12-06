@@ -150,9 +150,7 @@ impl LaunchTail {
                     secondary(&mut outcome, error, frontend);
                 }
             }
-            let successful_exit = outcome
-                .as_ref()
-                .is_ok_and(|result| result.exit_code.unwrap_or_default() == 0);
+            let successful_exit = outcome.as_ref().is_ok_and(|result| result.exit_code == 0);
             let native = if !self.observe_native {
                 NativeTurn::Unobserved
             } else if self.native_stream.complete() {

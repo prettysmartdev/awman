@@ -9,6 +9,7 @@ use crate::command::daemon_api::projects::{
 use crate::command::daemon_api::{DaemonApi, Operation};
 use crate::command::project::ops::ProjectOpError;
 use crate::data::daemon_state::Principal;
+use crate::data::project::ProjectErrorCode;
 use crate::data::project::ProjectId;
 use axum::{
     http::StatusCode,
@@ -115,7 +116,9 @@ pub(super) fn handle(
         params
             .get("id")
             .and_then(|s| s.parse::<ProjectId>().ok())
-            .ok_or_else(|| ProjectOpError::new("project_not_found", "project not found"))
+            .ok_or_else(|| {
+                ProjectOpError::new(ProjectErrorCode::ProjectNotFound, "project not found")
+            })
     };
     let result: Result<Response, ProjectOpError> = (|| match op {
         Operation::EngineProjectsList => Ok(Json(projects.list()).into_response()),
@@ -140,7 +143,10 @@ pub(super) fn handle(
                 .find(|(k, _)| k == "revision")
                 .map(|(_, v)| v.clone())
                 .ok_or_else(|| {
-                    ProjectOpError::new("invalid_request", "`?revision=` is required")
+                    ProjectOpError::new(
+                        ProjectErrorCode::InvalidRequest,
+                        "`?revision=` is required",
+                    )
                 })?;
             projects.delete(id()?, &revision)?;
             Ok(StatusCode::NO_CONTENT.into_response())
@@ -161,7 +167,10 @@ pub(super) fn handle(
         Operation::EngineProjectsApprovalReview => {
             Ok(Json(projects.approval_review(id()?)?).into_response())
         }
-        _ => Err(ProjectOpError::new("not_found", "not a project operation")),
+        _ => Err(ProjectOpError::new(
+            ProjectErrorCode::NotFound,
+            "not a project operation",
+        )),
     })();
     result.unwrap_or_else(op_error)
 }

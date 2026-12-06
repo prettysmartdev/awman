@@ -605,11 +605,7 @@ fn emit_input(app: &App) -> EmitInput {
                 let queued = match app.pending_dialog_requests.get(&tab.session_id) {
                     Some(DialogRequest::AgentAuth(_)) => Some(AwmanState::AuthDialog),
                     Some(
-                        DialogRequest::Loading { .. }
-                        | DialogRequest::WorkflowYoloCountdown(_)
-                        | DialogRequest::TerminalRelease { .. }
-                        | DialogRequest::TerminalRestore
-                        | DialogRequest::KeySetupNotice { .. },
+                        DialogRequest::TerminalRelease { .. } | DialogRequest::TerminalRestore,
                     )
                     | None => None,
                     Some(_) => Some(AwmanState::DialogWaiting),

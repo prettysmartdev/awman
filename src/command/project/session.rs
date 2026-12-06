@@ -4,6 +4,7 @@
 //! re-resolves the stored project, requires an approved (`Ready`) record,
 //! canonicalizes and authorizes every binding for the asking principal, and
 //! only then pins the immutable [`ProjectPin`] onto the command's session.
+use crate::data::project::ProjectErrorCode;
 use crate::{
     command::{error::CommandError, session_create::SessionCreatePolicy},
     data::{
@@ -144,14 +145,14 @@ pub(crate) struct RootCheck<'a> {
 
 /// Reject identical, nested and Git-sharing roots, and submodule checkouts.
 /// Returns `(index, code, message)` for every problem.
-pub(crate) fn overlap_problems(roots: &[RootCheck<'_>]) -> Vec<(usize, &'static str, String)> {
+pub(crate) fn overlap_problems(roots: &[RootCheck<'_>]) -> Vec<(usize, ProjectErrorCode, String)> {
     let mut problems = vec![];
     let identities: Vec<_> = roots.iter().map(|r| git_identity(r.root)).collect();
     for (i, a) in roots.iter().enumerate() {
         if identities[i].1 {
             problems.push((
                 i,
-                "project_binding_submodule",
+                ProjectErrorCode::ProjectBindingSubmodule,
                 format!(
                     "{} is a submodule checkout; bind the superproject or a plain directory",
                     a.root.display()
@@ -178,7 +179,7 @@ pub(crate) fn overlap_problems(roots: &[RootCheck<'_>]) -> Vec<(usize, &'static 
                 None
             };
             if let Some(message) = message {
-                problems.push((j, "project_binding_overlap", format!("{message}; keep only one of these bindings or choose separate, non-nested repositories")));
+                problems.push((j, ProjectErrorCode::ProjectBindingOverlap, format!("{message}; keep only one of these bindings or choose separate, non-nested repositories")));
             }
         }
     }
@@ -407,7 +408,7 @@ impl<'a> ProjectSessionBinder<'a> {
         pin.validate()
             .map_err(|e| CommandError::ProjectUnavailable {
                 name,
-                code: "project_unavailable",
+                code: ProjectErrorCode::ProjectUnavailable,
                 reason: e.to_string(),
             })?;
         Ok(pin)
@@ -445,7 +446,7 @@ impl<'a> ProjectSessionBinder<'a> {
             .pin_project(pin, &record)
             .map_err(|e| CommandError::ProjectUnavailable {
                 name: record.metadata.name.to_string(),
-                code: "project_unavailable",
+                code: ProjectErrorCode::ProjectUnavailable,
                 reason: e.to_string(),
             })
     }
@@ -477,7 +478,7 @@ impl<'a> ProjectSessionBinder<'a> {
         if stored != requested || record.metadata.setup_source != launch_ref.setup_source {
             return Err(CommandError::Project(
                 crate::command::error::ProjectOpErrorData {
-                    code: "project_remote_mismatch",
+                    code: ProjectErrorCode::ProjectRemoteMismatch,
                     message: format!(
                         "project {} on this daemon has different bindings or setup source",
                         record.metadata.name

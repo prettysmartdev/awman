@@ -1,5 +1,6 @@
 //! Target-owned project admission for queues, remote requests and squad runs.
 //! No client path/authority is accepted, and no UI selection is consulted.
+use crate::data::project::ProjectErrorCode;
 use crate::{
     command::{
         commands::LaunchPolicy,
@@ -25,14 +26,14 @@ use std::collections::BTreeMap;
 
 fn refused(reason: impl Into<String>) -> CommandError {
     CommandError::Project(crate::command::error::ProjectOpErrorData {
-        code: "project_remote_mismatch",
+        code: ProjectErrorCode::ProjectRemoteMismatch,
         message: reason.into(),
     })
 }
 
 fn queued_skills_unsupported() -> CommandError {
     CommandError::Project(crate::command::error::ProjectOpErrorData {
-        code: "project_admission_unsupported",
+        code: ProjectErrorCode::ProjectAdmissionUnsupported,
         message: "queued project skills require frozen delivery".into(),
     })
 }

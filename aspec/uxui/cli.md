@@ -379,7 +379,16 @@ Exit codes are classes of outcome, not per-command codes:
 | 130 | Aborted by the user (Esc in the TUI, Ctrl-C on the CLI). |
 
 A command that introduces a new failure mode maps it to the class it
-belongs to rather than inventing a new code.
+belongs to rather than inventing a new code. Every error type's exit-code
+mapping is an exhaustive match, so a new variant must pick its class.
+A workflow the user must fix before anything runs (a step that resolves to no
+agent, two concurrent steps sharing a settings profile) is class 2.
+
+The CLI prints an error as `awman: ` followed by the error's own text, which
+names every fix as an `awman` command, and then any CLI-only next step it keys
+by the error's stable code (for an unknown command, where `awman --help` is).
+A command relayed to the daemon prints the same: the CLI applies the same
+code-keyed table to the relayed code and message.
 
 ## Prompt and dialog conventions
 
@@ -401,6 +410,16 @@ belongs to rather than inventing a new code.
   review only dismisses the board; it does not pause or end the command.
   Ctrl-W reopens it until the user chooses Finish, Pause, or Abort. Builtin
   and daemon backends share this behavior.
+- The Workflow Control Board and the step-complete question are answered
+  with a typed workflow choice (`launch_next`, `continue_current`,
+  `restart_current`, `cancel_to_previous`, `finish_workflow`,
+  `retry_failed_step`, `pause`, `abort`, and `open_control_board` from the
+  step-complete question), never a frontend's character. Layer 2 owns which
+  choices a board offers, their labels, and the key a keyed frontend types
+  for each (`>`, `v`, `^`, `<`, `f`, `r`, `p`, `a`, `W`); the engine refuses
+  a choice the board did not offer. Esc dismisses a running step's board and
+  pauses otherwise. The TUI keeps its arrows, Enter and Ctrl-C for the same
+  choices; the web keeps its buttons; the CLI prints the keys and labels.
   Workflow-control routing belongs to the command lifetime: replacing a
   container must neither invalidate its sender nor discard queued Ctrl-W
   requests. Container-specific status feeds remain scoped to their launch.
@@ -959,7 +978,9 @@ overrides instead of loading an installed runtime.
   delivery, an ACP agent that cannot select a mode, a sandbox kit that cannot
   carry it) is refused with `native_capability_unavailable` before image setup;
   a contradictory provider selector in `--agent-flag`, `agents.flags` or mounted
-  configuration is `agent_mode_conflict` (usage error).
+  configuration is `agent_mode_conflict` (usage error), and a mode the agent
+  cannot honour at all (OpenCode 1.x `--yolo`) is `agent_mode_unsupported`
+  (usage error, exit 2, stage `preflight`).
 - **`ready --prepare-only`** selects image-only preparation: runtime and
   definition-trust checks, image inspect/build/import and registry auth remain;
   the host agent ping, credential-health read, refresh and audit never run, so

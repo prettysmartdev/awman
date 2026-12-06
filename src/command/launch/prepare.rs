@@ -55,11 +55,11 @@ pub(crate) async fn prepare(
         }
         // The command's own outputs directory exists (and is listed by the
         // API) whether or not this runtime can mount it.
-        crate::data::fs::command_outputs::prepare_output_dir(dir, true).map_err(|e| {
-            CommandError::Other(format!(
-                "failed to prepare the outputs directory {}: {e}",
-                dir.display()
-            ))
+        crate::data::fs::command_outputs::prepare_output_dir(dir, true).map_err(|source| {
+            crate::data::error::DataError::Io {
+                path: dir.clone(),
+                source,
+            }
         })?;
     }
 

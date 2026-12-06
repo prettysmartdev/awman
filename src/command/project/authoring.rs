@@ -32,6 +32,7 @@
 //! project store, so they run off the executor. Credentials are resolved by
 //! the launch itself, after its image is ready (`run_agent_session`).
 
+use crate::data::project::ProjectErrorCode;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -56,7 +57,7 @@ use crate::engine::agent::AgentRunOptions;
 
 /// Stable code for every authoring admission refusal that has no more
 /// specific project error.
-pub const AUTHORING_REFUSED: &str = "project_authoring_refused";
+pub const AUTHORING_REFUSED: ProjectErrorCode = ProjectErrorCode::ProjectAuthoringRefused;
 
 /// Where `edit`/`new` read and write repository-scope artifacts: the pinned
 /// setup root of a named project, else the session's repository checkout.

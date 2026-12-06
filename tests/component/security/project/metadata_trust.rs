@@ -4,6 +4,7 @@
 use crate::support;
 use awman::command::project::ops::*;
 use awman::command::project::session::{BindingAuthorizer, ProjectSessionBinder};
+use awman::data::project::ProjectErrorCode;
 use awman::data::project::*;
 use awman::engine::git::GitEngine;
 use awman_test_support::fixtures::RepoBuilder;
@@ -73,7 +74,10 @@ fn edited_metadata_needs_local_owner_approval_and_cannot_add_protected_roots() {
     let refused = binder
         .resolve_pin(&membership, &BindingAuthorizer::LocalOwner)
         .unwrap_err();
-    assert_eq!(refused.code(), "project_needs_approval");
+    assert_eq!(
+        refused.project_code(),
+        Some(ProjectErrorCode::ProjectNeedsApproval)
+    );
     assert_eq!(
         ops.edit(
             id,
@@ -82,7 +86,7 @@ fn edited_metadata_needs_local_owner_approval_and_cannot_add_protected_roots() {
         )
         .unwrap_err()
         .code,
-        "project_needs_approval"
+        ProjectErrorCode::ProjectNeedsApproval
     );
     // A browser primary may never approve.
     let roots = [api.path().to_path_buf(), ssh.clone()];
@@ -94,13 +98,14 @@ fn edited_metadata_needs_local_owner_approval_and_cannot_add_protected_roots() {
     );
     assert_eq!(
         web.approve(id, &edited.revision).unwrap_err().code,
-        "project_binding_unauthorized"
+        ProjectErrorCode::ProjectBindingUnauthorized
     );
     // The local owner's approval re-validates every binding: the protected
     // root is refused and the project stays unavailable.
     let error = ops.approve(id, &edited.revision).unwrap_err();
     assert_eq!(
-        error.code, "project_binding_unauthorized",
+        error.code,
+        ProjectErrorCode::ProjectBindingUnauthorized,
         "{}",
         error.message
     );

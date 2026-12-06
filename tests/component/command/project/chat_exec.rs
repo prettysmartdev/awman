@@ -703,7 +703,7 @@ async fn chat_cancellation_stops_and_reaps_interactive_and_headless_launches() {
             .expect("chat must observe command cancellation")
             .unwrap();
         match outcome {
-            Ok(outcome) => assert_ne!(outcome.exit_code, Some(0)),
+            Ok(outcome) => assert_ne!(outcome.exit_code, 0),
             Err(error) => assert!(
                 matches!(
                     error,

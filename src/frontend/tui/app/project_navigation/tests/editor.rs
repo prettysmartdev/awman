@@ -3,6 +3,7 @@
 //! overview → section → overview, one save for several sections, discard,
 //! revision conflict, deletion, approval repair and narrow frames.
 use super::*;
+use crate::data::project::ProjectErrorCode;
 use crate::data::project::{CandidateConfigChange, ProjectEditorBaseline, ProjectEditorField};
 use crate::frontend::tui::dialogs::project_editor::Screen;
 
@@ -558,7 +559,7 @@ async fn operation_errors_keep_the_draft_and_show_scrollable_recovery_steps() {
         .editor_reply(
             PendingOp::EditorSave,
             ProjectResult::Error {
-                code: "project_in_use".into(),
+                code: ProjectErrorCode::ProjectInUse.as_str().into(),
                 message,
                 issues: vec![],
             }
@@ -733,7 +734,7 @@ async fn removing_the_chosen_primary_leaves_no_primary_until_one_is_chosen() {
     assert!(preview
         .issues
         .iter()
-        .any(|i| i.code == "project_primary_required"));
+        .any(|i| i.code == ProjectErrorCode::ProjectPrimaryRequired));
     drop(app);
     drop(backend);
     s.finish();

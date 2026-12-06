@@ -1,4 +1,5 @@
 //! Command-owned admission of an immutable, fully authorized project layout.
+use crate::data::project::ProjectErrorCode;
 use crate::{
     command::error::CommandError,
     data::{
@@ -21,7 +22,7 @@ pub struct LaunchPlanRequest<'a> {
 fn invalid(e: impl std::fmt::Display) -> CommandError {
     CommandError::ProjectUnavailable {
         name: "workspace".into(),
-        code: "project_workspace_invalid",
+        code: ProjectErrorCode::ProjectWorkspaceInvalid,
         reason: e.to_string(),
     }
 }

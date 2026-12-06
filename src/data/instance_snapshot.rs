@@ -580,7 +580,10 @@ impl ProjectEntry {
 pub enum ProjectEntryStatus {
     Ready,
     NeedsApproval,
-    Unavailable { code: String, message: String },
+    Unavailable {
+        code: crate::data::project::ProjectErrorCode,
+        message: String,
+    },
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProjectRepoView {
@@ -596,7 +599,7 @@ pub struct ProjectRepoView {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MalformedProjectView {
     pub dir_name: String,
-    pub code: String,
+    pub code: crate::data::project::ProjectErrorCode,
     pub message: String,
 }
 /// `GET /v1/engine/instances` row.

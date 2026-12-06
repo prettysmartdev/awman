@@ -1,9 +1,9 @@
 // Live yolo-countdown overlay (design §5.4; parity with the TUI's
 // `refresh_yolo_countdown_dialog` in src/frontend/tui/app.rs).
 //
-// The engine never raises a WorkflowYoloCountdown DialogRequest: it publishes
-// countdown state through `yolo` (tab) and `slot_yolo` (per container slot)
-// deltas, and each frontend derives the visible, non-answering overlay:
+// The countdown is not an engine dialog: the engine publishes countdown state
+// through `yolo` (tab) and `slot_yolo` (per container slot) deltas, and each
+// frontend derives the visible, non-answering overlay:
 //   - outside a parallel group (no dormant slots) the tab's countdown shows;
 //   - during a parallel group only the focused slot, while rendered
 //     maximized, shows its own countdown (others show it in their slot bar).
@@ -11,7 +11,29 @@
 // disappears with countdown deltas, focus changes and window-state changes.
 // Its controls send CancelCountdown / WorkflowRequest, never a DialogResponse.
 import type { OpenDialog } from './instanceStore';
-import type { ContainerWindowStateWire, SlotSnapshot, TabSnapshot, YoloState } from './types';
+import type { ContainerWindowStateWire, CountdownKind, DialogId, SlotSnapshot, TabId, TabSnapshot, YoloState } from './types';
+
+/** The countdown overlay's view: web-local, never sent to or raised by the engine. */
+export interface CountdownView {
+  kind: 'workflow_yolo_countdown';
+  step_name: string;
+  remaining_secs: number;
+  countdown_kind: CountdownKind;
+}
+
+/** The live countdown shown in the dialog slot. */
+export interface CountdownDialog {
+  dialogId: DialogId;
+  tabId: TabId;
+  request: CountdownView;
+}
+
+/** What the dialog slot shows: an engine dialog or the live countdown. */
+export interface ShownDialog {
+  dialogId: DialogId;
+  tabId: TabId;
+  request: OpenDialog['request'] | CountdownView;
+}
 
 export const LIVE_COUNTDOWN_PREFIX = 'live-countdown:';
 
@@ -32,7 +54,7 @@ export function liveCountdownDialog(
   tab: TabSnapshot,
   focusedSlot: SlotSnapshot | undefined,
   windowOf: (slotId: string) => ContainerWindowStateWire,
-): OpenDialog | null {
+): CountdownDialog | null {
   const live = liveCountdownState(tab, focusedSlot, windowOf);
   if (!live) return null;
   return {

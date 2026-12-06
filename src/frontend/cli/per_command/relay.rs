@@ -42,11 +42,6 @@ pub(crate) fn render_dialog(
                 _ => R::Char('o'),
             }
         }
-        DialogRequest::Loading { .. } => R::Dismissed,
-        DialogRequest::KeySetupNotice { body, .. } => {
-            eprintln!("{body}");
-            R::Dismissed
-        }
         DialogRequest::TerminalRestore => R::Dismissed,
         DialogRequest::TerminalRelease { .. } => R::Yes,
         // Headless answers are resolved by Layer 2 from the CLI profile.
@@ -57,14 +52,6 @@ pub(crate) fn render_dialog(
             Some(false) => R::No,
             None => R::Dismissed,
         },
-        DialogRequest::YesNoCancel { body, .. } => keyed(
-            &body,
-            &[
-                ('y', "Yes".into()),
-                ('n', "No".into()),
-                ('c', "Cancel".into()),
-            ],
-        ),
         DialogRequest::TextInput {
             prompt,
             default_text,
@@ -131,58 +118,21 @@ pub(crate) fn render_dialog(
             }
             keyed(&safe_text(&body), &review.keys)
         }
-        DialogRequest::WorkflowStepConfirm(state) => keyed(
-            &format!(
+        DialogRequest::WorkflowStepConfirm(state) => workflow_keyed(
+            &safe_line(&format!(
                 "{} completed. Next: {}",
                 state.completed_step, state.next_step
-            ),
-            &[('n', "Next step".into()), ('p', "Pause".into())],
+            )),
+            &state.choices(),
         ),
         DialogRequest::WorkflowControlBoard(state) => {
-            let mut keys = Vec::new();
-            if state.can_dismiss {
-                keys.push(('s', "Resume".into()));
-            }
-            if state.can_launch_next {
-                keys.push((
-                    'n',
-                    state
-                        .launch_next_label
-                        .unwrap_or_else(|| "Next: new container".into()),
-                ));
-            }
-            if state.can_continue_current {
-                keys.push(('c', "Continue in current container".into()));
-            }
-            if state.can_restart {
-                keys.push(('r', "Restart current step".into()));
-            }
-            if state.can_go_back {
-                keys.push(('b', "Previous step".into()));
-            }
-            if state.can_finish {
-                keys.push(('f', "Finish workflow".into()));
-            }
-            keys.push(('p', "Pause".into()));
-            keys.push(('a', "Abort".into()));
-            keyed(&state.step_name, &keys)
-        }
-        DialogRequest::WorkflowYoloCountdown(state) => {
-            eprintln!(
-                "awman: {}",
-                crate::frontend::program_status_text::countdown_label(
-                    state.kind,
-                    state.remaining_secs
-                )
-            );
-            R::Dismissed
+            workflow_keyed(&safe_line(&state.step_name), &state.choices())
         }
         DialogRequest::ConfigShow { .. } => R::Dismissed,
     }
 }
 
-/// Like [`keyed`], but the `listed` keys are already shown with their labels
-/// in `body`: they stay answerable without being printed a second time.
+/// Ask a keyed question and answer the key typed, `Dismissed` otherwise.
 fn keyed(body: &str, keys: &[(char, String)]) -> DialogResponse {
     eprintln!("awman: {body}");
     for (key, label) in keys {
@@ -198,6 +148,24 @@ fn keyed(body: &str, keys: &[(char, String)]) -> DialogResponse {
         .unwrap_or(DialogResponse::Dismissed)
 }
 
+/// Ask a workflow question with the keys and labels Layer 2 gives each
+/// choice, and answer the choice typed.
+fn workflow_keyed(
+    body: &str,
+    choices: &[(crate::data::dialog::WorkflowChoice, String)],
+) -> DialogResponse {
+    let keys: Vec<(char, String)> = choices
+        .iter()
+        .map(|(choice, label)| (choice.key(), label.clone()))
+        .collect();
+    match keyed(body, &keys) {
+        DialogResponse::Char(key) => crate::data::dialog::workflow_choice_for_key(choices, key)
+            .map(DialogResponse::Workflow)
+            .unwrap_or(DialogResponse::Dismissed),
+        other => other,
+    }
+}
+
 /// Render the wire completion using the same outcome renderers as a builtin
 /// command. The wire exit code remains authoritative, including aggregate
 /// failures and successful commands whose agent exited nonzero.
@@ -206,8 +174,7 @@ pub(crate) fn render_result(
     json: bool,
 ) -> std::process::ExitCode {
     if let Some(error) = result.error {
-        let message =
-            super::super::format_error(&crate::command::error::CommandError::Other(error.message));
+        let message = super::super::format_error_text(&error.code, &error.message);
         if json {
             println!("{}", serde_json::json!({"error": message}));
         } else {
@@ -254,13 +221,13 @@ pub(crate) fn decode_outcome(
             automation: field(payload, "automation")?,
             automation_final_message: None,
             agent: field(payload, "agent")?,
-            exit_code: Some(field(payload, "exit_code")?),
+            exit_code: field(payload, "exit_code")?,
         }),
         Some("ExecPrompt") => O::ExecPrompt(ExecPromptOutcome {
             automation: field(payload, "automation")?,
             automation_final_message: None,
             agent: field(payload, "agent")?,
-            exit_code: Some(field(payload, "exit_code")?),
+            exit_code: field(payload, "exit_code")?,
         }),
         Some("ExecWorkflow") => O::ExecWorkflow(ExecWorkflowOutcome {
             workflow: field(payload, "workflow")?,

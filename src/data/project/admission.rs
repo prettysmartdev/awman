@@ -17,6 +17,7 @@
 //!   none may widen or repin.
 pub mod store;
 use super::{ProjectId, SetupSource};
+use crate::data::project::ProjectErrorCode;
 use serde::{Deserialize, Serialize};
 
 /// Version of the sealed admission snapshot and record layout.
@@ -250,24 +251,24 @@ pub enum AdmissionRefusal {
     Unsupported,
 }
 impl AdmissionRefusal {
-    pub fn code(self) -> &'static str {
+    pub fn code(self) -> ProjectErrorCode {
         match self {
-            Self::Unknown => "project_admission_unknown",
-            Self::Replayed => "project_admission_replayed",
-            Self::Expired => "project_admission_expired",
-            Self::Revoked => "project_admission_revoked",
-            Self::TargetMismatch => "project_admission_target_mismatch",
-            Self::CallerMismatch => "project_admission_caller_mismatch",
-            Self::RunMismatch => "project_admission_run_mismatch",
-            Self::JobMismatch => "project_admission_job_mismatch",
-            Self::UnsupportedVersion => "project_admission_version_unsupported",
-            Self::ProjectChanged => "project_admission_project_changed",
-            Self::SourceChanged => "project_admission_source_changed",
-            Self::ImageChanged => "project_admission_image_changed",
-            Self::ConfigChanged => "project_admission_config_changed",
-            Self::WouldWiden => "project_admission_would_widen",
-            Self::Unauthorized => "project_admission_unauthorized",
-            Self::Unsupported => "project_admission_unsupported",
+            Self::Unknown => ProjectErrorCode::ProjectAdmissionUnknown,
+            Self::Replayed => ProjectErrorCode::ProjectAdmissionReplayed,
+            Self::Expired => ProjectErrorCode::ProjectAdmissionExpired,
+            Self::Revoked => ProjectErrorCode::ProjectAdmissionRevoked,
+            Self::TargetMismatch => ProjectErrorCode::ProjectAdmissionTargetMismatch,
+            Self::CallerMismatch => ProjectErrorCode::ProjectAdmissionCallerMismatch,
+            Self::RunMismatch => ProjectErrorCode::ProjectAdmissionRunMismatch,
+            Self::JobMismatch => ProjectErrorCode::ProjectAdmissionJobMismatch,
+            Self::UnsupportedVersion => ProjectErrorCode::ProjectAdmissionVersionUnsupported,
+            Self::ProjectChanged => ProjectErrorCode::ProjectAdmissionProjectChanged,
+            Self::SourceChanged => ProjectErrorCode::ProjectAdmissionSourceChanged,
+            Self::ImageChanged => ProjectErrorCode::ProjectAdmissionImageChanged,
+            Self::ConfigChanged => ProjectErrorCode::ProjectAdmissionConfigChanged,
+            Self::WouldWiden => ProjectErrorCode::ProjectAdmissionWouldWiden,
+            Self::Unauthorized => ProjectErrorCode::ProjectAdmissionUnauthorized,
+            Self::Unsupported => ProjectErrorCode::ProjectAdmissionUnsupported,
         }
     }
 }

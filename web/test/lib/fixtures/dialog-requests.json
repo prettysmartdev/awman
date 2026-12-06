@@ -5,11 +5,6 @@
     "body": "Push wi-0159 to origin?"
   },
   {
-    "kind": "yes_no_cancel",
-    "title": "Save changes?",
-    "body": "Keep the worktree?"
-  },
-  {
     "kind": "text_input",
     "title": "Branch name",
     "prompt": "New branch:",
@@ -78,12 +73,6 @@
     "in_parallel_group": false
   },
   {
-    "kind": "workflow_yolo_countdown",
-    "step_name": "implement",
-    "remaining_secs": 42,
-    "countdown_kind": "stuck_step"
-  },
-  {
     "kind": "workflow_step_confirm",
     "completed_step": "plan",
     "next_step": "implement"
@@ -148,10 +137,6 @@
       "global": true,
       "reason": "unknown agent"
     }
-  },
-  {
-    "kind": "loading",
-    "title": "Building image…"
   },
   {
     "kind": "custom",
@@ -308,12 +293,5 @@
     "gated_keys": [],
     "candidates": false,
     "dismiss_label": "Continue"
-  },
-  {
-    "kind": "key_setup_notice",
-    "title": "Squad key",
-    "body": "Save this key now.",
-    "copy_key": "sk_example",
-    "copy_zshrc_snippet": "export AWMAN_SQUAD_KEY=sk_example"
   }
 ]

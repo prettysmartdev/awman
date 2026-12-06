@@ -1648,15 +1648,26 @@ table](#error-responses) already names a condition, the same code is used
 example `work_item_not_found`, `workflow_file_not_found`,
 `spec_template_missing`, `invalid_overlay_spec`, `missing_required_argument`,
 `invalid_flag_value`, `agent_not_found`, `agent_ambiguous` or
-`not_implemented`. An HTTP error returned at admission keeps its own class
-code from the error-code table (`invalid_request`, `not_found`, …) for
-conditions that table does not name.
+`not_implemented`. A launch refused before anything starts because the agent
+cannot honour the requested permission mode is `agent_mode_unsupported`; a
+workflow step that resolves to no agent is `workflow_step_without_agent`, and
+two steps that may run at once sharing one settings profile is
+`concurrent_settings_profile`. All three are stage `preflight`, exit code 2 and
+HTTP 400. An HTTP error returned at admission keeps its own class code from the
+error-code table (`invalid_request`, `not_found`, …) for conditions that table
+does not name. A command failure's HTTP status is the same whether it is
+refused at admission or reported as a queued command's `error_status`. A
+project failure's status follows its code: `project_not_found` is 404,
+`project_binding_unauthorized` and `project_observer_forbidden` are 403, a
+conflict with the project's current state (`project_name_conflict`,
+`project_dir_conflict`, `project_revision_conflict`, `project_needs_approval`,
+`project_in_use`) is 409, and every other project code is 422.
 
 **Malformed `args`:** `POST /v1/worker/commands` and the nested command in `POST /v1/worker/runs` validate flags and positional arguments against the command catalogue before enqueueing. Unknown flags or invalid typed values return HTTP 400 without creating a command, for example:
 
 ```json
 {
-  "error": "unknown flag 'not-a-real-flag' for command [\"exec\", \"prompt\"]",
+  "error": "unknown flag '--not-a-real-flag' for command `exec prompt`\n  try `awman exec prompt --help`",
   "code": "unknown_flag"
 }
 ```
@@ -2776,6 +2787,7 @@ Where an agent's native lifecycle records are not available, awman reports
 conversation ID and snapshot, and `GET /v1/worker/commands/{id}/turns` pages the turn
 records (ascending command-wide ordinal, `limit` default 50, max 200, opaque `cursor`).
 Failure codes you may see in `result.failure` or a frame: `agent_mode_conflict`,
+`agent_mode_unsupported`,
 `native_capability_unavailable`, `native_session_not_found`, `settings_profile_busy`,
 `agent_not_ready`, `stale_execution`, `stale_revision`, `startup_timeout`,
 `status_support_insufficient`, `delivery_unknown`, `agent_turn_failed`,

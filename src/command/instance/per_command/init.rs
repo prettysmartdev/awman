@@ -15,12 +15,10 @@ impl InitFrontend for InstanceCommandFrontend {
         if let Some(defaults) = self.cli_defaults() {
             return Ok(defaults.replace_aspec());
         }
-        let response = self
-            .ask_dialog(DialogRequest::YesNo {
-                title: "Replace aspec?".into(),
-                body: "An aspec/ folder already exists. Replace it with fresh templates?".into(),
-            })
-            .map_err(|e| EngineError::Other(e.to_string()))?;
+        let response = self.ask_dialog(DialogRequest::YesNo {
+            title: "Replace aspec?".into(),
+            body: "An aspec/ folder already exists. Replace it with fresh templates?".into(),
+        })?;
         Ok(matches!(
             response,
             DialogResponse::Yes | DialogResponse::Char('y')
@@ -31,12 +29,10 @@ impl InitFrontend for InstanceCommandFrontend {
         if let Some(defaults) = self.cli_defaults() {
             return Ok(defaults.run_audit());
         }
-        let response = self
-            .ask_dialog(DialogRequest::YesNo {
-                title: "Run audit?".into(),
-                body: "Run the audit to check the project setup?".into(),
-            })
-            .map_err(|e| EngineError::Other(e.to_string()))?;
+        let response = self.ask_dialog(DialogRequest::YesNo {
+            title: "Run audit?".into(),
+            body: "Run the audit to check the project setup?".into(),
+        })?;
         Ok(matches!(
             response,
             DialogResponse::Yes | DialogResponse::Char('y')
@@ -61,17 +57,13 @@ impl InitFrontend for InstanceCommandFrontend {
         }
         self.messages
             .info(format!("init: looked for a Dockerfile at {display_path}"));
-        let choice = self
-            .pick_from_prompt(prompt)
-            .map_err(|e| EngineError::Other(e.to_string()))?;
+        let choice = self.pick_from_prompt(prompt)?;
         let path = if choice == DockerfileSetupChoice::UseExisting {
-            let text_response = self
-                .ask_dialog(DialogRequest::TextInput {
-                    title: "Dockerfile path".into(),
-                    prompt: "Path relative to setup root:".into(),
-                    default_text: None,
-                })
-                .map_err(|e| EngineError::Other(e.to_string()))?;
+            let text_response = self.ask_dialog(DialogRequest::TextInput {
+                title: "Dockerfile path".into(),
+                prompt: "Path relative to setup root:".into(),
+                default_text: None,
+            })?;
             match text_response {
                 DialogResponse::Text(text) => Some(text),
                 _ => None,

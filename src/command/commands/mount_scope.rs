@@ -1,6 +1,7 @@
 //! `MountScope` — Layer 2 helper that decides whether to mount the entire
 //! git root or just the current directory when the two differ.
 
+use crate::data::project::ProjectErrorCode;
 use std::path::{Path, PathBuf};
 
 use crate::command::error::CommandError;
@@ -123,7 +124,7 @@ impl MountScope {
             }
             (Some(root), None) => Err(CommandError::Project(
                 crate::command::error::ProjectOpErrorData {
-                    code: "project_mount_scope_required",
+                    code: ProjectErrorCode::ProjectMountScopeRequired,
                     message: format!(
                         "{} is inside the Git repository {}; choose the Git root or exactly this directory",
                         path.display(),

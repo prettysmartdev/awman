@@ -10,6 +10,7 @@ use awman::command::project::ops::ProjectOperations;
 use awman::command::project::session::BindingAuthorizer;
 use awman::data::frontend_protocol::{RepoDraftSourceWire, RepoDraftWire};
 use awman::data::project::approval::ProjectApprovalStore;
+use awman::data::project::ProjectErrorCode;
 use awman::data::project::*;
 use awman::engine::git::GitEngine;
 
@@ -45,11 +46,8 @@ fn approval(w: &World, id: ProjectId) -> Option<String> {
         .unwrap()
 }
 
-fn fields(issues: &[ProjectEditorIssue]) -> Vec<(String, ProjectEditorField)> {
-    issues
-        .iter()
-        .map(|i| (i.code.clone(), i.field.clone()))
-        .collect()
+fn fields(issues: &[ProjectEditorIssue]) -> Vec<(ProjectErrorCode, ProjectEditorField)> {
+    issues.iter().map(|i| (i.code, i.field.clone())).collect()
 }
 
 #[test]
@@ -137,7 +135,7 @@ fn a_draft_spanning_several_sections_is_previewed_then_saved_in_one_write() {
     assert_eq!(
         fields(&issues),
         [(
-            "project_revision_conflict".into(),
+            ProjectErrorCode::ProjectRevisionConflict,
             ProjectEditorField::Revision
         )]
     );
@@ -223,22 +221,25 @@ fn validation_failures_are_reported_per_field_and_write_nothing() {
     assert!(!preview.ok);
     let found = fields(&preview.issues);
     assert!(
-        found.contains(&("project_name_invalid".into(), ProjectEditorField::Name)),
+        found.contains(&(
+            ProjectErrorCode::ProjectNameInvalid,
+            ProjectEditorField::Name
+        )),
         "{found:?}"
     );
     assert!(
         found.contains(&(
-            "project_binding_unavailable".into(),
+            ProjectErrorCode::ProjectBindingUnavailable,
             ProjectEditorField::Repo(2)
         )),
         "{found:?}"
     );
     assert!(found.contains(&(
-        "project_config_metadata".into(),
+        ProjectErrorCode::ProjectConfigMetadata,
         ProjectEditorField::Config("project.name".into())
     )));
     assert!(found.contains(&(
-        "project_config_key_invalid".into(),
+        ProjectErrorCode::ProjectConfigKeyInvalid,
         ProjectEditorField::Config("no.such.key".into())
     )));
     let ProjectBatchSave::Refused { .. } = editor.save(record.metadata.id, &draft).unwrap() else {
@@ -253,11 +254,11 @@ fn validation_failures_are_reported_per_field_and_write_nothing() {
     draft.metadata.primary = CandidatePrimary::Index(7);
     let found = fields(&editor.preview(record.metadata.id, &draft).unwrap().issues);
     assert!(found.contains(&(
-        "project_binding_duplicate".into(),
+        ProjectErrorCode::ProjectBindingDuplicate,
         ProjectEditorField::Repo(1)
     )));
     assert!(found.contains(&(
-        "project_primary_required".into(),
+        ProjectErrorCode::ProjectPrimaryRequired,
         ProjectEditorField::Primary
     )));
 }
@@ -331,7 +332,9 @@ fn an_unapproved_project_opens_read_only_with_its_review_and_cannot_be_saved() {
     else {
         panic!("refused");
     };
-    assert!(issues.iter().any(|i| i.code == "project_needs_approval"));
+    assert!(issues
+        .iter()
+        .any(|i| i.code == ProjectErrorCode::ProjectNeedsApproval));
     assert_eq!(
         w.record(record.metadata.id).status,
         ProjectStatus::NeedsApproval
@@ -359,7 +362,7 @@ fn stale_setup_save_reports_runtime_recovery_instead_of_an_active_chat() {
     else {
         panic!("runtime inspection failure must block the save");
     };
-    assert_eq!(issues[0].code, "project_in_use");
+    assert_eq!(issues[0].code, ProjectErrorCode::ProjectInUse);
     assert!(issues[0].message.contains("could not verify"), "{issues:?}");
     assert!(!issues[0].message.contains("close its active chat"));
     assert_eq!(before, bytes(&record));

@@ -17,15 +17,13 @@ impl ReadyFrontend for InstanceCommandFrontend {
         if let Some(defaults) = self.cli_defaults() {
             return Ok(defaults.create_dockerfile());
         }
-        let response = self
-            .ask_dialog(DialogRequest::YesNo {
-                title: "Create Dockerfile?".into(),
-                body: format!(
-                    "No Dockerfile found at {}. Create one from the default template?",
-                    dockerfile_path.display()
-                ),
-            })
-            .map_err(|e| EngineError::Other(e.to_string()))?;
+        let response = self.ask_dialog(DialogRequest::YesNo {
+            title: "Create Dockerfile?".into(),
+            body: format!(
+                "No Dockerfile found at {}. Create one from the default template?",
+                dockerfile_path.display()
+            ),
+        })?;
         Ok(matches!(
             response,
             DialogResponse::Yes | DialogResponse::Char('y')

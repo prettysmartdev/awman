@@ -1644,14 +1644,14 @@ async fn ambiguous_item_is_resolved_after_summary_before_credential_questions() 
                 feeds,
             );
             let responder = std::thread::spawn(move || {
-                let next = || loop {
+                let next = || {
                     let request = requests_rx
                         .recv_timeout(std::time::Duration::from_secs(5))
                         .expect("prerequisite dialog");
-                    if let DialogRequest::Review(review) = request {
-                        break review;
-                    }
-                    assert!(!request.awaits_answer(), "unexpected dialog: {request:?}");
+                    let DialogRequest::Review(review) = request else {
+                        panic!("unexpected dialog: {request:?}");
+                    };
+                    review
                 };
                 let summary = next();
                 let ReviewBody::Prerequisites(report) = summary.body else {

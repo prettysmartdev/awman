@@ -9,6 +9,7 @@
 //! availability — the review screen shows what `EditorPreview` returns and
 //! Save is offered only when that preview admits the candidate.
 use crate::data::frontend_protocol::{RepoDraftSourceWire, RepoDraftWire};
+use crate::data::project::ProjectErrorCode;
 use crate::data::project::{
     BindingMountScope, CandidateConfigChange, CandidatePrimary, CandidateRepo,
     ProjectActionProjection, ProjectEditorBaseline, ProjectEditorCandidate, ProjectEditorField,
@@ -220,7 +221,7 @@ impl ProjectEditor {
             || preview
                 .issues
                 .iter()
-                .any(|i| i.code == "project_revision_conflict");
+                .any(|i| i.code == ProjectErrorCode::ProjectRevisionConflict);
         self.issues = preview.issues.clone();
         self.preview = Some(preview);
         conflict
