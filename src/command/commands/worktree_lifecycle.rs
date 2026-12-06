@@ -129,7 +129,7 @@ pub const DIRTY_MERGE_TARGET_TITLE: &str = "Merge target has uncommitted changes
 pub const DIRTY_MERGE_TARGET_KEYS: &[(char, &str)] =
     &[('c', "Commit first"), ('s', "Stash"), ('a', "Abort")];
 pub const DIRTY_COMMIT_TITLE: &str = "Commit message";
-pub const DIRTY_COMMIT_PROMPT: &str = "Enter commit message (or press Enter to accept):";
+pub const DIRTY_COMMIT_PROMPT: &str = "Commit message (empty keeps the suggestion):";
 
 /// Only a submitted text response authorizes a commit; cancellation aborts.
 pub fn dirty_target_commit_message(

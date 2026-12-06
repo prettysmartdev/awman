@@ -143,24 +143,10 @@ impl SkillDirs {
         validate_native_relative(native_relative)?;
         for root in roots {
             let candidate = root.join(native_relative);
-            if self.selected_dir.as_ref() == Some(&candidate) {
-                continue;
-            }
-            let mut cursor = root.to_path_buf();
-            let mut exposed = true;
-            for component in native_relative.components() {
-                cursor.push(component);
-                match std::fs::symlink_metadata(&cursor) {
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                        exposed = false;
-                        break;
-                    }
-                    Err(e) => return Err(DataError::io(&cursor, e)),
-                    Ok(meta) if meta.file_type().is_symlink() => break,
-                    Ok(_) => {}
-                }
-            }
-            if exposed {
+            // A link or non-directory on the way refuses delivery too.
+            if self.selected_dir.as_ref() != Some(&candidate)
+                && native_dir_exists(root, native_relative)?
+            {
                 return Err(DataError::InvalidPath {
                     path: candidate,
                     reason: "skill_delivery_unsupported: repository-native discovery can override the selected setup source; this adapter cannot isolate the competing skill directory".into(),

@@ -948,11 +948,7 @@ pub fn prerequisite_report(
                      agent starts (workflows.prerequisites.unresolved is \"fail\")."
                     .to_string(),
             });
-            vec![Choice::new(
-                '\n',
-                "Enter to configure missing prerequisites",
-                true,
-            )]
+            vec![Choice::new('\n', "Configure missing prerequisites", true)]
         }
     };
     let unknown = report
@@ -977,14 +973,54 @@ pub fn prerequisite_report(
     )
 }
 
-/// Presenter confirmations. The daemon and TUI consume the same copy.
+/// Choice values of [`frontend_prompt`] prompts: the wire contract the web
+/// mirrors as `FRONTEND_CHOICE` in `web/src/lib/client/types.ts`.
+pub mod frontend_choice {
+    pub const QUIT: &str = "quit";
+    pub const CLOSE_TAB: &str = "close_tab";
+    pub const CANCEL_WORKFLOW: &str = "cancel_workflow";
+    pub const OPEN_TAB: &str = "open_tab";
+    pub const DISMISS: &str = "dismiss";
+}
+
+/// Presenter confirmations. The daemon and TUI consume the same copy; each
+/// frontend adds its own key hints for the choices.
 pub fn frontend_prompt(kind: &str) -> Option<Prompt<String>> {
+    use frontend_choice::{CANCEL_WORKFLOW, CLOSE_TAB, DISMISS, OPEN_TAB, QUIT};
+    let choice = |key, label, value: &str| Choice::new(key, label, value.to_string());
     let (title, body, choices): (&str, &str, Vec<Choice<String>>) = match kind {
-        "quit_confirm" => ("Quit awman?", "  Press Ctrl-C again to quit awman\n\n  [Esc] cancel", vec![Choice::new('y',"quit","quit".into()),Choice::new('n',"cancel","dismiss".into())]),
-        "close_tab_confirm" => ("Close tab?", "  Press Ctrl-C again to quit awman\n  Press Ctrl-T to close this tab\n\n  [Esc] cancel", vec![Choice::new('y',"close tab","close_tab".into()),Choice::new('n',"cancel","dismiss".into())]),
-        "workflow_cancel_confirm" => ("Cancel Workflow Execution", "  Cancel workflow execution?\n\n  The running container will be killed and the\n  current step returned to Pending for resumption.\n\n  [y] cancel execution   [n / Esc] keep running", vec![Choice::new('y',"cancel execution","cancel".into()),Choice::new('n',"keep running","dismiss".into())]),
-        "new_tab" => ("New tab", "Select an authorised launch context and a directory beneath its root.", vec![Choice::new('y',"open tab","open_tab".into()),Choice::new('n',"cancel","dismiss".into())]),
+        "quit_confirm" => (
+            "Quit awman?",
+            "Quit awman?",
+            vec![choice('y', "quit", QUIT), choice('n', "cancel", DISMISS)],
+        ),
+        "close_tab_confirm" => (
+            "Close tab?",
+            "Close this tab or quit awman?",
+            vec![
+                choice('q', "quit awman", QUIT),
+                choice('y', "close tab", CLOSE_TAB),
+                choice('n', "cancel", DISMISS),
+            ],
+        ),
+        "workflow_cancel_confirm" => (
+            "Cancel Workflow Execution",
+            "Cancel workflow execution?\n\nThe running container will be killed and the \
+             current step returned to Pending for resumption.",
+            vec![
+                choice('y', "cancel execution", CANCEL_WORKFLOW),
+                choice('n', "keep running", DISMISS),
+            ],
+        ),
+        "new_tab" => (
+            "New tab",
+            "Select an authorised launch context and a directory beneath its root.",
+            vec![
+                choice('y', "open tab", OPEN_TAB),
+                choice('n', "cancel", DISMISS),
+            ],
+        ),
         _ => return None,
     };
-    Some(Prompt::new(title, body, choices, Some("dismiss".into())))
+    Some(Prompt::new(title, body, choices, Some(DISMISS.into())))
 }

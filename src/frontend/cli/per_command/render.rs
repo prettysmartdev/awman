@@ -166,7 +166,7 @@ fn render_init(_o: &InitOutcome) -> Option<String> {
 /// apart from them, so a failure never reads as successful preparation.
 fn render_project_setup(o: &ProjectSetupOutcome) -> String {
     let project = shell_words::quote(&o.project_name);
-    let images_failed = crate::command::dispatch::outcomes::project_setup_images_failed(o);
+    let images_failed = o.summary.images_failed();
     match &o.audit {
         AuditOutcome::NotOffered | AuditOutcome::Declined if images_failed => {
             "Project setup did not prepare every image; review the failed steps above.".into()

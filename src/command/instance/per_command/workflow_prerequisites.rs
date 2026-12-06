@@ -36,6 +36,15 @@ impl InstanceCommandFrontend {
         prompt: &Prompt<D>,
     ) -> Result<D, CommandError> {
         let state = ReviewRequest::question(prompt, ReviewBody::Prose(prompt.body.clone()));
+        self.ask_prerequisite_review(prompt, state)
+    }
+
+    /// Ask `prompt` as `state`; Esc answers its `default_on_dismiss`.
+    fn ask_prerequisite_review<D: Clone + PartialEq>(
+        &self,
+        prompt: &Prompt<D>,
+        state: ReviewRequest,
+    ) -> Result<D, CommandError> {
         let answer = match self.ask_dialog(DialogRequest::Review(state))? {
             DialogResponse::Char(key) => prompt.answer_for_key(key),
             _ => None,
@@ -166,11 +175,11 @@ impl WorkflowPrerequisiteFrontend for InstanceCommandFrontend {
         &mut self,
         prompt: &crate::data::prompt::Prompt<usize>,
     ) -> Result<usize, CommandError> {
-        let state = ReviewRequest::selection(prompt);
-        match self.ask_dialog(DialogRequest::Review(state))? {
-            DialogResponse::Char(key) => prompt.answer_for_key(key).ok_or(CommandError::Aborted),
-            _ => Err(CommandError::Aborted),
-        }
+        let state = ReviewRequest {
+            candidates: true,
+            ..ReviewRequest::question(prompt, ReviewBody::Prose(prompt.body.clone()))
+        };
+        self.ask_prerequisite_review(prompt, state)
     }
 
     fn ask_prerequisite_gap(

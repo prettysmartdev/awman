@@ -70,6 +70,12 @@ pub struct NewProject {
 }
 #[derive(Debug, Clone, thiserror::Error)]
 pub enum ProjectStoreError {
+    /// An internal store invariant failed; nothing was written.
+    #[error("project store integrity check failed: {0}; nothing was saved. Retry, and report it as an awman bug if it happens again")]
+    Integrity(&'static str),
+    /// Lease storage failed for a reason other than another use holding it.
+    #[error("project lease storage failed: {0}; check that awman's data directory is accessible to your account, then retry")]
+    Lease(#[source] std::sync::Arc<DataError>),
     #[error("project not found: {0}; it may have been renamed or deleted; run `awman project list` to see the available projects")]
     NotFound(String),
     #[error(
@@ -97,7 +103,7 @@ pub enum ProjectStoreError {
     Io { path: PathBuf, reason: String },
     #[error("project needs explicit authorization: {0}; ask the local owner to review the repository bindings and setup source, then approve the project")]
     NeedsApproval(String),
-    #[error("project is in use: {0}; finish its active runs, then check again; deletion also requires that none of its sessions are still open")]
+    #[error("project is in use: {0}; finish its active runs, then retry")]
     InUse(String),
 }
 impl ProjectStoreError {
@@ -115,7 +121,28 @@ impl ProjectStoreError {
             Self::Io { .. } => "project_io",
             Self::NeedsApproval(_) => "project_needs_approval",
             Self::InUse(_) => "project_in_use",
+            Self::Integrity(_) => "project_integrity",
+            Self::Lease(_) => "project_io",
         }
+    }
+
+    /// A lease store error: contention keeps its in-use refusal, anything
+    /// else is lease storage failing.
+    fn from_lease(error: DataError) -> Self {
+        match error {
+            DataError::Project(error) => error,
+            error => Self::Lease(std::sync::Arc::new(error)),
+        }
+    }
+}
+const NOT_AUTHORIZED: &str = "the authorization does not cover approving this project";
+const STALE_AUTHORIZATION: &str = "the authorization no longer matches the project record";
+/// A failed authorization check of the record in `dir`: a mismatch is an
+/// integrity failure, anything else the I/O error that stopped the check.
+fn stale_authorization(dir: &Path, error: DataError) -> ProjectStoreError {
+    match error {
+        DataError::Other(_) => ProjectStoreError::Integrity(STALE_AUTHORIZATION),
+        error => io(dir, error),
     }
 }
 fn io(path: &Path, e: impl std::fmt::Display) -> ProjectStoreError {
@@ -488,8 +515,8 @@ impl ProjectStore {
             let staged = ConfigFile::parse(&staged, FileKind::Project, &staged_path)
                 .map_err(|e| io(&stage, e))?;
             if staged.project.as_ref() != Some(&metadata) {
-                return Err(ProjectStoreError::NeedsApproval(
-                    "staged setup cannot replace metadata".into(),
+                return Err(ProjectStoreError::Integrity(
+                    "staged setup cannot replace metadata",
                 ));
             }
             let final_dir = self.project_dir(&dir_name);
@@ -524,8 +551,8 @@ impl ProjectStore {
         let current = self.read_record(&created.dir_name)?;
         Self::check_revision(&current, &created.revision)?;
         if current.metadata.id != created.metadata.id || current.status == ProjectStatus::Ready {
-            return Err(ProjectStoreError::NeedsApproval(
-                "created project changed before rollback".into(),
+            return Err(ProjectStoreError::Integrity(
+                "created project changed before rollback",
             ));
         }
         std::fs::remove_dir_all(&current.dir).map_err(|e| io(&current.dir, e))
@@ -579,14 +606,7 @@ impl ProjectStore {
         expected: &ProjectRevision,
         edit: &mut dyn FnMut(&mut serde_json::Value) -> Result<(), DataError>,
     ) -> Result<ProjectRecord, ProjectStoreError> {
-        let _use = self
-            .leases
-            .acquire_use(id)
-            .map_err(|e| ProjectStoreError::InUse(e.to_string()))?;
-        let _setup = self
-            .leases
-            .acquire_mutation(id)
-            .map_err(|e| ProjectStoreError::InUse(e.to_string()))?;
+        let _leases = self.mutation_leases(id)?;
         let _catalogue = self.catalogue_lock()?;
         let record = self.find(id)?;
         let _project = self.project_lock(&record.dir_name)?;
@@ -595,8 +615,8 @@ impl ProjectStore {
         let original = document["project"].clone();
         edit(&mut document).map_err(|e| io(&record.config_path, e))?;
         if document.get("project") != Some(&original) {
-            return Err(ProjectStoreError::NeedsApproval(
-                "settings edit cannot change metadata".into(),
+            return Err(ProjectStoreError::Integrity(
+                "settings edit cannot change metadata",
             ));
         }
         let file = ConfigFile::from_value(document, FileKind::Project).map_err(|e| {
@@ -614,14 +634,7 @@ impl ProjectStore {
         expected: &ProjectRevision,
         edit: &mut dyn FnMut(&mut ProjectMetadata) -> Result<(), ProjectValidationError>,
     ) -> Result<ProjectRecord, ProjectStoreError> {
-        let _use = self
-            .leases
-            .acquire_use(id)
-            .map_err(|e| ProjectStoreError::InUse(e.to_string()))?;
-        let _setup = self
-            .leases
-            .acquire_mutation(id)
-            .map_err(|e| ProjectStoreError::InUse(e.to_string()))?;
+        let _leases = self.mutation_leases(id)?;
         let _catalogue = self.catalogue_lock()?;
         let record = self.find(id)?;
         let _project = self.project_lock(&record.dir_name)?;
@@ -651,27 +664,18 @@ impl ProjectStore {
     ) -> Result<ProjectRecord, ProjectStoreError> {
         access
             .require(access.project_id(), ProjectAction::Approve)
-            .map_err(|e| ProjectStoreError::NeedsApproval(e.to_string()))?;
+            .map_err(|_| ProjectStoreError::Integrity(NOT_AUTHORIZED))?;
         let id = access.project_id();
-        let _use = self
-            .leases
-            .acquire_use(id)
-            .map_err(|e| ProjectStoreError::InUse(e.to_string()))?;
-        let _setup = self
-            .leases
-            .acquire_mutation(id)
-            .map_err(|e| ProjectStoreError::InUse(e.to_string()))?;
+        let _leases = self.mutation_leases(id)?;
         let _catalogue = self.catalogue_lock()?;
         let record = self.find(id)?;
         let _project = self.project_lock(&record.dir_name)?;
         Self::check_revision(&record, access.revision())?;
         access
             .verify_record(&record)
-            .map_err(|e| ProjectStoreError::NeedsApproval(e.to_string()))?;
+            .map_err(|e| stale_authorization(&record.dir, e))?;
         if record.metadata.digest() != access.metadata_digest() {
-            return Err(ProjectStoreError::NeedsApproval(
-                "authorization digest changed".into(),
-            ));
+            return Err(ProjectStoreError::Integrity(STALE_AUTHORIZATION));
         }
         self.approvals
             .record_authorized(access, &record.dir)
@@ -679,6 +683,22 @@ impl ProjectStore {
         let fresh = self.find(id)?;
         Self::check_revision(&fresh, access.revision())?;
         Ok(fresh)
+    }
+    /// The lifecycle use and setup mutation leases every metadata or
+    /// settings write holds, taken in that order.
+    fn mutation_leases(
+        &self,
+        id: ProjectId,
+    ) -> Result<(super::lease::ProjectUseLease, std::fs::File), ProjectStoreError> {
+        let lifecycle = self
+            .leases
+            .acquire_use(id)
+            .map_err(ProjectStoreError::from_lease)?;
+        let setup = self
+            .leases
+            .acquire_mutation(id)
+            .map_err(ProjectStoreError::from_lease)?;
+        Ok((lifecycle, setup))
     }
     /// The lifecycle lease store (read-only use: outstanding markers for the
     /// action projection and editor preview).
@@ -705,14 +725,7 @@ impl ProjectStore {
             &ProjectRecord,
         ) -> Result<AuthorizedProjectAccess, ProjectStoreError>,
     ) -> Result<ProjectRecord, ProjectStoreError> {
-        let _use = self
-            .leases
-            .acquire_use(id)
-            .map_err(|e| ProjectStoreError::InUse(e.to_string()))?;
-        let _setup = self
-            .leases
-            .acquire_mutation(id)
-            .map_err(|e| ProjectStoreError::InUse(e.to_string()))?;
+        let _leases = self.mutation_leases(id)?;
         let _catalogue = self.catalogue_lock()?;
         let record = self.find(id)?;
         let _project = self.project_lock(&record.dir_name)?;
@@ -771,10 +784,10 @@ impl ProjectStore {
         let access = authorize(&candidate)?;
         access
             .require(id, ProjectAction::Approve)
-            .map_err(|e| ProjectStoreError::NeedsApproval(e.to_string()))?;
+            .map_err(|_| ProjectStoreError::Integrity(NOT_AUTHORIZED))?;
         access
             .verify_record(&candidate)
-            .map_err(|e| ProjectStoreError::NeedsApproval(e.to_string()))?;
+            .map_err(|e| stale_authorization(&candidate.dir, e))?;
         // An ordinary-settings-only change keeps the approved metadata, so
         // its approval record is not rewritten.
         let metadata_changed = metadata.digest() != record.metadata.digest();
@@ -825,29 +838,20 @@ impl ProjectStore {
         self.find(id)
     }
 
-    /// A bare UUID/revision cannot authorize metadata.
-    pub fn approve(
-        &self,
-        _id: ProjectId,
-        _expected: &ProjectRevision,
-    ) -> Result<ProjectRecord, ProjectStoreError> {
-        Err(ProjectStoreError::NeedsApproval(
-            "use approve_authorized after Layer 2 binding authorization".into(),
-        ))
-    }
     pub fn delete(
         &self,
         id: ProjectId,
         expected: &ProjectRevision,
     ) -> Result<(), ProjectStoreError> {
-        let _lifecycle = self
-            .leases
-            .acquire_delete(id)
-            .map_err(|e| ProjectStoreError::InUse(e.to_string()))?;
-        let _setup = self
-            .leases
-            .acquire_mutation(id)
-            .map_err(|e| ProjectStoreError::InUse(e.to_string()))?;
+        // Idle sessions hold the lifecycle lease too, so deletion names them.
+        let in_delete = |error| match ProjectStoreError::from_lease(error) {
+            ProjectStoreError::InUse(reason) => ProjectStoreError::InUse(format!(
+                "{reason}; deletion also needs all of its sessions closed, idle ones too"
+            )),
+            error => error,
+        };
+        let _lifecycle = self.leases.acquire_delete(id).map_err(in_delete)?;
+        let _setup = self.leases.acquire_mutation(id).map_err(in_delete)?;
         let _catalogue = self.catalogue_lock()?;
         let record = self.find(id)?;
         let _project = self.project_lock(&record.dir_name)?;

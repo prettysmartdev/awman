@@ -161,7 +161,7 @@ environment variable.
 ### Workflows and unsupported agents
 
 ACP is **not yet available for `exec workflow` steps**. If a repository sets
-`agents.launchMode` is `acp` and a workflow step resolves to an ACP-capable agent, the
+`agents.launchMode` to `acp` and a workflow step resolves to an ACP-capable agent, the
 workflow fails before any step starts, directing you to run that agent over ACP
 with `awman chat` or `awman exec prompt` instead — or to set `agents.launchMode` to `stdio`
 for workflows.

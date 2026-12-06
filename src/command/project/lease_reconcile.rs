@@ -83,7 +83,7 @@ impl LeaseReconciler {
                     .into()
             }
             ReconcileBlocked::MarkerChanged => {
-                "Project activity changed while awman checked it. Wait for launches or shutdowns to finish, then check the draft again.".into()
+                "Project activity changed while awman checked it. Wait for launches or shutdowns to finish, then retry.".into()
             }
         }
     }

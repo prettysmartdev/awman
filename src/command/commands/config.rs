@@ -697,10 +697,11 @@ fn project_view(session: &Session, name: &str) -> Result<Session, CommandError> 
 
 // ─── WI 0118: the project editor's config section ───────────────────────────
 
-/// Every ordinary configuration key for an approved project record: the
-/// project file's value, the effective value a session in this project
-/// resolves, and the layer that supplies it. `project.*` metadata is never
-/// listed. Reads only the approved record's bindings.
+/// Every ordinary configuration key a project file may hold, for an approved
+/// project record: the project file's value, the effective value a session
+/// in this project resolves, and the layer that supplies it. `project.*`
+/// metadata and keys the project layer does not admit are never listed.
+/// Reads only the approved record's bindings.
 pub fn project_config_entries(
     env: &crate::data::config::env::EnvSnapshot,
     record: &crate::data::project::ProjectRecord,
@@ -746,9 +747,18 @@ pub fn project_config_entries(
         effective: &effective,
         source: &source_of,
     });
+    // Scope comes from the shared catalogue, not a second key allowlist.
+    let project_key = |key: &str| {
+        crate::data::config::fields::resolve(key).is_ok_and(|resolved| {
+            use crate::data::config::fields::{FileKind, KeyScope};
+            resolved.key.scope != KeyScope::ProjectMeta
+                && FileKind::Project.admits(resolved.key.scope)
+        })
+    };
     Ok(rows
         .into_iter()
         .filter(|row| !matches!(row.shape, ConfigRowKind::MapHeader { .. }))
+        .filter(|row| project_key(&row.field))
         .map(|row| ProjectConfigEntry {
             key: row.field,
             project_value: row.project_value.map(serde_json::Value::String),

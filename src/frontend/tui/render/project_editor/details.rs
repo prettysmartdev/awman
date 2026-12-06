@@ -39,10 +39,10 @@ fn row(editor: &ProjectEditor, row: DetailRow, width: u16) -> ListItem<'static> 
     };
     ListItem::new(vec![
         Line::styled(
-            crate::frontend::tui::render::truncate_to_width(&label, width.into()),
+            crate::frontend::render_helpers::truncate_display(&label, width.into()),
             Style::default().add_modifier(Modifier::BOLD),
         ),
-        Line::from(crate::frontend::tui::render::truncate_to_width(
+        Line::from(crate::frontend::render_helpers::truncate_display(
             &value,
             width.into(),
         )),
@@ -101,26 +101,8 @@ fn inspector(editor: &ProjectEditor, selected: DetailRow, area: Rect, frame: &mu
         if inner.height < 7 {
             lines.clear();
         }
-        let actions = [
-            (
-                if primary {
-                    "Primary repository ✓".into()
-                } else {
-                    "Make primary repository".into()
-                },
-                "Default location for new sessions",
-            ),
-            (
-                format!("Mount scope: {}", scope_label(scope)),
-                "Toggle directory only / full Git root",
-            ),
-            (
-                "Remove from project".into(),
-                "Keeps all repository files on disk",
-            ),
-        ];
         let compact = inner.height < 11;
-        for (i, (label, help)) in actions.into_iter().enumerate() {
+        for (i, (label, help)) in repository_actions(primary, scope).into_iter().enumerate() {
             lines.push(Line::styled(
                 format!(
                     "{} {label}",
@@ -297,7 +279,7 @@ pub(super) fn render(editor: &ProjectEditor, busy: bool, area: Rect, frame: &mut
     });
     let footer = Layout::vertical([Constraint::Length(1), Constraint::Min(1)]).split(layout[2]);
     frame.render_widget(
-        Paragraph::new(crate::frontend::tui::render::truncate_to_width(
+        Paragraph::new(crate::frontend::render_helpers::truncate_display(
             &status,
             footer[0].width.into(),
         ))

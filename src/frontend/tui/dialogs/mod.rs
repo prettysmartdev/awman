@@ -363,40 +363,31 @@ pub fn render_yes_no(title: &str, body: &str, area: Rect, frame: &mut Frame) {
 
 /// Render the quit confirmation dialog (single tab).
 pub fn render_quit_confirm(area: Rect, frame: &mut Frame) {
-    let prompt = crate::command::prompts::frontend_prompt("quit_confirm").unwrap();
-    let width = 56u16.min(area.width.saturating_sub(4).max(40));
-    let dialog_area = centered_fixed(width, 8, area);
-    let inner = render_dialog_frame(&prompt.title, Color::Yellow, dialog_area, frame);
-    let text = prompt.body;
-    frame.render_widget(
-        Paragraph::new(text)
-            .wrap(ratatui::widgets::Wrap { trim: false })
-            .style(Style::default()),
-        inner,
-    );
+    let keys = "Press Ctrl-C again to quit awman\n\n[Esc] cancel";
+    render_frontend_prompt("quit_confirm", keys, (56, 9), area, frame);
 }
 
 /// Render the close-tab confirmation dialog (multiple tabs).
 pub fn render_close_tab_confirm(area: Rect, frame: &mut Frame) {
-    let prompt = crate::command::prompts::frontend_prompt("close_tab_confirm").unwrap();
-    let width = 60u16.min(area.width.saturating_sub(4).max(40));
-    let dialog_area = centered_fixed(width, 9, area);
-    let inner = render_dialog_frame(&prompt.title, Color::Yellow, dialog_area, frame);
-    let text = prompt.body;
-    frame.render_widget(
-        Paragraph::new(text).wrap(ratatui::widgets::Wrap { trim: false }),
-        inner,
-    );
+    let keys = "Press Ctrl-C again to quit awman\nPress Ctrl-T to close this tab\n\n[Esc] cancel";
+    render_frontend_prompt("close_tab_confirm", keys, (60, 10), area, frame);
 }
 
 /// Render the workflow-cancel confirmation dialog (Ctrl+C while a workflow
 /// is running).
 pub fn render_workflow_cancel_confirm(area: Rect, frame: &mut Frame) {
-    let prompt = crate::command::prompts::frontend_prompt("workflow_cancel_confirm").unwrap();
-    let width = 64u16.min(area.width.saturating_sub(4).max(40));
-    let dialog_area = centered_fixed(width, 11, area);
+    let keys = "[y] cancel execution   [n / Esc] keep running";
+    render_frontend_prompt("workflow_cancel_confirm", keys, (64, 11), area, frame);
+}
+
+/// Render a core [`crate::command::prompts::frontend_prompt`] followed by the
+/// TUI's own key hints, which name the keys this frontend binds.
+fn render_frontend_prompt(kind: &str, keys: &str, size: (u16, u16), area: Rect, frame: &mut Frame) {
+    let prompt = crate::command::prompts::frontend_prompt(kind).unwrap();
+    let width = size.0.min(area.width.saturating_sub(4).max(40));
+    let dialog_area = centered_fixed(width, size.1, area);
     let inner = render_dialog_frame(&prompt.title, Color::Yellow, dialog_area, frame);
-    let text = prompt.body;
+    let text = format!("{}\n\n{keys}", prompt.body);
     frame.render_widget(
         Paragraph::new(text).wrap(ratatui::widgets::Wrap { trim: false }),
         inner,

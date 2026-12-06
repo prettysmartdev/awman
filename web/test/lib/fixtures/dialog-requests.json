@@ -209,7 +209,7 @@
     "gated_keys": [
       "a"
     ],
-    "compact_keys": [],
+    "candidates": false,
     "dismiss_label": "Decline"
   },
   {
@@ -227,7 +227,7 @@
       ]
     ],
     "gated_keys": [],
-    "compact_keys": [],
+    "candidates": false,
     "dismiss_label": null
   },
   {
@@ -322,7 +322,7 @@
       ]
     ],
     "gated_keys": [],
-    "compact_keys": [],
+    "candidates": false,
     "dismiss_label": "Continue"
   },
   {

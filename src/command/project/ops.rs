@@ -749,7 +749,7 @@ impl<'a> ProjectOperations<'a> {
                 issues.push(ProjectIssue::new(
                     "project_default_agent_scope",
                     ProjectField::DefaultAgent,
-                    "a project default agent requires project-owned setup; choose Project folder as the setup source or clear the default agent",
+                    "a project default agent requires project-owned setup; pass `--setup-source project` to `awman project create` or `awman project edit`, or clear the default agent",
                 ));
             } else if let Err(error) = crate::data::session::AgentName::new(agent) {
                 issues.push(ProjectIssue::new(
@@ -1031,8 +1031,9 @@ impl<'a> ProjectOperations<'a> {
             return Err(ProjectOpError::new(
                 "project_needs_approval",
                 format!(
-                    "project {} changed outside awman; the local owner must open its approval review and check the bindings and setup source before approving, then retry the edit",
-                    record.metadata.name
+                    "project {} changed outside awman; the local owner must review and approve it with `awman project approve {}`, then retry the edit",
+                    record.metadata.name,
+                    super::actions::shell_quote(record.metadata.name.as_str())
                 ),
             ));
         }

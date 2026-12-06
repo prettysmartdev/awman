@@ -7,7 +7,6 @@
 
 use crate::data::config::work_items::WorkItemsConfig;
 use crate::data::prompt::Prompt;
-use crate::data::step_status::StepStatus;
 use crate::engine::error::EngineError;
 use crate::engine::init::frontend::{DockerfileSetupChoice, DockerfileSetupDecision};
 use crate::engine::init::{InitFrontend, InitPhase, InitSummary};
@@ -118,14 +117,7 @@ impl InitFrontend for CliFrontend {
     }
 
     fn report_summary(&mut self, summary: &InitSummary) {
-        let rows: Vec<(&str, &StepStatus)> = vec![
-            ("Config", &summary.config),
-            ("aspec folder", &summary.aspec_folder),
-            ("Dockerfile.dev", &summary.dockerfile),
-            ("Agent audit", &summary.audit),
-            ("Docker image", &summary.image_build),
-            ("Work items", &summary.work_items_setup),
-        ];
+        let rows = summary.steps();
         let box_str = crate::frontend::render_helpers::render_summary_box_with_width(
             "Init Summary",
             &rows,

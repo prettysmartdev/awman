@@ -1029,8 +1029,8 @@ export interface ReviewRequest {
   note: string;
   keys: KeyChoice[];
   gated_keys: string[];
-  /** Keys whose labels the body already lists; offered as compact shortcuts. */
-  compact_keys: string[];
+  /** The digit keys pick one of several long candidates (a frontend that pins short key hints may list their labels with the body). */
+  candidates: boolean;
   dismiss_label: string | null;
 }
 
@@ -1567,6 +1567,10 @@ export interface PromptChoice {
   /** the decision D, as its wire string */
   value: string;
 }
+
+// Rust: command::prompts::frontend_choice — choice values of the presenter
+// prompts (quit_confirm, close_tab_confirm, workflow_cancel_confirm, new_tab).
+export const FRONTEND_CHOICE = { quit: 'quit', closeTab: 'close_tab', cancelWorkflow: 'cancel_workflow', openTab: 'open_tab', dismiss: 'dismiss' } as const;
 
 // design §2.9 (daemon side in progress): projection of data::prompt::Prompt<D>
 // Field name for the dismissal default follows Rust `Prompt::default_on_dismiss`; design text says "default".

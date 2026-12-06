@@ -322,10 +322,11 @@ pub struct ReviewRequest {
     pub note: String,
     pub keys: Vec<(char, String)>,
     pub gated_keys: Vec<char>,
-    /// Keys whose full labels are already listed in the body. Frontends offer
-    /// them as compact selection shortcuts instead of repeating each label.
+    /// The digit keys pick one of several long candidates. A frontend that
+    /// pins short key hints below the body may list their labels with the
+    /// body instead.
     #[serde(default)]
-    pub compact_keys: Vec<char>,
+    pub candidates: bool,
     pub dismiss_label: Option<String>,
 }
 impl ReviewRequest {
@@ -341,24 +342,9 @@ impl ReviewRequest {
             note: String::new(),
             keys,
             gated_keys,
-            compact_keys: Vec::new(),
+            candidates: false,
             dismiss_label: None,
         }
-    }
-
-    /// Long candidate labels belong in the scrollable body, with short keys
-    /// pinned below it so the choices cannot squeeze the explanation away.
-    pub fn selection(prompt: &Prompt<usize>) -> Self {
-        let mut body = prompt.body.clone();
-        let mut request = Self::question(prompt, ReviewBody::Prose(String::new()));
-        for (key, label) in &request.keys {
-            if key.is_ascii_digit() {
-                body.push_str(&format!("\n\n[{key}] {label}"));
-                request.compact_keys.push(*key);
-            }
-        }
-        request.body = ReviewBody::Prose(body);
-        request
     }
 
     /// A question with no gated key: `body` scrolls, Esc answers

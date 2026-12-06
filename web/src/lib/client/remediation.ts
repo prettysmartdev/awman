@@ -6,6 +6,11 @@
 const projectSteps: Record<string, string> = {
   project_not_found: 'Reload the project list and choose an existing project.',
   project_owner_only: 'Ask the owner to open Project settings in awman on the machine that owns the project.',
+  project_name_conflict: 'Or change the project name here.',
+  project_binding_duplicate: 'Remove the duplicate repository here.',
+  project_no_bindings: 'Or use Add repository here.',
+  project_setup_not_project_owned: 'Or choose project-owned setup as the setup source.',
+  project_default_agent_scope: 'Or choose project-owned setup as the setup source.',
 };
 
 /** The web app's next step for an error code, if it has one. */

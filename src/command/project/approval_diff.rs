@@ -49,7 +49,7 @@ impl<'a, 'o> ApprovalReview<'a, 'o> {
             .map_err(|e| ProjectOpError::new("project_unavailable", e.to_string()))?;
         let baseline = approvals
             .approved_baseline(record.metadata.id)
-            .map_err(|e| ProjectOpError::new("project_approval_baseline_invalid", format!("{e}; check access to awman's private approval storage and repair or restore the reported file from a valid backup, then reopen the approval review")))?;
+            .map_err(|e| ProjectOpError::new("project_approval_baseline_invalid", format!("{e}; check access to awman's private approval storage and repair or restore the reported file from a valid backup, then run `awman project approve {}` again", super::actions::shell_quote(record.metadata.name.as_str()))))?;
         let mut diff = binding_diff(
             baseline.as_ref(),
             &record.metadata,

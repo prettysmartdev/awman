@@ -400,10 +400,12 @@ fn render_task_card(task: &Task, is_selected: bool, area: Rect, frame: &mut Fram
             "Description",
             Style::default().fg(Color::DarkGray),
         )),
-        Line::from(Span::raw(super::truncate_to_width(
-            &first_line(&task.description),
-            inner.width as usize,
-        ))),
+        Line::from(Span::raw(
+            crate::frontend::render_helpers::truncate_display(
+                &first_line(&task.description),
+                inner.width as usize,
+            ),
+        )),
         labelled_card_line("Last run", &last_run, inner.width),
         labelled_card_line("Outcome", last_run_outcome(task), inner.width),
         labelled_card_line("Next", &next, inner.width),
@@ -439,7 +441,10 @@ fn labelled_card_line<'a>(label: &str, value: &str, width: u16) -> Line<'a> {
         (width as usize).saturating_sub(unicode_width::UnicodeWidthStr::width(label.as_str()));
     Line::from(vec![
         Span::styled(label, Style::default().fg(Color::DarkGray)),
-        Span::raw(super::truncate_to_width(value, value_width)),
+        Span::raw(crate::frontend::render_helpers::truncate_display(
+            value,
+            value_width,
+        )),
     ])
 }
 

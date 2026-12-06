@@ -72,8 +72,7 @@ impl SquadCommandFrontend for InstanceCommandFrontend {
             // here in the body, pre-wrapped (the multiline dialog renders its
             // prompt without wrapping).
             prompt: "Describe the new squad task including its triggering conditions\n\
-                     and how squad should handle the task each time it is triggered.\n\
-                     (Ctrl+Enter to submit)"
+                     and how squad should handle the task each time it is triggered."
                 .into(),
             default_text: None,
         })?;
@@ -181,7 +180,7 @@ impl SquadCommandFrontend for InstanceCommandFrontend {
     fn ask_task_agent(&mut self) -> Result<Option<String>, CommandError> {
         let response = self.ask_dialog(DialogRequest::TextInput {
             title: "Leader agent".into(),
-            prompt: "Leader agent (optional, Enter to skip):".into(),
+            prompt: "Leader agent (optional, empty to skip):".into(),
             default_text: None,
         })?;
         match response {
@@ -194,7 +193,7 @@ impl SquadCommandFrontend for InstanceCommandFrontend {
     fn ask_task_model(&mut self) -> Result<Option<String>, CommandError> {
         let response = self.ask_dialog(DialogRequest::TextInput {
             title: "Leader model".into(),
-            prompt: "Leader model (optional, Enter to skip):".into(),
+            prompt: "Leader model (optional, empty to skip):".into(),
             default_text: None,
         })?;
         match response {
@@ -272,9 +271,7 @@ impl SquadCommandFrontend for InstanceCommandFrontend {
     fn ask_edited_description(&mut self, current: &str) -> Result<String, CommandError> {
         let response = self.ask_dialog(DialogRequest::MultilineInput {
             title: "Edit squad task description".into(),
-            prompt: "Describe when this task fires and what squad should do.\n\
-                     (Ctrl+Enter to submit)"
-                .into(),
+            prompt: "Describe when this task fires and what squad should do.".into(),
             default_text: Some(current.to_string()),
         })?;
         match response {
