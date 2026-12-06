@@ -24,7 +24,9 @@ use crate::engine::agent::registry::AgentRegistry;
 use crate::engine::agent::AgentImageFrontend;
 use crate::engine::error::EngineError;
 use crate::engine::init::frontend::{DockerfileSetupChoice, DockerfileSetupDecision};
-use crate::engine::init::{InitEngine, InitEngineOptions, InitFrontend, InitPhase, InitSummary};
+use crate::engine::init::{
+    AuditDecision, InitEngine, InitEngineOptions, InitFrontend, InitPhase, InitSummary,
+};
 
 #[derive(Debug, Clone)]
 pub struct InitCommandFlags {
@@ -103,6 +105,9 @@ pub struct InitCommand {
     /// the frontend would have said. `None` lets the frontend ask (a TTY) or
     /// apply its own headless profile (a piped CLI).
     headless: Option<HeadlessDefaults>,
+    /// The invocation's cancel (a closed tab or an API cancel request); it
+    /// stops the audit agent, as Ctrl-C does.
+    cancel: tokio_util::sync::CancellationToken,
 }
 
 impl InitCommand {
@@ -116,6 +121,7 @@ impl InitCommand {
             engines,
             session,
             headless: None,
+            cancel: tokio_util::sync::CancellationToken::new(),
         }
     }
 
@@ -128,7 +134,7 @@ impl InitCommand {
     /// Construct from the catalogue-resolved input (WI 0113 F-10). `--agent`
     /// carries `FlagDefault::Str("claude")`, so no default is restated here.
     pub fn from_input(ctx: &BuildContext) -> Result<Self, CommandError> {
-        let command = Self::new(
+        let mut command = Self::new(
             InitCommandFlags {
                 agent: ctx.flags.require_str("agent")?,
                 aspec: ctx.flags.bool("aspec"),
@@ -136,6 +142,7 @@ impl InitCommand {
             ctx.engines.clone(),
             ctx.session.clone(),
         );
+        command.cancel = ctx.cancel.clone();
         Ok(match Self::headless_for(ctx.caller.frontend()) {
             Some(defaults) => command.with_headless(defaults),
             None => command,
@@ -202,7 +209,8 @@ impl InitCommand {
                 },
                 self.engines.clone(),
                 self.session.clone(),
-            );
+            )
+            .with_cancellation(self.cancel.clone());
             if let Some(defaults) = self.headless.clone() {
                 command = command.with_headless(defaults);
             }
@@ -270,6 +278,7 @@ impl InitCommand {
         );
         options.setup_root = crate::engine::image_prep::image_setup_root(&session);
         options.audit_non_interactive = self.headless.is_some();
+        options.cancel = self.cancel.clone();
         frontend.write_message(UserMessage {
             level: MessageLevel::Info,
             text: format!("init: configuring agent '{}'", &self.flags.agent),
@@ -277,7 +286,6 @@ impl InitCommand {
         let mut engine = InitEngine::new(
             std::sync::Arc::new(session),
             self.engines.git_engine.clone(),
-            self.engines.overlay_engine.clone(),
             self.engines.runtime.clone(),
             self.engines.agent_engine.clone(),
             options,
@@ -286,14 +294,10 @@ impl InitCommand {
             level: MessageLevel::Info,
             text: "init: running initialization steps (directories, config, image build)".into(),
         });
-        while *engine.phase() != InitPhase::AwaitingAuditDecision {
-            engine.step(frontend).await?;
-        }
         // A declined audit needs no launch admission or project lease.
-        // Asking advances to BuildingImage without building anything yet.
-        engine.step(frontend).await?;
+        let decision = engine.run_until_audit_decision(frontend).await?;
         let scope = if engine.session().project_membership().is_some()
-            && *engine.phase() == InitPhase::BuildingImage
+            && decision == AuditDecision::Accepted
         {
             Some(crate::command::project::setup::project_refresh_scope(
                 engine.session(),
@@ -309,7 +313,9 @@ impl InitCommand {
             self.engines.runtime.as_ref(),
         )?;
         engine.set_audit_scope(scope);
-        let summary = match engine.run_to_completion(frontend).await {
+        let run = engine.run_to_completion(frontend);
+        let summary = match crate::command::launch::audit::cancel_on_ctrl_c(&self.cancel, run).await
+        {
             Ok(s) => s,
             Err(e) => {
                 let cmd_err = CommandError::from(e);
@@ -351,9 +357,8 @@ impl AgentImageFrontend for HeadlessInitFrontend<'_> {
     fn audit_frontend(
         &mut self,
         facts: crate::data::launch_metadata::LaunchFacts,
-        interactive: bool,
     ) -> Box<dyn crate::engine::agent_runtime::frontend::AgentFrontend> {
-        self.inner.audit_frontend(facts, interactive)
+        self.inner.audit_frontend(facts)
     }
     fn audit_started(
         &mut self,
@@ -368,9 +373,6 @@ impl AgentImageFrontend for HeadlessInitFrontend<'_> {
         &mut self,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
         self.inner.drain_audit_output()
-    }
-    fn audit_cancellation(&self) -> Option<tokio_util::sync::CancellationToken> {
-        self.inner.audit_cancellation()
     }
 
     fn report_step_status(&mut self, step: &SetupStep, status: StepStatus) {

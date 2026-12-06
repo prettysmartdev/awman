@@ -98,9 +98,8 @@ impl crate::engine::agent::AgentImageFrontend for InstanceCommandFrontend {
     fn audit_frontend(
         &mut self,
         facts: crate::data::launch_metadata::LaunchFacts,
-        interactive: bool,
     ) -> Box<dyn AgentFrontend> {
-        if interactive && !self.is_headless_cli() {
+        if !self.is_headless_cli() {
             crate::command::launch::LaunchReports::report_launch(self, facts);
         }
         self.begin_agent_session()
@@ -121,10 +120,6 @@ impl crate::engine::agent::AgentImageFrontend for InstanceCommandFrontend {
         &mut self,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
         self.wait_output_drained()
-    }
-
-    fn audit_cancellation(&self) -> Option<tokio_util::sync::CancellationToken> {
-        Some(self.command_cancel.clone())
     }
 
     fn report_step_status(

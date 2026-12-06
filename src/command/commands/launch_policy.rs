@@ -385,11 +385,15 @@ impl<'a> LaunchPolicy<'a> {
             run.auto,
             Some(crate::engine::container::options::AutoMode::Enabled)
         );
-        for (name, requested) in [("yolo", yolo), ("auto", auto && !yolo)] {
-            if requested && def.mode_gap(name).is_some() {
+        use crate::engine::agent::PermissionMode;
+        for (mode, requested) in [
+            (PermissionMode::Yolo, yolo),
+            (PermissionMode::Auto, auto && !yolo),
+        ] {
+            if requested && def.mode_gap(mode).is_some() {
                 notes.push(UserMessage {
                     level: MessageLevel::Warning,
-                    text: default_mode_not_applied(name, agent.as_str()),
+                    text: default_mode_not_applied(mode.as_str(), agent.as_str()),
                 });
             }
         }
@@ -982,8 +986,8 @@ impl LaunchPolicy<'_> {
             allow_docker: req.allow_docker,
             plan_kind: def.and_then(|d| d.native_plan.as_ref().map(|p| p.kind)),
             launch: req.launch,
-            yolo_gap: resolved.mode_gap("yolo"),
-            auto_gap: resolved.mode_gap("auto"),
+            yolo_gap: resolved.mode_gap(crate::engine::agent::PermissionMode::Yolo),
+            auto_gap: resolved.mode_gap(crate::engine::agent::PermissionMode::Auto),
             strict: resolved.strict_modes,
         })?;
         if let Some(def) = &def {

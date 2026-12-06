@@ -5,40 +5,38 @@
 
 use super::*;
 
+/// How one launch's private settings are delivered.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct SettingsDelivery {
+    /// Claude's copy gets the bypass-permissions setting.
+    pub yolo: bool,
+    /// Plant the agent's refreshable credential file in its copy.
+    pub materialize_credentials: bool,
+    /// A named-project session (stricter host-settings selection).
+    pub project: bool,
+}
+
 impl OverlayEngine {
-    /// Per-agent private settings overlays, threading the `yolo` flag so the
-    /// Claude path can inject the bypass-permissions setting, and the
-    /// container home so settings paths agree with every other overlay.
-    /// Missing host settings start empty; agents with no settings delivery
-    /// return an empty list.
-    #[allow(clippy::too_many_arguments)]
+    /// Per-agent private settings copies, mounted under `container_home` so
+    /// settings paths agree with every other overlay. Missing host settings
+    /// start empty; agents with no settings delivery return an empty list.
+    /// Each copy is owned by the returned [`StagedSettings`]: a failure part
+    /// way drops (and removes) the copies already made.
     pub(crate) fn agent_settings_overlays(
         &self,
         agent: &AgentName,
-        definition: Option<&AgentDefinition>,
-        yolo: bool,
-        container_home_override: Option<&str>,
-        materialize_credentials: bool,
-        project: bool,
-        data_home: Option<&Path>,
-    ) -> Result<(Vec<OverlaySpec>, Vec<StagedCredentialFile>), EngineError> {
+        definition: &AgentDefinition,
+        container_home: &Path,
+        data_home: &Path,
+        delivery: SettingsDelivery,
+    ) -> Result<(Vec<StagedSettings>, Vec<StagedCredentialFile>), EngineError> {
         let home = self.auth_resolver.home();
         let mut out = Vec::new();
         let mut staged_credentials = Vec::new();
-        let container_home = container_home_override
-            .map(|s| s.to_string())
-            .unwrap_or_else(|| crate::engine::container::DEFAULT_CONTAINER_HOME.to_string());
-
-        let Some(definition) = definition else {
-            return Ok((out, staged_credentials));
-        };
-        // Commit ownership only after every settings/credential operation
-        // succeeds. A refused input must not accumulate copies in a daemon.
-        let mut pending = Vec::new();
-        let mut retain = |dir: tempfile::TempDir| {
-            let path = dir.path().to_path_buf();
-            pending.push(dir);
-            path
+        let staged = |relative: &str, dir: tempfile::TempDir| StagedSettings {
+            relative: PathBuf::from(relative),
+            guest_path: container_home.join(relative),
+            guard: crate::engine::container::options::MountGuard::new_dir(dir),
         };
         // A failed private copy is never replaced with a live host mount.
         // Returns the private copy and whether `~/<relative>` existed.
@@ -53,10 +51,10 @@ impl OverlayEngine {
             let existed = crate::engine::agent::host_settings::seed(
                 definition,
                 Some(home),
-                data_home,
+                Some(data_home),
                 relative,
                 tmp.path(),
-                project,
+                delivery.project,
             )?;
             Ok((tmp, existed))
         };
@@ -70,19 +68,15 @@ impl OverlayEngine {
                     &claude_config(home)?,
                     || Ok(()),
                 )?;
-                configure_claude_settings(settings.path(), yolo)
+                configure_claude_settings(settings.path(), delivery.yolo)
                     .map_err(|e| EngineError::io(home.join(".claude/settings.json"), e))?;
                 self.plant_credential_file(
                     agent,
                     settings.path(),
-                    materialize_credentials,
+                    delivery.materialize_credentials,
                     &mut staged_credentials,
                 )?;
-                out.push(OverlaySpec {
-                    host_path: retain(settings),
-                    container_path: Path::new(&container_home).join(".claude"),
-                    permission: OverlayPermission::ReadWrite,
-                });
+                out.push(staged(".claude", settings));
             }
             SettingsMount::Direct(root) => {
                 for relative in std::iter::once(root).chain(&definition.extra_settings_mounts) {
@@ -92,11 +86,7 @@ impl OverlayEngine {
                     if relative != root && !existed {
                         continue;
                     }
-                    out.push(OverlaySpec {
-                        host_path: retain(tmp),
-                        container_path: Path::new(&container_home).join(relative),
-                        permission: OverlayPermission::ReadWrite,
-                    });
+                    out.push(staged(relative, tmp));
                 }
             }
             SettingsMount::Antigravity => {
@@ -106,19 +96,10 @@ impl OverlayEngine {
                     write_secret_file(tmp.path(), &secret)
                         .map_err(|e| EngineError::io(tmp.path(), e))?;
                 }
-                out.push(OverlaySpec {
-                    host_path: retain(tmp),
-                    container_path: Path::new(&container_home).join(".gemini"),
-                    permission: OverlayPermission::ReadWrite,
-                });
+                out.push(staged(".gemini", tmp));
             }
             SettingsMount::None => {}
         }
-
-        self.sanitized
-            .lock()
-            .map_err(|_| EngineError::Config("settings staging lock unavailable".into()))?
-            .extend(pending);
         Ok((out, staged_credentials))
     }
 
@@ -134,12 +115,12 @@ impl OverlayEngine {
         project: bool,
     ) -> Result<bool, EngineError> {
         let home = self.auth_resolver.home();
-        let data_home = crate::data::fs::data_paths::data_home(&self.snapshot()).ok();
+        let data_home = crate::data::fs::data_paths::data_home(&self.snapshot())?;
         let selects = |relative: &str| {
             crate::engine::agent::host_settings::selects_any(
                 definition,
                 Some(home),
-                data_home.as_deref(),
+                Some(&*data_home),
                 relative,
                 project,
             )
@@ -347,7 +328,9 @@ impl OverlayEngine {
         if matches!(def.settings_mount, SettingsMount::Claude) {
             use crate::data::fs::config_file::{read_config_file_within, write_config_file_within};
             let source = profile.run_dir.join(".claude.json");
-            let target = profile.run_dir.join(".claude/.claude.json");
+            let target = profile
+                .run_dir
+                .join(crate::engine::agent::profile_state::CLAUDE_RUNTIME_CONFIG);
             // Replacement launches retain changes made in this same run.
             // No-follow access also refuses guest-planted links.
             if read_config_file_within(&profile.run_dir, &target)?.is_none() {

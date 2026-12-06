@@ -544,15 +544,25 @@ fn prepare_native_plan(
                 def.name, settings.home_relative_file
             ))
         })?;
+        // A `.jsonc` sibling is patched first; its notices are the ones that
+        // report an override when only that file exists.
         let jsonc = inner.with_extension("jsonc");
+        let mut notices = Vec::new();
         if inner.extension().is_some_and(|e| e == "json")
             && dir.join(&jsonc).symlink_metadata().is_ok()
         {
-            crate::engine::overlay::apply_native_settings_patch(dir, &jsonc, &settings.patch)?;
+            notices.extend(crate::engine::overlay::apply_native_settings_patch(
+                dir,
+                &jsonc,
+                &settings.patch,
+            )?);
         }
-        for notice in
-            crate::engine::overlay::apply_native_settings_patch(dir, inner, &settings.patch)?
-        {
+        notices.extend(crate::engine::overlay::apply_native_settings_patch(
+            dir,
+            inner,
+            &settings.patch,
+        )?);
+        for notice in notices {
             tracing::info!(agent = %def.name, "--plan: {notice}");
         }
     }
@@ -1750,9 +1760,7 @@ impl AgentEngine {
                 host_settings::seed(
                     &def,
                     session.env().home_dir().as_ref(),
-                    crate::data::fs::data_paths::data_home(session.env())
-                        .ok()
-                        .as_deref(),
+                    Some(&*crate::data::fs::data_paths::data_home(session.env())?),
                     seed,
                     dir.path(),
                     session.project_membership().is_some(),
@@ -1838,14 +1846,18 @@ impl AgentEngine {
         let mut request = request;
         request.materialize_credentials =
             matches!(&credentials.delivery, CredentialDelivery::File(_));
-        let (overlays, staged_credentials) = self.overlay_engine.build_scoped_profile_overlays(
+        let crate::engine::overlay::ResolvedOverlays {
+            overlays,
+            credentials: staged_credentials,
+            settings,
+            settings_skills,
+        } = self.overlay_engine.build_scoped_profile_overlays(
             session,
             &request,
             self.lease_workspace_scope.as_deref(),
             &run.command_mounts,
             run.profile_state.as_ref(),
         )?;
-        let settings_guards = self.overlay_engine.take_settings_mount_guards(&overlays)?;
         if matches!(def.settings_mount, definition::SettingsMount::Claude) {
             options.push(ContainerOption::EnvLiteral(
                 crate::engine::container::options::EnvLiteral {
@@ -1863,11 +1875,11 @@ impl AgentEngine {
                 Some(view) => std::iter::once(view.cwd().to_path_buf())
                     .chain(view.additional_dirs().into_iter().map(|(path, _)| path))
                     .collect(),
-                None => vec![Path::new("/workspace").to_path_buf()],
+                None => vec![Path::new(crate::data::workspace::WORKSPACE_GUEST_PATH).to_path_buf()],
             };
-            let roots = settings_guards
+            let roots = settings
                 .iter()
-                .map(|guard| guard.host_path().to_path_buf())
+                .map(|staged| staged.guard.host_path().to_path_buf())
                 .chain(private_dirs.iter().map(|(_, root)| root.clone()))
                 .chain(
                     run.profile_state
@@ -1880,21 +1892,14 @@ impl AgentEngine {
 
         // OpenCode 1 now receives a private settings copy too. Validate the
         // exact delivered bytes. Never trust a user mount as that copy.
-        let global_guest = Path::new(guest_home).join(OPENCODE_GLOBAL_CONFIG);
-        for mount in &overlays {
-            if settings_guards
-                .iter()
-                .any(|guard| mount.host_path.starts_with(guard.host_path()))
-            {
-                if let Ok(relative) = mount.container_path.strip_prefix(&global_guest) {
-                    let mut root = mount.host_path.clone();
-                    for _ in relative.components() {
-                        root.pop();
-                    }
-                    private_dirs.push((OPENCODE_GLOBAL_CONFIG.into(), root));
-                    break;
-                }
-            }
+        if let Some(staged) = settings
+            .iter()
+            .find(|staged| staged.relative == Path::new(OPENCODE_GLOBAL_CONFIG))
+        {
+            private_dirs.push((
+                OPENCODE_GLOBAL_CONFIG.into(),
+                staged.guard.host_path().to_path_buf(),
+            ));
         }
         prepare_native_plan(session, &def, run, env_pass, &private_dirs)?;
         // Take each skill carrier now: if this build fails before a launch
@@ -1908,31 +1913,11 @@ impl AgentEngine {
                 skill_guards.insert(spec.host_path.clone(), guard);
             }
         }
-        for skill in overlays
-            .iter()
-            .filter(|m| skill_guards.contains_key(&m.host_path))
-        {
-            for parent in &overlays {
-                let private = settings_guards
-                    .iter()
-                    .any(|g| parent.host_path.starts_with(g.host_path()))
-                    || run
-                        .profile_state
-                        .as_ref()
-                        .is_some_and(|p| parent.host_path.starts_with(&p.run_dir));
-                if private
-                    && skill.container_path != parent.container_path
-                    && skill.container_path.starts_with(&parent.container_path)
-                {
-                    options.push(ContainerOption::SettingsSkillMount(
-                        crate::engine::container::options::SettingsSkillMount::new(
-                            parent.clone(),
-                            skill.clone(),
-                        ),
-                    ));
-                }
-            }
-        }
+        options.extend(
+            settings_skills
+                .into_iter()
+                .map(ContainerOption::SettingsSkillMount),
+        );
         if let Some(profile) = &run.profile_state {
             if let Some(spec) = &def.profile_state {
                 let home = Path::new(guest_home);
@@ -1969,8 +1954,8 @@ impl AgentEngine {
             }
         }
         let sanctioned_mounts = overlays.clone();
-        for guard in settings_guards {
-            options.push(ContainerOption::RetainMountGuard(guard));
+        for staged in settings {
+            options.push(ContainerOption::RetainMountGuard(staged.guard));
         }
         for spec in overlays {
             if let Some(guard) = skill_guards.remove(&spec.host_path) {

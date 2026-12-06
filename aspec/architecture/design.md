@@ -427,8 +427,14 @@ mount genuinely differs:
   `AuditLauncher` (`launch::audit::CommandAuditLauncher`) through their
   options, as it hands them the image builder. It runs the policy step (the
   definition's `auto` mode as a default, so the agent can edit its
-  Dockerfile; never yolo), the credentials step and the build step; the
-  engine runs the built agent with `session::run`.
+  Dockerfile; never yolo), the credentials step (off the async executor, as
+  it may refresh a credential on the host) and the build step; the engine
+  runs the built agent with `session::run`. Its cancellation is the
+  invocation's token, handed down in the engine options like the launcher
+  (a closed tab or an API cancel request; `init`, `project setup` and `ready`
+  also cancel it on Ctrl-C). A launch failure (including an audit image that
+  could not be prepared), an agent failure and a cancellation are reported
+  as distinct `AuditRunFailure`s with one step status each.
 
 Every agent launch therefore runs the same policy, credentials and build
 steps, and no code outside `launch::build_agent` builds an agent container.
@@ -462,8 +468,10 @@ Docker and Apple read only the image config (a declared absolute `HOME`, else
 `/root` for a root user; a non-root user without a declared `HOME` is
 refused); builtin reads the image rootfs, so it also accepts the user's
 absolute home from `/etc/passwd` and refuses an image with neither.
-`ContainerRuntime::image_home_dir` is the one place other lookup failures
-become "unknown" (the agent runs at `/root`).
+A missing image is `None`; a backend reports every other lookup failure (the
+CLI missing, failing or printing an unreadable config) as an error, and
+`ContainerRuntime::image_home_dir` is the one place those become "unknown"
+(the agent runs at `/root`).
 
 A settings profile serves one container at a time. Workflow admission
 (`Workflow::validate_concurrent_profiles`) refuses steps that may run at once
@@ -471,8 +479,10 @@ with the same agent and profile, with an error naming both steps and the
 `depends_on` fix.
 
 Runtime wrappers (`DeferredBackend`, `CommandOwnedRuntime`) implement every
-backend operation explicitly. Operations whose absence changes behavior have
-no trait default, so the compiler requires each wrapper to forward them.
+backend operation explicitly. Only the build-backend no-ops (notices, image
+identity, import-source match and cancellable import) have trait defaults,
+which Docker and Apple use; every other operation has none, so the compiler
+requires each wrapper to forward it.
 
 ### Workflow prerequisite lifecycle
 
@@ -1192,6 +1202,7 @@ the length of the wire line it came from). No queue is unbounded.
 | transport stdout (container → client) | 1024 | 8 MiB | reader stops reading (backpressure) |
 | transport stdin (client → container) | 64 | 8 MiB | sender waits; cancellable |
 | transport stderr (diagnostics) | 1024 | 1 MiB | oldest dropped, with a counted "N bytes of agent stderr dropped" notice |
+| session diagnostics (stderr and protocol warnings awaiting the frontend) | 256 | — | newest dropped and counted; one "N agent diagnostics dropped" warning when the session's diagnostics are taken |
 | bulk updates (session updates, output chunks) | 1024 | 8 MiB | coalesce, then backpressure |
 | control (permission requests, responses to client requests, agent-initiated requests) | 64 | 8 MiB | `EngineError::AcpOverflow { queue }`: session cancelled, explicit failure |
 | pending client → agent requests | 64 | — | new request fails with `AcpOverflow` |

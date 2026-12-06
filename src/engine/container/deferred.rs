@@ -165,11 +165,11 @@ impl ContainerBackend for DeferredBackend {
     fn image_home_dir(&self, tag: &str) -> Result<Option<String>, EngineError> {
         self.get()?.image_home_dir(tag)
     }
-    fn image_identity(&self, _tag: &str) -> Result<Option<ImageIdentity>, EngineError> {
-        self.get()?.image_identity(_tag)
+    fn image_identity(&self, tag: &str) -> Result<Option<ImageIdentity>, EngineError> {
+        self.get()?.image_identity(tag)
     }
-    fn image_matches_source(&self, _request: &ImageImportRequest) -> Result<bool, EngineError> {
-        self.get()?.image_matches_source(_request)
+    fn image_matches_source(&self, request: &ImageImportRequest) -> Result<bool, EngineError> {
+        self.get()?.image_matches_source(request)
     }
     fn build_image(
         &self,

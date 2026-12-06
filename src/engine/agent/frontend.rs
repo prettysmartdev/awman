@@ -29,12 +29,13 @@ pub trait AgentImageFrontend: UserMessageSink + Send {
         &mut self,
     ) -> Box<dyn crate::engine::agent_runtime::frontend::AgentFrontend>;
 
-    /// Bind an audit to the same interactive window as an ordinary agent.
-    /// Headless callers retain piped I/O; build progress never takes the PTY.
+    /// Bind an audit to the same agent I/O as an ordinary agent session:
+    /// the frontend decides terminal versus piped I/O from the interaction it
+    /// was built for, as `begin_agent_session` does. Build progress never
+    /// takes the terminal.
     fn audit_frontend(
         &mut self,
         _facts: crate::data::launch_metadata::LaunchFacts,
-        _interactive: bool,
     ) -> Box<dyn crate::engine::agent_runtime::frontend::AgentFrontend> {
         self.container_frontend()
     }
@@ -43,10 +44,6 @@ pub trait AgentImageFrontend: UserMessageSink + Send {
         &mut self,
         _execution: &crate::engine::agent_runtime::execution::AgentExecution,
     ) {
-    }
-
-    fn audit_cancellation(&self) -> Option<tokio_util::sync::CancellationToken> {
-        None
     }
 
     /// Flush the agent's final bytes before returning the terminal to setup

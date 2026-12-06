@@ -321,29 +321,24 @@ fn skill_path_confined(root: &Path, path: &Path) -> bool {
 /// Keep private settings as directories: agents save configuration by atomic
 /// rename, which cannot replace a bind-mounted individual file.
 impl OverlayEngine {
+    /// Validate delivering `skill` inside a private settings mount (a staged
+    /// copy or a profile's run directory, the `settings_keys`), creating its
+    /// directory there. Returns the (settings, skill) guest paths of each
+    /// such nesting; any other overlap is refused.
     pub(super) fn prepare_nested_skill_mount(
         &self,
         mounts: &HashMap<String, OverlaySpec>,
         settings_keys: &std::collections::HashSet<String>,
         skill: &OverlaySpec,
-        profile: bool,
-    ) -> Result<(), EngineError> {
+    ) -> Result<Vec<(PathBuf, PathBuf)>, EngineError> {
         let guest = OverlayPathResolver::normalize_lexically(&skill.container_path);
+        let mut nested = Vec::new();
         for (key, parent) in mounts {
             let other = OverlayPathResolver::normalize_lexically(&parent.container_path);
             if !guest.starts_with(&other) && !other.starts_with(&guest) {
                 continue;
             }
-            let private = settings_keys.contains(key)
-                && (profile
-                    || self
-                        .sanitized
-                        .lock()
-                        .map_err(|_| {
-                            EngineError::Config("settings staging lock unavailable".into())
-                        })?
-                        .iter()
-                        .any(|dir| parent.host_path.starts_with(dir.path())));
+            let private = settings_keys.contains(key);
             if !private || guest == other || !guest.starts_with(&other) {
                 return Err(EngineError::Config(
                     "skill delivery collides with another mount".into(),
@@ -368,8 +363,9 @@ impl OverlayEngine {
                     Err(e) => return Err(EngineError::io(&target, e)),
                 }
             }
+            nested.push((parent.container_path.clone(), skill.container_path.clone()));
         }
-        Ok(())
+        Ok(nested)
     }
 }
 

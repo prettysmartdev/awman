@@ -90,7 +90,10 @@ pub async fn stop_cancelled_agent(
             // A failed interrupt is followed by the hard stop below.
             let _ = interrupt.cancel();
         }
-        stop_and_remove_agent(runtime.as_ref(), &handle).map(drop)
+        // A resource that is still present after a failed removal is a
+        // failed cleanup the user must see, not a silent success.
+        runtime.stop(&handle)?;
+        remove_stopped_agent(runtime.as_ref(), &handle.id)
     });
     let joined = match deadline {
         Some(deadline) => match tokio::time::timeout_at(deadline, stop).await {

@@ -485,7 +485,7 @@ fn audit_outcomes_keep_launch_audit_and_rebuild_failures_apart() {
         AuditOutcome::from_run(true, &done, None),
         AuditOutcome::Completed
     );
-    let launch = AuditRunFailure::Launch("no image".into());
+    let launch = AuditRunFailure::launch("no image");
     assert_eq!(
         AuditOutcome::from_run(true, &done, Some(&launch)),
         AuditOutcome::LaunchFailed("no image".into())
@@ -494,10 +494,10 @@ fn audit_outcomes_keep_launch_audit_and_rebuild_failures_apart() {
         audit: StepStatus::Failed("audit exited with code 3".into()),
         ..Default::default()
     };
-    let audit = AuditRunFailure::Audit("audit exited with code 3".into());
+    let audit = AuditRunFailure::Exited(3);
     assert_eq!(
         AuditOutcome::from_run(true, &failed, Some(&audit)),
-        AuditOutcome::AuditFailed("audit exited with code 3".into())
+        AuditOutcome::AuditFailed("exited with code 3".into())
     );
     let rebuild = InitSummary {
         image_rebuild: StepStatus::Failed("toolchain unavailable".into()),

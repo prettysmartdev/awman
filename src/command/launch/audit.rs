@@ -6,6 +6,7 @@ use crate::command::commands::launch_policy::{
     AgentPolicyRequest, LaunchModeDecision, LaunchPolicy, ModeRequest,
 };
 use crate::command::dispatch::Engines;
+use crate::command::error::CommandError;
 use crate::data::launch_metadata::LaunchFacts;
 use crate::data::message::{MessageLevel, UserMessage, UserMessageSink};
 use crate::data::session::{AgentName, Session};
@@ -26,8 +27,9 @@ impl CommandAuditLauncher {
     }
 }
 
+#[async_trait::async_trait]
 impl AuditLauncher for CommandAuditLauncher {
-    fn build(
+    async fn build(
         &self,
         session: &Session,
         agent: &AgentName,
@@ -41,18 +43,15 @@ impl AuditLauncher for CommandAuditLauncher {
             .map_or(WorkspaceAccess::ReadWrite, |plan| plan.access());
         // An audit must edit its Dockerfile: it asks for the agent's `auto`
         // mode (a default, so an agent without one runs at its own level and
-        // the user is told). Yolo is never substituted.
+        // the user is told). It never runs yolo.
         let outcome = LaunchPolicy::for_session(session)
             .resolve_agent_policy(
                 AgentPolicyRequest {
                     agent,
                     plan: false,
-                    yolo: ModeRequest {
-                        value: options.yolo.is_some(),
-                        explicit: options.yolo_authorized,
-                    },
+                    yolo: ModeRequest::default(),
                     auto: ModeRequest {
-                        value: options.yolo.is_none(),
+                        value: true,
                         explicit: false,
                     },
                     requested_access: access,
@@ -63,7 +62,10 @@ impl AuditLauncher for CommandAuditLauncher {
                 },
                 &engines.agent_engine,
             )
-            .map_err(|e| EngineError::Other(e.to_string()))?;
+            .map_err(|error| match error {
+                CommandError::Engine(error) => error,
+                other => EngineError::Other(other.to_string()),
+            })?;
         let mut reports = Reports(frontend);
         for notice in outcome.notices {
             reports.write_message(notice);
@@ -71,13 +73,27 @@ impl AuditLauncher for CommandAuditLauncher {
         let mut options = options.clone();
         options.yolo = outcome.yolo.then_some(YoloMode::Enabled);
         options.auto = outcome.auto.then_some(AutoMode::Enabled);
-        let resolved_credentials = credentials::launch_credentials(
-            engines,
-            &engines.agent_engine,
-            session,
-            options.workspace_plan.as_deref(),
-            agent,
-        )?;
+        // Resolving may refresh a near-expiry credential on the host: a
+        // blocking step, kept off the async executor.
+        let resolved_credentials = {
+            let (engines, session, plan, agent) = (
+                engines.clone(),
+                session.clone(),
+                options.workspace_plan.clone(),
+                agent.clone(),
+            );
+            tokio::task::spawn_blocking(move || {
+                credentials::launch_credentials(
+                    &engines,
+                    &engines.agent_engine,
+                    &session,
+                    plan.as_deref(),
+                    &agent,
+                )
+            })
+            .await
+            .map_err(|error| EngineError::Other(format!("the credential task failed: {error}")))??
+        };
         if let Some(warning) = resolved_credentials.warning {
             reports.write_message(UserMessage {
                 level: MessageLevel::Warning,
@@ -103,11 +119,7 @@ impl AuditLauncher for CommandAuditLauncher {
             },
             &mut reports,
         )?;
-        Ok(BuiltAudit {
-            instance,
-            facts,
-            non_interactive: options.non_interactive,
-        })
+        Ok(BuiltAudit { instance, facts })
     }
 }
 
@@ -126,3 +138,20 @@ impl UserMessageSink for Reports<'_> {
 }
 
 impl LaunchReports for Reports<'_> {}
+
+/// Run `work` (an init or setup run that may launch an audit), cancelling
+/// `cancel` on Ctrl-C and then still waiting for `work`, which stops and
+/// removes its audit agent before it returns.
+pub(crate) async fn cancel_on_ctrl_c<F: std::future::Future>(
+    cancel: &tokio_util::sync::CancellationToken,
+    work: F,
+) -> F::Output {
+    tokio::pin!(work);
+    tokio::select! {
+        output = &mut work => output,
+        _ = tokio::signal::ctrl_c() => {
+            cancel.cancel();
+            work.await
+        }
+    }
+}

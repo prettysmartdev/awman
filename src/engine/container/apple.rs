@@ -295,7 +295,6 @@ impl ContainerBackend for AppleBackend {
             .map(|root| format!("apple:{root}"))
             .ok_or_else(|| EngineError::Container("container system status has no appRoot".into()))
     }
-    host_cli_backend::host_cli_build_backend_ops!();
     /// Apple container IDs are names: there is no atomic identity boundary
     /// between checking the owner label and removing, so removal by observed
     /// generation is refused rather than performed by name.
@@ -704,28 +703,21 @@ impl ContainerBackend for AppleBackend {
 
 /// `tag`'s effective home from `container image inspect`
 /// ([`super::backend::effective_image_home`]). `None` when the image is
-/// missing or the CLI is unreachable.
+/// missing; a CLI that cannot be run, fails or prints no image config is an
+/// error.
 fn apple_image_home_dir(cli: ContainerCli, tag: &str) -> Result<Option<String>, EngineError> {
     // `container image inspect` emits a JSON array of variants; the config
     // lives at `[0].variants[*].config.config`. The first variant with a
     // config matches the runtime selection for single-platform images.
-    let Ok(output) = cli
-        .command()
-        .args(["image", "inspect", tag])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .output()
+    let Some(stdout) = super::image_metadata::inspect_stdout(cli, &["image", "inspect", tag])?
     else {
         return Ok(None);
     };
-    if !output.status.success() {
-        return Ok(None);
-    }
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let Ok(arr) = serde_json::from_str::<serde_json::Value>(&stdout) else {
-        return Ok(None);
-    };
-    let Some(config) = arr
+    let unreadable =
+        |reason: String| EngineError::Container(format!("container image inspect {tag}: {reason}"));
+    let arr = serde_json::from_slice::<serde_json::Value>(&stdout)
+        .map_err(|e| unreadable(e.to_string()))?;
+    let config = arr
         .get(0)
         .and_then(|image| image.get("variants"))
         .and_then(|v| v.as_array())
@@ -734,16 +726,15 @@ fn apple_image_home_dir(cli: ContainerCli, tag: &str) -> Result<Option<String>, 
                 .iter()
                 .find_map(|v| v.get("config").and_then(|c| c.get("config")))
         })
-    else {
-        return Ok(None);
-    };
+        .ok_or_else(|| unreadable("no image config".into()))?;
+    // The last `HOME=` wins, as the runtime applies the environment.
     let home = config
         .get("Env")
         .and_then(|v| v.as_array())
         .into_iter()
         .flatten()
         .filter_map(|entry| entry.as_str()?.strip_prefix("HOME="))
-        .find(|v| !v.trim().is_empty());
+        .next_back();
     let user = config.get("User").and_then(|v| v.as_str());
     super::backend::effective_image_home(tag, home, user).map(Some)
 }

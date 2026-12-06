@@ -129,7 +129,6 @@ impl crate::engine::agent::AgentImageFrontend for CliFrontend {
     fn audit_frontend(
         &mut self,
         _facts: crate::data::launch_metadata::LaunchFacts,
-        _interactive: bool,
     ) -> Box<dyn AgentFrontend> {
         self.begin_agent_session()
     }

@@ -288,7 +288,7 @@ fn check_codex_settings_exclude_runtime_state(test_name: &'static str, setup_sou
         run_dir,
         execution_id: awman::data::ids::ExecutionId::new(),
     };
-    let (mounts, _) = engine
+    let mounts = engine
         .build_scoped_profile_overlays(&session, &request, None, &[], Some(&profile))
         .unwrap();
     let history = mounts

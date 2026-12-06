@@ -12,6 +12,7 @@ use crate::data::{
     templates,
 };
 use crate::engine::init::frontend::DockerfileSetupDecision;
+use crate::engine::overlay::OverlayEngine;
 use awman_test_support::{TestCase, TestSandbox};
 
 /// Answers exactly as `HeadlessDefaults::api()` does (Layer 2 pins that
@@ -110,7 +111,6 @@ async fn run_init_with(
     let mut engine = InitEngine::new(
         session,
         Arc::new(GitEngine::with_env(env)),
-        overlay,
         runtime,
         agent_engine,
         InitEngineOptions::for_repo(
@@ -457,8 +457,9 @@ async fn an_unusable_existing_dockerfile_is_skipped_not_kept() {
 
 /// These contracts never reach an audit; a launch here is a test failure.
 struct NoAudits;
+#[async_trait::async_trait]
 impl crate::engine::agent::audit::AuditLauncher for NoAudits {
-    fn build(
+    async fn build(
         &self,
         _: &crate::data::session::Session,
         agent: &crate::data::session::AgentName,

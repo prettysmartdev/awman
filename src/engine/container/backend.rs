@@ -82,8 +82,11 @@ pub(super) trait ContainerBackend: Send + Sync {
 
     /// One-line notices from opening this backend (e.g. an in-place builtin
     /// catalog upgrade), drained once. Layer 2 presents them: stderr in
-    /// command mode, the status area in the TUI.
-    fn take_notices(&self) -> Vec<String>;
+    /// command mode, the status area in the TUI. Build backends have none;
+    /// a wrapper forwards it.
+    fn take_notices(&self) -> Vec<String> {
+        Vec::new()
+    }
 
     // ─── Agents ─────────────────────────────────────────────────────────────
 
@@ -157,10 +160,16 @@ pub(super) trait ContainerBackend: Send + Sync {
     fn image_home_dir(&self, tag: &str) -> Result<Option<String>, EngineError>;
 
     /// Content identity of a cached image, when the backend records one.
-    /// Build backends record none.
-    fn image_identity(&self, tag: &str) -> Result<Option<ImageIdentity>, EngineError>;
+    /// Build backends record none; a wrapper forwards it.
+    fn image_identity(&self, _tag: &str) -> Result<Option<ImageIdentity>, EngineError> {
+        Ok(None)
+    }
 
-    fn image_matches_source(&self, request: &ImageImportRequest) -> Result<bool, EngineError>;
+    /// Whether the installed image came from `request`'s source. A build
+    /// backend never imports; a wrapper forwards it.
+    fn image_matches_source(&self, _request: &ImageImportRequest) -> Result<bool, EngineError> {
+        Ok(false)
+    }
 
     /// Build `tag` from `dockerfile` in `context`, streaming output to
     /// `on_line`. Backends that cannot build answer `UnsupportedOnRuntime`.
@@ -178,22 +187,31 @@ pub(super) trait ContainerBackend: Send + Sync {
         sink: &mut dyn UserMessageSink,
     ) -> Result<ImportedImage, EngineError>;
 
-    /// Import with a caller-owned cancellation signal. Build-only backends keep
-    /// their existing unsupported result; importing backends override this.
+    /// Import with a caller-owned cancellation signal: by default one
+    /// cancellation check, then [`Self::import_image`] (a build backend's
+    /// unsupported result). Importing backends override this; a wrapper
+    /// forwards it.
     fn import_image_cancellable(
         &self,
         request: &ImageImportRequest,
-        sink: &mut dyn crate::data::message::UserMessageSink,
+        sink: &mut dyn UserMessageSink,
         cancel: &crate::engine::oci::CancelToken,
-    ) -> Result<ImportedImage, EngineError>;
+    ) -> Result<ImportedImage, EngineError> {
+        cancel.check()?;
+        self.import_image(request, sink)
+    }
 
+    /// [`Self::import_image_cancellable`] with the caller's environment,
+    /// which changes nothing for a host CLI. A wrapper forwards it.
     fn import_image_cancellable_in(
         &self,
         request: &ImageImportRequest,
-        env: &crate::data::config::env::EnvSnapshot,
+        _env: &crate::data::config::env::EnvSnapshot,
         sink: &mut dyn UserMessageSink,
         cancel: &crate::engine::oci::CancelToken,
-    ) -> Result<ImportedImage, EngineError>;
+    ) -> Result<ImportedImage, EngineError> {
+        self.import_image_cancellable(request, sink, cancel)
+    }
 
     /// List dangling awman images eligible for cleanup.
     fn list_dangling_images(&self) -> Result<Vec<ContainerImageInfo>, EngineError>;

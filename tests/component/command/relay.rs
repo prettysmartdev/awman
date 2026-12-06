@@ -60,7 +60,7 @@ fn refresh_uses_the_tab_terminal_on_local_and_daemon_tui_backends() {
                 let facts = LaunchFacts::agent(AgentName::new("claude").unwrap(), None)
                     .on_runtime(Some(runtime))
                     .via(LaunchMode::Stdio);
-                let mut agent = frontend.audit_frontend(facts.clone(), true);
+                let mut agent = frontend.audit_frontend(facts.clone());
                 let mut io = agent.take_io();
                 assert_eq!(
                     io.initial_size,

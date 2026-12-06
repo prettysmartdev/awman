@@ -49,6 +49,7 @@ async fn cli_refresh_and_project_setup_headless_launch_headless_agents() {
             .try_get_matches_from(argv)
             .unwrap();
         crate::command::project::setup::orchestration_tests::assert_headless_refresh(
+            "frontend::ready_journey_contracts::cli_refresh_and_project_setup_headless_launch_headless_agents",
             CliFrontend::new(matches),
             &path,
         )
@@ -63,7 +64,7 @@ async fn json_refresh_keeps_agent_output_off_result_stdout() {
         .try_get_matches_from(["awman", "ready", "--refresh", "--json"])
         .unwrap();
     let mut frontend = CliFrontend::new(matches);
-    let mut agent = frontend.audit_frontend(Default::default(), false);
+    let mut agent = frontend.audit_frontend(Default::default());
     let io = agent.take_io();
     assert!(
         io.stdout.same_channel(&io.stderr),
@@ -136,9 +137,6 @@ impl crate::command::commands::agent_trust::AgentTrustFrontend for Recording {}
 impl ReadyFrontend for Recording {
     fn ask_create_dockerfile(&mut self, _: &Path) -> Result<bool, EngineError> {
         panic!("the fixture already has a Dockerfile");
-    }
-    fn ask_run_audit_on_template(&mut self) -> Result<bool, EngineError> {
-        panic!("the fixture must not request an audit");
     }
     fn ask_image_source(&mut self, prompt: &ImageSourcePrompt) -> ImageSourceAnswer {
         self.trace.lock().unwrap().prompts += 1;

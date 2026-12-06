@@ -73,6 +73,7 @@ impl AgentImagePreparer {
         let parent_ref =
             crate::engine::image_prep::AgentImagePreparer::normalize_build_reference(&parent);
         let cancel = self.cancel.clone();
+        let recipes = self.recipe_root.clone();
         crate::engine::image_prep::bridge::stream(
             cancel.clone(),
             move |tx| {
@@ -93,16 +94,14 @@ impl AgentImagePreparer {
                     })?;
                 let mut recipe = None;
                 if reference != parent_ref && runtime.inspect_image(&parent)?.is_some() {
-                    let bytes = request.read_recipe()?;
-                    // BuildKit cannot resolve a local Docker image ID in FROM.
                     // The parent lease above keeps this tag fixed during the build.
-                    let text =
-                        crate::data::image_inputs::bind_project_base(&bytes, &parent, &parent)
-                            .map_err(EngineError::Config)?;
-                    let pinned = tempfile::NamedTempFile::new()
-                        .map_err(|e| EngineError::io(&request.dockerfile, e))?;
-                    std::fs::write(pinned.path(), text)
-                        .map_err(|e| EngineError::io(pinned.path(), e))?;
+                    let pinned = crate::engine::agent::image_freshness::PinnedRecipe::stage(
+                        &recipes,
+                        &request.context,
+                        &request.dockerfile,
+                        &request.read_recipe()?,
+                        &parent,
+                    )?;
                     request.use_staged_recipe(pinned.path());
                     recipe = Some(pinned);
                 }

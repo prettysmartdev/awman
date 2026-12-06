@@ -821,6 +821,7 @@ impl SessionSetup {
             audit_launcher: crate::command::launch::audit::CommandAuditLauncher::shared(
                 self.engines.clone(),
             ),
+            audit_cancel: tokio_util::sync::CancellationToken::new(),
         };
         let (resolved_builtin, data_home) = match ReadyEngine::builtin_inputs(
             &session_guard,
@@ -844,8 +845,6 @@ impl SessionSetup {
             resolved_builtin,
             data_home.into(),
             Arc::new(session_guard.clone()),
-            Arc::clone(&self.engines.git_engine),
-            Arc::clone(&self.engines.overlay_engine),
             container_runtime,
             Arc::clone(&self.engines.agent_engine),
             ready_options,

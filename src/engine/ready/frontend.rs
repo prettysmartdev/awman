@@ -19,7 +19,6 @@ pub trait ReadyFrontend: AgentImageFrontend {
         &mut self,
         dockerfile_path: &std::path::Path,
     ) -> Result<bool, EngineError>;
-    fn ask_run_audit_on_template(&mut self) -> Result<bool, EngineError>;
 
     fn report_phase(&mut self, phase: &ReadyPhase);
     fn report_summary(&mut self, summary: &ReadySummary);

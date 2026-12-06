@@ -9,9 +9,6 @@ use crate::data::step_status::StepStatus;
 use crate::engine::agent::AgentEngine;
 use crate::engine::agent_runtime::{AgentRuntimeEngine, ImageAcquisition, ReadyAgentOptions};
 use crate::engine::error::EngineError;
-use crate::engine::git::GitEngine;
-
-use crate::engine::overlay::OverlayEngine;
 use std::sync::Arc;
 #[cfg(test)]
 mod contracts;
@@ -48,12 +45,13 @@ pub struct ReadyEngineOptions {
     pub preparation: PreparationPolicy,
     /// Launches the audit agent with the command layer's shared steps.
     pub audit_launcher: Arc<dyn crate::engine::agent::audit::AuditLauncher>,
+    /// Cancels the audit agent (the invocation's cancel: Ctrl-C, a closed
+    /// tab or an API cancel request).
+    pub audit_cancel: tokio_util::sync::CancellationToken,
 }
 
 pub struct ReadyEngine {
     session: Arc<Session>,
-    git_engine: Arc<GitEngine>,
-    overlay_engine: Arc<OverlayEngine>,
     runtime: Arc<dyn AgentRuntimeEngine>,
     agent_engine: Arc<AgentEngine>,
     options: ReadyEngineOptions,
@@ -93,13 +91,10 @@ impl ReadyEngine {
     }
 
     /// `resolved` comes from [`ReadyEngine::builtin_inputs`].
-    #[allow(clippy::too_many_arguments)]
     pub fn new(
         resolved: Option<ResolvedBuiltinConfig>,
         data_home: std::path::PathBuf,
         session: Arc<Session>,
-        git_engine: Arc<GitEngine>,
-        overlay_engine: Arc<OverlayEngine>,
         runtime: Arc<dyn AgentRuntimeEngine>,
         agent_engine: Arc<AgentEngine>,
         options: ReadyEngineOptions,
@@ -160,8 +155,6 @@ impl ReadyEngine {
             HostAgentPinger::with_env(session.env().clone()).with_checkout_roots(checkout_roots);
         Self {
             session,
-            git_engine,
-            overlay_engine,
             runtime: runtime.clone(),
             agent_engine,
             options,
@@ -187,27 +180,15 @@ impl ReadyEngine {
     }
 
     /// API setup builds missing source images without forcing a rebuild.
-    #[allow(clippy::too_many_arguments)]
     pub fn for_session_setup(
         resolved: Option<ResolvedBuiltinConfig>,
         data_home: std::path::PathBuf,
         session: Arc<Session>,
-        git_engine: Arc<GitEngine>,
-        overlay_engine: Arc<OverlayEngine>,
         runtime: Arc<dyn AgentRuntimeEngine>,
         agent_engine: Arc<AgentEngine>,
         options: ReadyEngineOptions,
     ) -> Self {
-        let mut engine = Self::new(
-            resolved,
-            data_home,
-            session,
-            git_engine,
-            overlay_engine,
-            runtime,
-            agent_engine,
-            options,
-        );
+        let mut engine = Self::new(resolved, data_home, session, runtime, agent_engine, options);
         engine.image_policy = crate::engine::image_prep::BuildPolicy::SessionSetup;
         engine
     }

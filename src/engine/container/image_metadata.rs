@@ -113,22 +113,32 @@ pub(crate) fn parse_inspection(
 }
 
 pub(super) fn inspect(cli: ContainerCli, tag: &str) -> Result<Option<ImageMetadata>, EngineError> {
-    let output = match crate::engine::host_cli::checked_output(
-        cli.command().args(["image", "inspect", tag]),
-        cli.bin,
-    ) {
-        Ok(output) => output,
+    let apple = cli.bin == "container";
+    match inspect_stdout(cli, &["image", "inspect", tag])? {
+        Some(stdout) => parse_inspection(&stdout, tag, apple).map(Some),
+        None => Ok(None),
+    }
+}
+
+/// The stdout of `<cli> <args>` (an `image inspect`), bounded like every
+/// probe. `None` when the image is missing; any other failure (the CLI
+/// missing, unreachable or timed out) is an error.
+pub(super) fn inspect_stdout(
+    cli: ContainerCli,
+    args: &[&str],
+) -> Result<Option<Vec<u8>>, EngineError> {
+    match crate::engine::host_cli::checked_output(cli.command().args(args), cli.bin) {
+        Ok(output) => Ok(Some(output.stdout)),
         Err(EngineError::Container(detail))
             if {
                 let error = detail.to_ascii_lowercase();
                 error.contains("no such image") || error.contains("image not found")
             } =>
         {
-            return Ok(None)
+            Ok(None)
         }
-        Err(error) => return Err(error),
-    };
-    parse_inspection(&output.stdout, tag, cli.bin == "container").map(Some)
+        Err(error) => Err(error),
+    }
 }
 
 pub(super) fn list_by_repo(

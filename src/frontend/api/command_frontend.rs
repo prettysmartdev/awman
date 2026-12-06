@@ -1705,9 +1705,6 @@ impl ReadyFrontend for ApiDispatchFrontend {
     ) -> Result<bool, EngineError> {
         Ok(self.headless.create_dockerfile())
     }
-    fn ask_run_audit_on_template(&mut self) -> Result<bool, EngineError> {
-        Ok(self.headless.run_audit_on_template())
-    }
     fn report_phase(&mut self, phase: &ReadyPhase) {
         self.event_bus.emit(EventPayload::StatusMessage {
             phase: "ready".to_string(),

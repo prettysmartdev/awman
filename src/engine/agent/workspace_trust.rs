@@ -68,57 +68,63 @@ pub(super) fn stage(
             }
             toml::to_string(&value).map_err(|e| bad(e.to_string()))?
         }
-        format => {
-            let mut value = if source.is_empty() {
-                serde_json::json!({})
-            } else {
-                crate::data::jsonc::parse_tolerant(&source).map_err(|e| bad(e.to_string()))?
-            };
-            let object = value
+        WorkspaceTrustFormat::ClaudeJson => edit_json(&source, &bad, |object| {
+            let projects = object
+                .entry("projects")
+                .or_insert(serde_json::json!({}))
                 .as_object_mut()
-                .ok_or_else(|| bad("settings must be an object".into()))?;
-            match format {
-                WorkspaceTrustFormat::ClaudeJson => {
-                    let projects = object
-                        .entry("projects")
-                        .or_insert(serde_json::json!({}))
-                        .as_object_mut()
-                        .ok_or_else(|| bad("projects must be an object".into()))?;
-                    for project in projects.values_mut() {
-                        if let Some(project) = project.as_object_mut() {
-                            project.remove("hasTrustDialogAccepted");
-                        }
-                    }
-                    projects.retain(|_, project| {
-                        !project.as_object().is_some_and(|object| object.is_empty())
-                    });
-                    for path in paths {
-                        let project = projects
-                            .entry(path.to_string_lossy().into_owned())
-                            .or_insert(serde_json::json!({}))
-                            .as_object_mut()
-                            .ok_or_else(|| bad("project must be an object".into()))?;
-                        project.insert("hasTrustDialogAccepted".into(), true.into());
-                    }
+                .ok_or_else(|| bad("projects must be an object".into()))?;
+            for project in projects.values_mut() {
+                if let Some(project) = project.as_object_mut() {
+                    project.remove("hasTrustDialogAccepted");
                 }
-                WorkspaceTrustFormat::JsonArray(key) => {
-                    object.insert(
-                        key.clone(),
-                        serde_json::Value::Array(
-                            paths
-                                .iter()
-                                .map(|path| path.to_string_lossy().into_owned().into())
-                                .collect(),
-                        ),
-                    );
-                }
-                WorkspaceTrustFormat::CodexToml => unreachable!(),
             }
-            serde_json::to_string_pretty(&value).map_err(|e| bad(e.to_string()))?
-        }
+            projects
+                .retain(|_, project| !project.as_object().is_some_and(|object| object.is_empty()));
+            for path in paths {
+                let project = projects
+                    .entry(path.to_string_lossy().into_owned())
+                    .or_insert(serde_json::json!({}))
+                    .as_object_mut()
+                    .ok_or_else(|| bad("project must be an object".into()))?;
+                project.insert("hasTrustDialogAccepted".into(), true.into());
+            }
+            Ok(())
+        })?,
+        WorkspaceTrustFormat::JsonArray(key) => edit_json(&source, &bad, |object| {
+            object.insert(
+                key.clone(),
+                serde_json::Value::Array(
+                    paths
+                        .iter()
+                        .map(|path| path.to_string_lossy().into_owned().into())
+                        .collect(),
+                ),
+            );
+            Ok(())
+        })?,
     };
     // Profile runs may contain files written by a previous guest. Keep both
     // reads and atomic replacements anchored beneath the private root.
     crate::data::fs::config_file::write_config_file_within(&mount.host_path, &file, &content)?;
     Ok(())
+}
+
+/// Apply `edit` to the JSON object in `source` (an empty file is `{}`) and
+/// render the result.
+fn edit_json(
+    source: &str,
+    bad: &dyn Fn(String) -> EngineError,
+    edit: impl FnOnce(&mut serde_json::Map<String, serde_json::Value>) -> Result<(), EngineError>,
+) -> Result<String, EngineError> {
+    let mut value = if source.is_empty() {
+        serde_json::json!({})
+    } else {
+        crate::data::jsonc::parse_tolerant(source).map_err(|e| bad(e.to_string()))?
+    };
+    let object = value
+        .as_object_mut()
+        .ok_or_else(|| bad("settings must be an object".into()))?;
+    edit(object)?;
+    serde_json::to_string_pretty(&value).map_err(|e| bad(e.to_string()))
 }
