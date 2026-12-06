@@ -112,6 +112,16 @@ versions. Existing files are not deleted or renamed by path resolution.
 
 **Constraint**: Imports from Layers 0–1 + `crate::command::*` only
 
+**Core messages** (Layers 0–2: errors, warnings, hints, help text):
+- Name a fix as a full CLI command, e.g. `` run `awman ready --build` ``. A
+  command works from a shell whichever interface the user is in.
+- Never name interface-specific UI: TUI tabs, keys or screens; web buttons or
+  pages; editor sections such as Project settings.
+- A frontend that has its own way to do the fix appends that step itself,
+  keyed by the error's stable code or type (for example
+  `src/frontend/tui/project_remediation.rs`). It does not repeat a command the
+  core message already names.
+
 ### Layer 3: Frontend (`src/frontend/`)
 - CLI (clap-based command-line interface)
 - TUI (Ratatui-based terminal UI)

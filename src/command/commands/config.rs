@@ -533,7 +533,7 @@ fn target_file(
                 .map(|p| p.name.to_string())
                 .unwrap_or_default();
             return Err(CommandError::Other(format!(
-                "this tab uses project-owned setup, so repository settings are ignored; \
+                "this session uses project-owned setup, so repository settings are ignored; \
                  save with --project {name:?} (or --global)"
             )));
         }
@@ -775,25 +775,25 @@ pub fn apply_project_config_changes(
             refused.push((
                 path.to_string(),
                 "project_config_metadata",
-                "project metadata cannot be changed as a setting; use Project details in the TUI or `awman project edit NAME` to change the name, repositories, primary or setup source"
+                "project metadata cannot be changed as a setting; run `awman project edit NAME` to change the name, repositories, primary or setup source"
                     .to_string(),
             ));
             continue;
         }
-        let key = match resolve_for_edit(
-            path,
-            matches!(change, CandidateConfigChange::Unset { .. }),
-        ) {
-            Ok(key) => key,
-            Err(e) => {
-                refused.push((
+        let key =
+            match resolve_for_edit(path, matches!(change, CandidateConfigChange::Unset { .. })) {
+                Ok(key) => key,
+                Err(e) => {
+                    refused.push((
                         path.to_string(),
                         "project_config_key_invalid",
-                        format!("{e}; choose a supported key from Project settings or `awman config show --project NAME`"),
+                        format!(
+                            "{e}; run `awman config show --project NAME` to see the supported keys"
+                        ),
                     ));
-                continue;
-            }
-        };
+                    continue;
+                }
+            };
         if key.kind == ValueKind::Object {
             refused.push((
                 path.to_string(),

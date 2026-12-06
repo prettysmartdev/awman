@@ -5,11 +5,12 @@ use awman::{
     command::{
         commands::{
             api_server::event_bus::EventBus,
-            chat::{ChatCommand, ChatCommandFlags},
+            chat::ChatCommand,
             exec_prompt::{ExecPromptCommand, ExecPromptCommandFlags},
             Command,
         },
         dispatch::Engines,
+        launch::SessionLaunchFlags,
     },
     data::{
         config::{ConfigOverrides, LaunchMode},
@@ -155,8 +156,8 @@ pub(super) fn engines(
         lease_workflow_review: None,
     }
 }
-pub(super) fn flags() -> ChatCommandFlags {
-    ChatCommandFlags {
+pub(super) fn flags() -> SessionLaunchFlags {
+    SessionLaunchFlags {
         non_interactive: true,
         plan: false,
         allow_docker: false,
@@ -323,7 +324,7 @@ async fn project_codex_yolo_chat_reaches_runtime_without_host_thread_history() {
     let rt = Arc::new(Runtime::new());
     let e = engines(&s, &f.session, rt.clone());
     for non_interactive in [false, true] {
-        let flags = ChatCommandFlags {
+        let flags = SessionLaunchFlags {
             non_interactive,
             yolo: true,
             yolo_authorized: true,

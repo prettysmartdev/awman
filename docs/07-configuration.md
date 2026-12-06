@@ -149,7 +149,7 @@ These keys are global-only: set them in the global config file, an environment v
 A command submitted to a process that is already running cannot change them. A `--set` in the TUI command box or in an API command's `args` that differs from what the process is running is refused before anything is created (over the API: HTTP 409, code `process_scoped_setting`):
 
 ```text
-`runtime.kind` is fixed for this awman process (running with docker; requested builtin). Restart the daemon or TUI with `--set runtime.kind=builtin`, or change the global config and restart.
+`runtime.kind` is fixed for this awman process (running with docker; requested builtin). Restart awman with `--set runtime.kind=builtin` (for example `awman --set runtime.kind=builtin` or `awman daemon start --set runtime.kind=builtin`), or change the global config and restart.
 ```
 
 A request that names the value the process already uses is accepted (equivalent durations such as `60s` and `1m` count as equal). A repository or project config file that sets one of these keys is a configuration error naming the key; move the value to the global config. `awman config set` can still write a process-scoped key for the next start, but a reload does not apply it (`restart the daemon to apply`).

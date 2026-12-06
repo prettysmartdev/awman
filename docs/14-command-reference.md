@@ -47,7 +47,7 @@ Available via: CLI, TUI, API
 |---|---|---|---|---|---|---|
 | `--agent` | string | `claude` | — | — | CLI, TUI, API | Code agent to install in the Dockerfile.dev container: claude, codex, opencode, opencode-v2, cursor, copilot, cline, antigravity, or the name of a custom agent defined in .awman/agents/ or ~/.awman/agents/. |
 | `--aspec` | bool | false | — | — | CLI, TUI, API | Download aspec templates to the current project. |
-| `--project` | string | — | — | — | CLI | Run in this named project (name or ID), as a project tab would. Local owner only; an unknown or unapproved project is an error. |
+| `--project` | string | — | — | — | CLI | Run in this named project (name or ID), as a session opened in that project would. Local owner only; an unknown or unapproved project is an error. |
 
 ---
 
@@ -67,7 +67,7 @@ Available via: CLI, TUI, API
 | `--json` | bool | false | `--headless` | — | CLI, TUI, API | Suppress human output and print structured JSON. Implies --headless. |
 | `--agent` | string (optional) | — | — | — | CLI, TUI, API | Agent to check and build (overrides .awman/config.json). Reviews and approves a custom agent definition that needs approval. |
 | `--prepare-only` | bool | false | — | `--refresh` | CLI, TUI, API | Prepare images only: skip the host agent check, credential refresh and agent audit. Authentication is reported as not checked. |
-| `--project` | string | — | — | — | CLI | Run in this named project (name or ID), as a project tab would. Local owner only; an unknown or unapproved project is an error. |
+| `--project` | string | — | — | — | CLI | Run in this named project (name or ID), as a session opened in that project would. Local owner only; an unknown or unapproved project is an error. |
 
 ---
 
@@ -95,7 +95,7 @@ Available via: CLI, TUI, API (local owner only; requires --automation, --setting
 | `--settings-profile` | string (optional) | — | — | — | CLI, TUI, API | Use a named private settings/history profile for the agent in this repository ([a-z0-9][a-z0-9_-]{0,62}; a name, not a path). |
 | `--agent-session` | string (optional) | — | — | — | CLI, TUI, API | Resume this exact agent-owned conversation id from the selected settings profile (requires --settings-profile; not an awman session id). |
 | `--automation` | enum, optional (`=value` only; bare = `auto`): auto, require_full | — | — | — | CLI, TUI, API | Own the agent's turn lifecycle and report status assurance: --automation (auto) or --automation=require_full (requires --settings-profile). |
-| `--project` | string | — | — | — | CLI | Run in this named project (name or ID), as a project tab would. Local owner only; an unknown or unapproved project is an error. |
+| `--project` | string | — | — | — | CLI | Run in this named project (name or ID), as a session opened in that project would. Local owner only; an unknown or unapproved project is an error. |
 
 ---
 
@@ -345,7 +345,7 @@ Available via: CLI, TUI, API
 | `--agent-session` | string (optional) | — | — | — | CLI, TUI, API | Resume this exact agent-owned conversation id from the selected settings profile (requires --settings-profile; not an awman session id). |
 | `--automation` | enum, optional (`=value` only; bare = `auto`): auto, require_full | — | — | — | CLI, TUI, API | Own the agent's turn lifecycle and report status assurance: --automation (auto) or --automation=require_full (requires --settings-profile). |
 | `--prerequisite-identity` | string (optional) | — | — | — | CLI, TUI, API | Git identity for commit_changes and every agent container: host (your global git identity), "Name <email>", or deny. Never granted by --yes. |
-| `--project` | string | — | — | — | CLI | Run in this named project (name or ID), as a project tab would. Local owner only; an unknown or unapproved project is an error. |
+| `--project` | string | — | — | — | CLI | Run in this named project (name or ID), as a session opened in that project would. Local owner only; an unknown or unapproved project is an error. |
 
 ### `awman exec workflow`
 
@@ -386,7 +386,7 @@ Available via: CLI, TUI, API
 | `--json` | bool | false | `--headless` | — | CLI, TUI, API | Print the workflow outcome and prerequisite report as JSON. |
 | `--read-only-workspace` | bool | false | — | `--allow-docker` | CLI, TUI, API | Mount the workspace read-only; the agent can write only to /awman/output, mounted contexts and /tmp. |
 | `--settings-profile` | string (optional) | — | — | — | CLI, TUI, API | Use a named private settings/history profile for the agent in this repository ([a-z0-9][a-z0-9_-]{0,62}; a name, not a path). |
-| `--project` | string | — | — | — | CLI | Run in this named project (name or ID), as a project tab would. Local owner only; an unknown or unapproved project is an error. |
+| `--project` | string | — | — | — | CLI | Run in this named project (name or ID), as a session opened in that project would. Local owner only; an unknown or unapproved project is an error. |
 
 ---
 
@@ -1043,7 +1043,7 @@ Available via: CLI, TUI
 
 ### `awman project setup`
 
-Prepare the current project's own setup and images. Run it in a tab of a project that uses project-owned setup.
+Prepare the current project's own setup and images. Run it in a session of a project that uses project-owned setup.
 
 Available via: CLI, TUI, API
 

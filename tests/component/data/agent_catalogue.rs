@@ -104,7 +104,7 @@ fn retired_gemini_error_keeps_migration_guidance_and_antigravity_auth_path() {
         "{error}"
     );
     assert!(error.contains("built-in 'antigravity'"), "{error}");
-    assert!(error.contains("`new agent gemini`"), "{error}");
+    assert!(error.contains("awman new agent gemini"), "{error}");
     let auth = AuthPathResolver::at_home(sandbox.home()).resolve("antigravity");
     let expected_settings = sandbox.home().join(".gemini");
     assert_eq!(

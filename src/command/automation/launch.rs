@@ -49,7 +49,7 @@ pub fn validate_request(
     if headless && command == ["chat"] {
         return Err(usage(
             command,
-            "chat --automation requires an interactive terminal; use exec prompt --headless --automation for a one-shot task",
+            "`awman chat --automation` requires an interactive terminal; use `awman exec prompt --headless --automation` for a one-shot task",
         ));
     }
     Ok(())

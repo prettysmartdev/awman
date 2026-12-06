@@ -198,7 +198,8 @@ pub(crate) async fn ensure_owned_images(
     }
     if !runtime.image_exists(&session.agent_image_tag(agent.as_str()))? {
         return Err(CommandError::Other(
-            "selected project agent image is unavailable; run project setup --build".into(),
+            "selected project agent image is unavailable; run `awman ready --project NAME --build`"
+                .into(),
         ));
     }
     Ok(true)

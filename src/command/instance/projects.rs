@@ -518,7 +518,7 @@ fn unavailable_diagnostic(
             .collect();
         message.push_str(&failed.join("; "));
     } else if authorizer.is_local_owner() {
-        message.push_str(". No project folder with this project's ID was found; `project list` shows the available projects");
+        message.push_str(". No project folder with this project's ID was found; run `awman project list` to see the available projects");
     }
     message
 }

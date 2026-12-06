@@ -116,7 +116,7 @@ pub(super) async fn agents_for_lease(
                 .to_string_lossy(),
         );
         for source in &inputs.unresolved {
-            tracing::warn!(source = %source.source, reason = ?source.reason, "lease image input cannot be resolved; use ready --build to refresh fetched or unresolved content");
+            tracing::warn!(source = %source.source, reason = ?source.reason, "lease image input cannot be resolved; run `awman ready --build` to refresh fetched or unresolved content");
         }
         if !inputs.unresolved.is_empty() {
             inputs.hash = inputs.hash.scoped_to_lease(lease.id.as_str());

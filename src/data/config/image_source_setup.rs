@@ -9,7 +9,7 @@
 //! never mistaken for a missing one.
 //!
 //! The write reuses [`ConfigFile::load`] and [`ConfigFile::save`], the same
-//! validator and atomic writer `config set` uses: unrelated keys are
+//! validator and atomic writer `awman config set` uses: unrelated keys are
 //! preserved by the typed round trip, file permissions by the writer.
 
 use std::path::{Path, PathBuf};
@@ -558,7 +558,7 @@ fn simulate(
         ImageSourceScope::Repo => baseline.repo.clone(),
     };
     apply_edit(&mut file, edit);
-    // Exactly the validation `config set` applies before a write.
+    // Exactly the validation `awman config set` applies before a write.
     let file = ConfigFile::from_value(file.to_value(), kind)
         .map_err(|e| ImageSourcePlanError::Invalid(e.to_string()))?;
     let mut layers = config.layers().clone();
@@ -643,16 +643,16 @@ pub fn missing_image_source_message(missing: &MissingImageSource<'_>) -> String 
     match missing.reason {
         ImageSourceStatus::DefaultPinned { spec, .. } => format!(
             "{lead}: `{IMAGE_SOURCE_FIELD}` ({}) names a single image and cannot provide it. \
-             Set `{entry}` in {files} to one of {ACCEPTED_SOURCES}, then run `ready --build` \
-             again. Run `ready --build` interactively to choose a source interactively.",
+             Set `{entry}` in {files} to one of {ACCEPTED_SOURCES}, then run `awman ready --build` \
+             again. Run `awman ready --build` in a terminal to choose a source interactively.",
             spec.kind()
         ),
         _ => format!(
             "{lead}: the builtin runtime imports images only from an explicit source. \
              Set `{IMAGE_SOURCE_FIELD}` (default for every agent image) or `{entry}` (this image \
-             only) in {files} to one of {ACCEPTED_SOURCES}, then run `ready` again. \
+             only) in {files} to one of {ACCEPTED_SOURCES}, then run `awman ready` again. \
              To let awman build the image into a docker-local or apple-local source, also set \
-             `{BUILDER_ENABLED_FIELD}` to true. Run `ready` interactively to choose a \
+             `{BUILDER_ENABLED_FIELD}` to true. Run `awman ready` in a terminal to choose a \
              source interactively."
         ),
     }

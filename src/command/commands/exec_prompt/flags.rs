@@ -75,6 +75,6 @@ pub(super) fn missing_task(path: &[&str]) -> CommandError {
     CommandError::InvalidArgumentValue {
         command: path.iter().map(|s| (*s).to_string()).collect(),
         argument: "prompt".into(),
-        reason: "exec prompt requires a nonblank task or --work-item; use chat --automation for an idle terminal where available.".into(),
+        reason: "exec prompt requires a nonblank task or --work-item; use `awman chat --automation` for an idle terminal where available.".into(),
     }
 }

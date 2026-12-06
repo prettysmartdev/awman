@@ -1,4 +1,4 @@
-//! Typed resolution of `edit workflow|skill|agent` targets (Layer 0).
+//! Typed resolution of `awman edit workflow|skill|agent` targets (Layer 0).
 //!
 //! [`resolve_artifact_target`] turns a user reference (a name or a path) into
 //! an [`ArtifactTarget`]: the canonical bundle root, the exact files the edit
@@ -42,7 +42,7 @@ pub const MAX_BUNDLE_BYTES: u64 = 8 * 1_048_576;
 const MAX_WALK_ENTRIES: usize = 10_000;
 /// The skill entry point.
 pub const SKILL_FILE: &str = "SKILL.md";
-/// Repo directory `new workflow` writes to, searched before `.awman/workflows`.
+/// Repo directory `awman new workflow` writes to, searched before `.awman/workflows`.
 pub const REPO_ASPEC_WORKFLOWS_DIR: &str = "aspec/workflows";
 const WORKFLOW_EXTENSIONS: [&str; 3] = ["toml", "yaml", "yml"];
 
@@ -910,7 +910,7 @@ impl<'a> Ctx<'a> {
             }
         };
         let notice = format!(
-            "`{slug}` is a pulled library; `new skill --pull`/`--pull-all` may replace local changes"
+            "`{slug}` is a pulled library; `awman new skill --pull`/`--pull-all` may replace local changes"
         );
         Ok((
             format!("{slug}/{skill}"),
@@ -1004,7 +1004,7 @@ fn builtin_agent(name: &str) -> EditTargetError {
     EditTargetError::BuiltinReadOnly {
         kind: ArtifactKind::Agent,
         name: name.to_string(),
-        hint: "first-party agents are built into awman; create a custom definition with `new agent <name>`".into(),
+        hint: "first-party agents are built into awman; create a custom definition with `awman new agent <name>`".into(),
     }
 }
 

@@ -134,16 +134,6 @@ pub fn render_ready_summary_with_width(
     summary: &crate::data::ready_summary::ReadySummary,
     max_width: usize,
 ) -> String {
-    render_ready_summary_with_hint(summary, max_width, summary.hint().as_deref())
-}
-
-/// [`render_ready_summary_with_width`] with the frontend's own wording of the
-/// summary's next step (for example, the CLI's `awman`-prefixed commands).
-pub fn render_ready_summary_with_hint(
-    summary: &crate::data::ready_summary::ReadySummary,
-    max_width: usize,
-    hint: Option<&str>,
-) -> String {
     let rows = ready_rows_for_display(summary);
     let values: Vec<_> = rows
         .iter()
@@ -153,7 +143,7 @@ pub fn render_ready_summary_with_hint(
         &format!("Ready Summary ({})", summary.runtime_name),
         &values,
         max_width,
-        hint,
+        summary.hint().as_deref(),
     )
 }
 

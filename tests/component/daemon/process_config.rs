@@ -326,7 +326,7 @@ fn dispatch_accepts_equal_effective_values_and_session_options_but_refuses_proce
         );
         assert_eq!(err.code(), "process_scoped_setting");
         assert_eq!(err.http_status(), 409);
-        assert!(err.to_string().contains("Restart the daemon or TUI"));
+        assert!(err.to_string().contains("Restart awman with `--set"));
     }
     assert!(built_command(&session, &engines, &["runtime.kind=invalid".into()]).is_err());
     s.finish();

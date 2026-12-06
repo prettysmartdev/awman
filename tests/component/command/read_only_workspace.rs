@@ -10,13 +10,14 @@ use crate::support;
 use awman::command::{
     commands::{
         api_server::event_bus::EventBus,
-        chat::{ChatCommand, ChatCommandFlags},
+        chat::ChatCommand,
         exec_prompt::{ExecPromptCommand, ExecPromptCommandFlags},
         exec_workflow::{ExecWorkflowCommand, ExecWorkflowCommandFlags},
         Command,
     },
     dispatch::{catalogue::CommandCatalogue, Engines},
     error::CommandError,
+    launch::SessionLaunchFlags,
 };
 use awman::data::{
     config::flags::PrerequisiteFlags,
@@ -624,8 +625,8 @@ fn catalogue_projection_accepts_the_option_on_every_exec_path_and_refuses_allow_
         .is_err());
 }
 
-fn chat_flags(allow_docker: bool) -> ChatCommandFlags {
-    ChatCommandFlags {
+fn chat_flags(allow_docker: bool) -> SessionLaunchFlags {
+    SessionLaunchFlags {
         non_interactive: false,
         plan: false,
         allow_docker,

@@ -149,12 +149,11 @@ pub(crate) fn format_outcome(outcome: &CommandOutcome, json: bool) -> Option<Str
     per_command::render::render(outcome, json)
 }
 
-/// The CLI's next step for a project error code. Layer 0/2 project messages
-/// are interface-neutral; the steps that name CLI commands or other
-/// frontends live here, keyed by the error's stable code.
+/// The CLI's next step for a project error code. Core project messages name
+/// fixes only as `awman` commands; steps that depend on other frontends live
+/// here, keyed by the error's stable code.
 fn project_remediation(code: &str) -> Option<&'static str> {
     match code {
-        "project_not_found" => Some("run `awman project list` to see the available projects"),
         "project_in_use" => {
             Some("to delete the project, also close its tabs in the TUI or web app, then retry")
         }
@@ -426,14 +425,17 @@ mod project_error_tests {
         let error = |code| {
             CommandError::Project(ProjectOpErrorData {
                 code,
-                message: "project not found: web".into(),
+                message: "project is in use: web".into(),
             })
         };
-        let text = format_error(&error("project_not_found"));
-        assert!(text.contains("\n  run `awman project list`"), "{text}");
+        let text = format_error(&error("project_in_use"));
+        assert!(
+            text.contains("\n  to delete the project, also close"),
+            "{text}"
+        );
         assert_eq!(
             format_error(&error("project_io")),
-            "awman: project not found: web"
+            "awman: project is in use: web"
         );
     }
 }

@@ -300,7 +300,7 @@ impl ProjectManageRequest {
             other => {
                 return Err(invalid(
                     "project_operation_unavailable",
-                    format!("`project {other}` is not a project command; use create, list, show, edit, approve or delete"),
+                    format!("`project {other}` is not a project command; use create, list, show, edit, approve or delete; run `awman project --help` for usage"),
                 ))
             }
         })
@@ -368,7 +368,7 @@ impl ProjectManageCommand {
         if !self.local_owner {
             return Err(invalid(
                 "project_binding_unauthorized",
-                "`project` management commands are for the local owner, in a local owner session on this machine",
+                "`awman project` management commands are for the local owner, on the machine that owns the project",
             ));
         }
         let store = ProjectStore::from_env(&self.env)?;
@@ -590,7 +590,7 @@ impl ProjectManageCommand {
                     invalid(
                         "project_binding_unavailable",
                         format!(
-                            "project {} has no repository {selector:?}; `project show NAME` lists them; use one of its listed repository slugs or IDs",
+                            "project {} has no repository {selector:?}; run `awman project show NAME` and use one of its listed repository slugs or IDs",
                             record.metadata.name
                         ),
                     )

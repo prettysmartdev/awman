@@ -36,7 +36,8 @@ pub(super) const PROJECT: CommandSpec = CommandSpec {
 pub(super) const PROJECT_SETUP: CommandSpec = CommandSpec {
     name: "setup",
     aliases: &[],
-    help: "Prepare the current project's own setup and images. Run it in a tab of a project that \
+    help:
+        "Prepare the current project's own setup and images. Run it in a session of a project that \
            uses project-owned setup.",
     long_help: None,
     arguments: &[],

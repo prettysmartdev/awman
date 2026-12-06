@@ -10,13 +10,10 @@
 //! tier's job (`tests/boundary/*`); none is claimed here.
 use crate::support;
 use awman::command::{
-    commands::{
-        api_server::event_bus::EventBus,
-        chat::{ChatCommand, ChatCommandFlags},
-        Command,
-    },
+    commands::{api_server::event_bus::EventBus, chat::ChatCommand, Command},
     dispatch::{Dispatch, Engines},
     error::CommandError,
+    launch::SessionLaunchFlags,
 };
 use awman::data::{
     fs::{ApiPaths, AuthPathResolver},
@@ -340,8 +337,8 @@ async fn dispatch(
     (result, drain(&mut log))
 }
 
-fn chat_flags(agent: &str, plan: bool) -> ChatCommandFlags {
-    ChatCommandFlags {
+fn chat_flags(agent: &str, plan: bool) -> SessionLaunchFlags {
+    SessionLaunchFlags {
         non_interactive: false,
         plan,
         allow_docker: false,
@@ -361,7 +358,7 @@ fn chat_flags(agent: &str, plan: bool) -> ChatCommandFlags {
 
 async fn chat(
     f: &Fixture,
-    flags: ChatCommandFlags,
+    flags: SessionLaunchFlags,
     access: WorkspaceAccess,
 ) -> (Result<(), CommandError>, Vec<Value>) {
     let bus = EventBus::new(1024);

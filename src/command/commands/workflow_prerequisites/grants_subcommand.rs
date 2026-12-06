@@ -53,7 +53,7 @@ pub fn parse_selector(raw: &str) -> Result<GrantSelector, String> {
     }
     match raw.parse::<usize>() {
         Ok(n) if n >= 1 => Ok(GrantSelector::Index(n)),
-        _ => Err("expected a record number from `config prerequisite-grants list`, or all".into()),
+        _ => Err("expected a record number from `awman config prerequisite-grants list`, or all".into()),
     }
 }
 
