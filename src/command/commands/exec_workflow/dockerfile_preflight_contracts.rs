@@ -118,8 +118,9 @@ fn prepared_agents_pass_and_global_model_maps_still_skip_missing_agents() {
     let (leader, _) = resolve_leader_model(&flags, &session, &dynamic).unwrap();
     validate_dynamic_agent_dockerfiles(&session, &dynamic, &leader).unwrap();
     let paths = crate::data::RepoDockerfilePaths::new(s.work());
-    let (_, _, warnings) =
-        agents_section_for_leader(&dynamic, &paths.discover_agent_dockerfiles()).unwrap();
+    let warnings = agents_section_for_leader(&dynamic, &paths.discover_agent_dockerfiles())
+        .unwrap()
+        .warnings;
     assert!(warnings.iter().any(|w| w.contains("skipping 'codex'")));
     assert!(!paths.agent_dockerfile("codex").exists());
     let mut flags = flags;
@@ -129,6 +130,82 @@ fn prepared_agents_pass_and_global_model_maps_still_skip_missing_agents() {
     std::fs::write(paths.agent_dockerfile("codex"), "FROM scratch\n").unwrap();
     validate_dynamic_agent_dockerfiles(&session, &dynamic, &leader).unwrap();
     s.finish();
+}
+
+#[test]
+fn a_configured_leaders_refusal_keeps_its_code_and_names_where_the_leader_came_from() {
+    let s = sandbox("command::commands::exec_workflow::dockerfile_preflight_contracts::a_configured_leaders_refusal_keeps_its_code_and_names_where_the_leader_came_from");
+    ConfigTree::new()
+        .global(json!({"workflows":{"dynamic":{"defaultLeader":"codex::model"}}}))
+        .write(&s, None);
+    let session = session(&s);
+    let flags = flags();
+    let dynamic = resolve_dynamic_workflows(&session, &flags).unwrap();
+    let (leader, _) = resolve_leader_model(&flags, &session, &dynamic).unwrap();
+    assert_eq!(leader.as_str(), "codex");
+    let error = validate_dynamic_agent_dockerfiles(&session, &dynamic, &leader).unwrap_err();
+    assert!(
+        matches!(&error, CommandError::LeaderConfigured { error, .. }
+            if matches!(**error, CommandError::AgentDockerfilesMissing { .. })),
+        "{error:?}"
+    );
+    assert_eq!(error.code(), "agent_dockerfiles_missing");
+    assert_eq!(
+        error.stage(),
+        crate::command::error::failure_stages::PREFLIGHT
+    );
+    assert_eq!(error.exit_code(), 1);
+    let text = error.to_string();
+    assert!(text.contains("awman init --agent codex"), "{text}");
+    assert!(
+        text.contains("workflows.dynamic.defaultLeader in")
+            && text.contains("`awman exec workflow --dynamic --leader <agent::model>`"),
+        "{text}"
+    );
+    s.finish();
+}
+
+#[test]
+fn a_leader_is_offered_the_configured_agents_case_folded_or_every_discovered_one() {
+    use crate::command::commands::workflow_preflight::{offered_agents, MissingDockerfilePolicy};
+    let discovered: Vec<(String, std::path::PathBuf)> = ["claude", "codex"]
+        .iter()
+        .map(|a| (a.to_string(), format!(".awman/Dockerfile.{a}").into()))
+        .collect();
+    // A squad pool spelled with another case is the discovered agent: the
+    // listing the leader sees and the pool admitted for it agree.
+    let pool = std::collections::HashMap::from([("Codex".to_string(), vec!["m".to_string()])]);
+    let offered = offered_agents(
+        Some(&pool),
+        "squad.agentsToModels",
+        MissingDockerfilePolicy::Fail,
+        &discovered,
+    )
+    .unwrap();
+    assert_eq!(offered.agents, ["codex"]);
+    assert_eq!(offered.section, "  - codex: m");
+    assert!(offered.warnings[0].contains("case folding"), "{offered:?}");
+    // No pool (or an empty one): every discovered agent.
+    for pool in [None, Some(&std::collections::HashMap::new())] {
+        let offered = offered_agents(
+            pool,
+            "squad.agentsToModels",
+            MissingDockerfilePolicy::Fail,
+            &discovered,
+        )
+        .unwrap();
+        assert_eq!(offered.agents, ["claude", "codex"]);
+        assert!(offered.warnings.is_empty());
+    }
+    // A squad pool keeps the hard missing-Dockerfile error.
+    let pool = std::collections::HashMap::from([("cline".to_string(), vec!["m".to_string()])]);
+    assert!(offered_agents(
+        Some(&pool),
+        "squad.agentsToModels",
+        MissingDockerfilePolicy::Fail,
+        &discovered,
+    )
+    .is_err());
 }
 
 fn admission<'a>(

@@ -105,13 +105,15 @@ async fn workflow_lookup_reports_collisions_and_missing_locations() {
         CommandError::AmbiguousWorkflowFile { .. }
     ));
     assert!(runtime.launches.lock().unwrap().is_empty());
-    let (result, _, runtime) = run(
+    let (result, output, runtime) = run(
         &s,
         &f,
         flags(Path::new("./.awman/workflows/integration.toml"), false),
     )
     .await;
-    assert!(result.unwrap_err().to_string().contains("loading workflow"));
+    // An unparsable file keeps its typed error; the report names the stage.
+    assert!(matches!(result.unwrap_err(), CommandError::Data(_)));
+    assert!(output.contains("loading workflow"), "{output}");
     assert!(runtime.launches.lock().unwrap().is_empty());
     let missing = Path::new("missing-workflow.toml");
     let (result, output, runtime) = run(&s, &f, flags(missing, false)).await;

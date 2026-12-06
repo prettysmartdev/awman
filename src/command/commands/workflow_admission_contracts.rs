@@ -76,15 +76,16 @@ fn check(
     let engines = Engines::for_env(session.env().clone()).unwrap();
     let workflow =
         Workflow::parse(toml, crate::data::workflow_definition::WorkflowFormat::Toml).unwrap();
-    WorkflowAdmission::new(
+    let admission = WorkflowAdmission::new(
         &session,
         flags,
         &engines,
         ProfileScope::Owner(None),
         WorkspaceAccess::ReadWrite,
-    )?
-    .check(&workflow, &mut Quiet)
-    .map(drop)
+    )?;
+    admission
+        .check(&workflow, &admission.launched(&workflow)?, &mut Quiet)
+        .map(drop)
 }
 
 #[test]
@@ -140,5 +141,117 @@ fn an_on_failure_agent_defaults_to_the_configured_agent_and_is_admitted_too() {
         .expect("the on_failure agent is admitted");
     // `--agent codex` is the invocation's configured agent; not `claude`.
     assert_eq!(remediation.agent.as_str(), "codex");
+    s.finish();
+}
+
+/// Collects what admission writes.
+#[derive(Default)]
+struct Recorded(Vec<UserMessage>);
+impl UserMessageSink for Recorded {
+    fn write_message(&mut self, message: UserMessage) {
+        self.0.push(message);
+    }
+    fn replay_queued(&mut self) {}
+}
+
+#[test]
+fn acp_launch_mode_refuses_an_acp_agent_typed_and_warns_once_per_fallback_agent() {
+    let s = sandbox("command::commands::workflow_admission::acp_launch_mode_refuses_an_acp_agent_typed_and_warns_once_per_fallback_agent");
+    let mut flags = flags(false, false, false, false);
+    flags.launch_mode = Some(crate::data::config::agents::LaunchMode::Acp);
+    // The default `agents.acpFallback: error` refuses an agent with no ACP.
+    let error = check(&s, "[[step]]\nname = 'a'\nprompt = 'p'\n", &flags).unwrap_err();
+    assert!(
+        matches!(&error, CommandError::WorkflowAcpFallbackRefused { label, agent }
+            if label == "workflow step 'a'" && agent == "codex"),
+        "{error:?}"
+    );
+
+    awman_test_support::fixtures::ConfigTree::new()
+        .global(serde_json::json!({"agents":{"acpFallback":"stdio"}}))
+        .write(&s, None);
+    let session = session(&s);
+    let engines = Engines::for_env(session.env().clone()).unwrap();
+    let admission = WorkflowAdmission::new(
+        &session,
+        &flags,
+        &engines,
+        ProfileScope::Owner(None),
+        WorkspaceAccess::ReadWrite,
+    )
+    .unwrap();
+    let parse = |toml: &str| {
+        Workflow::parse(toml, crate::data::workflow_definition::WorkflowFormat::Toml).unwrap()
+    };
+
+    // Two codex steps and a claude step: neither agent has ACP, so each
+    // falls back to stdio, warned once per agent however often it is
+    // admitted.
+    let workflow = parse(
+        "[[step]]\nname = 'a'\nprompt = 'p'\n\n[[step]]\nname = 'b'\nprompt = 'p'\n\n\
+         [[step]]\nname = 'c'\nagent = 'claude'\nprompt = 'p'\n",
+    );
+    let mut sink = Recorded::default();
+    admission
+        .check(
+            &workflow,
+            &admission.launched(&workflow).unwrap(),
+            &mut sink,
+        )
+        .unwrap();
+    // A repair attempt, and a dynamic admission of the same agent.
+    admission
+        .check(
+            &workflow,
+            &admission.launched(&workflow).unwrap(),
+            &mut sink,
+        )
+        .unwrap();
+    admission
+        .check_dynamic(
+            &[WorkflowAgent::named(
+                "leader",
+                AgentName::new("codex").unwrap(),
+                WorkspaceAccess::ReadWrite,
+                false,
+                None,
+            )],
+            &mut sink,
+        )
+        .unwrap();
+    let warnings: Vec<_> = sink.0.iter().map(|m| m.text.as_str()).collect();
+    assert_eq!(warnings.len(), 2, "{warnings:?}");
+    for agent in ["codex", "claude"] {
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains(&format!("agent '{agent}'"))
+                    && w.contains("`awman config set agents.acpFallback error`")),
+            "{warnings:?}"
+        );
+    }
+
+    // An agent that supports ACP is refused, typed, naming the step.
+    let workflow = parse("[[step]]\nname = 'acp'\nagent = 'opencode'\nprompt = 'p'\n");
+    let error = admission
+        .check(
+            &workflow,
+            &admission.launched(&workflow).unwrap(),
+            &mut sink,
+        )
+        .unwrap_err();
+    assert!(
+        matches!(&error, CommandError::WorkflowAcpUnsupported { label, agent }
+            if label == "workflow step 'acp'" && agent == "opencode"),
+        "{error:?}"
+    );
+    assert_eq!(error.code(), "workflow_acp_unsupported");
+    assert_eq!(
+        error.stage(),
+        crate::command::error::failure_stages::PREFLIGHT
+    );
+    assert!(error
+        .to_string()
+        .contains("`awman config set agents.launchMode stdio`"));
     s.finish();
 }

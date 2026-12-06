@@ -162,8 +162,10 @@ pub(crate) fn format_error(err: &CommandError) -> String {
         | CommandError::WorkflowRepoScope { .. }
         | CommandError::LeaseWorkflowRefused { .. }
         | CommandError::WorkflowAcpFallbackRefused { .. }
+        | CommandError::WorkflowAcpUnsupported { .. }
         | CommandError::AgentDockerfilesMissing { .. }
         | CommandError::WorkflowRepairExhausted { .. }
+        | CommandError::LeaderConfigured { .. }
         | CommandError::SquadProjectWorkflowUnsupported { .. } => err.to_string(),
         CommandError::ProjectAgentImageUnavailable { .. }
         | CommandError::AgentDefinitionDeclined { .. }

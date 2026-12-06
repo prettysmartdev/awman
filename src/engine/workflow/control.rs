@@ -129,7 +129,7 @@ impl WorkflowEngine {
                 .then(|| "this is the first step".to_string()),
             continue_unavailable_reason: Some("the failed step's container has stopped".into()),
             finish_workflow_unavailable_reason: Some(
-                "a step failed; choose a recovery action or Ctrl-C to cancel".into(),
+                "a step failed; choose a recovery action or abort the workflow".into(),
             ),
             launch_next_label: next_step
                 .as_ref()
@@ -785,8 +785,10 @@ impl WorkflowEngine {
             // Restart still targets only the focused container; surface the
             // scoping note so frontends can explain it.
             a.can_restart_current_step = false;
+            // Frontends that can switch the focused container add their own
+            // hint (the TUI's Ctrl-S), keyed off `parallel_peers_running`.
             a.restart_unavailable_reason =
-                Some("Restart applies only to the focused container. Switch with Ctrl-S.".into());
+                Some("Restart applies only to the focused container.".into());
             a.can_cancel_to_previous_step = false;
             a.cancel_to_previous_unavailable_reason =
                 Some("Cannot go back while other agents in this group are still running.".into());

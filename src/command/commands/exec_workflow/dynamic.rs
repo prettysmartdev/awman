@@ -315,7 +315,9 @@ pub(crate) enum LeaderDriveOutcome {
 /// The leader a fresh dynamic run launches, and what it is shown.
 struct LeaderSelection {
     dynamic: crate::data::config::ResolvedDynamicWorkflows,
-    agent: crate::data::session::AgentName,
+    /// The leader as admission admits it: what its launch's policy is
+    /// resolved for.
+    admitted: crate::command::commands::workflow_admission::WorkflowAgent,
     model: Option<String>,
     agents_section: String,
 }
@@ -342,6 +344,8 @@ pub(crate) struct LeaderLaunch<'a> {
     admission: &'a crate::command::commands::workflow_admission::WorkflowAdmission<'a>,
     /// The worktree session the leader runs in.
     session: &'a Session,
+    /// The leader as admission admitted it.
+    admitted: &'a crate::command::commands::workflow_admission::WorkflowAgent,
     agent: &'a crate::data::session::AgentName,
     model: Option<&'a str>,
     /// The original repository root, which names a Default run's image.
@@ -390,8 +394,11 @@ impl ExecWorkflowCommand {
                 text,
             });
         }
-        let (agents_section, mut agents, warnings) =
-            agents_section_for_leader(&dynamic, &available)?;
+        let crate::command::commands::workflow_preflight::OfferedAgents {
+            section: agents_section,
+            mut agents,
+            warnings,
+        } = agents_section_for_leader(&dynamic, &available)?;
         for text in warnings {
             frontend.write_message(UserMessage {
                 level: MessageLevel::Warning,
@@ -401,15 +408,14 @@ impl ExecWorkflowCommand {
         // The leader and every agent it may choose, for the admission a fresh
         // run makes before the leader runs (`run_dynamic`). The generated
         // workflow is admitted again inside the repair loop.
-        let mut admit = vec![
-            crate::command::commands::workflow_admission::WorkflowAgent::named(
-                "leader",
-                leader_agent.clone(),
-                access,
-                leader_model.is_some(),
-                None,
-            ),
-        ];
+        let leader = crate::command::commands::workflow_admission::WorkflowAgent::named(
+            "leader",
+            leader_agent.clone(),
+            access,
+            leader_model.is_some(),
+            None,
+        );
+        let mut admit = vec![leader.clone()];
         // The leader may give any offered agent a model.
         for name in agents.iter().filter(|a| *a != leader_agent.as_str()) {
             admit.push(
@@ -441,7 +447,7 @@ impl ExecWorkflowCommand {
             plan: preflight,
             leader: LeaderSelection {
                 dynamic,
-                agent: leader_agent,
+                admitted: leader,
                 model: leader_model,
                 agents_section,
             },
@@ -597,7 +603,7 @@ impl ExecWorkflowCommand {
             })?;
             // A resumed workflow skips the repair loop; it is admitted the
             // same way a freshly generated one is.
-            let admitted = frontend.with(|f| admission.check(&plan.workflow, f))?;
+            let admitted = frontend.with(|f| admission.check(&plan.workflow, &launched, f))?;
             (preflight, None, workflow_launch_agents(&admitted))
         } else {
             let fresh = match fresh {
@@ -670,8 +676,7 @@ impl ExecWorkflowCommand {
             // Re-root at the worktree, carrying over the invoking session's
             // builtin block, default agent, env and global config.
             let leader_git_root = run_root.clone();
-            Session::open_worktree_for(run_root.clone(), leader_git_root, &self.session)
-                .map_err(|e| CommandError::Other(format!("opening worktree session: {e}")))?
+            Session::open_worktree_for(run_root.clone(), leader_git_root, &self.session)?
         };
 
         // ── Resume path: no leader, no context seeding, no image build for a
@@ -745,10 +750,11 @@ impl ExecWorkflowCommand {
 
         let LeaderSelection {
             dynamic,
-            agent: leader_agent,
+            admitted: leader_admitted,
             model: leader_model,
             agents_section,
         } = leader_plan.expect("fresh dynamic run has a prepared leader");
+        let leader_agent = leader_admitted.agent.clone();
 
         let leader_work_item_path = &prepared_input.container_path;
 
@@ -866,6 +872,7 @@ impl ExecWorkflowCommand {
         let leader = LeaderLaunch {
             admission: &admission,
             session: &leader_session,
+            admitted: &leader_admitted,
             agent: &leader_agent,
             model: leader_model.as_deref(),
             image_git_root: &git_root_for_scope,
@@ -1284,6 +1291,7 @@ impl ExecWorkflowCommand {
         let LeaderLaunch {
             admission,
             session,
+            admitted,
             agent,
             model,
             image_git_root,
@@ -1330,27 +1338,14 @@ impl ExecWorkflowCommand {
             None => leader.system_prompt.clone(),
         };
 
-        let collected = self.session.effective_config().collected_overlays(
-            admission.overlays().to_vec(),
-            None,
-            None,
-        )?;
+        let collected = admission.collected_overlays()?.clone();
         // The leader sees the same configured directories and skills as the
         // steps it designs. SSH directories are left out: it only writes
         // `workflow.toml` and never needs push credentials.
         // The leader's modes by the policy step workflow admission already ran
         // for it (`--dynamic` implies yolo; only an explicit one authorizes a
         // strict agent, and an undeliverable default is not in effect).
-        let outcome = admission.policy(
-            session,
-            &crate::command::commands::workflow_admission::WorkflowAgent::named(
-                "leader",
-                agent.clone(),
-                admission.access().agent(),
-                model.is_some(),
-                None,
-            ),
-        )?;
+        let outcome = admission.policy(session, admitted)?;
         for note in &outcome.notices {
             shared.lock().unwrap().write_message(note.clone());
         }
@@ -1864,13 +1859,13 @@ fn narrate_leader_report(
             MessageLevel::Warning,
             format!(
                 "Leader '{label}' needs you: agent reported {what}. Answer in the container \
-                 or use the control board (Ctrl-W)"
+                 or use the workflow control board"
             ),
         ),
         ReportedResponse::AwaitRepair => (
             MessageLevel::Warning,
             format!(
-                "Leader '{label}': agent reported {what}; waiting for repair or a control-board action (Ctrl-W)"
+                "Leader '{label}': agent reported {what}; waiting for repair or a control-board action"
             ),
         ),
         ReportedResponse::Resume

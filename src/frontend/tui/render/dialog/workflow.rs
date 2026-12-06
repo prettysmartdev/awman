@@ -7,11 +7,24 @@
 use super::super::*;
 use crate::frontend::tui::dialogs;
 
+/// Why Restart is unavailable, with the TUI's key for what to do about it:
+/// while peers of a parallel group still run, Ctrl-S switches the focused
+/// container that Restart would act on. The engine's reason names no key.
+fn restart_unavailable_reason(state: &dialogs::WorkflowControlBoardState) -> Option<String> {
+    let reason = state.restart_unavailable_reason.as_deref()?;
+    Some(if state.parallel_peers_running > 0 {
+        format!("{reason} Switch with Ctrl-S.")
+    } else {
+        reason.to_string()
+    })
+}
+
 pub(crate) fn render_control_board(
     state: &dialogs::WorkflowControlBoardState,
     area: Rect,
     frame: &mut Frame,
 ) {
+    let restart_reason = restart_unavailable_reason(state);
     let extra_reasons = [
         state.continue_unavailable_reason.is_some(),
         state.cancel_to_previous_unavailable_reason.is_some(),
@@ -53,7 +66,7 @@ pub(crate) fn render_control_board(
         state.continue_unavailable_reason.as_deref(),
         state.cancel_to_previous_unavailable_reason.as_deref(),
         state.finish_workflow_unavailable_reason.as_deref(),
-        state.restart_unavailable_reason.as_deref(),
+        restart_reason.as_deref(),
     ]
     .into_iter()
     .flatten()
@@ -156,7 +169,7 @@ pub(crate) fn render_control_board(
             up_label_style,
         ),
     ]));
-    if let Some(ref reason) = state.restart_unavailable_reason {
+    if let Some(reason) = &restart_reason {
         lines.push(Line::from(Span::styled(
             format!("           {reason}"),
             dimmed_style,
@@ -364,5 +377,31 @@ mod contracts {
                 .unwrap();
             assert_eq!(detail.fg, if running { Color::Yellow } else { Color::Red });
         }
+    }
+
+    #[test]
+    fn the_tui_adds_its_own_key_to_the_engines_restart_reason() {
+        let state = |peers: usize| -> dialogs::WorkflowControlBoardState {
+            serde_json::from_value(serde_json::json!({
+                "step_name": "a", "focused_step_name": "a",
+                "can_launch_next": false, "can_continue_current": false,
+                "can_restart": false, "can_go_back": false, "can_finish": false,
+                "continue_unavailable_reason": null, "cancel_to_previous_unavailable_reason": null,
+                "finish_workflow_unavailable_reason": null,
+                "restart_unavailable_reason": "Restart applies only to the focused container.",
+                "can_dismiss": true, "launch_next_label": null,
+                "parallel_peer_count": peers + 1, "parallel_peers_running": peers,
+                "failure_lines": [], "retry_failed_step": null, "in_parallel_group": peers > 0
+            }))
+            .unwrap()
+        };
+        assert_eq!(
+            restart_unavailable_reason(&state(1)).as_deref(),
+            Some("Restart applies only to the focused container. Switch with Ctrl-S.")
+        );
+        assert_eq!(
+            restart_unavailable_reason(&state(0)).as_deref(),
+            Some("Restart applies only to the focused container.")
+        );
     }
 }

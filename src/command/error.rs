@@ -61,6 +61,11 @@ pub enum CommandError {
     /// workflow agent that has no ACP.
     #[error("{label}: agent '{agent}' does not support ACP; run workflows over stdio with `awman config set agents.launchMode stdio`, or let agents without ACP fall back to stdio with `awman config set agents.acpFallback stdio`")]
     WorkflowAcpFallbackRefused { label: String, agent: String },
+    /// `agents.launchMode: acp` for a workflow agent that supports ACP:
+    /// workflow steps run over stdio, because the workflow engine owns each
+    /// step's execution, which ACP's driver would need to own.
+    #[error("{label}: agent '{agent}' supports ACP, but ACP launch mode is not yet supported for workflow steps; run the agent over ACP with `awman chat` or `awman exec prompt`, or run workflows over stdio with `awman config set agents.launchMode stdio`")]
+    WorkflowAcpUnsupported { label: String, agent: String },
     /// Agents a workflow launches that have no project Dockerfile.
     #[error("{context} references agents with no Dockerfile in the project:\n{}Run init for each missing agent before retrying:\n{}", agents.iter().map(|a| format!("  - \"{a}\" (expected .awman/Dockerfile.{a})\n")).collect::<String>(), agents.iter().map(|a| format!("  awman init --agent {a}")).collect::<Vec<_>>().join("\n"))]
     AgentDockerfilesMissing {
@@ -73,6 +78,14 @@ pub enum CommandError {
     WorkflowRepairExhausted {
         attempts: usize,
         path: PathBuf,
+        error: Box<CommandError>,
+    },
+    /// The configured `workflows.dynamic.defaultLeader` (named by `origin`)
+    /// is unavailable; `error` is the refusal, whose class and code this
+    /// error reports.
+    #[error("{error}\nThe leader is set by {origin}; choose another for this run with `awman exec workflow --dynamic --leader <agent::model>`.")]
+    LeaderConfigured {
+        origin: String,
         error: Box<CommandError>,
     },
     /// A squad task in a named project cannot run its generated workflow.
@@ -795,9 +808,11 @@ impl CommandError {
         CommandError::WorkflowRepoScope { .. } => 2,
         CommandError::LeaseWorkflowRefused { .. }
         | CommandError::WorkflowAcpFallbackRefused { .. }
+        | CommandError::WorkflowAcpUnsupported { .. }
         | CommandError::AgentDockerfilesMissing { .. }
         | CommandError::SquadProjectWorkflowUnsupported { .. } => 1,
-        CommandError::WorkflowRepairExhausted { error, .. } => error.exit_code(),
+        CommandError::WorkflowRepairExhausted { error, .. }
+        | CommandError::LeaderConfigured { error, .. } => error.exit_code(),
         CommandError::ProjectAgentImageUnavailable { .. } => 1,
         CommandError::AgentDefinitionDeclined { .. } => 1,
         CommandError::AuthoringWorkspaceReadOnly { .. } | CommandError::SeedExists { .. } => 2,
@@ -816,7 +831,12 @@ impl CommandError {
     /// resource 404, anything else 500.
     pub fn http_status(&self) -> u16 {
         match self {
-            Self::WorkflowRepairExhausted { error, .. } => error.http_status(),
+            Self::WorkflowRepairExhausted { error, .. } | Self::LeaderConfigured { error, .. } => {
+                error.http_status()
+            }
+            // The agent supports ACP, which workflow steps cannot use: a
+            // conflict with the configured launch mode.
+            Self::WorkflowAcpUnsupported { .. } => 409,
             Self::Project(e) => crate::command::project::ops::project_status(e.code),
             Self::ProjectNotFound { .. } => 404,
             Self::ProjectBindingUnauthorized { .. } | Self::ProjectObserverForbidden => 403,
@@ -933,9 +953,11 @@ impl CommandError {
             | CommandError::WorkflowRepoScope { .. }
             | CommandError::LeaseWorkflowRefused { .. }
             | CommandError::WorkflowAcpFallbackRefused { .. }
+            | CommandError::WorkflowAcpUnsupported { .. }
             | CommandError::AgentDockerfilesMissing { .. }
             | CommandError::SquadProjectWorkflowUnsupported { .. } => PREFLIGHT,
-            CommandError::WorkflowRepairExhausted { error, .. } => error.stage(),
+            CommandError::WorkflowRepairExhausted { error, .. }
+            | CommandError::LeaderConfigured { error, .. } => error.stage(),
             CommandError::AgentDefinitionDeclined { .. }
             | CommandError::AuthoringWorkspaceReadOnly { .. }
             | CommandError::SeedExists { .. } => PREFLIGHT,
@@ -1080,11 +1102,13 @@ impl CommandError {
             CommandError::WorkflowRepoScope { .. } => "workflow_repo_scope",
             CommandError::LeaseWorkflowRefused { .. } => "lease_workflow_refused",
             CommandError::WorkflowAcpFallbackRefused { .. } => "workflow_acp_fallback_refused",
+            CommandError::WorkflowAcpUnsupported { .. } => "workflow_acp_unsupported",
             CommandError::AgentDockerfilesMissing { .. } => "agent_dockerfiles_missing",
             CommandError::SquadProjectWorkflowUnsupported { .. } => {
                 "squad_project_workflow_unsupported"
             }
-            CommandError::WorkflowRepairExhausted { error, .. } => error.code(),
+            CommandError::WorkflowRepairExhausted { error, .. }
+            | CommandError::LeaderConfigured { error, .. } => error.code(),
             CommandError::ProjectAgentImageUnavailable { .. } => "project_agent_image_unavailable",
             CommandError::AgentDefinitionDeclined { .. } => "agent_definition_declined",
             CommandError::AuthoringWorkspaceReadOnly { .. } => "authoring_workspace_read_only",

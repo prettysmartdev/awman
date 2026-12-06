@@ -19,10 +19,10 @@ use crate::command::commands::launch_policy::{
     settings_profile, AgentPolicyOutcome, AgentPolicyRequest, LaunchModeDecision, LaunchPolicy,
     ModeRequest,
 };
+use crate::command::commands::workspace_access::admit_workspace_access;
 use crate::command::dispatch::Engines;
 use crate::command::error::CommandError;
-use crate::data::config::agents::{AcpFallback, LaunchMode};
-use crate::data::config::overlays::TypedOverlay;
+use crate::data::config::overlays::{CollectedOverlays, TypedOverlay};
 use crate::data::config::EffectiveConfig;
 use crate::data::message::{MessageLevel, UserMessage, UserMessageSink};
 use crate::data::session::{AgentName, Session};
@@ -30,11 +30,8 @@ use crate::data::settings_profile::SettingsProfileName;
 use crate::data::workflow_definition::{AgentSource, LaunchedAgent, Workflow, WorkflowStep};
 use crate::data::workspace::WorkspaceAccess;
 use crate::engine::error::EngineError;
-
-const WORKFLOW_ACP_UNSUPPORTED: &str =
-    "ACP launch mode is not yet supported for workflow steps; run the agent over ACP \
-     with `awman chat` or `awman exec prompt`, or run workflows over stdio with \
-     `awman config set agents.launchMode stdio`";
+use std::collections::HashSet;
+use std::sync::{Mutex, OnceLock};
 
 /// Whether the caller may use owner-local settings profiles, and the
 /// command's own profile when it may.
@@ -130,6 +127,7 @@ impl WorkflowAccess {
 }
 
 /// One agent a workflow may launch.
+#[derive(Debug, Clone)]
 pub(crate) struct WorkflowAgent {
     /// What names it in a refusal (`workflow step 'x'`, `leader`).
     pub label: String,
@@ -172,6 +170,15 @@ pub(crate) struct WorkflowAdmission<'a> {
     default_agent: Option<String>,
     /// The command's `--overlay`s, parsed once for admission and the run.
     overlays: Vec<TypedOverlay>,
+    /// The command's overlays combined with every standing source, collected
+    /// once on first use ([`collected_overlays`]).
+    ///
+    /// [`collected_overlays`]: Self::collected_overlays
+    collected: OnceLock<CollectedOverlays>,
+    /// The agents already warned that they fall back from ACP to stdio: the
+    /// warning is shown once per agent per invocation, however many steps,
+    /// offers or repair attempts admit it.
+    acp_fallback_warned: Mutex<HashSet<AgentName>>,
 }
 
 impl<'a> WorkflowAdmission<'a> {
@@ -194,6 +201,8 @@ impl<'a> WorkflowAdmission<'a> {
             default_agent: config.agent(),
             overlays: parse_cli_overlays(session, &flags.overlay)?,
             config,
+            collected: OnceLock::new(),
+            acp_fallback_warned: Mutex::new(HashSet::new()),
         })
     }
 
@@ -210,6 +219,22 @@ impl<'a> WorkflowAdmission<'a> {
     /// The command's `--overlay`s, parsed.
     pub(crate) fn overlays(&self) -> &[TypedOverlay] {
         &self.overlays
+    }
+
+    /// The command's overlays combined with the standing global, repo and
+    /// environment sources, collected once: what a dynamic or squad run's
+    /// context scopes are admitted against, and the very set its leader is
+    /// shown (the prompt's inventory) and launched with (WI 0117).
+    pub(crate) fn collected_overlays(&self) -> Result<&CollectedOverlays, CommandError> {
+        if let Some(collected) = self.collected.get() {
+            return Ok(collected);
+        }
+        let collected = self.session.effective_config().collected_overlays(
+            self.overlays.clone(),
+            None,
+            None,
+        )?;
+        Ok(self.collected.get_or_init(|| collected))
     }
 
     /// How many steps may run at once.
@@ -271,10 +296,13 @@ impl<'a> WorkflowAdmission<'a> {
     /// Admit a workflow file: runtime (phases and a lease's workflow policy
     /// included), settings profiles, a named project's selectors, scopes and
     /// plan, and every agent it launches (transport, modes, access, profile).
-    /// Returns the admitted agents.
+    /// `launched` is the workflow's [`launched`](Self::launched) list, which
+    /// the caller has already built for its other checks. Returns the
+    /// admitted agents.
     pub(crate) fn check(
         &self,
         workflow: &Workflow,
+        launched: &[LaunchedAgent<'_>],
         sink: &mut dyn UserMessageSink,
     ) -> Result<Vec<WorkflowAgent>, CommandError> {
         self.check_runtime(Some(workflow))?;
@@ -287,7 +315,7 @@ impl<'a> WorkflowAdmission<'a> {
         // of every overlay list, with the command's `--overlay`s, so none can
         // reach a repository an entry omits.
         preflight_project_workflow(workflow, self.session, &self.overlays)?;
-        let agents = self.agents_of(workflow, &self.launched(workflow)?)?;
+        let agents = self.agents_of(workflow, launched)?;
         workflow.validate_concurrent_profiles(
             self.default_agent(),
             self.profiles.command_profile(),
@@ -309,13 +337,8 @@ impl<'a> WorkflowAdmission<'a> {
         sink: &mut dyn UserMessageSink,
     ) -> Result<(), CommandError> {
         self.check_runtime(None)?;
-        let collected = self.session.effective_config().collected_overlays(
-            self.overlays.clone(),
-            None,
-            None,
-        )?;
         LaunchPolicy::for_session(self.session)
-            .require_context_scopes(&collected.context_overlays)?;
+            .require_context_scopes(&self.collected_overlays()?.context_overlays)?;
         self.check_agents(agents, sink)?;
         self.check_project(agents)
     }
@@ -405,28 +428,40 @@ impl<'a> WorkflowAdmission<'a> {
     /// transport, the native plan route, strict modes, modes it cannot
     /// deliver, mount access and the settings profile's side-effect-free
     /// refusals. Workflow agents run over stdio: the workflow engine owns
-    /// each step's execution, which ACP's driver would need to own. With
-    /// `agents.launchMode: acp`, an agent that supports ACP refuses the run;
-    /// one that does not follows `agents.acpFallback` as `chat` does.
+    /// each step's execution, which ACP's driver would need to own. The
+    /// transport comes from the one launch-mode resolver `chat` uses, with
+    /// `agents.launchMode: acp`: an agent that supports ACP refuses the run;
+    /// one that does not follows `agents.acpFallback`, warned once per agent.
     fn check_agents(
         &self,
         agents: &[WorkflowAgent],
         sink: &mut dyn UserMessageSink,
     ) -> Result<(), CommandError> {
         let engine = &self.engines.agent_engine;
-        let acp = self.config.launch_mode() == LaunchMode::Acp;
         for a in agents {
-            let admit = || -> Result<(), CommandError> {
+            let admit = || -> Result<LaunchModeDecision, CommandError> {
                 let resolved = engine.resolve_definition(self.session, &a.agent)?;
-                if acp && resolved.supports_acp {
-                    return Err(EngineError::NotImplemented(WORKFLOW_ACP_UNSUPPORTED).into());
-                }
-                if acp && self.config.acp_fallback() == AcpFallback::Error {
-                    return Err(CommandError::WorkflowAcpFallbackRefused {
-                        label: a.label.clone(),
-                        agent: a.agent.as_str().into(),
-                    });
-                }
+                let launch = match LaunchPolicy::resolve_launch_mode(
+                    &self.config,
+                    &a.agent,
+                    resolved.supports_acp,
+                    false,
+                ) {
+                    Ok(LaunchModeDecision::Acp) => {
+                        return Err(CommandError::WorkflowAcpUnsupported {
+                            label: a.label.clone(),
+                            agent: a.agent.as_str().into(),
+                        })
+                    }
+                    Ok(launch) => launch,
+                    Err(EngineError::AcpUnsupported { .. }) => {
+                        return Err(CommandError::WorkflowAcpFallbackRefused {
+                            label: a.label.clone(),
+                            agent: a.agent.as_str().into(),
+                        })
+                    }
+                    Err(e) => return Err(e.into()),
+                };
                 LaunchPolicy::resolve_agent_policy_for(
                     policy_request(
                         self.flags,
@@ -437,31 +472,32 @@ impl<'a> WorkflowAdmission<'a> {
                     &resolved,
                     engine,
                 )?;
-                let Some(name) = &a.settings_profile else {
-                    return Ok(());
-                };
-                settings_profile::admit(
-                    self.session,
-                    &a.agent,
-                    &settings_profile::ProfileRequest {
-                        name: Some(name.clone()),
-                        agent_session: None,
-                    },
-                    &Default::default(),
-                    &resolved,
-                    self.engines.runtime.as_ref(),
-                )
+                if let Some(name) = &a.settings_profile {
+                    settings_profile::admit(
+                        self.session,
+                        &a.agent,
+                        &settings_profile::ProfileRequest {
+                            name: Some(name.clone()),
+                            agent_session: None,
+                        },
+                        &Default::default(),
+                        &resolved,
+                        self.engines.runtime.as_ref(),
+                    )?;
+                }
+                Ok(launch)
             };
-            admit().map_err(|e| name_refusal(e, &a.label))?;
-            if acp {
+            let launch = admit().map_err(|e| name_refusal(e, &a.label))?;
+            if launch == LaunchModeDecision::StdioWithFallbackWarning
+                && self
+                    .acp_fallback_warned
+                    .lock()
+                    .expect("ACP fallback warnings lock")
+                    .insert(a.agent.clone())
+            {
                 sink.write_message(UserMessage {
                     level: MessageLevel::Warning,
-                    text: format!(
-                        "{}: agent '{}' does not support ACP; falling back to stdio — see \
-                         agents.acpFallback",
-                        a.label,
-                        a.agent.as_str()
-                    ),
+                    text: format!("workflow: {}", LaunchPolicy::acp_fallback_warning(&a.agent)),
                 });
             }
         }
@@ -470,8 +506,6 @@ impl<'a> WorkflowAdmission<'a> {
 }
 
 /// The policy request of one workflow agent, fed the command's flags.
-use crate::command::commands::workspace_access::admit_workspace_access;
-
 fn policy_request<'r>(
     flags: &ExecWorkflowCommandFlags,
     agent: &'r AgentName,

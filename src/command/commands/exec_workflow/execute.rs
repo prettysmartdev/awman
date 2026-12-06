@@ -31,21 +31,22 @@ impl Command for ExecWorkflowCommand {
         // Read-only workspace (WI 0152), command level: refused with
         // --dynamic or on a runtime that cannot enforce it, before any IO.
         // The per-step field is checked once the workflow file is loaded.
-        let command_access = self.access();
-        crate::command::commands::workspace_access::check_workflow_flags(
+        // The access reported is the one the run gets (a read-only lease
+        // engine narrows it), from the one mount-access step.
+        let command_access = crate::command::commands::workspace_access::check_workflow_flags(
             self.workspace_access,
             self.flags.dynamic,
         )
         .and_then(|()| {
-            crate::command::commands::workspace_access::preflight_workspace_access(
-                command_access,
+            crate::command::commands::workspace_access::admit_workspace_access(
+                self.workspace_access,
                 self.flags.allow_docker,
-                self.engines.runtime.as_ref(),
+                &self.engines.agent_engine,
             )
         })
         .or_report(&mut *frontend, "")?;
-        if self.workspace_access.is_read_only() {
-            frontend.report_workspace_access(self.workspace_access, None);
+        if command_access.is_read_only() {
+            frontend.report_workspace_access(command_access, None);
         }
 
         let resolver = crate::command::work_item::WorkItemResolver::new(
@@ -102,8 +103,8 @@ impl Command for ExecWorkflowCommand {
             )
         })?;
         let workflow = Workflow::load(&workflow_path)
-            .map_err(|e| CommandError::Other(format!("loading workflow: {e}")))
-            .or_report(&mut frontend, "")?;
+            .map_err(CommandError::from)
+            .or_report(&mut frontend, "loading workflow: ")?;
 
         // What this invocation admits every agent against (its flags,
         // `--overlay`s, settings profile and access).
@@ -141,7 +142,7 @@ impl Command for ExecWorkflowCommand {
         // follows, prerequisites, worktrees, images or any step.
         let launch_agents = workflow_launch_agents(
             &frontend
-                .with(|frontend| admission.check(&workflow, frontend))
+                .with(|frontend| admission.check(&workflow, &launched, frontend))
                 .or_report(&mut frontend, "")?,
         );
 

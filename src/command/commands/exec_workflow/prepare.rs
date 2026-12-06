@@ -601,12 +601,11 @@ impl ExecWorkflowCommand {
             match Session::open_worktree_for(wt.clone(), git_root_for_session, &original_session) {
                 Ok(s) => s,
                 Err(e) => {
-                    let err = CommandError::Other(format!("opening worktree session: {e}"));
                     shared.lock().unwrap().write_message(UserMessage {
                         level: MessageLevel::Error,
                         text: format!("exec workflow: failed to open worktree session: {e}"),
                     });
-                    return Err(err);
+                    return Err(e.into());
                 }
             }
         } else {

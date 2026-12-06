@@ -324,12 +324,12 @@ impl WorkflowEngine {
         match response {
             ReportedResponse::Resume => {}
             ReportedResponse::AwaitRepair => self.msg_warning(format!(
-                "Step '{step_name}': agent reported {what}; waiting for repair or an explicit control-board action (Ctrl-W)"
+                "Step '{step_name}': agent reported {what}; waiting for repair or an explicit control-board action"
             )),
             ReportedResponse::NeedsYou => {
                 let mut text = format!(
                     "Step '{step_name}' needs you: agent reported {what}. The workflow is paused \
-                     until you answer in the container or use the control board (Ctrl-W)"
+                     until you answer in the container or use the workflow control board"
                 );
                 if status.kind == Some(crate::data::program_status::BlockedKind::Permission) {
                     text.push_str("; yolo should have skipped permission prompts");

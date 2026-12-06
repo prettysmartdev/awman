@@ -483,9 +483,10 @@ impl CommandLayerFactory {
             profile_state: None,
             automation_channel: None,
             command_secrets: self.engines.command_secrets(),
-            yolo: outcome.yolo.then_some(YoloMode::Enabled),
+            // Set from the policy outcome below.
+            yolo: None,
             yolo_authorized: self.flags.yolo_authorized,
-            auto: outcome.auto.then_some(AutoMode::Enabled),
+            auto: None,
             plan: self.flags.plan.then_some(PlanMode::Enabled),
             // Workflow agents run over stdio (workflow admission).
             launch_mode: crate::data::config::agents::LaunchMode::Stdio,
@@ -514,6 +515,7 @@ impl CommandLayerFactory {
             context_overlays,
             grant_env: self.grant_env.clone(),
         };
+        outcome.apply_modes(&mut run_opts);
         let policy = outcome.policy;
         let request = crate::command::commands::launch_policy::settings_profile::ProfileRequest {
             name: step

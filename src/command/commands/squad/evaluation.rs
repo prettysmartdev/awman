@@ -27,8 +27,7 @@ use crate::command::commands::mount_scope::MountScopeDecision;
 use crate::command::commands::squad::overlay_summary::overlay_inventory;
 use crate::command::commands::squad::runtime_guard::require_container_tier;
 use crate::command::commands::workflow_preflight::{
-    build_effective_agents_to_models, ensure_agent_image_with_build_output,
-    format_agents_with_models, format_available_agents, refresh_stale_workflow_images,
+    ensure_agent_image_with_build_output, offered_agents, refresh_stale_workflow_images,
     validate_generated_workflow, BuildOutputTarget, MissingDockerfilePolicy,
 };
 use crate::command::commands::workflow_prerequisites::TaskPrerequisitePlan;
@@ -567,32 +566,23 @@ impl LocalTaskEvaluator {
             });
         }
 
-        // The agent listing the leader sees: the configured pool where one is
-        // set (validated against the repo's Dockerfiles), else discovery.
-        let agents_section = match request
-            .agents_to_models
-            .as_ref()
-            .filter(|map| !map.is_empty())
-        {
-            Some(map) => {
-                let mut warnings = Vec::new();
-                let effective = build_effective_agents_to_models(
-                    map,
-                    &available_agents,
-                    MissingDockerfilePolicy::Fail,
-                    "squad.agentsToModels",
-                    &mut warnings,
-                )?;
-                for warning in warnings {
-                    sink.write_message(UserMessage {
-                        level: MessageLevel::Warning,
-                        text: warning,
-                    });
-                }
-                format_agents_with_models(&effective)
-            }
-            None => format_available_agents(&available_agents),
-        };
+        // The agents the leader is offered: the configured pool where one is
+        // set (validated against the repo's Dockerfiles, case-insensitively),
+        // else discovery. The listing it sees and the pool admitted and
+        // prepared below are the one list, as for a dynamic leader.
+        let offered = offered_agents(
+            request.agents_to_models.as_ref(),
+            "squad.agentsToModels",
+            MissingDockerfilePolicy::Fail,
+            &available_agents,
+        )?;
+        for warning in offered.warnings {
+            sink.write_message(UserMessage {
+                level: MessageLevel::Warning,
+                text: warning,
+            });
+        }
+        let agents_section = offered.section;
 
         let leader = resolve_leader(
             task,
@@ -606,26 +596,17 @@ impl LocalTaskEvaluator {
         // which never authorizes a strict-mode agent and is not in effect for
         // an agent with no yolo flags.
         let run_flags = squad_workflow_flags(&generated_path, task, interaction);
-        // WI 0110: every agent in the task's effective pool, the leader's
-        // first. The leader picks its generated workflow's step agents from
-        // the listing it was shown, so each is admitted and has its image
-        // before the leader runs.
+        // WI 0110: every agent the leader is offered, the leader's first. The
+        // leader picks its generated workflow's step agents from the listing
+        // it was shown, so each is admitted and has its image before the
+        // leader runs.
         let mut pool_agents = vec![agent.as_str().to_string()];
-        if let Some(map) = request.agents_to_models.as_ref() {
-            let mut names: Vec<&String> = map.keys().collect();
-            names.sort();
-            for name in names {
-                if !pool_agents.contains(name) && available_agents.iter().any(|(a, _)| a == name) {
-                    pool_agents.push(name.clone());
-                }
+        for name in offered.agents {
+            if !pool_agents.contains(&name) {
+                pool_agents.push(name);
             }
         }
 
-        // The overlay set is collected once, here, and reused for the prompt
-        // and for every launch below — so the inventory the leader is shown is
-        // literally the set its container is started with, not a second
-        // resolution that could drift from it (WI 0117).
-        let collected = collect_task_overlays(&session, task)?;
         // Lease images, set on the session by image preparation below,
         // change nothing admission or context resolution reads, so both use
         // a copy taken now.
@@ -633,7 +614,6 @@ impl LocalTaskEvaluator {
         let policy = crate::command::commands::LaunchPolicy::for_session(&admission_session)
             .with_git(&self.engines.git_engine)
             .with_workspace_access(workspace_access);
-        policy.require_context_scopes(&collected.context_overlays)?;
 
         // Admission, before any lease, image, credential or container: the
         // leader and every pool agent, by the same policy step as every
@@ -666,7 +646,13 @@ impl LocalTaskEvaluator {
                 ),
             );
         }
+        // Admission also checks the context scopes of the task's overlays,
+        // collected once there and reused for the prompt and for every launch
+        // below, so the inventory the leader is shown is literally the set
+        // its container is started with, not a second resolution that could
+        // drift from it (WI 0117).
         admission.check_dynamic(&admit, &mut sink)?;
+        let collected = admission.collected_overlays()?;
         let leader_policy = admission.policy(&session, &admit[0])?;
         for notice in &leader_policy.notices {
             sink.write_message(notice.clone());
@@ -799,7 +785,7 @@ impl LocalTaskEvaluator {
                 .map(|p| p.primary_cwd().to_str().expect("validated guest path"))
                 .unwrap_or(crate::data::workspace::WORKSPACE_GUEST_PATH),
             &agents_section,
-            &overlay_inventory(&collected),
+            &overlay_inventory(collected),
             &format!("{RUN_DIR_CONTAINER_PATH}/{VERDICT_FILE_NAME}"),
             request.guidance.as_deref(),
             image_recipes.as_ref(),
@@ -865,7 +851,7 @@ impl LocalTaskEvaluator {
                 agent.as_str(),
                 &request.task_dir,
                 &request.run_log_dir,
-                &collected,
+                collected,
             );
             // Headless squad runs (WI 0141) launch the leader in print mode,
             // piped, like a pushed headless command.
@@ -1381,26 +1367,6 @@ impl TaskEvaluator for LocalTaskEvaluator {
 /// the leader or its workflow wrote.
 fn directory_workspace_state_path(run_log_dir: &Path, workflow_name: &str) -> PathBuf {
     WorkflowStateStore::at_git_root(run_log_dir.to_path_buf()).state_path(None, workflow_name)
-}
-
-/// The task's fully-merged overlay set: its own `overlays` on top of the
-/// standing global-config, repo-config and `AWMAN_OVERLAYS` sources.
-///
-/// Task overlays enter through the same slot `--overlay` uses, so they combine
-/// under the existing precedence and collision rules rather than a second set
-/// invented for squad. The result is used twice — to launch the leader, and to
-/// tell the leader in its prompt what it actually has — and both must come from
-/// this one resolution so they cannot disagree (WI 0117).
-fn collect_task_overlays(
-    session: &Session,
-    task: &Task,
-) -> Result<CollectedOverlays, CommandError> {
-    let cli_typed =
-        crate::command::commands::exec_workflow::parse_cli_overlays(session, &task.overlays)?;
-    session
-        .effective_config()
-        .collected_overlays(cli_typed, None, None)
-        .map_err(CommandError::from)
 }
 
 /// The flags a squad-generated workflow always run with: interactive PTY mode

@@ -141,17 +141,18 @@ pub(crate) fn resolve_leader_model(
 /// Name the configured leader's key and file on a leader-availability error
 /// (an unknown agent, a missing Dockerfile, a failed image build), so a user
 /// whose global `defaultLeader` names an agent this repo lacks sees where it
-/// came from. A `--leader` (or no configured leader) leaves the error as is.
+/// came from. The error keeps its class, stage and code. A `--leader` (or
+/// no configured leader) leaves the error as is.
 pub(crate) fn attribute_leader_error(
     resolved: &ResolvedDynamicWorkflows,
     error: CommandError,
 ) -> CommandError {
     match &resolved.default_leader {
         Some(leader) if leader.source != DynamicWorkflowsSource::Flag && error.exit_code() == 1 => {
-            CommandError::Other(format!(
-                "{error}\nThe leader is set by {}; pass --leader agent::model to override it.",
-                leader.source.describe("defaultLeader")
-            ))
+            CommandError::LeaderConfigured {
+                origin: leader.source.describe("defaultLeader"),
+                error: Box::new(error),
+            }
         }
         _ => error,
     }
@@ -188,7 +189,7 @@ pub(crate) fn validate_generated_workflow(
         });
     }
     let workflow = Workflow::load(generated_path)?;
-    admission.check(&workflow, sink)?;
+    admission.check(&workflow, &admission.launched(&workflow)?, sink)?;
     Ok(workflow)
 }
 
@@ -328,56 +329,79 @@ pub(crate) fn build_effective_agents_to_models(
     }
 }
 
-/// The `{{available_agents}}` section of the dynamic leader prompt, from the
-/// resolved `agentsToModels` (WI 0150 §2): a repo map (either key) keeps the
-/// hard missing-Dockerfile error; a global map skips agents this repo has no
-/// Dockerfile for, and falls back to Dockerfile discovery when it skips them
-/// all. With no map at all, discovery as before. Returns the section and the
-/// warnings to emit.
-pub(crate) fn agents_section_for_leader(
-    resolved: &ResolvedDynamicWorkflows,
+/// The agents a leader (dynamic or squad) is offered: the
+/// `{{available_agents}}` section its prompt shows, the same agents as a
+/// list (sorted, lowercase as discovered) that are admitted and prepared
+/// before it runs, and the warnings to emit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct OfferedAgents {
+    pub section: String,
+    pub agents: Vec<String>,
+    pub warnings: Vec<String>,
+}
+
+/// The agents offered to a leader, from a configured agent→models map
+/// (`key_label` names it in messages) validated against the discovered
+/// Dockerfile agents by `policy`, matched case-insensitively. With no map
+/// (or an empty one), every discovered agent. A map whose every entry was
+/// skipped falls back to discovery with a warning. What the leader is shown
+/// and what is admitted and prepared for it are the one list.
+pub(crate) fn offered_agents(
+    configured: Option<&std::collections::HashMap<String, Vec<String>>>,
+    key_label: &str,
+    policy: MissingDockerfilePolicy,
     available_agents: &[(String, std::path::PathBuf)],
-) -> Result<(String, Vec<String>, Vec<String>), CommandError> {
+) -> Result<OfferedAgents, CommandError> {
     let mut warnings = Vec::new();
-    let Some(map) = &resolved.agents_to_models else {
-        return Ok((
-            format_available_agents(available_agents),
-            available_agents
-                .iter()
-                .map(|(name, _)| name.clone())
-                .collect(),
-            warnings,
-        ));
+    let discovery = |warnings| OfferedAgents {
+        section: format_available_agents(available_agents),
+        agents: available_agents
+            .iter()
+            .map(|(name, _)| name.clone())
+            .collect(),
+        warnings,
     };
-    let key_label = "workflows.dynamic.agentsToModels".to_string();
-    let policy = match map.source {
-        DynamicWorkflowsSource::Global => MissingDockerfilePolicy::SkipWithWarning,
-        _ => MissingDockerfilePolicy::Fail,
+    let Some(map) = configured.filter(|map| !map.is_empty()) else {
+        return Ok(discovery(warnings));
     };
-    let effective = build_effective_agents_to_models(
-        &map.value,
-        available_agents,
-        policy,
-        &key_label,
-        &mut warnings,
-    )?;
+    let effective =
+        build_effective_agents_to_models(map, available_agents, policy, key_label, &mut warnings)?;
     if effective.is_empty() {
         warnings.push(format!(
             "global {key_label}: no listed agent has a Dockerfile in this repo; falling back to \
              Dockerfile discovery"
         ));
-        return Ok((
-            format_available_agents(available_agents),
-            available_agents
-                .iter()
-                .map(|(name, _)| name.clone())
-                .collect(),
-            warnings,
-        ));
+        return Ok(discovery(warnings));
     }
     let mut agents: Vec<_> = effective.keys().cloned().collect();
     agents.sort();
-    Ok((format_agents_with_models(&effective), agents, warnings))
+    Ok(OfferedAgents {
+        section: format_agents_with_models(&effective),
+        agents,
+        warnings,
+    })
+}
+
+/// The agents offered to the dynamic leader, from the resolved
+/// `agentsToModels` (WI 0150 §2): a repo map (either key) keeps the hard
+/// missing-Dockerfile error; a global map skips agents this repo has no
+/// Dockerfile for, and falls back to Dockerfile discovery when it skips them
+/// all. With no map at all, discovery as before.
+pub(crate) fn agents_section_for_leader(
+    resolved: &ResolvedDynamicWorkflows,
+    available_agents: &[(String, std::path::PathBuf)],
+) -> Result<OfferedAgents, CommandError> {
+    let map = resolved.agents_to_models.as_ref();
+    let policy = match map.map(|map| map.source) {
+        Some(DynamicWorkflowsSource::Global) => MissingDockerfilePolicy::SkipWithWarning,
+        _ => MissingDockerfilePolicy::Fail,
+    };
+    offered_agents(
+        map.map(|map| &map.value),
+        "workflows.dynamic.agentsToModels",
+        policy,
+        available_agents,
+    )
 }
 
 /// Every agent a workflow launches (its [`Workflow::launched_agents`] list)

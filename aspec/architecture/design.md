@@ -525,7 +525,12 @@ mount genuinely differs:
   prerequisite plan and the Dockerfile check all read; an `on_failure` agent
   is admitted with the access the step factory launches it with. A dynamic
   run admits its leader and every agent offered to it (`check_dynamic`)
-  before the leader runs, then admits the generated workflow with the same
+  before the leader runs (a dynamic and a squad leader are offered the one
+  list `workflow_preflight::offered_agents` builds from the configured
+  agent-to-models map, matched case-insensitively, or from discovery: the
+  listing the leader is shown is the list admitted and prepared; the
+  command's overlays are collected once, `WorkflowAdmission::
+  collected_overlays`, and that set is both checked and launched with), then admits the generated workflow with the same
   `check` inside the leader's repair loop, so the leader gets every refusal
   back to correct, typed (`WorkflowRepairLoop::record` takes the
   `CommandError` and renders it only for the repair prompt; an exhausted
@@ -624,11 +629,19 @@ not in effect: no flag is passed, ACP permissions are not auto-approved, and
 the user is warned.
 
 Workflow steps cannot run over ACP: the workflow engine owns each step's
-execution, which ACP's driver would need to own. When `agents.launchMode` is
-`acp`, workflow admission refuses a workflow with an agent that supports ACP
-before any container starts; an agent that lacks ACP follows
-`agents.acpFallback`. `--automation` with an ACP launch is refused at
+execution, which ACP's driver would need to own. Workflow admission decides
+each agent's transport with the resolver `chat` uses
+(`LaunchPolicy::resolve_launch_mode`). When `agents.launchMode` is `acp`, it
+refuses a workflow with an agent that supports ACP before any container
+starts (`WorkflowAcpUnsupported`); an agent that lacks ACP follows
+`agents.acpFallback` (refused as `WorkflowAcpFallbackRefused`, or warned once
+per agent per invocation). `--automation` with an ACP launch is refused at
 admission.
+
+A dynamic run whose leader comes from `workflows.dynamic.defaultLeader`
+reports a leader that is unavailable as `LeaderConfigured`, naming the key
+and file and the `--leader` override; it keeps the refusal's class, stage and
+code.
 
 A Default worktree run mounts the repository's common Git directory into
 every step (restricted by the step's access) and read-only into the dynamic

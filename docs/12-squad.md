@@ -280,8 +280,11 @@ Keys the task file omits are inherited from the repo and global files, so a task
 narrow its agent pool while keeping the standing `guidance` every task gets; see
 [Configuration: Per-task squad settings](07-configuration.md#per-task-squad-settings).
 
-Every agent in the task's effective pool is prepared before the leader launches,
-so it can choose one for a workflow step without pausing later for image setup.
+The leader is offered exactly the agents in the task's effective pool (pool
+names match the agents' Dockerfiles regardless of case), or, when there is no
+pool, every agent with a Dockerfile in the task's repository. Every offered
+agent is prepared before the leader launches, so it can choose one for a
+workflow step without pausing later for image setup.
 On Docker and Apple Containers, fresh images are reused; stale or unlabelled
 images are rebuilt, and missing images are built. If a refresh of an existing
 image fails, the run keeps that image and records a stale-image warning. The
