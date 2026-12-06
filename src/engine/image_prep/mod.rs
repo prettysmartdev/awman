@@ -29,10 +29,7 @@ mod readiness;
 pub(crate) use readiness::project_inputs_from_disk;
 pub(crate) use readiness::workflow_image_preparation;
 pub(crate) mod freshness;
-pub use freshness::{
-    repo_key, setup_repo_key, ImageBuildOutcome, ImageBuildSpec, ImageFreshness,
-    PreparedSourceImage,
-};
+pub use freshness::{repo_key, setup_repo_key, ImageBuildOutcome, ImageBuildSpec, ImageFreshness};
 pub mod builder;
 #[cfg(test)]
 pub(crate) mod contracts;

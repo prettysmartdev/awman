@@ -125,7 +125,7 @@ pub(crate) fn image_error(session: &Session, error: EngineError) -> CommandError
         .project()
         .is_some_and(|pin| pin.setup_source == SetupSource::Project);
     match session.project() {
-        Some(pin) if owned && is_image_failure(&error) => {
+        Some(pin) if owned && error.is_image_failure() => {
             CommandError::ProjectAgentImageUnavailable {
                 name: pin.name.to_string(),
                 source: Box::new(error),
@@ -133,41 +133,4 @@ pub(crate) fn image_error(session: &Session, error: EngineError) -> CommandError
         }
         _ => error.into(),
     }
-}
-
-/// Whether `error` is a failure to provide an agent image (as opposed to a
-/// cancellation, a definition or trust refusal, or a runtime outage).
-fn is_image_failure(error: &EngineError) -> bool {
-    matches!(
-        error,
-        EngineError::AgentRequiresProjectImage { .. }
-            | EngineError::ContainerImageNotFound { .. }
-            | EngineError::ImageSourceFailure { .. }
-            | EngineError::AgentDockerfileDownloadFailed { .. }
-            | EngineError::AgentImageBuildFailed { .. }
-            | EngineError::ImageBuildExitNonzero { .. }
-            | EngineError::CustomAgentImageFailed { .. }
-            | EngineError::BaseImageBuildFailed { .. }
-            | EngineError::ImageBuildFailed { .. }
-            | EngineError::ImageUnverifiable { .. }
-            | EngineError::ImageStageFailed { .. }
-            | EngineError::ImageSourceMissing { .. }
-            | EngineError::ProjectDockerfileMissing { .. }
-            | EngineError::AgentDockerfileMissing { .. }
-            | EngineError::UnsupportedImageSource { .. }
-            | EngineError::ImageSourceBlocked { .. }
-            | EngineError::ImageSourceUnconfigured { .. }
-            | EngineError::ImageDigestMismatch { .. }
-            | EngineError::ImagePlatformMismatch { .. }
-            | EngineError::ImageArchiveRejected { .. }
-            | EngineError::BuiltinImageNotImported { .. }
-            | EngineError::BuiltinImageNeedsPreparation { .. }
-            | EngineError::ImageNotCached { .. }
-            | EngineError::SourceImageNotFound { .. }
-            | EngineError::AppleImageStoreFailed { .. }
-            | EngineError::AppleImageContentMissing { .. }
-            | EngineError::ImageBuildTimedOut
-            | EngineError::BuilderUnavailable { .. }
-            | EngineError::ImageBuilder(_)
-    )
 }

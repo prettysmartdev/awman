@@ -24,8 +24,6 @@ impl AgentImagePreparer {
         {
             policy = BuildPolicy::ImportOnly;
         }
-        let git_root_buf = self.context.git_root.clone();
-        let git_root = git_root_buf.as_path();
         let hint = self.context.hint(agent);
         let definition = self.definition(agent)?;
         // First-party downloads retain their existing on-demand behavior.
@@ -37,9 +35,7 @@ impl AgentImagePreparer {
             && !matches!(policy, BuildPolicy::CheckOnly | BuildPolicy::ImportOnly)
             && self.plan(&tag, agent).error.is_none()
         {
-            let sync = self
-                .provision_agent_dockerfile(frontend, git_root, agent)
-                .await?;
+            let sync = self.provision_agent_dockerfile(frontend, agent).await?;
             if sync == crate::engine::agent::DockerfileSync::Written
                 && matches!(policy, BuildPolicy::Ready { .. })
             {
@@ -157,8 +153,7 @@ impl AgentImagePreparer {
                 // The error carries the external build instruction; make
                 // sure the Dockerfile it names exists.
                 if policy.allows_build() {
-                    self.provision_agent_dockerfile(frontend, git_root, agent)
-                        .await?;
+                    self.provision_agent_dockerfile(frontend, agent).await?;
                 }
                 let text = e.to_string();
                 if policy.allows_build() && !matches!(policy, BuildPolicy::Ready { .. }) {
@@ -408,8 +403,7 @@ impl AgentImagePreparer {
                     // A missing source image is the common case; say how to
                     // produce it rather than only that it is missing.
                     if policy.allows_build() {
-                        self.provision_agent_dockerfile(frontend, git_root, agent)
-                            .await?;
+                        self.provision_agent_dockerfile(frontend, agent).await?;
                     }
                     frontend.write_message(UserMessage {
                         level: MessageLevel::Warning,

@@ -187,6 +187,14 @@ The following rules refine the project contract below:
   checkout recipes are read as agent-writable setup (`SessionImageInputs::confined`: bounded,
   regular files, never through a link) and staged with the recipe's own `.dockerignore`. A
   builder never labels a build by re-reading its recipe.
+  Every recipe host read (preview and provisioning of generated recipes, readiness hashes,
+  refreshes, staged builds) goes through one reader, `image_freshness::RecipeReader`. For
+  agent-writable setup it opens the recipe and its `.dockerignore` through
+  `DirBuildContext::open_file`: a held root, no-follow on every component (a link in a parent
+  component such as `runtime.dockerfile = "link/Dockerfile"` is refused, not just a linked final
+  file), reparse points refused on Windows, regular files only (a FIFO or device is never
+  opened), at most 1 MiB; a refusal is `ImageRecipeUnusable`. The lease path reads its agent
+  recipes through the same reader on the blocking pool.
   Guest links do not grant host access; host readers never follow a link out of the setup root.
 - Approval binds UUID, canonical folder identity, metadata digest and authorizing principal/scope.
   Every typed edit requires an approved base and reauthorizes the entire result; a rename cannot

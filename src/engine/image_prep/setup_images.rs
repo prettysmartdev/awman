@@ -19,7 +19,6 @@ use crate::data::ready_image::{ReadyBaseImageResult, ReadyImageResult};
 use crate::data::session::{AgentName, Session};
 use crate::data::setup_step::SetupStep;
 use crate::data::step_status::StepStatus;
-use crate::data::RepoDockerfilePaths;
 use crate::engine::agent::image_freshness::{
     announce_rebuild, inspect, installed_image, stale_warning, InstalledImage, SessionImageInputs,
     StagedBuild,
@@ -262,16 +261,17 @@ fn resolve(images: &SetupImages<'_>, agent: &str) -> Result<ResolvedAgent, Engin
     AgentRegistry::resolve_for_session(images.session, &AgentName::new(agent)?)
 }
 
-/// Synchronize `definition`'s generated Dockerfile in `paths`, showing its
+/// Synchronize `definition`'s generated Dockerfile in the root `recipes`
+/// reads (through that reader), showing its
 /// warnings.
 pub(crate) async fn sync_agent_dockerfile(
     definition: &ResolvedAgent,
-    paths: &RepoDockerfilePaths,
+    recipes: &crate::engine::agent::image_freshness::RecipeReader,
     base_tag: &str,
     frontend: &mut (impl UserMessageSink + ?Sized),
 ) -> Result<DockerfilePreview, EngineError> {
     let sync =
-        crate::engine::agent::provision_agent_dockerfile(definition, paths, base_tag).await?;
+        crate::engine::agent::provision_agent_dockerfile(definition, recipes, base_tag).await?;
     for warning in &sync.warnings {
         frontend.write_message(UserMessage {
             level: MessageLevel::Warning,
@@ -353,7 +353,6 @@ async fn build_setup_images(
     status.base = Ok(StepStatus::Done);
     let (agents, untrusted) = pass_agents(images, frontend);
     status.agents = untrusted;
-    let paths = images.setup.dockerfiles(None);
     for agent in agents {
         if preparer.cancel.check().is_err() {
             break;
@@ -364,7 +363,6 @@ async fn build_setup_images(
             images,
             &inputs,
             (&store, &repo),
-            &paths,
             &base_tag,
             &agent,
             &step,
@@ -485,7 +483,6 @@ async fn build_agent(
     images: &SetupImages<'_>,
     inputs: &SessionImageInputs,
     (store, repo): (&BuildStoreKey, &RepoKey),
-    paths: &RepoDockerfilePaths,
     base_tag: &str,
     agent: &str,
     step: &SetupStep,
@@ -493,7 +490,8 @@ async fn build_agent(
 ) -> Result<PassImage, Arc<EngineError>> {
     let definition = resolve(images, agent).map_err(Arc::new)?;
     let built = async {
-        let sync = sync_agent_dockerfile(&definition, paths, base_tag, frontend).await?;
+        let sync =
+            sync_agent_dockerfile(&definition, &inputs.recipes(), base_tag, frontend).await?;
         let forced = images.policy.forces_build()
             || definition.is_custom() && sync == DockerfileSync::Written;
         let tag = crate::data::image_tags::setup_agent_image_tag(images.setup, agent);

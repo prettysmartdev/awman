@@ -11,7 +11,6 @@ use std::{path::Path, sync::Arc};
 
 use crate::data::config::agents::LaunchMode;
 use crate::data::config::builtin_launch::BuiltinLaunchSettings;
-use crate::data::repo_dockerfile_paths::RepoDockerfilePaths;
 use crate::data::session::{AgentName, Session};
 use crate::data::setup_step::{AgentSetupStep, SetupStep};
 use crate::data::step_status::StepStatus;
@@ -62,6 +61,9 @@ pub struct DockerfilePreview {
     pub differs_from_render: bool,
     pub warnings: Vec<String>,
     rendered: Option<String>,
+    /// The recipe on disk when the preview was taken, read once through the
+    /// root's [`image_freshness::RecipeReader`].
+    existing: Option<Vec<u8>>,
 }
 
 impl PartialEq<DockerfileSync> for DockerfilePreview {
@@ -75,38 +77,47 @@ impl DockerfilePreview {
         self.action == DockerfileSync::Written && self.previous_hash.is_some()
     }
 
-    /// Bytes provisioning would leave on disk, without writing or downloading.
-    /// A missing download recipe remains unknown until preparation runs.
-    pub fn effective_bytes(&self, path: &Path) -> Result<Option<Vec<u8>>, EngineError> {
+    /// Bytes provisioning would leave on disk, without writing or
+    /// downloading: the render, or the recipe the preview read. A missing
+    /// download recipe remains unknown until preparation runs.
+    pub fn effective_bytes(&self) -> Option<Vec<u8>> {
         if self.action == DockerfileSync::Written {
-            return Ok(self.rendered.as_ref().map(|text| text.as_bytes().to_vec()));
+            return self.rendered.as_ref().map(|text| text.as_bytes().to_vec());
         }
-        match std::fs::read(path) {
-            Ok(bytes) => Ok(Some(bytes)),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(EngineError::io(path, e)),
-        }
+        self.existing.clone()
     }
 }
 
-/// Inspect without writing, so approval UIs can describe the Dockerfile actually used.
+/// Inspect without writing, so approval UIs can describe the Dockerfile
+/// actually used. The recipe is read through `recipes`, the one reader its
+/// hash and build use (confined for agent-writable setup). File I/O: call
+/// it on the blocking pool.
 pub fn preview_agent_dockerfile(
     def: &ResolvedAgent,
-    paths: &RepoDockerfilePaths,
+    recipes: &image_freshness::RecipeReader,
     project_tag: &str,
 ) -> Result<DockerfilePreview, EngineError> {
-    let path = paths.agent_dockerfile(&def.name);
-    let existing = match std::fs::read_to_string(&path) {
-        Ok(content) => Some(content),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-        Err(e) => return Err(EngineError::io(&path, e)),
-    };
+    let path = recipes.paths().agent_dockerfile(&def.name);
+    let existing_bytes = recipes.read(&path)?;
+    let existing = existing_bytes
+        .as_ref()
+        .map(|bytes| {
+            String::from_utf8(bytes.clone()).map_err(|_| EngineError::ImageRecipeUnusable {
+                path: path.clone(),
+                source: std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "it is not valid UTF-8",
+                ),
+            })
+        })
+        .transpose()?;
     let mut preview = DockerfilePreview {
         action: DockerfileSync::Written,
         previous_hash: existing.as_deref().and_then(custom::header_hash),
         differs_from_render: false,
         warnings: vec![],
         rendered: None,
+        existing: existing_bytes,
     };
     if matches!(def.image, AgentImageSource::Download) {
         if existing.is_some() {
@@ -139,43 +150,39 @@ pub fn preview_agent_dockerfile(
     Ok(preview)
 }
 
-/// Synchronize a generated Dockerfile without overwriting a hand-maintained one.
+/// Synchronize a generated Dockerfile without overwriting a hand-maintained
+/// one, in the root `recipes` reads. Reading the recipe and publishing a
+/// rendered or downloaded one are file I/O and run on the blocking pool;
+/// only the download itself is asynchronous.
 pub async fn provision_agent_dockerfile(
     def: &ResolvedAgent,
-    paths: &RepoDockerfilePaths,
+    recipes: &image_freshness::RecipeReader,
     project_tag: &str,
 ) -> Result<DockerfilePreview, EngineError> {
-    let path = paths.agent_dockerfile(&def.name);
-    // Reading the recipe and publishing a rendered one are file I/O: they
-    // run on the blocking pool. Only the download is asynchronous.
+    let path = recipes.paths().agent_dockerfile(&def.name);
     let preview = {
-        let (def, paths, path, project_tag) = (
-            def.clone(),
-            paths.clone(),
-            path.clone(),
-            project_tag.to_string(),
-        );
-        on_blocking_pool(move || {
-            let preview = preview_agent_dockerfile(&def, &paths, &project_tag)?;
-            if preview.action == DockerfileSync::Written {
-                if let Some(content) = &preview.rendered {
-                    download::publish_in_repo(paths.git_root(), &path, content.as_bytes())?;
-                }
-            }
-            Ok::<_, EngineError>(preview)
-        })
-        .await??
+        let (def, recipes, project_tag) = (def.clone(), recipes.clone(), project_tag.to_string());
+        on_blocking_pool(move || preview_agent_dockerfile(&def, &recipes, &project_tag)).await??
     };
-    if preview.action == DockerfileSync::Written && preview.rendered.is_none() {
-        download::download_agent_dockerfile(&def.name, paths.git_root(), &path, project_tag)
-            .await?;
+    if preview.action != DockerfileSync::Written {
+        return Ok(preview);
     }
+    let body = match &preview.rendered {
+        Some(content) => content.as_bytes().to_vec(),
+        None => download::download_agent_dockerfile(&def.name, project_tag).await?,
+    };
+    let root = recipes.root().to_path_buf();
+    on_blocking_pool(move || download::publish_in_repo(&root, &path, &body)).await??;
     Ok(preview)
 }
 
 /// `error` from preparing `def`'s image: for a custom definition with a
 /// rendered recipe, wrapped with the `[image]` install steps to check.
 pub fn custom_build_error(def: &AgentDefinition, error: EngineError) -> EngineError {
+    // A cancelled preparation is not a build failure to explain.
+    if matches!(error, EngineError::ImageAcquisitionCancelled) {
+        return error;
+    }
     match (&def.origin, &def.image) {
         (AgentOrigin::Custom { path, .. }, AgentImageSource::Rendered { spec }) => {
             EngineError::CustomAgentImageFailed {
@@ -1330,9 +1337,9 @@ impl AgentEngine {
             return self.verify_agent_cli(&def, tag).await;
         }
         let root = crate::engine::image_prep::image_setup_root(session);
-        let paths = RepoDockerfilePaths::new(root.path());
+        let recipes = image_freshness::RecipeReader::for_setup_root(&root);
         let tag = session.agent_image_tag(agent.as_str());
-        let sync = provision_agent_dockerfile(&def, &paths, &session.project_image_tag()).await?;
+        let sync = provision_agent_dockerfile(&def, &recipes, &session.project_image_tag()).await?;
         for warning in &sync.warnings {
             sink.write_message(crate::data::message::UserMessage {
                 level: crate::data::message::MessageLevel::Warning,
@@ -1365,7 +1372,7 @@ impl AgentEngine {
         }
         if !self.image_installed(&tag).await? {
             // A building runtime had no recipe to build the image from.
-            let dockerfile = paths.agent_dockerfile(agent.as_str());
+            let dockerfile = recipes.paths().agent_dockerfile(agent.as_str());
             let recipe = tokio::fs::try_exists(&dockerfile)
                 .await
                 .map_err(|e| EngineError::io(&dockerfile, e))?;

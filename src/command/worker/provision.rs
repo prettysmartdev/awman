@@ -137,8 +137,7 @@ pub(super) async fn agents_for_lease(
                 staged.request.reference = binding.project.clone();
                 project_id = builder
                     .prepare(
-                        staged.request.clone(),
-                        staged.inputs.clone(),
+                        &staged,
                         repo.clone(),
                         crate::data::worker::lease_images::LeaseImageKind::Project,
                     )
@@ -166,15 +165,18 @@ pub(super) async fn agents_for_lease(
                     crate::data::templates::project_dockerfile_dev(),
                 )
                 .map_err(|e| invalid(e.to_string()))?;
+                let template = crate::engine::agent::image_freshness::StagedBuild::template(
+                    crate::engine::container::BuildRequest::runtime(
+                        &binding.project,
+                        &path,
+                        session.git_root(),
+                        false,
+                    ),
+                    hash,
+                );
                 project_id = builder
                     .prepare(
-                        crate::engine::container::BuildRequest::runtime(
-                            &binding.project,
-                            &path,
-                            session.git_root(),
-                            false,
-                        ),
-                        hash,
+                        &template,
                         base_repo,
                         crate::data::worker::lease_images::LeaseImageKind::Project,
                     )
@@ -198,7 +200,7 @@ pub(super) async fn agents_for_lease(
             .map_err(|e| invalid(e.to_string()))?;
         crate::engine::agent::provision_agent_dockerfile(
             &definition,
-            &paths,
+            &crate::engine::agent::image_freshness::RecipeReader::confined(session.git_root()),
             &if builder.is_some() {
                 binding.project.clone()
             } else {
@@ -211,11 +213,6 @@ pub(super) async fn agents_for_lease(
     }
     if let (Some(builder), Some(inputs)) = (&builder, &image_inputs) {
         for name in &names {
-            let bytes = crate::data::image_inputs::BuildContext::read(
-                &crate::data::image_inputs::DirBuildContext::new(session.git_root()),
-                &format!(".awman/Dockerfile.{name}"),
-            )
-            .map_err(|e| invalid(e.to_string()))?;
             let (inputs, agent, base, lease_id, agent_repo) = (
                 inputs.clone(),
                 name.clone(),
@@ -223,11 +220,18 @@ pub(super) async fn agents_for_lease(
                 lease.id.as_str().to_string(),
                 repo.clone(),
             );
-            // Hash the bytes read above and stage exactly them, with the
-            // recipe's own ignore policy beside the copy and its `FROM`
-            // bound to the lease's project image.
+            // Read the recipe once through the checkout's confined reader,
+            // hash those bytes and stage exactly them, with the recipe's own
+            // ignore policy beside the copy and its `FROM` bound to the
+            // lease's project image.
             let staged = builder
                 .blocking(move || {
+                    let bytes = inputs.read_agent_recipe(&agent)?.ok_or_else(|| {
+                        crate::engine::error::EngineError::AgentDockerfileMissing {
+                            path: inputs.agent_dockerfile(&agent),
+                            agent: agent.clone(),
+                        }
+                    })?;
                     let mut hash = inputs.agent_inputs(&agent, &bytes, &base);
                     if !crate::data::image_inputs::resolve_copy_sources(&String::from_utf8_lossy(
                         &bytes,
@@ -246,8 +250,7 @@ pub(super) async fn agents_for_lease(
             let tag = staged.request.reference.clone();
             builder
                 .prepare(
-                    staged.request.clone(),
-                    staged.inputs.clone(),
+                    &staged,
                     repo.clone(),
                     crate::data::worker::lease_images::LeaseImageKind::Agent {
                         agent: name.clone(),

@@ -25,29 +25,67 @@ impl ImageFreshness {
     }
 }
 
-/// A build into the selected runtime or an explicit source store. The store
-/// key must identify that endpoint; references are normalized
-/// before locking so `foo` and `docker.io/library/foo:latest` share a lease.
+/// A build into the selected runtime's store. The store key must identify
+/// that endpoint; references are normalized before locking so `foo` and
+/// `docker.io/library/foo:latest` share a lease.
+///
+/// Only a [`StagedBuild`] makes one ([`StagedBuild::spec`]): its request
+/// builds a recipe read once and staged privately (or a template awman
+/// wrote itself), and `inputs` is the hash of exactly those bytes.
+///
+/// [`StagedBuild`]: crate::engine::agent::image_freshness::StagedBuild
+/// [`StagedBuild::spec`]: crate::engine::agent::image_freshness::StagedBuild::spec
 pub struct ImageBuildSpec {
-    pub request: BuildRequest,
-    pub store: BuildStoreKey,
-    pub inputs: InputsHash,
-    pub repo: RepoKey,
-    pub force: bool,
+    request: BuildRequest,
+    store: BuildStoreKey,
+    inputs: InputsHash,
+    repo: RepoKey,
+    force: bool,
+}
+
+impl ImageBuildSpec {
+    /// The build of `staged` into `store`, labelled for `repo`.
+    pub(crate) fn staged(
+        staged: &crate::engine::agent::image_freshness::StagedBuild,
+        store: &BuildStoreKey,
+        repo: &RepoKey,
+        force: bool,
+    ) -> Self {
+        Self {
+            request: staged.request.clone(),
+            store: store.clone(),
+            inputs: staged.inputs.clone(),
+            repo: repo.clone(),
+            force,
+        }
+    }
+
+    /// The image reference this builds.
+    pub fn reference(&self) -> &str {
+        &self.request.reference
+    }
+
+    /// The inputs hash the built image is labelled with.
+    pub fn inputs(&self) -> &InputsHash {
+        &self.inputs
+    }
+
+    /// The build lease store.
+    pub fn store(&self) -> &BuildStoreKey {
+        &self.store
+    }
+
+    /// This build with one more image label.
+    pub(crate) fn with_label(mut self, key: &str, value: &str) -> Self {
+        self.request.labels.insert(key.into(), value.into());
+        self
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ImageBuildOutcome {
     Built,
     Reused,
-}
-
-/// Keep this result alive until export/import finishes, so a concurrent
-/// caller cannot retag the source between the build and its import.
-pub struct PreparedSourceImage {
-    pub identity: BuiltImageIdentity,
-    pub outcome: ImageBuildOutcome,
-    _lease: ImageBuildLease,
 }
 
 impl AgentImagePreparer {
@@ -78,13 +116,13 @@ impl AgentImagePreparer {
     /// such runtime reports image metadata: an image it cannot inspect
     /// (including a typed refusal from a wrapper that did not forward
     /// `inspect_image`) is [`EngineError::ImageUnverifiable`], never an
-    /// unchecked build.
+    /// unchecked build. The build context is validated once, by the
+    /// runtime's own build (on the blocking pool).
     pub async fn build_if_needed(
         &self,
         build: ImageBuildSpec,
         sink: &mut (impl ImagePreparationSink + ?Sized),
     ) -> Result<ImageBuildOutcome, EngineError> {
-        build.request.require_runtime_build()?;
         let reference = Self::normalize_build_reference(&build.request.reference);
         let lease = self.build_lock(build.store, reference, sink).await?;
         let runtime = self.runtime.clone();
@@ -164,133 +202,6 @@ impl AgentImagePreparer {
             .blocking(move || builder.inspect_metadata(&target, &reference, &control))
             .await??;
         Ok(ImageFreshness::from_image(image, expected))
-    }
-
-    /// Source-store counterpart of `build_if_needed`. Both use the same
-    /// build lock store as ready's receipt/import path.
-    pub async fn build_source_if_needed(
-        &mut self,
-        spec: &ImageBuildSpec,
-        sink: &mut (impl ImagePreparationSink + ?Sized),
-    ) -> Result<PreparedSourceImage, EngineError> {
-        let target_store = match &spec.request.target {
-            builder::BuildTarget::Docker { endpoint } => BuildStoreKey::Docker {
-                endpoint: endpoint.clone(),
-            },
-            builder::BuildTarget::Apple => BuildStoreKey::AppleLocal,
-            builder::BuildTarget::Runtime => {
-                return Err(EngineError::Config(
-                    "source build requires an explicit source store".into(),
-                ))
-            }
-        };
-        if target_store != spec.store {
-            return Err(EngineError::Config(
-                "image build lock does not match its source store".into(),
-            ));
-        }
-        let lease = self
-            .build_lock(
-                spec.store.clone(),
-                Self::normalize_build_reference(&spec.request.reference),
-                sink,
-            )
-            .await?;
-        let cached = if spec.force {
-            None
-        } else {
-            match self
-                .source_freshness(
-                    spec.request.target.clone(),
-                    spec.request.reference.clone(),
-                    &spec.inputs,
-                )
-                .await?
-            {
-                ImageFreshness::Fresh(image) => Some(image),
-                _ => None,
-            }
-        };
-        let cached_identity = if let Some(image) = cached {
-            match self
-                .inspect_source(
-                    spec.request.target.clone(),
-                    spec.request.reference.clone(),
-                    spec.request.platform.clone(),
-                )
-                .await?
-            {
-                builder::SourceImage::Present(identity) => Some(identity),
-                builder::SourceImage::Unbound
-                    if spec.request.target == builder::BuildTarget::Apple =>
-                {
-                    // Older Apple inspection only reports an index. Rebuild
-                    // to obtain a manifest receipt rather than treating that
-                    // index as a selected platform's manifest.
-                    image
-                        .manifest_digest
-                        .map(|digest| {
-                            BuiltImageIdentity::new(
-                                None,
-                                Some(digest),
-                                spec.request.platform.clone(),
-                            )
-                            .map_err(EngineError::Config)
-                        })
-                        .transpose()?
-                }
-                _ => {
-                    return Err(EngineError::Container(
-                        "source image has no single-platform build identity".into(),
-                    ))
-                }
-            }
-        } else {
-            None
-        };
-        let (identity, outcome, lease) = if let Some(identity) = cached_identity {
-            (identity, ImageBuildOutcome::Reused, lease)
-        } else {
-            let request = spec.request.clone().with_inputs(&spec.inputs, &spec.repo);
-            let builder = self.builder();
-            let control = crate::engine::container::BuildControl::source_build(self.cancel.clone());
-            sink.build_started(&spec.request.reference);
-            let result = super::bridge::stream(
-                self.cancel.clone(),
-                move |tx| {
-                    let identity = builder.build(&request, &control, &mut |line| {
-                        let _ = tx.blocking_send(line.to_owned());
-                    })?;
-                    Ok((identity, lease))
-                },
-                |line: String| sink.build_output(&line),
-            )
-            .await;
-            sink.build_finished(
-                &spec.request.reference,
-                result.as_ref().err().map(ToString::to_string).as_deref(),
-            );
-            let (identity, lease) = result?;
-            if !matches!(
-                self.source_freshness(
-                    spec.request.target.clone(),
-                    spec.request.reference.clone(),
-                    &spec.inputs
-                )
-                .await?,
-                ImageFreshness::Fresh(_)
-            ) {
-                return Err(EngineError::Container(
-                    "source build did not publish the expected inputs label".into(),
-                ));
-            }
-            (identity, ImageBuildOutcome::Built, lease)
-        };
-        Ok(PreparedSourceImage {
-            identity,
-            outcome,
-            _lease: lease,
-        })
     }
 
     pub(super) fn repo_labels(&self) -> std::collections::BTreeMap<String, String> {

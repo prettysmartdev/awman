@@ -436,6 +436,24 @@ pub enum EngineError {
     )]
     AgentDockerfileMissing { agent: String, path: PathBuf },
 
+    /// A build recipe or its ignore file could not be read, or its content
+    /// cannot be staged: agent-writable setup is read bounded, as a regular
+    /// file, never through a link or a reparse point in any component.
+    #[error("build recipe {} cannot be used: {source}", path.display())]
+    ImageRecipeUnusable {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+
+    /// A generated agent recipe could not be written below its root.
+    #[error("cannot write agent recipe {}: {source}", path.display())]
+    AgentRecipeUnwritable {
+        path: PathBuf,
+        #[source]
+        source: crate::data::fs::repo_tree::RepoTreeError,
+    },
+
     /// A write or read below a setup root refused or failed.
     #[error(transparent)]
     RepoTree(#[from] crate::data::fs::repo_tree::RepoTreeError),
@@ -1123,8 +1141,51 @@ impl EngineError {
             | EngineError::ImageStageFailed { .. }
             | EngineError::ImageSourceMissing { .. }
             | EngineError::ProjectDockerfileMissing { .. }
-            | EngineError::AgentDockerfileMissing { .. } => 1,
+            | EngineError::AgentDockerfileMissing { .. }
+            | EngineError::ImageRecipeUnusable { .. }
+            | EngineError::AgentRecipeUnwritable { .. } => 1,
         }
+    }
+
+    /// Whether this error, returned while making an agent image ready, is a
+    /// failure to provide the image (its recipe, base, build, source,
+    /// import or verification), as opposed to a cancellation, a definition
+    /// or trust refusal, or a runtime outage.
+    pub fn is_image_failure(&self) -> bool {
+        matches!(
+            self,
+            EngineError::AgentRequiresProjectImage { .. }
+                | EngineError::ContainerImageNotFound { .. }
+                | EngineError::ImageSourceFailure { .. }
+                | EngineError::AgentDockerfileDownloadFailed { .. }
+                | EngineError::AgentImageBuildFailed { .. }
+                | EngineError::ImageBuildExitNonzero { .. }
+                | EngineError::CustomAgentImageFailed { .. }
+                | EngineError::BaseImageBuildFailed { .. }
+                | EngineError::ImageBuildFailed { .. }
+                | EngineError::ImageUnverifiable { .. }
+                | EngineError::ImageStageFailed { .. }
+                | EngineError::ImageSourceMissing { .. }
+                | EngineError::ProjectDockerfileMissing { .. }
+                | EngineError::AgentDockerfileMissing { .. }
+                | EngineError::ImageRecipeUnusable { .. }
+                | EngineError::AgentRecipeUnwritable { .. }
+                | EngineError::UnsupportedImageSource { .. }
+                | EngineError::ImageSourceBlocked { .. }
+                | EngineError::ImageSourceUnconfigured { .. }
+                | EngineError::ImageDigestMismatch { .. }
+                | EngineError::ImagePlatformMismatch { .. }
+                | EngineError::ImageArchiveRejected { .. }
+                | EngineError::BuiltinImageNotImported { .. }
+                | EngineError::BuiltinImageNeedsPreparation { .. }
+                | EngineError::ImageNotCached { .. }
+                | EngineError::SourceImageNotFound { .. }
+                | EngineError::AppleImageStoreFailed { .. }
+                | EngineError::AppleImageContentMissing { .. }
+                | EngineError::ImageBuildTimedOut
+                | EngineError::BuilderUnavailable { .. }
+                | EngineError::ImageBuilder(_)
+        )
     }
 
     /// A requested native plan mode this agent or route cannot deliver (WI

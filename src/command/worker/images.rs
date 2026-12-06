@@ -8,7 +8,7 @@ use crate::{
         config::env::EnvSnapshot,
         fs::{api_db::SqliteSessionStore, DataPaths},
         image_build_lock::BuildStoreKey,
-        image_inputs::{InputsHash, RepoKey},
+        image_inputs::RepoKey,
         message::{UserMessage, UserMessageSink},
         session::Session,
         setup_step::SetupStep,
@@ -20,10 +20,10 @@ use crate::{
         },
     },
     engine::{
+        agent::image_freshness::StagedBuild,
         agent_runtime::AgentRuntimeEngine,
-        container::BuildRequest,
         error::EngineError,
-        image_prep::{AgentImagePreparer, ImageBuildContext, ImageBuildSpec, ImagePreparationSink},
+        image_prep::{AgentImagePreparer, ImageBuildContext, ImagePreparationSink},
     },
 };
 
@@ -86,21 +86,22 @@ impl LeaseImageBuilder {
         self.preparer.blocking(work).await
     }
 
-    /// Build `request` (a staged recipe the caller keeps alive until this
-    /// returns, or the written default template) labelled with `inputs`,
-    /// the hash of exactly the bytes it builds.
+    /// Build `staged` (a recipe read once and staged privately, or the
+    /// written default template; the caller keeps it alive until this
+    /// returns), labelled with its inputs, the hash of exactly the bytes it
+    /// builds.
     pub(super) async fn prepare(
         &self,
-        mut request: BuildRequest,
-        inputs: InputsHash,
+        staged: &StagedBuild,
         repo: RepoKey,
         kind: LeaseImageKind,
     ) -> Result<String, EngineError> {
-        let tag = request.reference.clone();
         let owner = owner_label(&self.data_home);
-        request
-            .labels
-            .insert("dev.awman.lease-owner".into(), owner.clone());
+        let spec = staged
+            .spec(&self.key, &repo, false)
+            .with_label("dev.awman.lease-owner", &owner);
+        let tag = spec.reference().to_string();
+        let inputs = staged.inputs.clone();
         let records = self.records.clone();
         let data_home = self.data_home.clone();
         let key = self.key.describe();
@@ -123,18 +124,7 @@ impl LeaseImageBuilder {
                 Ok(())
             })
             .await??;
-        self.preparer
-            .build_if_needed(
-                ImageBuildSpec {
-                    request,
-                    store: self.key.clone(),
-                    inputs: inputs.clone(),
-                    repo: repo.clone(),
-                    force: false,
-                },
-                &mut BuildLog,
-            )
-            .await?;
+        self.preparer.build_if_needed(spec, &mut BuildLog).await?;
         let runtime = self.runtime.clone();
         let records = self.records.clone();
         let data_home = self.data_home.clone();

@@ -18,7 +18,6 @@ use std::time::Duration;
 use crate::data::dynamic_workflow_assets::WORKFLOW_USAGE_MD;
 use crate::data::program_status::EffectiveStatus;
 use crate::data::session::AgentName;
-use crate::data::RepoDockerfilePaths;
 use crate::engine::agent_runtime::execution::{
     AgentExecution, AgentExitInfo, AgentInstance, StuckEvent, KILLED_EXIT_CODE,
 };
@@ -132,12 +131,13 @@ async fn provision_agent_recipes(
     root: &Path,
     definitions: Vec<crate::engine::agent::ResolvedAgent>,
 ) -> Result<Vec<String>, EngineError> {
-    let paths = RepoDockerfilePaths::new(root);
+    // A task context's recipes are read as a repository's are.
+    let recipes = crate::engine::agent::image_freshness::RecipeReader::repository(root);
     let base_tag = crate::data::image_tags::project_image_tag(root);
     let mut warnings = Vec::new();
     for def in definitions {
         let sync =
-            crate::engine::agent::provision_agent_dockerfile(&def, &paths, &base_tag).await?;
+            crate::engine::agent::provision_agent_dockerfile(&def, &recipes, &base_tag).await?;
         warnings.extend(sync.warnings);
     }
     Ok(warnings)

@@ -294,6 +294,18 @@ mod work_item_execution {
                 .iter()
                 .any(|missing| tag == missing))
         }
+        /// This runtime cannot read image metadata: a repository launch keeps
+        /// its installed images with a warning (a project-owned or pinned run
+        /// would fail closed as unverifiable).
+        fn inspect_image(
+            &self,
+            _: &str,
+        ) -> Result<Option<awman::engine::container::runtime::ImageMetadata>, EngineError> {
+            Err(EngineError::UnsupportedOnRuntime {
+                runtime: "docker",
+                operation: "image inspection",
+            })
+        }
         fn image_home_dir(&self, _: &str) -> Result<Option<String>, EngineError> {
             Ok(Some("/home/awman".into()))
         }

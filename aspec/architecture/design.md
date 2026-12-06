@@ -290,13 +290,31 @@ pass) or a custom definition's recipe was rewritten; API session setup
 (`SessionSetup`) also rebuilds a stale or unlabeled installed image in this
 same pass (a failed rebuild keeps it and reports `image_stale`), so session
 setup is one pass with no separate refresh before it. Every image is built as
-a staged `ImageBuildSpec` through `AgentImagePreparer::build_if_needed`: its
-recipe read once (project-owned setup without following a link), hashed, and
+a staged `ImageBuildSpec` through `AgentImagePreparer::build_if_needed`
+(only a `StagedBuild` makes one: a recipe staged from the bytes it hashed, or
+a template awman wrote itself): its recipe read once through the root's one
+`RecipeReader`, hashed, and
 built from a private copy of exactly those bytes (an agent's pinned to the
 base tag) with that hash as its inputs label, under the cross-process build
 lease (an agent's build also holds the base's lease, keeping the parent it is
 hashed on fixed), with the preparer's child cancel token, and verified
-afterwards. No file read, image lookup or build blocks the executor. An
+afterwards. The build context is validated once, by the runtime's own build
+on the blocking pool. No file read, image lookup or build blocks the executor.
+
+`image_freshness::RecipeReader` is the one reader of a root's recipes
+(`Dockerfile.dev` or `runtime.dockerfile`, `.awman/Dockerfile.<agent>` and
+their `.dockerignore` files): the generated-recipe preview and provisioning,
+the readiness review's hashes, every refresh and every staged build read
+through it, so what is hashed is what is built. Agent-writable setup (a
+project-owned setup folder, a worker lease's checkout:
+`SessionImageInputs::recipes` when `setup_root` is set or the inputs are
+`confined`) is read confined: through `DirBuildContext::open_file` (a held
+root, every component no-follow, reparse points refused on Windows), regular
+files only, bounded, never opening a FIFO; anything else is
+`ImageRecipeUnusable { path, source }`. A repository's recipes are the user's
+own files and are read as ordinary files. A downloaded recipe is fetched
+asynchronously and published (`AgentRecipeUnwritable` on refusal) on the
+blocking pool. An
 importing runtime prepares each agent image through
 `AgentImagePreparer::prepare`. The pass returns each agent's outcome
 (prepared, failed with its typed `EngineError`, or skipped as untrusted;
@@ -347,7 +365,14 @@ BuildMissingOnly}` only says what happens to a missing image): a project-owned
 setup root and a run that pins image identity (a squad directory task,
 `SessionImageInputs::pinned`) fail with `ImageUnverifiable` on every path
 (launch, workflow pool refresh, workflow step), while a repository reuses it
-with a warning (WI 0163). A building runtime always reports image metadata, so
+with a warning (WI 0163), reported once per pass. A repository whose base
+cannot be inspected keeps its installed agent images with that warning, but a
+missing agent image, whose inputs hash covers the base's id, fails as
+`ImageUnverifiable` naming the base. A session whose images are pinned (a squad
+directory task's prepared set, a worker lease's images, both carried on the
+session as its `LeaseImageBinding`) carries that pin into
+`SessionImageInputs::for_session`; its runs never refresh or build those
+images again and only check their CLIs. A building runtime always reports image metadata, so
 a typed metadata refusal there (a wrapper that did not forward
 `inspect_image`) is `ImageUnverifiable` too, never an unchecked build. An importing runtime prepares through
 the preparer of the root's image family (`with_setup_root`,
@@ -356,15 +381,21 @@ step to `ImportOnly`, and lost Apple Containers content is rebuilt once). Every
 failed or refused stage is a typed `EngineError` (`ImageStageFailed`,
 `ImageSourceMissing`, `ImageBuildFailed`, `ImageUnverifiable`; a custom
 definition's wrapped by `custom_build_error`); the command layer maps every
-image failure of a project-owned session to `ProjectAgentImageUnavailable`,
-which names the project and its `awman ready --project … --build` fix and
-keeps the engine error as its source (cancellation keeps its own form). A
+image failure of a project-owned session to `ProjectAgentImageUnavailable`
+through one mapping (`agent_launch::image_error`) used by launches and by
+workflow prerequisites and squad steps alike, which names the project and its
+`awman ready --project … --build` fix and keeps the engine error as its source.
+`EngineError::is_image_failure` (beside the enum) decides what is an image
+failure, recipe staging (`ImageRecipeUnusable`, `AgentRecipeUnwritable`)
+included; cancellation keeps its own form. A
 cancelled wait for an image build lease is `ImageAcquisitionCancelled`, and a
 lease or receipt file that cannot be used is `EngineError::Data`. The CLI inside the image is then checked against the
 definition's pinned major. Definition resolution, image lookups, builds and the
 CLI probe all run on the blocking pool. `AgentImagePreparer::installed` follows
 the same fail-closed rule: a failed existence lookup is `ImageUnverifiable`,
-never "absent" (which would start a build or advise one) or "present".
+never "absent" (which would start a build or advise one) or "present"; the
+builtin local builder asks it (and the installed identity) on the blocking
+pool.
 
 With an enabled compatible local builder, `SessionSetup` checks source input
 hashes and builds missing or stale images,

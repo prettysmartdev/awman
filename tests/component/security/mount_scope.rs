@@ -279,6 +279,18 @@ mod authority {
         fn image_exists(&self, _: &str) -> Result<bool, EngineError> {
             Ok(true)
         }
+        /// This runtime cannot read image metadata: a repository launch keeps
+        /// its installed images with a warning (a project-owned or pinned run
+        /// would fail closed as unverifiable).
+        fn inspect_image(
+            &self,
+            _: &str,
+        ) -> Result<Option<awman::engine::container::runtime::ImageMetadata>, EngineError> {
+            Err(EngineError::UnsupportedOnRuntime {
+                runtime: "docker",
+                operation: "image inspection",
+            })
+        }
         fn image_home_dir(&self, _: &str) -> Result<Option<String>, EngineError> {
             if let Some(change) = self.during_preparation.lock().unwrap().take() {
                 change();

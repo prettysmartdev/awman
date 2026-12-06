@@ -599,7 +599,7 @@ pub(crate) async fn refresh_stale_workflow_images(
     // Recipes are provisioned in, hashed from and built from the one root
     // the session's images are built from (`image_setup_root`).
     let inputs = SessionImageInputs::for_session(session)?;
-    let paths = crate::data::RepoDockerfilePaths::new(&inputs.git_root);
+    let recipes = inputs.recipes();
     let project_tag = session.project_image_tag();
     let mut agents = agents.to_vec();
     agents.sort();
@@ -612,7 +612,7 @@ pub(crate) async fn refresh_stale_workflow_images(
             .resolve_definition_off_executor(session, &name)
             .await?;
         let sync =
-            crate::engine::agent::provision_agent_dockerfile(&definition, &paths, &project_tag)
+            crate::engine::agent::provision_agent_dockerfile(&definition, &recipes, &project_tag)
                 .await?;
         for warning in sync.warnings {
             sink.write_message(UserMessage {
@@ -668,7 +668,9 @@ pub(crate) async fn prepare_workflow_images_at(
 /// missing image is built (or imported), an installed one kept, since the
 /// caller refreshed the pool's stale images once
 /// ([`refresh_stale_workflow_images`]). A missing Dockerfile or a failed
-/// build is a hard error and is never routed through the repair loop.
+/// build is a hard error and is never routed through the repair loop. On a
+/// project-owned setup an image failure is mapped exactly as a launch maps
+/// it ([`crate::command::project::agent_launch::image_error`]).
 pub(crate) async fn ensure_agent_image(
     engines: &Engines,
     agent: &str,
@@ -699,7 +701,7 @@ pub(crate) async fn ensure_agent_image_with_build_output(
             &mut sink,
         )
         .await
-        .map_err(CommandError::from)
+        .map_err(|error| crate::command::project::agent_launch::image_error(session, error))
 }
 
 /// Prepare one agent image on an importing runtime for a squad directory task:

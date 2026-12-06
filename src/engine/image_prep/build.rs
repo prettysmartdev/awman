@@ -135,15 +135,15 @@ impl AgentImagePreparer {
         let tag = request.tag;
         let agent = request.agent;
         let policy = request.policy;
-        let git_root_buf = self.context.git_root.clone();
-        let git_root = git_root_buf.as_path();
         use crate::data::message::{MessageLevel, UserMessage};
         use crate::engine::oci::SourceImage;
         let target = match selected {
             BuilderSelection::Local(target) => target.clone(),
             BuilderSelection::Incompatible(source_kind) => {
+                // A failed lookup fails closed (`ImageUnverifiable`): it is
+                // neither absent nor installed.
                 let attempted =
-                    policy.forces_build() || !self.runtime.image_exists(tag).unwrap_or(false);
+                    policy.forces_build() || !self.installed(tag).await.map_err(diagnostic)?;
                 let warning = (attempted && self.warned_tags.insert(tag.to_string())).then(|| {
                     ReadyImageWarning::IncompatibleBuilder {
                         tag: tag.to_string(),
@@ -261,8 +261,14 @@ impl AgentImagePreparer {
         };
         let pending = self.load_receipt(&key).await.map_err(diagnostic)?;
         if !policy.forces_build() && inputs_current {
-            let installed = if self.runtime.image_exists(tag).unwrap_or(false) {
-                self.runtime.image_identity(tag).ok().flatten()
+            // What is installed under the tag, asked on the blocking pool; a
+            // failed lookup fails closed rather than reading as absent.
+            let installed = if self.installed(tag).await.map_err(diagnostic)? {
+                let (runtime, lookup) = (self.runtime.clone(), tag.to_string());
+                self.blocking(move || runtime.image_identity(&lookup))
+                    .await
+                    .map_err(diagnostic)?
+                    .map_err(|source| diagnostic(super::freshness::unverifiable(tag, source)))?
             } else {
                 None
             };
@@ -465,7 +471,7 @@ impl AgentImagePreparer {
             }
             self.prepared_bases.insert(base_key, Ok(()));
         }
-        self.provision_agent_dockerfile(frontend, git_root, agent)
+        self.provision_agent_dockerfile(frontend, agent)
             .await
             .map_err(diagnostic)?;
         // The base installed now (just built, or kept): the agent's inputs

@@ -792,7 +792,8 @@ impl InitEngine {
             }
             // Issue 10: Ensure .awman/Dockerfile.<agent> exists.
             InitPhase::SettingUpAgentDockerfile => {
-                let paths = RepoDockerfilePaths::new(&root);
+                let recipes =
+                    crate::engine::agent::image_freshness::RecipeReader::for_setup_root(&setup);
                 let project_tag = crate::data::image_tags::setup_project_image_tag(&setup);
                 let def = self
                     .definition
@@ -800,7 +801,7 @@ impl InitEngine {
                     .expect("init preflight resolved the definition");
                 let synced = crate::engine::image_prep::setup_images::sync_agent_dockerfile(
                     def,
-                    &paths,
+                    &recipes,
                     &project_tag,
                     frontend,
                 )

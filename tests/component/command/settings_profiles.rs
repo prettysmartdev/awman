@@ -171,6 +171,14 @@ impl AgentRuntimeEngine for Runtime {
     fn image_exists(&self, _: &str) -> Result<bool, EngineError> {
         Ok(true)
     }
+    /// A building runtime reports image metadata; this journey never
+    /// reads it.
+    fn inspect_image(
+        &self,
+        _: &str,
+    ) -> Result<Option<awman::engine::container::runtime::ImageMetadata>, EngineError> {
+        panic!("no image inspection in this journey")
+    }
     fn image_home_dir(&self, _: &str) -> Result<Option<String>, EngineError> {
         Ok(Some("/root".into()))
     }

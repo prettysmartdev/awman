@@ -36,6 +36,8 @@ pub(crate) struct Store {
     pub import_entered: tokio::sync::Notify,
     pub release_import: (Mutex<bool>, std::sync::Condvar),
     pub hold_import: std::sync::atomic::AtomicBool,
+    /// The runtime's image store cannot be read.
+    pub store_unreadable: std::sync::atomic::AtomicBool,
 }
 pub(crate) fn identity(reference: &str) -> ImageIdentity {
     ImageIdentity {
@@ -326,9 +328,21 @@ impl AgentRuntimeEngine for Store {
         }
     }
     fn image_exists(&self, tag: &str) -> Result<bool, EngineError> {
+        if self
+            .store_unreadable
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(EngineError::Other("image store unreadable".into()));
+        }
         Ok(self.installed.lock().unwrap().contains_key(tag))
     }
     fn image_identity(&self, tag: &str) -> Result<Option<ImageIdentity>, EngineError> {
+        if self
+            .store_unreadable
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(EngineError::Other("image store unreadable".into()));
+        }
         Ok(self.installed.lock().unwrap().get(tag).cloned())
     }
     fn image_matches_source(&self, request: &ImageImportRequest) -> Result<bool, EngineError> {
@@ -882,13 +896,15 @@ async fn missing_image_policy_preserves_installed_disabled_and_unconfigured_beha
 }
 
 fn build_spec(s: &TestSandbox, tag: &str, inputs: &str) -> ImageBuildSpec {
-    ImageBuildSpec {
-        request: BuildRequest::runtime(tag, &s.work().join("Dockerfile.dev"), &s.work(), false),
-        store: BuildStoreKey::AppleLocal,
-        inputs: crate::data::image_inputs::InputsHash::from_label(inputs),
-        repo: crate::data::image_inputs::RepoKey::from_label("example.test/team/repo"),
-        force: false,
-    }
+    crate::engine::agent::image_freshness::StagedBuild::template(
+        BuildRequest::runtime(tag, &s.work().join("Dockerfile.dev"), &s.work(), false),
+        crate::data::image_inputs::InputsHash::from_label(inputs),
+    )
+    .spec(
+        &BuildStoreKey::AppleLocal,
+        &crate::data::image_inputs::RepoKey::from_label("example.test/team/repo"),
+        false,
+    )
 }
 
 #[test]
@@ -951,7 +967,7 @@ async fn a_cancelled_lease_wait_is_an_acquisition_cancellation() {
     // Another process holds the image's build lease.
     let _held = prep
         .build_locks
-        .try_lock(&spec.store, "held:latest")
+        .try_lock(spec.store(), "held:latest")
         .unwrap()
         .unwrap();
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
@@ -985,14 +1001,14 @@ async fn concurrent_runtime_builds_recheck_inputs_after_the_existing_lease() {
     let spec = build_spec(&s, "shared:latest", "inputs");
     let held = first
         .build_locks
-        .try_lock(&spec.store, "shared:latest")
+        .try_lock(spec.store(), "shared:latest")
         .unwrap()
         .unwrap();
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let other_spec = build_spec(&s, "docker.io/library/shared:latest", "inputs");
     // Use one installed tag; aliases already share the same lock key.
     assert_eq!(
-        AgentImagePreparer::normalize_build_reference(&other_spec.request.reference),
+        AgentImagePreparer::normalize_build_reference(other_spec.reference()),
         "shared:latest"
     );
     let second_spec = build_spec(&s, "shared:latest", "inputs");
@@ -1073,58 +1089,6 @@ async fn failed_rebuild_preserves_old_image_and_releases_build_lease() {
         .unwrap(),
         ImageBuildOutcome::Built
     );
-    s.finish();
-}
-
-#[tokio::test]
-async fn source_build_labels_and_reuses_matching_inputs_under_lease() {
-    let s = TestSandbox::for_test(TestCase::component(
-        "engine::image_prep::contracts::source_build_labels_and_reuses_matching_inputs_under_lease",
-    ));
-    let store = Arc::new(Store::default());
-    let mut prep = preparer(&s, store.clone(), false, None);
-    let mut spec = build_spec(&s, "source:latest", "source-inputs");
-    spec.request.target = BuildTarget::Apple;
-    let first = prep
-        .build_source_if_needed(&spec, &mut Sink::default())
-        .await
-        .unwrap();
-    assert_eq!(first.outcome, ImageBuildOutcome::Built);
-    assert!(prep
-        .build_locks
-        .try_lock(&spec.store, "source:latest")
-        .unwrap()
-        .is_none());
-    drop(first);
-    store
-        .apple_unbound
-        .store(true, std::sync::atomic::Ordering::SeqCst);
-    let second = prep
-        .build_source_if_needed(&spec, &mut Sink::default())
-        .await
-        .unwrap();
-    assert_eq!(second.outcome, ImageBuildOutcome::Reused);
-    assert_eq!(
-        second.identity.manifest_digest(),
-        built_identity().manifest_digest()
-    );
-    assert_eq!(store.built.lock().unwrap().len(), 1);
-    drop(second);
-    store
-        .source_metadata
-        .lock()
-        .unwrap()
-        .get_mut("source:latest")
-        .unwrap()
-        .manifest_digest = None;
-    let legacy = prep
-        .build_source_if_needed(&spec, &mut Sink::default())
-        .await
-        .unwrap();
-    assert_eq!(legacy.outcome, ImageBuildOutcome::Built);
-    assert_eq!(legacy.identity, built_identity());
-    assert_eq!(store.built.lock().unwrap().len(), 2);
-    drop(legacy);
     s.finish();
 }
 
@@ -1382,4 +1346,45 @@ async fn builtin_local_builders_use_the_project_tag_for_agent_images() {
         assert_eq!(store.imports.lock().unwrap().len(), 1);
         s.finish();
     }
+}
+
+/// Round 6 finding 9: the local builder's check of what is installed under
+/// the tag runs on the blocking pool and fails closed. A failed lookup is
+/// neither "not installed" (which would re-import) nor reusable.
+#[tokio::test]
+async fn an_unreadable_installed_image_fails_local_preparation_closed() {
+    use crate::data::config::image_source::ImageSourceSpec;
+    let s = TestSandbox::for_test(TestCase::component(
+        "engine::image_prep::contracts::an_unreadable_installed_image_fails_local_preparation_closed",
+    ));
+    let store = Arc::new(Store::default());
+    let source = Some(ImageSourceSpec::AppleStore { reference: None });
+    let tag = crate::data::image_tags::agent_image_tag(&s.work(), "claude");
+    let request = AgentImageRequest {
+        tag: &tag,
+        agent: "claude",
+        policy: BuildPolicy::SessionSetup,
+    };
+    preparer(&s, store.clone(), true, source.clone())
+        .prepare(&request, &mut ProgressSink::default())
+        .await
+        .unwrap();
+    assert_eq!(store.imports.lock().unwrap().len(), 1);
+    store
+        .store_unreadable
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let outcome = preparer(&s, store.clone(), true, source)
+        .prepare(&request, &mut ProgressSink::default())
+        .await;
+    let text = match &outcome {
+        Ok(result) => format!("{result:?}"),
+        Err(error) => error.to_string(),
+    };
+    assert!(text.contains("could not verify image"), "{text}");
+    assert_eq!(
+        store.imports.lock().unwrap().len(),
+        1,
+        "nothing re-imported"
+    );
+    s.finish();
 }
