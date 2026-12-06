@@ -235,7 +235,8 @@ pub(crate) fn validate_generated_workflow(
                 slugs.as_ref().map(|(_, p)| p.as_str()),
             )
             .map_err(|e| e.to_string())?;
-            let agents = resolve_workflow_agents(&wf, session, paths)?;
+            let agents =
+                resolve_workflow_agents(&wf, admission.default_agent().as_deref(), paths)?;
             validate_workflow_agent_definitions(&agents, session)?;
             admission.check(&wf, sink).map_err(|e| e.to_string())?;
             Ok(wf)
@@ -431,18 +432,22 @@ pub(crate) fn agents_section_for_leader(
     Ok((format_agents_with_models(&effective), agents, warnings))
 }
 
-/// Resolve the unique set of agent names a workflow will launch, using the same
-/// precedence as `WorkflowEngine::resolve_agent` (step → workflow → session
-/// default), and validate that each has a project Dockerfile. On success
+/// Resolve the unique set of agent names a workflow's steps launch, by
+/// [`Workflow::agent_for`] with the invocation's configured `default_agent`
+/// ([`WorkflowAdmission::default_agent`]), and validate that each has a
+/// project Dockerfile. On success
 /// returns the set of resolved agents; on failure returns a human-readable
 /// setup error with the init remedy. Call outside the leader repair loop:
 /// the leader is not allowed to create project Dockerfiles (WI 0148).
+///
+/// [`WorkflowAdmission::default_agent`]: crate::command::commands::workflow_admission::WorkflowAdmission::default_agent
 pub(crate) fn resolve_and_validate_workflow_agents(
     workflow: &Workflow,
     session: &Session,
+    default_agent: Option<&str>,
     paths: &crate::data::RepoDockerfilePaths,
 ) -> Result<Vec<String>, String> {
-    let resolved = validate_workflow_agent_dockerfiles(workflow, session, paths)?;
+    let resolved = validate_workflow_agent_dockerfiles(workflow, default_agent, paths)?;
     validate_workflow_agent_definitions(&resolved, session)?;
     Ok(resolved)
 }
@@ -450,10 +455,10 @@ pub(crate) fn resolve_and_validate_workflow_agents(
 /// Read-only project-file check, independent of custom-agent trust prompts.
 pub(crate) fn validate_workflow_agent_dockerfiles(
     workflow: &Workflow,
-    session: &Session,
+    default_agent: Option<&str>,
     paths: &crate::data::RepoDockerfilePaths,
 ) -> Result<Vec<String>, String> {
-    let resolved = resolve_workflow_agents(workflow, session, paths)?;
+    let resolved = resolve_workflow_agents(workflow, default_agent, paths)?;
     validate_agent_dockerfiles(&resolved, paths, "workflow.toml")?;
     Ok(resolved)
 }
@@ -527,14 +532,12 @@ fn validate_agent_dockerfiles(
 
 fn resolve_workflow_agents(
     workflow: &Workflow,
-    session: &Session,
+    default_agent: Option<&str>,
     paths: &crate::data::RepoDockerfilePaths,
 ) -> Result<Vec<String>, String> {
-    let session_default = session.default_agent().map(|a| a.as_str().to_string());
-
     let mut resolved: Vec<String> = Vec::new();
     for step in &workflow.steps {
-        match workflow.step_agent(step, session_default.as_deref()) {
+        match workflow.agent_for(step.agent.as_deref(), default_agent) {
             Some(a) => {
                 if !resolved.iter().any(|r| r == a) {
                     resolved.push(a.to_string());
@@ -545,7 +548,7 @@ fn resolve_workflow_agents(
                 let names: Vec<String> = available.into_iter().map(|(n, _)| n).collect();
                 return Err(format!(
                     "step '{}' resolves to no agent: it sets no agent, the workflow sets no \
-                     default agent, and the session has no default agent. Add a workflow-level \
+                     default agent, and none is configured. Add a workflow-level \
                      `agent` field. Available agents: {}",
                     step.name,
                     if names.is_empty() {

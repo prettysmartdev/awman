@@ -425,36 +425,32 @@ impl Workflow {
         steps.chain(setup).chain(teardown).collect()
     }
 
-    /// The agent `step` runs: its own, else the workflow's, else `default`
-    /// (the invocation's configured agent: `--agent`, then repo, then global).
-    /// Every caller that names a step's agent uses this one precedence.
-    pub fn step_agent<'a>(
+    /// The agent a step or `on_failure` remediation runs: its `own` agent,
+    /// else the workflow's, else `default` (the invocation's configured
+    /// agent: `--agent`, then repo, then global). Every caller that names a
+    /// workflow agent uses this one precedence.
+    pub fn agent_for<'a>(
         &'a self,
-        step: &'a WorkflowStep,
+        own: Option<&'a str>,
         default: Option<&'a str>,
     ) -> Option<&'a str> {
-        step.agent.as_deref().or(self.agent.as_deref()).or(default)
+        own.or(self.agent.as_deref()).or(default)
     }
 
-    /// The agent an `on_failure` remediation runs, by the same precedence.
-    pub fn remediation_agent<'a>(
-        &'a self,
-        remediation: &'a RemediationConfig,
-        default: Option<&'a str>,
-    ) -> Option<&'a str> {
-        remediation
-            .agent
-            .as_deref()
-            .or(self.agent.as_deref())
-            .or(default)
-    }
-
-    /// Every `on_failure` remediation of a setup or teardown entry.
-    pub fn remediations(&self) -> impl Iterator<Item = &RemediationConfig> {
-        self.setup
-            .iter()
-            .filter_map(|e| e.on_failure.as_ref())
-            .chain(self.teardown.iter().filter_map(|e| e.on_failure.as_ref()))
+    /// Every `on_failure` remediation of a setup or teardown entry, with the
+    /// entry it belongs to (`setup step 0`).
+    pub fn remediations(&self) -> impl Iterator<Item = (String, &RemediationConfig)> {
+        let setup = self.setup.iter().enumerate().filter_map(|(i, e)| {
+            e.on_failure
+                .as_ref()
+                .map(|r| (format!("setup step {i}"), r))
+        });
+        let teardown = self.teardown.iter().enumerate().filter_map(|(i, e)| {
+            e.on_failure
+                .as_ref()
+                .map(|r| (format!("teardown step {i}"), r))
+        });
+        setup.chain(teardown)
     }
 
     /// A settings profile serves one agent container at a time, so two steps
@@ -495,7 +491,7 @@ impl Workflow {
             .iter()
             .filter_map(|step| {
                 let profile = step.settings_profile.as_ref().or(default_profile)?;
-                let agent = self.step_agent(step, default_agent)?;
+                let agent = self.agent_for(step.agent.as_deref(), default_agent)?;
                 Some((step, agent, profile, ancestors(&step.name)))
             })
             .collect();

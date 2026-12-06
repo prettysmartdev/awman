@@ -138,6 +138,7 @@ fn admission<'a>(
         profile,
         crate::data::workspace::WorkspaceAccess::ReadWrite,
     )
+    .unwrap()
 }
 
 struct Quiet;
@@ -163,7 +164,13 @@ fn generated_workflow_missing_dockerfiles_do_not_consume_leader_repairs() {
     )) else {
         panic!("project setup must not be sent to the leader for repair");
     };
-    let error = resolve_and_validate_workflow_agents(&workflow, &session, &paths).unwrap_err();
+    let error = resolve_and_validate_workflow_agents(
+        &workflow,
+        &session,
+        scope.default_agent().as_deref(),
+        &paths,
+    )
+    .unwrap_err();
     assert!(error.starts_with("workflow.toml references agents with no Dockerfile in the project:"));
     assert!(error.contains("POST /v1/worker/commands"));
     assert_eq!(repair.attempt(), 0);

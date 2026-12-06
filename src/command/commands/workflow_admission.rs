@@ -17,10 +17,11 @@ use crate::command::commands::launch_policy::{
 use crate::command::dispatch::Engines;
 use crate::command::error::CommandError;
 use crate::data::config::agents::{AcpFallback, LaunchMode};
+use crate::data::config::EffectiveConfig;
 use crate::data::message::{MessageLevel, UserMessage, UserMessageSink};
 use crate::data::session::{AgentName, Session, FALLBACK_AGENT};
 use crate::data::settings_profile::SettingsProfileName;
-use crate::data::workflow_definition::Workflow;
+use crate::data::workflow_definition::{Workflow, WorkflowStep};
 use crate::data::workspace::WorkspaceAccess;
 use crate::engine::error::EngineError;
 
@@ -61,43 +62,64 @@ pub(crate) struct WorkflowAdmission<'a> {
     engines: &'a Engines,
     settings_profile: Option<&'a SettingsProfileName>,
     access: WorkspaceAccess,
+    config: EffectiveConfig,
 }
 
 impl<'a> WorkflowAdmission<'a> {
+    /// `access` is the command's access, already narrowed by a read-only
+    /// lease engine.
     pub(crate) fn new(
         session: &'a Session,
         flags: &'a ExecWorkflowCommandFlags,
         engines: &'a Engines,
         settings_profile: Option<&'a SettingsProfileName>,
         access: WorkspaceAccess,
-    ) -> Self {
-        Self {
+    ) -> Result<Self, CommandError> {
+        Ok(Self {
             session,
             flags,
             engines,
             settings_profile,
             access,
-        }
+            config: workflow_effective_config(session, flags)?,
+        })
     }
 
-    /// The invocation's configured agent (`--agent`, then repo, then global).
-    fn default_agent(&self) -> Result<Option<String>, CommandError> {
-        Ok(workflow_effective_config(self.session, self.flags)?.agent())
+    /// The flags every workflow of the invocation runs with.
+    pub(crate) fn flags(&self) -> &ExecWorkflowCommandFlags {
+        self.flags
+    }
+
+    /// The command's access, before a step's own field narrows it.
+    pub(crate) fn access(&self) -> WorkspaceAccess {
+        self.access
+    }
+
+    /// How many steps may run at once.
+    pub(crate) fn max_concurrent_steps(&self) -> Option<usize> {
+        self.config.max_concurrent_steps()
+    }
+
+    /// The invocation's configured agent (`--agent`, then repo, then global):
+    /// what a step or remediation that names no agent, in a workflow that
+    /// names none, runs.
+    pub(crate) fn default_agent(&self) -> Option<String> {
+        self.config.agent()
     }
 
     /// Every step and `on_failure` agent of `workflow`, by the one precedence
-    /// ([`Workflow::step_agent`]), under the command's access.
+    /// ([`Workflow::agent_for`]), each with the access it will run with.
     pub(crate) fn agents_of(
         &self,
         workflow: &Workflow,
     ) -> Result<Vec<WorkflowAgent>, CommandError> {
-        let config = workflow_effective_config(self.session, self.flags)?;
-        let default = config.agent();
-        let default_model = config.model().is_some() || workflow.model.is_some();
+        let default = self.default_agent();
+        let default_model = self.config.model().is_some() || workflow.model.is_some();
+        let named_plan = self.session.project_membership().is_some() && self.flags.plan;
         let mut agents = Vec::new();
         for step in &workflow.steps {
             let name = workflow
-                .step_agent(step, default.as_deref())
+                .agent_for(step.agent.as_deref(), default.as_deref())
                 .ok_or_else(|| {
                     CommandError::Other(format!(
                         "workflow step '{}' resolves to no agent",
@@ -107,16 +129,16 @@ impl<'a> WorkflowAdmission<'a> {
             agents.push(WorkflowAgent {
                 label: format!("workflow step '{}'", step.name),
                 agent: AgentName::new(name)?,
-                access: step.workspace_access(self.access),
+                access: step_access(step, self.access, named_plan),
                 model_requested: step.model.is_some() || default_model,
             });
         }
-        for remediation in workflow.remediations() {
+        for (label, remediation) in workflow.remediations() {
             let name = workflow
-                .remediation_agent(remediation, default.as_deref())
+                .agent_for(remediation.agent.as_deref(), default.as_deref())
                 .unwrap_or(FALLBACK_AGENT);
             agents.push(WorkflowAgent {
-                label: "on_failure agent".into(),
+                label: format!("{label} on_failure agent"),
                 agent: AgentName::new(name)?,
                 access: self.access,
                 model_requested: remediation.model.is_some() || default_model,
@@ -126,12 +148,12 @@ impl<'a> WorkflowAdmission<'a> {
     }
 
     /// Admit a workflow file: runtime, mount access, transport, settings
-    /// profiles and every agent it launches.
+    /// profiles and every agent it launches. Returns the admitted agents.
     pub(crate) fn check(
         &self,
         workflow: &Workflow,
         sink: &mut dyn UserMessageSink,
-    ) -> Result<(), CommandError> {
+    ) -> Result<Vec<WorkflowAgent>, CommandError> {
         self.check_runtime(Some(workflow))?;
         crate::command::commands::workspace_access::preflight_workflow_access(
             workflow,
@@ -143,12 +165,13 @@ impl<'a> WorkflowAdmission<'a> {
         self.check_transport(&agents, sink)?;
         workflow
             .validate_concurrent_profiles(
-                self.default_agent()?.as_deref(),
+                self.default_agent().as_deref(),
                 self.settings_profile,
-                workflow_effective_config(self.session, self.flags)?.max_concurrent_steps(),
+                self.config.max_concurrent_steps(),
             )
             .map_err(CommandError::from)?;
-        self.check_agents(&agents)
+        self.check_agents(&agents)?;
+        Ok(agents)
     }
 
     /// Admit a dynamic run before its leader runs: the leader and every agent
@@ -203,7 +226,7 @@ impl<'a> WorkflowAdmission<'a> {
         agents: &[WorkflowAgent],
         sink: &mut dyn UserMessageSink,
     ) -> Result<(), CommandError> {
-        let config = workflow_effective_config(self.session, self.flags)?;
+        let config = &self.config;
         if config.launch_mode() != LaunchMode::Acp {
             return Ok(());
         }
@@ -284,8 +307,33 @@ pub(crate) fn workflow_agent_policy(
     )
 }
 
+/// The access one workflow step's agent runs with: the step's own field and
+/// the command's access combine (read-only wins), and a named project's
+/// `--plan` makes every project mount read-only (§22.6). Admission and the
+/// step factory both use this, so a refusal admission would raise is never
+/// first met mid-run.
+pub(crate) fn step_access(
+    step: &WorkflowStep,
+    command: WorkspaceAccess,
+    named_plan: bool,
+) -> WorkspaceAccess {
+    crate::command::commands::exec_workflow::project::project_plan_access(
+        step.workspace_access(command),
+        named_plan,
+    )
+}
+
+/// A policy refusal met inside the workflow engine, which speaks
+/// [`EngineError`]: an engine refusal keeps its type.
+pub(crate) fn engine_refusal(error: CommandError) -> EngineError {
+    match error {
+        CommandError::Engine(e) => e,
+        other => EngineError::Other(other.to_string()),
+    }
+}
+
 /// A refusal names the agent it refused; typed refusals keep their type.
-fn name_refusal(error: CommandError, label: &str) -> CommandError {
+pub(crate) fn name_refusal(error: CommandError, label: &str) -> CommandError {
     match error {
         CommandError::Engine(EngineError::AgentModeUnsupported {
             agent,

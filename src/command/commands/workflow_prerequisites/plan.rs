@@ -33,13 +33,12 @@ impl WorkflowPreflightPlan {
     ) -> Result<Self, CommandError> {
         let config = workflow_effective_config(session, flags)?;
         let default = config.agent();
+        // Every agent the workflow launches, by the precedence admission and
+        // the engine use (`Workflow::agent_for`).
         let mut agents = Vec::new();
         for step in &workflow.steps {
-            let agent = step
-                .agent
-                .as_deref()
-                .or(workflow.agent.as_deref())
-                .or(default.as_deref())
+            let agent = workflow
+                .agent_for(step.agent.as_deref(), default.as_deref())
                 .ok_or_else(|| {
                     CommandError::Other(format!(
                         "workflow step '{}' resolves to no agent",
@@ -48,25 +47,11 @@ impl WorkflowPreflightPlan {
                 })?;
             agents.push(agent.to_owned());
         }
-        // Phase remediation launches agents too. Match the engine's
-        // on_failure precedence (explicit → workflow → claude).
-        for remediation in workflow
-            .setup
-            .iter()
-            .filter_map(|entry| entry.on_failure.as_ref())
-            .chain(
-                workflow
-                    .teardown
-                    .iter()
-                    .filter_map(|entry| entry.on_failure.as_ref()),
-            )
-        {
+        for (_, remediation) in workflow.remediations() {
             agents.push(
-                remediation
-                    .agent
-                    .as_deref()
-                    .or(workflow.agent.as_deref())
-                    .unwrap_or("claude")
+                workflow
+                    .agent_for(remediation.agent.as_deref(), default.as_deref())
+                    .unwrap_or(crate::data::session::FALLBACK_AGENT)
                     .to_owned(),
             );
         }

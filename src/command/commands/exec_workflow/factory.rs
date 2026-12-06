@@ -19,13 +19,72 @@ fn workflow_step_stuck_timeout() -> std::time::Duration {
 // Passed to `AgentInstance::run_with_frontend`. Unlike the deleted
 // `WorkflowProxy`, this is not a pure forwarder and the blanket
 // `AgentFrontend for Arc<Mutex<Box<_>>>` impl cannot replace it: it owns
-// per-container state (the I/O pairing below and the ACP PTY suppression in
-// `take_io`). Everything that *is* pure forwarding goes through the blanket
+// per-container state (the I/O pairing below). Everything that *is* pure forwarding goes through the blanket
 // impl on `self.frontend`.
+
+/// A launch's reports, held while it builds and replayed into the shared
+/// frontend afterwards, so parallel steps' output is never blocked behind
+/// another step's build.
+#[derive(Default)]
+pub(crate) struct BufferedLaunchReports(Vec<BufferedReport>);
+
+enum BufferedReport {
+    Message(UserMessage),
+    WorkspaceAccess(crate::data::workspace::WorkspaceAccess, Option<String>),
+    AgentPolicy(crate::data::agent_policy::ResolvedAgentPolicy, Option<String>),
+    Launch(crate::data::launch_metadata::LaunchFacts),
+}
+
+impl BufferedLaunchReports {
+    /// Replay every report, in order, under one lock.
+    pub(crate) fn replay(self, frontend: &SharedWorkflowFrontend) {
+        let mut frontend = frontend.lock().unwrap();
+        for report in self.0 {
+            match report {
+                BufferedReport::Message(m) => frontend.write_message(m),
+                BufferedReport::WorkspaceAccess(access, step) => {
+                    frontend.report_workspace_access(access, step.as_deref())
+                }
+                BufferedReport::AgentPolicy(policy, step) => {
+                    frontend.report_agent_policy(policy, step.as_deref())
+                }
+                BufferedReport::Launch(facts) => frontend.report_launch(facts),
+            }
+        }
+    }
+}
+
+impl crate::data::message::UserMessageSink for BufferedLaunchReports {
+    fn write_message(&mut self, message: UserMessage) {
+        self.0.push(BufferedReport::Message(message));
+    }
+    fn replay_queued(&mut self) {}
+}
+
+impl crate::command::launch::LaunchReports for BufferedLaunchReports {
+    fn report_workspace_access(
+        &mut self,
+        access: crate::data::workspace::WorkspaceAccess,
+        step: Option<&str>,
+    ) {
+        self.0
+            .push(BufferedReport::WorkspaceAccess(access, step.map(str::to_owned)));
+    }
+    fn report_agent_policy(
+        &mut self,
+        policy: crate::data::agent_policy::ResolvedAgentPolicy,
+        step: Option<&str>,
+    ) {
+        self.0
+            .push(BufferedReport::AgentPolicy(policy, step.map(str::to_owned)));
+    }
+    fn report_launch(&mut self, facts: crate::data::launch_metadata::LaunchFacts) {
+        self.0.push(BufferedReport::Launch(facts));
+    }
+}
 
 pub(crate) struct AgentFrontendProxy {
     frontend: SharedWorkflowFrontend,
-    acp: bool,
     /// Each workflow container must receive the I/O sink paired with its own
     /// `Running { container_name }` callback. Keeping the taken I/O on this
     /// per-container proxy prevents parallel workflow steps from consuming a
@@ -45,10 +104,9 @@ pub(crate) struct AgentFrontendProxy {
 }
 
 impl AgentFrontendProxy {
-    pub(crate) fn new(frontend: SharedWorkflowFrontend, acp: bool) -> Self {
+    pub(crate) fn new(frontend: SharedWorkflowFrontend) -> Self {
         Self {
             frontend,
-            acp,
             io: None,
             io_taken: false,
             output_format: Default::default(),
@@ -131,18 +189,13 @@ impl AgentFrontend for AgentFrontendProxy {
     }
 
     fn take_io(&mut self) -> crate::engine::agent_runtime::frontend::AgentIo {
-        let mut io = self.io.take().unwrap_or_else(|| {
+        let io = self.io.take().unwrap_or_else(|| {
             self.with_attributed(|frontend| {
                 frontend.set_agent_output_format(self.output_format);
                 frontend.take_io()
             })
         });
         self.io_taken = true;
-        if self.acp {
-            // ACP framing is line-delimited JSON, never a PTY stream.
-            io.initial_size = None;
-            io.resize = None;
-        }
         io
     }
 
@@ -239,6 +292,10 @@ pub(crate) struct CommandLayerFactory {
     /// A Default run's linked worktree points at its repository's common Git
     /// directory; every agent step mounts it, as chat and phases do.
     pub(crate) worktree_git_mount: Option<crate::engine::overlay::DirectorySpec>,
+    /// Roots an authentication-recovery ping never resolves its executable
+    /// from: the run's checkouts and every root the plan mounts
+    /// ([`ping_excluded_roots`](crate::command::launch::credentials::ping_excluded_roots)).
+    pub(crate) ping_excluded_roots: Vec<PathBuf>,
 }
 
 /// The plan and working directory one workflow agent launches with, mounting
@@ -336,16 +393,15 @@ impl CommandLayerFactory {
         runtime: &WorkflowRuntimeContext,
         substitution: crate::data::workflow_prompt_template::Substitution,
     ) -> Result<crate::engine::agent_runtime::execution::AgentExecution, EngineError> {
-        // Read-only workspace (WI 0152): the step's own field, the command
-        // flag and a read-only lease engine combine; read-only always wins.
-        let mut workspace_access = crate::command::commands::workspace_access::effective_access(
-            step.workspace_access(self.workspace_access),
-            &self.engines.agent_engine,
+        // The access workflow admission admitted this step with.
+        let workspace_access = crate::command::commands::workflow_admission::step_access(
+            step,
+            crate::command::commands::workspace_access::effective_access(
+                self.workspace_access,
+                &self.engines.agent_engine,
+            ),
+            self.project_plan.is_some() && self.flags.plan,
         );
-        // Named `--plan` narrows every project mount to read-only (§22.6).
-        if self.project_plan.is_some() && self.flags.plan {
-            workspace_access = crate::data::workspace::WorkspaceAccess::ReadOnly;
-        }
         let (step_plan, step_cwd) = step_project_view(
             self.project_plan.as_ref(),
             step.repo.as_deref(),
@@ -496,7 +552,7 @@ impl CommandLayerFactory {
             workspace_access,
             runtime.step_model.is_some(),
         )
-        .map_err(|e| EngineError::Other(e.to_string()))?;
+        .map_err(crate::command::commands::workflow_admission::engine_refusal)?;
         {
             let mut frontend = self.shared.lock().unwrap();
             for note in &outcome.notices {
@@ -598,6 +654,7 @@ impl CommandLayerFactory {
             Some(step_name) => facts.for_step(step_name),
             None => facts,
         };
+        let mut reports = BufferedLaunchReports::default();
         let instance = crate::command::launch::build_agent(
             &self.engines,
             crate::command::launch::BuildRequest {
@@ -612,13 +669,11 @@ impl CommandLayerFactory {
                 facts,
                 squad: self.squad_identity.as_ref(),
             },
-            self.shared.lock().unwrap().as_mut(),
-        )?;
-        let proxy = AgentFrontendProxy::new(
-            self.shared.clone(),
-            run_opts.launch_mode == crate::data::config::agents::LaunchMode::Acp,
-        )
-        .with_source(runtime.source.clone());
+            &mut reports,
+        );
+        reports.replay(&self.shared);
+        let instance = instance?;
+        let proxy = AgentFrontendProxy::new(self.shared.clone()).with_source(runtime.source.clone());
         if let Some(profile) = profile.get_mut() {
             let redaction = instance.output_redaction();
             redaction.absorb(&proxy.output_redaction());
@@ -739,12 +794,11 @@ impl AgentExecutionFactory for CommandLayerFactory {
         let Some(monitor) = self.engines.credential_monitor.clone() else {
             return Ok(false);
         };
-        let mut roots = vec![self.image_git_root.clone()];
-        if let Some(plan) = &self.project_plan {
-            roots.extend(plan.host_roots());
-        }
-        let outcome =
-            crate::command::launch::credentials::refresh_blocking(monitor, agent.clone(), roots);
+        let outcome = crate::command::launch::credentials::refresh_blocking(
+            monitor,
+            agent.clone(),
+            self.ping_excluded_roots.clone(),
+        );
         if let Some(warning) = crate::command::launch::credentials::refresh_warning(&outcome) {
             self.shared.lock().unwrap().write_message(UserMessage {
                 level: MessageLevel::Warning,

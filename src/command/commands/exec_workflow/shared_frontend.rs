@@ -56,10 +56,13 @@ impl SharedWorkflowFrontend {
 
     /// Git probes and interactive answers use the same blocking boundary as
     /// worktree creation, so waiting for a person cannot stall the runtime.
-    pub(crate) async fn resolve_project_source_statuses(
+    /// Review a named project's source statuses, then return the run's
+    /// primary lifecycle: the project's, else `fallback` (a Default run's).
+    pub(crate) async fn review_sources_for_primary(
         &self,
         set: &mut Option<ProjectWorktreeSet>,
-    ) -> Result<(), CommandError> {
+        fallback: WorktreeLifecycle,
+    ) -> Result<WorktreeLifecycle, CommandError> {
         if let Some(mut project) = set.take() {
             let frontend = self.clone();
             *set = Some(
@@ -73,7 +76,10 @@ impl SharedWorkflowFrontend {
                 })??,
             );
         }
-        Ok(())
+        Ok(set
+            .as_ref()
+            .and_then(|set| set.primary_lifecycle())
+            .unwrap_or(fallback))
     }
 
     pub(crate) async fn prepare_worktree(

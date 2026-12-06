@@ -176,16 +176,15 @@ impl Command for ExecWorkflowCommand {
         // Admission: every refusal this workflow can meet (runtime, mount
         // access, transport, settings profiles, every agent's modes), before
         // prerequisites, mount scope, worktrees, images or any step.
-        let admission = crate::command::commands::workflow_admission::WorkflowAdmission::new(
-            &self.session,
-            &self.flags,
-            &self.engines,
-            self.settings_profile.as_ref(),
-            command_access,
-        );
         let launch_agents = match frontend.with(|frontend| {
-            admission.check(&workflow, frontend)?;
-            admission.agents_of(&workflow)
+            crate::command::commands::workflow_admission::WorkflowAdmission::new(
+                &self.session,
+                &self.flags,
+                &self.engines,
+                self.settings_profile.as_ref(),
+                command_access,
+            )?
+            .check(&workflow, frontend)
         }) {
             Ok(agents) => workflow_launch_agents(&agents),
             Err(e) => {
@@ -221,12 +220,18 @@ impl Command for ExecWorkflowCommand {
             PrerequisiteStart::CheckOnly(outcome) => return Ok(outcome),
         };
 
-        // Track whether the vendor deprecation warning has already been emitted
-        // so we never fire it twice (early CLI check + post-load TOML scan).
-        let mut deprecation_warned = false;
-        if let Some(agent) = self.flags.agent.as_deref() {
-            deprecation_warned =
-                frontend.with(|frontend| emit_deprecation_warning(agent, frontend));
+        // One vendor deprecation warning at most: `--agent` first, then the
+        // agents admission resolved for this workflow.
+        let deprecated = self
+            .flags
+            .agent
+            .iter()
+            .cloned()
+            .chain(launch_agents.iter().map(|a| a.as_str().to_owned()));
+        for agent in deprecated {
+            if frontend.with(|frontend| emit_deprecation_warning(&agent, frontend)) {
+                break;
+            }
         }
 
         // Emit deprecation warnings for legacy config fields.
@@ -239,25 +244,11 @@ impl Command for ExecWorkflowCommand {
             });
         }
 
-        // After load: scan the workflow's per-step and workflow-level agents,
-        // plus the session default (used when neither step nor workflow set an
-        // agent). Per-step resolution mirrors WorkflowEngine::resolve_agent so
-        // the warning fires for the same agent the engine will actually launch.
-        if !deprecation_warned {
-            for agent in workflow_agents(&workflow, &self.session) {
-                if frontend.with(|frontend| emit_deprecation_warning(&agent, frontend)) {
-                    deprecation_warned = true;
-                    break;
-                }
-            }
-        }
-
         // Warn (don't error) when context(workflow) appears in a setup or
         // teardown step's overlays — workflow step progression state is not
         // available during those phases, so the dynamic prompt fields will
         // be empty.
         frontend.with(|frontend| warn_context_workflow_in_phase(&workflow, frontend));
-        let _ = deprecation_warned;
 
         // 2. Resolve mount scope — confirm with the user when cwd differs from git root.
         let cwd = self.session.working_dir().to_path_buf();
@@ -426,13 +417,9 @@ impl Command for ExecWorkflowCommand {
             state_resume_settled = true;
             resumed_run = resumed;
 
-            frontend
-                .resolve_project_source_statuses(&mut project_worktrees)
+            let lifecycle = frontend
+                .review_sources_for_primary(&mut project_worktrees, lifecycle)
                 .await?;
-            let lifecycle = project_worktrees
-                .as_ref()
-                .and_then(|set| set.primary_lifecycle())
-                .unwrap_or(lifecycle);
             primary_existed = lifecycle.worktree_path().exists();
             let prepared_worktree = frontend
                 .prepare_worktree(

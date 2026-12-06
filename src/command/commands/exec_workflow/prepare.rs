@@ -352,25 +352,12 @@ pub(crate) async fn execute_prepared_with_outputs(
             .review(&prepared.workflow, prepared.original_session.env())
             .map_err(CommandError::Other)?;
     }
-    // Read-only workspace (WI 0152): the last check before outputs, setup or
-    // any step. The plain path already ran it after loading the file; this is
-    // the only check a generated (dynamic) workflow's read-only steps get.
+    // Every workflow reaching here was admitted (`WorkflowAdmission::check`:
+    // static, resumed and generated alike) under this access.
     let workspace_access = crate::command::commands::workspace_access::effective_access(
         workspace_access,
         &engines.agent_engine,
     );
-    if let Err(e) = crate::command::commands::workspace_access::preflight_workflow_access(
-        &prepared.workflow,
-        workspace_access,
-        flags.allow_docker,
-        engines.runtime.as_ref(),
-    ) {
-        frontend.write_message(UserMessage {
-            level: MessageLevel::Error,
-            text: format!("exec workflow: {e}"),
-        });
-        return Err(e);
-    }
     if let Some(dir) = output_dir {
         crate::data::fs::command_outputs::prepare_output_dir(dir, false).map_err(|e| {
             CommandError::Other(format!(
@@ -696,6 +683,14 @@ pub(crate) async fn execute_prepared_with_outputs(
             worktree_git_mount: worktree_git_mount
                 .as_ref()
                 .map(crate::command::commands::worktree_overlay::agent_git_mount),
+            ping_excluded_roots: {
+                let mut roots = crate::command::launch::credentials::ping_excluded_roots(
+                    &session,
+                    project_plan.as_deref(),
+                );
+                roots.push(git_root_for_scope.clone());
+                roots
+            },
         };
         let publication_grants = match &project_plan {
             Some(plan) => super::publication::prepare_requests(
@@ -1733,10 +1728,7 @@ pub(crate) fn workflow_flag_config(
     }
 }
 
-/// Resolve launch mode for every main workflow step before the engine is
-/// constructed.  Returning a complete map makes the result immutable command
-/// policy: a later step cannot discover an unsupported ACP agent after an
-/// earlier step has already launched.
+/// Warn when `agent` is a deprecated vendor name; returns whether it warned.
 pub(crate) fn emit_deprecation_warning(agent: &str, sink: &mut dyn UserMessageSink) -> bool {
     let Ok(agent) = crate::data::session::AgentName::new(agent) else {
         return false;
@@ -1835,30 +1827,6 @@ pub(crate) fn finalize_policy(
     }
 }
 
-/// Every agent the workflow will actually launch, under the same precedence
-/// the workflow engine uses (`step.agent` > `workflow.agent` > session
-/// default), in first-seen order.
-///
-/// Was a one-agent hard-coded question (F-32). The caller now asks the per-agent table
-/// whether each one carries a deprecation note.
-pub(crate) fn workflow_agents(workflow: &Workflow, session: &Session) -> Vec<String> {
-    let workflow_default = workflow.agent.as_deref();
-    let session_default = session.default_agent().map(|a| a.as_str().to_string());
-    let mut seen: Vec<String> = Vec::new();
-    for step in &workflow.steps {
-        let resolved = step
-            .agent
-            .as_deref()
-            .or(workflow_default)
-            .or(session_default.as_deref());
-        if let Some(agent) = resolved {
-            if !seen.iter().any(|a| a == agent) {
-                seen.push(agent.to_string());
-            }
-        }
-    }
-    seen
-}
 
 /// Resolve the base image tag for setup/teardown containers.
 /// Checks effective config, falls back to the project image tag convention.

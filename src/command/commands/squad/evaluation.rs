@@ -618,6 +618,34 @@ impl LocalTaskEvaluator {
             session.default_agent().map(|a| a.as_str()),
         )?;
         let agent = AgentName::new(leader.agent.clone()).map_err(CommandError::Data)?;
+        // The policy step every launch uses, before any image, overlay or
+        // credential work. The leader runs under squad's implied yolo, which
+        // never authorizes a strict-mode agent and is not in effect for an
+        // agent with no yolo flags.
+        let leader_policy = crate::command::commands::LaunchPolicy::for_session(&session)
+            .resolve_agent_policy(
+                crate::command::commands::launch_policy::AgentPolicyRequest {
+                    agent: &agent,
+                    plan: false,
+                    yolo: crate::command::commands::launch_policy::ModeRequest {
+                        value: true,
+                        explicit: false,
+                    },
+                    auto: Default::default(),
+                    requested_access: workspace_access,
+                    launch: crate::command::commands::launch_policy::LaunchModeDecision::Stdio,
+                    allow_docker: false,
+                    non_interactive: interaction.is_headless(),
+                    model_requested: leader.model.is_some(),
+                },
+                &self.engines.agent_engine,
+            )
+            .map_err(|e| {
+                crate::command::commands::workflow_admission::name_refusal(e, "squad leader")
+            })?;
+        for notice in &leader_policy.notices {
+            sink.write_message(notice.clone());
+        }
         // Tell the scheduler which agent/model this run actually uses, so its
         // running-agent log reports the resolution rather than re-deriving it
         // (F-46).
@@ -757,60 +785,52 @@ impl LocalTaskEvaluator {
         // would. A daemon without access to them (for example, started where
         // the keychain is locked) fails the evaluation with that reason.
         // The credentials step every launch shares (refreshed near expiry).
-        let credentials = crate::command::launch::credentials::launch_credentials(
-            &self.engines,
-            &launch_engine,
-            &session,
-            workspace_plan.as_deref(),
-            &agent,
-        )
-        .map_err(|e| {
-            crate::engine::error::EngineError::Other(format!(
-                "squad leader '{}': cannot resolve agent credentials in the squad daemon: {e}",
-                agent.as_str()
-            ))
-        })?;
+        let credentials = {
+            let (engines, launch_engine, session, plan, leader) = (
+                self.engines.clone(),
+                Arc::clone(&launch_engine),
+                session.clone(),
+                workspace_plan.clone(),
+                agent.clone(),
+            );
+            tokio::task::spawn_blocking(move || {
+                crate::command::launch::credentials::launch_credentials(
+                    &engines,
+                    &launch_engine,
+                    &session,
+                    plan.as_deref(),
+                    &leader,
+                )
+            })
+            .await
+            .map_err(|e| CommandError::Other(format!("resolving credentials failed: {e}")))?
+            .map_err(|e| {
+                crate::engine::error::EngineError::Other(format!(
+                    "squad leader '{}': cannot resolve agent credentials in the squad daemon: {e}",
+                    agent.as_str()
+                ))
+            })?
+        };
         if let Some(warning) = &credentials.warning {
             tracing::warn!(task = %task.name, "squad leader: {warning}");
         }
         let credentials = credentials.credentials;
-        // The policy step every launch uses. The leader runs under squad's
-        // implied yolo, which never authorizes a strict-mode agent and is
-        // not in effect for an agent with no yolo flags.
-        let leader_policy =
-            crate::command::commands::launch_policy::LaunchPolicy::for_session(&session)
-                .resolve_agent_policy(
-                    crate::command::commands::launch_policy::AgentPolicyRequest {
-                        agent: &agent,
-                        plan: false,
-                        yolo: crate::command::commands::launch_policy::ModeRequest {
-                            value: true,
-                            explicit: false,
-                        },
-                        auto: Default::default(),
-                        requested_access: workspace_access,
-                        launch: crate::command::commands::launch_policy::LaunchModeDecision::Stdio,
-                        allow_docker: false,
-                        non_interactive: interaction.is_headless(),
-                        model_requested: leader.model.is_some(),
-                    },
-                    &self.engines.agent_engine,
-                )
-                .map_err(|e| {
-                    crate::engine::error::EngineError::Other(format!(
-                        "squad leader '{}': {e}",
-                        agent.as_str()
-                    ))
-                })?;
-        for notice in &leader_policy.notices {
-            sink.write_message(notice.clone());
-        }
         let identity = crate::engine::squad::launcher::SquadContainerIdentity::new(
             task.name.clone(),
             session.id().to_string(),
         );
 
         let generated_path = request.task_dir.join("workflow.toml");
+        // Each generated workflow is admitted with the flags it will run
+        // with, so the leader repairs every refusal before the run starts.
+        let run_flags = squad_workflow_flags(&generated_path, task, interaction);
+        let admission = crate::command::commands::workflow_admission::WorkflowAdmission::new(
+            &session,
+            &run_flags,
+            &self.engines,
+            None,
+            workspace_access,
+        )?;
         let mut repair = WorkflowRepairLoop::new(generated_path.clone(), prompt);
 
         // The first attempt's verdict reason, kept for the run row once the
@@ -1002,17 +1022,6 @@ impl LocalTaskEvaluator {
                 }
             }
 
-            // Admitted with the flags the generated workflow will run with,
-            // so the leader repairs every refusal before the run starts.
-            let run_flags =
-                squad_workflow_flags(&generated_path, task.uses_worktree(), &task.overlays, None);
-            let admission = crate::command::commands::workflow_admission::WorkflowAdmission::new(
-                &session,
-                &run_flags,
-                &self.engines,
-                None,
-                crate::data::workspace::WorkspaceAccess::ReadWrite,
-            );
             match repair.record(validate_generated_workflow(
                 &generated_path,
                 &session,
@@ -1052,6 +1061,7 @@ impl LocalTaskEvaluator {
             crate::command::commands::exec_workflow::resolve_and_validate_workflow_agents(
                 &workflow,
                 &session,
+                admission.default_agent().as_deref(),
                 &dockerfiles,
             )
             .map_err(CommandError::Other)?;
@@ -1172,13 +1182,7 @@ impl LocalTaskEvaluator {
                 &options.policy,
             )?;
         }
-        let mut workflow_flags = squad_workflow_flags(
-            generated_path,
-            uses_worktree,
-            &task.overlays,
-            task.prerequisites.clone().map(Box::new),
-        );
-        workflow_flags.non_interactive = interaction.is_headless();
+        let workflow_flags = squad_workflow_flags(generated_path, task, interaction);
         if session.project_membership().is_some() {
             return Err(CommandError::ProjectRemoteMissing {reason:"project squad workflow execution requires the shared admitted-snapshot workflow input".into()});
         }
@@ -1425,10 +1429,12 @@ fn collect_task_overlays(
 /// "no worktree requested" branch rather than a squad-specific bypass.
 fn squad_workflow_flags(
     workflow_path: &Path,
-    uses_worktree: bool,
-    overlays: &[String],
-    prerequisites: Option<Box<crate::data::config::workflows::PrerequisitePolicy>>,
+    task: &Task,
+    interaction: InteractionDecision,
 ) -> ExecWorkflowCommandFlags {
+    let uses_worktree = task.uses_worktree();
+    let overlays = &task.overlays;
+    let prerequisites = task.prerequisites.clone().map(Box::new);
     ExecWorkflowCommandFlags {
         prerequisites: Default::default(),
         // The task's stored prerequisite decisions (WI 0149), layered under
@@ -1437,7 +1443,7 @@ fn squad_workflow_flags(
         squad_task_prerequisites: prerequisites,
         workflow: Some(workflow_path.to_path_buf()),
         work_item: None,
-        non_interactive: false,
+        non_interactive: interaction.is_headless(),
         plan: false,
         allow_docker: false,
         worktree: uses_worktree,

@@ -351,11 +351,11 @@ pub fn admit(
             "an existing invocation token must be resumed, never re-admitted",
         ));
     }
-    if agents.is_empty() {
+    let Some(primary_agent) = agents.first().cloned() else {
         return Err(refused(
             "project admission requires the complete agent pool",
         ));
-    }
+    };
     let store = ProjectStore::from_env(seed.env())?;
     let (pin, record) = ProjectSessionBinder::new(&store, &engines.git_engine)
         .with_env(seed.env())
@@ -486,10 +486,7 @@ pub fn admit(
     bind_images(&mut session, &snapshot, agents)?;
     let skill_destinations = skill_destinations(engines, &session, agents)?;
     Ok(AdmittedProjectJob {
-        primary_agent: agents
-            .first()
-            .cloned()
-            .ok_or_else(|| refused("a project job names no agent"))?,
+        primary_agent,
         snapshot,
         contexts,
         session,
@@ -523,6 +520,10 @@ pub fn resume(
     agents: &[AgentName],
 ) -> Result<AdmittedProjectJob, CommandError> {
     job.validate()?;
+    let primary_agent = agents
+        .first()
+        .cloned()
+        .ok_or_else(|| refused("a project job names no agent"))?;
     let reference = job
         .project
         .as_ref()
@@ -619,10 +620,7 @@ pub fn resume(
     )?;
     let skill_destinations = skill_destinations(engines, &session, agents)?;
     Ok(AdmittedProjectJob {
-        primary_agent: agents
-            .first()
-            .cloned()
-            .ok_or_else(|| refused("a project job names no agent"))?,
+        primary_agent,
         snapshot,
         contexts,
         session,

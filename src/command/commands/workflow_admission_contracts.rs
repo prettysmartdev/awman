@@ -76,8 +76,9 @@ fn check(
     let engines = Engines::for_env(session.env().clone()).unwrap();
     let workflow =
         Workflow::parse(toml, crate::data::workflow_definition::WorkflowFormat::Toml).unwrap();
-    WorkflowAdmission::new(&session, flags, &engines, None, WorkspaceAccess::ReadWrite)
+    WorkflowAdmission::new(&session, flags, &engines, None, WorkspaceAccess::ReadWrite)?
         .check(&workflow, &mut Quiet)
+        .map(drop)
 }
 
 #[test]
@@ -117,11 +118,12 @@ fn an_on_failure_agent_defaults_to_the_configured_agent_and_is_admitted_too() {
     let workflow =
         Workflow::parse(toml, crate::data::workflow_definition::WorkflowFormat::Toml).unwrap();
     let admission =
-        WorkflowAdmission::new(&session, &flags, &engines, None, WorkspaceAccess::ReadWrite);
+        WorkflowAdmission::new(&session, &flags, &engines, None, WorkspaceAccess::ReadWrite)
+            .unwrap();
     let agents = admission.agents_of(&workflow).unwrap();
     let remediation = agents
         .iter()
-        .find(|a| a.label == "on_failure agent")
+        .find(|a| a.label == "setup step 0 on_failure agent")
         .expect("the on_failure agent is admitted");
     // `--agent codex` is the invocation's configured agent; not `claude`.
     assert_eq!(remediation.agent.as_str(), "codex");
