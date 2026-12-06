@@ -16,7 +16,9 @@ use tokio_util::sync::CancellationToken;
 use super::admit::{Admitted, Transport};
 use super::tail::LaunchTail;
 use super::{SessionLaunch, SessionLaunchFrontend, SessionLaunchOutcome, Started};
-use crate::command::automation::launch::{HeadlessRun, StartRequest};
+use crate::command::automation::launch::{
+    stop_by_deadline, wait_dropped, HeadlessRun, StartRequest,
+};
 use crate::command::commands::agent_setup::{cancelled_message, stop_failed_message};
 use crate::command::commands::launch_policy::LaunchPolicy;
 use crate::command::dispatch::Engines;
@@ -68,7 +70,9 @@ pub(crate) async fn run(
     if let Some(finished) = &tail.automation_finished {
         crate::command::automation::launch::into_command_result(finished)?;
     }
-    let exit_code = crate::command::dispatch::outcomes::agent_exit_code(ran.exit, ran.cancelled)?;
+    // A failed wait is never an absent, successful exit.
+    let exit_code = ran.code();
+    ran.exit.map_err(CommandError::RuntimeWaitFailed)?;
     Ok(SessionLaunchOutcome {
         automation: tail
             .automation_finished
@@ -79,12 +83,14 @@ pub(crate) async fn run(
             .as_ref()
             .and_then(|f| f.final_message.clone()),
         agent: Some(admitted.agent.as_str().to_string()),
-        exit_code,
+        exit_code: Some(exit_code),
     })
 }
 
 impl Ran {
-    /// The exit code a frontend's session window reports when released.
+    /// The launch's exit code, which a frontend's session window also
+    /// reports when released: a provider's nonzero exit as it is, otherwise
+    /// cancellation, otherwise the exit.
     fn code(&self) -> i32 {
         session_exit_code(&self.exit, self.cancelled)
     }
@@ -119,13 +125,13 @@ fn start_request<'a>(
         profile,
         policy: &route.admitted.policy.policy,
         mode,
-        requested_native: route.intent.profile.agent_session.clone(),
+        requested_native: route.intent.flags.profile.agent_session.clone(),
         runtime: route.engines.runtime.runtime_name().to_string(),
         host,
         initial_task: interactive.then(|| route.intent.task.clone()).flatten(),
         interactive,
         channel: interactive
-            .then(|| started.automation_channel.clone())
+            .then(|| started.run_opts.automation_channel.clone())
             .flatten(),
     })
 }
@@ -250,7 +256,7 @@ fn report_diagnostics(
     frontend: &mut dyn SessionLaunchFrontend,
 ) {
     for message in session.take_diagnostics() {
-        frontend.report_diagnostic(message);
+        frontend.write_message(message);
     }
 }
 
@@ -278,7 +284,7 @@ async fn interactive_automation(
     )?)?;
     let io = frontend.begin_agent_session();
     let launched = tail.launch_marker();
-    let (exit, finished) = crate::command::automation::launch::run_interactive(
+    let end = crate::command::automation::launch::run_interactive(
         run,
         started.instance,
         io,
@@ -291,11 +297,18 @@ async fn interactive_automation(
         },
     )
     .await;
+    let label = route.intent.label();
+    if end.finished.cancelled {
+        frontend.write_message(cancelled_message(&label));
+    }
+    if let Some(error) = &end.stop_failed {
+        frontend.write_message(stop_failed_message(&label, error));
+    }
     let ran = Ran {
-        exit,
-        cancelled: finished.cancelled,
+        exit: end.exit,
+        cancelled: end.finished.cancelled,
     };
-    tail.automation_finished = Some(finished);
+    tail.automation_finished = Some(end.finished);
     frontend.wait_output_drained().await;
     frontend.finish_agent_session(ran.code());
     Ok(ran)
@@ -354,11 +367,6 @@ async fn headless_automation(
     tokio::spawn(async move {
         let _ = wait_tx.send(execution.wait().await);
     });
-    let dropped = || -> Exit {
-        Err(EngineError::Other(
-            "agent wait task dropped unexpectedly".into(),
-        ))
-    };
     let startup_expiry: Pin<Box<dyn Future<Output = ()> + Send>> =
         Box::pin(run.startup_expiry(&tail.native_stream));
     let cancel_budget = run.cancel_timeout();
@@ -373,7 +381,7 @@ async fn headless_automation(
     } else {
         tokio::select! {
             biased;
-            result = &mut wait_rx => Ok(result.unwrap_or_else(|_| dropped())),
+            result = &mut wait_rx => Ok(result.unwrap_or_else(|_| wait_dropped())),
             _ = async { tokio::select! { _ = cancel.cancelled() => {}, _ = mismatch.cancelled() => {} } } => Err(Interrupt::Cancel),
             _ = startup_expiry => Err(Interrupt::Startup),
         }
@@ -402,28 +410,22 @@ async fn headless_automation(
                 level: MessageLevel::Warning,
                 text,
             });
-            // Bounded: a hung runtime cannot hold the saved deadline.
-            let deadline = tokio::time::Instant::now() + cancel_budget;
-            if let Err(error) = stop_cancelled_agent(
+            let stopped = stop_by_deadline(
                 engines.runtime.clone(),
                 handle,
                 cancel_handle.take(),
-                Some(deadline),
+                &mut wait_rx,
+                tokio::time::Instant::now() + cancel_budget,
             )
-            .await
-            {
-                frontend.write_message(stop_failed_message(&intent.label(), &error));
+            .await;
+            if let Some(error) = &stopped.stop_failed {
+                frontend.write_message(stop_failed_message(&intent.label(), error));
             }
-            match tokio::time::timeout_at(deadline, &mut wait_rx).await {
-                Ok(result) => result.unwrap_or_else(|_| dropped()),
-                Err(_) => {
-                    // Publish by the deadline; the cleanup obligation stays.
-                    run.cleanup_pending();
-                    Err(EngineError::Other(
-                        "the agent did not stop before the cancellation deadline".into(),
-                    ))
-                }
+            if stopped.cleanup_pending {
+                // Published by the deadline; the cleanup obligation stays.
+                run.cleanup_pending();
             }
+            stopped.exit
         }
     };
     tail.automation_finished = Some(run.finish(&tail.native_stream, &exit, cancelled).await);
@@ -431,4 +433,69 @@ async fn headless_automation(
         return Err(error);
     }
     Ok(Ran { exit, cancelled })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn exit(code: i32) -> Exit {
+        let now = chrono::DateTime::from_timestamp(0, 0).unwrap();
+        Ok(AgentExitInfo {
+            exit_code: code,
+            signal: None,
+            started_at: now,
+            ended_at: now,
+        })
+    }
+
+    #[test]
+    fn a_provider_failure_survives_cancellation_and_a_clean_cancel_is_130() {
+        for cancelled in [true, false] {
+            for code in [1, 17, 42, 130, 255] {
+                let ran = Ran {
+                    exit: exit(code),
+                    cancelled,
+                };
+                assert_eq!(ran.code(), code);
+            }
+        }
+        let cancelled = Ran {
+            exit: exit(0),
+            cancelled: true,
+        };
+        assert_eq!(cancelled.code(), 130);
+        let clean = Ran {
+            exit: exit(0),
+            cancelled: false,
+        };
+        assert_eq!(clean.code(), 0);
+    }
+
+    #[test]
+    fn a_failed_wait_is_a_failed_command_that_keeps_its_engine_error() {
+        for cancelled in [true, false] {
+            let ran = Ran {
+                exit: Err(EngineError::Container(
+                    "synthetic runtime wait failure".into(),
+                )),
+                cancelled,
+            };
+            assert_ne!(ran.code(), 0);
+            let error = ran
+                .exit
+                .map_err(CommandError::RuntimeWaitFailed)
+                .unwrap_err();
+            assert_eq!(
+                (error.exit_code(), error.http_status(), error.code()),
+                (1, 500, crate::data::agent_failure::RUNTIME_WAIT_FAILED)
+            );
+            assert!(error.to_string().contains("synthetic runtime wait failure"));
+            assert!(matches!(
+                std::error::Error::source(&error)
+                    .and_then(|source| source.downcast_ref::<EngineError>()),
+                Some(EngineError::Container(_))
+            ));
+        }
+    }
 }

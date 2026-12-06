@@ -249,6 +249,21 @@ where
     }
 }
 
+/// An audit that takes the frontend's agent terminal like every stdio launch,
+/// through the same session lifecycle.
+pub(crate) fn terminal_audit_session<F: AgentLaunchFrontend + Send>(
+    frontend: &mut F,
+) -> crate::engine::agent::AuditSession<'_> {
+    crate::engine::agent::AuditSession {
+        io: frontend.begin_agent_session(),
+        lifecycle: Box::new(LaunchSessionFrontend {
+            frontend,
+            label: "audit",
+            on_started: || {},
+        }),
+    }
+}
+
 /// An agent frontend that binds no I/O and reports nothing.
 ///
 /// For frontends that satisfy [`AgentLaunchFrontend`] only to be dispatchable

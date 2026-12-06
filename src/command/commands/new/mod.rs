@@ -3,6 +3,7 @@
 use async_trait::async_trait;
 use serde::Serialize;
 
+use crate::command::commands::launch_policy::ModeRequest;
 use crate::command::commands::skill_library::{
     pull_all_libraries, pull_library, resolve_pull_target, PullOutcome,
 };
@@ -10,7 +11,8 @@ use crate::command::commands::Command;
 use crate::command::dispatch::{BuildContext, Engines};
 use crate::command::error::CommandError;
 use crate::command::project::authoring::{
-    missing_dirs, prepare_authoring, remove_unused_seed, AuthoringRequest, PreparedAuthoring,
+    missing_dirs, prepare_authoring, remove_unused_seed, AuthoringModes, AuthoringRequest,
+    PreparedAuthoring,
 };
 use crate::data::fs::{SkillDirs, WorkflowDirs};
 use crate::data::message::{MessageLevel, UserMessage, UserMessageSink};
@@ -69,45 +71,6 @@ fn answer(
     Ok(value.trim().to_owned())
 }
 
-/// The launch modes `new workflow`, `new skill` and `new agent` share: the
-/// route and `--yolo`, read once from whichever flags struct ran.
-#[derive(Debug, Clone, Copy)]
-struct NewModes {
-    headless: bool,
-    yolo: bool,
-    yolo_authorized: bool,
-}
-
-impl NewModes {
-    fn authoring(self) -> crate::command::project::authoring::AuthoringModes {
-        crate::command::project::authoring::AuthoringModes::yolo_only(
-            self.yolo,
-            self.yolo_authorized,
-            self.headless,
-        )
-    }
-}
-
-macro_rules! new_modes_from {
-    ($($flags:ty),*) => {$(
-        impl From<&$flags> for NewModes {
-            fn from(f: &$flags) -> Self {
-                Self {
-                    headless: f.non_interactive,
-                    yolo: f.yolo,
-                    yolo_authorized: f.yolo_authorized,
-                }
-            }
-        }
-    )*};
-}
-new_modes_from!(NewWorkflowFlags, NewSkillFlags, NewAgentFlags);
-
-struct NewSession {
-    modes: NewModes,
-    summary: String,
-}
-
 /// What one `new` attempt wrote before its agent ran: removed again if the
 /// agent never ran and nothing changed it (WI 0118).
 struct CreatedSeed {
@@ -121,7 +84,6 @@ struct CreatedSeed {
 async fn prepare_new(
     command: &NewCommand,
     label: &str,
-    modes: NewModes,
     frontend: &mut dyn NewCommandFrontend,
 ) -> Result<PreparedAuthoring, CommandError> {
     let collected =
@@ -138,7 +100,7 @@ async fn prepare_new(
             other_guest_paths: crate::command::commands::launch_policy::overlay_guest_paths(
                 &collected,
             ),
-            modes: modes.authoring(),
+            modes: command.modes,
         },
         frontend,
     )
@@ -171,7 +133,7 @@ async fn author_artifact(
     kind: crate::data::fs::edit_target::ArtifactKind,
     path: &std::path::Path,
     global: bool,
-    authoring: NewSession,
+    summary: String,
     prepared: PreparedAuthoring,
     seed: CreatedSeed,
     frontend: &mut dyn NewCommandFrontend,
@@ -182,10 +144,9 @@ async fn author_artifact(
     let flags = EditArtifactFlags {
         common: EditCommonFlags {
             reference: path.display().to_string(),
-            headless: authoring.modes.headless,
-            yolo: authoring.modes.yolo,
-            yolo_authorized: authoring.modes.yolo_authorized,
-            prompt: Some(authoring.summary),
+            headless: command.modes.non_interactive,
+            yolo: command.modes.yolo,
+            prompt: Some(summary),
             ..Default::default()
         },
         global,
@@ -266,31 +227,22 @@ fn write_seed(
 
 #[derive(Debug, Clone, Default)]
 pub struct NewSpecFlags {
-    pub yolo: bool,
-    pub yolo_authorized: bool,
     pub input: NewInput,
     pub kind: Option<crate::command::work_item::spec_service::WorkItemKind>,
-    pub non_interactive: bool,
     /// Raw `--work-item` reference that seeds the new spec (WI 0147).
     pub work_item: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct NewWorkflowFlags {
-    pub yolo: bool,
-    pub yolo_authorized: bool,
     pub input: NewInput,
-    pub non_interactive: bool,
     pub global: bool,
     pub format: String,
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct NewSkillFlags {
-    pub yolo: bool,
-    pub yolo_authorized: bool,
     pub input: NewInput,
-    pub non_interactive: bool,
     pub global: bool,
     pub pull: Option<String>,
     pub pull_all: bool,
@@ -299,10 +251,7 @@ pub struct NewSkillFlags {
 
 #[derive(Debug, Clone, Default)]
 pub struct NewAgentFlags {
-    pub yolo: bool,
-    pub yolo_authorized: bool,
     pub input: NewInput,
-    pub non_interactive: bool,
     /// The positional name; becomes the file stem.
     pub name: String,
     pub global: bool,
@@ -421,15 +370,23 @@ pub trait NewCommandFrontend:
 
 pub struct NewCommand {
     sub: NewSubcommand,
+    /// `--headless` and `--yolo`, the only modes a creation asks for.
+    modes: AuthoringModes,
     engines: Engines,
     session: Session,
     cancel: tokio_util::sync::CancellationToken,
 }
 
 impl NewCommand {
-    pub fn new(sub: NewSubcommand, engines: Engines, session: Session) -> Self {
+    pub fn new(
+        sub: NewSubcommand,
+        modes: AuthoringModes,
+        engines: Engines,
+        session: Session,
+    ) -> Self {
         Self {
             sub,
+            modes,
             engines,
             session,
             cancel: tokio_util::sync::CancellationToken::new(),
@@ -450,8 +407,6 @@ impl NewCommand {
         let sub = match ctx.caller.leaf() {
             "spec" => NewSubcommand::Spec(NewSpecFlags {
                 input: NewInput::from_context(ctx),
-                yolo: ctx.flags.bool("yolo"),
-                yolo_authorized: ctx.flags.explicit("yolo"),
                 kind: ctx.flags.string("kind").map(|kind| match kind.as_str() {
                     "feature" => crate::command::work_item::spec_service::WorkItemKind::Feature,
                     "bug" => crate::command::work_item::spec_service::WorkItemKind::Bug,
@@ -460,14 +415,10 @@ impl NewCommand {
                     }
                     _ => crate::command::work_item::spec_service::WorkItemKind::Task,
                 }),
-                non_interactive: ctx.flags.bool("headless"),
                 work_item: ctx.flags.string("work-item"),
             }),
             "workflow" => NewSubcommand::Workflow(NewWorkflowFlags {
                 input: NewInput::from_context(ctx),
-                yolo: ctx.flags.bool("yolo"),
-                yolo_authorized: ctx.flags.explicit("yolo"),
-                non_interactive: ctx.flags.bool("headless"),
                 global: ctx.flags.bool("global"),
                 format: ctx.flags.require_str("format")?,
             }),
@@ -487,9 +438,6 @@ impl NewCommand {
                 }
                 NewSubcommand::Skill(NewSkillFlags {
                     input: NewInput::from_context(ctx),
-                    yolo: ctx.flags.bool("yolo"),
-                    yolo_authorized: ctx.flags.explicit("yolo"),
-                    non_interactive: ctx.flags.bool("headless"),
                     global: ctx.flags.bool("global"),
                     pull,
                     pull_all,
@@ -503,17 +451,21 @@ impl NewCommand {
                     title: None,
                     summary: ctx.flags.string("prompt"),
                 },
-                yolo: ctx.flags.bool("yolo"),
-                yolo_authorized: ctx.flags.explicit("yolo"),
-                non_interactive: ctx.flags.bool("headless"),
                 name: ctx.args.require("name")?,
                 global: ctx.flags.bool("global"),
                 from: ctx.flags.string("from"),
             }),
             _ => return Err(CommandError::unknown_command(&ctx.path())),
         };
-        Ok(Self::new(sub, ctx.engines.clone(), ctx.session.clone())
-            .with_cancellation(ctx.cancel.clone()))
+        let modes = AuthoringModes {
+            yolo: ModeRequest::from_flags(ctx, "yolo"),
+            non_interactive: ctx.flags.bool("headless"),
+            ..Default::default()
+        };
+        Ok(
+            Self::new(sub, modes, ctx.engines.clone(), ctx.session.clone())
+                .with_cancellation(ctx.cancel.clone()),
+        )
     }
 
     pub fn subcommand(&self) -> &NewSubcommand {

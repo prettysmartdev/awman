@@ -18,10 +18,6 @@ impl AcpFrontend for InstanceCommandFrontend {
             .info(crate::engine::acp::protocol::summarize_update(&update));
     }
 
-    fn report_diagnostic(&mut self, message: crate::data::message::UserMessage) {
-        self.write_message(message);
-    }
-
     fn request_permission(&mut self, _request: PermissionRequest) -> PermissionDecision {
         PermissionDecision::Cancelled
     }

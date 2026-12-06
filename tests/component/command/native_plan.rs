@@ -342,10 +342,8 @@ fn chat_flags(agent: &str, plan: bool) -> SessionLaunchFlags {
         non_interactive: false,
         plan,
         allow_docker: false,
-        yolo: false,
-        yolo_authorized: false,
-        auto: false,
-        auto_explicit: false,
+        yolo: Default::default(),
+        auto: Default::default(),
         agent: Some(agent.into()),
         model: None,
         launch_mode: None,
@@ -353,6 +351,7 @@ fn chat_flags(agent: &str, plan: bool) -> SessionLaunchFlags {
         agent_flags: None,
         session_worktree: None,
         automation: None,
+        ..Default::default()
     }
 }
 
@@ -364,8 +363,11 @@ async fn chat(
     let bus = EventBus::new(1024);
     let mut log = bus.subscribe_log();
     let frontend = ApiDispatchFrontend::new("chat", &[], bus.sender());
+    let flags = SessionLaunchFlags {
+        workspace_access: access,
+        ..flags
+    };
     let result = ChatCommand::new(flags, f.engines.clone(), f.session.clone())
-        .with_workspace_access(access)
         .run_with_frontend(Box::new(frontend))
         .await
         .map(|_| ());

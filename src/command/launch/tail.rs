@@ -7,7 +7,7 @@
 //! launch is never reported as `NativeSessionNotFound`).
 
 use crate::command::automation::controller::FinishedExecution;
-use crate::command::commands::launch_policy::settings_profile::ProfileSession;
+use crate::command::commands::launch_policy::settings_profile::{self, ProfileSession};
 use crate::command::commands::session_worktree::{report_kept_session_worktree, SessionWorktree};
 use crate::command::dispatch::Engines;
 use crate::command::error::CommandError;
@@ -15,6 +15,8 @@ use crate::command::project::worktree_guard::{LaunchMarker, PrelaunchWorktreeGua
 use crate::data::fs::agent_profiles::TurnStateAtExit;
 use crate::data::message::{MessageLevel, UserMessage};
 use crate::data::project::lease::ProjectUseLease;
+use crate::data::session::AgentName;
+use crate::data::settings_profile::SettingsProfileName;
 use crate::engine::agent_output::native_observation::NativeStream;
 
 use super::{SessionLaunch, SessionLaunchFrontend, SessionLaunchOutcome};
@@ -29,16 +31,21 @@ pub(crate) struct LaunchTail {
     /// A headless profile run observes the agent's native session output.
     observe_native: bool,
     pub automation_finished: Option<FinishedExecution>,
+    /// Named in the retry command when profile cleanup stays unconfirmed.
+    profile_name: Option<SettingsProfileName>,
+    agent: AgentName,
 }
 
 impl LaunchTail {
-    pub fn new(intent: &SessionLaunch) -> Self {
+    pub fn new(intent: &SessionLaunch, agent: &AgentName) -> Self {
         Self {
+            profile_name: intent.flags.profile.name.clone(),
+            agent: agent.clone(),
             prelaunch: None,
             worktree: None,
             _leases: Vec::new(),
             profile: None,
-            native_stream: NativeStream::new(intent.profile.agent_session.clone()),
+            native_stream: NativeStream::new(intent.flags.profile.agent_session.clone()),
             observe_native: false,
             automation_finished: None,
         }
@@ -146,26 +153,38 @@ impl LaunchTail {
             let successful_exit = outcome
                 .as_ref()
                 .is_ok_and(|result| result.exit_code.unwrap_or_default() == 0);
-            let turn = turn_state(
+            let native = if !self.observe_native {
+                NativeTurn::Unobserved
+            } else if self.native_stream.complete() {
+                NativeTurn::Completed
+            } else {
+                NativeTurn::Unconfirmed
+            };
+            let turn = RunEnd {
                 successful_exit,
-                self.native_stream.complete(),
-                self.observe_native,
-            );
+                native,
+            }
+            .turn_state();
             match profile.leave(engines.runtime.clone(), turn).await {
-                Ok(m) if m.history_unavailable.as_deref() == Some("output_incomplete") => {
+                Ok(m) if settings_profile::output_incomplete(&m) => {
                     secondary(
                         &mut outcome,
-                        CommandError::Other("output_incomplete: profile history withheld".into()),
+                        CommandError::ProfileOutputIncomplete,
                         frontend,
                     );
                 }
                 Ok(m) if m.state.admits_writer() => {}
                 result => {
                     let detail = result.err().map(|e| e.to_string()).unwrap_or_default();
+                    let name = self
+                        .profile_name
+                        .as_ref()
+                        .map_or_else(|| "NAME".to_string(), ToString::to_string);
                     frontend.write_message(UserMessage {
                         level: MessageLevel::Warning,
                         text: format!(
-                            "Profile cleanup remains unconfirmed; run awman agents profile close. {detail}"
+                            "Profile cleanup remains unconfirmed; run `awman agents profile close {name} --agent {}`. {detail}",
+                            self.agent
                         ),
                     });
                     // An automation command never reports success or complete
@@ -204,44 +223,67 @@ fn secondary(
     }
 }
 
-/// One rule for every caller. A failed run is interrupted. A successful run
-/// is complete when its native turn completed or when nothing observed it (an
-/// interactive session the person ended); otherwise its state is unknown.
-pub(crate) fn turn_state(
-    successful_exit: bool,
-    native_turn_completed: bool,
-    observes_native_completion: bool,
-) -> TurnStateAtExit {
-    if !successful_exit {
-        TurnStateAtExit::Interrupted
-    } else if native_turn_completed || !observes_native_completion {
-        TurnStateAtExit::Complete
-    } else {
-        TurnStateAtExit::Unknown
+/// What a run's end says about its native turn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NativeTurn {
+    /// Nothing observed a native completion stream (an interactive session
+    /// the person ended, a workflow step).
+    Unobserved,
+    /// The observed native turn completed.
+    Completed,
+    /// The native stream was observed but never confirmed completion.
+    Unconfirmed,
+}
+
+/// How a profile-backed run ended.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct RunEnd {
+    pub successful_exit: bool,
+    pub native: NativeTurn,
+}
+
+impl RunEnd {
+    /// One rule for every caller. A failed run is interrupted. A successful
+    /// run is complete when its native turn completed or nothing observed
+    /// it; otherwise its state is unknown.
+    pub(crate) fn turn_state(self) -> TurnStateAtExit {
+        match (self.successful_exit, self.native) {
+            (false, _) => TurnStateAtExit::Interrupted,
+            (true, NativeTurn::Completed | NativeTurn::Unobserved) => TurnStateAtExit::Complete,
+            (true, NativeTurn::Unconfirmed) => TurnStateAtExit::Unknown,
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::turn_state;
+    use super::{NativeTurn, RunEnd};
     use crate::data::fs::agent_profiles::TurnStateAtExit;
+
+    fn turn(successful_exit: bool, native: NativeTurn) -> TurnStateAtExit {
+        RunEnd {
+            successful_exit,
+            native,
+        }
+        .turn_state()
+    }
 
     #[test]
     fn interactive_success_is_complete_and_unconfirmed_headless_is_unknown() {
         assert!(matches!(
-            turn_state(false, true, true),
+            turn(false, NativeTurn::Completed),
             TurnStateAtExit::Interrupted
         ));
         assert!(matches!(
-            turn_state(true, false, false),
+            turn(true, NativeTurn::Unobserved),
             TurnStateAtExit::Complete
         ));
         assert!(matches!(
-            turn_state(true, true, true),
+            turn(true, NativeTurn::Completed),
             TurnStateAtExit::Complete
         ));
         assert!(matches!(
-            turn_state(true, false, true),
+            turn(true, NativeTurn::Unconfirmed),
             TurnStateAtExit::Unknown
         ));
     }

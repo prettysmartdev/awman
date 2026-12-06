@@ -787,6 +787,17 @@ pub struct ModeRequest {
     pub explicit: bool,
 }
 
+impl ModeRequest {
+    /// Read `--<flag>` from the catalogue-resolved input: its value and
+    /// whether the caller supplied it (a default never authorizes).
+    pub fn from_flags(ctx: &crate::command::dispatch::BuildContext, flag: &str) -> Self {
+        Self {
+            value: ctx.flags.bool(flag),
+            explicit: ctx.flags.explicit(flag),
+        }
+    }
+}
+
 /// Everything one launch asks for that `resolve_agent_policy` decides.
 #[derive(Debug, Clone, Copy)]
 pub struct AgentPolicyRequest<'r> {

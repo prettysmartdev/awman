@@ -218,10 +218,8 @@ fn command_with_overlays(
         prompt: prompt.map(str::to_owned),
         json: false,
         allow_docker: false,
-        yolo: false,
-        yolo_authorized: false,
-        auto: false,
-        auto_explicit: false,
+        yolo: Default::default(),
+        auto: Default::default(),
         agent: None,
         model: None,
         overlays: overlays.iter().map(|s| s.to_string()).collect(),
@@ -270,11 +268,8 @@ async fn creation_authors_scoped_files_with_supplied_brief_and_yolo() {
                 "toml" | "yaml" => (
                     NewSubcommand::Workflow(NewWorkflowFlags {
                         input,
-                        non_interactive: true,
                         global,
                         format: kind.into(),
-                        yolo: true,
-                        yolo_authorized: true,
                     }),
                     format!("workflows/authoring-test.{kind}"),
                     if kind == "toml" {
@@ -286,10 +281,7 @@ async fn creation_authors_scoped_files_with_supplied_brief_and_yolo() {
                 "skill" => (
                     NewSubcommand::Skill(NewSkillFlags {
                         input,
-                        non_interactive: true,
                         global,
-                        yolo: true,
-                        yolo_authorized: true,
                         ..Default::default()
                     }),
                     "skills/authoring-test/SKILL.md".into(),
@@ -299,10 +291,7 @@ async fn creation_authors_scoped_files_with_supplied_brief_and_yolo() {
                     NewSubcommand::Agent(NewAgentFlags {
                         input,
                         name: "authoring-test".into(),
-                        non_interactive: true,
                         global,
-                        yolo: true,
-                        yolo_authorized: true,
                         ..Default::default()
                     }),
                     "agents/authoring-test.toml".into(),
@@ -320,7 +309,15 @@ async fn creation_authors_scoped_files_with_supplied_brief_and_yolo() {
                 w.root.join(".awman")
             }
             .join(relative);
-            let command = NewCommand::new(sub, w.engines.clone(), w.session.clone());
+            let modes = awman::command::project::authoring::AuthoringModes {
+                non_interactive: true,
+                yolo: awman::command::commands::launch_policy::ModeRequest {
+                    value: true,
+                    explicit: true,
+                },
+                ..Default::default()
+            };
+            let command = NewCommand::new(sub, modes, w.engines.clone(), w.session.clone());
             let messages = Messages::default();
             let task = tokio::spawn(command.run_with_frontend(Box::new(Front(messages.clone()))));
             held(&w.docker, 0).await;
@@ -410,24 +407,21 @@ async fn creation_requires_a_brief_and_never_overwrites_existing_targets() {
             let sub = match kind {
                 "workflow" => NewSubcommand::Workflow(NewWorkflowFlags {
                     input,
-                    non_interactive: true,
                     format: "toml".into(),
                     ..Default::default()
                 }),
                 "skill" => NewSubcommand::Skill(NewSkillFlags {
                     input,
-                    non_interactive: true,
                     ..Default::default()
                 }),
                 "agent" => NewSubcommand::Agent(NewAgentFlags {
                     input,
-                    non_interactive: true,
                     name: "existing".into(),
                     ..Default::default()
                 }),
                 _ => unreachable!(),
             };
-            let error = NewCommand::new(sub, w.engines.clone(), w.session.clone())
+            let error = NewCommand::new(sub, headless(), w.engines.clone(), w.session.clone())
                 .run_with_frontend(Box::new(Front(Messages::default())))
                 .await
                 .unwrap_err();
@@ -930,5 +924,12 @@ fn explicit_read_only_repo_context_is_never_hidden_by_an_earlier_read_write_over
             "{overlays:?}: nothing was staged"
         );
         assert!(std::fs::read_to_string(original).unwrap().contains("old"));
+    }
+}
+
+fn headless() -> awman::command::project::authoring::AuthoringModes {
+    awman::command::project::authoring::AuthoringModes {
+        non_interactive: true,
+        ..Default::default()
     }
 }

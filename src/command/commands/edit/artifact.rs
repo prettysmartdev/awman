@@ -24,7 +24,7 @@ use crate::command::commands::prompt_templates::edit::{
     render_edit_prompt, EditLocation, EditPromptRequest, EditSubject,
 };
 use crate::command::project::authoring::{
-    authoring_setup_root, prepare_authoring, AuthoringRequest, PreparedAuthoring,
+    authoring_setup_root, prepare_authoring, PreparedAuthoring,
 };
 use crate::command::work_item::edit::{
     reject_explicit_read_only_repo_context, require_writable_repo_context,
@@ -137,12 +137,7 @@ pub(crate) async fn run(
             prepare_authoring(
                 engines,
                 session,
-                AuthoringRequest {
-                    label,
-                    agent: &common.agent,
-                    other_guest_paths: overlay_guest_paths,
-                    modes: common.authoring_modes(),
-                },
+                common.authoring_request(label, overlay_guest_paths),
                 frontend,
             )
             .await?
@@ -609,10 +604,8 @@ mod tests {
             prompt: Some("rename step {path}".into()),
             json: false,
             allow_docker: false,
-            yolo: false,
-            yolo_authorized: false,
-            auto: false,
-            auto_explicit: false,
+            yolo: Default::default(),
+            auto: Default::default(),
             agent: None,
             model: None,
             overlays: Vec::new(),

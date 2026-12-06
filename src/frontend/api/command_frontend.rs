@@ -1956,10 +1956,6 @@ impl crate::command::commands::agent_setup::AgentLaunchFrontend for ApiDispatchF
 }
 
 impl AcpFrontend for ApiDispatchFrontend {
-    fn report_diagnostic(&mut self, message: crate::data::message::UserMessage) {
-        crate::data::message::UserMessageSink::write_message(self, message);
-    }
-
     fn render_update(&mut self, update: SessionUpdate) {
         self.event_bus.emit(EventPayload::StatusMessage {
             phase: "acp".to_string(),

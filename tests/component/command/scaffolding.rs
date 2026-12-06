@@ -88,6 +88,7 @@ async fn empty_library_refresh_uses_session_home_without_launching_an_agent() {
             pull_all: true,
             ..Default::default()
         }),
+        Default::default(),
         engines,
         session,
     );

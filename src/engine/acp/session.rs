@@ -78,7 +78,7 @@ pub struct AcpSession {
 const DIAGNOSTICS_QUEUE: usize = 256;
 
 /// The client's diagnostics sink: queues for the session to deliver through
-/// its frontend (`AcpFrontend::report_diagnostic`) or `take_diagnostics`.
+/// its frontend (an [`AcpFrontend`]'s user messages) or `take_diagnostics`.
 struct QueuedDiagnostics {
     queue: tokio::sync::mpsc::Sender<crate::data::message::UserMessage>,
     dropped: Arc<std::sync::atomic::AtomicUsize>,
@@ -474,7 +474,7 @@ impl AcpSession {
     ) -> Result<AgentExitInfo, EngineError> {
         let result = self.drive_turns(frontend, initial).await;
         for message in self.take_diagnostics() {
-            frontend.report_diagnostic(message);
+            frontend.write_message(message);
         }
         result
     }
@@ -569,7 +569,7 @@ impl AcpSession {
                             return self.finish_transport().await;
                         }
                     },
-                    Some(message) = self.diagnostics.recv() => frontend.report_diagnostic(message),
+                    Some(message) = self.diagnostics.recv() => frontend.write_message(message),
                 }
             }
         }
@@ -821,9 +821,12 @@ mod start_mode_tests {
     }
 
     struct NoPrompts;
+    impl crate::data::message::UserMessageSink for NoPrompts {
+        fn write_message(&mut self, _message: crate::data::message::UserMessage) {}
+        fn replay_queued(&mut self) {}
+    }
     impl AcpFrontend for NoPrompts {
         fn render_update(&mut self, _update: SessionUpdate) {}
-        fn report_diagnostic(&mut self, _message: crate::data::message::UserMessage) {}
         fn request_permission(&mut self, _request: PermissionRequest) -> PermissionDecision {
             PermissionDecision::Cancelled
         }

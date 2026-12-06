@@ -85,8 +85,19 @@ pub enum CommandError {
     #[error(transparent)]
     Engine(EngineError),
 
+    /// Waiting for a started agent failed; never an absent, successful exit.
     #[error("runtime wait failed: {0}")]
-    RuntimeWaitFailed(String),
+    RuntimeWaitFailed(#[source] EngineError),
+
+    /// A Default session's linked worktree needs its repository's Git
+    /// directory mounted, which this runtime cannot do.
+    #[error("the {runtime} runtime cannot mount a linked worktree's Git directory; run without --worktree, --branch or --pr, or select a runtime that can, such as Docker, with `awman config set runtime.kind docker`")]
+    WorktreeGitMountUnsupported { runtime: String },
+
+    /// The agent's output did not finish draining, so its settings profile
+    /// withheld the run's history.
+    #[error("output_incomplete: profile history withheld")]
+    ProfileOutputIncomplete,
 
     /// WI 0070: a request that is well-formed but not admissible as
     /// sent (`invalid_request`, usage exit 2 / HTTP 400).
@@ -694,6 +705,8 @@ impl CommandError {
         // failing Docker/Apple Containers backend, 1 otherwise).
         CommandError::Engine(e) => e.exit_code(),
         CommandError::Data(_) | CommandError::RuntimeWaitFailed(_) => 1,
+        CommandError::WorktreeGitMountUnsupported { .. } => 2,
+        CommandError::ProfileOutputIncomplete => 1,
         CommandError::NativeCapabilityUnavailable(_) => 1,
         CommandError::InvalidRequest(_) => 2,
         // A known nonzero provider exit is reported through the outcome; a
@@ -939,8 +952,10 @@ impl CommandError {
             | CommandError::InvalidRequest(_) => PREFLIGHT,
 
             CommandError::AutomationFailed { .. } => STEP,
+            CommandError::WorktreeGitMountUnsupported { .. } => PREFLIGHT,
             CommandError::Engine(_)
             | CommandError::RuntimeWaitFailed(_)
+            | CommandError::ProfileOutputIncomplete
             | CommandError::Data(_)
             | CommandError::Aborted
             | CommandError::RemoteTimeout
@@ -1019,6 +1034,8 @@ impl CommandError {
 
             CommandError::ProcessScopedSetting { .. } => "process_scoped_setting",
             CommandError::RuntimeWaitFailed(_) => crate::data::agent_failure::RUNTIME_WAIT_FAILED,
+            CommandError::WorktreeGitMountUnsupported { .. } => "worktree_git_mount_unsupported",
+            CommandError::ProfileOutputIncomplete => crate::data::agent_failure::OUTPUT_INCOMPLETE,
             CommandError::InvalidRequest(_) => "invalid_request",
             CommandError::NativeCapabilityUnavailable(_) => {
                 crate::data::agent_failure::NATIVE_CAPABILITY_UNAVAILABLE

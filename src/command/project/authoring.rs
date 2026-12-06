@@ -8,6 +8,7 @@
 //! created. Explicit global authoring and Default behavior are unchanged.
 //!
 //! Order (all before a seed, a stage or a remote draft exists):
+//! 0. the runtime: authoring launches only on a container-class runtime;
 //! 1. agent selection, then its definition trust (a pending custom definition
 //!    is reviewed through the frontend or refused);
 //! 2. the policy step every launch uses (strict modes, modes the agent
@@ -206,20 +207,6 @@ pub struct AuthoringModes {
     pub model_requested: bool,
 }
 
-impl AuthoringModes {
-    /// A creation command's request: `--yolo` and the route, nothing else.
-    pub fn yolo_only(yolo: bool, yolo_authorized: bool, non_interactive: bool) -> Self {
-        Self {
-            yolo: ModeRequest {
-                value: yolo,
-                explicit: yolo_authorized,
-            },
-            non_interactive,
-            ..Default::default()
-        }
-    }
-}
-
 /// Resolve the agent, run the policy step, admit a named-project launch (see
 /// the module docs) and resolve credentials. Nothing is created on disk
 /// except the private lease markers, which are released when the result is
@@ -231,6 +218,16 @@ pub async fn prepare_authoring(
     frontend: &mut dyn LaunchReportFrontend,
 ) -> Result<PreparedAuthoring, CommandError> {
     let label = request.label;
+    // The one runtime rule for every authoring path (local and remote
+    // specs, workflows, skills, agents), decided before anything exists.
+    engines.require_container_runtime().map_err(|e| {
+        let error = CommandError::from(e);
+        frontend.write_message(UserMessage {
+            level: MessageLevel::Error,
+            text: format!("{label}: {error}"),
+        });
+        error
+    })?;
     let agent = resolve_agent(session, request.agent, label, frontend)?;
     // Review a custom definition before anything resolves it, for every
     // session: a Default authoring launch prompts exactly as chat does.

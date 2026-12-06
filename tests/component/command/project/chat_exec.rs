@@ -161,10 +161,8 @@ pub(super) fn flags() -> SessionLaunchFlags {
         non_interactive: true,
         plan: false,
         allow_docker: false,
-        yolo: false,
-        yolo_authorized: false,
-        auto: false,
-        auto_explicit: false,
+        yolo: Default::default(),
+        auto: Default::default(),
         agent: Some("codex".into()),
         model: None,
         launch_mode: None,
@@ -172,6 +170,7 @@ pub(super) fn flags() -> SessionLaunchFlags {
         agent_flags: None,
         session_worktree: None,
         automation: None,
+        ..Default::default()
     }
 }
 pub(super) fn frontend(command: &str) -> ApiDispatchFrontend {
@@ -327,8 +326,10 @@ async fn project_codex_yolo_chat_reaches_runtime_without_host_thread_history() {
     for non_interactive in [false, true] {
         let flags = SessionLaunchFlags {
             non_interactive,
-            yolo: true,
-            yolo_authorized: true,
+            yolo: awman::command::commands::launch_policy::ModeRequest {
+                value: true,
+                explicit: true,
+            },
             ..flags()
         };
         let error = ChatCommand::new(flags, e.clone(), f.session.clone())
@@ -406,10 +407,8 @@ async fn exec_planning_clamps_every_project_mount_and_context() {
             non_interactive: true,
             plan: true,
             allow_docker: false,
-            yolo: false,
-            yolo_authorized: false,
-            auto: false,
-            auto_explicit: false,
+            yolo: Default::default(),
+            auto: Default::default(),
             agent: Some("codex".into()),
             model: None,
             launch_mode: None,
@@ -417,7 +416,9 @@ async fn exec_planning_clamps_every_project_mount_and_context() {
             agent_flags: None,
             session_worktree: None,
             automation: None,
+            ..Default::default()
         },
+        ..Default::default()
     };
     // Retain the overlay engine while inspecting its staged settings after
     // the recording runtime deliberately refuses the launch.
@@ -479,7 +480,7 @@ async fn queued_job_reuses_target_snapshot_contexts_image_and_mount_map() {
     )
     .unwrap();
     let spec = awman::data::worker::JobSpec {
-        command: vec!["chat".into()],
+        command: vec!["exec".into(), "prompt".into()],
         args: vec![],
         interaction: awman::data::config::daemon::Interaction::Headless,
         workspace: awman::data::worker::JobWorkspace::Local {
@@ -500,9 +501,15 @@ async fn queued_job_reuses_target_snapshot_contexts_image_and_mount_map() {
     )
     .unwrap();
     assert_eq!(original, resumed.snapshot.plan().to_persisted());
-    let error = ChatCommand::new(flags(), e, f.session)
+    // Queued project jobs are always `exec prompt`.
+    let flags = ExecPromptCommandFlags {
+        prompt: Some("inspect all repos".into()),
+        session: flags(),
+        ..Default::default()
+    };
+    let error = ExecPromptCommand::new(flags, e, f.session)
         .with_admitted_project(resumed)
-        .run_with_frontend(Box::new(frontend("chat")))
+        .run_with_frontend(Box::new(frontend("exec prompt")))
         .await
         .unwrap_err();
     assert!(
@@ -634,8 +641,8 @@ async fn chat_cancellation_stops_and_reaps_interactive_and_headless_launches() {
         flags.non_interactive = non_interactive;
         flags.overlay.clear();
         let cancel = tokio_util::sync::CancellationToken::new();
-        let command = ChatCommand::new(flags, Engines::build(&session).unwrap(), session)
-            .with_cancellation(cancel.clone());
+        flags.cancel = cancel.clone();
+        let command = ChatCommand::new(flags, Engines::build(&session).unwrap(), session);
         let task = tokio::spawn(command.run_with_frontend(Box::new(frontend("chat"))));
         let docker = world.docker.clone();
         tokio::task::spawn_blocking(move || docker.wait_until_held(Duration::from_secs(5)))

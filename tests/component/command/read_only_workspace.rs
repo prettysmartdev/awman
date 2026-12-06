@@ -277,10 +277,8 @@ fn prompt_flags(allow_docker: bool) -> ExecPromptCommandFlags {
             non_interactive: true,
             plan: false,
             allow_docker,
-            yolo: false,
-            yolo_authorized: false,
-            auto: false,
-            auto_explicit: false,
+            yolo: Default::default(),
+            auto: Default::default(),
             agent: Some("claude".into()),
             model: None,
             launch_mode: None,
@@ -288,7 +286,9 @@ fn prompt_flags(allow_docker: bool) -> ExecPromptCommandFlags {
             agent_flags: None,
             session_worktree: None,
             automation: None,
+            ..Default::default()
         },
+        ..Default::default()
     }
 }
 
@@ -331,16 +331,13 @@ async fn run_prompt(
     let bus = EventBus::new(1024);
     let mut log = bus.subscribe_log();
     let frontend = ApiDispatchFrontend::new("exec prompt", &[], bus.sender());
-    let result = ExecPromptCommand::new(
-        prompt_flags(allow_docker),
-        f.engines.clone(),
-        f.session.clone(),
-    )
-    .with_workspace_access(access)
-    .with_output_dir(output_dir)
-    .run_with_frontend(Box::new(frontend))
-    .await
-    .map(|_| ());
+    let mut flags = prompt_flags(allow_docker);
+    flags.session.workspace_access = access;
+    flags.output_dir = output_dir;
+    let result = ExecPromptCommand::new(flags, f.engines.clone(), f.session.clone())
+        .run_with_frontend(Box::new(frontend))
+        .await
+        .map(|_| ());
     (result, drain(&mut log))
 }
 
@@ -630,10 +627,8 @@ fn chat_flags(allow_docker: bool) -> SessionLaunchFlags {
         non_interactive: false,
         plan: false,
         allow_docker,
-        yolo: false,
-        yolo_authorized: false,
-        auto: false,
-        auto_explicit: false,
+        yolo: Default::default(),
+        auto: Default::default(),
         agent: Some("claude".into()),
         model: None,
         launch_mode: None,
@@ -641,6 +636,7 @@ fn chat_flags(allow_docker: bool) -> SessionLaunchFlags {
         agent_flags: None,
         session_worktree: None,
         automation: None,
+        ..Default::default()
     }
 }
 
@@ -652,15 +648,14 @@ async fn run_chat(
     let bus = EventBus::new(1024);
     let mut log = bus.subscribe_log();
     let frontend = ApiDispatchFrontend::new("chat", &[], bus.sender());
-    let result = ChatCommand::new(
-        chat_flags(allow_docker),
-        f.engines.clone(),
-        f.session.clone(),
-    )
-    .with_workspace_access(access)
-    .run_with_frontend(Box::new(frontend))
-    .await
-    .map(|_| ());
+    let flags = SessionLaunchFlags {
+        workspace_access: access,
+        ..chat_flags(allow_docker)
+    };
+    let result = ChatCommand::new(flags, f.engines.clone(), f.session.clone())
+        .run_with_frontend(Box::new(frontend))
+        .await
+        .map(|_| ());
     (result, drain(&mut log))
 }
 

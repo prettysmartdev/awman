@@ -129,13 +129,9 @@ pub(super) async fn run(
                 libraries: vec![pull_library_outcome(outcome)],
             })
         } else {
-            command.engines.require_container_runtime()?;
-            let title = f
-                .input
-                .title(f.non_interactive, || frontend.ask_skill_name())?;
-            let summary = f
-                .input
-                .summary(f.non_interactive, || frontend.ask_skill_summary())?;
+            let headless = command.modes.non_interactive;
+            let title = f.input.title(headless, || frontend.ask_skill_name())?;
+            let summary = f.input.summary(headless, || frontend.ask_skill_summary())?;
             let name = crate::command::work_item::spec_service::slugify(&title);
             if name.len() > 64 {
                 return Err(CommandError::Other(
@@ -165,7 +161,7 @@ pub(super) async fn run(
                 setup.path().to_path_buf()
             };
             // Admit the launch before the seed exists (WI 0118).
-            let prepared = prepare_new(command, "new skill", NewModes::from(&f), frontend).await?;
+            let prepared = prepare_new(command, "new skill", frontend).await?;
             require_destination(&prepared, f.global, &path, "new skill", frontend)?;
             let created_dirs = missing_dirs(&dir);
             write_seed(&root, &path, &seed)?;
@@ -174,10 +170,7 @@ pub(super) async fn run(
                 crate::data::fs::edit_target::ArtifactKind::Skill,
                 &path,
                 f.global,
-                NewSession {
-                    modes: NewModes::from(&f),
-                    summary,
-                },
+                summary,
                 prepared,
                 CreatedSeed {
                     files: vec![(path.clone(), seed.into_bytes())],

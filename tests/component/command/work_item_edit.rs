@@ -211,10 +211,10 @@ impl World {
     fn new_spec(&self, work_item: Option<&str>) -> NewCommand {
         NewCommand::new(
             NewSubcommand::Spec(NewSpecFlags {
-                non_interactive: false,
                 work_item: work_item.map(str::to_string),
                 ..Default::default()
             }),
+            Default::default(),
             self.engines.clone(),
             self.session.clone(),
         )
@@ -230,10 +230,8 @@ impl World {
                     prompt: None,
                     json: false,
                     allow_docker: false,
-                    yolo: false,
-                    yolo_authorized: false,
-                    auto: false,
-                    auto_explicit: false,
+                    yolo: Default::default(),
+                    auto: Default::default(),
                     agent: None,
                     model: None,
                     overlays: vec![],
@@ -455,13 +453,10 @@ async fn creation_and_edit_sessions_connect_agent_status_before_waiting() {
         } else {
             let subcommand = match kind {
                 "new spec" => NewSubcommand::Spec(NewSpecFlags {
-                    yolo: true,
-                    yolo_authorized: true,
                     input: awman::command::commands::new::NewInput {
                         title: Some("Status spec".into()),
                         summary: Some("Status summary".into()),
                     },
-                    non_interactive: true,
                     work_item: None,
                     ..Default::default()
                 }),
@@ -470,26 +465,31 @@ async fn creation_and_edit_sessions_connect_agent_status_before_waiting() {
                         title: Some("workflow".into()),
                         summary: Some("Status summary".into()),
                     },
-                    non_interactive: true,
                     global: false,
                     format: "toml".into(),
-                    ..Default::default()
                 }),
                 "new skill" => NewSubcommand::Skill(NewSkillFlags {
                     input: awman::command::commands::new::NewInput {
                         title: Some("skill".into()),
                         summary: Some("Status summary".into()),
                     },
-                    non_interactive: true,
                     global: false,
                     pull: None,
                     pull_all: false,
                     subdir: None,
-                    ..Default::default()
                 }),
                 _ => unreachable!(),
             };
-            let command = NewCommand::new(subcommand, w.engines.clone(), w.session.clone());
+            let modes = awman::command::project::authoring::AuthoringModes {
+                non_interactive: true,
+                // Only `new spec` asks for yolo here.
+                yolo: awman::command::commands::launch_policy::ModeRequest {
+                    value: kind == "new spec",
+                    explicit: kind == "new spec",
+                },
+                ..Default::default()
+            };
+            let command = NewCommand::new(subcommand, modes, w.engines.clone(), w.session.clone());
             tokio::spawn(async move { command.run_with_frontend(front).await.map(|_| ()) })
         };
         agent_running(&w.docker, &mut task).await;
@@ -1165,10 +1165,8 @@ impl Remote {
                     prompt,
                     json: false,
                     allow_docker: false,
-                    yolo: false,
-                    yolo_authorized: false,
-                    auto: false,
-                    auto_explicit: false,
+                    yolo: Default::default(),
+                    auto: Default::default(),
                     agent: None,
                     model: None,
                     overlays: vec![],
@@ -1674,7 +1672,6 @@ async fn seeded_creation_passes_the_source_and_supplied_brief_to_the_agent() {
     let (front, _) = w.front("unused");
     let command = NewCommand::new(
         NewSubcommand::Spec(NewSpecFlags {
-            non_interactive: true,
             work_item: Some("#73".into()),
             input: awman::command::commands::new::NewInput {
                 title: Some("New title".into()),
@@ -1682,6 +1679,7 @@ async fn seeded_creation_passes_the_source_and_supplied_brief_to_the_agent() {
             },
             ..Default::default()
         }),
+        headless(),
         w.engines.clone(),
         w.session.clone(),
     );
@@ -2112,13 +2110,13 @@ mod linear_edit {
         let before = r.w.work_item_files();
         let command = NewCommand::new(
             NewSubcommand::Spec(NewSpecFlags {
-                non_interactive: true,
                 input: awman::command::commands::new::NewInput {
                     title: Some("New Linear spec".into()),
                     summary: Some("Brief".into()),
                 },
                 ..Default::default()
             }),
+            headless(),
             r.w.engines.clone(),
             r.w.session.clone(),
         );
@@ -2338,5 +2336,12 @@ mod linear_edit {
             assert!(r.w.drafts().is_empty());
             r.finish().await;
         }
+    }
+}
+
+fn headless() -> awman::command::project::authoring::AuthoringModes {
+    awman::command::project::authoring::AuthoringModes {
+        non_interactive: true,
+        ..Default::default()
     }
 }

@@ -1,11 +1,9 @@
-//! The prompted-session frontend (`chat`, `exec prompt`) for the CLI.
-//!
-//! `SessionLaunchFrontend` requires a `container_frontend()` accessor on
-//! top of `UserMessageSink + MountScopeFrontend + AgentSetupFrontend +
-//! AgentAuthFrontend`. The supertraits are already implemented on
-//! `CliFrontend`; we only need to provide the accessor here.
+//! The CLI's agent-launch surface: the agent I/O (`HasAgentFrontend`), the
+//! terminal hand-off every launcher shares (`AgentLaunchFrontend`: `chat`,
+//! `exec prompt`, `exec workflow`, authoring, audits and `agents attach`)
+//! and the prompted-session frontend (`SessionLaunchFrontend`).
 
-use crate::command::commands::agent_setup::{AgentLaunchFrontend, HasAgentFrontend};
+use crate::command::commands::agent_setup::HasAgentFrontend;
 use crate::engine::agent_runtime::frontend::AgentFrontend;
 
 use crate::frontend::cli::command_frontend::CliFrontend;
@@ -72,9 +70,6 @@ impl crate::command::commands::agent_setup::AgentLaunchFrontend for CliFrontend 
 
     fn set_pty_active(&mut self, active: bool) {
         self.messages.set_pty_active(active);
-        if !active && self.is_agent_attach() {
-            self.unbind_container_stdio();
-        }
     }
 
     /// `chat` and `exec prompt`: print one status line per state change the
@@ -128,16 +123,7 @@ impl crate::engine::agent::AgentImageFrontend for CliFrontend {
         &mut self,
         _facts: crate::data::launch_metadata::LaunchFacts,
     ) -> crate::engine::agent::AuditSession<'_> {
-        crate::engine::agent::AuditSession {
-            io: self.begin_agent_session(),
-            lifecycle: Box::new(
-                crate::command::commands::agent_setup::LaunchSessionFrontend {
-                    frontend: self,
-                    label: "audit",
-                    on_started: || {},
-                },
-            ),
-        }
+        crate::command::commands::agent_setup::terminal_audit_session(self)
     }
 
     fn report_step_status(

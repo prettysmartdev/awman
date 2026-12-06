@@ -55,7 +55,11 @@ pub async fn build_instance(
             agent: (*agent).clone(),
             run_opts: run_opts.clone(),
             session: session.clone(),
-            launch_engine: engines.agent_engine.clone(),
+            // The engine that enforces the access the policy step decided.
+            launch_engine: crate::command::commands::workspace_access::agent_engine_for(
+                policy.workspace_access,
+                &engines.agent_engine,
+            ),
             credentials: credentials.clone(),
             policy: *policy,
             step: None,
@@ -144,9 +148,6 @@ pub async fn run_agent_session(
     };
     if cancel.is_cancelled() {
         return Err(AgentSessionError::Launch(CommandError::Aborted));
-    }
-    if let Err(error) = engines.require_container_runtime() {
-        return Err(launch_failed(frontend, error.into()));
     }
     if let Err(error) =
         crate::command::launch::ensure_image(engines, session, request.agent, frontend).await

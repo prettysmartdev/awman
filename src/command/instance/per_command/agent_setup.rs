@@ -1,7 +1,7 @@
 //! `AgentSetupFrontend` and `HasAgentFrontend` impls for the TUI.
 
 use crate::command::commands::agent_setup::{
-    AgentLaunchFrontend, AgentSetupDecision, AgentSetupFrontend, HasAgentFrontend,
+    AgentSetupDecision, AgentSetupFrontend, HasAgentFrontend,
 };
 use crate::command::error::CommandError;
 use crate::command::instance::frontend::InstanceCommandFrontend;
@@ -104,16 +104,7 @@ impl crate::engine::agent::AgentImageFrontend for InstanceCommandFrontend {
         if !self.is_headless_cli() {
             crate::command::launch::LaunchReports::report_launch(self, facts);
         }
-        crate::engine::agent::AuditSession {
-            io: self.begin_agent_session(),
-            lifecycle: Box::new(
-                crate::command::commands::agent_setup::LaunchSessionFrontend {
-                    frontend: self,
-                    label: "audit",
-                    on_started: || {},
-                },
-            ),
-        }
+        crate::command::commands::agent_setup::terminal_audit_session(self)
     }
 
     fn report_step_status(

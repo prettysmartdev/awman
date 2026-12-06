@@ -29,7 +29,6 @@ pub(crate) struct Prepared {
     pub run_opts: AgentRunOptions,
     pub credentials: AgentCredentials,
     pub acp: agent_launch::AcpPaths,
-    pub automation_channel: Option<crate::engine::agent::automation::observer::ChannelMount>,
 }
 
 pub(crate) async fn prepare(
@@ -67,7 +66,7 @@ pub(crate) async fn prepare(
     // Worktrees. A named project's are held by the tail until a container
     // owns them; a Default session's linked worktree is always kept.
     let mut checkouts = Vec::new();
-    if let Some(target) = &intent.worktree {
+    if let Some(target) = &intent.flags.session_worktree {
         if invoker.project_membership().is_some() {
             let prepared = prepare_project_session_worktrees(
                 target,
@@ -113,7 +112,7 @@ pub(crate) async fn prepare(
     let plan = if checkouts.is_empty() {
         admitted.plan.clone()
     } else {
-        admitted.resolve_plan(engines, &session, &checkouts)?
+        admitted.resolve_plan(engines, &session, checkouts).await?
     };
     tail.hold_leases(agent_launch::leases(&session, plan.as_deref(), runtime)?);
     let acp = agent_launch::acp_paths(plan.as_ref(), agent)?;
@@ -125,7 +124,7 @@ pub(crate) async fn prepare(
         settings_profile::enter(
             &session,
             agent,
-            &intent.profile,
+            &intent.flags.profile,
             &base,
             &admitted.definition,
             engines.runtime.clone(),
@@ -158,22 +157,36 @@ pub(crate) async fn prepare(
     }
     let credentials = credentials.credentials;
 
-    // Context, outputs and the read-only section, in that order.
+    // Context, outputs and the read-only section, in that order. Context
+    // resolution reads Git and creates directories, so it runs off the
+    // executor and its messages are replayed after.
     let access = admitted.workspace_access();
-    let context_policy = LaunchPolicy::for_session(&session)
-        .with_git(&engines.git_engine)
-        .with_workspace_access(access);
-    let context_policy = match &intent.admitted_project {
-        Some(job) => context_policy.with_context_identities(job.contexts.clone()),
-        None => context_policy,
+    let (context_overlays, system_prompt) = {
+        let session = session.clone();
+        let git = engines.git_engine.clone();
+        let specs = admitted.collected.context_overlays.clone();
+        let agent = agent.clone();
+        let identities = intent
+            .admitted_project
+            .as_ref()
+            .map(|job| job.contexts.clone());
+        let (resolved, messages) = super::off_executor(move || {
+            let policy = LaunchPolicy::for_session(&session)
+                .with_git(&git)
+                .with_workspace_access(access);
+            let policy = match identities {
+                Some(identities) => policy.with_context_identities(identities),
+                None => policy,
+            };
+            let mut messages = super::BufferedLaunchReports::default();
+            let resolved =
+                policy.resolve_context_overlays(&specs, &agent, None, None, &mut messages);
+            Ok((resolved, messages))
+        })
+        .await?;
+        messages.replay(frontend);
+        resolved?
     };
-    let (context_overlays, system_prompt) = context_policy.resolve_context_overlays(
-        &admitted.collected.context_overlays,
-        agent,
-        None,
-        None,
-        frontend,
-    )?;
     let mut command_mounts = Vec::new();
     let outputs_dir = intent
         .output_dir
@@ -199,12 +212,12 @@ pub(crate) async fn prepare(
 
     // The complete run options. `--plan` suppresses inherited yolo/auto.
     let mut run_opts = AgentRunOptions {
-        native_session: intent.profile.agent_session.clone(),
+        native_session: intent.flags.profile.agent_session.clone(),
         profile_state: tail.profile_run_state(),
         command_secrets: engines.command_secrets(),
-        yolo_authorized: intent.yolo.explicit,
-        plan: intent.plan.then_some(PlanMode::Enabled),
-        allow_docker: intent.allow_docker,
+        yolo_authorized: intent.flags.yolo.explicit,
+        plan: intent.flags.plan.then_some(PlanMode::Enabled),
+        allow_docker: intent.flags.allow_docker,
         structured_output: intent.output_dir.is_some() || tail.has_profile(),
         command_mounts,
         system_prompt,
@@ -255,7 +268,7 @@ pub(crate) async fn prepare(
     }
 
     // Interactive automation mounts its execution-private lifecycle channel.
-    let automation_channel = match tail.profile() {
+    run_opts.automation_channel = match tail.profile() {
         Some(profile) if admitted.transport.withholds_task() => {
             crate::command::automation::launch::prepare_channel(
                 &session,
@@ -266,14 +279,12 @@ pub(crate) async fn prepare(
         }
         _ => None,
     };
-    run_opts.automation_channel = automation_channel.clone();
 
     Ok(Prepared {
         session,
         run_opts,
         credentials,
         acp,
-        automation_channel,
     })
 }
 

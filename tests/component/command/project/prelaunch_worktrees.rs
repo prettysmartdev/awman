@@ -241,10 +241,8 @@ fn prompt_flags(target: SessionWorktreeTarget) -> ExecPromptCommandFlags {
             non_interactive: true,
             plan: false,
             allow_docker: false,
-            yolo: false,
-            yolo_authorized: false,
-            auto: false,
-            auto_explicit: false,
+            yolo: Default::default(),
+            auto: Default::default(),
             agent: Some("codex".into()),
             model: None,
             launch_mode: None,
@@ -252,7 +250,9 @@ fn prompt_flags(target: SessionWorktreeTarget) -> ExecPromptCommandFlags {
             agent_flags: None,
             session_worktree: Some(target),
             automation: None,
+            ..Default::default()
         },
+        ..Default::default()
     }
 }
 
@@ -264,15 +264,16 @@ fn topic() -> SessionWorktreeTarget {
 async fn run_chat(
     f: &Fixture,
     engines: Engines,
-    configure: impl FnOnce(ChatCommand) -> ChatCommand,
+    configure: impl FnOnce(&mut awman::command::launch::SessionLaunchFlags),
 ) -> (CommandError, String) {
     let mut flags = chat_exec::flags();
     flags.overlay = vec![];
     flags.session_worktree = Some(topic());
+    configure(&mut flags);
     let bus = EventBus::new(1024);
     let mut log = bus.subscribe_log();
     let frontend = ApiDispatchFrontend::new("chat", &[], bus.sender());
-    let error = configure(ChatCommand::new(flags, engines, f.session.clone()))
+    let error = ChatCommand::new(flags, engines, f.session.clone())
         .run_with_frontend(Box::new(frontend))
         .await
         .unwrap_err();
@@ -318,7 +319,7 @@ async fn chat_late_launch_failure_removes_only_this_attempts_unused_worktrees() 
         .unwrap();
     let runtime = Arc::new(FailingRuntime::new());
 
-    let (error, output) = run_chat(&f, engines(&s, &f, runtime.clone()), |c| c).await;
+    let (error, output) = run_chat(&f, engines(&s, &f, runtime.clone()), |_| {}).await;
 
     assert!(
         error.to_string().contains("injected launch failure"),
@@ -403,7 +404,7 @@ async fn changed_worktrees_survive_a_late_failure_and_are_named() {
         std::fs::write(checkouts.web.join("untracked.txt"), "work\n").unwrap();
     }));
 
-    let (_, output) = run_chat(&f, engines(&s, &f, runtime.clone()), |c| c).await;
+    let (_, output) = run_chat(&f, engines(&s, &f, runtime.clone()), |_| {}).await;
 
     let seen = runtime.seen();
     assert!(seen.api.join("committed.txt").is_file());
@@ -427,7 +428,7 @@ async fn a_cleanup_failure_is_reported_and_the_other_worktree_is_still_cleaned()
         lock_worktree(&checkouts.web)
     }));
 
-    let (error, output) = run_chat(&f, engines(&s, &f, runtime.clone()), |c| c).await;
+    let (error, output) = run_chat(&f, engines(&s, &f, runtime.clone()), |_| {}).await;
 
     // The launch failure stays the command's error.
     assert!(
@@ -489,7 +490,7 @@ async fn a_worktree_another_launch_adopted_is_treated_as_used() {
         *captured.lock().unwrap() = output;
     }));
 
-    let (_, output) = run_chat(&f, engines(&s, &f, first.clone()), |c| c).await;
+    let (_, output) = run_chat(&f, engines(&s, &f, first.clone()), |_| {}).await;
 
     let (mine, theirs) = (first.seen(), second.seen());
     assert_eq!(mine.api, theirs.api);
@@ -524,21 +525,18 @@ async fn a_cancelled_launch_starts_nothing_and_leaves_no_worktrees() {
     let cancel = tokio_util::sync::CancellationToken::new();
     cancel.cancel();
 
-    let (error, output) = run_chat(&f, engines(&s, &f, runtime.clone()), |c| {
-        c.with_cancellation(cancel.clone())
+    let (error, output) = run_chat(&f, engines(&s, &f, runtime.clone()), |flags| {
+        flags.cancel = cancel.clone();
     })
     .await;
     assert!(matches!(error, CommandError::Aborted), "{error:?}");
     let frontend = ApiDispatchFrontend::new("exec prompt", &[], EventBus::new(1024).sender());
-    let error = ExecPromptCommand::new(
-        prompt_flags(topic()),
-        engines(&s, &f, runtime.clone()),
-        f.session.clone(),
-    )
-    .with_cancellation(cancel)
-    .run_with_frontend(Box::new(frontend))
-    .await
-    .unwrap_err();
+    let mut flags = prompt_flags(topic());
+    flags.session.cancel = cancel;
+    let error = ExecPromptCommand::new(flags, engines(&s, &f, runtime.clone()), f.session.clone())
+        .run_with_frontend(Box::new(frontend))
+        .await
+        .unwrap_err();
     assert!(matches!(error, CommandError::Aborted), "{error:?}");
 
     assert_eq!(runtime.builds.load(Ordering::SeqCst), 0);

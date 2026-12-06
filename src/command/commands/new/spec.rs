@@ -21,6 +21,7 @@ pub(super) async fn run(
         &command.engines,
         command.session.clone(),
         f,
+        command.modes,
         &command.cancel,
         frontend,
     )

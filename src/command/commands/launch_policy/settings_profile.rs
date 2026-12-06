@@ -14,6 +14,15 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 pub const EXECUTION_LABEL: &str = "awman.profile-execution";
+
+/// Why a run's history was withheld: its output did not finish draining.
+const OUTPUT_INCOMPLETE: &str = crate::data::agent_failure::OUTPUT_INCOMPLETE;
+
+/// The profile withheld this run's history because its output was
+/// incomplete ([`CommandError::ProfileOutputIncomplete`]).
+pub(crate) fn output_incomplete(manifest: &ProfileManifest) -> bool {
+    manifest.history_unavailable.as_deref() == Some(OUTPUT_INCOMPLETE)
+}
 #[derive(Debug, Clone, Default)]
 pub struct ProfileRequest {
     pub name: Option<SettingsProfileName>,
@@ -258,10 +267,9 @@ impl ProfileSession {
             .take();
         let result = self.leave_inner(runtime, turn).await;
         if let Some(completion) = completion {
-            let confirmed = result.as_ref().is_ok_and(|m| {
-                m.state.admits_writer()
-                    && m.history_unavailable.as_deref() != Some("output_incomplete")
-            });
+            let confirmed = result
+                .as_ref()
+                .is_ok_and(|m| m.state.admits_writer() && !output_incomplete(m));
             completion.finish(confirmed)?;
         }
         result
@@ -807,9 +815,9 @@ async fn reconcile_inner(
             ),
         });
         if output_incomplete {
-            m.history_unavailable = Some("output_incomplete".into());
+            m.history_unavailable = Some(OUTPUT_INCOMPLETE.into());
             if let Some(publication) = &mut m.last_publication {
-                publication.reason = Some("output_incomplete".into());
+                publication.reason = Some(OUTPUT_INCOMPLETE.into());
             }
         }
         inactive(&mut m);

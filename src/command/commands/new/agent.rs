@@ -37,7 +37,6 @@ pub(super) async fn run(
     f: NewAgentFlags,
     frontend: &mut dyn NewCommandFrontend,
 ) -> Result<NewOutcome, CommandError> {
-    command.engines.require_container_runtime()?;
     let invalid_name = |reason: String| CommandError::InvalidArgumentValue {
         command: vec!["new".into(), "agent".into()],
         argument: "name".into(),
@@ -56,9 +55,9 @@ pub(super) async fn run(
             flag: "from".into(),
             reason,
         })?;
-    let summary = f
-        .input
-        .summary(f.non_interactive, || frontend.ask_agent_summary())?;
+    let summary = f.input.summary(command.modes.non_interactive, || {
+        frontend.ask_agent_summary()
+    })?;
 
     let session = &command.session;
     let env = session.env();
@@ -80,7 +79,7 @@ pub(super) async fn run(
             .ok_or_else(|| CommandError::Other("no repository definition directory".into()))?,
     };
     // Admit the launch before any definition file exists (WI 0118).
-    let prepared = prepare_new(command, "new agent", NewModes::from(&f), frontend).await?;
+    let prepared = prepare_new(command, "new agent", frontend).await?;
     require_destination(&prepared, f.global, &destination, "new agent", frontend)?;
     let created_dirs = missing_dirs(&destination);
     let paths = dirs.publish(scope, &bodies)?;
@@ -100,10 +99,7 @@ pub(super) async fn run(
         crate::data::fs::edit_target::ArtifactKind::Agent,
         &path,
         f.global,
-        NewSession {
-            modes: NewModes::from(&f),
-            summary,
-        },
+        summary,
         prepared,
         seed,
         frontend,

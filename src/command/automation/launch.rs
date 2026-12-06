@@ -410,12 +410,75 @@ pub fn into_command_result(finished: &FinishedExecution) -> Result<(), CommandEr
     }
 }
 
+type Exit = Result<crate::engine::agent_runtime::AgentExitInfo, crate::engine::error::EngineError>;
+
+/// How an automation route's accepted stop ended.
+pub(crate) struct Stopped {
+    /// The provider's exit, or a failure when it did not exit by the deadline.
+    pub exit: Exit,
+    /// A failed interrupt-and-stop, for the caller to show.
+    pub stop_failed: Option<crate::engine::error::EngineError>,
+    /// The provider was not confirmed stopped by the deadline: the owned
+    /// cleanup obligation remains.
+    pub cleanup_pending: bool,
+}
+
+/// The one stop both automation routes use once a stop is accepted: the
+/// shared interrupt-then-stop (`session::stop_cancelled_agent`), then the
+/// provider's exit, both bounded by the one absolute `deadline` (the saved
+/// cancellation budget), so a hung runtime cannot hold it.
+pub(crate) async fn stop_by_deadline(
+    runtime: Arc<dyn crate::engine::agent_runtime::AgentRuntimeEngine>,
+    handle: crate::engine::agent_runtime::AgentHandle,
+    interrupt: Option<crate::engine::agent_runtime::execution::CancelHandle>,
+    wait: &mut tokio::sync::oneshot::Receiver<Exit>,
+    deadline: tokio::time::Instant,
+) -> Stopped {
+    let stop_failed = crate::engine::agent_runtime::session::stop_cancelled_agent(
+        runtime,
+        handle,
+        interrupt,
+        Some(deadline),
+    )
+    .await
+    .err();
+    let (exit, cleanup_pending) = match tokio::time::timeout_at(deadline, wait).await {
+        Ok(result) => (result.unwrap_or_else(|_| wait_dropped()), false),
+        Err(_) => (
+            Err(crate::engine::error::EngineError::Other(
+                "the agent did not stop before the cancellation deadline".into(),
+            )),
+            true,
+        ),
+    };
+    Stopped {
+        exit,
+        stop_failed,
+        cleanup_pending,
+    }
+}
+
+/// The exit of a wait task that ended without sending one.
+pub(crate) fn wait_dropped() -> Exit {
+    Err(crate::engine::error::EngineError::Other(
+        "agent wait task dropped unexpectedly".into(),
+    ))
+}
+
+/// How an interactive automation execution ended.
+pub(crate) struct InteractiveEnd {
+    pub exit: Exit,
+    pub finished: FinishedExecution,
+    /// A failed stop of a cancelled agent, for the caller to show.
+    pub stop_failed: Option<crate::engine::error::EngineError>,
+}
+
 /// Run an interactive automation execution to completion: wrap the PTY
 /// frontend, start the startup clock at the launch operation, race the
 /// provider's exit against command cancellation and controller stop
-/// requests, apply the one absolute cancellation budget (half graceful,
-/// then force-stop only the owned resource), and freeze the result.
-pub async fn run_interactive(
+/// requests, stop an accepted cancel with [`stop_by_deadline`] within the
+/// one absolute cancellation budget, and freeze the result.
+pub(crate) async fn run_interactive(
     run: AutomationRun,
     instance: Box<dyn crate::engine::agent_runtime::AgentInstance>,
     container_frontend: Box<dyn crate::engine::agent_runtime::AgentFrontend>,
@@ -423,10 +486,7 @@ pub async fn run_interactive(
     cancel: tokio_util::sync::CancellationToken,
     cancel_timeout: std::time::Duration,
     on_started: impl FnOnce(&crate::engine::agent_runtime::AgentExecution),
-) -> (
-    Result<crate::engine::agent_runtime::AgentExitInfo, crate::engine::error::EngineError>,
-    FinishedExecution,
-) {
+) -> InteractiveEnd {
     // The launch's shared redaction set (credentials and env grants the
     // runtime registered) protects the native channel and every durable
     // turn result, not only ordinary output.
@@ -468,7 +528,11 @@ pub async fn run_interactive(
             let exit = Err(e);
             let output = stop_reader(reader, run.drain).await;
             let finished = run.finish(&exit, CleanupStatus::Complete, output);
-            return (exit, finished);
+            return InteractiveEnd {
+                exit,
+                finished,
+                stop_failed: None,
+            };
         }
     };
     on_started(&execution);
@@ -480,58 +544,33 @@ pub async fn run_interactive(
     tokio::spawn(async move {
         let _ = wait_tx.send(execution.wait().await);
     });
-    let dropped = || {
-        Err(crate::engine::error::EngineError::Other(
-            "automation wait task dropped unexpectedly".into(),
-        ))
-    };
     let stop = run.owned.stop_requested();
     let mut cleanup = CleanupStatus::Complete;
+    let mut stop_failed = None;
     // Set by an accepted cancel: every later wait, including the output
     // drain, ends by this one absolute deadline.
     let mut cancel_deadline: Option<tokio::time::Instant> = None;
     let exit = tokio::select! {
         biased;
-        result = &mut wait_rx => result.unwrap_or_else(|_| dropped()),
+        result = &mut wait_rx => result.unwrap_or_else(|_| wait_dropped()),
         _ = async { tokio::select! { _ = cancel.cancelled() => {}, _ = stop.cancelled() => {} } } => {
             if cancel.is_cancelled() {
                 run.owned.cancel();
             }
             // One absolute deadline from acceptance; repeated cancels do not
             // extend it.
-            let accepted = tokio::time::Instant::now();
-            let deadline = accepted + cancel_timeout;
+            let deadline = tokio::time::Instant::now() + cancel_timeout;
             cancel_deadline = Some(deadline);
-            // The runtime's graceful interrupt may block (a hung runtime
-            // CLI): it runs off the executor and never holds the deadline.
-            if let Some(ch) = cancel_handle.take() {
-                drop(tokio::task::spawn_blocking(move || ch.cancel()));
+            let stopped =
+                stop_by_deadline(runtime, handle, cancel_handle.take(), &mut wait_rx, deadline)
+                    .await;
+            if stopped.cleanup_pending {
+                // Publish by the deadline; the owned cleanup obligation
+                // remains (profile stays closing).
+                cleanup = CleanupStatus::Pending;
             }
-            let graceful = accepted + cancel_timeout / 2;
-            match tokio::time::timeout_at(graceful, &mut wait_rx).await {
-                Ok(result) => result.unwrap_or_else(|_| dropped()),
-                Err(_) => {
-                    let runtime = runtime.clone();
-                    let handle = handle.clone();
-                    drop(tokio::task::spawn_blocking(move || {
-                        crate::engine::agent_runtime::session::stop_and_remove_agent(
-                            runtime.as_ref(),
-                            &handle,
-                        )
-                    }));
-                    match tokio::time::timeout_at(deadline, &mut wait_rx).await {
-                        Ok(result) => result.unwrap_or_else(|_| dropped()),
-                        Err(_) => {
-                            // Publish by the deadline; the owned cleanup
-                            // obligation remains (profile stays closing).
-                            cleanup = CleanupStatus::Pending;
-                            Err(crate::engine::error::EngineError::Other(
-                                "the agent did not stop before the cancellation deadline".into(),
-                            ))
-                        }
-                    }
-                }
-            }
+            stop_failed = stopped.stop_failed;
+            stopped.exit
         }
     };
     drop(stuck);
@@ -557,7 +596,11 @@ pub async fn run_interactive(
         OutputStatus::Incomplete
     };
     let finished = run.finish(&exit, cleanup, output);
-    (exit, finished)
+    InteractiveEnd {
+        exit,
+        finished,
+        stop_failed,
+    }
 }
 
 /// A headless automation one-shot (B1): one execution and exactly one turn,

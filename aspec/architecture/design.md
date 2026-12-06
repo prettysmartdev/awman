@@ -390,7 +390,9 @@ Every agent launch is assembled from the same Layer 2 steps in
 - **Run and stop** (`agent_runtime::session::run` for stdio,
   `session::stop_cancelled_agent` for every cancellation): a cancelled agent
   is interrupted, stopped and removed off the executor, and a failed stop is
-  shown to the user.
+  shown to the user. Both native automation routes stop through
+  `automation::launch::stop_by_deadline`: the same interrupt-then-stop,
+  then the agent's exit, both bounded by the one saved cancellation budget.
 
 `chat` and `exec prompt` (including queued project jobs) run the whole
 pipeline as one module. A caller describes *what* it wants as a
@@ -398,23 +400,28 @@ pipeline as one module. A caller describes *what* it wants as a
 
 1. **Admit** (`SessionLaunch -> Admitted`). No side effects; the only
    exceptions are the trust and mount-scope questions it may ask. Refusals
-   that do not depend on the agent (workspace access, project runtime
-   capability, worktree mounts) come before the trust question. It resolves
+   that do not depend on the agent (workspace access, and what the runtime
+   can host: `workspace_access::require_runtime_hosts`, a named project's
+   workspace and a linked worktree's Git directory, the same rule `exec
+   workflow` admission uses) come before the trust question. It resolves
    the agent and its definition after trust review, the transport and the
    policy, workspace access and the mount scope, overlays and context scopes,
-   a named project's launch plan (and a queued job's admitted image), the
-   settings profile's checks that need nothing on disk
-   (`settings_profile::admit`), and refuses what the runtime cannot host.
-   Every refusal happens before a worktree, lease, profile, image,
-   credential or container exists.
+   a named project's launch plan, a queued job's whole re-verification
+   (project, sources and worktrees, definition and admitted image; once,
+   here), and the settings profile's checks that need nothing on disk
+   (`settings_profile::admit`). Every refusal happens before a worktree,
+   lease, profile, image, credential or container exists. Launch plans, the
+   job's re-verification and (in Prepare) context resolution read Git and
+   the filesystem, so they run on the blocking pool (`launch::off_executor`).
 2. **Prepare** (`Admitted -> Prepared`). Side effects in this fixed order,
    each owned by the tail or a guard that undoes it if a later stage fails:
    outputs, workspace (worktree, project checkouts, launch plan and leases),
    settings profile, image readiness (`ensure_image`; a queued job launches
    the immutable image it was admitted with), credentials, context overlays
    and system prompt, then the complete `AgentRunOptions`.
-3. **Start** (`Prepared -> Started`). Resolves the paradigm options,
-   re-checks a queued job against them, checks for cancellation, then builds.
+3. **Start** (`Prepared -> Started`). Checks for cancellation (a launch
+   cancelled while preparing starts nothing), then resolves the paradigm
+   options, checks a queued job's mount union against them, and builds.
 4. **Run** (`Started -> Ran`). Stdio and both automation routes take the
    agent's terminal I/O through `begin_agent_session` and release it through
    `finish_agent_session` after the output drained, on every path including
@@ -427,10 +434,13 @@ pipeline as one module. A caller describes *what* it wants as a
    profile. The first error always wins; later cleanup failures become
    warnings attached to it.
 
-Both commands read their shared flags once (`launch::SessionLaunchFlags`)
-and describe the launch with `SessionLaunch::from_flags`; `exec prompt` adds
-only its task, output directory and prerequisites. Both present through the
-one `SessionLaunchFrontend` trait.
+Both commands read their shared flags once (`launch::SessionLaunchFlags`,
+including the settings profile, workspace access and cancellation), and a
+`SessionLaunch` carries them unchanged; `exec prompt` adds only its task,
+output directory, prerequisites and a queued job's admission. Both present
+through the one `SessionLaunchFrontend` trait. A permission mode flag is one
+`ModeRequest` (its value and whether the caller supplied it) wherever it is
+read.
 
 `agents attach` builds nothing, but binds a running agent's terminal through
 the same `begin_agent_session` / `wait_output_drained` /
@@ -458,10 +468,18 @@ mount genuinely differs:
   the user chose not to resume, and prepares worktrees. The step factory resolves the
   same policy again for its run options (where it can no longer refuse),
   then uses the shared credentials and build steps.
-- **Authoring helpers** (`new`, `edit`, spec drafts) run the policy step in
-  their admission (`project::authoring::prepare_authoring`, before any seed
-  or draft exists), then use the shared credentials, image, build and run
-  steps.
+- **Authoring helpers** (`new`, `edit`, spec drafts) decide the runtime
+  rule (a container-class runtime) and run the policy step in their
+  admission (`project::authoring::prepare_authoring`, before any seed or
+  draft exists), then use the shared credentials, image and build steps.
+  They run the agent with `launch_policy::agent_session::run_agent_session`
+  (the shared `session::run`), except a remote work item's draft edit
+  (`spec_service::run_remote_spec_edit`), the one deliberate exception: its
+  draft must exist between image readiness and the build, and its draft
+  sync runs beside the agent and reports to the frontend while the agent
+  runs, which the shared runner's exclusive hold on the frontend does not
+  allow. It uses the same launching message, terminal hand-off and
+  cancellation stop (`session::stop_cancelled_agent`) as every launch.
 - **Squad leaders** run the policy step (squad's implied yolo), then the
   shared credentials and build steps in the squad evaluator; the squad
   engine only seeds the task directory and drives the built leader
@@ -494,7 +512,7 @@ worktree exists.
 
 A permission mode the agent has no flags for is never silently dropped: an
 explicit `--yolo`/`--auto` is refused at admission (and an explicit `--yolo`
-again in the engine, for launches without a policy step). A defaulted one is
+again in the engine, as defense in depth: every launch has a policy step). A defaulted one is
 not in effect: no flag is passed, ACP permissions are not auto-approved, and
 the user is warned.
 

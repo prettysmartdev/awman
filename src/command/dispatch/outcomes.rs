@@ -118,66 +118,9 @@ fn any_failed(steps: &[&crate::data::step_status::StepStatus]) -> bool {
     steps.iter().any(|step| step.is_failed())
 }
 
-/// A failed runtime wait is never an absent, successful exit. Cancellation is
-/// synthetic only when no provider failure is already known.
-pub(crate) fn agent_exit_code(
-    exit: Result<crate::engine::agent_runtime::AgentExitInfo, crate::engine::error::EngineError>,
-    cancelled: bool,
-) -> Result<Option<i32>, crate::command::error::CommandError> {
-    if let Err(error) = &exit {
-        return Err(crate::command::error::CommandError::RuntimeWaitFailed(
-            error.to_string(),
-        ));
-    }
-    Ok(Some(
-        crate::engine::agent_runtime::session::session_exit_code(&exit, cancelled),
-    ))
-}
-
 #[cfg(test)]
 mod wait_failure_tests {
     use super::*;
-    use crate::engine::agent_runtime::execution::{CancelHandle, ExecutionBackend};
-    use crate::engine::agent_runtime::{AgentExecution, AgentExitInfo};
-    use crate::engine::error::EngineError;
-    use std::sync::Arc;
-
-    struct FailedWait;
-    impl ExecutionBackend for FailedWait {
-        fn wait_blocking(self: Box<Self>) -> Result<AgentExitInfo, EngineError> {
-            Err(EngineError::Container(
-                "synthetic runtime wait failure".into(),
-            ))
-        }
-        fn cancel(&self) -> Result<(), EngineError> {
-            Ok(())
-        }
-        fn cancel_handle(&self) -> CancelHandle {
-            CancelHandle::new(|| Ok(()))
-        }
-    }
-    fn info(code: i32) -> AgentExitInfo {
-        let now = chrono::DateTime::from_timestamp(0, 0).unwrap();
-        AgentExitInfo {
-            exit_code: code,
-            signal: None,
-            started_at: now,
-            ended_at: now,
-        }
-    }
-
-    #[test]
-    fn cancellation_does_not_hide_runtime_wait_failure() {
-        let result = agent_exit_code(
-            Err(EngineError::Container("wait failed during cancel".into())),
-            true,
-        );
-        assert!(matches!(
-            result,
-            Err(crate::command::error::CommandError::RuntimeWaitFailed(message))
-                if message.contains("wait failed during cancel")
-        ));
-    }
 
     #[test]
     fn missing_chat_or_exec_exit_code_is_a_failure_projection() {
@@ -196,61 +139,5 @@ mod wait_failure_tests {
             });
         assert_eq!(chat.exit_code(), 1);
         assert_eq!(exec.exit_code(), 1);
-    }
-
-    #[tokio::test]
-    async fn failed_runtime_wait_is_a_failed_command_result() {
-        let now = info(0).started_at;
-        let (sender, _) = tokio::sync::broadcast::channel(16);
-        let mut execution = AgentExecution::new(
-            crate::data::session::AgentHandle {
-                id: "fake".into(),
-                name: "fake".into(),
-                image_tag: "fake:latest".into(),
-                started_at: now,
-            },
-            Box::new(FailedWait),
-            Arc::new(sender),
-            None,
-        );
-        let error = agent_exit_code(execution.wait().await, false).unwrap_err();
-        assert_eq!(
-            (error.exit_code(), error.http_status(), error.code()),
-            (1, 500, crate::data::agent_failure::RUNTIME_WAIT_FAILED)
-        );
-        assert!(error.to_string().contains("synthetic runtime wait failure"));
-    }
-
-    #[test]
-    fn known_provider_failure_survives_cancellation_and_outcome_projection() {
-        for cancelled in [true, false] {
-            for code in [1, 17, 42, 130, 255] {
-                let exit_code = agent_exit_code(Ok(info(code)), cancelled).unwrap();
-                for outcome in [
-                    CommandOutcome::Chat(crate::command::commands::chat::ChatOutcome {
-                        automation: None,
-                        automation_final_message: None,
-                        agent: None,
-                        exit_code,
-                    }),
-                    CommandOutcome::ExecPrompt(
-                        crate::command::commands::exec_prompt::ExecPromptOutcome {
-                            automation: None,
-                            automation_final_message: None,
-                            agent: None,
-                            exit_code,
-                        },
-                    ),
-                ] {
-                    assert_eq!(outcome.exit_code(), code);
-                }
-            }
-        }
-        assert_eq!(agent_exit_code(Ok(info(0)), true).unwrap(), Some(130));
-        assert!(matches!(
-            agent_exit_code(Err(EngineError::Other("cancelled wait".into())), true),
-            Err(crate::command::error::CommandError::RuntimeWaitFailed(_))
-        ));
-        assert_eq!(agent_exit_code(Ok(info(0)), false).unwrap(), Some(0));
     }
 }

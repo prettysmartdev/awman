@@ -72,24 +72,35 @@ impl Admitted {
     }
 
     /// A named project's plan for `session`, checked against this agent.
-    pub fn resolve_plan(
+    /// It reads sources and Git, so it runs off the executor.
+    pub async fn resolve_plan(
         &self,
         engines: &Engines,
         session: &Session,
-        checkouts: &[RepoCheckout],
+        checkouts: Vec<RepoCheckout>,
     ) -> Result<Option<Arc<ResolvedProjectWorkspace>>, CommandError> {
-        admit_launch_plan(
-            session,
-            &self.launch_engine,
-            &engines.git_engine,
-            LaunchPlanRequest {
-                access: self.workspace_access(),
-                agent: Some(&self.agent),
-                other_guest_paths: overlay_guest_paths(&self.collected),
-                checkouts,
-            },
-            self.launch_mode(),
-        )
+        let session = session.clone();
+        let engine = self.launch_engine.clone();
+        let git = engines.git_engine.clone();
+        let agent = self.agent.clone();
+        let access = self.workspace_access();
+        let other_guest_paths = overlay_guest_paths(&self.collected);
+        let launch_mode = self.launch_mode();
+        super::off_executor(move || {
+            admit_launch_plan(
+                &session,
+                &engine,
+                &git,
+                LaunchPlanRequest {
+                    access,
+                    agent: Some(&agent),
+                    other_guest_paths,
+                    checkouts: &checkouts,
+                },
+                launch_mode,
+            )
+        })
+        .await
     }
 }
 
@@ -103,23 +114,22 @@ pub(super) fn base_run_options(
 ) -> AgentRunOptions {
     AgentRunOptions {
         workspace_plan: plan,
-        non_interactive: intent.non_interactive,
-        model: intent.model.clone(),
-        agent_flags: intent.agent_flags.clone(),
+        non_interactive: intent.flags.non_interactive,
+        model: intent.flags.model.clone(),
+        agent_flags: intent.flags.agent_flags.clone(),
         launch_mode,
         initial_prompt: intent.task.clone(),
         ..Default::default()
     }
 }
 
-pub(crate) fn admit(
+pub(crate) async fn admit(
     engines: &Engines,
     invoker: &Session,
     intent: &SessionLaunch,
     frontend: &mut dyn SessionLaunchFrontend,
 ) -> Result<Admitted, CommandError> {
     let runtime = engines.runtime.as_ref();
-    let caps = runtime.capabilities();
 
     // Read-only workspace (WI 0070/0152): `--read-only-workspace`, and
     // `--plan` in a named project. The policy step decides it (adding a
@@ -127,56 +137,40 @@ pub(crate) fn admit(
     // before the trust question.
     let requested_access = crate::command::project::agent_launch::access_for(
         invoker,
-        intent.plan,
-        intent.workspace_access,
+        intent.flags.plan,
+        intent.flags.workspace_access,
     );
     workspace_access::preflight_workspace_access(
         workspace_access::effective_access(requested_access, &engines.agent_engine),
-        intent.allow_docker,
+        intent.flags.allow_docker,
         runtime,
     )?;
     crate::command::automation::launch::validate_request(
         intent.command,
-        intent.automation,
-        &intent.profile,
-        intent.non_interactive,
+        intent.flags.automation,
+        &intent.flags.profile,
+        intent.flags.non_interactive,
     )?;
 
     // Refusals that do not depend on the agent come before its trust review,
     // so nobody is asked to trust an agent for a launch that cannot run.
-    if invoker.project_membership().is_some() && !caps.project_workspace() {
-        return Err(CommandError::ProjectRuntimeUnsupported {
-            runtime: runtime.display_name().into(),
-        });
-    }
-    if intent.admitted_project.is_some() && intent.worktree.is_some() {
-        return Err(CommandError::Other(
-            "project job worktrees must be prepared before target admission".into(),
-        ));
-    }
-    // A Default worktree needs its repository's Git directory mounted too.
-    if intent.worktree.is_some()
-        && invoker.project_membership().is_none()
-        && !caps.arbitrary_host_mounts
-    {
-        return Err(CommandError::Other(format!(
-            "{}: the {} runtime cannot mount a linked worktree's Git directory",
-            intent.label(),
-            runtime.display_name()
-        )));
-    }
+    workspace_access::require_runtime_hosts(
+        invoker,
+        intent.flags.session_worktree.is_some(),
+        runtime,
+    )?;
 
     // Agent, then its trust review before anything resolves its definition.
     let policy_for = LaunchPolicy::for_session(invoker);
-    let agent = policy_for.resolve_agent(&intent.agent)?;
+    let agent = policy_for.resolve_agent(&intent.flags.agent)?;
     ensure_agent_trusted(invoker, &agent, frontend)?;
 
     // Transport, then the native start mode and mount access.
     let launch = policy_for.single_agent_launch_mode(
         &agent,
-        &intent.agent,
-        &intent.model,
-        intent.launch_mode,
+        &intent.flags.agent,
+        &intent.flags.model,
+        intent.flags.launch_mode,
     )?;
     if launch == LaunchModeDecision::StdioWithFallbackWarning {
         frontend.write_message(UserMessage {
@@ -188,31 +182,31 @@ pub(crate) fn admit(
     let policy = LaunchPolicy::resolve_agent_policy_for(
         AgentPolicyRequest {
             agent: &agent,
-            plan: intent.plan,
-            yolo: intent.yolo,
-            auto: intent.auto,
+            plan: intent.flags.plan,
+            yolo: intent.flags.yolo,
+            auto: intent.flags.auto,
             requested_access,
             launch,
-            allow_docker: intent.allow_docker,
-            non_interactive: intent.non_interactive,
-            model_requested: intent.model.is_some(),
+            allow_docker: intent.flags.allow_docker,
+            non_interactive: intent.flags.non_interactive,
+            model_requested: intent.flags.model.is_some(),
         },
         &definition,
         &engines.agent_engine,
     )?;
     let access = policy.policy.workspace_access;
     let launch_engine = workspace_access::agent_engine_for(access, &engines.agent_engine);
-    if intent.automation.is_some() {
+    if intent.flags.automation.is_some() {
         crate::command::automation::launch::require_adapter(intent.command, &definition)?;
     }
-    let transport = match intent.automation {
+    let transport = match intent.flags.automation {
         Some(_) if launch == LaunchModeDecision::Acp => {
             return Err(CommandError::NativeCapabilityUnavailable(format!(
                 "{} --automation uses the native terminal route, not ACP",
                 intent.command.join(" ")
             )));
         }
-        Some(mode) if intent.non_interactive => Transport::HeadlessAutomation(mode),
+        Some(mode) if intent.flags.non_interactive => Transport::HeadlessAutomation(mode),
         Some(mode) => Transport::InteractiveAutomation(mode),
         None if launch == LaunchModeDecision::Acp => Transport::Acp,
         None => Transport::Stdio,
@@ -220,14 +214,16 @@ pub(crate) fn admit(
 
     // Overlays and context scopes.
     let collected = invoker.effective_config().collected_overlays(
-        LaunchPolicy::parse_overlay_flags(&intent.overlays)?,
+        LaunchPolicy::parse_overlay_flags(&intent.flags.overlay)?,
         None,
         None,
     )?;
     policy_for.require_context_scopes(&collected.context_overlays)?;
 
-    // A named project's plan: a queued job re-verifies its admitted plan and
-    // image; otherwise the plan is resolved and the agent checked against it.
+    // A named project's plan: a queued job re-verifies its whole admission
+    // (project, sources and worktrees, definition, immutable image) once,
+    // here, before any side effect; otherwise the plan is resolved and the
+    // agent checked against it.
     let mut admitted = Admitted {
         agent,
         definition,
@@ -241,27 +237,25 @@ pub(crate) fn admit(
     };
     match &intent.admitted_project {
         Some(job) => {
-            crate::command::project::launch_plan::reverify_launch_plan(
-                job.snapshot.plan(),
-                runtime,
-                &engines.git_engine,
-            )?;
             if job.snapshot.plan().access() != access {
-                return Err(CommandError::Other(
-                    "project job access differs from the admitted invocation".into(),
+                return Err(crate::command::project::admission::refusal(
+                    crate::data::project::admission::AdmissionRefusal::JobMismatch,
                 ));
             }
+            let (checked, engines_for, agent) =
+                (job.clone(), engines.clone(), admitted.agent.clone());
+            super::off_executor(move || checked.recheck_launch(&engines_for, &agent)).await?;
             admitted.plan = Some(Arc::new(job.snapshot.plan().clone()));
             admitted.job_image_tag = Some(job.image_tag(&admitted.agent)?);
         }
-        None => admitted.plan = admitted.resolve_plan(engines, invoker, &[])?,
+        None => admitted.plan = admitted.resolve_plan(engines, invoker, Vec::new()).await?,
     }
 
     // The settings profile's refusals that need nothing on disk.
     settings_profile::admit(
         invoker,
         &admitted.agent,
-        &intent.profile,
+        &intent.flags.profile,
         &base_run_options(intent, admitted.plan.clone(), admitted.launch_mode()),
         &admitted.definition,
         runtime,
@@ -269,7 +263,7 @@ pub(crate) fn admit(
 
     // Mount scope: a Default session started below its Git root asks which
     // to mount, and the answer is what the launch mounts.
-    if intent.worktree.is_none() && invoker.project_membership().is_none() {
+    if intent.flags.session_worktree.is_none() && invoker.project_membership().is_none() {
         let chosen = MountScope::resolve(invoker.working_dir(), invoker.git_root(), frontend)?;
         let root = invoker
             .git_root()

@@ -5,12 +5,18 @@
 //! this module owns *how*, in fixed stages:
 //!
 //! 1. [`admit`] — every refusal, before any side effect (the only exceptions
-//!    are the trust and mount-scope questions it may ask).
+//!    are the trust and mount-scope questions it may ask), including a queued
+//!    project job's whole re-verification.
 //! 2. [`prepare`] — side effects in a fixed order: outputs, worktrees, the
 //!    launch plan and leases, settings profile, image, credentials, context
 //!    and the complete run options. Each is owned by the [`tail`] or a guard.
-//! 3. [`start`](self::start) — resolve paradigm options and build, then
-//!    report what was built.
+//! 3. [`start`](self::start) — check for cancellation, resolve paradigm
+//!    options (a queued job's mount union is checked against them) and
+//!    build, then report what was built.
+//!
+//! Git and filesystem reads in admission and preparation (launch plans, a
+//! job's re-verification, context directories) run off the executor through
+//! [`off_executor`].
 //! 4. [`run`] — one transport (stdio, ACP or native automation); the agent's
 //!    I/O is always released through `finish_agent_session`.
 //! 5. [`tail`] — settle worktrees, native identity and the profile. The first
@@ -31,22 +37,18 @@ pub(crate) use build::{
 pub use build::{LaunchReportFrontend, LaunchReports};
 pub use flags::SessionLaunchFlags;
 pub(crate) use prepare::ensure_image;
-pub(crate) use tail::turn_state;
+pub(crate) use tail::{NativeTurn, RunEnd};
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use tokio_util::sync::CancellationToken;
 
-use crate::command::commands::launch_policy::settings_profile::ProfileRequest;
-use crate::command::commands::launch_policy::ModeRequest;
-use crate::command::dispatch::catalogue::SessionWorktreeTarget;
 use crate::command::dispatch::Engines;
 use crate::command::error::CommandError;
 use crate::command::worker::project::AdmittedProjectJob;
-use crate::data::config::LaunchMode;
 use crate::data::message::{MessageLevel, UserMessage};
 use crate::data::session::Session;
-use crate::data::workspace::WorkspaceAccess;
 
 /// What a frontend presents for a prompted-session launch. One
 /// implementation per surface serves both `chat` and `exec prompt`, so the
@@ -63,22 +65,7 @@ pub trait SessionLaunchFrontend:
 pub struct SessionLaunch {
     /// The command path named in messages, automation records and refusals.
     pub command: &'static [&'static str],
-    pub agent: Option<String>,
-    pub model: Option<String>,
-    /// `--agent-flag` values; `None` lets config `agentFlags` apply.
-    pub agent_flags: Option<Vec<String>>,
-    pub launch_mode: Option<LaunchMode>,
-    pub plan: bool,
-    pub yolo: ModeRequest,
-    pub auto: ModeRequest,
-    /// `--read-only-workspace`; a read-only lease engine adds to it.
-    pub workspace_access: WorkspaceAccess,
-    pub allow_docker: bool,
-    pub non_interactive: bool,
-    pub automation: Option<crate::data::automation::AutomationMode>,
-    pub overlays: Vec<String>,
-    pub worktree: Option<SessionWorktreeTarget>,
-    pub profile: ProfileRequest,
+    pub flags: SessionLaunchFlags,
     /// The task, for a launch that starts with one (`exec prompt`). Chat
     /// starts a blank conversation.
     pub task: Option<String>,
@@ -87,10 +74,22 @@ pub struct SessionLaunch {
     /// Prerequisite grants (the fixed Git identity) for this invocation.
     pub prerequisites: crate::data::config::flags::PrerequisiteFlags,
     /// A queued project job's admission, re-verified instead of resolved.
-    pub admitted_project: Option<std::sync::Arc<AdmittedProjectJob>>,
+    pub admitted_project: Option<Arc<AdmittedProjectJob>>,
 }
 
 impl SessionLaunch {
+    /// A launch without a task, output directory or prerequisites.
+    pub fn new(command: &'static [&'static str], flags: SessionLaunchFlags) -> Self {
+        Self {
+            command,
+            flags,
+            task: None,
+            output_dir: None,
+            prerequisites: Default::default(),
+            admitted_project: None,
+        }
+    }
+
     /// Message prefix (`chat`, `exec prompt`).
     pub fn label(&self) -> String {
         self.command.join(" ")
@@ -114,12 +113,13 @@ pub async fn launch_session(
     engines: &Engines,
     invoker: Session,
     intent: SessionLaunch,
-    cancel: CancellationToken,
     frontend: &mut dyn SessionLaunchFrontend,
 ) -> Result<SessionLaunchOutcome, CommandError> {
+    let cancel = intent.flags.cancel.clone();
     let admitted = admit::admit(engines, &invoker, &intent, frontend)
+        .await
         .inspect_err(|e| report(frontend, &intent.label(), e))?;
-    let mut tail = tail::LaunchTail::new(&intent);
+    let mut tail = tail::LaunchTail::new(&intent, &admitted.agent);
     let outcome = async {
         let prepared =
             prepare::prepare(engines, &invoker, &intent, &admitted, &mut tail, frontend).await?;
@@ -147,6 +147,16 @@ fn report(frontend: &mut dyn SessionLaunchFrontend, label: &str, error: &Command
     }
 }
 
+/// Run blocking Git and filesystem work on the blocking pool, so a slow disk
+/// or a hung `git` never stalls the executor.
+pub(crate) async fn off_executor<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T, CommandError> + Send + 'static,
+) -> Result<T, CommandError> {
+    tokio::task::spawn_blocking(work)
+        .await
+        .map_err(|e| CommandError::Other(format!("launch preparation failed: {e}")))?
+}
+
 /// The one message every launch shows as its agent starts.
 pub(crate) fn launching_message(engines: &Engines) -> UserMessage {
     UserMessage {
@@ -160,13 +170,13 @@ pub(crate) struct Started {
     instance: Box<dyn crate::engine::agent_runtime::AgentInstance>,
     run_opts: crate::engine::agent::AgentRunOptions,
     acp: crate::command::project::agent_launch::AcpPaths,
-    automation_channel: Option<crate::engine::agent::automation::observer::ChannelMount>,
     /// The workspace session the agent runs in (worktree or scoped root).
     session: Session,
 }
 
 /// Stage 3: check for cancellation, then [`build_agent_checked`]: resolve
-/// the paradigm options, re-check a queued job against them, build.
+/// the paradigm options, check a queued job's mount union against them,
+/// build. The job's admission itself was re-verified by [`admit`].
 async fn start(
     engines: &Engines,
     intent: &SessionLaunch,
@@ -181,14 +191,12 @@ async fn start(
         run_opts,
         credentials,
         acp,
-        automation_channel,
     } = prepared;
     // Cancelled while preparing: start nothing, so unused worktrees go.
     if cancel.is_cancelled() {
         return Err(CommandError::Aborted);
     }
     let job = intent.admitted_project.clone();
-    let agent = admitted.agent.clone();
     let instance = build_agent_checked(
         engines,
         BuildRequest {
@@ -202,13 +210,9 @@ async fn start(
             facts: build::launch_facts(engines, &admitted.agent, &run_opts),
             squad: None,
         },
-        // A queued project job re-verifies its admission against exactly
-        // what is about to be built.
-        move |engines, resolved| match &job {
-            Some(job) => {
-                job.recheck_launch(engines, &agent)?;
-                job.validate_mount_union(resolved)
-            }
+        // A queued project job never mounts more than it was admitted with.
+        move |_, resolved| match &job {
+            Some(job) => job.validate_mount_union(resolved),
             None => Ok(()),
         },
         frontend,
@@ -220,7 +224,6 @@ async fn start(
         instance,
         run_opts,
         acp,
-        automation_channel,
         session,
     })
 }

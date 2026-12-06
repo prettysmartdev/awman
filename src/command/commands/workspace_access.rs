@@ -57,6 +57,30 @@ pub fn preflight_workspace_access(
     )
 }
 
+/// The runtime can host the launch's workspace: a named project's, and a
+/// Default session's linked worktree, whose repository Git directory is
+/// mounted too. `chat`, `exec prompt` and `exec workflow` refuse with this
+/// one rule before any trust question or side effect.
+pub fn require_runtime_hosts(
+    session: &crate::data::session::Session,
+    worktree: bool,
+    runtime: &dyn AgentRuntimeEngine,
+) -> Result<(), CommandError> {
+    let caps = runtime.capabilities();
+    let project = session.project_membership().is_some();
+    if project && !caps.project_workspace() {
+        return Err(CommandError::ProjectRuntimeUnsupported {
+            runtime: runtime.display_name().into(),
+        });
+    }
+    if worktree && !project && !caps.arbitrary_host_mounts {
+        return Err(CommandError::WorktreeGitMountUnsupported {
+            runtime: runtime.display_name().into(),
+        });
+    }
+    Ok(())
+}
+
 /// [`preflight_workspace_access`] on plain values, so the rule is testable
 /// without a runtime.
 pub(crate) fn check_workspace_access(

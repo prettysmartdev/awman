@@ -183,12 +183,12 @@ pub(crate) async fn create_new_spec(
     engines: &Engines,
     session: Session,
     flags: crate::command::commands::new::NewSpecFlags,
+    modes: crate::command::project::authoring::AuthoringModes,
     cancel: &CancellationToken,
     frontend: &mut dyn NewSpecFrontend,
 ) -> Result<NewSpecOutcome, CommandError> {
     const LABEL: &str = "new spec";
-    let non_interactive = flags.non_interactive;
-    engines.require_container_runtime()?;
+    let non_interactive = modes.non_interactive;
     crate::command::commands::edit::require_repository_mount(&session, frontend, LABEL, "a spec")?;
     let git_root = session.git_root().to_path_buf();
     let config = session.effective_config();
@@ -307,11 +307,7 @@ pub(crate) async fn create_new_spec(
             other_guest_paths: crate::command::commands::launch_policy::overlay_guest_paths(
                 &collected,
             ),
-            modes: crate::command::project::authoring::AuthoringModes::yolo_only(
-                flags.yolo,
-                flags.yolo_authorized,
-                non_interactive,
-            ),
+            modes,
         },
         frontend,
     )
@@ -320,7 +316,7 @@ pub(crate) async fn create_new_spec(
     let mut run_opts = AgentRunOptions {
         non_interactive,
         // The effective yolo comes from the policy step (`apply`).
-        yolo_authorized: flags.yolo_authorized,
+        yolo_authorized: modes.yolo.explicit,
         command_secrets: engines.command_secrets(),
         ..Default::default()
     };
@@ -540,6 +536,12 @@ pub struct RemoteSpecEdit<'a> {
 /// warning names it). Once the agent runs, returns execution and sync results
 /// separately so the caller can report both failures. Failed or paused sync
 /// retains the draft; successful sync removes it, including a no-op.
+///
+/// The one authoring launch that does not use `run_agent_session`
+/// (design.md "Agent launch pipeline"): the draft must exist between image
+/// readiness and the build, and its sync reports to the frontend while the
+/// agent runs. It keeps the shared launching message, terminal hand-off and
+/// cancellation stop. The runtime rule was decided by `prepare_authoring`.
 pub async fn run_remote_spec_edit(
     engines: &Engines,
     session: &Session,
@@ -572,10 +574,6 @@ pub async fn run_remote_spec_edit_with_overlays(
         prompt,
         label,
     } = edit;
-    // Sandbox-class runtimes: agent spawn lands in WI 0090.
-    engines
-        .require_container_runtime()
-        .map_err(CommandError::from)?;
     // A named project's draft is created only after its launch was admitted.
     if session.project_membership().is_some() && run_opts.workspace_plan.is_none() {
         return Err(CommandError::ProjectPlanMissing);

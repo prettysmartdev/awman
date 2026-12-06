@@ -2,10 +2,12 @@
 
 use async_trait::async_trait;
 
+use crate::command::commands::launch_policy::ModeRequest;
 use crate::command::commands::Command;
 use crate::command::dispatch::{BuildContext, Engines};
 use crate::command::error::CommandError;
 use crate::command::launch::LaunchReportFrontend;
+use crate::command::project::authoring::{AuthoringModes, AuthoringRequest};
 use crate::data::message::{MessageLevel, UserMessage, UserMessageSink};
 use crate::data::session::Session;
 use crate::engine::agent::AgentRunOptions;
@@ -18,11 +20,8 @@ pub struct EditCommonFlags {
     pub prompt: Option<String>,
     pub json: bool,
     pub allow_docker: bool,
-    pub yolo: bool,
-    pub yolo_authorized: bool,
-    pub auto: bool,
-    /// `--auto` was supplied by the caller, not a frontend default.
-    pub auto_explicit: bool,
+    pub yolo: ModeRequest,
+    pub auto: ModeRequest,
     pub agent: Option<String>,
     pub model: Option<String>,
     pub overlays: Vec<String>,
@@ -30,21 +29,23 @@ pub struct EditCommonFlags {
 }
 
 impl EditCommonFlags {
-    /// What this edit asks of the policy step.
-    pub(crate) fn authoring_modes(&self) -> crate::command::project::authoring::AuthoringModes {
-        use crate::command::commands::launch_policy::ModeRequest;
-        crate::command::project::authoring::AuthoringModes {
-            yolo: ModeRequest {
-                value: self.yolo,
-                explicit: self.yolo_authorized,
+    /// What this edit asks of the authoring admission and policy step.
+    pub(crate) fn authoring_request<'a>(
+        &'a self,
+        label: &'a str,
+        other_guest_paths: Vec<std::path::PathBuf>,
+    ) -> AuthoringRequest<'a> {
+        AuthoringRequest {
+            label,
+            agent: &self.agent,
+            other_guest_paths,
+            modes: AuthoringModes {
+                yolo: self.yolo,
+                auto: self.auto,
+                allow_docker: self.allow_docker,
+                non_interactive: self.headless,
+                model_requested: self.model.is_some(),
             },
-            auto: ModeRequest {
-                value: self.auto,
-                explicit: self.auto_explicit,
-            },
-            allow_docker: self.allow_docker,
-            non_interactive: self.headless,
-            model_requested: self.model.is_some(),
         }
     }
 }
@@ -325,10 +326,8 @@ impl EditCommand {
             prompt,
             json: ctx.flags.bool("json"),
             allow_docker: ctx.flags.bool("allow-docker"),
-            yolo: ctx.flags.bool("yolo"),
-            yolo_authorized: ctx.flags.explicit("yolo"),
-            auto: ctx.flags.bool("auto"),
-            auto_explicit: ctx.flags.explicit("auto"),
+            yolo: ModeRequest::from_flags(ctx, "yolo"),
+            auto: ModeRequest::from_flags(ctx, "auto"),
             agent: ctx.flags.string("agent"),
             model: ctx.flags.string("model"),
             overlays: ctx.flags.strs("overlay").to_vec(),
@@ -439,7 +438,7 @@ pub(crate) fn run_options(flags: &EditCommonFlags) -> AgentRunOptions {
     AgentRunOptions {
         // The effective yolo/auto come from the policy step
         // (`PreparedAuthoring::apply`).
-        yolo_authorized: flags.yolo_authorized,
+        yolo_authorized: flags.yolo.explicit,
         allow_docker: flags.allow_docker,
         non_interactive: flags.headless,
         model: flags.model.clone(),

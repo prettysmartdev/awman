@@ -2,6 +2,7 @@
 use super::*;
 use crate::command::{
     commands::exec_prompt::{ExecPromptCommand, ExecPromptCommandFlags},
+    commands::launch_policy::ModeRequest,
     dispatch::{BuiltCommand, CommandOutcome, Dispatch, DispatchFrontend},
 };
 
@@ -40,33 +41,27 @@ pub fn build(
     admitted.output_dir = Some(output.clone());
     let flags = ExecPromptCommandFlags {
         prompt: Some(args[1].clone()),
-        work_item: None,
+        output_dir: Some(output),
         session: crate::command::launch::SessionLaunchFlags {
             non_interactive: true,
-            plan: false,
-            allow_docker: false,
             // The frontend's default, as ordinary dispatch applies it. A default
             // never authorizes a strict-mode agent.
-            yolo: crate::command::dispatch::projections::raw_args::frontend_bool_default(
-                frontend, "yolo",
-            ),
-            yolo_authorized: false,
-            auto: false,
-            auto_explicit: false,
+            yolo: ModeRequest {
+                value: crate::command::dispatch::projections::raw_args::frontend_bool_default(
+                    frontend, "yolo",
+                ),
+                explicit: false,
+            },
             agent: Some(agent),
-            model: None,
             launch_mode: Some(LaunchMode::Stdio),
-            overlay: Vec::new(),
-            agent_flags: None,
-            session_worktree: None,
-            automation: None,
+            workspace_access: access,
+            cancel,
+            ..Default::default()
         },
+        ..Default::default()
     };
     Ok(BuiltCommand::ExecPrompt(
         ExecPromptCommand::new(flags, engines, admitted.session.clone())
-            .with_workspace_access(access)
-            .with_cancellation(cancel)
-            .with_output_dir(Some(output))
             .with_admitted_project(admitted),
     ))
 }

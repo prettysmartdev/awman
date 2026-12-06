@@ -5,19 +5,27 @@ use crate::command::error::CommandError;
 
 #[derive(Debug, Clone, Default)]
 pub struct ExecPromptCommandFlags {
+    /// The positional prompt; `None` when blank.
     pub prompt: Option<String>,
-    /// Raw `--work-item` reference, resolved at run time (WI 0147).
+    /// Raw `--work-item` reference, resolved at run time (WI 0147); `None`
+    /// when blank.
     pub work_item: Option<String>,
+    /// The host directory mounted read-write at `/awman/output` (WI 0137
+    /// §3). Set only under the API; emptied at the start of every run, since
+    /// a restarted `exec prompt` reruns from scratch.
+    pub output_dir: Option<std::path::PathBuf>,
+    /// `--prerequisite-identity` (the only prerequisite a prompt takes).
+    pub prerequisites: crate::data::config::flags::PrerequisiteFlags,
     /// The prompted-session flags shared with `chat`.
     pub session: crate::command::launch::SessionLaunchFlags,
 }
 
 impl super::ExecPromptCommand {
-    /// Construct from the catalogue-resolved input (WI 0113 F-10). A
-    /// whitespace-only positional prompt is normalised to `None`; the
-    /// prompt-or-work-item requirement is checked at run time.
+    /// Construct from the catalogue-resolved input (WI 0113 F-10). A blank
+    /// prompt or `--work-item` is normalised to `None`; one of them (or a
+    /// session's inline work item) is required.
     pub fn from_input(ctx: &BuildContext) -> Result<Self, CommandError> {
-        crate::command::project::admission::require_direct_job_admission(ctx)?;
+        let session = crate::command::launch::SessionLaunchFlags::from_context(ctx)?;
         // Only `--prerequisite-identity` exists on a prompt. An API client may only
         // narrow what the server grants, exactly as for `exec workflow`.
         use crate::command::commands::workflow_prerequisites as prerequisites_flow;
@@ -29,45 +37,24 @@ impl super::ExecPromptCommand {
             &mut prerequisites,
             &ceiling,
         );
-        let prompt = match ctx.args.get("prompt") {
-            Some(prompt) if prompt.trim().is_empty() => None,
-            other => other.map(str::to_string),
-        };
-        if ctx.session.inline_work_item().is_none() {
-            require_task(prompt.as_deref(), ctx.flags.str("work-item"), &ctx.path())?;
+        let nonblank = |value: Option<String>| value.filter(|v| !v.trim().is_empty());
+        let prompt = nonblank(ctx.args.get("prompt").map(str::to_string));
+        let work_item = nonblank(ctx.flags.string("work-item"));
+        if prompt.is_none() && work_item.is_none() && ctx.session.inline_work_item().is_none() {
+            return Err(missing_task(&ctx.path()));
         }
         Ok(Self::new(
             ExecPromptCommandFlags {
                 prompt,
-                work_item: ctx.flags.string("work-item"),
-                session: crate::command::launch::SessionLaunchFlags::from_context(ctx)?,
+                work_item,
+                output_dir: ctx.output_dir.clone(),
+                prerequisites,
+                session,
             },
             ctx.engines.clone(),
             ctx.session.clone(),
-        )
-        .with_cancellation(ctx.cancel.clone())
-        .with_output_dir(ctx.output_dir.clone())
-        .with_profile(crate::command::commands::launch_policy::settings_profile::ProfileRequest::from_context(ctx)?)
-        .with_workspace_access(crate::data::workspace::WorkspaceAccess::from_read_only(
-            ctx.flags
-                .bool(crate::data::workspace::READ_ONLY_WORKSPACE_FLAG),
         ))
-        .with_prerequisites(prerequisites))
     }
-}
-
-/// Task presence is independent of interaction mode and provider selection.
-pub(super) fn require_task(
-    prompt: Option<&str>,
-    work_item: Option<&str>,
-    path: &[&str],
-) -> Result<(), CommandError> {
-    if prompt.is_some_and(|p| !p.trim().is_empty())
-        || work_item.is_some_and(|p| !p.trim().is_empty())
-    {
-        return Ok(());
-    }
-    Err(missing_task(path))
 }
 
 /// The refusal of an `exec prompt` with no nonblank task.

@@ -435,10 +435,8 @@ mod work_item_execution {
                 non_interactive: true,
                 plan: false,
                 allow_docker: false,
-                yolo: false,
-                yolo_authorized: false,
-                auto: false,
-                auto_explicit: false,
+                yolo: Default::default(),
+                auto: Default::default(),
                 agent: Some("claude".into()),
                 model: None,
                 launch_mode: None,
@@ -446,7 +444,9 @@ mod work_item_execution {
                 agent_flags: None,
                 session_worktree: None,
                 automation: None,
+                ..Default::default()
             },
+            ..Default::default()
         }
     }
     async fn run_workflow(

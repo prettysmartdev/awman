@@ -219,12 +219,16 @@ async fn expect(from_client: &mut mpsc::UnboundedReceiver<Value>, method: &str) 
 struct Stalled {
     rendered: Arc<StdMutex<Vec<usize>>>,
     asked: Arc<AtomicUsize>,
-    decisions: std_mpsc::Receiver<PermissionDecision>,
-    prompts: std_mpsc::Receiver<Option<String>>,
+    decisions: StdMutex<std_mpsc::Receiver<PermissionDecision>>,
+    prompts: StdMutex<std_mpsc::Receiver<Option<String>>>,
+}
+
+impl UserMessageSink for Stalled {
+    fn write_message(&mut self, _message: UserMessage) {}
+    fn replay_queued(&mut self) {}
 }
 
 impl AcpFrontend for Stalled {
-    fn report_diagnostic(&mut self, _message: crate::data::message::UserMessage) {}
     fn render_update(&mut self, update: SessionUpdate) {
         if let SessionUpdate::AgentMessageChunk { chunk } = update {
             if let crate::engine::acp::ContentBlock::Text { text } = chunk.content {
@@ -238,11 +242,13 @@ impl AcpFrontend for Stalled {
     fn request_permission(&mut self, _request: PermissionRequest) -> PermissionDecision {
         self.asked.fetch_add(1, Ordering::SeqCst);
         self.decisions
+            .get_mut()
+            .unwrap()
             .recv()
             .unwrap_or(PermissionDecision::Cancelled)
     }
     fn next_prompt(&mut self) -> Option<String> {
-        self.prompts.recv().unwrap_or(None)
+        self.prompts.get_mut().unwrap().recv().unwrap_or(None)
     }
 }
 
@@ -262,8 +268,8 @@ fn stalled() -> (Stalled, Controls) {
         Stalled {
             rendered: rendered.clone(),
             asked: asked.clone(),
-            decisions,
-            prompts,
+            decisions: StdMutex::new(decisions),
+            prompts: StdMutex::new(prompts),
         },
         Controls {
             rendered,

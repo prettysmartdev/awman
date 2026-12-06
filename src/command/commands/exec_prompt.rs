@@ -36,86 +36,31 @@ pub(crate) fn build_prompt_string(
 }
 
 pub struct ExecPromptCommand {
-    admitted_project: Option<Box<crate::command::worker::project::AdmittedProjectJob>>,
-    profile_request: super::launch_policy::settings_profile::ProfileRequest,
     flags: ExecPromptCommandFlags,
     engines: Engines,
     session: Session,
-    /// Fired by an external cancel (the API's `POST /v1/worker/commands/{id}/cancel`).
-    /// Never fired for the CLI or the TUI, which never install one.
-    cancel: tokio_util::sync::CancellationToken,
-    /// The host directory mounted read-write at `/awman/output` (WI 0137
-    /// §3). Set only under the API; cleared at the start of every run, since
-    /// a restarted `exec prompt` reruns from scratch.
-    output_dir: Option<std::path::PathBuf>,
-    /// `--read-only-workspace` (WI 0152). A pulled lease's read-only engine
-    /// makes the launch read-only whatever this says.
-    workspace_access: crate::data::workspace::WorkspaceAccess,
-    /// `--prerequisite-identity` (the only prerequisite a prompt takes).
-    prerequisites: crate::data::config::flags::PrerequisiteFlags,
+    /// A queued project job's admission: its leases span queue wait and
+    /// execution.
+    admitted_project: Option<std::sync::Arc<crate::command::worker::project::AdmittedProjectJob>>,
 }
 
 impl ExecPromptCommand {
     pub fn new(flags: ExecPromptCommandFlags, engines: Engines, session: Session) -> Self {
         Self {
-            admitted_project: None,
-            profile_request: Default::default(),
             flags,
             engines,
             session,
-            cancel: tokio_util::sync::CancellationToken::new(),
-            output_dir: None,
-            workspace_access: Default::default(),
-            prerequisites: Default::default(),
+            admitted_project: None,
         }
     }
 
-    /// Grant the flag-selected git identity to the agent container.
-    pub fn with_prerequisites(
-        mut self,
-        prerequisites: crate::data::config::flags::PrerequisiteFlags,
-    ) -> Self {
-        self.prerequisites = prerequisites;
-        self
-    }
-
-    /// Mount the workspace read-only (`--read-only-workspace`, WI 0152).
-    pub fn with_workspace_access(
-        mut self,
-        access: crate::data::workspace::WorkspaceAccess,
-    ) -> Self {
-        self.workspace_access = access;
-        self
-    }
-
-    /// Observe `token`: once it fires the agent container is stopped and the
-    /// command ends with exit code 130.
-    pub fn with_cancellation(mut self, token: tokio_util::sync::CancellationToken) -> Self {
-        self.cancel = token;
-        self
-    }
-
-    /// Mount `dir` at `/awman/output` into the agent container (WI 0137 §3).
-    pub fn with_output_dir(mut self, dir: Option<std::path::PathBuf>) -> Self {
-        self.output_dir = dir;
-        self
-    }
-
-    pub fn with_profile(
-        mut self,
-        request: super::launch_policy::settings_profile::ProfileRequest,
-    ) -> Self {
-        self.profile_request = request;
-        self
-    }
-
-    /// Consume the target admission so its leases span queue wait and execution.
+    /// Run a queued project job in the session it was admitted for.
     pub fn with_admitted_project(
         mut self,
         admitted: crate::command::worker::project::AdmittedProjectJob,
     ) -> Self {
         self.session = admitted.session.clone();
-        self.admitted_project = Some(Box::new(admitted));
+        self.admitted_project = Some(std::sync::Arc::new(admitted));
         self
     }
 }
@@ -132,13 +77,6 @@ impl Command for ExecPromptCommand {
         mut frontend: Self::Frontend,
     ) -> Result<Self::Outcome, CommandError> {
         let command = &["exec", "prompt"];
-        if self.session.inline_work_item().is_none() {
-            flags::require_task(
-                self.flags.prompt.as_deref(),
-                self.flags.work_item.as_deref(),
-                command,
-            )?;
-        }
         // Resolve --work-item through the shared resolver (WI 0147). Any
         // failure is a hard error before a container starts; the resolver
         // reports the source and title itself.
@@ -163,24 +101,12 @@ impl Command for ExecPromptCommand {
 
         let intent = SessionLaunch {
             task: Some(task),
-            output_dir: self.output_dir,
-            prerequisites: self.prerequisites,
-            ..SessionLaunch::from_flags(
-                command,
-                self.flags.session,
-                self.profile_request,
-                self.workspace_access,
-                self.admitted_project,
-            )
+            output_dir: self.flags.output_dir,
+            prerequisites: self.flags.prerequisites,
+            admitted_project: self.admitted_project,
+            ..SessionLaunch::new(command, self.flags.session)
         };
-        launch_session(
-            &self.engines,
-            self.session,
-            intent,
-            self.cancel,
-            frontend.as_mut(),
-        )
-        .await
+        launch_session(&self.engines, self.session, intent, frontend.as_mut()).await
     }
 }
 

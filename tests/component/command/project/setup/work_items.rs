@@ -171,9 +171,12 @@ async fn project_owned_creation_allocates_in_project_directory_and_uses_its_moun
                 title: Some("Next item".into()),
                 summary: Some("A summary".into()),
             },
-            non_interactive: true,
             ..Default::default()
         }),
+        awman::command::project::authoring::AuthoringModes {
+            non_interactive: true,
+            ..Default::default()
+        },
         engines,
         f.session.clone(),
     );

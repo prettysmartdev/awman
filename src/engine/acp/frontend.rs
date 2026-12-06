@@ -5,12 +5,11 @@ use crate::engine::acp::protocol::{PermissionDecision, PermissionRequest, Sessio
 /// Presentation and input needed by an ACP session.
 ///
 /// The ACP driver intentionally calls no concrete CLI, TUI, or command type;
-/// this trait is the complete portable UI boundary.
-pub trait AcpFrontend: Send {
+/// this trait is the complete portable UI boundary. Agent stderr and
+/// protocol warnings are user messages, written in order where the frontend
+/// shows status and never to the host process's stderr.
+pub trait AcpFrontend: crate::data::message::UserMessageSink + Send {
     fn render_update(&mut self, update: SessionUpdate);
-    /// Agent stderr and protocol warnings, in order. Presented where the
-    /// frontend shows status, never written to the host process's stderr.
-    fn report_diagnostic(&mut self, message: crate::data::message::UserMessage);
     fn request_permission(&mut self, request: PermissionRequest) -> PermissionDecision;
     fn next_prompt(&mut self) -> Option<String>;
 }

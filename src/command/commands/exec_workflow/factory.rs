@@ -659,7 +659,11 @@ impl AgentExecutionFactory for CommandLayerFactory {
             if let Some(profile) = profile {
                 // The pipeline's one turn-state rule; workflow steps do not
                 // observe a native completion stream.
-                let turn = crate::command::launch::turn_state(successful_exit, false, false);
+                let turn = crate::command::launch::RunEnd {
+                    successful_exit,
+                    native: crate::command::launch::NativeTurn::Unobserved,
+                }
+                .turn_state();
                 if let Err(error) = profile.leave(self.engines.runtime.clone(), turn).await {
                     self.shared.lock().unwrap().write_message(UserMessage {
                         level: MessageLevel::Warning,

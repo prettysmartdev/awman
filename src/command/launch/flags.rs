@@ -1,13 +1,13 @@
-//! The launch flags `chat` and `exec prompt` share, parsed once and turned
-//! into a [`SessionLaunch`] once.
+//! The launch flags `chat` and `exec prompt` share, parsed once. A
+//! [`SessionLaunch`](super::SessionLaunch) carries them as they are.
 
-use super::SessionLaunch;
+use tokio_util::sync::CancellationToken;
+
 use crate::command::commands::launch_policy::settings_profile::ProfileRequest;
 use crate::command::commands::launch_policy::ModeRequest;
 use crate::command::dispatch::catalogue::SessionWorktreeTarget;
 use crate::command::dispatch::BuildContext;
 use crate::command::error::CommandError;
-use crate::command::worker::project::AdmittedProjectJob;
 use crate::data::config::LaunchMode;
 use crate::data::workspace::WorkspaceAccess;
 
@@ -17,11 +17,8 @@ pub struct SessionLaunchFlags {
     pub non_interactive: bool,
     pub plan: bool,
     pub allow_docker: bool,
-    pub yolo: bool,
-    pub yolo_authorized: bool,
-    pub auto: bool,
-    /// `--auto` was supplied by the caller, not a frontend default.
-    pub auto_explicit: bool,
+    pub yolo: ModeRequest,
+    pub auto: ModeRequest,
     pub agent: Option<String>,
     pub model: Option<String>,
     pub launch_mode: Option<LaunchMode>,
@@ -31,19 +28,26 @@ pub struct SessionLaunchFlags {
     pub session_worktree: Option<SessionWorktreeTarget>,
     /// `--automation[=auto|require_full]` (WI 0070); `None` when omitted.
     pub automation: Option<crate::data::automation::AutomationMode>,
+    /// `--settings-profile` and `--agent-session`.
+    pub profile: ProfileRequest,
+    /// `--read-only-workspace`; a read-only lease engine adds to it.
+    pub workspace_access: WorkspaceAccess,
+    /// The command's cancellation (daemon or API cancel, foreground
+    /// interrupt): once fired the agent is stopped and the launch ends.
+    pub cancel: CancellationToken,
 }
 
 impl SessionLaunchFlags {
-    /// Read the shared flags from the catalogue-resolved input.
+    /// Read the shared flags from the catalogue-resolved input. A named
+    /// project's job is only ever run from the queue, never directly.
     pub fn from_context(ctx: &BuildContext) -> Result<Self, CommandError> {
+        crate::command::project::admission::require_direct_job_admission(ctx)?;
         Ok(Self {
             non_interactive: ctx.flags.bool("headless"),
             plan: ctx.flags.bool("plan"),
             allow_docker: ctx.flags.bool("allow-docker"),
-            yolo: ctx.flags.bool("yolo"),
-            yolo_authorized: ctx.flags.explicit("yolo"),
-            auto: ctx.flags.bool("auto"),
-            auto_explicit: ctx.flags.explicit("auto"),
+            yolo: ModeRequest::from_flags(ctx, "yolo"),
+            auto: ModeRequest::from_flags(ctx, "auto"),
             agent: ctx.flags.string("agent"),
             model: ctx.flags.string("model"),
             launch_mode: None, // `--set agents.launchMode=…` (WI 0139)
@@ -70,46 +74,12 @@ impl SessionLaunchFlags {
                 .flags
                 .r#enum(crate::data::automation::AUTOMATION_FLAG)
                 .and_then(crate::data::automation::AutomationMode::parse),
+            profile: ProfileRequest::from_context(ctx)?,
+            workspace_access: WorkspaceAccess::from_read_only(
+                ctx.flags
+                    .bool(crate::data::workspace::READ_ONLY_WORKSPACE_FLAG),
+            ),
+            cancel: ctx.cancel.clone(),
         })
-    }
-}
-
-impl SessionLaunch {
-    /// A launch without a task, output directory or prerequisites; `exec
-    /// prompt` sets those on the result.
-    pub fn from_flags(
-        command: &'static [&'static str],
-        flags: SessionLaunchFlags,
-        profile: ProfileRequest,
-        workspace_access: WorkspaceAccess,
-        admitted_project: Option<Box<AdmittedProjectJob>>,
-    ) -> Self {
-        Self {
-            command,
-            agent: flags.agent,
-            model: flags.model,
-            agent_flags: flags.agent_flags,
-            launch_mode: flags.launch_mode,
-            plan: flags.plan,
-            yolo: ModeRequest {
-                value: flags.yolo,
-                explicit: flags.yolo_authorized,
-            },
-            auto: ModeRequest {
-                value: flags.auto,
-                explicit: flags.auto_explicit,
-            },
-            workspace_access,
-            allow_docker: flags.allow_docker,
-            non_interactive: flags.non_interactive,
-            automation: flags.automation,
-            overlays: flags.overlay,
-            worktree: flags.session_worktree,
-            profile,
-            task: None,
-            output_dir: None,
-            prerequisites: Default::default(),
-            admitted_project: admitted_project.map(std::sync::Arc::from),
-        }
     }
 }

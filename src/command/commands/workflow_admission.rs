@@ -189,26 +189,18 @@ impl<'a> WorkflowAdmission<'a> {
     /// teardown containers, and a linked worktree's Git directory.
     fn check_runtime(&self, workflow: Option<&Workflow>) -> Result<(), CommandError> {
         let runtime = self.engines.runtime.as_ref();
+        crate::command::commands::workspace_access::require_runtime_hosts(
+            self.session,
+            self.flags.worktree,
+            runtime,
+        )?;
         let caps = runtime.capabilities();
         let name = runtime.display_name();
-        if self.session.project_membership().is_some() && !caps.project_workspace() {
-            return Err(CommandError::ProjectRuntimeUnsupported {
-                runtime: name.into(),
-            });
-        }
         if workflow.is_some_and(|w| !w.setup.is_empty() || !w.teardown.is_empty())
             && caps.kit_declarative
         {
             return Err(CommandError::Other(format!(
                 "the {name} runtime cannot run workflow setup or teardown containers"
-            )));
-        }
-        if self.flags.worktree
-            && self.session.project_membership().is_none()
-            && !caps.arbitrary_host_mounts
-        {
-            return Err(CommandError::Other(format!(
-                "the {name} runtime cannot mount a linked worktree's Git directory"
             )));
         }
         Ok(())

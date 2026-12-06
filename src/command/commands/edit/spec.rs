@@ -11,7 +11,7 @@ use crate::command::commands::launch_policy::LaunchPolicy;
 use crate::command::commands::prompt_templates::edit::{
     render_edit_prompt, EditLocation, EditPromptRequest, EditSubject,
 };
-use crate::command::project::authoring::{prepare_authoring, AuthoringRequest, PreparedAuthoring};
+use crate::command::project::authoring::{prepare_authoring, PreparedAuthoring};
 use crate::command::work_item::draft_sync::{DraftSyncMode, FinalDraftSyncOutcome};
 use crate::command::work_item::edit::reject_explicit_read_only_repo_context;
 use crate::command::work_item::spec_service::{
@@ -46,7 +46,6 @@ pub(super) async fn run(
             return Err(CommandError::WorkItem(e));
         }
     }
-    engines.require_container_runtime()?;
     if matches!(&resolved, SpecEditTarget::Local { .. })
         && engines.agent_engine.read_only_workspace()
     {
@@ -64,14 +63,10 @@ pub(super) async fn run(
     let prepared = prepare_authoring(
         engines,
         session,
-        AuthoringRequest {
-            label: LABEL,
-            agent: &flags.agent,
-            other_guest_paths: crate::command::commands::launch_policy::overlay_guest_paths(
-                &collected,
-            ),
-            modes: flags.authoring_modes(),
-        },
+        flags.authoring_request(
+            LABEL,
+            crate::command::commands::launch_policy::overlay_guest_paths(&collected),
+        ),
         frontend,
     )
     .await?;

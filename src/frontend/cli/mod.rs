@@ -306,6 +306,9 @@ pub(crate) fn format_error(err: &CommandError) -> String {
             format!("{context}: {inner}")
         }
         CommandError::RuntimeWaitFailed(message) => format!("runtime wait failed: {message}"),
+        CommandError::WorktreeGitMountUnsupported { .. } | CommandError::ProfileOutputIncomplete => {
+            err.to_string()
+        }
         CommandError::WorkItemNotFound { number } => {
             format!("work item {number} not found in aspec/work-items/")
         }
