@@ -862,23 +862,24 @@ impl LocalTaskEvaluator {
             let instance = crate::command::launch::build_agent(
                 &self.engines,
                 crate::command::launch::BuildRequest {
-                    agent: &agent,
-                    run_opts: &run_options,
-                    session: &session,
-                    launch_engine: &launch_engine,
-                    credentials: &credentials,
-                    policy: &leader_policy.policy,
-                    step: None,
+                    agent: agent.clone(),
                     facts: crate::data::launch_metadata::LaunchFacts::agent(
                         agent.clone(),
                         run_options.model.clone(),
                     )
                     .on_runtime(self.engines.runtime.runtime_kind())
                     .via(run_options.launch_mode),
-                    squad: Some(&identity),
+                    run_opts: run_options,
+                    session: session.clone(),
+                    launch_engine: launch_engine.clone(),
+                    credentials: credentials.clone(),
+                    policy: leader_policy.policy,
+                    step: None,
+                    squad: Some(identity.clone()),
                 },
                 &mut sink,
-            )?;
+            )
+            .await?;
             let exit = SquadAgentLauncher::run_leader(
                 LeaderRunSpec {
                     instance,

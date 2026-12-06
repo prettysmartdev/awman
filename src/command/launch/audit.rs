@@ -93,18 +93,19 @@ impl AuditLauncher for CommandAuditLauncher {
         let instance = build_agent(
             engines,
             BuildRequest {
-                agent,
-                run_opts: &options,
-                session,
-                launch_engine: &engines.agent_engine,
-                credentials: &resolved_credentials.credentials,
-                policy: &outcome.policy,
+                agent: agent.clone(),
+                run_opts: options,
+                session: session.clone(),
+                launch_engine: engines.agent_engine.clone(),
+                credentials: resolved_credentials.credentials,
+                policy: outcome.policy,
                 step: None,
                 facts: facts.clone(),
                 squad: None,
             },
             &mut reports,
-        )?;
+        )
+        .await?;
         Ok(BuiltAudit { instance, facts })
     }
 }

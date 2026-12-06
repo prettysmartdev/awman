@@ -1582,17 +1582,11 @@ impl ExecWorkflowCommand {
         let credentials = credentials.credentials;
         // The leader's modes come from the policy step above, which the
         // build step reports. `label` names the role.
-        let mut reports = super::factory::BufferedLaunchReports::default();
+        let mut reports = crate::command::launch::BufferedLaunchReports::default();
         let instance = crate::command::launch::build_agent(
             &self.engines,
             crate::command::launch::BuildRequest {
-                agent,
-                run_opts: &run_opts,
-                session,
-                launch_engine: &self.engines.agent_engine,
-                credentials: &credentials,
-                policy: &prepared.policy,
-                step: None,
+                agent: agent.clone(),
                 facts: leader_launch_facts(
                     agent,
                     model,
@@ -1600,11 +1594,18 @@ impl ExecWorkflowCommand {
                     run_opts.launch_mode,
                     label,
                 ),
-                squad: self.squad_identity.as_ref(),
+                run_opts,
+                session: session.clone(),
+                launch_engine: self.engines.agent_engine.clone(),
+                credentials,
+                policy: prepared.policy,
+                step: None,
+                squad: self.squad_identity.clone(),
             },
             &mut reports,
-        );
-        reports.replay(&shared);
+        )
+        .await;
+        shared.with(|frontend| reports.replay(frontend));
         let instance = instance?;
 
         shared.lock().unwrap().write_message(UserMessage {

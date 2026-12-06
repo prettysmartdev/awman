@@ -31,6 +31,7 @@ pub struct WorkflowRuntimeContext {
 
 /// Trait implemented by Layer 2: produce a fresh `AgentExecution` for a
 /// step, or inject a prompt into an already-running container.
+#[async_trait::async_trait]
 pub trait AgentExecutionFactory: Send + Sync {
     /// Command-owned settings scopes must agree before another workflow step
     /// can inherit an already-running execution.
@@ -49,7 +50,9 @@ pub trait AgentExecutionFactory: Send + Sync {
         Box::pin(async {})
     }
 
-    fn execution_for_step(
+    /// Launch a step. Async so a factory can keep its blocking launch work
+    /// (image inspection, staging, the build) off the executor.
+    async fn execution_for_step(
         &self,
         step: &WorkflowStep,
         session: &Session,
@@ -58,13 +61,13 @@ pub trait AgentExecutionFactory: Send + Sync {
 
     /// Launch an already rendered prompt. Template-rendering factories must
     /// override this so diagnostic data is never interpreted as a template.
-    fn execution_for_rendered_step(
+    async fn execution_for_rendered_step(
         &self,
         step: &WorkflowStep,
         session: &Session,
         runtime: &WorkflowRuntimeContext,
     ) -> Result<AgentExecution, EngineError> {
-        self.execution_for_step(step, session, runtime)
+        self.execution_for_step(step, session, runtime).await
     }
 
     /// Inject an additional prompt into a running container rather than

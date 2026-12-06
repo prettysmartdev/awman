@@ -367,7 +367,13 @@ Every agent launch is assembled from the same Layer 2 steps in
   launch notices, read-only and native-mode reports, the build, and the
   launch facts only after the build (facts describe what was built, never
   only what was requested). It is the only caller of
-  `AgentRuntimeEngine::build`. Its frontend side is `LaunchReports`
+  `AgentRuntimeEngine::build`. It is async for every caller: resolving
+  (image inspection, settings staging), the check and the build run on the
+  blocking pool with the reports buffered, and the reports are replayed into
+  the caller's frontend afterwards, in order, including those written before
+  a failure; the launch facts follow only on success. The workflow engine's
+  `AgentExecutionFactory` launch methods are async for the same reason, so
+  no step launch blocks the executor. Its frontend side is `LaunchReports`
   (messages and reports, no terminal), so launchers without an agent window
   of their own (the squad daemon's log, setup audits) report the same way;
   `LaunchReportFrontend` adds the agent terminal.

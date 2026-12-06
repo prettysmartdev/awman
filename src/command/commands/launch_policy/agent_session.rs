@@ -32,7 +32,7 @@ pub enum AgentSessionError {
     Wait(EngineError),
 }
 
-pub fn build_instance(
+pub async fn build_instance(
     engines: &Engines,
     session: &Session,
     request: &AgentSessionRequest<'_>,
@@ -52,18 +52,19 @@ pub fn build_instance(
     crate::command::launch::build_agent(
         engines,
         crate::command::launch::BuildRequest {
-            agent,
-            run_opts,
-            session,
-            launch_engine: &engines.agent_engine,
-            credentials,
-            policy,
+            agent: (*agent).clone(),
+            run_opts: run_opts.clone(),
+            session: session.clone(),
+            launch_engine: engines.agent_engine.clone(),
+            credentials: credentials.clone(),
+            policy: *policy,
             step: None,
             facts: crate::command::launch::launch_facts(engines, agent, run_opts),
             squad: None,
         },
         frontend,
     )
+    .await
     .map_err(|e| {
         frontend.write_message(UserMessage {
             level: MessageLevel::Error,
@@ -152,8 +153,9 @@ pub async fn run_agent_session(
     {
         return Err(launch_failed(frontend, error));
     }
-    let instance =
-        build_instance(engines, session, &request, frontend).map_err(AgentSessionError::Launch)?;
+    let instance = build_instance(engines, session, &request, frontend)
+        .await
+        .map_err(AgentSessionError::Launch)?;
     if cancel.is_cancelled() {
         return Err(AgentSessionError::Launch(CommandError::Aborted));
     }

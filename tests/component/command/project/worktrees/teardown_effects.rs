@@ -52,8 +52,9 @@ impl AgentExec for Shell {
     }
 }
 struct NoAgents;
+#[async_trait::async_trait]
 impl AgentExecutionFactory for NoAgents {
-    fn execution_for_step(
+    async fn execution_for_step(
         &self,
         _: &WorkflowStep,
         _: &Session,

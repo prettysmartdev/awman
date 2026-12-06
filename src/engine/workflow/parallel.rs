@@ -60,7 +60,10 @@ impl WorkflowEngine {
         // Launch the initial batch.
         while self.active_steps.len() < slot_cap {
             match queue.pop_front() {
-                Some(step) => self.launch_parallel_step(step, &mut waits, &stuck_tx, false)?,
+                Some(step) => {
+                    self.launch_parallel_step(step, &mut waits, &stuck_tx, false)
+                        .await?
+                }
                 None => break,
             }
         }
@@ -107,7 +110,8 @@ impl WorkflowEngine {
                         review_ready.remove(&name);
                         self.restart_parallel_step(
                             &name, &mut waits, &mut queue, slot_cap, &stuck_tx,
-                        )?;
+                        )
+                        .await?;
                         final_review_shown = false;
                     }
                 }
@@ -201,7 +205,7 @@ impl WorkflowEngine {
                         queue.push_front(step);
                         if self.active_steps.len() < slot_cap {
                             if let Some(next) = queue.pop_front() {
-                                self.launch_parallel_step(next, &mut waits, &stuck_tx, true)?;
+                                self.launch_parallel_step(next, &mut waits, &stuck_tx, true).await?;
                             }
                         }
                     } else if let WorkflowStepStatus::Failed { exit_code } = status {
@@ -248,7 +252,7 @@ impl WorkflowEngine {
                                         &mut queue,
                                         slot_cap,
                                         &stuck_tx,
-                                    )?;
+                                    ).await?;
                                 }
                             }
                         }
@@ -256,7 +260,7 @@ impl WorkflowEngine {
                         // An unresolved failure freezes the queue (docs/05-workflows.md):
                         // peers keep running, but nothing new starts until it is retried.
                         if let Some(next) = queue.pop_front() {
-                            self.launch_parallel_step(next, &mut waits, &stuck_tx, true)?;
+                            self.launch_parallel_step(next, &mut waits, &stuck_tx, true).await?;
                         }
                     }
                 }
@@ -317,7 +321,7 @@ impl WorkflowEngine {
                                     &mut queue,
                                     slot_cap,
                                     &stuck_tx,
-                                )?;
+                                ).await?;
                             }
                         }
                     }
@@ -353,7 +357,7 @@ impl WorkflowEngine {
                                 &mut queue,
                                 slot_cap,
                                 &stuck_tx,
-                            )?;
+                            ).await?;
                         }
                     }
                 }
@@ -369,7 +373,7 @@ impl WorkflowEngine {
                         &stuck_tx,
                         final_batch,
                         &mut review_ready,
-                    )?;
+                    ).await?;
                 }
             }
         }
@@ -381,7 +385,7 @@ impl WorkflowEngine {
     /// Launch one step of a parallel group: resolve agent/model, spawn the
     /// container, wire its stuck broadcast into the fan-in channel, move its
     /// execution into a wait future, and record an `ActiveParallelStep` slot.
-    pub(super) fn launch_parallel_step(
+    pub(super) async fn launch_parallel_step(
         &mut self,
         step: WorkflowStep,
         waits: &mut ParallelWaits,
@@ -398,7 +402,7 @@ impl WorkflowEngine {
             .report_step_launching(&step.name, prepared.attempt);
         self.frontend
             .report_step_status(&step, WorkflowStepStatus::Running);
-        let launch = match self.spawn_prepared_step(&step, prepared) {
+        let launch = match self.spawn_prepared_step(&step, prepared).await {
             Ok(launch) => launch,
             Err(error) => {
                 if matches!(
@@ -735,7 +739,7 @@ impl WorkflowEngine {
     /// expiry advances (and frees the slot for the queue); an `AgentBlocked`
     /// expiry fails that step instead (WI 0141).
     #[allow(clippy::too_many_arguments)] // The parallel scheduler passes its coordinated phase queues together.
-    pub(super) fn tick_parallel_yolo(
+    pub(super) async fn tick_parallel_yolo(
         &mut self,
         waits: &mut ParallelWaits,
         queue: &mut VecDeque<WorkflowStep>,
@@ -802,7 +806,8 @@ impl WorkflowEngine {
                 // Completion reports never waive interactive final review.
                 self.mark_final_parallel_step_ready(&name, review_ready);
             } else {
-                self.yolo_advance_parallel(&name, waits, queue, slot_cap, launch_queued, stuck_tx)?;
+                self.yolo_advance_parallel(&name, waits, queue, slot_cap, launch_queued, stuck_tx)
+                    .await?;
             }
         }
         Ok(())
@@ -839,7 +844,7 @@ impl WorkflowEngine {
     /// Yolo countdown expired (or user forced advance) for one parallel slot:
     /// kill just that container, mark the step Succeeded, free the slot, and
     /// launch the next queued step if one is waiting.
-    pub(super) fn yolo_advance_parallel(
+    pub(super) async fn yolo_advance_parallel(
         &mut self,
         name: &str,
         waits: &mut ParallelWaits,
@@ -867,7 +872,8 @@ impl WorkflowEngine {
         self.frontend.report_workflow_progress(&progress);
         if launch_queued && self.active_steps.len() < slot_cap {
             if let Some(next) = queue.pop_front() {
-                self.launch_parallel_step(next, waits, stuck_tx, true)?;
+                self.launch_parallel_step(next, waits, stuck_tx, true)
+                    .await?;
             }
         }
         Ok(())
@@ -944,7 +950,7 @@ impl WorkflowEngine {
     /// container whatever state it is in — running (its container is killed
     /// first), finished, failed, or still queued. Launches at once when a slot
     /// is free, otherwise it goes to the front of the queue.
-    pub(super) fn restart_parallel_step(
+    pub(super) async fn restart_parallel_step(
         &mut self,
         name: &str,
         waits: &mut ParallelWaits,
@@ -967,7 +973,8 @@ impl WorkflowEngine {
 
         let step = self.find_step(name)?;
         if self.active_steps.len() < slot_cap {
-            self.launch_parallel_step(step, waits, stuck_tx, true)?;
+            self.launch_parallel_step(step, waits, stuck_tx, true)
+                .await?;
         } else {
             self.state.set_status(name, StepState::Pending);
             self.frontend

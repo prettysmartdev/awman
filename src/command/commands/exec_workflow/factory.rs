@@ -22,72 +22,6 @@ fn workflow_step_stuck_timeout() -> std::time::Duration {
 // per-container state (the I/O pairing below). Everything that *is* pure forwarding goes through the blanket
 // impl on `self.frontend`.
 
-/// A launch's reports, held while it builds and replayed into the shared
-/// frontend afterwards, so parallel steps' output is never blocked behind
-/// another step's build.
-#[derive(Default)]
-pub(crate) struct BufferedLaunchReports(Vec<BufferedReport>);
-
-enum BufferedReport {
-    Message(UserMessage),
-    WorkspaceAccess(crate::data::workspace::WorkspaceAccess, Option<String>),
-    AgentPolicy(
-        crate::data::agent_policy::ResolvedAgentPolicy,
-        Option<String>,
-    ),
-    Launch(crate::data::launch_metadata::LaunchFacts),
-}
-
-impl BufferedLaunchReports {
-    /// Replay every report, in order, under one lock.
-    pub(crate) fn replay(self, frontend: &SharedWorkflowFrontend) {
-        let mut frontend = frontend.lock().unwrap();
-        for report in self.0 {
-            match report {
-                BufferedReport::Message(m) => frontend.write_message(m),
-                BufferedReport::WorkspaceAccess(access, step) => {
-                    frontend.report_workspace_access(access, step.as_deref())
-                }
-                BufferedReport::AgentPolicy(policy, step) => {
-                    frontend.report_agent_policy(policy, step.as_deref())
-                }
-                BufferedReport::Launch(facts) => frontend.report_launch(facts),
-            }
-        }
-    }
-}
-
-impl crate::data::message::UserMessageSink for BufferedLaunchReports {
-    fn write_message(&mut self, message: UserMessage) {
-        self.0.push(BufferedReport::Message(message));
-    }
-    fn replay_queued(&mut self) {}
-}
-
-impl crate::command::launch::LaunchReports for BufferedLaunchReports {
-    fn report_workspace_access(
-        &mut self,
-        access: crate::data::workspace::WorkspaceAccess,
-        step: Option<&str>,
-    ) {
-        self.0.push(BufferedReport::WorkspaceAccess(
-            access,
-            step.map(str::to_owned),
-        ));
-    }
-    fn report_agent_policy(
-        &mut self,
-        policy: crate::data::agent_policy::ResolvedAgentPolicy,
-        step: Option<&str>,
-    ) {
-        self.0
-            .push(BufferedReport::AgentPolicy(policy, step.map(str::to_owned)));
-    }
-    fn report_launch(&mut self, facts: crate::data::launch_metadata::LaunchFacts) {
-        self.0.push(BufferedReport::Launch(facts));
-    }
-}
-
 pub(crate) struct AgentFrontendProxy {
     frontend: SharedWorkflowFrontend,
     /// Each workflow container must receive the I/O sink paired with its own
@@ -374,7 +308,7 @@ pub(crate) fn workflow_agent_flags(
 }
 
 impl CommandLayerFactory {
-    fn execution_with_prompt(
+    async fn execution_with_prompt(
         &self,
         step: &WorkflowStep,
         session: &Session,
@@ -597,31 +531,46 @@ impl CommandLayerFactory {
             agent_session: None,
         };
         let def = launch_engine.resolve_definition(session, &runtime.step_agent)?;
-        let mut profile =
-            crate::command::commands::launch_policy::settings_profile::ProfileGuard::new(
-                crate::command::commands::launch_policy::settings_profile::enter_sync(
-                    session,
-                    &runtime.step_agent,
-                    &request,
-                    &run_opts,
-                    &def,
-                    self.engines.runtime.clone(),
-                )
-                .map_err(crate::command::commands::workflow_admission::engine_refusal)?,
-                self.engines.runtime.clone(),
-            );
+        // Entering the settings profile and resolving credentials (which may
+        // refresh a near-expiry credential on the host) both block, so they
+        // run on the blocking pool. Credentials mirror the same step in
+        // `chat` and `exec_prompt`; the build step folds them into the
+        // paradigm-appropriate option (container env vars, or — under sbx —
+        // `sbx secret set` registration).
+        let (mut profile, credentials) = {
+            let engines = self.engines.clone();
+            let launch_engine = launch_engine.clone();
+            let session = session.clone();
+            let plan = self.project_plan.clone();
+            let agent = runtime.step_agent.clone();
+            let run_opts = run_opts.clone();
+            tokio::task::spawn_blocking(move || {
+                let profile =
+                    crate::command::commands::launch_policy::settings_profile::ProfileGuard::new(
+                        crate::command::commands::launch_policy::settings_profile::enter_sync(
+                            &session,
+                            &agent,
+                            &request,
+                            &run_opts,
+                            &def,
+                            engines.runtime.clone(),
+                        )
+                        .map_err(crate::command::commands::workflow_admission::engine_refusal)?,
+                        engines.runtime.clone(),
+                    );
+                let credentials = crate::command::launch::credentials::launch_credentials(
+                    &engines,
+                    &launch_engine,
+                    &session,
+                    plan.as_deref(),
+                    &agent,
+                )?;
+                Ok::<_, EngineError>((profile, credentials))
+            })
+            .await
+            .map_err(|e| EngineError::Other(format!("preparing workflow step failed: {e}")))??
+        };
         run_opts.profile_state = profile.get().map(|p| p.run_state());
-        // Resolve keychain credentials so the agent can reach its backend.
-        // Mirrors the same step in `chat` and `exec_prompt`. The centralized
-        // builder folds them into the paradigm-appropriate option (container
-        // env vars, or — under sbx — `sbx secret set` registration).
-        let credentials = crate::command::launch::credentials::launch_credentials(
-            &self.engines,
-            &launch_engine,
-            session,
-            self.project_plan.as_deref(),
-            &runtime.step_agent,
-        )?;
         if let Some(warning) = &credentials.warning {
             self.shared.lock().unwrap().write_message(UserMessage {
                 level: MessageLevel::Warning,
@@ -642,23 +591,26 @@ impl CommandLayerFactory {
             Some(step_name) => facts.for_step(step_name),
             None => facts,
         };
-        let mut reports = BufferedLaunchReports::default();
+        // Buffered, then replayed under one lock, so parallel steps' output
+        // is never blocked behind this step's build.
+        let mut reports = crate::command::launch::BufferedLaunchReports::default();
         let instance = crate::command::launch::build_agent(
             &self.engines,
             crate::command::launch::BuildRequest {
-                agent: &runtime.step_agent,
-                run_opts: &run_opts,
-                session,
-                launch_engine: &launch_engine,
-                credentials: &credentials,
-                policy: &policy,
-                step: Some(&step.name),
+                agent: runtime.step_agent.clone(),
+                run_opts,
+                session: session.clone(),
+                launch_engine,
+                credentials,
+                policy,
+                step: Some(step.name.clone()),
                 facts,
-                squad: self.squad_identity.as_ref(),
+                squad: self.squad_identity.clone(),
             },
             &mut reports,
-        );
-        reports.replay(&self.shared);
+        )
+        .await;
+        self.shared.with(|frontend| reports.replay(frontend));
         let instance = instance?;
         let proxy =
             AgentFrontendProxy::new(self.shared.clone()).with_source(runtime.source.clone());
@@ -684,6 +636,7 @@ impl CommandLayerFactory {
     }
 }
 
+#[async_trait::async_trait]
 impl AgentExecutionFactory for CommandLayerFactory {
     fn settings_scope_matches(&self, current: &WorkflowStep, next: &WorkflowStep) -> bool {
         current
@@ -717,7 +670,7 @@ impl AgentExecutionFactory for CommandLayerFactory {
         })
     }
 
-    fn execution_for_step(
+    async fn execution_for_step(
         &self,
         step: &WorkflowStep,
         session: &Session,
@@ -729,9 +682,10 @@ impl AgentExecutionFactory for CommandLayerFactory {
             runtime,
             substitute_prompt(&step.prompt_template, self.work_item_context.as_ref()),
         )
+        .await
     }
 
-    fn execution_for_rendered_step(
+    async fn execution_for_rendered_step(
         &self,
         step: &WorkflowStep,
         session: &Session,
@@ -746,6 +700,7 @@ impl AgentExecutionFactory for CommandLayerFactory {
                 warnings: vec![],
             },
         )
+        .await
     }
 
     fn inject_prompt(

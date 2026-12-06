@@ -266,8 +266,8 @@ async fn chat_delivers_the_pinned_project_prompt_permissions_and_mounts() {
     check(rt.launches.lock().unwrap().last().unwrap(), false);
 }
 
-#[test]
-fn authoring_helpers_retain_mount_identity_until_runtime_creation() {
+#[tokio::test]
+async fn authoring_helpers_retain_mount_identity_until_runtime_creation() {
     use awman::command::commands::launch_policy::agent_session::{
         build_instance, AgentSessionRequest,
     };
@@ -294,7 +294,8 @@ fn authoring_helpers_retain_mount_identity_until_runtime_creation() {
             policy: Default::default(),
         },
         &mut frontend("new spec"),
-    );
+    )
+    .await;
     assert!(result.is_err()); // The recording runtime stops at build.
     let launches = rt.launches.lock().unwrap();
     assert_eq!(launches.len(), 1);
