@@ -56,7 +56,7 @@ pub fn pre_worktree_uncommitted(repository: &Path, files: &[String]) -> Prompt<P
 pub fn commit_message(suggested: &str) -> TextPrompt {
     TextPrompt::new(
         "Commit message",
-        "Commit message (empty keeps the suggestion; Esc commits nothing):",
+        "Leave empty to keep the suggestion.",
         Some(suggested.to_string()),
     )
 }

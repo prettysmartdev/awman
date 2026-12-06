@@ -437,8 +437,24 @@ code-keyed table to the relayed code and message.
   web, a relayed CLI and a local CLI. The CLI reads a typed key or its
   number; an empty answer is the dismissal (or a `'\n'` choice when the
   prompt has one), and anything else is asked again. Ctrl-C aborts the
-  command (exit 130) and is never an answer. A commit message dismissed with
-  Esc commits nothing.
+  command (exit 130) and is never an answer — in the TUI too, where Ctrl-C at
+  any command dialog interrupts the command and Esc is the dismissal. A
+  commit message dismissed with Esc commits nothing. A text question prints
+  its title once, its body, the default an empty line takes, and the CLI's
+  own dismissal key; Layer 2 text names no key.
+- Init's Dockerfile question, `new spec`'s kind, the squad interview's
+  workspace, mount-scope and yes/no steps, `squad remove`'s directory
+  question, `clean`'s confirmation, browser-link approval and `ready`'s
+  image-source questions are all such keyed prompts. Dismissing init's
+  Dockerfile question (or the path after "use an existing one") skips the
+  step and writes no file; a headless run still answers `CreateNew`.
+  Dismissing any image-source question leaves the source unconfigured and
+  writes nothing. Browser-link approval grants only on its approve key; any
+  dismissal or ended input denies, a stdin that is not a terminal is refused,
+  and Ctrl-C aborts without sending a decision.
+- A relayed list of data rows (`ListPicker`, the queue's work-item picker)
+  is numbered with no default: an empty line or Esc dismisses and a typo is
+  asked again.
   Workflow-control routing belongs to the command lifetime: replacing a
   container must neither invalidate its sender nor discard queued Ctrl-W
   requests. Container-specific status feeds remain scoped to their launch.

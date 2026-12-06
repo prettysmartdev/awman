@@ -83,31 +83,19 @@ impl SquadCommandFrontend for InstanceCommandFrontend {
     }
 
     /// The title and the options are `prompt`'s (F-19); this draws the
-    /// `KindSelect` dialog and maps the key or the index back.
+    /// keyed dialog and maps the key back.
     fn ask_task_workspace_choice(
         &mut self,
         prompt: &Prompt<TaskWorkspaceChoice>,
     ) -> Result<TaskWorkspaceChoice, CommandError> {
-        self.pick_from_prompt(prompt)
+        self.pick_from_keyed_prompt(prompt)
     }
 
+    /// No dismissal answer (`prompts::squad_non_git_workspace`): "no" asks
+    /// for a different path, while a dismissal abandons the interview outright
+    /// (WI 0106's interrupted-interview rule). Nothing is persisted after it.
     fn confirm_non_git_workspace(&mut self, path: &Path) -> Result<bool, CommandError> {
-        let response = self.ask_dialog(DialogRequest::YesNo {
-            title: "Not a Git repository".into(),
-            body: format!(
-                "{} is not the root of a Git repository.\n\n\
-                 Keep this path? (No = choose a different one)",
-                path.display()
-            ),
-        })?;
-        match response {
-            DialogResponse::Yes => Ok(true),
-            DialogResponse::No => Ok(false),
-            // Dismissing is not "No": "No" asks for a different path, while
-            // Esc abandons the interview outright (WI 0106's interrupted-
-            // interview rule). Nothing may be persisted after it.
-            _ => Err(CommandError::Aborted),
-        }
+        self.pick_from_keyed_prompt(&crate::command::prompts::squad_non_git_workspace(path))
     }
 
     fn confirm_parent_directory_workspace(
@@ -115,20 +103,10 @@ impl SquadCommandFrontend for InstanceCommandFrontend {
         path: &Path,
         current_dir: &Path,
     ) -> Result<bool, CommandError> {
-        let response = self.ask_dialog(DialogRequest::YesNo {
-            title: "Mount a parent directory?".into(),
-            body: format!(
-                "{} is a parent of {}.\n\n\
-                 Mount it anyway? (No = choose a different one)",
-                path.display(),
-                current_dir.display()
-            ),
-        })?;
-        match response {
-            DialogResponse::Yes => Ok(true),
-            DialogResponse::No => Ok(false),
-            _ => Err(CommandError::Aborted),
-        }
+        self.pick_from_keyed_prompt(&crate::command::prompts::squad_parent_directory_workspace(
+            path,
+            current_dir,
+        ))
     }
 
     fn ask_task_overlay(&mut self, existing: &[String]) -> Result<Option<String>, CommandError> {
@@ -211,24 +189,13 @@ impl SquadCommandFrontend for InstanceCommandFrontend {
         &mut self,
         prompt: &Prompt<MountScope>,
     ) -> Result<MountScope, CommandError> {
-        self.pick_from_prompt(prompt)
+        self.pick_from_keyed_prompt(prompt)
     }
 
     // ── Task agent pool (WI 0110) ──────────────────────────────────────
 
     fn ask_use_global_squad_config(&mut self) -> Result<bool, CommandError> {
-        let response = self.ask_dialog(DialogRequest::YesNo {
-            title: "Agents and models".into(),
-            body: "A global squad configuration exists.\n\n\
-                   Use those settings for this task? \
-                   (No = give this task its own agents and models)"
-                .into(),
-        })?;
-        match response {
-            DialogResponse::Yes => Ok(true),
-            DialogResponse::No => Ok(false),
-            _ => Err(CommandError::Aborted),
-        }
+        self.pick_from_keyed_prompt(&crate::command::prompts::squad_use_global_config())
     }
 
     fn ask_agent_model(
@@ -303,54 +270,17 @@ impl SquadCommandFrontend for InstanceCommandFrontend {
     }
 
     fn ask_replace_overlays(&mut self, current: &[String]) -> Result<bool, CommandError> {
-        let shown = if current.is_empty() {
-            "(none)".to_string()
-        } else {
-            current.join(", ")
-        };
-        let response = self.ask_dialog(DialogRequest::YesNo {
-            title: "Overlays".into(),
-            body: format!("Current overlays: {shown}\n\nReplace them? (No = leave them alone)"),
-        })?;
-        match response {
-            DialogResponse::Yes => Ok(true),
-            DialogResponse::No => Ok(false),
-            _ => Err(CommandError::Aborted),
-        }
+        self.pick_from_keyed_prompt(&crate::command::prompts::squad_replace_overlays(current))
     }
 
     fn ask_replace_agent_pool(
         &mut self,
         current: &std::collections::BTreeMap<String, Vec<String>>,
     ) -> Result<bool, CommandError> {
-        let shown = if current.is_empty() {
-            "(inherits the global squad settings)".to_string()
-        } else {
-            current
-                .iter()
-                .map(|(agent, models)| format!("{agent} = {}", models.join(", ")))
-                .collect::<Vec<_>>()
-                .join("\n")
-        };
-        let response = self.ask_dialog(DialogRequest::YesNo {
-            title: "Agents and models".into(),
-            body: format!("Current agents:\n{shown}\n\nReplace them? (No = leave them alone)"),
-        })?;
-        match response {
-            DialogResponse::Yes => Ok(true),
-            DialogResponse::No => Ok(false),
-            _ => Err(CommandError::Aborted),
-        }
+        self.pick_from_keyed_prompt(&crate::command::prompts::squad_replace_agent_pool(current))
     }
 
     fn ask_delete_task_dir(&mut self, name: &str, path: &Path) -> Result<bool, CommandError> {
-        let response = self.ask_dialog(DialogRequest::YesNo {
-            title: format!("Delete {name} directory?"),
-            body: format!(
-                "Also delete the persistent task directory {}?",
-                path.display()
-            ),
-        })?;
-        Ok(matches!(response, DialogResponse::Yes))
+        self.pick_from_keyed_prompt(&crate::command::prompts::delete_task_dir(name, path))
     }
 }

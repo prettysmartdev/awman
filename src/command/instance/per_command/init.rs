@@ -2,7 +2,6 @@
 
 use crate::command::instance::frontend::InstanceCommandFrontend;
 use crate::data::config::work_items::WorkItemsConfig;
-use crate::data::dialog::{DialogRequest, DialogResponse};
 use crate::data::message::UserMessageSink;
 use crate::data::prompt::Prompt;
 use crate::engine::error::EngineError;
@@ -43,17 +42,9 @@ impl InitFrontend for InstanceCommandFrontend {
         }
         self.messages
             .info(format!("init: looked for a Dockerfile at {display_path}"));
-        let choice = self.pick_from_prompt(prompt)?;
+        let choice = self.pick_from_keyed_prompt(prompt)?;
         let path = if choice == DockerfileSetupChoice::UseExisting {
-            let text_response = self.ask_dialog(DialogRequest::TextInput {
-                title: "Dockerfile path".into(),
-                prompt: "Path relative to setup root:".into(),
-                default_text: None,
-            })?;
-            match text_response {
-                DialogResponse::Text(text) => Some(text),
-                _ => None,
-            }
+            self.ask_text_prompt(&crate::command::prompts::existing_dockerfile_path())?
         } else {
             None
         };

@@ -26,7 +26,6 @@ mod init;
 // WI 0118: project management rendering.
 mod project;
 pub(crate) mod ready;
-pub(crate) mod ready_source_prompt;
 pub(crate) mod relay;
 
 // Engine-level frontend trait impls used by multiple commands.

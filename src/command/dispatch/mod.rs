@@ -141,6 +141,20 @@ pub trait CommandFrontend: UserMessageSink + Send + Sync {
     /// bytes on a host terminal.
     fn set_host_output_policy(&mut self, _policy: crate::data::terminal::HostOutputPolicy) {}
 
+    /// Ask `prompt` (`command::prompts::browser_link_approval`). Only a
+    /// frontend that can put it to the person at this terminal overrides
+    /// this; every other one denies.
+    fn confirm_browser_link(
+        &mut self,
+        _prompt: &crate::data::prompt::Prompt<bool>,
+    ) -> Result<bool, CommandError> {
+        Ok(false)
+    }
+
+    fn read_link_token(&mut self) -> Result<String, CommandError> {
+        Err(CommandError::Other("token input unavailable".into()))
+    }
+
     /// Whether there is somewhere to read an answer from right now.
     ///
     /// The frontend reports the *fact*; Layer 2 applies the rule
@@ -151,14 +165,6 @@ pub trait CommandFrontend: UserMessageSink + Send + Sync {
     ///
     /// Before WI 0114 F-50 the rule itself lived in Layer 3, in
     /// `frontend::effective_non_interactive`, and each frontend re-applied it.
-    fn confirm_browser_link(&mut self) -> Result<bool, CommandError> {
-        Ok(false)
-    }
-
-    fn read_link_token(&mut self) -> Result<String, CommandError> {
-        Err(CommandError::Other("token input unavailable".into()))
-    }
-
     fn input_available(&self) -> bool {
         self.kind().can_ask_a_human()
     }

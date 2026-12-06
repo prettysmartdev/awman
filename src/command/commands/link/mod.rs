@@ -4,23 +4,41 @@ use crate::command::{
     dispatch::{BuildContext, CommandFrontend},
     error::CommandError,
 };
+use crate::data::prompt::Prompt;
 use crate::data::{
     message::{MessageLevel, UserMessage, UserMessageSink},
     session::Session,
 };
 use crate::engine::auth::device_flow::ShortCode;
+
+/// The facts a person approves a browser on: what is asking, through which
+/// listener, and for how long. Every string is already terminal-safe.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BrowserLinkRequest {
+    pub code: String,
+    pub origin: String,
+    pub listener: String,
+    pub listen: String,
+    pub transport: String,
+    pub expires_in_secs: i64,
+    /// The browser may reconnect without another approval until expiry.
+    pub reconnect: bool,
+}
 use crate::engine::remote::work_server_link::{DeviceFlowClient, RefreshToken};
 pub trait LinkFrontend: UserMessageSink + Send + Sync {
     fn interactive(&self) -> bool;
-    fn confirm(&mut self) -> Result<bool, CommandError>;
+    /// Ask `prompt` (`command::prompts::browser_link_approval`). Only its
+    /// "approve" choice is `true`; a dismissal is a denial and an interrupt
+    /// is `Aborted`.
+    fn confirm(&mut self, prompt: &Prompt<bool>) -> Result<bool, CommandError>;
     fn token_input(&mut self) -> Result<String, CommandError>;
 }
 impl<T: CommandFrontend> LinkFrontend for T {
     fn interactive(&self) -> bool {
         self.input_available()
     }
-    fn confirm(&mut self) -> Result<bool, CommandError> {
-        self.confirm_browser_link()
+    fn confirm(&mut self, prompt: &Prompt<bool>) -> Result<bool, CommandError> {
+        self.confirm_browser_link(prompt)
     }
     fn token_input(&mut self) -> Result<String, CommandError> {
         self.read_link_token()
@@ -122,14 +140,23 @@ impl super::Command for LinkCommand {
                         })
                         .collect::<String>()
                 };
-                // WI 0160: a key-bound link can be recovered after reload.
-                let reconnect = if view["reauth"].is_object() {
-                    "This browser may reconnect without another approval until this authorization expires, for up to 12 hours.\n"
-                } else {
-                    ""
-                };
-                say(&mut *f, format!("Browser link request {code}\n  origin:   {}\n  listener: {} ({}, {})\n  scope:    engine\n  expires:  in {}m{}s\n{reconnect}Approve this browser? [y/N]", safe(view["origin"].as_str().unwrap_or("")), safe(listener), details["listen"].as_str().unwrap_or("unknown"), details["transport"].as_str().unwrap_or("loopback_http"), expiry/60, expiry%60));
-                let approve = f.confirm()?;
+                let prompt = crate::command::prompts::browser_link_approval(&BrowserLinkRequest {
+                    code: safe(&code),
+                    origin: safe(view["origin"].as_str().unwrap_or("")),
+                    listener: safe(listener),
+                    listen: safe(details["listen"].as_str().unwrap_or("unknown")),
+                    transport: safe(details["transport"].as_str().unwrap_or("loopback_http")),
+                    expires_in_secs: expiry,
+                    // WI 0160: a key-bound link can be recovered after reload.
+                    reconnect: view["reauth"].is_object(),
+                });
+                // The question blocks on the person's input, so it is asked
+                // off the executor.
+                let approve = tokio::task::spawn_blocking(move || f.confirm(&prompt))
+                    .await
+                    .map_err(|e| {
+                        CommandError::Other(format!("browser link approval failed: {e}"))
+                    })??;
                 client
                     .call(&Request {
                         method: "POST".into(),

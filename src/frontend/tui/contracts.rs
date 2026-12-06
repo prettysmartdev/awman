@@ -1010,6 +1010,201 @@ async fn a_worktree_key_means_the_same_answer_in_every_frontend() {
     s.finish();
 }
 
+/// Ctrl-C at any command question interrupts the command — the asking side
+/// sees `Aborted` — and never takes the question's dismissal default. Esc
+/// stays the dismissal, and with no question open Ctrl-C still offers quit.
+#[tokio::test]
+async fn ctrl_c_at_a_command_question_aborts_instead_of_answering() {
+    use crate::data::dialog::{DialogRequest as Q, DialogResponse as A};
+    let s = TestSandbox::for_test(TestCase::component(
+        "frontend::tui::contracts::ctrl_c_at_a_command_question_aborts_instead_of_answering",
+    ));
+    let mut app = app(&s);
+    let prompt = crate::command::prompts::replace_aspec();
+    let questions = [
+        Q::Custom {
+            title: prompt.title.clone(),
+            body: prompt.body.clone(),
+            keys: prompt
+                .choices
+                .iter()
+                .map(|c| (c.key, c.label.clone()))
+                .collect(),
+            dismiss_label: Some("Keep it".into()),
+        },
+        Q::KindSelect {
+            title: "Work item kind".into(),
+            options: vec![("1".into(), "Feature".into())],
+        },
+        Q::TextInput {
+            title: "Commit message".into(),
+            prompt: String::new(),
+            default_text: Some("Implement b".into()),
+        },
+    ];
+    for question in questions {
+        for (key, modifiers, expected) in [
+            (KeyCode::Char('c'), KeyModifiers::CONTROL, A::Interrupted),
+            (KeyCode::Esc, KeyModifiers::NONE, A::Dismissed),
+        ] {
+            let (request_tx, request_rx) = std::sync::mpsc::channel();
+            let (response_tx, response_rx) = std::sync::mpsc::channel();
+            app.tabs[0].dialog_request_rx = Some(request_rx);
+            app.tabs[0].dialog_response_tx = Some(response_tx);
+            request_tx.send(question.clone()).unwrap();
+            app.poll_dialog_requests();
+            assert!(app.command_dialog_active, "{question:?}");
+            press(&mut app, key, modifiers);
+            assert_eq!(response_rx.try_recv().unwrap(), expected, "{question:?}");
+            assert!(app.active_dialog.is_none());
+            assert!(!app.command_dialog_active);
+            assert!(!app.should_quit);
+        }
+    }
+    // Through the production asker an interrupt is `Aborted`, not the
+    // dismissal answer (`false`) the prompt would otherwise give.
+    let asked = instance_answer(
+        |f| f.pick_from_keyed_prompt(&crate::command::prompts::replace_aspec()),
+        |_| A::Interrupted,
+    );
+    assert!(matches!(
+        asked,
+        Err(crate::command::error::CommandError::Aborted)
+    ));
+    // Outside a command question Ctrl-C still offers to quit.
+    press(&mut app, KeyCode::Char('c'), KeyModifiers::CONTROL);
+    assert!(matches!(app.active_dialog, Some(Dialog::QuitConfirm)));
+    drop(app);
+    s.finish();
+}
+
+/// The TUI, the web and a relayed CLI get init's Dockerfile question and
+/// `ready`'s image-source questions as keyed dialogs from Layer 2's prompts:
+/// a dismissal writes nothing (`Skip`, `LeaveUnconfigured`) and an interrupt
+/// is `Aborted`, never an answer.
+#[test]
+fn instance_dockerfile_and_image_source_dismissals_write_nothing() {
+    use crate::data::config::image_source::ImageSourceKind;
+    use crate::data::config::image_source_prompt::*;
+    use crate::data::dialog::{DialogRequest as Q, DialogResponse as A};
+    use crate::engine::init::frontend::DockerfileSetupDecision as D;
+    use crate::engine::init::InitFrontend as _;
+    use crate::engine::ready::ReadyFrontend as _;
+    let prompt = crate::command::prompts::dockerfile_setup();
+    let root = std::path::Path::new("/repo");
+    for (path_answer, expected) in [
+        (A::Dismissed, D::Skip),
+        (A::Text(String::new()), D::Skip),
+        (
+            A::Text("build/Dockerfile".into()),
+            D::UseExisting("build/Dockerfile".into()),
+        ),
+    ] {
+        let decided = instance_answer(
+            |f| {
+                Ok(f.ask_dockerfile_setup(&prompt, root, "Dockerfile.dev")
+                    .unwrap())
+            },
+            |request| match request {
+                Q::Custom { .. } => A::Char('2'),
+                Q::TextInput { .. } => path_answer.clone(),
+                other => panic!("unexpected {other:?}"),
+            },
+        );
+        assert_eq!(decided.unwrap(), expected);
+    }
+    let dismissed = instance_answer(
+        |f| {
+            Ok(f.ask_dockerfile_setup(&prompt, root, "Dockerfile.dev")
+                .unwrap())
+        },
+        |_| A::Dismissed,
+    );
+    assert_eq!(dismissed.unwrap(), D::Skip);
+
+    let choose = ImageSourcePrompt::Choose(ImageSourceChoiceRequest {
+        subject: ImageSubject {
+            agent: "claude".into(),
+            tag: "awman-claude:1".into(),
+            is_default: true,
+            installed: false,
+        },
+        also_missing: vec![],
+        reason: MissingSourceReason::Unconfigured,
+        choices: vec![ImageSourceChoice {
+            kind: ImageSourceKind::Archive,
+            description: "Load an archive".into(),
+            fields: vec![ImageSourceField {
+                id: ImageSourceFieldId::Path,
+                label: "Archive path".into(),
+                help: "A docker save archive.".into(),
+                required: true,
+            }],
+            builder_offer: None,
+        }],
+        scopes: vec![
+            ImageSourceScopeOption {
+                scope: ImageSourceScope::Repo,
+                path: "/repo/.awman/config.json".into(),
+            },
+            ImageSourceScopeOption {
+                scope: ImageSourceScope::Global,
+                path: "/home/u/.awman/config.json".into(),
+            },
+        ],
+        notes: vec![],
+    });
+    let ask = |answer: fn(Q) -> A| {
+        instance_answer(
+            |f| {
+                f.ask_image_source(&choose)
+                    .map_err(crate::command::error::CommandError::from)
+            },
+            answer,
+        )
+    };
+    assert_eq!(
+        ask(|_| A::Dismissed).unwrap(),
+        ImageSourceAnswer::LeaveUnconfigured
+    );
+    assert!(matches!(
+        ask(|_| A::Interrupted),
+        Err(crate::command::error::CommandError::Aborted)
+    ));
+    let picked = ask(|request| match request {
+        Q::Custom { title, .. } if title.starts_with("Image source") => A::Char('1'),
+        Q::TextInput { .. } => A::Text("a.tar".into()),
+        Q::Custom { .. } => A::Char('g'),
+        other => panic!("unexpected {other:?}"),
+    });
+    assert!(matches!(
+        picked.unwrap(),
+        ImageSourceAnswer::Selected(ImageSourceSelection {
+            scope: ImageSourceScope::Global,
+            ..
+        })
+    ));
+    let saved = instance_answer(
+        |f| {
+            f.ask_image_source(&ImageSourcePrompt::Confirm(ImageSourcePreview {
+                scope: ImageSourceScope::Repo,
+                path: "/repo/.awman/config.json".into(),
+                field: "runtime.builtin.imageSource".into(),
+                fragment: "{}".into(),
+                effective: vec![],
+                builder: BuilderPreview::Unchanged { effective: false },
+                notes: vec![],
+            }))
+            .map_err(crate::command::error::CommandError::from)
+        },
+        |request| match request {
+            Q::Review(_) => A::Dismissed,
+            other => panic!("unexpected {other:?}"),
+        },
+    );
+    assert_eq!(saved.unwrap(), ImageSourceAnswer::LeaveUnconfigured);
+}
+
 /// Esc (or any dismissal) on the commit-message box commits nothing; only a
 /// submitted message does, and an empty one keeps the suggestion.
 #[test]

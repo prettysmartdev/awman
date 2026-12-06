@@ -18,6 +18,7 @@ use crate::engine::ready::{
     ReadyEngine, ReadyEngineOptions, ReadyFrontend, ReadySummary, RefreshAudit,
 };
 
+pub(crate) mod source_questions;
 mod source_setup;
 #[cfg(test)]
 mod source_setup_contracts;

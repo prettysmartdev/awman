@@ -980,7 +980,7 @@ awman config set runtime.dockerfile docker/Dockerfile.base
 
 In a named project, the path is resolved and limited by the project's [setup source](#precedence-in-a-named-project).
 
-If the configured file doesn't exist, commands report the exact configured path rather than silently falling back to the default. `awman init` also offers to point at an existing Dockerfile interactively when no `Dockerfile.dev` is found.
+If the configured file doesn't exist, commands report the exact configured path rather than silently falling back to the default. `awman init` also offers to point at an existing Dockerfile interactively when no `Dockerfile.dev` is found. Its choices are to create `Dockerfile.dev` from the built-in template, use an existing Dockerfile, or skip. Dismissing the question (Esc), or leaving the path empty after choosing an existing Dockerfile, skips the step and creates no file. A headless `awman init` still creates `Dockerfile.dev` from the template.
 
 ### Restrict tools in yolo mode
 

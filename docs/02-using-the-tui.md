@@ -825,7 +825,7 @@ For workflow tabs, awman goes further: the [workflow control board](05-workflows
 | **Ctrl+S** | Switch focus to the next running container (only when [multiple parallel containers](#parallel-containers) are running; otherwise passed to the container's PTY) |
 | **Ctrl+W** | Open workflow control board (during steps, between steps, or at final review after agents exit) |
 | **Ctrl+,** | Open the configuration dialog |
-| **Ctrl+C** | Open the quit or close-tab confirmation, or the workflow-cancel confirmation while a workflow runs (forwarded to the agent while a container is maximized) |
+| **Ctrl+C** | Open the quit or close-tab confirmation, or the workflow-cancel confirmation while a workflow runs (forwarded to the agent while a container is maximized). While a command is asking you a question, Ctrl+C stops that command instead; it never answers the question. Press **Esc** to dismiss a question. |
 
 While the current tab is running a workflow with a [`context()` overlay](08-overlays.md), the bottom row shows that context's host directory after the CWD/worktree and the squad indicator, space permitting. **Ctrl+Shift+C** copies the full path even when the widget is shortened or hidden for lack of space.
 

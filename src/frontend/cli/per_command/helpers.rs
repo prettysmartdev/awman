@@ -275,20 +275,6 @@ fn next_line() -> Input {
 
 // ─── Prompts ───────────────────────────────────────────────────────────────
 
-/// The line-reader shape `ready_source_prompt` is written against:
-/// `Ok(0)` at the end of input, `Err(Interrupted)` for Esc or Ctrl-C.
-pub(crate) fn read_input_line(buf: &mut String) -> std::io::Result<usize> {
-    match next_line() {
-        Input::Line(line) => {
-            buf.push_str(&line);
-            buf.push('\n');
-            Ok(buf.len())
-        }
-        Input::Eof => Ok(0),
-        Input::Dismissed | Input::Interrupted => Err(std::io::ErrorKind::Interrupted.into()),
-    }
-}
-
 /// Read one line and return it trimmed; `None` when dismissed or at the end
 /// of input; `Aborted` on Ctrl-C.
 pub fn read_line(prompt: &str) -> Result<Option<String>, CommandError> {
@@ -343,25 +329,39 @@ pub fn read_multiline(prompt: &str) -> Result<Option<String>, CommandError> {
     Ok(read_anything.then(|| lines.join("\n")))
 }
 
-/// Present a numbered menu and return the 1-based index chosen.
+/// Present a numbered list and return the 0-based index of the row picked.
 ///
-/// `default` is what an empty or unparseable line accepts — the value shown
-/// in the `Choice [n]:` hint. `None` when dismissed or at the end of input.
-pub fn pick_numbered(
-    prompt: &str,
-    options: &[&str],
-    default: usize,
-) -> Result<Option<usize>, CommandError> {
+/// For a relayed list whose rows are data (a `ListPicker`), not keyed
+/// choices. There is no default row: an empty line or Esc is a dismissal
+/// (`None`, as is the end of input), and anything that is not a listed
+/// number is asked again, so neither an empty line nor a typo ever picks a
+/// row. Ctrl-C is `Aborted`.
+pub fn pick_numbered(prompt: &str, options: &[&str]) -> Result<Option<usize>, CommandError> {
     eprintln!("awman: {prompt}");
     for (i, opt) in options.iter().enumerate() {
         eprintln!("  [{}] {opt}", i + 1);
     }
-    eprint!("Choice [{default}]: ");
-    let _ = std::io::Write::flush(&mut std::io::stderr());
-    let Some(line) = next_line().answer()? else {
-        return Ok(None);
-    };
-    Ok(Some(line.trim().parse::<usize>().unwrap_or(default)))
+    eprintln!("  [Esc] Dismiss");
+    loop {
+        eprint!("choice [1-{}]: ", options.len());
+        let _ = std::io::Write::flush(&mut std::io::stderr());
+        let Some(line) = next_line().answer()? else {
+            return Ok(None);
+        };
+        let typed = line.trim();
+        if typed.is_empty() {
+            return Ok(None);
+        }
+        if let Some(index) = typed
+            .parse::<usize>()
+            .ok()
+            .and_then(|n| n.checked_sub(1))
+            .filter(|index| *index < options.len())
+        {
+            return Ok(Some(index));
+        }
+        eprintln!("awman: answer a number from 1 to {}.", options.len());
+    }
 }
 
 /// The answer to a keyed question.

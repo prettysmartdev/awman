@@ -400,9 +400,8 @@ fn info(frontend: &mut dyn ReadyFrontend, level: MessageLevel, text: String) {
 fn no_write(frontend: &mut dyn ReadyFrontend, answer: &ImageSourceAnswer) -> SourceSetup {
     let text = match answer {
         ImageSourceAnswer::LeaveUnconfigured => Some("ready: image source left unconfigured."),
-        ImageSourceAnswer::Eof => Some("ready: input ended; configuration unchanged."),
         ImageSourceAnswer::Unavailable => None,
-        // `Cancelled`, and an answer that does not belong to the stage.
+        // An answer that does not belong to the stage.
         _ => Some("ready: image source setup cancelled; configuration unchanged."),
     };
     if let Some(text) = text {
@@ -421,8 +420,9 @@ fn not_saved(frontend: &mut dyn ReadyFrontend, reason: &str) -> SourceSetup {
 }
 
 /// Classify, ask (once), plan, write, reload. Never returns an error for a
-/// declined, cancelled or invalid choice; `Err` only when configuration was
-/// written but cannot be reloaded.
+/// declined, dismissed or invalid choice; `Err` when a question was
+/// interrupted (`Aborted`, nothing written) or when configuration was written
+/// but cannot be reloaded.
 pub(super) fn offer_image_source(
     ctx: SourceSetupContext<'_>,
     frontend: &mut dyn ReadyFrontend,
@@ -498,7 +498,8 @@ pub(super) fn offer_image_source(
     };
 
     // Stage 1: choose.
-    let selection = match frontend.ask_image_source(&ImageSourcePrompt::Choose(request.clone())) {
+    // An interrupt stops `ready` (`Err(Aborted)`); it is never an answer.
+    let selection = match frontend.ask_image_source(&ImageSourcePrompt::Choose(request.clone()))? {
         ImageSourceAnswer::Selected(selection) => selection,
         other => return Ok(no_write(frontend, &other)),
     };
@@ -534,7 +535,7 @@ pub(super) fn offer_image_source(
     plan.preview.notes.splice(0..0, chosen.notes);
 
     // Stage 2: confirm the exact write.
-    match frontend.ask_image_source(&ImageSourcePrompt::Confirm(plan.preview.clone())) {
+    match frontend.ask_image_source(&ImageSourcePrompt::Confirm(plan.preview.clone()))? {
         ImageSourceAnswer::Confirmed => {}
         other => return Ok(no_write(frontend, &other)),
     }

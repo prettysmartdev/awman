@@ -1,7 +1,9 @@
 //! `ReadyFrontend` impl for the TUI.
 
+use crate::command::error::CommandError;
 use crate::command::instance::frontend::InstanceCommandFrontend;
 use crate::data::config::image_source_prompt::{ImageSourceAnswer, ImageSourcePrompt};
+use crate::data::dialog::{DialogRequest, DialogResponse, ReviewRequest};
 use crate::data::message::UserMessageSink;
 use crate::data::ready_phase::ReadyPhase;
 use crate::data::ready_summary::ReadySummary;
@@ -20,20 +22,22 @@ impl ReadyFrontend for InstanceCommandFrontend {
             .pick_from_keyed_prompt(&crate::command::prompts::create_dockerfile(dockerfile_path))?)
     }
 
-    fn ask_image_source(&mut self, prompt: &ImageSourcePrompt) -> ImageSourceAnswer {
+    /// The questions are `command::prompts`' and asked in Layer 2's order
+    /// (`source_questions::ask`) as keyed and text dialogs; the stage-2
+    /// preview is a scrolling review. A dismissal never writes; an interrupt
+    /// (Ctrl-C, a cancelled command) stops `ready`.
+    fn ask_image_source(
+        &mut self,
+        prompt: &ImageSourcePrompt,
+    ) -> Result<ImageSourceAnswer, EngineError> {
         // The CLI profile (relayed `--headless`) never opens a dialog.
         if self.cli_defaults().is_some() {
-            return ImageSourceAnswer::Unavailable;
+            return Ok(ImageSourceAnswer::Unavailable);
         }
-        if let ImageSourcePrompt::Choose(request) = prompt {
-            for line in super::ready_source_dialogs::context_lines(request) {
-                self.messages.info(line);
-            }
-        }
-        let frontend = &*self;
-        super::ready_source_dialogs::ask_prompt(prompt, &mut |request| {
-            frontend.ask_dialog(request).ok()
-        })
+        Ok(crate::command::commands::ready::source_questions::ask(
+            prompt,
+            &mut DialogSourceQuestions(self),
+        )?)
     }
 
     fn report_phase(&mut self, phase: &ReadyPhase) {
@@ -55,5 +59,48 @@ impl ReadyFrontend for InstanceCommandFrontend {
         } else {
             self.messages.error_msg(summary.outcome_line().to_string());
         }
+    }
+}
+
+/// The instance frontend's renderers for the image-source questions.
+struct DialogSourceQuestions<'a>(&'a InstanceCommandFrontend);
+
+impl crate::command::commands::ready::source_questions::SourceQuestions
+    for DialogSourceQuestions<'_>
+{
+    fn pick<D: Clone + PartialEq>(
+        &mut self,
+        prompt: &crate::data::prompt::Prompt<D>,
+    ) -> Result<D, CommandError> {
+        self.0.pick_from_keyed_prompt(prompt)
+    }
+
+    /// The preview can outgrow the screen, so it scrolls under a fixed
+    /// footer (`Review`). Its dismissal is the prompt's: nothing is saved.
+    fn review(&mut self, prompt: &crate::data::prompt::Prompt<bool>) -> Result<bool, CommandError> {
+        let response = self.0.ask_dialog(DialogRequest::Review(ReviewRequest::new(
+            prompt.title.clone(),
+            prompt.body.clone(),
+            prompt
+                .choices
+                .iter()
+                .map(|choice| (choice.key, choice.label.clone()))
+                .collect(),
+            vec![],
+        )))?;
+        let answer = match response {
+            DialogResponse::Char(key) => prompt.answer_for_key(key),
+            _ => None,
+        };
+        answer
+            .or(prompt.default_on_dismiss)
+            .ok_or(CommandError::Aborted)
+    }
+
+    fn text(
+        &mut self,
+        prompt: &crate::data::prompt::TextPrompt,
+    ) -> Result<Option<String>, CommandError> {
+        self.0.ask_text_prompt(prompt)
     }
 }

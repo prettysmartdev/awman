@@ -520,7 +520,7 @@ mod source_choice_contracts {
             },
         );
         assert_eq!(
-            ReadyFrontend::ask_image_source(&mut frontend, &prompt),
+            ReadyFrontend::ask_image_source(&mut frontend, &prompt).unwrap(),
             ImageSourceAnswer::Unavailable
         );
     }

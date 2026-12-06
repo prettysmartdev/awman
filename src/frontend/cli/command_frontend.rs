@@ -128,11 +128,7 @@ impl crate::command::commands::squad::commands::SquadCommandFrontend for CliFron
     }
 
     fn confirm_non_git_workspace(&mut self, path: &Path) -> Result<bool, CommandError> {
-        self.interview_yes_no(&format!(
-            "{} is not the root of a Git repository. Keep this path? \
-             (no = choose a different one)",
-            path.display()
-        ))
+        self.interview_yes_no(&crate::command::prompts::squad_non_git_workspace(path))
     }
 
     fn confirm_parent_directory_workspace(
@@ -140,11 +136,9 @@ impl crate::command::commands::squad::commands::SquadCommandFrontend for CliFron
         path: &Path,
         current_dir: &Path,
     ) -> Result<bool, CommandError> {
-        self.interview_yes_no(&format!(
-            "{} is a parent directory of {}. Mount it anyway? \
-             (no = choose a different one)",
-            path.display(),
-            current_dir.display()
+        self.interview_yes_no(&crate::command::prompts::squad_parent_directory_workspace(
+            path,
+            current_dir,
         ))
     }
 
@@ -188,10 +182,7 @@ impl crate::command::commands::squad::commands::SquadCommandFrontend for CliFron
     // ── Task agent pool (WI 0110) ──────────────────────────────────────
 
     fn ask_use_global_squad_config(&mut self) -> Result<bool, CommandError> {
-        self.interview_yes_no(
-            "use the global squad agent/model settings for this task? \
-             (no = choose this task's own agents and models)",
-        )
+        self.interview_yes_no(&crate::command::prompts::squad_use_global_config())
     }
 
     fn ask_agent_model(
@@ -251,30 +242,14 @@ impl crate::command::commands::squad::commands::SquadCommandFrontend for CliFron
     }
 
     fn ask_replace_overlays(&mut self, current: &[String]) -> Result<bool, CommandError> {
-        let shown = if current.is_empty() {
-            "(none)".to_string()
-        } else {
-            current.join(", ")
-        };
-        self.interview_yes_no(&format!("replace the task's overlays? current: {shown}"))
+        self.interview_yes_no(&crate::command::prompts::squad_replace_overlays(current))
     }
 
     fn ask_replace_agent_pool(
         &mut self,
         current: &std::collections::BTreeMap<String, Vec<String>>,
     ) -> Result<bool, CommandError> {
-        let shown = if current.is_empty() {
-            "(inherits the global squad settings)".to_string()
-        } else {
-            current
-                .iter()
-                .map(|(agent, models)| format!("{agent}={}", models.join(",")))
-                .collect::<Vec<_>>()
-                .join(" ")
-        };
-        self.interview_yes_no(&format!(
-            "replace the task's agents and models? current: {shown}"
-        ))
+        self.interview_yes_no(&crate::command::prompts::squad_replace_agent_pool(current))
     }
 
     /// The choices are `prompt`'s (F-19). The old body read `"cwd"` and
@@ -289,18 +264,13 @@ impl crate::command::commands::squad::commands::SquadCommandFrontend for CliFron
 
     fn ask_delete_task_dir(
         &mut self,
-        _name: &str,
+        name: &str,
         path: &std::path::Path,
     ) -> Result<bool, CommandError> {
         if self.non_interactive {
             return Ok(self.headless.delete_task_dir());
         }
-        eprintln!(
-            "awman: also delete the task directory {}? [y/N]",
-            path.display()
-        );
-        Ok(super::per_command::helpers::read_line("choice [y/N]:")?
-            .is_some_and(|s| matches!(s.to_lowercase().as_str(), "y" | "yes")))
+        self.pick_from_prompt(&crate::command::prompts::delete_task_dir(name, path))
     }
 }
 
@@ -405,10 +375,17 @@ impl CliFrontend {
         &self,
         prompt: &TextPrompt,
     ) -> Result<Option<String>, CommandError> {
-        let question = match &prompt.default {
-            Some(default) => format!("{}: {} [{default}]", prompt.title, prompt.body),
-            None => format!("{}: {}", prompt.title, prompt.body),
-        };
+        // The title once, the body, the default an empty line takes, and the
+        // CLI's own dismissal key.
+        let mut question = prompt.title.clone();
+        if !prompt.body.is_empty() {
+            question.push_str(": ");
+            question.push_str(&prompt.body);
+        }
+        if let Some(default) = &prompt.default {
+            question.push_str(&format!(" [{default}]"));
+        }
+        question.push_str(" (Esc dismisses)");
         Ok(super::per_command::helpers::read_line(&question)?
             .and_then(|typed| prompt.resolve(&typed)))
     }
@@ -418,22 +395,13 @@ impl CliFrontend {
     /// The squad interview's confirmations — keep a non-git path, mount a
     /// parent directory, replace a task's overlays or its agent pool — have
     /// no `HeadlessDefaults` row, because there is no answer that is right
-    /// for an absent user. A run that cannot ask says so, the way
-    /// `ask_task_name` already does, instead of answering on their behalf
-    /// (F-19; F-50 step 1 removes the per-prompt `stdin_is_tty()` test that
-    /// used to make the literal `false` here look like a policy).
-    ///
-    /// There is no Enter-default either: `yes_no_required` re-asks until the
-    /// answer is `y` or `n`, matching the TUI's `DialogRequest::YesNo`, whose
-    /// only non-answer is a dismissal.
-    fn interview_yes_no(&self, prompt: &str) -> Result<bool, CommandError> {
-        let unavailable = || CommandError::InteractiveInputUnavailable {
-            prompt: prompt.to_string(),
-        };
-        if self.non_interactive {
-            return Err(unavailable());
-        }
-        super::per_command::helpers::yes_no_required(prompt)?.ok_or_else(unavailable)
+    /// for an absent user, and their prompts have no dismissal answer. A run
+    /// that cannot ask, or whose input ends, says so the way `ask_task_name`
+    /// does, instead of answering on the user's behalf (F-19). There is no
+    /// Enter-default either: an empty line asks again, Esc abandons the
+    /// interview and Ctrl-C stops the command.
+    fn interview_yes_no(&self, prompt: &Prompt<bool>) -> Result<bool, CommandError> {
+        self.pick_from_prompt(prompt)
     }
 
     pub fn new(matches: ArgMatches) -> Self {
@@ -697,8 +665,8 @@ impl CommandFrontend for CliFrontend {
 
     /// The CLI is the one frontend whose answer is not a property of its kind:
     /// it can ask a human only when stdin is a terminal.
-    fn confirm_browser_link(&mut self) -> Result<bool, CommandError> {
-        super::per_command::link::confirm()
+    fn confirm_browser_link(&mut self, prompt: &Prompt<bool>) -> Result<bool, CommandError> {
+        super::per_command::link::confirm(self, prompt, self.input_available())
     }
     fn read_link_token(&mut self) -> Result<String, CommandError> {
         super::per_command::link::read_token()

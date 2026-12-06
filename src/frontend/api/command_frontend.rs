@@ -2094,7 +2094,7 @@ mod source_choice_contracts {
             notes: vec![],
         });
         assert_eq!(
-            ReadyFrontend::ask_image_source(&mut frontend, &prompt),
+            ReadyFrontend::ask_image_source(&mut frontend, &prompt).unwrap(),
             ImageSourceAnswer::Unavailable
         );
         assert!(events.try_recv().is_err(), "no event may be emitted");

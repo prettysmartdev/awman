@@ -12,7 +12,6 @@ use crate::engine::init::{InitFrontend, InitPhase, InitSummary};
 
 use crate::frontend::cli::command_frontend::CliFrontend;
 
-use super::helpers::read_line;
 impl InitFrontend for CliFrontend {
     fn ask_replace_aspec(&mut self) -> Result<bool, EngineError> {
         if self.non_interactive {
@@ -32,14 +31,10 @@ impl InitFrontend for CliFrontend {
         if self.non_interactive {
             return Ok(self.headless.work_items_setup());
         }
-        let Some(dir) = read_line(
-            "Configure a work items directory? (path relative to repo root, empty to skip)",
-        )?
-        .filter(|dir| !dir.is_empty()) else {
+        let Some(dir) = self.ask_text_prompt(&crate::command::prompts::work_items_dir())? else {
             return Ok(None);
         };
-        let template =
-            read_line("Work item template path (empty for none):")?.filter(|t| !t.is_empty());
+        let template = self.ask_text_prompt(&crate::command::prompts::work_item_template())?;
         Ok(Some(WorkItemsConfig {
             dir: Some(dir),
             template,
@@ -62,15 +57,12 @@ impl InitFrontend for CliFrontend {
         eprintln!("awman: looked for a Dockerfile at {display_path}");
         let choice = self.pick_from_prompt(prompt)?;
         let path = if choice == DockerfileSetupChoice::UseExisting {
-            read_line("Enter the path to your Dockerfile (relative to repo root):")?.map(|p| {
-                if !p.is_empty() {
-                    let resolved = git_root.join(&p);
-                    if !resolved.exists() {
+            self.ask_text_prompt(&crate::command::prompts::existing_dockerfile_path())?
+                .inspect(|p| {
+                    if !git_root.join(p).exists() {
                         eprintln!("awman: warning: {p} does not exist yet; saving anyway.");
                     }
-                }
-                p
-            })
+                })
         } else {
             None
         };

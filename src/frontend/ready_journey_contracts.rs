@@ -1,6 +1,5 @@
 //! Complete ready commands against an importing store and real presentation
 //! adapters. Only the host-ping capability and runtime installation are faked.
-use std::collections::VecDeque;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
@@ -147,38 +146,31 @@ impl ReadyFrontend for Recording {
     fn ask_create_dockerfile(&mut self, _: &Path) -> Result<bool, EngineError> {
         panic!("the fixture already has a Dockerfile");
     }
-    fn ask_image_source(&mut self, prompt: &ImageSourcePrompt) -> ImageSourceAnswer {
+    fn ask_image_source(
+        &mut self,
+        prompt: &ImageSourcePrompt,
+    ) -> Result<ImageSourceAnswer, EngineError> {
         self.trace.lock().unwrap().prompts += 1;
         if let Some(archive) = &self.cli_archive {
-            // Use the actual CLI prompt parser/preview writer with owned input.
-            let mut lines: VecDeque<String> = match prompt {
+            // The production CLI renderers, with the person's keys scripted.
+            use crate::frontend::cli::per_command::helpers::script::{line, ScriptedKeys};
+            let typed: Vec<_> = match prompt {
                 ImageSourcePrompt::Choose(request) => {
                     let choice = request
                         .choices
                         .iter()
                         .position(|c| c.kind == ImageSourceKind::Archive)
                         .unwrap();
-                    [
-                        format!("{}\n", choice + 1),
-                        format!("{archive}\n"),
-                        format!("{}\n", request.scopes.iter().position(|s| s.scope == crate::data::config::image_source_prompt::ImageSourceScope::Repo).unwrap() + 1),
-                    ]
-                    .into()
+                    [(choice + 1).to_string(), archive.clone(), "r".into()]
+                        .iter()
+                        .flat_map(|typed| line(typed))
+                        .collect()
                 }
-                ImageSourcePrompt::Confirm(_) => ["y\n".into()].into(),
+                ImageSourcePrompt::Confirm(_) => line("s"),
             };
-            let mut stderr = Vec::new();
-            let answer = crate::frontend::cli::per_command::ready_source_prompt::ask(
-                prompt,
-                &mut |out| {
-                    let line = lines.pop_front().expect("unexpected CLI read");
-                    out.push_str(&line);
-                    Ok(line.len())
-                },
-                &mut stderr,
-            );
-            self.trace.lock().unwrap().cli_stderr.extend(stderr);
-            answer
+            let _keys = ScriptedKeys::install(typed);
+            let mut cli = crate::frontend::cli::per_command::prompt_contracts::interactive_cli();
+            ReadyFrontend::ask_image_source(&mut cli, prompt)
         } else {
             ReadyFrontend::ask_image_source(self.inner.as_mut(), prompt)
         }
@@ -274,11 +266,13 @@ async fn run(
     let (responses, dialog_rx) = std::sync::mpsc::channel();
     let archive = s.work().join("source.tar").to_string_lossy().into_owned();
     if choose && matches!(mode, Mode::Tui) {
-        let archive_index = if cfg!(target_os = "macos") { 3 } else { 2 };
+        // The archive's key among the offered kinds, the path, the repo
+        // scope, then save the preview.
+        let archive_key = if cfg!(target_os = "macos") { '3' } else { '2' };
         for answer in [
-            DialogResponse::Index(archive_index),
+            DialogResponse::Char(archive_key),
             DialogResponse::Text(archive.clone()),
-            DialogResponse::Index(1),
+            DialogResponse::Char('r'),
             DialogResponse::Char('s'),
         ] {
             responses.send(answer).unwrap();
