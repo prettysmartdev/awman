@@ -208,7 +208,7 @@ impl AgentImagePreparer {
                     Some(staged) => staged.inputs.clone(),
                     // No recipe: an installed base is compared with the
                     // default template's inputs; it cannot be built.
-                    None => inputs.default_project_inputs(),
+                    None => inputs.default_project_inputs()?,
                 };
                 let repo = inputs.repo_key();
                 Ok::<_, EngineError>((staged, hash, repo))

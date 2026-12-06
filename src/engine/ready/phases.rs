@@ -338,10 +338,14 @@ impl ReadyEngine {
                 // Issue 23: Check aspec folder and work-items config presence.
                 // Project-owned setup has neither aspec/ nor .awman/config.json:
                 // its settings file is the project folder's config.json.
-                let aspec_dir = git_root.join("aspec");
+                // Presence checks never follow a link (a linked entry is
+                // present, not followed) and never stat on the executor.
+                let present = |path: std::path::PathBuf| async move {
+                    tokio::fs::symlink_metadata(path).await.is_ok()
+                };
                 if setup.is_project_owned() {
                     self.summary.aspec_folder = StepStatus::Skipped;
-                } else if aspec_dir.exists() {
+                } else if present(git_root.join("aspec")).await {
                     self.summary.aspec_folder = StepStatus::Done;
                 } else {
                     self.summary.aspec_folder = StepStatus::Warn("aspec/ folder not found".into());
@@ -352,8 +356,7 @@ impl ReadyEngine {
                     });
                 }
                 // Repo config: .awman/config.json
-                let repo_config = setup.config_path();
-                if repo_config.exists() {
+                if present(setup.config_path()).await {
                     self.summary.work_items_config = StepStatus::Done;
                 } else {
                     self.summary.work_items_config =
@@ -366,9 +369,8 @@ impl ReadyEngine {
                 }
 
                 let dockerfile_path = self.preparer.project_dockerfile().to_path_buf();
-                // Whether anything is at the path, without following a link
-                // (the recipe reader decides whether a link may be used).
-                if tokio::fs::symlink_metadata(&dockerfile_path).await.is_ok() {
+                // The recipe reader decides whether a link may be used.
+                if present(dockerfile_path.clone()).await {
                     self.summary.dockerfile = StepStatus::Done;
                     frontend.report_step_status(
                         &ReadyStep::CheckDockerfile(dockerfile_path.clone()).into(),

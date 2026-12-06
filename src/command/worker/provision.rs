@@ -145,35 +145,22 @@ pub(super) async fn agents_for_lease(
                     .map_err(|e| invalid(e.to_string()))?;
             }
             // Repositories with no recipe share awman's default project
-            // image, built from the written template.
+            // image, built from a staged copy of the template as the
+            // checkout's reader hashes it (its ignore policy beside it).
             None => {
                 let base_repo =
                     crate::data::image_inputs::RepoKey::from_label("awman/default-base");
-                let hash = {
+                let mut template = {
                     let inputs = inputs.clone();
                     builder
-                        .blocking(move || inputs.default_project_inputs())
+                        .blocking(move || inputs.stage_default_project("", false))
                         .await
+                        .and_then(|staged| staged)
                         .map_err(|e| invalid(e.to_string()))?
                 };
                 binding.project =
-                    crate::data::image_tags::lease_project_image_tag(&base_repo, &hash);
-                let path = private_dir.join("Dockerfile.project");
-                crate::data::fs::config_file::write_config_file_within(
-                    private_dir,
-                    &path,
-                    crate::data::templates::project_dockerfile_dev(),
-                )
-                .map_err(|e| invalid(e.to_string()))?;
-                let template = crate::engine::agent::image_freshness::StagedBuild::template(
-                    crate::engine::container::BuildRequest::runtime(
-                        &binding.project,
-                        &path,
-                        session.git_root(),
-                        false,
-                    ),
-                    hash,
-                );
+                    crate::data::image_tags::lease_project_image_tag(&base_repo, &template.inputs);
+                template.request.reference = binding.project.clone();
                 project_id = builder
                     .prepare(
                         &template,
@@ -188,7 +175,13 @@ pub(super) async fn agents_for_lease(
     let mut generated = Vec::new();
     for name in &names {
         let agent = AgentName::new(name.as_str()).map_err(|e| invalid(e.to_string()))?;
-        if paths.agent_dockerfile(name).exists() {
+        // Anything at the path, a link included, is the checkout's own
+        // recipe: never followed here, and the confined reader refuses a
+        // link when it reads it.
+        if tokio::fs::symlink_metadata(paths.agent_dockerfile(name))
+            .await
+            .is_ok()
+        {
             continue;
         }
         if !crate::engine::agent::first_party::is_first_party(name) {

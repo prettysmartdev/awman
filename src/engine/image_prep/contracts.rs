@@ -896,7 +896,7 @@ async fn missing_image_policy_preserves_installed_disabled_and_unconfigured_beha
 }
 
 fn build_spec(s: &TestSandbox, tag: &str, inputs: &str) -> ImageBuildSpec {
-    crate::engine::agent::image_freshness::StagedBuild::template(
+    crate::engine::agent::image_freshness::StagedBuild::unstaged(
         BuildRequest::runtime(tag, &s.work().join("Dockerfile.dev"), &s.work(), false),
         crate::data::image_inputs::InputsHash::from_label(inputs),
     )

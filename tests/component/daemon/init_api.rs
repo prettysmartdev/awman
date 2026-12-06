@@ -70,6 +70,8 @@ impl Fixture {
             docker.enable_docker_image_store();
             docker.on(&["image", "inspect"]).stdout(&json!([{"Id": format!("sha256:{}", "0".repeat(64)), "RepoTags":[], "Size":100, "Config":{"Labels":{}}}]).to_string()).exit(0);
             docker.on(&["build"]).stdout("contract builder progress\n").exit(0);
+            // A BuildKit-capable CLI: a failed build is the recipe's failure.
+            docker.on(&["buildx", "version"]).exit(0);
             fake = Some(docker.clone());
         })
         .await;

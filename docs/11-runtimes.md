@@ -45,7 +45,7 @@ Named [projects](#projects-and-runtimes) need `docker`, `apple` or `builtin`.
 
 Docker is the default runtime on all platforms.
 
-**Requirements:** Docker daemon running.
+**Requirements:** Docker daemon running, with the Docker Buildx plugin for image builds (awman builds only with BuildKit; Docker Desktop includes it).
 
 **Isolation model:** standard Linux containers. The agent runs in a container with your project mounted read-write. The container shares the host kernel; host escape requires a container escape exploit.
 
@@ -101,6 +101,8 @@ During API session setup, before `chat`, `exec prompt` and squad tasks launch, a
 - A **missing** image behaves as before: a missing agent image is built, and a missing project image tells you to run `awman ready --build` (a project's own setup folder builds its missing project image too).
 - Concurrent awman processes share one rebuild: a second process waits for the first and reuses its image.
 - Each Dockerfile is read once, together with the root `.dockerignore` and the Dockerfile's own `.dockerignore`: awman hashes exactly those bytes and builds a private copy of the Dockerfile with the ignore rules that apply (the Dockerfile's own, else the root's) beside it, so an edit to the Dockerfile or an ignore file made while a build runs never ends up in an image labelled with the earlier hash.
+- awman always builds with BuildKit, which applies those ignore rules. Docker builds run with `DOCKER_BUILDKIT=1` even if your environment sets `DOCKER_BUILDKIT=0`. If your Docker CLI cannot use BuildKit (the Docker Buildx plugin is missing or broken), the build fails with `cannot build with BuildKit`; install Docker Buildx (included in Docker Desktop; the `docker-buildx-plugin` package on Linux). Apple Containers always builds with BuildKit.
+- A repository reached through a symbolic link above it (macOS's `/tmp`, or a workspace folder you linked) is hashed and built from its real location, so the files its Dockerfile copies are part of the hash.
 - Every Dockerfile and `.dockerignore` must be a regular file of at most 1 MiB inside its repository or setup folder. A FIFO, a device, a directory, or a path outside the folder (including a `runtime.dockerfile` outside the repository) is refused with `build recipe … cannot be used`, and its contents are never read. In a repository a symbolic link is followed only when it points to a file inside the repository (for example `.awman/Dockerfile.claude → ../docker/claude.Dockerfile`); a link that leads out of the repository is refused. In a project's own setup folder (and a worker lease's checkout) no symbolic link is followed: a path through one (the file itself or any directory on the way, including a `runtime.dockerfile` such as `link/Dockerfile`) is refused.
 - A downloaded agent Dockerfile larger than 1 MiB is treated as a failed download: awman uses its bundled copy when it has one.
 
@@ -526,7 +528,8 @@ For a newer catalog, use the newer awman. Otherwise quit any awman still using t
 | ``builtin image <image> is not imported; run `awman ready` to import it``, or ``image '<tag>' is not in the builtin image cache (…); run `awman ready` to import it`` | Run `awman ready`. |
 | ``a builtin sandbox for agent '<name>' already exists; stop or remove it (`awman clean`) or choose another name`` | A session with that name is still present; stop it, run `awman clean`, or pick another name. |
 | `the <builder> image builder is unavailable: <detail>` | `runtime.builtin.builder.enabled` selected Docker or Apple Containers for this image's source, but it cannot be used (CLI missing, daemon or service stopped). Start it to prepare updated images. A session can continue with an installed image and a stale-image warning; explicit `ready --build` fails. Disable the builder to launch installed images without source freshness probes. |
-| ``the Docker builder `default` for <endpoint> uses the `<driver>` driver, which does not store images in that Engine …`` | Switch the endpoint's buildx `default` builder to the `docker` driver (`docker buildx use default`), or uninstall buildx to use the legacy builder. |
+| ``the Docker builder `default` for <endpoint> uses the `<driver>` driver, which does not store images in that Engine …`` | Switch the endpoint's buildx `default` builder to the `docker` driver (`docker buildx use default`). |
+| ``Docker … cannot build with BuildKit: `docker buildx` is missing or broken …`` | Install the Docker Buildx plugin (included in Docker Desktop; the `docker-buildx-plugin` package on Linux). awman never uses Docker's classic builder. |
 | ``<tag>: the build succeeded but the import failed; run `awman ready` again to retry the import`` | The image built, but importing it into the builtin runtime failed (see the import row for why). Fix that and run `awman ready`; it imports the build without rebuilding. |
 | `<tag>: <builder> is unreachable; using the installed image (…)` | The source store could not be inspected, so the installed image was kept. Start the builder to check for and build changes. |
 | `image '<ref>' was not found in the Docker Engine at <endpoint>` | Build it first, or fix `reference`. |

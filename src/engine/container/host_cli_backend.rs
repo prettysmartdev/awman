@@ -107,7 +107,7 @@ pub(super) fn cli_build_image(
     on_line: &mut dyn FnMut(&str),
 ) -> Result<(), EngineError> {
     let cli_bin = cli.bin;
-    let mut command = cli.command();
+    let mut command = cli.build_command();
     let argv = BuildArgv {
         labels: &request.labels,
         ..BuildArgv::new(
@@ -145,6 +145,22 @@ pub(super) fn cli_build_image(
         });
     }
     Ok(())
+}
+
+/// Whether `docker buildx` answers: the BuildKit client a Docker CLI needs
+/// to build with `DOCKER_BUILDKIT=1`. `None` when the probe itself could not
+/// run (cancelled, or the CLI is missing).
+pub(super) fn cli_buildx_available(cli: &ContainerCli, cancel: CancelToken) -> Option<bool> {
+    let mut command = cli.command();
+    command.args(["buildx", "version"]);
+    ProcessHostCommandRunner
+        .run(
+            command,
+            &BuildControl::new(cancel, PROBE_TIMEOUT),
+            &mut |_| {},
+        )
+        .ok()
+        .map(|status| status.success())
 }
 
 /// A cancellation token and optional wall-clock bound for host CLI calls.
