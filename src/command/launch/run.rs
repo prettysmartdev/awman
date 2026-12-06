@@ -17,7 +17,7 @@ use super::admit::{Admitted, Transport};
 use super::tail::LaunchTail;
 use super::{SessionLaunch, SessionLaunchFrontend, SessionLaunchOutcome, Started};
 use crate::command::automation::launch::{HeadlessRun, StartRequest};
-use crate::command::commands::agent_setup::stop_failed_message;
+use crate::command::commands::agent_setup::{cancelled_message, stop_failed_message};
 use crate::command::commands::launch_policy::LaunchPolicy;
 use crate::command::dispatch::Engines;
 use crate::command::error::CommandError;
@@ -229,10 +229,7 @@ async fn acp(
             return Err(error.into());
         }
         None => {
-            frontend.write_message(UserMessage {
-                level: MessageLevel::Warning,
-                text: format!("{}: cancelled; stopping the agent", intent.label()),
-            });
+            frontend.write_message(cancelled_message(&intent.label()));
             if let Err(error) =
                 stop_cancelled_agent(engines.runtime.clone(), handle, None, None).await
             {

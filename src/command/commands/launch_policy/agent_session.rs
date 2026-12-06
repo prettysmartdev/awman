@@ -45,11 +45,10 @@ pub fn build_instance(
         credentials,
         policy,
     } = request;
-    // Helper commands launch real executions too: retain the same source
-    // identity guard, session environment and credential delivery as chat,
-    // workflow steps and audits. Preview option bags do not carry that guard.
-    // The build step every launch shares: notices, the read-only report, the
-    // build, then the facts of what was built.
+    // The build step every launch shares (the same source identity guard,
+    // session environment and credential delivery as chat, workflow steps
+    // and audits): notices, the read-only report, the build, then the facts
+    // of what was built.
     crate::command::launch::build_agent(
         engines,
         crate::command::launch::BuildRequest {
@@ -60,12 +59,7 @@ pub fn build_instance(
             credentials,
             policy,
             step: None,
-            facts: crate::data::launch_metadata::LaunchFacts::agent(
-                (*agent).clone(),
-                run_opts.model.clone(),
-            )
-            .on_runtime(engines.runtime.runtime_kind())
-            .via(run_opts.launch_mode),
+            facts: crate::command::launch::launch_facts(engines, agent, run_opts),
             squad: None,
         },
         frontend,

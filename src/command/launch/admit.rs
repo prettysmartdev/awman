@@ -142,11 +142,8 @@ pub(crate) fn admit(
         intent.non_interactive,
     )?;
 
-    // Agent, then its trust review before anything resolves its definition.
-    let policy_for = LaunchPolicy::for_session(invoker);
-    let agent = policy_for.resolve_agent(&intent.agent)?;
-    ensure_agent_trusted(invoker, &agent, frontend)?;
-
+    // Refusals that do not depend on the agent come before its trust review,
+    // so nobody is asked to trust an agent for a launch that cannot run.
     if invoker.project_membership().is_some() && !caps.project_workspace() {
         return Err(CommandError::ProjectRuntimeUnsupported {
             runtime: runtime.display_name().into(),
@@ -168,6 +165,11 @@ pub(crate) fn admit(
             runtime.display_name()
         )));
     }
+
+    // Agent, then its trust review before anything resolves its definition.
+    let policy_for = LaunchPolicy::for_session(invoker);
+    let agent = policy_for.resolve_agent(&intent.agent)?;
+    ensure_agent_trusted(invoker, &agent, frontend)?;
 
     // Transport, then the native start mode and mount access.
     let launch = policy_for.single_agent_launch_mode(

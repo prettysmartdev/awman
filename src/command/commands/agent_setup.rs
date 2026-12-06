@@ -182,6 +182,14 @@ pub trait AgentLaunchFrontend:
     }
 }
 
+/// The one warning every cancellation path shows as it stops the agent.
+pub(crate) fn cancelled_message(label: &str) -> UserMessage {
+    UserMessage {
+        level: crate::data::message::MessageLevel::Warning,
+        text: format!("{label}: cancelled; stopping the agent"),
+    }
+}
+
 /// The one warning every cancellation path shows when stopping failed.
 pub(crate) fn stop_failed_message(
     label: &str,
@@ -213,10 +221,7 @@ where
     }
 
     fn cancelled(&mut self) {
-        self.frontend.write_message(UserMessage {
-            level: crate::data::message::MessageLevel::Warning,
-            text: format!("{}: cancelled; stopping the agent", self.label),
-        });
+        self.frontend.write_message(cancelled_message(self.label));
     }
 
     fn stop_failed(&mut self, error: &crate::engine::error::EngineError) {

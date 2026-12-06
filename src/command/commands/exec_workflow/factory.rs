@@ -817,7 +817,7 @@ impl AgentExecutionFactory for CommandLayerFactory {
     }
 
     fn stop_agent(&self, handle: &crate::data::session::AgentHandle) -> Result<(), EngineError> {
-        crate::command::commands::agents::kill::stop_and_remove_agent(
+        crate::engine::agent_runtime::session::stop_and_remove_agent(
             self.engines.runtime.as_ref(),
             handle,
         )

@@ -117,9 +117,14 @@ pub(super) fn require_task(
     {
         return Ok(());
     }
-    Err(CommandError::InvalidArgumentValue {
+    Err(missing_task(path))
+}
+
+/// The refusal of an `exec prompt` with no nonblank task.
+pub(super) fn missing_task(path: &[&str]) -> CommandError {
+    CommandError::InvalidArgumentValue {
         command: path.iter().map(|s| (*s).to_string()).collect(),
         argument: "prompt".into(),
         reason: "exec prompt requires a nonblank task or --work-item; use chat --automation for an idle terminal where available.".into(),
-    })
+    }
 }

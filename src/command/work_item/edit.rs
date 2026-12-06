@@ -141,8 +141,8 @@ pub struct DraftRunOutcome {
 
 /// Wait once, forward sync events, then settle sync on every execution outcome.
 /// Cancellation stops and removes the runtime resource, as the shared session
-/// runner does. The caller releases PTY state and replays queued messages
-/// after this returns.
+/// runner does. The caller drains the output and releases the agent session
+/// (`finish_agent_session`) after this returns.
 pub async fn wait_with_draft_sync(
     label: &str,
     execution: &mut AgentExecution,

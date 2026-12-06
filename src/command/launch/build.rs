@@ -70,6 +70,18 @@ pub(crate) struct BuildRequest<'a> {
     pub squad: Option<&'a crate::engine::squad::launcher::SquadContainerIdentity>,
 }
 
+/// The facts of an ordinary (non-step) launch of `agent` with `run_opts` on
+/// the active runtime.
+pub(crate) fn launch_facts(
+    engines: &Engines,
+    agent: &AgentName,
+    run_opts: &AgentRunOptions,
+) -> LaunchFacts {
+    LaunchFacts::agent(agent.clone(), run_opts.model.clone())
+        .on_runtime(engines.runtime.runtime_kind())
+        .via(run_opts.launch_mode)
+}
+
 /// Resolve, report, build, then report what was built.
 pub(crate) fn build_agent(
     engines: &Engines,

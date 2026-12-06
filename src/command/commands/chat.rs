@@ -51,10 +51,6 @@ impl ChatCommand {
         self
     }
 
-    pub fn workspace_access(&self) -> crate::data::workspace::WorkspaceAccess {
-        self.workspace_access
-    }
-
     pub fn with_profile(
         mut self,
         request: super::launch_policy::settings_profile::ProfileRequest,
@@ -76,10 +72,6 @@ impl ChatCommand {
         self.session = admitted.session.clone();
         self.admitted_project = Some(Box::new(admitted));
         self
-    }
-
-    pub fn flags(&self) -> &ChatCommandFlags {
-        &self.flags
     }
 }
 

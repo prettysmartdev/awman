@@ -92,10 +92,6 @@ impl ExecPromptCommand {
         self
     }
 
-    pub fn workspace_access(&self) -> crate::data::workspace::WorkspaceAccess {
-        self.workspace_access
-    }
-
     /// Observe `token`: once it fires the agent container is stopped and the
     /// command ends with exit code 130.
     pub fn with_cancellation(mut self, token: tokio_util::sync::CancellationToken) -> Self {
@@ -125,10 +121,6 @@ impl ExecPromptCommand {
         self.session = admitted.session.clone();
         self.admitted_project = Some(Box::new(admitted));
         self
-    }
-
-    pub fn flags(&self) -> &ExecPromptCommandFlags {
-        &self.flags
     }
 }
 
@@ -171,7 +163,7 @@ impl Command for ExecPromptCommand {
             self.flags.prompt.as_deref(),
             work_item.as_ref().map(|item| item.content.as_str()),
         )
-        .ok_or_else(|| flags::require_task(None, None, command).unwrap_err())?;
+        .ok_or_else(|| flags::missing_task(command))?;
 
         let flags = self.flags;
         let intent = SessionLaunch {

@@ -39,11 +39,12 @@ pub(crate) fn launch_credentials(
         launch_engine.resolve_launch_credentials(&engines.auth_engine, session, agent)?;
     let file_delivered = !engines.runtime.capabilities().kit_declarative
         && matches!(credentials.delivery, CredentialDelivery::File(_));
-    let monitor = engines.credential_monitor.clone();
-    let (true, Some(monitor)) = (
-        file_delivered && near_expiry(engines, session, agent),
-        monitor,
-    ) else {
+    // Only a launch that can refresh reads the host credential's expiry.
+    let Some(monitor) = engines
+        .credential_monitor
+        .clone()
+        .filter(|_| file_delivered && near_expiry(engines, session, agent))
+    else {
         return Ok(LaunchCredentials {
             credentials,
             warning: None,
@@ -139,15 +140,12 @@ pub(crate) fn refresh_blocking(
                 let runtime = tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()
-                    .map_err(|_| ())?;
-                Ok::<_, ()>(runtime.block_on(monitor.refresh_now(&agent, CREDENTIAL_REFRESH_WAIT)))
+                    .map_err(|e| format!("credential refresh worker could not start: {e}"))?;
+                Ok(runtime.block_on(monitor.refresh_now(&agent, CREDENTIAL_REFRESH_WAIT)))
             })
             .join()
-            .ok()
-            .and_then(Result::ok)
-            .unwrap_or_else(|| RefreshOutcome::Stale {
-                remediation: "credential refresh worker stopped unexpectedly".to_string(),
-            })
+            .unwrap_or_else(|_| Err("credential refresh worker stopped unexpectedly".to_string()))
+            .unwrap_or_else(|remediation| RefreshOutcome::Stale { remediation })
     })
 }
 

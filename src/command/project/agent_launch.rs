@@ -99,7 +99,7 @@ pub(crate) fn acp_paths(
                 plan.primary_cwd(),
                 plan.access(),
             )
-            .map_err(|e| CommandError::Other(e.to_string()))?;
+            .map_err(crate::engine::error::EngineError::from)?;
             Ok(AcpPaths {
                 cwd: view.cwd().into(),
                 dirs: view

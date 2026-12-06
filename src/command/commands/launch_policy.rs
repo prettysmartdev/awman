@@ -902,7 +902,7 @@ pub(crate) fn resolve_agent_policy_pure(
     // judged once yolo is settled.
     let undeliverable = |name: &'static str,
                          mode: ModeRequest,
-                         gap: &Option<String>,
+                         gap: Option<&str>,
                          notices: &mut Vec<UserMessage>|
      -> Result<bool, CommandError> {
         let Some(reason) = gap else { return Ok(true) };
@@ -910,7 +910,7 @@ pub(crate) fn resolve_agent_policy_pure(
             return Err(CommandError::from(EngineError::AgentModeUnsupported {
                 agent: req.agent.to_string(),
                 mode: name,
-                reason: reason.clone(),
+                reason: reason.to_string(),
             }));
         }
         notices.push(UserMessage {
@@ -919,8 +919,9 @@ pub(crate) fn resolve_agent_policy_pure(
         });
         Ok(false)
     };
-    let yolo = yolo && undeliverable("yolo", req.yolo, &req.yolo_gap, &mut notices)?;
-    let auto = auto && (yolo || undeliverable("auto", req.auto, &req.auto_gap, &mut notices)?);
+    let yolo = yolo && undeliverable("yolo", req.yolo, req.yolo_gap.as_deref(), &mut notices)?;
+    let auto =
+        auto && (yolo || undeliverable("auto", req.auto, req.auto_gap.as_deref(), &mut notices)?);
     if yolo && req.strict && !req.yolo.explicit {
         return Err(CommandError::from(EngineError::AgentModeUnsupported {
             agent: req.agent.to_string(),
@@ -1017,7 +1018,7 @@ impl LaunchPolicy<'_> {
             auto_gap: resolved.mode_gap(crate::engine::agent::PermissionMode::Auto),
             strict: resolved.strict_modes,
         })?;
-        if let Some(def) = &def {
+        if let Some(def) = def {
             let probe = crate::engine::agent::AgentRunOptions {
                 plan: Some(PlanMode::Enabled),
                 non_interactive: req.non_interactive,

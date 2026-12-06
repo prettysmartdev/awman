@@ -27,7 +27,7 @@ pub(crate) struct LaunchTail {
     profile: Option<ProfileSession>,
     pub native_stream: NativeStream,
     /// A headless profile run observes the agent's native session output.
-    pub observe_native: bool,
+    observe_native: bool,
     pub automation_finished: Option<FinishedExecution>,
 }
 

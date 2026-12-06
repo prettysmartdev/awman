@@ -374,7 +374,9 @@ pipeline as one module. A caller describes *what* it wants as a
 `SessionLaunch`; the pipeline owns *how*:
 
 1. **Admit** (`SessionLaunch -> Admitted`). No side effects; the only
-   exceptions are the trust and mount-scope questions it may ask. It resolves
+   exceptions are the trust and mount-scope questions it may ask. Refusals
+   that do not depend on the agent (workspace access, project runtime
+   capability, worktree mounts) come before the trust question. It resolves
    the agent and its definition after trust review, the transport and the
    policy, workspace access and the mount scope, overlays and context scopes,
    a named project's launch plan (and a queued job's admitted image), the

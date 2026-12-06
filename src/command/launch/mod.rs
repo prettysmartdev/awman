@@ -24,7 +24,7 @@ mod prepare;
 mod run;
 mod tail;
 
-pub(crate) use build::{build_agent, build_agent_checked, BuildRequest};
+pub(crate) use build::{build_agent, build_agent_checked, launch_facts, BuildRequest};
 pub use build::{LaunchReportFrontend, LaunchReports};
 pub(crate) use prepare::ensure_image;
 pub(crate) use tail::turn_state;
@@ -192,12 +192,7 @@ fn start(
             credentials: &credentials,
             policy: &admitted.policy.policy,
             step: None,
-            facts: crate::data::launch_metadata::LaunchFacts::agent(
-                admitted.agent.clone(),
-                run_opts.model.clone(),
-            )
-            .on_runtime(engines.runtime.runtime_kind())
-            .via(run_opts.launch_mode),
+            facts: build::launch_facts(engines, &admitted.agent, &run_opts),
             squad: None,
         },
         // A queued project job re-verifies its admission against exactly

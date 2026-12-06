@@ -7,8 +7,8 @@ use crate::data::message::UserMessageSink;
 use crate::engine::acp::{AcpFrontend, PermissionDecision, PermissionRequest, SessionUpdate};
 
 // The command frontend is the portable ACP boundary for single-command
-// launches. It renders updates as plain summary lines (never raw JSON) and — crucially — FAILS CLOSED on
-// permission requests. `AcpSession` only calls `request_permission` when
+// launches. It renders updates as plain summary lines (never raw JSON) and
+// — crucially — FAILS CLOSED on permission requests. `AcpSession` only calls `request_permission` when
 // neither `--yolo` nor `--auto` is active, so a request reaching this stub is
 // by definition a run the user did NOT ask to auto-approve; approving it here
 // would silently grant a tool call with no prompt. Deny instead.

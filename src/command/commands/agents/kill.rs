@@ -18,7 +18,6 @@ use crate::command::dispatch::BuildContext;
 use crate::command::error::CommandError;
 use crate::data::message::{MessageLevel, UserMessage};
 use crate::engine::agent_runtime::session::remove_stopped_agent;
-pub use crate::engine::agent_runtime::session::stop_and_remove_agent;
 use crate::engine::agent_runtime::AgentRuntimeEngine;
 use crate::engine::error::EngineError;
 
