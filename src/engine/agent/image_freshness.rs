@@ -801,7 +801,10 @@ impl RecipeReader {
     /// A repository root that does not exist is returned as given, and
     /// nothing is found under it. File I/O: call it on the blocking pool.
     pub(crate) fn context_root(&self) -> Result<PathBuf, EngineError> {
-        if self.confined {
+        // Windows keeps the root as given: canonicalizing there yields a
+        // verbatim `\\?\` path, which is then the build context the runtime
+        // CLI receives.
+        if self.confined || cfg!(not(unix)) {
             return Ok(self.root.clone());
         }
         match std::fs::canonicalize(&self.root) {

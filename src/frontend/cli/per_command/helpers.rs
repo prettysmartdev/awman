@@ -176,6 +176,12 @@ fn next_key(
         token.cancel();
         return Ok(Next::Interrupted);
     }
+    // In raw mode Enter arrives as CR, but a line feed (a typed Ctrl-J, or a
+    // script writing `answer\n` to a pseudo-terminal) arrives as Ctrl-J.
+    // Both end the line, as in readline.
+    if key.code == KeyCode::Char('j') && key.modifiers.contains(KeyModifiers::CONTROL) {
+        return Ok(Next::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)));
+    }
     Ok(Next::Key(key))
 }
 
@@ -649,6 +655,14 @@ mod tests {
         assert_eq!(next_line(), Input::Dismissed);
         assert_eq!(next_line(), Input::Eof);
         assert!(!keys.token().is_cancelled());
+    }
+
+    #[test]
+    fn a_line_feed_ends_the_line_like_enter() {
+        // `answer\n` written to a pseudo-terminal in raw mode arrives as
+        // Ctrl-J, not Enter.
+        let _keys = ScriptedKeys::install([key(KeyCode::Char('y')), ctrl('j')]);
+        assert_eq!(next_line(), Input::Line("y".into()));
     }
 
     #[test]

@@ -805,14 +805,29 @@ fn make_sock_dir(root: &Path) -> (PathBuf, Option<tempfile::TempDir>) {
     (short.path().to_path_buf(), Some(short))
 }
 
+/// The directory owned roots are created in. On Unix it is canonical, as
+/// production resolves every trusted base (macOS `/var` is `/private/var`);
+/// tests of aliases construct those aliases explicitly instead of inheriting
+/// one from the runner. Windows keeps the path as given: canonicalizing there
+/// yields a verbatim `\\?\` path, which child tools such as Git for Windows
+/// cannot read their configuration through.
+pub fn owned_root(parent: &Path) -> PathBuf {
+    #[cfg(unix)]
+    {
+        std::fs::canonicalize(parent).unwrap_or_else(|e| {
+            panic!("BLOCKED[tempdir]: cannot resolve {}: {e}", parent.display())
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        parent.to_path_buf()
+    }
+}
+
 /// Create an owned temporary directory with owner-only permissions at creation
 /// time, independent of the caller's umask. Used for sandbox and short VM roots.
 pub fn private_tempdir(prefix: &str, parent: &Path) -> tempfile::TempDir {
-    // Owned roots are canonical, as production resolves every trusted base
-    // (macOS `/var` is `/private/var`). Tests of aliases construct those
-    // aliases explicitly instead of inheriting one from the runner.
-    let parent = std::fs::canonicalize(parent)
-        .unwrap_or_else(|e| panic!("BLOCKED[tempdir]: cannot resolve {}: {e}", parent.display()));
+    let parent = owned_root(parent);
     let mut builder = tempfile::Builder::new();
     builder.prefix(prefix).rand_bytes(8);
     #[cfg(unix)]
@@ -1007,8 +1022,8 @@ mod tests {
             .tmproot
             .clone()
             .unwrap_or_else(|| crate::runtime_env::get().system_temp.clone());
-        // Owned roots are canonical (`private_tempdir`); compare canonically.
-        let configured = std::fs::canonicalize(&configured).unwrap();
+        // Owned roots are created under `owned_root`; compare the same way.
+        let configured = owned_root(&configured);
         assert!(
             sock.starts_with(configured),
             "socket fallback must honor the configured private temp root"
