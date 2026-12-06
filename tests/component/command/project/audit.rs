@@ -31,6 +31,7 @@ fn flags(audit: Option<bool>) -> ProjectSetupFlags {
     }
 }
 
+#[cfg(unix)] // secure session config copying (host settings) is Unix-only
 #[tokio::test(flavor = "multi_thread")]
 async fn codex_project_audit_reaches_runtime_without_host_thread_history() {
     let w = World::new(

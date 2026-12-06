@@ -949,7 +949,9 @@ attributed to the leader.
 
 A Default worktree run mounts the repository's common Git directory into
 every step (restricted by the step's access) and read-only into the dynamic
-leader.
+leader. It is mounted at its host-absolute path, so only a Unix host does
+this: a Windows host's path has no spelling in a Linux guest, and its agents
+run without it.
 
 Agent settings, credentials and skills are mounted under the image's
 effective `HOME`, decided from the image alone, never guessed from a

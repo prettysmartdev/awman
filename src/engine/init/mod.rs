@@ -188,9 +188,18 @@ impl AuditScope {
         let relative = dockerfile.strip_prefix(setup_root).map_err(|_| {
             EngineError::Config("the audit Dockerfile must be inside the mounted setup root".into())
         })?;
-        let guest = std::path::Path::new(crate::data::workspace::WORKSPACE_GUEST_PATH);
-        let prompt =
-            crate::data::templates::audit_prompts::dockerfile_audit_prompt(&guest.join(relative))?;
+        // A guest path: joined with `/` whatever the host's separator.
+        let mut guest = crate::data::workspace::WORKSPACE_GUEST_PATH.to_string();
+        for part in relative.components() {
+            let std::path::Component::Normal(part) = part else {
+                return Err(EngineError::Config(
+                    "the audit Dockerfile must be inside the mounted setup root".into(),
+                ));
+            };
+            guest.push('/');
+            guest.push_str(&part.to_string_lossy());
+        }
+        let prompt = crate::data::templates::audit_prompts::dockerfile_audit_prompt(&guest)?;
         Ok((prompt, None))
     }
 }

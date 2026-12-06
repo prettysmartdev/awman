@@ -216,6 +216,7 @@ fn claude_trust_and_prompt_carriers_use_the_actual_plan_without_changing_host_se
     }
 }
 
+#[cfg(unix)] // secure session config copying (host settings) is Unix-only
 #[test]
 fn native_trust_covers_every_repository_and_config_supports_atomic_replacement() {
     use awman::engine::container::options::{OverlayPermission, YoloMode};

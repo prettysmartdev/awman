@@ -711,7 +711,7 @@ impl ExecWorkflowCommand {
                 launched: launched.clone(),
                 worktree_git_mount: worktree_git_mount
                     .as_ref()
-                    .map(crate::command::commands::worktree_overlay::agent_git_mount),
+                    .and_then(crate::command::commands::worktree_overlay::agent_git_mount),
                 ping_excluded_roots: {
                     let mut roots = crate::command::launch::credentials::ping_excluded_roots(
                         &session,

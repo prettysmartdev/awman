@@ -1,10 +1,12 @@
 //! Discovery and production launch delivery must select the same setup.
+#[cfg(unix)]
+use awman::engine::container::options::OverlayPermission;
 use awman::{
     command::project::skills::discover,
     data::{config::LaunchMode, fs::SkillDirs, session::AgentName, workspace::WorkspaceAccess},
     engine::{
         agent::{AgentEngine, AgentRunOptions},
-        container::options::{OverlayPermission, ResolvedContainerOptions},
+        container::options::ResolvedContainerOptions,
     },
 };
 use std::{path::Path, sync::Arc};
@@ -21,6 +23,7 @@ fn put(root: &Path, name: &str, body: &str) {
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("SKILL.md"), body).unwrap();
 }
+#[cfg(unix)] // secure session config copying (host settings) is Unix-only
 #[test]
 fn project_discovery_and_native_delivery_agree_despite_competing_repositories() {
     let s = crate::support::sandbox("command::project::skills::project_discovery_and_native_delivery_agree_despite_competing_repositories");
@@ -143,6 +146,7 @@ fn project_discovery_and_native_delivery_agree_despite_competing_repositories() 
     }
 }
 
+#[cfg(unix)] // secure session config copying (host settings) is Unix-only
 #[test]
 fn claude_settings_remain_writable_beneath_selected_read_only_skills() {
     let s = crate::support::sandbox(

@@ -1363,8 +1363,9 @@ impl ExecWorkflowCommand {
         // A Default run's linked worktree needs its repository's Git
         // directory, as every step gets. The leader only designs the
         // workflow, so it may read history but never commit.
-        if let Some(mount) = worktree_git_mount {
-            let mut mount = crate::command::commands::worktree_overlay::agent_git_mount(mount);
+        if let Some(mut mount) =
+            worktree_git_mount.and_then(crate::command::commands::worktree_overlay::agent_git_mount)
+        {
             crate::command::commands::workspace_access::restrict_to_access(
                 &mut mount,
                 crate::data::workspace::WorkspaceAccess::ReadOnly,

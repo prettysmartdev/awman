@@ -968,13 +968,21 @@ async fn choosing_an_existing_recipe_updates_the_plan_before_leasing_and_buildin
     }));
 }
 
+/// A Default tab, then a named project's primary tab where projects run:
+/// named projects are Unix-only (`ready` refuses them on Windows).
+fn default_then_named_tabs() -> impl Iterator<Item = bool> {
+    [false, true]
+        .into_iter()
+        .filter(|named| cfg!(unix) || !named)
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn init_refresh_honors_inherited_recipe_for_default_and_primary_project_tabs() {
     use crate::command::commands::{
         init::{InitCommand, InitCommandFlags},
         Command,
     };
-    for named in [false, true] {
+    for named in default_then_named_tabs() {
         let mut w = world_for_setup("command::project::setup::orchestration_tests::init_refresh_honors_inherited_recipe_for_default_and_primary_project_tabs", 0, usize::MAX, None, SetupSource::PrimaryRepo);
         ConfigTree::new().global(serde_json::json!({"runtime":{"dockerfile":"inherited.dev"},"agents":{"auth":{"refresh":{"enabled":false}}}})).write(&w._s, None);
         if named {
@@ -1038,7 +1046,7 @@ async fn ready_refresh_runs_and_reports_failures_in_default_and_primary_project_
         Command,
     };
     use crate::command::dispatch::CommandOutcome;
-    for named in [false, true] {
+    for named in default_then_named_tabs() {
         for (exit, succeed_builds) in [(0, usize::MAX), (7, usize::MAX), (0, 0), (0, 1)] {
             let mut w = world_for_setup("command::project::setup::orchestration_tests::ready_refresh_runs_and_reports_failures_in_default_and_primary_project_tabs", exit, succeed_builds, None, SetupSource::PrimaryRepo);
             if !named {
