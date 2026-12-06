@@ -434,7 +434,12 @@ mount genuinely differs:
   fallback agent, `Workflow::remediation_agent`). A dynamic run admits its
   leader and every agent offered to it before the leader runs, then admits
   the generated workflow inside the leader's repair loop, so the leader gets every refusal back to correct; a
-  resumed workflow is admitted the same way. The step factory resolves the
+  resumed workflow is admitted the same way. Because the resume answer decides
+  what is admitted, a dynamic run plans its worktrees without side effects
+  (`ProjectWorktreePlan`, `WorktreeLifecycle::open` only compute paths and
+  names), asks its existing-worktree and resume questions from the saved state
+  at that path, admits, and only then takes the run lease, discards a saved run
+  the user chose not to resume, and prepares worktrees. The step factory resolves the
   same policy again for its run options (where it can no longer refuse),
   then uses the shared credentials and build steps.
 - **Authoring helpers** (`new`, `edit`, spec drafts) run the policy step in
@@ -922,6 +927,9 @@ identity do not depend on the workflow's steps.
   [Repository checkout naming](#repository-checkout-naming), prefixed with the project's directory
   name, under that binding's own repository key. A numbered local item from a non-effective source
   uses its stable key in the name instead of the bare number.
+- **Run lease.** Planning (`ProjectWorktreePlan`) has no side effects; the run lease, which
+  refuses a second invocation of the same run (`workflow_run_in_progress`), is taken after
+  admission and before anything is created, resumed, adopted or discarded.
 - **Order and base.** The plan is made for all bindings before any is created. The primary is
   prepared first (with its existing questions), then the secondaries in binding order, each from
   its own repository's `HEAD`. The base commit of every checkout is recorded.

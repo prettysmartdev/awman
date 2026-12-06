@@ -303,22 +303,6 @@ pub(crate) struct CommandLayerFactory {
     pub(crate) ping_excluded_roots: Vec<PathBuf>,
 }
 
-/// The plan and working directory one workflow agent launches with, mounting
-/// every bound repository. Equivalent to [`step_project_view`] without `repos`.
-pub fn step_project_launch(
-    plan: Option<&Arc<crate::data::project::ResolvedProjectWorkspace>>,
-    repo: Option<&str>,
-    access: crate::data::workspace::WorkspaceAccess,
-) -> Result<
-    (
-        Option<Arc<crate::data::project::ResolvedProjectWorkspace>>,
-        Option<PathBuf>,
-    ),
-    EngineError,
-> {
-    step_project_view(plan, repo, None, access)
-}
-
 /// The one per-entry selection: the plan and working directory a workflow
 /// agent launches with.
 ///
@@ -623,7 +607,7 @@ impl CommandLayerFactory {
                     &def,
                     self.engines.runtime.clone(),
                 )
-                .map_err(|e| EngineError::Other(e.to_string()))?,
+                .map_err(crate::command::commands::workflow_admission::engine_refusal)?,
                 self.engines.runtime.clone(),
             );
         run_opts.profile_state = profile.get().map(|p| p.run_state());
@@ -683,10 +667,10 @@ impl CommandLayerFactory {
             redaction.absorb(&proxy.output_redaction());
             profile
                 .bind_redaction(redaction)
-                .map_err(|e| EngineError::Other(e.to_string()))?;
+                .map_err(crate::command::commands::workflow_admission::engine_refusal)?;
             profile
                 .bind_resource(&instance.handle_preview().name)
-                .map_err(|e| EngineError::Other(e.to_string()))?;
+                .map_err(crate::command::commands::workflow_admission::engine_refusal)?;
         }
         let execution = instance.run_with_frontend(Box::new(proxy))?;
         self.launched.mark();

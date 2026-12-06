@@ -85,8 +85,7 @@ fn reject_shared_repo_context(
     {
         return Ok(());
     }
-    let resolver = crate::data::fs::context_dirs::ContextDirResolver::from_env(session.env())
-        .map_err(|e| CommandError::Other(e.to_string()))?;
+    let resolver = crate::data::fs::context_dirs::ContextDirResolver::from_env(session.env())?;
     let git = crate::engine::git::GitEngine::with_env(session.env().clone());
     let store = |b: &crate::data::project::PinnedBinding| {
         let remote = git.remote_effective_url(&b.host_root, "origin");

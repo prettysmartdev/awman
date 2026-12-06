@@ -1345,13 +1345,26 @@ pub struct ProjectWorktreeSet {
     _lease: Option<ProjectRunLease>,
 }
 
-impl ProjectWorktreeSet {
-    /// Decide the worktree for every binding before anything is created.
+/// A named project run's worktrees, decided but not yet owned: what
+/// [`ProjectWorktreeSet::plan`] decides before it takes the run lease.
+///
+/// Planning has no side effects, so a caller that must ask questions or admit
+/// agents first (a dynamic run decides whether it resumes before admission)
+/// plans, reads the primary lifecycle, and takes the lease with
+/// [`Self::lease`] only once the run is admitted.
+pub struct ProjectWorktreePlan {
+    git: Arc<GitEngine>,
+    run_id: uuid::Uuid,
+    entries: Vec<ProjectWorktreeEntry>,
+}
+
+impl ProjectWorktreePlan {
+    /// Decide the worktree for every binding. Nothing is created or locked.
     ///
     /// A read-only run mounts the direct checkouts (no entries). A writable
     /// run refuses any plain-directory binding (`project_worktree_plain_directory`)
     /// because it cannot be isolated.
-    pub fn plan(
+    pub fn new(
         git: Arc<GitEngine>,
         pin: &crate::data::project::ProjectPin,
         run_id: uuid::Uuid,
@@ -1391,21 +1404,56 @@ impl ProjectWorktreeSet {
         if let Some(primary) = entries.iter_mut().find(|e| e.is_primary) {
             primary.lifecycle.project_recreation = recreation;
         }
-        // Own the run before anything is created, resumed or adopted.
-        let lease = match entries.iter().find(|e| e.is_primary) {
-            Some(primary) => Some(ProjectRunLease::acquire(
-                &git,
-                primary.lifecycle.worktree_path(),
-            )?),
-            None => None,
-        };
         Ok(Self {
             git,
             run_id,
             entries,
+        })
+    }
+
+    /// The primary binding's lifecycle; `None` for a read-only run.
+    pub fn primary_lifecycle(&self) -> Option<WorktreeLifecycle> {
+        primary_lifecycle(&self.entries)
+    }
+
+    /// Own the run before anything is created, resumed or adopted. A second
+    /// invocation of the same run is refused here.
+    pub fn lease(self) -> Result<ProjectWorktreeSet, CommandError> {
+        let lease = match self.entries.iter().find(|e| e.is_primary) {
+            Some(primary) => Some(ProjectRunLease::acquire(
+                &self.git,
+                primary.lifecycle.worktree_path(),
+            )?),
+            None => None,
+        };
+        Ok(ProjectWorktreeSet {
+            git: self.git,
+            run_id: self.run_id,
+            entries: self.entries,
             checkouts: Vec::new(),
             _lease: lease,
         })
+    }
+}
+
+fn primary_lifecycle(entries: &[ProjectWorktreeEntry]) -> Option<WorktreeLifecycle> {
+    entries
+        .iter()
+        .find(|e| e.is_primary)
+        .map(|e| e.lifecycle.clone())
+}
+
+impl ProjectWorktreeSet {
+    /// Decide the worktree for every binding before anything is created
+    /// ([`ProjectWorktreePlan::new`]), then take the run lease.
+    pub fn plan(
+        git: Arc<GitEngine>,
+        pin: &crate::data::project::ProjectPin,
+        run_id: uuid::Uuid,
+        name: &WorktreeName,
+        access: crate::data::workspace::WorkspaceAccess,
+    ) -> Result<Self, CommandError> {
+        ProjectWorktreePlan::new(git, pin, run_id, name, access)?.lease()
     }
 
     pub fn run_id(&self) -> uuid::Uuid {
@@ -1420,10 +1468,7 @@ impl ProjectWorktreeSet {
     /// The primary binding's lifecycle, for the existing prompting prepare
     /// and finalize paths. `None` for a read-only run.
     pub fn primary_lifecycle(&self) -> Option<WorktreeLifecycle> {
-        self.entries
-            .iter()
-            .find(|e| e.is_primary)
-            .map(|e| e.lifecycle.clone())
+        primary_lifecycle(&self.entries)
     }
 
     /// Every checkout prepared so far, in project binding order.

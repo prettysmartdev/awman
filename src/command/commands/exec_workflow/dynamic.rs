@@ -146,10 +146,46 @@ pub(crate) enum DynamicResumeOutcome {
     /// Resume the previous run from the chosen step; no leader runs.
     /// Boxed because the plan is far larger than the other two variants.
     Resume(Box<DynamicResumePlan>),
-    /// Design a new workflow with a fresh leader pass.
-    Fresh,
+    /// Design a new workflow with a fresh leader pass. `abandoned` is a
+    /// previous run the user chose not to resume; the caller discards it once
+    /// the run is admitted and owns its checkout.
+    Fresh {
+        abandoned: Option<AbandonedDynamicRun>,
+    },
     /// The user cancelled the command; nothing was created or deleted.
     Cancelled,
+}
+
+impl DynamicResumeOutcome {
+    fn fresh() -> Self {
+        Self::Fresh { abandoned: None }
+    }
+}
+
+/// A saved dynamic run the user answered "start fresh" for. Discarding it is a
+/// side effect, so it waits until the fresh run is admitted.
+pub(crate) struct AbandonedDynamicRun {
+    state_root: PathBuf,
+    key: String,
+    workflow_name: String,
+    workflow_path: PathBuf,
+}
+
+impl AbandonedDynamicRun {
+    /// Clear both halves so neither this run's state check nor the next
+    /// invocation trips over the abandoned run. A state file that cannot be
+    /// deleted is a warning, not a failure.
+    pub(crate) fn discard(self, frontend: &mut dyn ExecWorkflowCommandFrontend) {
+        let store =
+            crate::data::workflow_state_store::WorkflowStateStore::at_git_root(self.state_root);
+        if let Err(e) = store.delete_for_key(Some(&self.key), &self.workflow_name) {
+            frontend.write_message(UserMessage {
+                level: MessageLevel::Warning,
+                text: format!("exec workflow: failed to delete stale workflow state: {e}"),
+            });
+        }
+        let _ = std::fs::remove_file(&self.workflow_path);
+    }
 }
 
 /// A resume the user confirmed: which saved workflow to run, and from where.
@@ -251,6 +287,7 @@ pub(crate) fn clear_dynamic_resume_artifacts(
 
 /// Outcome of driving a single leader/repair agent attempt through the stuck →
 /// yolo countdown → auto-advance pipeline.
+#[derive(Debug, PartialEq)]
 pub(crate) enum LeaderDriveOutcome {
     /// awman stopped the leader (a countdown, the control board, or its
     /// startup grace); proceed to validation.
@@ -478,12 +515,15 @@ impl ExecWorkflowCommand {
             });
         }
         let plan_access = project_plan_access(access, effective_flags.plan);
-        let mut project_worktrees = if named_project && !self.flags.prerequisites.check_only {
+        // Decided, not owned: planning names every checkout (and refuses a
+        // writable plain-directory binding) without side effects. The run
+        // lease is taken only after admission, below.
+        let project_worktree_plan = if named_project && !self.flags.prerequisites.check_only {
             let pin = base_session
                 .project()
                 .ok_or(CommandError::ProjectPlanMissing)?;
             Some(
-                crate::command::commands::worktree_lifecycle::ProjectWorktreeSet::plan(
+                crate::command::commands::worktree_lifecycle::ProjectWorktreePlan::new(
                     Arc::clone(&self.engines.git_engine),
                     pin,
                     uuid::Uuid::new_v4(),
@@ -504,8 +544,8 @@ impl ExecWorkflowCommand {
                     .into(),
             });
             None
-        } else if let Some(set) = &project_worktrees {
-            set.primary_lifecycle()
+        } else if let Some(plan) = &project_worktree_plan {
+            plan.primary_lifecycle()
         } else {
             let git_root = base_session.git_root().to_path_buf();
             Some(WorktreeLifecycle::open(
@@ -516,6 +556,11 @@ impl ExecWorkflowCommand {
         };
 
         // ── Resumable previous run? (WI-0115 §2) ────────────────────────────
+        //
+        // Decided from the saved state before admission, because a resume
+        // admits the saved workflow and a fresh run its leader. Nothing is
+        // created, locked or deleted here: an abandoned run is discarded only
+        // once the run is admitted and owns its checkout.
         //
         // A dynamic run stashes its generated workflow.toml beside the engine's
         // state file inside its own worktree or remote clone. Both survive a
@@ -530,14 +575,14 @@ impl ExecWorkflowCommand {
             })?,
             None => !self.flags.prerequisites.check_only,
         };
-        let resume_plan = if !offer_resume {
-            None
+        let (resume_plan, abandoned) = if !offer_resume {
+            (None, None)
         } else {
             match frontend.with(|frontend| {
                 self.offer_dynamic_resume(resume_root, &work_item_context, frontend)
             })? {
-                DynamicResumeOutcome::Resume(plan) => Some(plan),
-                DynamicResumeOutcome::Fresh => None,
+                DynamicResumeOutcome::Resume(plan) => (Some(plan), None),
+                DynamicResumeOutcome::Fresh { abandoned } => (None, abandoned),
                 DynamicResumeOutcome::Cancelled => {
                     frontend.write_message(UserMessage {
                         level: MessageLevel::Info,
@@ -597,6 +642,13 @@ impl ExecWorkflowCommand {
             project_launch_agents = workflow_launch_agents(&fresh.admit);
             (fresh.plan, Some(fresh.leader))
         };
+        // Admitted: own the run, then clear a run the user chose not to resume.
+        let mut project_worktrees = project_worktree_plan
+            .map(crate::command::commands::worktree_lifecycle::ProjectWorktreePlan::lease)
+            .transpose()?;
+        if let Some(abandoned) = abandoned {
+            frontend.with(|frontend| abandoned.discard(frontend));
+        }
         let mut prerequisites = match self
             .start_prerequisites(
                 &preflight,
@@ -1121,10 +1173,11 @@ impl ExecWorkflowCommand {
     /// Look for — and offer to resume — a previous `--dynamic` run on this work
     /// item (WI-0115 §2).
     ///
-    /// Called before the worktree is prepared and before the leader launches,
-    /// so every answer is still free: `Resume` skips the leader entirely,
-    /// `Fresh` clears the previous run and designs a new workflow, and `Cancel`
-    /// backs out of the command with the previous run untouched.
+    /// Called before admission, the worktree and the leader, so every answer
+    /// is still free and nothing is changed here: `Resume` skips the leader
+    /// entirely, `Fresh` hands back the previous run for the caller to clear
+    /// after admission and designs a new workflow, and `Cancel` backs out of
+    /// the command with the previous run untouched.
     ///
     /// `Fresh` is also the answer when there is no checkout to look inside;
     /// when the checkout is there but the run cannot be reconstructed the user
@@ -1136,19 +1189,19 @@ impl ExecWorkflowCommand {
         frontend: &mut dyn ExecWorkflowCommandFrontend,
     ) -> Result<DynamicResumeOutcome, CommandError> {
         if !run_root.exists() {
-            return Ok(DynamicResumeOutcome::Fresh);
+            return Ok(DynamicResumeOutcome::fresh());
         }
         let state_root = self.workflow_state_root_for(run_root);
 
         let previous = match discover_previous_dynamic_run(&state_root, work_item) {
             Ok(p) => p,
-            Err(DynamicDiscoveryMiss::NothingToResume) => return Ok(DynamicResumeOutcome::Fresh),
+            Err(DynamicDiscoveryMiss::NothingToResume) => return Ok(DynamicResumeOutcome::fresh()),
             Err(DynamicDiscoveryMiss::IdentityMismatch(reason)) => {
                 return Err(CommandError::Other(reason));
             }
             Err(DynamicDiscoveryMiss::Unusable(reason)) => {
                 notify_dynamic_unavailable(work_item, &reason, frontend)?;
-                return Ok(DynamicResumeOutcome::Fresh);
+                return Ok(DynamicResumeOutcome::fresh());
             }
         };
 
@@ -1160,7 +1213,7 @@ impl ExecWorkflowCommand {
                     &format!("the saved workflow's step graph is no longer valid: {e}"),
                     frontend,
                 )?;
-                return Ok(DynamicResumeOutcome::Fresh);
+                return Ok(DynamicResumeOutcome::fresh());
             }
         };
 
@@ -1177,7 +1230,7 @@ impl ExecWorkflowCommand {
                 })));
             }
             notify_dynamic_unavailable(work_item, "the previous dynamic workflow ran every step to completion; there is nothing to resume", frontend)?;
-            return Ok(DynamicResumeOutcome::Fresh);
+            return Ok(DynamicResumeOutcome::fresh());
         }
 
         let prompt = WorkflowResumePrompt::new(
@@ -1204,24 +1257,21 @@ impl ExecWorkflowCommand {
                 })))
             }
             WorkflowResumeDecision::Fresh => {
-                // Do not discard saved project files until a fresh leader's
-                // Dockerfile prerequisites have passed their read-only check.
+                // Refuse a fresh leader whose Dockerfile prerequisites fail
+                // before anything is discarded. The saved run is discarded
+                // only after admission (`AbandonedDynamicRun::discard`).
                 let dynamic = resolve_dynamic_workflows(&self.session, &self.flags)?;
                 validate_dynamic_agent_dockerfiles(&self.session, &self.flags, &dynamic)?;
-                // Clear both halves so neither this run's state check nor the
-                // next invocation trips over the abandoned run.
-                let store = crate::data::workflow_state_store::WorkflowStateStore::at_git_root(
-                    state_root.clone(),
-                );
-                let name = crate::engine::workflow::workflow_name_for(&previous.workflow);
-                if let Err(e) = store.delete_for_key(Some(&work_item.key), &name) {
-                    frontend.write_message(UserMessage {
-                        level: MessageLevel::Warning,
-                        text: format!("exec workflow: failed to delete stale workflow state: {e}"),
-                    });
-                }
-                let _ = std::fs::remove_file(&previous.workflow_path);
-                Ok(DynamicResumeOutcome::Fresh)
+                Ok(DynamicResumeOutcome::Fresh {
+                    abandoned: Some(AbandonedDynamicRun {
+                        state_root,
+                        key: work_item.key.clone(),
+                        workflow_name: crate::engine::workflow::workflow_name_for(
+                            &previous.workflow,
+                        ),
+                        workflow_path: previous.workflow_path,
+                    }),
+                })
             }
             // Nothing has been created and nothing is deleted: the same
             // resume is on offer next time the command runs.
@@ -1618,10 +1668,13 @@ impl ExecWorkflowCommand {
         let mut reported_problem: Option<EffectiveStatus> = None;
         let mut pending_report: Option<Option<EffectiveStatus>> = None;
         let end = loop {
-            // The leader reports its own status: the same table a workflow
-            // step gets (`engine::workflow::program_status`). The leader
-            // always runs under yolo, so there is no board to open.
-            if let Some(status) = pending_report.take() {
+            // Every countdown starts from one of two causes: a report that
+            // calls for one, or silence. One rule (`after_leader_countdown`)
+            // decides what its result does to the leader.
+            let cause = if let Some(status) = pending_report.take() {
+                // The leader reports its own status: the same table a workflow
+                // step gets (`engine::workflow::program_status`). The leader
+                // always runs under yolo, so there is no board to open.
                 shared
                     .lock()
                     .unwrap()
@@ -1635,129 +1688,76 @@ impl ExecWorkflowCommand {
                 let ReportedResponse::Countdown(kind) = response else {
                     continue;
                 };
-                let countdown = run_leader_yolo_countdown(
-                    &shared,
-                    &mut wait_rx,
-                    &mut stuck_rx,
-                    engine_rx,
-                    &self.cancel,
-                    label,
-                    kind,
-                )
-                .await;
-                if self.cancel.is_cancelled() {
-                    break LeaderEnd::Stop(LeaderDriveOutcome::Cancelled);
-                }
-                match countdown {
-                    LeaderCountdownOutcome::Advance => {
-                        break LeaderEnd::Stop(match &reported_problem {
-                            Some(p) => LeaderDriveOutcome::Failed(reported_failure_reason(p)),
-                            None => LeaderDriveOutcome::Advanced,
-                        })
+                LeaderCountdownCause::Report(kind)
+            } else {
+                tokio::select! {
+                    biased;
+                    code = &mut wait_rx => break exited(code.unwrap_or(-1), &reported_problem),
+                    // After `wait_rx` (the loop is biased): a leader that
+                    // already exited is reported first.
+                    _ = self.cancel.cancelled() => break LeaderEnd::Stop(LeaderDriveOutcome::Cancelled),
+                    ev = stuck_rx.recv() => {
+                        match ev {
+                            Ok(StuckEvent::Stuck) => LeaderCountdownCause::Silence,
+                            Ok(StuckEvent::Reported(status)) => {
+                                pending_report = Some(status);
+                                continue;
+                            }
+                            Ok(StuckEvent::Unstuck) => continue,
+                            Ok(StuckEvent::StartupGraceExpired) => {
+                                // The io bridge already killed the container.
+                                shared
+                                    .lock()
+                                    .unwrap()
+                                    .report_container_exited(KILLED_EXIT_CODE);
+                                break LeaderEnd::Ran(LeaderDriveOutcome::Advanced);
+                            }
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                                let code = (&mut wait_rx).await.unwrap_or(-1);
+                                break exited(code, &reported_problem);
+                            }
+                        }
                     }
-                    LeaderCountdownOutcome::Completed(code) => {
-                        break exited(code, &reported_problem)
-                    }
-                    LeaderCountdownOutcome::Recovered => {
-                        if kind == CountdownKind::AgentError {
-                            reported_problem = None;
+                    // Ctrl-W while the leader is actively running (not stuck):
+                    // open the Workflow Control Board on request.
+                    Some(req) = engine_rx.recv() => {
+                        if let EngineRequest::OpenControlBoard { .. } = req {
+                            if let Some(end) = control_board() {
+                                break end;
+                            }
                         }
                         continue;
                     }
-                    LeaderCountdownOutcome::Superseded(next) => {
-                        pending_report = Some(next);
-                        continue;
-                    }
-                    LeaderCountdownOutcome::Dismissed => continue,
-                    LeaderCountdownOutcome::Cancelled => {
-                        break LeaderEnd::Stop(LeaderDriveOutcome::Cancelled)
-                    }
-                    LeaderCountdownOutcome::ShowControlBoard => match control_board() {
-                        Some(end) => break end,
-                        None => continue,
-                    },
                 }
-            }
-            tokio::select! {
-                biased;
-                code = &mut wait_rx => break exited(code.unwrap_or(-1), &reported_problem),
-                // After `wait_rx` (the loop is biased): a leader that already
-                // exited is reported first.
-                _ = self.cancel.cancelled() => break LeaderEnd::Stop(LeaderDriveOutcome::Cancelled),
-                ev = stuck_rx.recv() => {
-                    match ev {
-                        Ok(StuckEvent::Stuck) => {
-                            let countdown = run_leader_yolo_countdown(
-                                &shared,
-                                &mut wait_rx,
-                                &mut stuck_rx,
-                                engine_rx,
-                                &self.cancel,
-                                label,
-                                CountdownKind::StuckStep,
-                            )
-                            .await;
-                            // A cancel during the countdown (or one racing its
-                            // end) stops the leader through the runtime; it is
-                            // never treated as an ordinary leader exit.
-                            if self.cancel.is_cancelled() {
-                                break LeaderEnd::Stop(LeaderDriveOutcome::Cancelled);
-                            }
-                            match countdown {
-                                LeaderCountdownOutcome::Advance => {
-                                    break LeaderEnd::Stop(LeaderDriveOutcome::Advanced)
-                                }
-                                LeaderCountdownOutcome::Completed(code) => {
-                                    break exited(code, &reported_problem)
-                                }
-                                LeaderCountdownOutcome::Recovered
-                                | LeaderCountdownOutcome::Dismissed => continue,
-                                // The leader started reporting mid-countdown:
-                                // its report decides from here on.
-                                LeaderCountdownOutcome::Superseded(next) => {
-                                    pending_report = Some(next);
-                                    continue;
-                                }
-                                LeaderCountdownOutcome::Cancelled => {
-                                    break LeaderEnd::Stop(LeaderDriveOutcome::Cancelled)
-                                }
-                                // Ctrl-W during the countdown: cancel the
-                                // countdown and open the WCB in its place.
-                                LeaderCountdownOutcome::ShowControlBoard => match control_board() {
-                                    Some(end) => break end,
-                                    None => continue,
-                                },
-                            }
-                        }
-                        Ok(StuckEvent::Reported(status)) => {
-                            pending_report = Some(status);
-                            continue;
-                        }
-                        Ok(StuckEvent::Unstuck) => continue,
-                        Ok(StuckEvent::StartupGraceExpired) => {
-                            // The io bridge already killed the container.
-                            shared
-                                .lock()
-                                .unwrap()
-                                .report_container_exited(KILLED_EXIT_CODE);
-                            break LeaderEnd::Ran(LeaderDriveOutcome::Advanced);
-                        }
-                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                        Err(tokio::sync::broadcast::error::RecvError::Closed) => {
-                            let code = (&mut wait_rx).await.unwrap_or(-1);
-                            break exited(code, &reported_problem);
-                        }
-                    }
+            };
+            let countdown = run_leader_yolo_countdown(
+                &shared,
+                &mut wait_rx,
+                &mut stuck_rx,
+                engine_rx,
+                &self.cancel,
+                label,
+                cause.kind(),
+            )
+            .await;
+            match after_leader_countdown(
+                cause,
+                countdown,
+                self.cancel.is_cancelled(),
+                &mut reported_problem,
+            ) {
+                AfterLeaderCountdown::Stop(outcome) => break LeaderEnd::Stop(outcome),
+                AfterLeaderCountdown::Exited(code) => break exited(code, &reported_problem),
+                AfterLeaderCountdown::Continue => continue,
+                AfterLeaderCountdown::Report(next) => {
+                    pending_report = Some(next);
+                    continue;
                 }
-                // Ctrl-W while the leader is actively running (not stuck): open
-                // the Workflow Control Board on request.
-                Some(req) = engine_rx.recv() => {
-                    if let EngineRequest::OpenControlBoard { .. } = req {
-                        if let Some(end) = control_board() {
-                            break end;
-                        }
-                    }
-                }
+                AfterLeaderCountdown::ControlBoard => match control_board() {
+                    Some(end) => break end,
+                    None => continue,
+                },
             }
         };
         let outcome = match end {
@@ -1862,6 +1862,7 @@ pub(crate) fn show_leader_control_board(
 }
 
 /// Result of the leader yolo countdown.
+#[derive(Clone)]
 pub(crate) enum LeaderCountdownOutcome {
     /// Countdown expired or user advanced — kill the container and proceed
     /// (or, for an `AgentBlocked`/`AgentError` countdown, fail the leader).
@@ -1881,6 +1882,84 @@ pub(crate) enum LeaderCountdownOutcome {
     ShowControlBoard,
     /// The command was cancelled during the countdown.
     Cancelled,
+}
+
+/// Why a leader countdown runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LeaderCountdownCause {
+    /// The leader reported a status that calls for this countdown.
+    Report(CountdownKind),
+    /// The leader went silent (`StuckEvent::Stuck`).
+    Silence,
+}
+
+impl LeaderCountdownCause {
+    fn kind(self) -> CountdownKind {
+        match self {
+            Self::Report(kind) => kind,
+            Self::Silence => CountdownKind::StuckStep,
+        }
+    }
+}
+
+/// What the leader loop does once a countdown ends.
+#[derive(Debug, PartialEq)]
+pub(crate) enum AfterLeaderCountdown {
+    /// awman stops the leader with this outcome.
+    Stop(LeaderDriveOutcome),
+    /// The leader exited on its own with this code.
+    Exited(i32),
+    /// Keep the leader running.
+    Continue,
+    /// A new report decides from here on.
+    Report(Option<EffectiveStatus>),
+    /// Open the Workflow Control Board in the countdown's place.
+    ControlBoard,
+}
+
+/// The one rule for a finished leader countdown, whatever started it.
+///
+/// - A cancel during the countdown (or one racing its end) stops the leader
+///   through the runtime; it is never treated as an ordinary leader exit.
+/// - An advance after a report fails the leader with the problem it reported
+///   (a `done` report has none, so it advances); an advance after silence
+///   always advances.
+/// - Output during an `AgentError` countdown is the agent recovering, so the
+///   reported error no longer stands.
+fn after_leader_countdown(
+    cause: LeaderCountdownCause,
+    countdown: LeaderCountdownOutcome,
+    cancelled: bool,
+    reported_problem: &mut Option<EffectiveStatus>,
+) -> AfterLeaderCountdown {
+    if cancelled {
+        return AfterLeaderCountdown::Stop(LeaderDriveOutcome::Cancelled);
+    }
+    match countdown {
+        LeaderCountdownOutcome::Advance => {
+            AfterLeaderCountdown::Stop(match (cause, reported_problem) {
+                (LeaderCountdownCause::Report(_), Some(p)) => {
+                    LeaderDriveOutcome::Failed(reported_failure_reason(p))
+                }
+                _ => LeaderDriveOutcome::Advanced,
+            })
+        }
+        LeaderCountdownOutcome::Completed(code) => AfterLeaderCountdown::Exited(code),
+        LeaderCountdownOutcome::Recovered => {
+            if cause == LeaderCountdownCause::Report(CountdownKind::AgentError) {
+                *reported_problem = None;
+            }
+            AfterLeaderCountdown::Continue
+        }
+        // The leader started reporting mid-countdown: its report decides.
+        LeaderCountdownOutcome::Superseded(next) => AfterLeaderCountdown::Report(next),
+        LeaderCountdownOutcome::Dismissed => AfterLeaderCountdown::Continue,
+        LeaderCountdownOutcome::Cancelled => {
+            AfterLeaderCountdown::Stop(LeaderDriveOutcome::Cancelled)
+        }
+        // Ctrl-W during the countdown: cancel it and open the WCB instead.
+        LeaderCountdownOutcome::ShowControlBoard => AfterLeaderCountdown::ControlBoard,
+    }
 }
 
 /// Narrate a leader report the way the workflow engine narrates a step's.
@@ -2143,5 +2222,141 @@ mod resolver_tests {
         report_work_item_drift(&changed, &legacy, &mut messages);
         assert!(messages.0[1].text.contains("unavailable"));
         s.finish();
+    }
+}
+
+#[cfg(test)]
+mod leader_countdown_tests {
+    use super::*;
+    use crate::data::program_status::ProgramState;
+
+    fn problem(state: ProgramState) -> Option<EffectiveStatus> {
+        Some(EffectiveStatus {
+            state,
+            kind: None,
+            progress: None,
+            msg: None,
+            app: None,
+            id: None,
+        })
+    }
+
+    const BLOCKED: LeaderCountdownCause = LeaderCountdownCause::Report(CountdownKind::AgentBlocked);
+    const ERROR: LeaderCountdownCause = LeaderCountdownCause::Report(CountdownKind::AgentError);
+    const DONE: LeaderCountdownCause = LeaderCountdownCause::Report(CountdownKind::AgentDone);
+    const SILENCE: LeaderCountdownCause = LeaderCountdownCause::Silence;
+
+    #[test]
+    fn an_advance_fails_a_reported_problem_but_never_a_silence() {
+        let reason = reported_failure_reason(problem(ProgramState::Blocked).as_ref().unwrap());
+        let mut reported = problem(ProgramState::Blocked);
+        assert_eq!(
+            after_leader_countdown(
+                BLOCKED,
+                LeaderCountdownOutcome::Advance,
+                false,
+                &mut reported
+            ),
+            AfterLeaderCountdown::Stop(LeaderDriveOutcome::Failed(reason))
+        );
+        // A problem reported earlier does not turn a silence advance into a failure.
+        assert_eq!(
+            after_leader_countdown(
+                SILENCE,
+                LeaderCountdownOutcome::Advance,
+                false,
+                &mut reported
+            ),
+            AfterLeaderCountdown::Stop(LeaderDriveOutcome::Advanced)
+        );
+        let mut none = None;
+        assert_eq!(
+            after_leader_countdown(DONE, LeaderCountdownOutcome::Advance, false, &mut none),
+            AfterLeaderCountdown::Stop(LeaderDriveOutcome::Advanced)
+        );
+    }
+
+    #[test]
+    fn a_cancel_racing_the_countdown_stops_the_leader_whatever_the_countdown_said() {
+        for countdown in [
+            LeaderCountdownOutcome::Advance,
+            LeaderCountdownOutcome::Completed(0),
+            LeaderCountdownOutcome::Recovered,
+            LeaderCountdownOutcome::Dismissed,
+            LeaderCountdownOutcome::Superseded(None),
+            LeaderCountdownOutcome::ShowControlBoard,
+        ] {
+            for cause in [ERROR, SILENCE] {
+                let mut reported = problem(ProgramState::Error);
+                assert_eq!(
+                    after_leader_countdown(cause, countdown.clone(), true, &mut reported),
+                    AfterLeaderCountdown::Stop(LeaderDriveOutcome::Cancelled)
+                );
+                assert!(
+                    reported.is_some(),
+                    "a cancel never clears the reported problem"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn only_recovering_from_a_reported_error_clears_it() {
+        let mut reported = problem(ProgramState::Error);
+        assert_eq!(
+            after_leader_countdown(
+                ERROR,
+                LeaderCountdownOutcome::Recovered,
+                false,
+                &mut reported
+            ),
+            AfterLeaderCountdown::Continue
+        );
+        assert_eq!(reported, None);
+
+        for cause in [BLOCKED, SILENCE] {
+            let mut reported = problem(ProgramState::Blocked);
+            assert_eq!(
+                after_leader_countdown(
+                    cause,
+                    LeaderCountdownOutcome::Recovered,
+                    false,
+                    &mut reported
+                ),
+                AfterLeaderCountdown::Continue
+            );
+            assert!(reported.is_some());
+        }
+    }
+
+    #[test]
+    fn the_other_outcomes_mean_the_same_for_either_cause() {
+        for cause in [BLOCKED, SILENCE] {
+            let mut reported = None;
+            let mut after =
+                |countdown| after_leader_countdown(cause, countdown, false, &mut reported);
+            assert_eq!(
+                after(LeaderCountdownOutcome::Completed(3)),
+                AfterLeaderCountdown::Exited(3)
+            );
+            assert_eq!(
+                after(LeaderCountdownOutcome::Dismissed),
+                AfterLeaderCountdown::Continue
+            );
+            assert_eq!(
+                after(LeaderCountdownOutcome::Cancelled),
+                AfterLeaderCountdown::Stop(LeaderDriveOutcome::Cancelled)
+            );
+            assert_eq!(
+                after(LeaderCountdownOutcome::ShowControlBoard),
+                AfterLeaderCountdown::ControlBoard
+            );
+            assert_eq!(
+                after(LeaderCountdownOutcome::Superseded(problem(
+                    ProgramState::Done
+                ))),
+                AfterLeaderCountdown::Report(problem(ProgramState::Done))
+            );
+        }
     }
 }

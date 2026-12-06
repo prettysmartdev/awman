@@ -321,11 +321,12 @@ pub(crate) fn step_access(
 }
 
 /// A policy refusal met inside the workflow engine, which speaks
-/// [`EngineError`]: an engine refusal keeps its type.
+/// [`EngineError`]: an engine refusal keeps its type, and any other command
+/// error crosses as [`EngineError::Caller`] and comes back unchanged.
 pub(crate) fn engine_refusal(error: CommandError) -> EngineError {
     match error {
         CommandError::Engine(e) => e,
-        other => EngineError::Other(other.to_string()),
+        other => EngineError::Caller(Box::new(other)),
     }
 }
 

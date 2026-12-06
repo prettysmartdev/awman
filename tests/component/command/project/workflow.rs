@@ -4,7 +4,7 @@
 
 use super::launch_plan::{fixture, plan, Runtime};
 use awman::{
-    command::commands::exec_workflow::{project_guest_path, step_project_launch},
+    command::commands::exec_workflow::{project_guest_path, step_project_view},
     data::{
         project::ResolvedProjectWorkspace,
         session::AgentName,
@@ -145,12 +145,12 @@ fn dynamic_leader_generated_steps_and_retries_get_prompts_matching_their_mounts(
 
     // Leader: no selector → the invocation primary.
     let (leader_plan, leader_cwd) =
-        step_project_launch(Some(&p), None, WorkspaceAccess::ReadWrite).unwrap();
+        step_project_view(Some(&p), None, None, WorkspaceAccess::ReadWrite).unwrap();
     assert!(leader_cwd.is_none());
     let leader = options(&f, leader_plan, leader_cwd);
     // Generated step selecting the secondary, then its retry.
     let (step_plan, step_cwd) =
-        step_project_launch(Some(&p), Some("web"), WorkspaceAccess::ReadWrite).unwrap();
+        step_project_view(Some(&p), Some("web"), None, WorkspaceAccess::ReadWrite).unwrap();
     let step = options(&f, step_plan.clone(), step_cwd.clone());
     let retry = options(&f, step_plan, step_cwd);
 
@@ -205,7 +205,7 @@ fn dynamic_leader_generated_steps_and_retries_get_prompts_matching_their_mounts(
 
     // A read-only step narrows every mount; the map itself is unchanged.
     let (ro_plan, ro_cwd) =
-        step_project_launch(Some(&p), Some("web"), WorkspaceAccess::ReadOnly).unwrap();
+        step_project_view(Some(&p), Some("web"), None, WorkspaceAccess::ReadOnly).unwrap();
     assert!(ro_plan.as_ref().unwrap().access().is_read_only());
     let read_only = options(&f, ro_plan, ro_cwd);
     for repo in p.repos() {
@@ -217,10 +217,10 @@ fn dynamic_leader_generated_steps_and_retries_get_prompts_matching_their_mounts(
     }
 
     // Unknown slugs and selectors in a Default session never launch.
-    assert!(step_project_launch(Some(&p), Some("cli"), WorkspaceAccess::ReadWrite).is_err());
-    assert!(step_project_launch(None, Some("web"), WorkspaceAccess::ReadWrite).is_err());
+    assert!(step_project_view(Some(&p), Some("cli"), None, WorkspaceAccess::ReadWrite).is_err());
+    assert!(step_project_view(None, Some("web"), None, WorkspaceAccess::ReadWrite).is_err());
     assert!(matches!(
-        step_project_launch(None, None, WorkspaceAccess::ReadWrite),
+        step_project_view(None, None, None, WorkspaceAccess::ReadWrite),
         Ok((None, None))
     ));
 
