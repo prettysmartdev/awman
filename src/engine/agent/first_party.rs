@@ -199,9 +199,19 @@ pub fn first_party(name: &str) -> Option<AgentDefinition> {
             // `--full-auto` is exec-only (and deprecated); the global flag
             // below is accepted by both interactive `codex` and `codex exec`.
             yolo_flags: strings(&["--dangerously-bypass-approvals-and-sandbox"]),
-            // Successor to the deprecated `--full-auto` preset: writes inside
-            // the workspace are auto-approved, escalations still prompt.
-            auto_flags: strings(&["--sandbox", "workspace-write"]),
+            // Codex's own auto preset: sandboxed writes and commands inside
+            // the workspace run without asking, and only a request to
+            // escalate past the sandbox prompts. The approval policy is set
+            // explicitly: on its own, `workspace-write` leaves it to Codex's
+            // directory-trust default, which asks before most commands in a
+            // workspace Codex has not been told to trust. `--config` (not
+            // `-a`) because both `codex` and `codex exec` accept it.
+            auto_flags: strings(&[
+                "--sandbox",
+                "workspace-write",
+                "--config",
+                "approval_policy=\"on-request\"",
+            ]),
             // TODO(acp): verify and wire up if/when codex ships ACP support
             supports_acp: false,
             // codex takes the system prompt as `--config developer_instructions=<text>`.

@@ -875,6 +875,7 @@ fn assert_codex_refresh_argv(w: &World) {
     let argv = &launches[0];
     for pair in [
         ["--sandbox", "workspace-write"],
+        ["--config", "approval_policy=\"on-request\""],
         ["--add-dir", "/workspace/repos/web"],
         ["--add-dir", "/awman/project"],
     ] {

@@ -75,7 +75,15 @@ async fn codex_project_audit_reaches_runtime_without_host_thread_history() {
 async fn accepted_audit_gets_every_repo_the_setup_mount_and_the_project_dockerfile_target() {
     for (agent, expected_mode) in [
         ("claude", vec!["--permission-mode", "auto"]),
-        ("codex", vec!["--sandbox", "workspace-write"]),
+        (
+            "codex",
+            vec![
+                "--sandbox",
+                "workspace-write",
+                "--config",
+                "approval_policy=\"on-request\"",
+            ],
+        ),
         ("copilot", vec![]),
         ("antigravity", vec!["--mode", "accept-edits"]),
     ] {

@@ -530,12 +530,12 @@ plan and discuss but cannot write the repository.
 
 ### `--auto`
 
-Enable the agent's intermediate automatic approval mode. The exact permissions vary by CLI: OpenCode approves actions that are not explicitly denied, Cline approves all tools with this flag, and Codex permits writes inside its workspace sandbox.
+Enable the agent's intermediate automatic approval mode. The exact permissions vary by CLI: OpenCode approves actions that are not explicitly denied, Cline approves all tools with this flag, and Codex runs writes and commands inside its workspace sandbox without asking and prompts only to escalate beyond it.
 
 | Agent | `--auto` flag |
 |-------|--------------|
 | `claude` | `--permission-mode auto` |
-| `codex` | `--sandbox workspace-write` |
+| `codex` | `--sandbox workspace-write --config approval_policy="on-request"` |
 | `opencode` | `--auto` |
 | `opencode-v2` | *(not supported — refused)* |
 | `cursor` | *(not supported — refused)* |
@@ -1350,7 +1350,7 @@ image; cancellation or an agent failure stops setup without rebuilding, and
 `ready`, `init` and `project setup` then exit with a nonzero status. Use
 `--headless` for piped output.
 Setup reviews select the agent's supported auto/edit mode (Codex uses
-`workspace-write`). Agents without that mode keep their normal approval
+`workspace-write` with the `on-request` approval policy). Agents without that mode keep their normal approval
 behavior. Every project repository is mounted and listed in the review prompt
 so the agent can inspect all required tooling. With project-owned setup,
 repositories remain mounted read-only and the project setup folder is writable.
