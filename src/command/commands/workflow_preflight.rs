@@ -108,67 +108,82 @@ pub(crate) fn resolve_leader_model(
     flags: &ExecWorkflowCommandFlags,
     session: &Session,
     resolved: &ResolvedDynamicWorkflows,
-) -> Result<(crate::data::session::AgentName, Option<String>), CommandError> {
+) -> Result<LeaderChoice, CommandError> {
     // 1. `--leader` flag wins. (Also reflected as the `Flag` source in
     //    `resolved`; parsed here so a malformed flag names the flag.)
     if let Some(raw) = &flags.leader {
         let spec = parse_leader_flag(raw)?;
         let agent =
             crate::data::session::AgentName::new(&spec.agent).map_err(CommandError::from)?;
-        return Ok((agent, Some(spec.model)));
+        return Ok(LeaderChoice {
+            agent,
+            model: Some(spec.model),
+            origin: LeaderOrigin::default(),
+        });
     }
     // 2. The configured default leader. Already validated at config load;
     //    re-parsed here to construct the leader selection. Errors name the key
     //    and file the user wrote.
     if let Some(leader) = &resolved.default_leader {
         let label = leader.source.describe("defaultLeader");
-        let spec =
-            crate::data::config::leader_spec::LeaderSpec::parse(&leader.value).map_err(|_| {
-                CommandError::Other(format!(
-                    "{label}: invalid value {:?}; expected agent::model",
-                    leader.value
-                ))
-            })?;
+        let invalid = |reason: String| CommandError::DefaultLeaderInvalid {
+            origin: label.clone(),
+            value: leader.value.clone(),
+            reason,
+        };
+        let spec = crate::data::config::leader_spec::LeaderSpec::parse(&leader.value)
+            .map_err(|_| invalid("not two non-empty parts separated by `::`".into()))?;
         let agent = crate::data::session::AgentName::new(&spec.agent)
-            .map_err(|e| CommandError::Other(format!("{label}: {e}")))?;
-        return Ok((agent, Some(spec.model)));
+            .map_err(|e| invalid(e.to_string()))?;
+        let origin =
+            LeaderOrigin((leader.source != DynamicWorkflowsSource::Flag).then(|| label.clone()));
+        return Ok(LeaderChoice {
+            agent,
+            model: Some(spec.model),
+            origin,
+        });
     }
     // 3 & 4. `--model` + default-agent fallback (WI-0092 behavior).
     let agent = LaunchPolicy::for_session(session).resolve_agent(&flags.agent)?;
-    Ok((agent, flags.model.clone()))
+    Ok(LeaderChoice {
+        agent,
+        model: flags.model.clone(),
+        origin: LeaderOrigin::default(),
+    })
 }
 
-/// Name the configured leader's key and file on a leader-availability error
-/// (an unknown agent, a missing Dockerfile, a failed image build), so a user
-/// whose global `defaultLeader` names an agent this repo lacks sees where it
-/// came from. The error keeps its class, stage and code. A `--leader` (or
-/// no configured leader) leaves the error as is.
-pub(crate) fn attribute_leader_error(
-    resolved: &ResolvedDynamicWorkflows,
-    error: CommandError,
-) -> CommandError {
-    match &resolved.default_leader {
-        Some(leader) if leader.source != DynamicWorkflowsSource::Flag && error.exit_code() == 1 => {
-            CommandError::LeaderConfigured {
-                origin: leader.source.describe("defaultLeader"),
+/// The leader a dynamic run selected ([`resolve_leader_model`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LeaderChoice {
+    pub agent: crate::data::session::AgentName,
+    pub model: Option<String>,
+    pub origin: LeaderOrigin,
+}
+
+/// Where a dynamic run's leader came from: the configured `defaultLeader`'s
+/// key and file, or nothing for `--leader` and the default agent.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct LeaderOrigin(Option<String>);
+
+impl LeaderOrigin {
+    /// Name the configured leader's key and file on an error that arose for
+    /// the leader itself (its trust review, Dockerfile, admission or image),
+    /// so a user whose global `defaultLeader` names an agent this repo lacks
+    /// sees where it came from. The error keeps its class, stage and code. A
+    /// `--leader` (or no configured leader) leaves the error as is.
+    pub(crate) fn attribute(&self, error: CommandError) -> CommandError {
+        match &self.0 {
+            Some(origin) => CommandError::LeaderConfigured {
+                origin: origin.clone(),
                 error: Box::new(error),
-            }
+            },
+            None => error,
         }
-        _ => error,
     }
 }
 
-/// Where a workflow's Dockerfiles and image identity come from: the pinned
-/// setup root in a named project (the primary repository or the project
-/// folder, never a sibling repo), otherwise the session's Git root.
-pub(crate) fn workflow_setup_root(session: &Session) -> std::path::PathBuf {
-    match session.project() {
-        Some(pin) => pin.setup_root.path().to_path_buf(),
-        None => session.git_root().to_path_buf(),
-    }
-}
-
-/// Load and admit a leader's `workflow.toml`. Every error is returned to the
+/// Load and admit a leader's `workflow.toml`, returning it with its agents as
+/// admission admitted them. Every error is returned to the
 /// leader's repair loop, so the leader can correct what it got wrong:
 /// everything [`WorkflowAdmission::check`] refuses (repository selectors and
 /// context scopes, unknown agents, runtime, access, transport, settings
@@ -182,15 +197,21 @@ pub(crate) fn validate_generated_workflow(
     generated_path: &std::path::Path,
     admission: &crate::command::commands::workflow_admission::WorkflowAdmission<'_>,
     sink: &mut dyn UserMessageSink,
-) -> Result<Workflow, CommandError> {
+) -> Result<
+    (
+        Workflow,
+        Vec<crate::command::commands::workflow_admission::WorkflowAgent>,
+    ),
+    CommandError,
+> {
     if !generated_path.exists() {
         return Err(CommandError::WorkflowFileNotFound {
             path: generated_path.to_path_buf(),
         });
     }
     let workflow = Workflow::load(generated_path)?;
-    admission.check(&workflow, &admission.launched(&workflow)?, sink)?;
-    Ok(workflow)
+    let admitted = admission.check(&workflow, &admission.launched(&workflow)?, sink)?;
+    Ok((workflow, admitted))
 }
 
 /// Format the discovered agents into the newline-separated listing substituted
@@ -256,7 +277,7 @@ pub(crate) fn build_effective_agents_to_models(
     configured: &std::collections::HashMap<String, Vec<String>>,
     available_agents: &[(String, std::path::PathBuf)],
     policy: MissingDockerfilePolicy,
-    key_label: &str,
+    key_label: &'static str,
     warnings: &mut Vec<String>,
 ) -> Result<std::collections::HashMap<String, Vec<String>>, CommandError> {
     use std::collections::HashMap;
@@ -282,11 +303,12 @@ pub(crate) fn build_effective_agents_to_models(
         match discovered.get(&folded) {
             Some(found) => {
                 if let Some(prev) = claimed.get(&folded) {
-                    return Err(CommandError::Other(format!(
-                        "{key_label} contains keys {prev:?} and {key:?} that both refer to the \
-                         discovered agent {found:?} after case folding; remove one so model \
-                         lists are not ambiguously merged."
-                    )));
+                    return Err(CommandError::AgentPoolKeysCollide {
+                        key_label,
+                        first: prev.clone(),
+                        second: key.clone(),
+                        agent: (*found).to_string(),
+                    });
                 }
                 claimed.insert(folded.clone(), key.clone());
                 if key.as_str() != *found {
@@ -314,17 +336,14 @@ pub(crate) fn build_effective_agents_to_models(
             Ok(effective)
         }
         MissingDockerfilePolicy::Fail => {
-            let mut available_names: Vec<String> =
+            let mut available: Vec<String> =
                 available_agents.iter().map(|(n, _)| n.clone()).collect();
-            available_names.sort();
-            Err(CommandError::Other(format!(
-                "{key_label} references agents that have no Dockerfile in this repo: [{}].\n\
-                 Available agents: [{}].\nRun init for each missing agent before retrying:\n{}\n\
-                 Or remove it from agentsToModels.",
-                missing.join(", "),
-                available_names.join(", "),
-                missing_agent_init_actions(&missing)
-            )))
+            available.sort();
+            Err(CommandError::AgentPoolDockerfilesMissing {
+                key_label,
+                agents: missing,
+                available,
+            })
         }
     }
 }
@@ -348,7 +367,7 @@ pub(crate) struct OfferedAgents {
 /// and what is admitted and prepared for it are the one list.
 pub(crate) fn offered_agents(
     configured: Option<&std::collections::HashMap<String, Vec<String>>>,
-    key_label: &str,
+    key_label: &'static str,
     policy: MissingDockerfilePolicy,
     available_agents: &[(String, std::path::PathBuf)],
 ) -> Result<OfferedAgents, CommandError> {
@@ -430,30 +449,24 @@ pub(crate) fn validate_workflow_agent_dockerfiles(
 pub(crate) fn validate_dynamic_agent_dockerfiles(
     session: &Session,
     dynamic: &ResolvedDynamicWorkflows,
-    leader: &crate::data::session::AgentName,
+    leader: &LeaderChoice,
 ) -> Result<(), CommandError> {
-    let mut agents = vec![leader.as_str().to_string()];
+    let mut agents = vec![leader.agent.as_str().to_string()];
     if let Some(map) = &dynamic.agents_to_models {
         if map.source != DynamicWorkflowsSource::Global {
             agents.extend(map.value.keys().map(|name| name.to_ascii_lowercase()));
         }
     }
-    let paths = crate::data::RepoDockerfilePaths::new(workflow_setup_root(session));
+    let paths = crate::data::RepoDockerfilePaths::new(
+        crate::engine::image_prep::image_setup_root(session).path(),
+    );
     validate_agent_dockerfiles(&agents, &paths, "dynamic workflow").map_err(|error| {
-        if !paths.agent_dockerfile(leader.as_str()).is_file() {
-            attribute_leader_error(dynamic, error)
+        if !paths.agent_dockerfile(leader.agent.as_str()).is_file() {
+            leader.origin.attribute(error)
         } else {
             error
         }
     })
-}
-
-fn missing_agent_init_actions(missing: &[String]) -> String {
-    missing
-        .iter()
-        .map(|agent| format!("  awman init --agent {agent}"))
-        .collect::<Vec<_>>()
-        .join("\n")
 }
 
 fn validate_agent_dockerfiles(
@@ -583,9 +596,10 @@ pub(crate) async fn refresh_stale_workflow_images(
     {
         return Ok(Default::default());
     }
-    let setup_root = workflow_setup_root(session);
-    let git_root = setup_root.as_path();
-    let paths = crate::data::RepoDockerfilePaths::new(git_root);
+    // Recipes are provisioned in, hashed from and built from the one root
+    // the session's images are built from (`image_setup_root`).
+    let inputs = SessionImageInputs::for_session(session)?;
+    let paths = crate::data::RepoDockerfilePaths::new(&inputs.git_root);
     let project_tag = session.project_image_tag();
     let mut agents = agents.to_vec();
     agents.sort();
@@ -593,7 +607,10 @@ pub(crate) async fn refresh_stale_workflow_images(
     for agent in &agents {
         let name =
             crate::data::session::AgentName::new(agent.as_str()).map_err(EngineError::Data)?;
-        let definition = engines.agent_engine.resolve_definition(session, &name)?;
+        let definition = engines
+            .agent_engine
+            .resolve_definition_off_executor(session, &name)
+            .await?;
         let sync =
             crate::engine::agent::provision_agent_dockerfile(&definition, &paths, &project_tag)
                 .await?;
@@ -604,12 +621,6 @@ pub(crate) async fn refresh_stale_workflow_images(
             });
         }
     }
-    let inputs = if session.project().is_some() {
-        // The pinned setup root names, labels and builds the image family.
-        SessionImageInputs::for_session(session)?
-    } else {
-        SessionImageInputs::for_repo(git_root, &session.effective_config())?
-    };
     prepare_workflow_images_at(
         engines,
         &inputs,
@@ -849,7 +860,8 @@ mod dynamic_flag_tests {
                 ("gemini", "pro"),
             ),
         ] {
-            let (agent, model) = resolve_leader_model(&flags, &session, &resolved).unwrap();
+            let choice = resolve_leader_model(&flags, &session, &resolved).unwrap();
+            let (agent, model) = (choice.agent, choice.model);
             let feeds = TabCommandFeeds::new();
             let submitted = feeds.container.launch_id();
             let (requests, _requests_rx) = std::sync::mpsc::channel();

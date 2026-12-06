@@ -353,14 +353,11 @@ impl CommandLayerFactory {
             &self.engines.agent_engine,
         );
         // Compute per-step overlays by merging config/env/CLI with step-level overlays.
-        let collected = session
-            .effective_config()
-            .collected_overlays(
-                self.cli_typed_overlays.clone(),
-                self.workflow_overlays.as_deref(),
-                step.overlays.as_deref(),
-            )
-            .map_err(|e| EngineError::Other(format!("overlay collection failed: {e}")))?;
+        let collected = session.effective_config().collected_overlays(
+            self.cli_typed_overlays.clone(),
+            self.workflow_overlays.as_deref(),
+            step.overlays.as_deref(),
+        )?;
 
         // Resolve context overlays.
         let (mut context_overlays, system_prompt) = {
@@ -457,10 +454,15 @@ impl CommandLayerFactory {
             outputs_dir.is_some(),
             &context_overlays,
         );
+        // The step agent's definition, resolved once on the blocking pool:
+        // its policy and its settings profile are both decided from it.
+        let def = launch_engine
+            .resolve_definition_off_executor(session, &runtime.step_agent)
+            .await?;
         // The step's native start mode, permission modes and mount access, by
         // the resolver workflow admission already ran for this agent.
         let outcome = crate::command::commands::workflow_admission::workflow_agent_policy(
-            session,
+            &def,
             &self.flags,
             &self.engines,
             &runtime.step_agent,
@@ -524,7 +526,6 @@ impl CommandLayerFactory {
                 .or_else(|| self.settings_profile.clone()),
             agent_session: None,
         };
-        let def = launch_engine.resolve_definition(session, &runtime.step_agent)?;
         // Entering the settings profile blocks, so it runs on the blocking
         // pool. Credentials mirror the same step in `chat` and `exec_prompt`
         // (resolved off the executor, refreshed near expiry); the build step

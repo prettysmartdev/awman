@@ -209,13 +209,15 @@ fn acp_launch_mode_refuses_an_acp_agent_typed_and_warns_once_per_fallback_agent(
         .unwrap();
     admission
         .check_dynamic(
-            &[WorkflowAgent::named(
+            &WorkflowAgent::named(
                 "leader",
                 AgentName::new("codex").unwrap(),
                 WorkspaceAccess::ReadWrite,
                 false,
                 None,
-            )],
+            ),
+            &[],
+            &Default::default(),
             &mut sink,
         )
         .unwrap();
@@ -253,5 +255,97 @@ fn acp_launch_mode_refuses_an_acp_agent_typed_and_warns_once_per_fallback_agent(
     assert!(error
         .to_string()
         .contains("`awman config set agents.launchMode stdio`"));
+    s.finish();
+}
+
+/// Round 5 finding 4: a configured `defaultLeader` whose admission is
+/// refused names where it was configured, keeping the refusal's type and
+/// code; an offered agent's refusal is its own.
+#[test]
+fn a_configured_leaders_admission_refusal_names_its_origin() {
+    let s = sandbox("command::commands::workflow_admission::a_configured_leaders_admission_refusal_names_its_origin");
+    awman_test_support::fixtures::ConfigTree::new()
+        .global(serde_json::json!({"workflows":{"dynamic":{"defaultLeader":"codex::model"}}}))
+        .write(&s, None);
+    let session = session(&s);
+    let engines = Engines::for_env(session.env().clone()).unwrap();
+    let mut flags = flags(false, false, false, false);
+    flags.dynamic = true;
+    // The default `agents.acpFallback: error` refuses an agent with no ACP.
+    flags.launch_mode = Some(crate::data::config::agents::LaunchMode::Acp);
+    let dynamic =
+        crate::command::commands::workflow_preflight::resolve_dynamic_workflows(&session, &flags)
+            .unwrap();
+    let choice = crate::command::commands::workflow_preflight::resolve_leader_model(
+        &flags, &session, &dynamic,
+    )
+    .unwrap();
+    assert_eq!(choice.agent.as_str(), "codex");
+    let agent = |label: &str, name: &str| {
+        WorkflowAgent::named(
+            label,
+            AgentName::new(name).unwrap(),
+            WorkspaceAccess::ReadWrite,
+            true,
+            None,
+        )
+    };
+    let leader = agent("leader", "codex");
+    {
+        let admission = WorkflowAdmission::new(
+            &session,
+            &flags,
+            &engines,
+            ProfileScope::Owner(None),
+            WorkspaceAccess::ReadWrite,
+        )
+        .unwrap();
+        let error = admission
+            .check_dynamic(&leader, &[], &choice.origin, &mut Quiet)
+            .unwrap_err();
+        assert!(
+            matches!(&error, CommandError::LeaderConfigured { origin, error }
+                if origin.contains("workflows.dynamic.defaultLeader")
+                    && matches!(**error, CommandError::WorkflowAcpFallbackRefused { .. })),
+            "{error:?}"
+        );
+        assert_eq!(error.code(), "workflow_acp_fallback_refused");
+        assert_eq!(error.exit_code(), 1);
+        assert!(
+            error
+                .to_string()
+                .contains("`awman exec workflow --dynamic --leader <agent::model>`"),
+            "{error}"
+        );
+    }
+
+    // An offered agent's refusal is its own, not the leader's.
+    awman_test_support::fixtures::ConfigTree::new()
+        .global(serde_json::json!({
+            "workflows":{"dynamic":{"defaultLeader":"codex::model"}},
+            "agents":{"acpFallback":"stdio"}
+        }))
+        .write(&s, None);
+    let session = self::session(&s);
+    let admission = WorkflowAdmission::new(
+        &session,
+        &flags,
+        &engines,
+        ProfileScope::Owner(None),
+        WorkspaceAccess::ReadWrite,
+    )
+    .unwrap();
+    let error = admission
+        .check_dynamic(
+            &leader,
+            &[agent("agent 'opencode' offered to the leader", "opencode")],
+            &choice.origin,
+            &mut Quiet,
+        )
+        .unwrap_err();
+    assert!(
+        matches!(&error, CommandError::WorkflowAcpUnsupported { agent, .. } if agent == "opencode"),
+        "{error:?}"
+    );
     s.finish();
 }

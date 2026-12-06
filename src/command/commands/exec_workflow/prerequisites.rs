@@ -144,12 +144,15 @@ impl ExecWorkflowCommand {
     /// Probe, show, ask and decide, before the worktree, the image or any
     /// container exists, so every question is asked while the person is
     /// still at the keyboard. `--check-prerequisites` stops here.
+    /// `images_prepared`: the caller already made every image ready (a squad
+    /// run), so they are only reported, never refreshed or built again.
     pub(super) async fn start_prerequisites(
         &self,
         plan: &WorkflowPreflightPlan,
         work_item: Option<&FrozenWorkItem>,
         reviewed: Option<ReviewedPrerequisites>,
         workflow_name: String,
+        images_prepared: bool,
         frontend: &SharedWorkflowFrontend,
     ) -> Result<PrerequisiteStart, CommandError> {
         let flow = self.prerequisite_flow(plan.needs.origin);
@@ -227,6 +230,7 @@ impl ExecWorkflowCommand {
                 &self.engines,
                 &self.session,
                 (!can_ask).then_some(prepared.flow.options().headless.clone()),
+                images_prepared,
                 &mut frontend.clone(),
             )
             .await;

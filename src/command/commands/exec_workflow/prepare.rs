@@ -384,11 +384,11 @@ impl ExecWorkflowCommand {
         let workspace_access = prepared.access.command();
         let uses_profiles = prepared.workflow.uses_settings_profiles(settings_profile);
         if let Some(dir) = output_dir {
-            crate::data::fs::command_outputs::prepare_output_dir(dir, false).map_err(|e| {
-                CommandError::Other(format!(
-                    "exec workflow: failed to prepare the outputs directory {}: {e}",
-                    dir.display()
-                ))
+            crate::data::fs::command_outputs::prepare_output_dir(dir, false).map_err(|source| {
+                crate::data::error::DataError::Io {
+                    path: dir.to_path_buf(),
+                    source,
+                }
             })?;
         }
         let PreparedRun {

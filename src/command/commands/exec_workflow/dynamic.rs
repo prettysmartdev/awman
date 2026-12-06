@@ -315,6 +315,9 @@ pub(crate) enum LeaderDriveOutcome {
 /// The leader a fresh dynamic run launches, and what it is shown.
 struct LeaderSelection {
     dynamic: crate::data::config::ResolvedDynamicWorkflows,
+    /// Where the leader was configured: the leader's own refusals and
+    /// failures name it.
+    origin: crate::command::commands::workflow_preflight::LeaderOrigin,
     /// The leader as admission admits it: what its launch's policy is
     /// resolved for.
     admitted: crate::command::commands::workflow_admission::WorkflowAgent,
@@ -325,9 +328,10 @@ struct LeaderSelection {
 struct DynamicPreflight {
     plan: crate::command::commands::workflow_prerequisites::WorkflowPreflightPlan,
     leader: LeaderSelection,
-    /// The leader and every offered agent, admitted once the run is known to
-    /// start fresh (not resume), whatever form the work item reference took.
-    admit: Vec<crate::command::commands::workflow_admission::WorkflowAgent>,
+    /// Every agent offered to the leader (the leader excluded), admitted
+    /// with it once the run is known to start fresh (not resume), whatever
+    /// form the work item reference took.
+    offered: Vec<crate::command::commands::workflow_admission::WorkflowAgent>,
 }
 
 /// What every leader attempt of one dynamic run launches with. Only the
@@ -367,14 +371,17 @@ impl ExecWorkflowCommand {
         access: crate::data::workspace::WorkspaceAccess,
         frontend: &mut SharedWorkflowFrontend,
     ) -> Result<DynamicPreflight, CommandError> {
-        let paths = crate::data::RepoDockerfilePaths::new(workflow_setup_root(&self.session));
+        let paths = crate::data::RepoDockerfilePaths::new(
+            crate::engine::image_prep::image_setup_root(&self.session).path(),
+        );
         let dynamic = resolve_dynamic_workflows(&self.session, flags)?;
-        let (leader_agent, leader_model) = resolve_leader_model(flags, &self.session, &dynamic)?;
+        let choice = resolve_leader_model(flags, &self.session, &dynamic)?;
         // Check project setup before the unified review can prepare images
         // or acquire credentials. Diagnostic mode only reports prerequisites.
         if !flags.prerequisites.check_only {
-            validate_dynamic_agent_dockerfiles(&self.session, &dynamic, &leader_agent)?;
+            validate_dynamic_agent_dockerfiles(&self.session, &dynamic, &choice)?;
         }
+        let leader_agent = choice.agent.clone();
         frontend
             .with(|f| {
                 crate::command::commands::agent_trust::ensure_agent_trusted(
@@ -383,7 +390,7 @@ impl ExecWorkflowCommand {
                     f,
                 )
             })
-            .map_err(|e| attribute_leader_error(&dynamic, e))?;
+            .map_err(|e| choice.origin.attribute(e))?;
         let (available, warnings) = self
             .engines
             .agent_engine
@@ -396,7 +403,7 @@ impl ExecWorkflowCommand {
         }
         let crate::command::commands::workflow_preflight::OfferedAgents {
             section: agents_section,
-            mut agents,
+            agents,
             warnings,
         } = agents_section_for_leader(&dynamic, &available)?;
         for text in warnings {
@@ -412,13 +419,13 @@ impl ExecWorkflowCommand {
             "leader",
             leader_agent.clone(),
             access,
-            leader_model.is_some(),
+            choice.model.is_some(),
             None,
         );
-        let mut admit = vec![leader.clone()];
+        let mut offered = Vec::new();
         // The leader may give any offered agent a model.
         for name in agents.iter().filter(|a| *a != leader_agent.as_str()) {
-            admit.push(
+            offered.push(
                 crate::command::commands::workflow_admission::WorkflowAgent::named(
                     format!("agent '{name}' offered to the leader"),
                     crate::data::session::AgentName::new(name)?,
@@ -428,10 +435,10 @@ impl ExecWorkflowCommand {
                 ),
             );
         }
-        agents.push(leader_agent.as_str().to_owned());
         let preflight =
             crate::command::commands::workflow_prerequisites::WorkflowPreflightPlan::dynamic(
                 agents,
+                Some(&choice),
                 &self.session,
                 flags,
             )?;
@@ -447,11 +454,12 @@ impl ExecWorkflowCommand {
             plan: preflight,
             leader: LeaderSelection {
                 dynamic,
+                origin: choice.origin,
                 admitted: leader,
-                model: leader_model,
+                model: choice.model,
                 agents_section,
             },
-            admit,
+            offered,
         })
     }
 
@@ -580,7 +588,9 @@ impl ExecWorkflowCommand {
         // Agent Dockerfiles come from the selected setup source (the primary
         // repository, or the project folder in project-owned mode).
 
-        let paths = crate::data::RepoDockerfilePaths::new(workflow_setup_root(&base_session));
+        let paths = crate::data::RepoDockerfilePaths::new(
+            crate::engine::image_prep::image_setup_root(&base_session).path(),
+        );
         // Every agent this run may launch, deduplicated: the project plan
         // covers each of them.
         let (preflight, leader_plan, project_launch_agents) = if let Some(plan) = &resume_plan {
@@ -612,8 +622,17 @@ impl ExecWorkflowCommand {
             };
             // A fresh run: admit the leader and every agent it may choose
             // before the worktree, images or leader exist.
-            frontend.with(|f| admission.check_dynamic(&fresh.admit, f))?;
-            let agents = workflow_launch_agents(&fresh.admit);
+            frontend.with(|f| {
+                admission.check_dynamic(
+                    &fresh.leader.admitted,
+                    &fresh.offered,
+                    &fresh.leader.origin,
+                    f,
+                )
+            })?;
+            let mut admitted = vec![fresh.leader.admitted.clone()];
+            admitted.extend(fresh.offered.iter().cloned());
+            let agents = workflow_launch_agents(&admitted);
             (fresh.plan, Some(fresh.leader), agents)
         };
         // Admitted: own the run, then clear a run the user chose not to resume.
@@ -629,6 +648,7 @@ impl ExecWorkflowCommand {
                 Some(&frozen),
                 reviewed,
                 format!("dynamic-{wi_key}"),
+                false,
                 &frontend,
             )
             .await?
@@ -750,6 +770,7 @@ impl ExecWorkflowCommand {
 
         let LeaderSelection {
             dynamic,
+            origin: _,
             admitted: leader_admitted,
             model: leader_model,
             agents_section,
@@ -993,8 +1014,9 @@ impl ExecWorkflowCommand {
             }
 
             // Validate: file present → parse → agent validation.
-            let result =
-                frontend.with(|f| validate_generated_workflow(&generated_path, &admission, f));
+            let result = frontend
+                .with(|f| validate_generated_workflow(&generated_path, &admission, f))
+                .map(|(workflow, _)| workflow);
 
             match repair.record(result) {
                 RepairDecision::Accepted(wf) => break *wf,
@@ -1323,12 +1345,12 @@ impl ExecWorkflowCommand {
             .filter(|_| self.engines.runtime.capabilities().arbitrary_host_mounts)
         {
             Some(dir) => {
-                crate::data::fs::command_outputs::prepare_output_dir(dir, false).map_err(|e| {
-                    CommandError::Other(format!(
-                        "exec workflow: failed to prepare the outputs directory {}: {e}",
-                        dir.display()
-                    ))
-                })?;
+                crate::data::fs::command_outputs::prepare_output_dir(dir, false).map_err(
+                    |source| crate::data::error::DataError::Io {
+                        path: dir.clone(),
+                        source,
+                    },
+                )?;
                 command_mounts.push(crate::data::fs::command_outputs::output_dir_overlay(dir));
                 Some(crate::engine::context_prompt::with_outputs_section(
                     leader.system_prompt.clone(),

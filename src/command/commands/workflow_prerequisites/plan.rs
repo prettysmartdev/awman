@@ -23,6 +23,12 @@ use crate::engine::agent_runtime::ImageAcquisition;
 pub(crate) struct WorkflowPreflightPlan {
     pub needs: WorkflowPrerequisites,
     default_agent: String,
+    /// A dynamic run's leader and where it was configured: a failure to
+    /// prepare its image names that origin.
+    leader: Option<(
+        String,
+        crate::command::commands::workflow_preflight::LeaderOrigin,
+    )>,
 }
 
 impl WorkflowPreflightPlan {
@@ -58,8 +64,11 @@ impl WorkflowPreflightPlan {
         )
     }
 
+    /// The scope of a fresh dynamic run: `agents` (the offered agents) and
+    /// its `leader`.
     pub fn dynamic(
         mut agents: Vec<String>,
+        leader: Option<&crate::command::commands::workflow_preflight::LeaderChoice>,
         session: &Session,
         flags: &ExecWorkflowCommandFlags,
     ) -> Result<Self, CommandError> {
@@ -72,12 +81,16 @@ impl WorkflowPreflightPlan {
         {
             agents.push(session.configured_agent().as_str().to_owned());
         }
-        Ok(Self::new(
+        agents.extend(leader.map(|leader| leader.agent.as_str().to_owned()));
+        let mut plan = Self::new(
             WorkflowPrerequisites::assume_all(),
             agents,
             default_agent,
             session,
-        ))
+        );
+        plan.leader =
+            leader.map(|leader| (leader.agent.as_str().to_owned(), leader.origin.clone()));
+        Ok(plan)
     }
 
     fn new(
@@ -100,6 +113,7 @@ impl WorkflowPreflightPlan {
         Self {
             needs,
             default_agent,
+            leader: None,
         }
     }
 
@@ -120,14 +134,25 @@ impl WorkflowPreflightPlan {
     /// Prepare missing and stale images advertised by the collected report.
     /// Interactive Continue authorizes these advertised actions. Unattended
     /// runs use the same agent-setup mode defaults as other launch commands.
+    /// `images_prepared`: the caller already made every image ready (a squad
+    /// run), so each is only reported. Every image lookup runs on the
+    /// blocking pool.
     pub async fn prepare_images(
         &self,
         report: &mut WorkflowPrerequisiteReport,
         engines: &Engines,
         session: &Session,
         headless: Option<HeadlessDefaults>,
+        images_prepared: bool,
         sink: &mut dyn UserMessageSink,
     ) -> Result<(), CommandError> {
+        let acquisition = engines.runtime.capabilities().image_acquisition;
+        if images_prepared || acquisition == ImageAcquisition::Kit {
+            for check in &mut report.checks {
+                Self::record_image_readiness(check, engines, session).await;
+            }
+            return Ok(());
+        }
         // WI 0163: installed images whose inputs label no longer matches the
         // working tree are rebuilt before the run (warn-and-continue on a
         // failed rebuild); the missing ones are prepared below.
@@ -145,43 +170,36 @@ impl WorkflowPreflightPlan {
             )
             .await?;
         }
-        for check in &mut report.checks {
-            let WorkflowPrerequisite::AgentImage { agent, tag } = &check.prerequisite else {
+        let agent_engine = &engines.agent_engine;
+        for index in 0..report.checks.len() {
+            let WorkflowPrerequisite::AgentImage { agent, tag } =
+                report.checks[index].prerequisite.clone()
+            else {
                 continue;
             };
-            let runtime = &engines.runtime;
-            if runtime.capabilities().image_acquisition == ImageAcquisition::Kit {
-                Self::record_image_readiness(check, engines, session);
-                continue;
-            }
-            if runtime.capabilities().image_acquisition == ImageAcquisition::Build {
-                let tag = session.project_image_tag();
-                if !runtime.image_exists(&tag)? {
-                    return Err(
-                        crate::engine::error::EngineError::AgentRequiresProjectImage { tag }.into(),
-                    );
-                }
-            }
             // A stale installed image is not a missing image. In particular,
             // headless missing-image policy must not block refresh or retry a
             // failed refresh that deliberately retained the old image.
-            let present = runtime.image_exists(tag)?;
-            // Importing runtimes must also validate a cached image's source
+            let present = agent_engine.image_installed(&tag).await?;
+            // Importing runtimes also validate a cached image's source
             // provenance against this invocation's effective configuration.
-            if present && runtime.capabilities().image_acquisition != ImageAcquisition::Import {
-                Self::record_image_readiness(check, engines, session);
-                continue;
+            if !present || acquisition == ImageAcquisition::Import {
+                let runtime = engines.runtime.clone();
+                tokio::task::spawn_blocking(move || runtime.availability())
+                    .await
+                    .map_err(|e| {
+                        crate::engine::error::EngineError::Other(format!(
+                            "runtime availability worker failed: {e}"
+                        ))
+                    })??;
             }
-            if !runtime.is_available() {
-                return Err(CommandError::Other(
-                    "workflow prerequisite: agent runtime is unavailable".into(),
-                ));
-            }
-            if let Some(defaults) = headless.as_ref().filter(|_| {
-                !present && runtime.capabilities().image_acquisition == ImageAcquisition::Build
-            }) {
-                let default_available = runtime
-                    .image_exists(&session.agent_image_tag(&self.default_agent))
+            if let Some(defaults) = headless
+                .as_ref()
+                .filter(|_| !present && acquisition == ImageAcquisition::Build)
+            {
+                let default_available = agent_engine
+                    .image_installed(&session.agent_image_tag(&self.default_agent))
+                    .await
                     .unwrap_or(false);
                 if !defaults.agent_setup(default_available) {
                     return Err(CommandError::WorkflowPrerequisitesUnresolved {
@@ -189,39 +207,47 @@ impl WorkflowPreflightPlan {
                     });
                 }
             }
-            if runtime.capabilities().image_acquisition != ImageAcquisition::Kit {
-                if let Err(error) =
-                    crate::command::commands::workflow_preflight::ensure_agent_image(
-                        engines, agent, session, sink,
-                    )
-                    .await
-                {
-                    check.status = PrerequisiteStatus::Missing;
-                    check.explanation = error.to_string();
-                    // Name the full config keys and files that give the image a
-                    // source. Only when configuration has none: a configured
-                    // source that failed keeps its own error. Never prompts.
-                    if runtime.capabilities().image_acquisition == ImageAcquisition::Import {
-                        let is_default = agent == session.configured_agent().as_str();
-                        if let Some(guidance) =
-                            crate::data::config::image_source_setup::missing_image_source_guidance(
-                                session, tag, agent, is_default,
-                            )
-                        {
-                            check.explanation = guidance;
-                        }
+            // The one Layer 1 entry decides the rest, as for a launch: an
+            // installed image is kept, a missing one built; a repository's
+            // project base must already be installed, a project-owned setup
+            // folder's is built when missing; the image's CLI is checked.
+            if let Err(error) = crate::command::commands::workflow_preflight::ensure_agent_image(
+                engines, &agent, session, sink,
+            )
+            .await
+            {
+                let check = &mut report.checks[index];
+                check.status = PrerequisiteStatus::Missing;
+                check.explanation = error.to_string();
+                // Name the full config keys and files that give the image a
+                // source. Only when configuration has none: a configured
+                // source that failed keeps its own error. Never prompts.
+                if acquisition == ImageAcquisition::Import {
+                    let is_default = agent == session.configured_agent().as_str();
+                    if let Some(guidance) =
+                        crate::data::config::image_source_setup::missing_image_source_guidance(
+                            session, &tag, &agent, is_default,
+                        )
+                    {
+                        check.explanation = guidance;
                     }
-                    return Err(CommandError::WorkflowPrerequisitesUnresolved {
-                        report: Box::new(report.clone()),
-                    });
                 }
+                let error = CommandError::WorkflowPrerequisitesUnresolved {
+                    report: Box::new(report.clone()),
+                };
+                return Err(match &self.leader {
+                    Some((leader, origin)) if *leader == agent => origin.attribute(error),
+                    _ => error,
+                });
             }
-            Self::record_image_readiness(check, engines, session);
+            Self::record_image_readiness(&mut report.checks[index], engines, session).await;
         }
         Ok(())
     }
 
-    fn record_image_readiness(
+    /// Report the result of preparation for an image check (any other check
+    /// is left as is), decided on the blocking pool.
+    async fn record_image_readiness(
         check: &mut crate::data::workflow_prerequisites::PrerequisiteCheck,
         engines: &Engines,
         session: &Session,
@@ -229,14 +255,29 @@ impl WorkflowPreflightPlan {
         let WorkflowPrerequisite::AgentImage { agent, tag } = &check.prerequisite else {
             return;
         };
+        let (runtime, session, agent_name, image) = (
+            engines.runtime.clone(),
+            session.clone(),
+            agent.clone(),
+            tag.clone(),
+        );
+        let preparation = tokio::task::spawn_blocking(move || {
+            crate::engine::image_prep::workflow_image_preparation(
+                runtime,
+                &session,
+                &agent_name,
+                &image,
+            )
+        })
+        .await
+        .unwrap_or_else(|e| {
+            Err(crate::engine::error::EngineError::Other(format!(
+                "image readiness worker failed: {e}"
+            )))
+        });
         // Report the result of preparation, including warn-and-continue when
         // a refresh failed. Do not turn a retained stale image into success.
-        match crate::engine::image_prep::workflow_image_preparation(
-            engines.runtime.clone(),
-            session,
-            agent,
-            tag,
-        ) {
+        match preparation {
             Ok(None) => {
                 check.status = PrerequisiteStatus::Satisfied;
                 check.explanation = "image prepared for this workflow".into();
