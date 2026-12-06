@@ -1198,6 +1198,70 @@ async fn session_setup_is_one_pass_that_builds_exactly_the_hashed_recipe_bytes()
     assert_eq!(runtime.built().len(), 2);
 }
 
+/// An audit launcher that refuses, so the contract never starts an agent.
+struct RefusedAudits;
+#[async_trait::async_trait]
+impl crate::engine::agent::audit::AuditLauncher for RefusedAudits {
+    async fn build(
+        &self,
+        _: &crate::data::session::Session,
+        _: &crate::data::session::AgentName,
+        _: &crate::engine::agent::AgentRunOptions,
+        _: &mut dyn crate::engine::agent::AgentImageFrontend,
+    ) -> Result<crate::engine::agent::audit::BuiltAudit, crate::engine::error::EngineError> {
+        Err(EngineError::Other("audit refused in this contract".into()))
+    }
+}
+
+/// Round 7 finding 4: `ready --refresh` checks whether the project
+/// Dockerfile is customised through the recipe reader on the blocking pool.
+/// A FIFO there is refused (never opened, so the audit never hangs) and
+/// counted as customised, with the reader's refusal shown beside the usual
+/// warning.
+#[cfg(unix)]
+#[tokio::test]
+async fn refresh_audit_does_not_hang_on_a_fifo_dockerfile() {
+    use crate::engine::agent::image_freshness::test_runtime::BuildRuntime;
+    let sandbox = TestSandbox::for_test(TestCase::component(
+        "engine::ready::refresh_audit_does_not_hang_on_a_fifo_dockerfile",
+    ));
+    dockerfiles(&sandbox, &["claude"]);
+    let dockerfile = sandbox.work().join("Dockerfile.dev");
+    nix::unistd::mkfifo(&dockerfile, nix::sys::stat::Mode::from_bits_truncate(0o600)).unwrap();
+    let mut engine = building_engine(
+        &sandbox,
+        Arc::new(BuildRuntime::default()),
+        ready_policy(false),
+        Some(super::RefreshAudit {
+            launcher: Arc::new(RefusedAudits),
+            scope: None,
+            allow_docker: false,
+            non_interactive: true,
+        }),
+    );
+    engine.phase = ReadyPhase::RunningAudit;
+    let mut frontend = Frontend::default();
+    let next = tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        engine.step(&mut frontend),
+    )
+    .await
+    .expect("a FIFO Dockerfile must not block the audit")
+    .unwrap();
+    assert_eq!(next, ReadyPhase::RebuildingAfterAudit);
+    let texts: Vec<_> = frontend.messages.iter().map(|m| m.text.as_str()).collect();
+    assert!(
+        texts.iter().any(|t| t.contains("cannot be used")),
+        "{texts:?}"
+    );
+    assert!(
+        texts
+            .iter()
+            .any(|t| t.contains("has been customised; audit may overwrite changes.")),
+        "{texts:?}"
+    );
+}
+
 /// Round-4 F4: `ready --refresh` reports the audit image's typed failure
 /// (here the base image's build failure), never a generic stand-in.
 #[tokio::test]

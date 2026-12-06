@@ -232,11 +232,11 @@ impl AgentImagePreparer {
         let installed_agent = {
             let (inputs, agent) = (inputs.clone(), agent.to_string());
             self.blocking(move || {
-                let Some(bytes) = inputs.read_agent_recipe(&agent)? else {
+                let Some(recipe) = inputs.read_agent_recipe(&agent)? else {
                     return Ok(None);
                 };
                 Ok::<_, EngineError>(
-                    parent_id.map(|parent_id| inputs.agent_inputs(&agent, &bytes, &parent_id)),
+                    parent_id.map(|parent_id| inputs.agent_inputs(&agent, &recipe, &parent_id)),
                 )
             })
             .await
@@ -498,14 +498,14 @@ impl AgentImagePreparer {
                 project_tag.clone(),
             );
             self.blocking(move || {
-                let bytes = inputs.read_agent_recipe(&agent)?.ok_or_else(|| {
+                let recipe = inputs.read_agent_recipe(&agent)?.ok_or_else(|| {
                     EngineError::AgentDockerfileMissing {
                         path: inputs.agent_dockerfile(&agent),
                         agent: agent.clone(),
                     }
                 })?;
-                let expected = inputs.agent_inputs(&agent, &bytes, &parent_id);
-                inputs.stage_agent(&agent, &reference, &bytes, &base, expected, no_cache)
+                let expected = inputs.agent_inputs(&agent, &recipe, &parent_id);
+                inputs.stage_agent(&agent, &reference, &recipe, &base, expected, no_cache)
             })
             .await
             .and_then(|staged| staged)

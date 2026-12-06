@@ -226,15 +226,15 @@ pub(super) async fn agents_for_lease(
             // lease's project image.
             let staged = builder
                 .blocking(move || {
-                    let bytes = inputs.read_agent_recipe(&agent)?.ok_or_else(|| {
+                    let recipe = inputs.read_agent_recipe(&agent)?.ok_or_else(|| {
                         crate::engine::error::EngineError::AgentDockerfileMissing {
                             path: inputs.agent_dockerfile(&agent),
                             agent: agent.clone(),
                         }
                     })?;
-                    let mut hash = inputs.agent_inputs(&agent, &bytes, &base);
+                    let mut hash = inputs.agent_inputs(&agent, &recipe, &base);
                     if !crate::data::image_inputs::resolve_copy_sources(&String::from_utf8_lossy(
-                        &bytes,
+                        &recipe.bytes,
                     ))
                     .is_empty()
                     {
@@ -242,7 +242,7 @@ pub(super) async fn agents_for_lease(
                         hash = hash.scoped_to_lease(&lease_id);
                     }
                     let tag = crate::data::image_tags::lease_agent_image_tag(&agent_repo, &hash, &agent);
-                    inputs.stage_agent(&agent, &tag, &bytes, &base, hash, false)
+                    inputs.stage_agent(&agent, &tag, &recipe, &base, hash, false)
                 })
                 .await
                 .and_then(|staged| staged)

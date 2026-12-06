@@ -185,16 +185,28 @@ The following rules refine the project contract below:
   for the builtin runtime's local-builder source builds (base and agent, including a
   project-owned root's) and for a worker lease's content-keyed project and agent images, whose
   checkout recipes are read as agent-writable setup (`SessionImageInputs::confined`: bounded,
-  regular files, never through a link) and staged with the recipe's own `.dockerignore`. A
-  builder never labels a build by re-reading its recipe.
+  regular files, never through a link). A builder never labels a build by re-reading its
+  recipe.
   Every recipe host read (preview and provisioning of generated recipes, readiness hashes,
-  refreshes, staged builds) goes through one reader, `image_freshness::RecipeReader`. For
-  agent-writable setup it opens the recipe and its `.dockerignore` through
-  `DirBuildContext::open_file`: a held root, no-follow on every component (a link in a parent
-  component such as `runtime.dockerfile = "link/Dockerfile"` is refused, not just a linked final
-  file), reparse points refused on Windows, regular files only (a FIFO or device is never
-  opened), at most 1 MiB; a refusal is `ImageRecipeUnusable`. The lease path reads its agent
-  recipes through the same reader on the blocking pool.
+  refreshes, staged builds, `ready --refresh`'s customised-Dockerfile check) goes through one
+  reader, `image_freshness::RecipeReader`, for every root. A repository is mounted read-write
+  into its agents' containers, so its recipes and links are agent-writable too. The reader opens
+  each recipe and both of its ignore files (the root `.dockerignore` and
+  `<recipe>.dockerignore`) through `DirBuildContext::open_file`: a held root, no-follow on every
+  component, reparse points refused on Windows, regular files only (a FIFO, device or
+  directory is never opened), at most 1 MiB; a refusal is `ImageRecipeUnusable`, whose text
+  never carries file contents. A project-owned setup folder and a worker lease's checkout
+  follow no link at all (a link in a parent component such as
+  `runtime.dockerfile = "link/Dockerfile"` is refused, not just a linked final file). A
+  repository follows a link only when it resolves lexically to a path inside the canonical
+  repository root; that path is then opened no-follow, so a link swapped in after resolution is
+  refused, and a link (or a configured path) out of the root is refused, never read. The lease
+  path reads its agent recipes through the same reader on the blocking pool.
+  The ignore policy is part of the same single read: both ignore files are read with the
+  recipe, those bytes are what the inputs hash covers, and the effective policy (the
+  recipe-specific one, else the root's, else empty) is always written beside the staged copy
+  as `<staged>.dockerignore`, so the builder never reads a live ignore file that could have
+  changed after hashing.
   Guest links do not grant host access; host readers never follow a link out of the setup root.
 - Approval binds UUID, canonical folder identity, metadata digest and authorizing principal/scope.
   Every typed edit requires an approved base and reauthorizes the entire result; a rename cannot

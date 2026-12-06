@@ -278,19 +278,129 @@ pub fn agent_inputs_hash_at(
     )))
 }
 
-/// [`agent_inputs_hash_at`] for the agent recipe `.awman/Dockerfile.<agent>`
-/// of the build context rooted at `root`.
-pub fn agent_inputs_hash_in(
-    root: &std::path::Path,
-    agent: &str,
+/// The two ignore policies a build of one recipe can use, as the recipe
+/// reader read them once: the context root's `.dockerignore` and the
+/// recipe-specific `<recipe>.dockerignore` (`None` when absent). The inputs
+/// hash covers exactly these bytes ([`project_inputs_with`],
+/// [`agent_inputs_hash_with`]) and a staged build is given exactly
+/// [`Self::effective`], so the builder never reads a live ignore file.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct IgnorePolicies {
+    pub root: Option<Vec<u8>>,
+    pub recipe: Option<Vec<u8>>,
+}
+
+impl IgnorePolicies {
+    /// The policy the builder applies: the recipe-specific one takes
+    /// precedence over the context root's; empty when there is neither.
+    pub fn effective(&self) -> &[u8] {
+        self.recipe
+            .as_deref()
+            .or(self.root.as_deref())
+            .unwrap_or_default()
+    }
+}
+
+/// `context` with its two ignore files answered from `policies` instead of
+/// the live tree, so hashing reads the same policy bytes a build is staged
+/// with. Every other path is `context`'s own.
+struct WithIgnorePolicies<'a> {
+    context: &'a dyn BuildContext,
+    recipe_ignore: String,
+    policies: &'a IgnorePolicies,
+}
+
+impl<'a> WithIgnorePolicies<'a> {
+    fn new(
+        context: &'a dyn BuildContext,
+        dockerfile_path: &str,
+        policies: &'a IgnorePolicies,
+    ) -> Self {
+        Self {
+            context,
+            recipe_ignore: format!("{}.dockerignore", dockerfile_path.replace('\\', "/")),
+            policies,
+        }
+    }
+
+    /// `Some(policy)` when `rel` names one of the two ignore files.
+    fn policy(&self, rel: &str) -> Option<Option<&[u8]>> {
+        if rel == self.recipe_ignore {
+            Some(self.policies.recipe.as_deref())
+        } else if rel == ".dockerignore" {
+            Some(self.policies.root.as_deref())
+        } else {
+            None
+        }
+    }
+}
+
+impl BuildContext for WithIgnorePolicies<'_> {
+    fn kind(&self, rel: &str) -> ContextEntry {
+        match self.policy(rel) {
+            Some(Some(_)) => ContextEntry::File,
+            Some(None) => ContextEntry::Missing,
+            None => self.context.kind(rel),
+        }
+    }
+
+    fn read(&self, rel: &str) -> std::io::Result<Vec<u8>> {
+        match self.policy(rel) {
+            Some(Some(bytes)) => Ok(bytes.to_vec()),
+            Some(None) => Err(std::io::ErrorKind::NotFound.into()),
+            None => self.context.read(rel),
+        }
+    }
+
+    fn digest(&self, rel: &str, budget: &mut u64) -> Result<(String, bool), UnresolvedReason> {
+        match self.policy(rel) {
+            Some(Some(bytes)) => {
+                if *budget == 0 {
+                    return Err(UnresolvedReason::TooLarge);
+                }
+                take_budget(budget, bytes.len() as u64)?;
+                Ok((sha256_hex(bytes), false))
+            }
+            Some(None) => Err(UnresolvedReason::Unreadable),
+            None => self.context.digest(rel, budget),
+        }
+    }
+
+    fn list(&self, rel: &str) -> std::io::Result<Vec<String>> {
+        self.context.list(rel)
+    }
+}
+
+/// [`project_inputs_at`] with both ignore policies taken from `ignores`
+/// (read once with the recipe) instead of from `context`.
+pub fn project_inputs_with(
+    dockerfile: Option<&[u8]>,
+    context: &dyn BuildContext,
+    dockerfile_path: &str,
+    ignores: &IgnorePolicies,
+) -> ProjectInputs {
+    project_inputs_at(
+        dockerfile,
+        &WithIgnorePolicies::new(context, dockerfile_path, ignores),
+        dockerfile_path,
+    )
+}
+
+/// [`agent_inputs_hash_at`] with both ignore policies taken from `ignores`
+/// (read once with the recipe) instead of from `context`. A recipe without
+/// local `COPY`/`ADD` sources still hashes exactly as [`agent_inputs_hash`].
+pub fn agent_inputs_hash_with(
     agent_dockerfile: &[u8],
     project_image_id: &str,
+    context: &dyn BuildContext,
+    dockerfile_path: &str,
+    ignores: &IgnorePolicies,
 ) -> InputsHash {
     agent_inputs_hash_at(
         agent_dockerfile,
         project_image_id,
-        &DirBuildContext::new(root),
-        &format!(".awman/Dockerfile.{agent}"),
+        &WithIgnorePolicies::new(context, dockerfile_path, ignores),
+        dockerfile_path,
     )
 }
 
