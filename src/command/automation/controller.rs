@@ -242,9 +242,12 @@ fn store_error(e: crate::data::error::DataError) -> String {
 impl ExecutionController {
     /// Reserve the execution durably and register its cell. The returned
     /// handle owns the execution until [`OwnedExecution::finish`].
-    pub fn start(self: &Arc<Self>, launch: ControllerLaunch) -> Result<OwnedExecution, String> {
+    pub fn start(
+        self: &Arc<Self>,
+        launch: ControllerLaunch,
+    ) -> Result<OwnedExecution, crate::data::error::DataError> {
         if let Some(events) = &launch.host.events {
-            events.ensure_available().map_err(store_error)?;
+            events.ensure_available()?;
         }
         let ControllerLaunch {
             host,
@@ -263,10 +266,7 @@ impl ExecutionController {
         let snapshot = admission.snapshot().clone();
         // Liveness first: recovery never finalizes an execution whose
         // owner still holds this lease.
-        let lease = host
-            .store
-            .acquire_lease(&execution_id)
-            .map_err(store_error)?;
+        let lease = host.store.acquire_lease(&execution_id)?;
         reserve_execution_record(
             &host,
             &execution_id,
@@ -275,9 +275,8 @@ impl ExecutionController {
             runtime,
             requested_native,
             &timeouts,
-        )
-        .map_err(store_error)?;
-        let next_ordinal = next_turn_ordinal(&host.store, &host.command_id).map_err(store_error)?;
+        )?;
+        let next_ordinal = next_turn_ordinal(&host.store, &host.command_id)?;
         let startup = timeouts.startup.to_duration();
         let cell = Arc::new(Cell {
             execution_id: execution_id.clone(),

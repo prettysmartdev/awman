@@ -20,7 +20,7 @@ use crate::frontend::cli::command_frontend::CliFrontend;
 
 fn read_line_or_default(default_letter: char) -> char {
     let mut buf = String::new();
-    if std::io::stdin().read_line(&mut buf).is_err() {
+    if super::helpers::read_input_line(&mut buf).is_err() {
         return default_letter;
     }
     buf.trim().chars().next().unwrap_or(default_letter)
@@ -54,7 +54,7 @@ impl WorktreeLifecycleFrontend for CliFrontend {
             'c' | 'C' => {
                 eprintln!("awman: commit message (default \"{suggested_message}\"):");
                 let mut buf = String::new();
-                let _ = std::io::stdin().read_line(&mut buf);
+                let _ = super::helpers::read_input_line(&mut buf);
                 let trimmed = buf.trim();
                 let message = if trimmed.is_empty() {
                     suggested_message.to_string()
@@ -148,7 +148,7 @@ impl WorktreeLifecycleFrontend for CliFrontend {
         }
         eprintln!("awman: commit message (default \"{suggested_message}\", empty to skip):");
         let mut buf = String::new();
-        if std::io::stdin().read_line(&mut buf).is_err() {
+        if super::helpers::read_input_line(&mut buf).is_err() {
             return Ok(None);
         }
         let trimmed = buf.trim();
@@ -206,7 +206,7 @@ impl WorktreeLifecycleFrontend for CliFrontend {
             return Ok(self.headless.launch_merge_fix_agent());
         }
         eprintln!("{}", failure.prompt_body(MERGE_FIX_PROMPT_OUTPUT_LINES));
-        eprintln!("awman: {}", failure.prompt_title());
+        eprintln!("awman: {} [y/N]", failure.prompt_title());
         let ch = read_line_or_default('n');
         Ok(matches!(ch, 'y' | 'Y'))
     }

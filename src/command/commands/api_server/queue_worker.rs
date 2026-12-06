@@ -645,18 +645,19 @@ pub(crate) fn recover_automation_executions(
             }
             _ => None,
         };
-        let (status, kind, exit_code, failure_record) = match &end_failure {
-            _ if cancelled => (
-                CommandStatus::Cancelled,
-                CommandStatusKind::Aborted,
-                130,
-                None,
-            ),
-            None => (CommandStatus::Done, CommandStatusKind::Done, 0, None),
+        // The provider's exit died with the process: the one automation
+        // exit rule decides from the cancellation and the failure.
+        let exit_code = crate::command::automation::launch::automation_exit_code(
+            crate::command::automation::launch::ProviderExit::Unknown,
+            cancelled,
+            end_failure.is_some(),
+        );
+        let (status, kind, failure_record) = match &end_failure {
+            _ if cancelled => (CommandStatus::Cancelled, CommandStatusKind::Aborted, None),
+            None => (CommandStatus::Done, CommandStatusKind::Done, None),
             Some(f) => (
                 CommandStatus::Error,
                 CommandStatusKind::Error,
-                1,
                 Some(failure(
                     crate::data::fs::api_db::failure_stages::STEP,
                     crate::data::agent_failure::ALL

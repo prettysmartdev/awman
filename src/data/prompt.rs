@@ -20,7 +20,7 @@
 //! constructs a `D` from a string.
 
 /// One selectable answer.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Choice<D> {
     /// The key a terminal frontend accepts for this choice. Unique within a
     /// prompt — [`Prompt::new`] is where that is checked.
@@ -43,7 +43,7 @@ impl<D> Choice<D> {
 }
 
 /// A question with a fixed set of answers.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Prompt<D> {
     /// One line, shown as the dialog's title or the first line of a CLI
     /// prompt.
@@ -66,6 +66,8 @@ pub struct Prompt<D> {
     /// | `prompts::agents_kill_confirm` | `Keep` | Walking away from a confirmation is a refusal; Esc must not stop an agent. |
     /// | `prompts::agent_trust_confirm` | `Decline` | Walking away from an approval is a refusal; a dismissal must never trust a definition. |
     /// | `prompts::dockerfile_setup` | `CreateNew` | The only choice that leaves `init` able to finish, it matches every headless profile, and it writes a file the user can replace or delete. |
+    /// | `prompts::mount_scope` | `Abort` | Walking away mounts nothing. |
+    /// | `prompts::agent_auth` | `DeclineOnce` | Walking away injects no credential and records no answer, so the question is asked again. |
     ///
     /// | `prompts::prerequisite_identity`, `_identity_persist` | `Continue`, `RunOnly` | Dismissal grants or persists nothing. |
     /// | `prompts::prerequisite_ssh`, `_token_consent`, `_token_source`, `_acquire_approval` | Decline | Credentials and host commands require explicit consent. |

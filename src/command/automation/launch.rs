@@ -87,7 +87,11 @@ pub fn prepare_channel(
     }
     ChannelMount::create(&session.env().temp_dir(), profile.execution_id().clone())
         .map(Some)
-        .map_err(|e| CommandError::Other(format!("create the automation channel: {e}")))
+        .map_err(|e| {
+            CommandError::Data(crate::data::error::DataError::Other(format!(
+                "create the automation channel: {e}"
+            )))
+        })
 }
 
 /// Where an automation execution is hosted, as the launching frontend
@@ -215,8 +219,11 @@ impl ForegroundRecord {
                 CommandStatus::Error
             },
             exit_code,
-            result_json: serde_json::to_string(&result)
-                .map_err(|e| CommandError::Other(e.to_string()))?,
+            result_json: serde_json::to_string(&result).map_err(|e| {
+                CommandError::Data(crate::data::error::DataError::Other(format!(
+                    "serialize the foreground command result: {e}"
+                )))
+            })?,
             finished_at: chrono::Utc::now().to_rfc3339(),
         };
         if !self
@@ -239,14 +246,16 @@ impl ForegroundRecord {
     }
 }
 
-/// A started automation execution and its foreground record, if any.
+/// A started automation execution.
 pub struct AutomationRun {
     pub owned: OwnedExecution,
     pub osc_enabled: bool,
     channel: Option<ChannelMount>,
     /// The saved output-drain budget (agents.automation.outputDrainTimeout).
     drain: std::time::Duration,
-    foreground: Option<ForegroundRecord>,
+    /// Where [`finish`](Self::finish) leaves the provider's exit for the
+    /// foreground record's completion.
+    exit: ExitSlot,
 }
 
 /// Inputs to [`start`].
@@ -324,8 +333,11 @@ pub fn start(request: StartRequest<'_>) -> Result<AutomationRun, CommandError> {
             runtime: request.runtime,
             initial_task: request.initial_task,
         })
-        .map_err(CommandError::Other)?;
-    if let Err(error) = bind_profile_completion(request.profile, completion_host, foreground) {
+        .map_err(CommandError::Data)?;
+    let exit = ExitSlot::default();
+    if let Err(error) =
+        bind_profile_completion(request.profile, completion_host, foreground, exit.clone())
+    {
         owned.clone().abandon();
         return Err(error);
     }
@@ -334,7 +346,7 @@ pub fn start(request: StartRequest<'_>) -> Result<AutomationRun, CommandError> {
         osc_enabled,
         channel: request.channel,
         drain: timeouts.output_drain.to_duration(),
-        foreground: None,
+        exit,
     })
 }
 
@@ -354,33 +366,16 @@ impl AutomationRun {
             Ok(info) => (Some(info.exit_code), None),
             Err(e) => (None, Some(e.to_string())),
         };
+        self.exit.set(ProviderExit::of(exit_code));
         // The terminal's exit follows the stored command result: the daemon's
-        // queue worker publishes it (command_finalized); a foreground run
-        // stores its own record first.
-        let mut finished = self.owned.finish_deferred(ExitFacts {
+        // queue worker publishes it, and a foreground run's record is stored
+        // once settings-profile cleanup confirms (`bind_profile_completion`).
+        self.owned.finish_deferred(ExitFacts {
             exit_code,
             wait_error,
             output_status: output,
             cleanup_status: cleanup,
-        });
-        if let Some(record) = &self.foreground {
-            let code = if finished.failure.is_some() {
-                exit_code.filter(|c| *c != 0).unwrap_or(1)
-            } else {
-                exit_code.unwrap_or(0)
-            };
-            match record.finish(&finished, code) {
-                Ok(result) => self
-                    .owned
-                    .controller()
-                    .command_finalized(&record.command, &result),
-                Err(error) => {
-                    finished.storage_failed(&error.to_string());
-                    self.owned.clone().abandon();
-                }
-            }
-        }
-        finished
+        })
     }
 }
 
@@ -614,7 +609,9 @@ pub struct HeadlessRun {
     host: AutomationHost,
     snapshot: AutomationSnapshot,
     turn: crate::data::automation_records::TurnRecord,
-    foreground: Option<ForegroundRecord>,
+    /// Where the finish leaves the provider's exit for the foreground
+    /// record's completion.
+    exit: ExitSlot,
     timeouts: crate::data::config::agents::AutomationTimeouts,
     /// The absolute startup deadline, set when the launch operation begins.
     startup_deadline: Option<tokio::time::Instant>,
@@ -667,7 +664,12 @@ impl HeadlessRun {
             &timeouts,
             task,
         )?;
-        bind_profile_completion(request.profile, completion_host, foreground)?;
+        bind_profile_completion(
+            request.profile,
+            completion_host,
+            foreground,
+            run.exit.clone(),
+        )?;
         Ok(run)
     }
 
@@ -738,7 +740,7 @@ impl HeadlessRun {
             host,
             snapshot,
             turn,
-            foreground: None,
+            exit: ExitSlot::default(),
             timeouts: timeouts.clone(),
             startup_deadline: None,
             stop_failure: None,
@@ -926,6 +928,7 @@ impl HeadlessRun {
             Ok(())
         })();
         let exit_code = exit.as_ref().ok().copied();
+        self.exit.set(ProviderExit::of(exit_code));
         let (mut result, mut failure) = headless_result(observed, exit, StatusSupport::Full);
         if let Some(events) = &self.host.events {
             let redaction = events.redaction();
@@ -1048,29 +1051,67 @@ impl HeadlessRun {
         if let Some(sink) = &self.host.finished {
             sink(&finished.automation, finished.final_message.as_deref());
         }
-        if let Some(record) = &self.foreground {
-            let code =
-                foreground_exit_code(exit_code, finished.cancelled, finished.failure.is_some());
-            if let Err(error) = record.finish(&finished, code) {
-                finished.storage_failed(&error.to_string());
-            }
-            // The command result is stored: the execution is no longer live.
-            drop(self.lease.take());
-        } else {
-            // The daemon stores the result later; keep the lease until then.
-            super::controller::global().hold_lease(&self.host.command_id, self.lease.take());
-        }
+        // The command result is stored later (by the daemon, or by a
+        // foreground run's profile completion); keep the lease until then.
+        super::controller::global().hold_lease(&self.host.command_id, self.lease.take());
         finished
     }
 }
 
-/// The exit code a foreground automation run stores: the session's one exit
-/// rule ([`session_exit_code_of`]: a provider's nonzero exit first, then a
-/// cancellation), except that a failed automation never reports success.
+/// The provider's exit, as the stored command's exit code needs it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ProviderExit {
+    /// The provider exited with this code.
+    Code(i32),
+    /// Waiting for the provider's exit failed.
+    WaitFailed,
+    /// This process never saw the exit: crash recovery, or a run whose
+    /// profile cleanup ended before it finished.
+    Unknown,
+}
+
+impl ProviderExit {
+    /// A wait's result: the code, or `WaitFailed` without one.
+    fn of(exit_code: Option<i32>) -> Self {
+        exit_code.map_or(Self::WaitFailed, Self::Code)
+    }
+}
+
+/// The provider's exit, handed from a run's finish to the completion that
+/// stores a foreground command after settings-profile cleanup. Empty means
+/// [`ProviderExit::Unknown`].
+#[derive(Debug, Clone, Default)]
+struct ExitSlot(Arc<std::sync::Mutex<Option<ProviderExit>>>);
+
+impl ExitSlot {
+    fn set(&self, exit: ProviderExit) {
+        *self.0.lock().unwrap_or_else(|p| p.into_inner()) = Some(exit);
+    }
+
+    fn get(&self) -> ProviderExit {
+        self.0
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .unwrap_or(ProviderExit::Unknown)
+    }
+}
+
+/// The exit code a stored automation command reports — the one rule for a
+/// foreground run, its profile completion and the daemon's crash recovery.
+/// It is the session's exit rule ([`session_exit_code_of`]: a provider's
+/// nonzero exit first, then a cancellation, and a failed wait is 1), except
+/// that a failed automation never reports success. With the exit
+/// [`Unknown`](ProviderExit::Unknown) there is no provider code to report
+/// first, so the cancellation and the failure decide.
 ///
 /// [`session_exit_code_of`]: crate::engine::agent_runtime::session::session_exit_code_of
-fn foreground_exit_code(exit_code: Option<i32>, cancelled: bool, failed: bool) -> i32 {
-    match crate::engine::agent_runtime::session::session_exit_code_of(exit_code, cancelled) {
+pub(crate) fn automation_exit_code(exit: ProviderExit, cancelled: bool, failed: bool) -> i32 {
+    let code = match exit {
+        ProviderExit::Code(code) => Some(code),
+        ProviderExit::WaitFailed => None,
+        ProviderExit::Unknown => Some(0),
+    };
+    match crate::engine::agent_runtime::session::session_exit_code_of(code, cancelled) {
         0 if failed => 1,
         code => code,
     }
@@ -1140,6 +1181,7 @@ fn bind_profile_completion(
     profile: &ProfileSession,
     host: AutomationHost,
     foreground: Option<ForegroundRecord>,
+    exit: ExitSlot,
 ) -> Result<(), CommandError> {
     let id = profile.execution_id().clone();
     let cleanup_store = host.store.clone();
@@ -1153,13 +1195,19 @@ fn bind_profile_completion(
         if let Some(record) = foreground {
             let e = host.store.read_execution(&id)?;
             if let Some(automation) = e.final_assurance {
-                let row = record
-                    .db
-                    .get_command(&record.command_id)?
-                    .ok_or_else(|| CommandError::Other("missing foreground command".into()))?;
+                let row = record.db.get_command(&record.command_id)?.ok_or_else(|| {
+                    CommandError::Data(crate::data::error::DataError::Other(format!(
+                        "foreground command {} is missing from the data-home database",
+                        record.command_id
+                    )))
+                })?;
                 let committed: crate::data::fs::api_db::CommandResult =
-                    serde_json::from_str(row.result.as_deref().unwrap_or("{}"))
-                        .map_err(|e| CommandError::Other(e.to_string()))?;
+                    serde_json::from_str(row.result.as_deref().unwrap_or("{}")).map_err(|e| {
+                        CommandError::Data(crate::data::error::DataError::Other(format!(
+                            "read foreground command {}'s result: {e}",
+                            record.command_id
+                        )))
+                    })?;
                 let finished = FinishedExecution {
                     automation,
                     final_message: committed.final_message,
@@ -1169,13 +1217,11 @@ fn bind_profile_completion(
                         .is_some_and(|f| f.code == "cancelled"),
                     failure: e.end_failure,
                 };
-                let code = if finished.cancelled {
-                    130
-                } else if finished.failure.is_some() {
-                    1
-                } else {
-                    0
-                };
+                let code = automation_exit_code(
+                    exit.get(),
+                    finished.cancelled,
+                    finished.failure.is_some(),
+                );
                 let result = record.finish(&finished, code)?;
                 global().command_finalized(&record.command, &result);
             }
@@ -1187,33 +1233,56 @@ fn bind_profile_completion(
 }
 
 #[cfg(test)]
-mod foreground_exit_code_tests {
-    use super::foreground_exit_code;
+mod automation_exit_code_tests {
+    use super::{automation_exit_code, ExitSlot, ProviderExit};
     use crate::data::command_status::CANCELLED_EXIT_CODE;
+    use ProviderExit::{Code, Unknown, WaitFailed};
 
     /// One exit rule: a provider's nonzero exit is reported even for a
-    /// cancelled run; a clean or unknown exit of a cancelled run is the
-    /// cancellation code; a failed automation is never 0.
+    /// cancelled run; a clean, failed-wait or unknown exit of a cancelled
+    /// run is the cancellation code; a failed automation is never 0.
     #[test]
-    fn a_foreground_run_stores_the_session_exit_rule() {
+    fn every_stored_automation_command_uses_the_session_exit_rule() {
         for (exit, cancelled, failed, expected) in [
-            (Some(0), false, false, 0),
-            (Some(3), false, false, 3),
-            (Some(0), false, true, 1),
-            (Some(4), false, true, 4),
-            (None, false, false, 1),
-            (None, false, true, 1),
-            (Some(0), true, false, CANCELLED_EXIT_CODE),
-            (Some(0), true, true, CANCELLED_EXIT_CODE),
-            (None, true, true, CANCELLED_EXIT_CODE),
-            (Some(2), true, false, 2),
-            (Some(2), true, true, 2),
+            (Code(0), false, false, 0),
+            (Code(3), false, false, 3),
+            (Code(0), false, true, 1),
+            (Code(4), false, true, 4),
+            (WaitFailed, false, false, 1),
+            (WaitFailed, false, true, 1),
+            (Code(0), true, false, CANCELLED_EXIT_CODE),
+            (Code(0), true, true, CANCELLED_EXIT_CODE),
+            (WaitFailed, true, true, CANCELLED_EXIT_CODE),
+            (Code(2), true, false, 2),
+            (Code(2), true, true, 2),
+            // Recovery, or a completion that never saw the exit: only the
+            // cancellation and the failure are known.
+            (Unknown, false, false, 0),
+            (Unknown, false, true, 1),
+            (Unknown, true, false, CANCELLED_EXIT_CODE),
+            (Unknown, true, true, CANCELLED_EXIT_CODE),
         ] {
             assert_eq!(
-                foreground_exit_code(exit, cancelled, failed),
+                automation_exit_code(exit, cancelled, failed),
                 expected,
                 "exit {exit:?}, cancelled {cancelled}, failed {failed}"
             );
         }
+    }
+
+    /// The profile completion reads what the run's finish left: the
+    /// provider's own nonzero exit is not dropped, and nothing left is
+    /// "unknown", never a success for a failed run.
+    #[test]
+    fn the_profile_completion_reads_the_exit_the_run_left() {
+        let slot = ExitSlot::default();
+        let completion = slot.clone();
+        assert_eq!(completion.get(), Unknown);
+        assert_eq!(automation_exit_code(completion.get(), false, true), 1);
+        slot.set(ProviderExit::of(Some(7)));
+        assert_eq!(automation_exit_code(completion.get(), false, true), 7);
+        assert_eq!(automation_exit_code(completion.get(), true, false), 7);
+        slot.set(ProviderExit::of(None));
+        assert_eq!(automation_exit_code(completion.get(), false, false), 1);
     }
 }

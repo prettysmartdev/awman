@@ -322,7 +322,7 @@ async fn invalid_or_unsupported_git_auth_is_refused_before_anything_is_persisted
             json!({"session_type":"local","workdir":s.work(),
                 "git_auth":{"kind":"token","token":secret}}),
             400,
-            "invalid_request",
+            "session_field_remote_only",
         ),
     ] {
         let (got, response) = server

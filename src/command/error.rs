@@ -26,15 +26,15 @@ pub enum CommandError {
         "project not found: {name}; run `awman project list` and select an existing name or ID"
     )]
     ProjectNotFound { name: String },
-    #[error("project {name} unavailable ({code}): {reason}; ask the local owner to inspect it with `awman project show NAME`, resolve the reported problem, then retry")]
+    #[error("project {name} unavailable ({code}): {reason}; ask the local owner to inspect it with `awman project show {}`, resolve the reported problem, then retry", crate::command::project::actions::shell_quote(name))]
     ProjectUnavailable {
         name: String,
         code: ProjectErrorCode,
         reason: String,
     },
-    #[error("project {name} needs metadata approval; ask the local owner to run `awman project approve NAME` to review its bindings and setup source before approving")]
+    #[error("project {name} needs metadata approval; ask the local owner to run `awman project approve {}` to review its bindings and setup source before approving", crate::command::project::actions::shell_quote(name))]
     ProjectNeedsApproval { name: String },
-    #[error("project {name} changed; review its latest bindings and settings with `awman project show NAME`, then retry")]
+    #[error("project {name} changed; review its latest bindings and settings with `awman project show {}`, then retry", crate::command::project::actions::shell_quote(name))]
     ProjectRevisionConflict { name: String },
     #[error("project binding {slug} is unauthorized: {reason}; choose a directory this caller is allowed to use, or ask the local owner to review the project")]
     ProjectBindingUnauthorized { slug: String, reason: String },

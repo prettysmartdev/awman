@@ -1556,21 +1556,20 @@ Ctrl+W works at any time when a workflow is active in the current tab — there 
 If an agent step's container exits unexpectedly, awman does **not** end the workflow. It opens the control board with the failure attached, so you can recover in place:
 
 ```
-╭──── Workflow Control — step failed ────╮
-│ Failed step: implement                 │
-│   Exit code: 1                         │
-│   Ran for 214s                         │
-│                                        │
-│    ↑ Restart failed step               │
-│                                        │
-│ ← Cancel to prev  → Skip to 'review'   │
-│                                        │
-│    ↓ Next: same container              │
-│      the failed step's container has   │
-│      exited                            │
-│                                        │
-│ [^C] Cancel workflow   [Esc] Pause     │
-╰────────────────────────────────────────╯
+╭───────── Workflow Control — step failed ─────────╮
+│ Failed step: implement                           │
+│   Exit code: 1                                   │
+│   Ran for 214s                                   │
+│                                                  │
+│    ↑ Restart failed step                         │
+│                                                  │
+│ ← Cancel to previous step   → Skip to 'review'   │
+│                                                  │
+│    ↓ Next: same container                        │
+│      the failed step's container has stopped     │
+│                                                  │
+│ [^C] Cancel workflow   [Esc] Pause               │
+╰──────────────────────────────────────────────────╯
 ```
 
 | Key | Effect |
@@ -1892,7 +1891,7 @@ When an action is unavailable, the reason is shown alongside it rather than just
 
 In a final group, dismissing the review board leaves every agent running. Use Ctrl-S to switch among their containers, then Ctrl-W to reopen the board and finish. If you prompt an agent and it reports `working` again, Finish becomes unavailable and the board does not open automatically until every remaining agent returns to `done` or `idle`. Earlier groups keep their usual per-step controls.
 
-**Retrying a failed step mid-group.** If a step in the group fails while its peers are still running, opening the control board (Ctrl-W) adds a red `(r)etry failed step <name>` line below the arrow options. Press **r** to relaunch that step immediately, alongside the peers that are still running. If more than one step has failed, the board offers the earliest failure first. Any failure you don't retry this way still gets its usual recovery board after the whole group finishes.
+**Retrying a failed step mid-group.** If a step in the group fails while its peers are still running, opening the control board (Ctrl-W) adds a red `[r] Retry failed step '<name>'` line below the arrow options (the web shows a **Retry failed step** button). Press **r** to relaunch that step immediately, alongside the peers that are still running. If more than one step has failed, the board offers the earliest failure first. Any failure you don't retry this way still gets its usual recovery board after the whole group finishes.
 
 ---
 

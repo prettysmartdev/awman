@@ -14,9 +14,6 @@ impl CleanCommandFrontend for InstanceCommandFrontend {
             title: "Confirm clean".to_string(),
             body: summary.render(),
         })?;
-        Ok(matches!(
-            response,
-            DialogResponse::Yes | DialogResponse::Char('y')
-        ))
+        Ok(matches!(response, DialogResponse::Yes))
     }
 }

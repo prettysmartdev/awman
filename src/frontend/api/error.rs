@@ -144,38 +144,6 @@ impl ApiError {
         }
     }
 
-    /// Catalogue parsing always rejects at admission with HTTP 400.
-    pub fn command_validation(error: &CommandError) -> Self {
-        match error {
-            CommandError::UnknownCommand { .. } | CommandError::UnknownFlag { .. } => {
-                Self::from_command_error(error)
-            }
-            _ => Self::invalid_request(error.to_string()),
-        }
-    }
-
-    /// Session validation historically treats all other failures as bad input.
-    pub fn session_creation(error: &CommandError) -> Self {
-        use crate::engine::error::EngineError;
-        match error {
-            CommandError::SessionWorkdirNotAllowed { .. }
-            | CommandError::Engine(EngineError::AgentDefinitionUntrusted { .. })
-            | CommandError::Engine(EngineError::UnknownAgent { .. })
-            | CommandError::GitAuthUnsupportedUrl { .. }
-            | CommandError::GitAuthUnsupportedPlatform
-            | CommandError::GitAuthInvalid { .. }
-            | CommandError::GitAuthFailed { .. }
-            | CommandError::CredentialsLost => Self::from_command_error(error),
-            _ => Self::invalid_request(error.to_string()),
-        }
-    }
-
-    /// Preserve command admission's status and reuse asynchronous failure codes
-    /// for typed conditions shared with `result.failure` (WI 0137).
-    pub fn command_admission(error: &CommandError) -> Self {
-        Self::from_command_error(error)
-    }
-
     /// Retain existing route-specific fields alongside the shared envelope.
     pub fn with_details(self, details: serde_json::Value) -> Response {
         #[derive(Serialize)]

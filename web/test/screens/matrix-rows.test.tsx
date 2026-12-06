@@ -52,9 +52,9 @@ describe('matrix rows', () => {
     expect(screen.queryByText(/�/)).toBeNull();
   });
 
-  it('appr.step_confirm_advance: Next and Enter send Workflow(launch_next)', () => {
+  it('appr.step_confirm_advance: Advance and Enter send Workflow(launch_next)', () => {
     const h = dialog(request('workflow_step_confirm'));
-    fireEvent.click(screen.getByRole('button', { name: 'Next' }));
+    fireEvent.click(screen.getByRole('button', { name: "Advance to 'implement'" }));
     expect(lastFrame(h.send)).toEqual({ type: 'dialog_response', dialog_id: 'dlg_row', response: { kind: 'workflow', value: 'launch_next' } });
     cleanup();
     const k = dialog(request('workflow_step_confirm'));

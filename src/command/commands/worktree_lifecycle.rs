@@ -209,9 +209,10 @@ impl MergeFailure {
     }
 
     /// Title of the launch-merge-fix-agent dialog. Dialog copy is built here
-    /// so TUI, CLI and API render the same words.
+    /// so TUI, CLI and API render the same words; each frontend adds its own
+    /// keys (the CLI's `[y/N]`, the TUI's `y`/`n`, the web's buttons).
     pub fn prompt_title(&self) -> String {
-        "Launch an agent to fix the merge? [y/N]".to_string()
+        "Launch an agent to fix the merge?".to_string()
     }
 
     /// Body of the launch-merge-fix-agent dialog: the failed command, its

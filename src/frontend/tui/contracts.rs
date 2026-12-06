@@ -223,14 +223,20 @@ async fn final_review_reopens_while_the_agent_output_stays_available() {
     output.send(b"Final agent output".to_vec()).unwrap();
     tab.drain_container_output();
     let board = serde_json::from_value(serde_json::json!({
-        "step_name": "final", "focused_step_name": "final",
-        "can_launch_next": false, "can_continue_current": false,
-        "can_restart": true, "can_go_back": true, "can_finish": true,
-        "continue_unavailable_reason": null, "cancel_to_previous_unavailable_reason": null,
-        "finish_workflow_unavailable_reason": null, "restart_unavailable_reason": null,
-        "can_dismiss": true, "launch_next_label": null,
+        "title": "Workflow Control", "step_name": "final", "focused_step_name": "final",
+        "failed": false,
+        "choices": [
+            {"choice": "launch_next", "label": "Next: new container", "available": false},
+            {"choice": "continue_current", "label": "Next: same container", "available": false},
+            {"choice": "restart_current", "label": "Restart current step", "available": true},
+            {"choice": "cancel_to_previous", "label": "Cancel to previous step", "available": true},
+            {"choice": "finish_workflow", "label": "Finish workflow", "available": true},
+            {"choice": "pause", "label": "Pause", "available": true},
+            {"choice": "abort", "label": "Abort", "available": true}
+        ],
+        "can_dismiss": true, "dismiss_label": "Dismiss",
         "parallel_peer_count": 0, "parallel_peers_running": 0,
-        "failure_lines": [], "retry_failed_step": null, "in_parallel_group": false
+        "failure_lines": [], "in_parallel_group": false
     }))
     .unwrap();
     let request = DialogRequest::WorkflowControlBoard(board);
@@ -517,10 +523,7 @@ async fn closed_remote_dialog_is_discarded_without_losing_the_next_dialog() {
     let (tx, rx) = std::sync::mpsc::channel();
     app.tabs[0].dialog_request_rx = Some(rx);
     tx.send(DialogRequest::WorkflowStepConfirm(
-        dialogs::WorkflowStepConfirmState {
-            completed_step: "plan".into(),
-            next_step: "build".into(),
-        },
+        dialogs::WorkflowStepConfirmState::new("plan", "build"),
     ))
     .unwrap();
     remote_tab::RemoteTabView::apply(
@@ -553,10 +556,7 @@ async fn resumed_report_clears_builtin_dialog_ownership_and_deadline() {
     let (tx, rx) = std::sync::mpsc::channel();
     app.tabs[0].dialog_response_tx = Some(tx);
     app.active_dialog = Some(Dialog::WorkflowStepConfirm(
-        dialogs::WorkflowStepConfirmState {
-            completed_step: "plan".into(),
-            next_step: "build".into(),
-        },
+        dialogs::WorkflowStepConfirmState::new("plan", "build"),
     ));
     app.command_dialog_active = true;
     app.command_dialog_deadline = Some(std::time::Instant::now());
@@ -578,10 +578,7 @@ async fn board_activity_belongs_to_its_step_instead_of_the_focused_peer() {
     ));
     let mut app = app(&s);
     app.active_dialog = Some(Dialog::WorkflowStepConfirm(
-        dialogs::WorkflowStepConfirmState {
-            completed_step: "build".into(),
-            next_step: "test".into(),
-        },
+        dialogs::WorkflowStepConfirmState::new("build", "test"),
     ));
     press(&mut app, KeyCode::Left, KeyModifiers::NONE);
     assert_eq!(

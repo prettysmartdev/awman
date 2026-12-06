@@ -305,9 +305,11 @@ fn admission_error(error: AdmissionError, session_id: &str) -> Response {
         AdmissionError::FeatureDisabled => {
             ApiError::feature_disabled("worker push is disabled").into_response()
         }
-        AdmissionError::SessionCreation(e) => ApiError::session_creation(&e).into_response(),
-        AdmissionError::CommandValidation(e) => ApiError::command_validation(&e).into_response(),
-        AdmissionError::CommandAdmission(e) => ApiError::command_admission(&e).into_response(),
+        // A command failure reads the same at admission as in a result:
+        // its own code and status.
+        AdmissionError::SessionCreation(e)
+        | AdmissionError::CommandValidation(e)
+        | AdmissionError::CommandAdmission(e) => ApiError::from_command_error(&e).into_response(),
         AdmissionError::MountAuthorityRevalidationRequired { reason } => ApiError {
             status: StatusCode::CONFLICT,
             code: "mount_authority_revalidation_required",
@@ -3388,5 +3390,59 @@ async fn handle_credentials_get(
         Ok(Some(op)) => Json(op).into_response(),
         Ok(None) => credential_api_error("not_found").into_response(),
         Err(code) => credential_api_error(code).into_response(),
+    }
+}
+
+#[cfg(test)]
+mod admission_error_tests {
+    use super::*;
+    use crate::command::commands::api_server::admission::AdmissionError;
+    use crate::command::error::CommandError;
+
+    fn errors() -> Vec<CommandError> {
+        vec![
+            CommandError::MissingRequiredFlag {
+                command: vec!["exec".into(), "prompt".into()],
+                flag: "agent".into(),
+            },
+            CommandError::ProjectNotFound {
+                name: "payments".into(),
+            },
+            CommandError::ProjectNeedsApproval {
+                name: "payments".into(),
+            },
+            CommandError::InvalidRequest("bad label".into()),
+        ]
+    }
+
+    /// A command failure refused at admission — whichever stage refused it —
+    /// carries the code and status it has in a queued command's result.
+    #[tokio::test]
+    async fn admission_reports_the_command_errors_own_code_and_status() {
+        for stage in 0..3 {
+            for (error, same) in errors().into_iter().zip(errors()) {
+                let (code, status) = (same.code(), same.http_status());
+                let admission = match stage {
+                    0 => AdmissionError::SessionCreation(error),
+                    1 => AdmissionError::CommandValidation(error),
+                    _ => AdmissionError::CommandAdmission(error),
+                };
+                let response = admission_error(admission, "ses_fixture");
+                assert_eq!(response.status().as_u16(), status, "{code}");
+                let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                    .await
+                    .unwrap();
+                let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                assert_eq!(body["code"], code, "stage {stage}");
+            }
+        }
+        assert_eq!(
+            CommandError::MissingRequiredFlag {
+                command: vec![],
+                flag: "agent".into()
+            }
+            .code(),
+            "missing_required_flag"
+        );
     }
 }

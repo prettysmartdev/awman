@@ -55,14 +55,12 @@ impl AttachViewState {
             Self::Resolving | Self::WaitingForTerminal => {
                 super::squad::attach::WAITING_FOR_TERMINAL.into()
             }
-            Self::Live => "Following this run — Ctrl-\\ detaches.".into(),
+            Self::Live => "Following this run.".into(),
             Self::BetweenTerminals => "Waiting for the next agent terminal…".into(),
             Self::WorkflowStateMissing => {
                 "No workflow state for this run yet. Waiting for the next agent terminal…".into()
             }
-            Self::DaemonUnreachable => {
-                "squad daemon not reachable — view frozen; Ctrl-\\ detaches".into()
-            }
+            Self::DaemonUnreachable => "squad daemon not reachable — view frozen".into(),
             Self::Ended(end) => end.message(Default::default()),
         }
     }

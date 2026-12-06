@@ -7,12 +7,7 @@ use std::path::{Path, PathBuf};
 use crate::command::error::CommandError;
 use crate::data::message::UserMessageSink;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MountScopeDecision {
-    MountGitRoot,
-    MountCurrentDirOnly,
-    Abort,
-}
+pub use crate::data::dialog::MountScopeDecision;
 
 pub trait MountScopeFrontend: UserMessageSink + Send + Sync {
     /// Prompt the user when cwd is below git_root. The frontend may apply a

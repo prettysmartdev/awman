@@ -8,61 +8,74 @@
 use super::super::*;
 use crate::frontend::tui::dialogs;
 
-pub(crate) fn render_mount_scope(state: &dialogs::MountScopeState, area: Rect, frame: &mut Frame) {
-    // Paths can be long — auto-grow to fit, but cap to area.
-    let path_w = unicode_width::UnicodeWidthStr::width(state.git_root.as_str())
-        .max(unicode_width::UnicodeWidthStr::width(state.cwd.as_str())) as u16
-        + 14; // "  Git root: " / "  CWD:      " prefixes.
-    let width = path_w.max(60).min(area.width.saturating_sub(4));
-    let dialog_area = dialogs::centered_fixed(width, 11, area);
-    let inner = dialogs::render_dialog_frame("Mount Scope", Color::Yellow, dialog_area, frame);
-    let lines: Vec<Line> = vec![
-        Line::from(format!("  Git root: {}", state.git_root)),
-        Line::from(format!("  CWD:      {}", state.cwd)),
-        Line::from(""),
-        Line::from("  [r] Mount git root"),
-        Line::from("  [c] Mount current dir only"),
-        Line::from(""),
-        Line::from(Span::styled(
-            "  [a / Esc] Abort",
-            Style::default().fg(Color::DarkGray),
-        )),
-    ];
-    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
-}
-
-pub(crate) fn render_agent_auth(state: &dialogs::AgentAuthState, area: Rect, frame: &mut Frame) {
-    let max_var_w = state
-        .env_vars
+/// A Layer 2 prompt as a small keyed dialog: its body, any `detail` lines
+/// (paths, variable names), its choices with their keys, and Esc labelled
+/// with the answer a dismissal gives.
+fn render_prompt<D: PartialEq>(
+    prompt: &crate::data::prompt::Prompt<D>,
+    detail: &[String],
+    area: Rect,
+    frame: &mut Frame,
+) {
+    let dismiss = prompt
+        .default_on_dismiss
+        .as_ref()
+        .and_then(|d| prompt.choices.iter().find(|c| &c.value == d))
+        .map(|c| c.label.as_str());
+    let mut text: Vec<String> = prompt.body.lines().map(|l| format!("  {l}")).collect();
+    text.extend(detail.iter().map(|l| format!("    {l}")));
+    text.push(String::new());
+    text.extend(
+        prompt
+            .choices
+            .iter()
+            .map(|c| format!("  [{}] {}", c.key, c.label)),
+    );
+    let hint = dismiss.map(|label| format!("  [Esc] {label}"));
+    let width = text
         .iter()
-        .map(|s| unicode_width::UnicodeWidthStr::width(s.as_str()))
+        .chain(hint.iter())
+        .map(|l| unicode_width::UnicodeWidthStr::width(l.as_str()))
+        .chain(std::iter::once(
+            unicode_width::UnicodeWidthStr::width(prompt.title.as_str()) + 4,
+        ))
         .max()
-        .unwrap_or(0) as u16
-        + 8;
-    let agent_w = unicode_width::UnicodeWidthStr::width(state.agent_name.as_str()) as u16 + 12;
-    let width = max_var_w
-        .max(agent_w)
+        .unwrap_or(0) as u16;
+    let width = width
+        .saturating_add(4)
         .max(55)
         .min(area.width.saturating_sub(4));
-    let height = (state.env_vars.len() as u16 + 8)
+    // Body lines wrap at the dialog's width; leave room for that.
+    let height = (text.len() as u16 + 5)
+        .saturating_add(
+            prompt
+                .body
+                .lines()
+                .map(|l| unicode_width::UnicodeWidthStr::width(l) as u16 / width.max(1))
+                .sum::<u16>(),
+        )
         .min(area.height.saturating_sub(4))
         .max(9);
     let dialog_area = dialogs::centered_fixed(width, height, area);
-    let inner =
-        dialogs::render_dialog_frame("Agent credentials?", Color::Yellow, dialog_area, frame);
-    let mut lines = vec![
-        Line::from(format!("  Agent: {}", state.agent_name)),
-        Line::from("  Env vars to inject:"),
-    ];
-    for var in &state.env_vars {
-        lines.push(Line::from(format!("    - {var}")));
+    let inner = dialogs::render_dialog_frame(&prompt.title, Color::Yellow, dialog_area, frame);
+    let mut lines: Vec<Line> = text.into_iter().map(Line::from).collect();
+    if let Some(hint) = hint {
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            hint,
+            Style::default().fg(Color::DarkGray),
+        )));
     }
-    lines.push(Line::from(""));
-    lines.push(Line::from(Span::styled(
-        "  [y] Accept   [n] Decline   [o] Decline once   [Esc] cancel",
-        Style::default().fg(Color::DarkGray),
-    )));
     frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+}
+
+pub(crate) fn render_mount_scope(state: &dialogs::MountScopeState, area: Rect, frame: &mut Frame) {
+    render_prompt(&state.prompt, &[], area, frame);
+}
+
+pub(crate) fn render_agent_auth(state: &dialogs::AgentAuthState, area: Rect, frame: &mut Frame) {
+    let vars: Vec<String> = state.env_vars.iter().map(|v| format!("- {v}")).collect();
+    render_prompt(&state.prompt, &vars, area, frame);
 }
 
 pub(crate) fn render_loading(title: &str, area: Rect, frame: &mut Frame) {
