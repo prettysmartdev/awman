@@ -137,6 +137,16 @@ pub fn prepare_draft_edit(
 pub struct DraftRunOutcome {
     pub execution: Result<AgentExitInfo, EngineError>,
     pub sync: Result<FinalDraftSyncOutcome, DraftSyncError>,
+    /// The run was cancelled (and its agent stopped).
+    pub cancelled: bool,
+}
+
+impl DraftRunOutcome {
+    /// The session's exit code, by the rule every launch shares
+    /// ([`session_exit_code`](crate::engine::agent_runtime::session::session_exit_code)).
+    pub fn exit_code(&self) -> i32 {
+        crate::engine::agent_runtime::session::session_exit_code(&self.execution, self.cancelled)
+    }
 }
 
 /// Wait once, forward sync events, then settle sync on every execution outcome.
@@ -207,7 +217,11 @@ pub async fn wait_with_draft_sync(
             text: error.to_string(),
         });
     }
-    DraftRunOutcome { execution, sync }
+    DraftRunOutcome {
+        execution,
+        sync,
+        cancelled,
+    }
 }
 
 fn forward_event(event: DraftSyncEvent, sink: &mut dyn UserMessageSink) {

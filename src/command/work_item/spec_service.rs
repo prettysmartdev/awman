@@ -709,7 +709,7 @@ pub async fn run_remote_spec_edit_with_overlays(
     )
     .await;
     frontend.wait_output_drained().await;
-    frontend.finish_agent_session(outcome.execution.as_ref().map_or(1, |info| info.exit_code));
+    frontend.finish_agent_session(outcome.exit_code());
 
     Ok(RemoteSpecEditEnd {
         execution: outcome.execution,
