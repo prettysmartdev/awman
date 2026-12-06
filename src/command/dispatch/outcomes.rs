@@ -78,12 +78,10 @@ impl CommandOutcome {
             // a failed required build/import stage must never exit 0, for
             // the CLI's process exit code and the API's command status alike.
             Self::Ready(outcome) if !outcome.ready => 1,
-            // A requested refresh agent that did not finish its work is not
-            // successful preparation (WI 0045 §3a).
+            // A requested refresh agent that did not finish its work, or a
+            // failed image build, is not successful preparation (WI 0045 §3a).
             Self::ProjectSetup(outcome) => {
-                let s = &outcome.summary;
-                let images = [&s.image_build, &s.agent_image_build, &s.image_rebuild];
-                i32::from(outcome.audit.is_failure() || any_failed(images))
+                i32::from(outcome.audit.is_failure() || project_setup_images_failed(outcome))
             }
             Self::Init(outcome) => {
                 let s = &outcome.summary;
@@ -93,7 +91,7 @@ impl CommandOutcome {
                     &s.agent_image_build,
                     &s.image_rebuild,
                 ];
-                i32::from(any_failed(steps))
+                i32::from(any_failed(&steps))
             }
             _ if self.is_partial_failure() => 1,
             _ => 0,
@@ -106,15 +104,22 @@ impl CommandOutcome {
     }
 }
 
-/// A failed runtime wait is never an absent, successful exit. Cancellation is
-/// synthetic only when no provider failure is already known.
-/// Whether any of an init or setup run's steps failed.
-fn any_failed<const N: usize>(steps: [&crate::data::step_status::StepStatus; N]) -> bool {
-    steps
-        .into_iter()
-        .any(crate::data::step_status::StepStatus::is_failed)
+/// Whether a project setup run failed to prepare one of its images, whatever
+/// became of its refresh agent.
+pub(crate) fn project_setup_images_failed(
+    outcome: &crate::command::project::setup::ProjectSetupOutcome,
+) -> bool {
+    let s = &outcome.summary;
+    any_failed(&[&s.image_build, &s.agent_image_build, &s.image_rebuild])
 }
 
+/// Whether any of an init or setup run's steps failed.
+fn any_failed(steps: &[&crate::data::step_status::StepStatus]) -> bool {
+    steps.iter().any(|step| step.is_failed())
+}
+
+/// A failed runtime wait is never an absent, successful exit. Cancellation is
+/// synthetic only when no provider failure is already known.
 pub(crate) fn agent_exit_code(
     exit: Result<crate::engine::agent_runtime::AgentExitInfo, crate::engine::error::EngineError>,
     cancelled: bool,

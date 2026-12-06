@@ -216,6 +216,10 @@ pub fn decide(
         label: label.into(),
         hint,
     };
+    // Interface-neutral: every frontend reviews a draft before saving it.
+    let busy_setup_hint = || {
+        "You can edit a draft now. Reviewing it before saving shows what is blocking the setup lease; finish active runs or follow the recovery steps shown there, then check again.".to_string()
+    };
     let observer_hint = || {
         "Read-only observers can view projects but not change them. Open an interactive owner session or ask the local owner to make the change.".to_string()
     };
@@ -269,8 +273,7 @@ pub fn decide(
             A::EditMetadata,
             None,
             "Save",
-            "You can edit a draft now. Use Review and save to check what is blocking the setup lease; finish active runs or follow the recovery steps shown there, then check again."
-                .into(),
+            busy_setup_hint(),
         ),
         _ => state(
             A::EditMetadata,
@@ -299,7 +302,7 @@ pub fn decide(
             A::EditConfig,
             None,
             "Settings",
-            "You can edit a draft now. Use Review and save to check what is blocking the setup lease; finish active runs or follow the recovery steps shown there, then check again.".into(),
+            busy_setup_hint(),
         ),
         ActionCaller::LocalOwner => state(
             A::EditConfig,

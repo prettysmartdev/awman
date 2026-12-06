@@ -21,11 +21,12 @@ use crate::data::config::{
     file::{ConfigFile, FileKind},
 };
 use crate::data::project::{
-    lease::ProjectUseOwner, paths::repo_guest_path, AffectedBinding, BindingEffect, BindingSource,
-    CandidatePrimary, CandidateRepo, EditorRepo, PendingChange, ProjectBatchSave,
-    ProjectEditorBaseline, ProjectEditorCandidate, ProjectEditorField, ProjectEditorIssue,
-    ProjectEditorPreview, ProjectId, ProjectMetadata, ProjectName, ProjectRecord, ProjectStatus,
-    ProjectStoreError, RepoBinding, RepoBindingId, PROJECT_SCHEMA_VERSION,
+    lease::ProjectUseOwner, paths::repo_guest_path, reconcile::ReconcileReport, AffectedBinding,
+    BindingEffect, BindingSource, CandidatePrimary, CandidateRepo, EditorRepo, PendingChange,
+    ProjectBatchSave, ProjectEditorBaseline, ProjectEditorCandidate, ProjectEditorField,
+    ProjectEditorIssue, ProjectEditorPreview, ProjectId, ProjectMetadata, ProjectName,
+    ProjectRecord, ProjectStatus, ProjectStoreError, RepoBinding, RepoBindingId,
+    PROJECT_SCHEMA_VERSION,
 };
 use crate::data::session::GitRootResolver;
 use std::collections::BTreeSet;
@@ -83,13 +84,7 @@ impl<'a, 'o> ProjectEditor<'a, 'o> {
     fn reconciled_record(
         &self,
         id: ProjectId,
-    ) -> Result<
-        (
-            ProjectRecord,
-            crate::data::project::reconcile::ReconcileReport,
-        ),
-        ProjectOpError,
-    > {
+    ) -> Result<(ProjectRecord, ReconcileReport), ProjectOpError> {
         let record = self.visible_record(id)?;
         let report = self.ops.reconcile_before_mutation(id);
         Ok((record, report))
@@ -224,7 +219,7 @@ impl<'a, 'o> ProjectEditor<'a, 'o> {
         &self,
         record: &ProjectRecord,
         candidate: &ProjectEditorCandidate,
-        report: &crate::data::project::reconcile::ReconcileReport,
+        report: &ReconcileReport,
     ) -> Evaluation {
         let mut eval = Evaluation {
             issues: vec![],
@@ -290,7 +285,7 @@ impl<'a, 'o> ProjectEditor<'a, 'o> {
                     .filter_map(|result| result.recovery_hint.as_deref())
                     .collect();
                 let message = if hints.is_empty() {
-                    "this project has an outstanding writable setup lease; finish any active chat or workflow, then check again".into()
+                    "this project has an outstanding writable setup lease; finish any active chat, workflow or setup refresh, then check again".into()
                 } else {
                     format!(
                         "Project setup is still protected. {}",
@@ -447,7 +442,7 @@ impl<'a, 'o> ProjectEditor<'a, 'o> {
             eval.issues.push(issue(
                 "project_primary_required",
                 ProjectEditorField::Primary,
-                "choose one of the project's repositories as the default primary; open its repository settings in Project details and choose Make primary repository",
+                "choose one of the project's repositories as the default primary before saving",
             ));
         }
 

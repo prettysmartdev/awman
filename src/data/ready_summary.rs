@@ -234,8 +234,8 @@ impl ReadySummary {
 
     /// Whether a required step failed: a top-level step `awman ready` owns,
     /// a non-default agent image, a base-image build, or either stage of any
-    /// per-image result, including a requested audit. Warnings are not failures. This is
-    /// the broad reading the legacy `ready --json` `ready` field reports;
+    /// per-image result, or a requested audit. Warnings are not failures. This
+    /// is the broad reading the legacy `ready --json` `ready` field reports;
     /// the exit status and outcome line use [`Self::is_ready`].
     pub fn has_failures(&self) -> bool {
         let failed = |s: &StepStatus| matches!(s, StepStatus::Failed(_));
@@ -279,8 +279,8 @@ impl ReadySummary {
     /// session setup.
     pub fn is_ready(&self) -> bool {
         !self.has_image_failures()
-            && !matches!(self.audit, StepStatus::Failed(_))
-            && !matches!(self.image_rebuild, StepStatus::Failed(_))
+            && !self.audit.is_failed()
+            && !self.image_rebuild.is_failed()
             && self
                 .agent_definition
                 .as_ref()
@@ -363,7 +363,7 @@ impl ReadySummary {
     /// generic retry line, and only a summary without per-image data falls
     /// back to the summary-wide [`ReadyImageAction`] verb.
     pub fn hint(&self) -> Option<String> {
-        if matches!(self.audit, StepStatus::Failed(_)) {
+        if self.audit.is_failed() {
             return Some(
                 "resolve the refresh agent error, then run \"awman ready --refresh\" again.".into(),
             );

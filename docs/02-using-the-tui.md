@@ -754,8 +754,8 @@ until you return to **Review and save**.
 | Unsaved changes | **Esc** from the overview asks what to do. **d** discards and closes; **Esc**, **k**, or **Enter** keeps editing. |
 | Delete confirmation | **Ctrl-D** opens a confirmation naming the project folder that will be removed and noting that repositories remain. **Cancel** is selected by default; use **Left/Right** or **Tab**, then **Enter**, or press **y** to delete. **Esc** or **n** cancels. |
 
-You can edit a draft while a chat or workflow has the project setup mounted for
-writing. Saving waits until that session finishes; use **v** in **Review and save**
+You can edit a draft while a chat, workflow or setup refresh has the project
+setup mounted for writing. Saving waits until that session finishes; use **v** in **Review and save**
 to check again. An idle tab does not prevent recovery of a stale setup marker.
 Builtin checks its sandbox catalog for previous project VMs. If cleanup cannot be
 verified, the review shows the recovery reason rather than assuming a chat is active.
