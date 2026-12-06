@@ -20,6 +20,7 @@ use crate::command::error::{failure_codes, CommandError};
 use crate::command::CommandOutcome;
 
 mod command_frontend;
+mod interrupt;
 mod output;
 mod parallel;
 pub(crate) mod per_command;
@@ -81,10 +82,17 @@ async fn run_command(matches: ArgMatches, ctx: RuntimeContext) -> ExitCode {
         Ok(frontend) => frontend,
         Err(error) => return render_error_for_mode(&error, json),
     };
-    let cancel = tokio_util::sync::CancellationToken::new();
-    let dispatch =
-        Dispatch::new(frontend, ctx.session, ctx.engines).with_cancellation(cancel.clone());
-    match cancel_on_interrupt(dispatch.run_relayed(&path_strs, argv), &cancel).await {
+    // Ctrl-C is the CLI's to read: a listener of its own advances the
+    // two-stage interrupt while the command runs (even while it blocks on a
+    // prompt), and every terminal prompt answers to the same token.
+    let interrupt = frontend.interrupt.clone();
+    let listener = interrupt.listen();
+    let _prompts = per_command::helpers::InputInterruptGuard::new(&interrupt.cancel_token());
+    let dispatch = Dispatch::new(frontend, ctx.session, ctx.engines)
+        .with_cancellation(interrupt.cancel_token());
+    let completion = dispatch.run_relayed(&path_strs, argv).await;
+    listener.abort();
+    match completion {
         Ok(crate::command::dispatch::CliCompletion::Local(result)) => match *result {
             Ok(outcome) => render_outcome(&outcome, json),
             Err(err) => render_error_for_mode(&err, json),
@@ -102,32 +110,6 @@ async fn run_command(matches: ArgMatches, ctx: RuntimeContext) -> ExitCode {
                 eprintln!("awman: {}", error.message);
             }
             ExitCode::from(error.exit_code)
-        }
-    }
-}
-
-/// Run `work`, cancelling the command's token on Ctrl-C and then still
-/// waiting for it: a command that owns an agent (an `init`, `ready` or
-/// `project setup` audit, a prompted session) stops it and removes its
-/// container before it returns. A relayed command's interrupt is forwarded
-/// to the daemon by the relay itself.
-///
-/// A second Ctrl-C while the command is still stopping exits at once with
-/// the interrupt status, as an unhandled SIGINT would, so a command that
-/// does not watch its token can always be killed.
-async fn cancel_on_interrupt<F: std::future::Future>(
-    work: F,
-    cancel: &tokio_util::sync::CancellationToken,
-) -> F::Output {
-    tokio::pin!(work);
-    tokio::select! {
-        output = &mut work => return output,
-        Ok(()) = tokio::signal::ctrl_c() => cancel.cancel(),
-    }
-    tokio::select! {
-        output = &mut work => output,
-        Ok(()) = tokio::signal::ctrl_c() => {
-            std::process::exit(crate::data::command_status::CANCELLED_EXIT_CODE)
         }
     }
 }

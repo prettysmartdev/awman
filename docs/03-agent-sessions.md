@@ -30,7 +30,7 @@ In the TUI, the container window opens immediately and all keyboard input is for
 
 To work on several repositories at once, open the session in a [named project](#agent-sessions-in-a-project).
 
-**Starting in a subdirectory.** When you run `chat` or `exec prompt` from a subdirectory of a Git repository, awman asks what to mount: the repository root or only the current directory (in the CLI, `Mount [r]oot / [c]urrent dir / [a]bort?`; **Enter** picks the root). If you choose the current directory, only that directory is mounted as the workspace. The repository's `.git` directory lies outside it and is not mounted, so Git does not work inside the container: the agent sees plain files with no history, status or commits. Choose the root when the agent needs Git. Non-interactive runs (piped or `--headless`) mount the root without asking. Sessions in a named project and sessions started with `--branch`, `--pr` or `--worktree` do not ask.
+**Starting in a subdirectory.** When you run `chat` or `exec prompt` from a subdirectory of a Git repository, awman asks what to mount: the repository root or only the current directory (in the CLI, `Mount [r]oot / [c]urrent dir / [a]bort?`; **Enter** picks the root). If you choose the current directory, only that directory is mounted as the workspace. The repository's `.git` directory lies outside it and is not mounted, so Git does not work inside the container: the agent sees plain files with no history, status or commits. Choose the root when the agent needs Git. Ctrl-C at the question aborts the command (exit 130) instead of choosing. Non-interactive runs (piped or `--headless`) mount the root without asking. Sessions in a named project and sessions started with `--branch`, `--pr` or `--worktree` do not ask.
 
 Press **Ctrl+C** to exit the agent session when you're done.
 
@@ -879,7 +879,7 @@ How an edit reaches its destination depends on where the artifact lives:
 
 `edit` and `new` (except `new skill --pull`) run their agent in a container, so on the Docker Sandboxes runtime they stop before asking anything; select a container runtime with `awman config set runtime.kind docker`.
 
-Every edit mounts the whole repository. Run from a subdirectory, awman asks the usual mount-scope question first; choosing to mount only the current directory stops the edit before anything is staged or launched.
+Every edit, and every `new` authoring session, mounts the whole repository. Run from a subdirectory, awman asks the usual mount-scope question before it asks for a title or summary; choosing to mount only the current directory stops the command before anything is created, staged or launched.
 
 An edit that changes nothing is a success.
 

@@ -15,6 +15,7 @@ use super::edit::{prepare_draft_edit, wait_with_draft_sync};
 use super::{
     ResolvedWorkItem, WorkItemCreationTarget, WorkItemError, WorkItemOrigin, WorkItemResolver,
 };
+use crate::command::commands::edit::EditError;
 use crate::command::commands::launch_policy::agent_session::{
     build_instance, resolve_context, resolve_credentials, run_agent_session, AgentSessionError,
     AgentSessionRequest,
@@ -191,7 +192,6 @@ pub(crate) async fn create_new_spec(
     let non_interactive = modes.non_interactive;
     // Before any question or lookup: the agent can run here at all.
     crate::command::project::authoring::require_authoring_runtime(engines, LABEL, frontend)?;
-    crate::command::commands::edit::require_repository_mount(&session, frontend, LABEL)?;
     let git_root = session.git_root().to_path_buf();
     let config = session.effective_config();
     let template_path = config.work_items_template(&git_root);
@@ -425,11 +425,12 @@ pub(crate) async fn create_new_spec(
             match execution {
                 Ok(info) if info.exit_code == 0 => {}
                 Ok(info) => {
-                    return Err(CommandError::Other(format!(
-                        "new spec: agent exited with code {}; work item kept at {}",
-                        info.exit_code,
-                        dest.display()
-                    )))
+                    return Err(EditError::AgentExited {
+                        command: LABEL.into(),
+                        exit_code: info.exit_code,
+                        kept: Some(dest),
+                    }
+                    .into())
                 }
                 Err(AgentSessionError::Launch(error)) => return Err(discard_seed(frontend, error)),
                 Err(AgentSessionError::Wait(error)) => return Err(error.into()),
@@ -438,12 +439,13 @@ pub(crate) async fn create_new_spec(
             let content = crate::data::fs::work_item_files::read_local_work_item(
                 &work_root, &work_root, &dest,
             )
-            .map_err(|e| CommandError::Other(e.to_string()))?;
+            .map_err(|e| CommandError::WorkItem(e.into()))?;
             if content.content.trim().is_empty() {
-                return Err(CommandError::Other(format!(
-                    "new spec: agent left a blank work item at {}",
-                    dest.display()
-                )));
+                return Err(EditError::BlankWorkItem {
+                    command: LABEL.into(),
+                    path: dest,
+                }
+                .into());
             }
             Ok(NewSpecOutcome {
                 created_path: Some(dest.display().to_string()),
@@ -724,10 +726,12 @@ async fn run_remote_edit(
     let synced = outcome.sync.map_err(CommandError::DraftSync)?;
     match outcome.execution {
         Err(e) => Err(CommandError::from(e)),
-        Ok(info) if info.exit_code != 0 => Err(CommandError::Other(format!(
-            "{label}: agent exited with code {}",
-            info.exit_code
-        ))),
+        Ok(info) if info.exit_code != 0 => Err(EditError::AgentExited {
+            command: label.into(),
+            exit_code: info.exit_code,
+            kept: None,
+        }
+        .into()),
         Ok(_) => Ok(synced.issue),
     }
 }

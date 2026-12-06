@@ -889,6 +889,88 @@ fn nested_cwd_asks_for_mount_scope_and_never_widens_a_narrower_choice() {
     );
 }
 
+/// `new workflow|skill|agent` ask the mount scope before any title or
+/// summary question and before a seed exists, and refuse a narrower choice
+/// there.
+#[test]
+fn creation_asks_mount_scope_before_any_question_or_seed() {
+    use awman::command::commands::new::{
+        NewAgentFlags, NewCommand, NewSkillFlags, NewSubcommand, NewWorkflowFlags,
+    };
+    let w = world_with(
+        "command::edit_artifacts::creation_mount_scope_first",
+        &[("unrelated.txt", "keep")],
+        json!({}),
+        Some("sub/dir"),
+    );
+    let sorted = || {
+        let mut files = walk(&w.root);
+        files.sort();
+        files
+    };
+    let before = sorted();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    for kind in ["workflow", "skill", "agent"] {
+        for decision in [
+            MountScopeDecision::Abort,
+            MountScopeDecision::MountCurrentDirOnly,
+        ] {
+            // No title or summary: a question would be the first thing an
+            // un-gated creation reaches.
+            let sub = match kind {
+                "workflow" => NewSubcommand::Workflow(NewWorkflowFlags {
+                    format: "toml".into(),
+                    ..Default::default()
+                }),
+                "skill" => NewSubcommand::Skill(NewSkillFlags::default()),
+                "agent" => NewSubcommand::Agent(NewAgentFlags {
+                    name: "fresh".into(),
+                    ..Default::default()
+                }),
+                _ => unreachable!(),
+            };
+            let messages = Messages(
+                Default::default(),
+                Some(decision),
+                Default::default(),
+                Default::default(),
+            );
+            let error = rt
+                .block_on(
+                    NewCommand::new(
+                        sub,
+                        Default::default(),
+                        w.engines.clone(),
+                        w.session.clone(),
+                    )
+                    .run_with_frontend(Box::new(Front(messages.clone()))),
+                )
+                .unwrap_err();
+            let label = format!("new {kind}");
+            match decision {
+                MountScopeDecision::Abort => {
+                    assert!(matches!(error, CommandError::Aborted), "{kind}: {error}")
+                }
+                _ => assert!(
+                    matches!(
+                        &error,
+                        CommandError::Edit(EditError::RepositoryMountRequired { command, .. })
+                            if *command == label
+                    ),
+                    "{kind}: {error}"
+                ),
+            }
+            assert_eq!(
+                *messages.2.lock().unwrap(),
+                1,
+                "{kind}: mount scope asked once"
+            );
+        }
+    }
+    assert_eq!(sorted(), before, "no seed was written");
+    assert_eq!(docker_runs(&w), 0, "nothing was launched");
+}
+
 #[test]
 fn explicit_read_only_repo_context_is_never_hidden_by_an_earlier_read_write_overlay() {
     let configured = world_with(

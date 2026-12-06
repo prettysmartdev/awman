@@ -13,12 +13,25 @@ use crate::engine::daemon::core::{TerminalHub, TerminalHubConfig};
 use crate::engine::daemon::DaemonClaim;
 use crate::frontend::api::{local, routes};
 use std::sync::Arc;
+use tokio_util::sync::CancellationToken;
 
-/// Bootstrap the daemon for `env` and serve it until a shutdown signal, a
+/// How the hosting frontend stops a foreground daemon: the CLI's two-stage
+/// Ctrl-C. `drain` stops it gracefully (`StopMode::Drain`); `force`, while a
+/// drain runs, cancels jobs at once (`StopMode::Now`). The daemon finishes
+/// either stop itself (leases released, listeners and sidecar removed)
+/// before it returns. SIGTERM from a service manager is read here as well.
+#[derive(Clone, Default)]
+pub struct DaemonStop {
+    pub drain: CancellationToken,
+    pub force: CancellationToken,
+}
+
+/// Bootstrap the daemon for `env` and serve it until `stop`, a SIGTERM, a
 /// `daemon stop`, or the last ephemeral feature idling out.
 pub async fn run(
     env: EnvSnapshot,
     set: crate::data::config::overrides::ConfigOverrides,
+    stop: DaemonStop,
 ) -> Result<(), CommandError> {
     let (runtime, claim) = DaemonRuntime::bootstrap(DaemonBootstrap {
         env,
@@ -29,16 +42,21 @@ pub async fn run(
         engine_presentation: Arc::new(crate::frontend::tui::command_frontend::TuiPresentation),
     })
     .await?;
-    serve(runtime, claim).await
+    serve(runtime, claim, stop).await
 }
 
 /// Serve a bootstrapped runtime. The local listener is bound while `claim`
 /// still holds the startup lock, then `server.json` is written and the claim
 /// released.
-pub async fn serve(runtime: Arc<DaemonRuntime>, claim: DaemonClaim) -> Result<(), CommandError> {
-    // Install handlers before publishing an endpoint. Another runtime thread
-    // can serve status immediately after bind, before this task next polls.
-    let mut signals = match ShutdownSignals::new() {
+pub async fn serve(
+    runtime: Arc<DaemonRuntime>,
+    claim: DaemonClaim,
+    stop: DaemonStop,
+) -> Result<(), CommandError> {
+    // Install the handler before publishing an endpoint. Another runtime
+    // thread can serve status immediately after bind, before this task next
+    // polls.
+    let mut terminate = match TerminateSignal::new() {
         Ok(signals) => signals,
         Err(error) => {
             runtime.shutdown(StopMode::Now).await;
@@ -79,17 +97,12 @@ pub async fn serve(runtime: Arc<DaemonRuntime>, claim: DaemonClaim) -> Result<()
 
     let exit = runtime.exit_signal();
     tokio::select! {
-            _ = exit.cancelled() => {
-                tracing::info!("awman daemon exit requested");
-            }
-            _ = signals.wait() => {
-                tracing::info!("awman daemon stopping on signal");
-            }
+        _ = exit.cancelled() => tracing::info!("awman daemon exit requested"),
+        _ = stop.drain.cancelled() => tracing::info!("awman daemon stopping on interrupt"),
+        _ = terminate.wait() => tracing::info!("awman daemon stopping on signal"),
     }
-    tokio::select! {
-        _ = runtime.shutdown(StopMode::Drain) => {},
-        _ = signals.wait() => runtime.shutdown(StopMode::Now).await,
-    }
+    let rt = &*runtime;
+    stop_runtime(|mode| rt.shutdown(mode), &stop.force, terminate.wait()).await;
     drop(network);
     listener.shutdown().await;
     drop(listener);
@@ -97,18 +110,33 @@ pub async fn serve(runtime: Arc<DaemonRuntime>, claim: DaemonClaim) -> Result<()
     Ok(())
 }
 
-/// SIGINT or SIGTERM (Ctrl-C / Ctrl-Break on Windows).
-struct ShutdownSignals {
-    #[cfg(unix)]
-    interrupt: tokio::signal::unix::Signal,
-    #[cfg(unix)]
-    terminate: tokio::signal::unix::Signal,
-    #[cfg(windows)]
-    interrupt: tokio::signal::windows::CtrlC,
-    #[cfg(windows)]
-    terminate: tokio::signal::windows::CtrlBreak,
+/// Drain through `shutdown`; a forced stop (`force`, or `terminate`
+/// completing) while it drains switches to `StopMode::Now`, which this still
+/// waits for.
+async fn stop_runtime<F, Fut>(
+    shutdown: F,
+    force: &CancellationToken,
+    terminate: impl std::future::Future<Output = ()>,
+) where
+    F: Fn(StopMode) -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
+    tokio::select! {
+        _ = shutdown(StopMode::Drain) => {},
+        _ = force.cancelled() => shutdown(StopMode::Now).await,
+        _ = terminate => shutdown(StopMode::Now).await,
+    }
 }
-impl ShutdownSignals {
+
+/// SIGTERM (Ctrl-Break on Windows): a service manager stopping the daemon.
+/// Ctrl-C is the hosting frontend's, which hands it over as [`DaemonStop`].
+struct TerminateSignal {
+    #[cfg(unix)]
+    inner: tokio::signal::unix::Signal,
+    #[cfg(windows)]
+    inner: tokio::signal::windows::CtrlBreak,
+}
+impl TerminateSignal {
     fn new() -> Result<Self, CommandError> {
         let error =
             |e| CommandError::Other(format!("cannot install daemon shutdown handlers: {e}"));
@@ -116,15 +144,13 @@ impl ShutdownSignals {
         {
             use tokio::signal::unix::{signal, SignalKind};
             Ok(Self {
-                interrupt: signal(SignalKind::interrupt()).map_err(error)?,
-                terminate: signal(SignalKind::terminate()).map_err(error)?,
+                inner: signal(SignalKind::terminate()).map_err(error)?,
             })
         }
         #[cfg(windows)]
         {
             Ok(Self {
-                interrupt: tokio::signal::windows::ctrl_c().map_err(error)?,
-                terminate: tokio::signal::windows::ctrl_break().map_err(error)?,
+                inner: tokio::signal::windows::ctrl_break().map_err(error)?,
             })
         }
         #[cfg(not(any(unix, windows)))]
@@ -135,13 +161,65 @@ impl ShutdownSignals {
     }
     async fn wait(&mut self) {
         #[cfg(any(unix, windows))]
-        tokio::select! {
-            _ = self.interrupt.recv() => {}
-            _ = self.terminate.recv() => {}
-        }
+        self.inner.recv().await;
         #[cfg(not(any(unix, windows)))]
-        {
-            let _ = tokio::signal::ctrl_c().await;
+        std::future::pending::<()>().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    /// Record each stop; a drain never finishes on its own.
+    fn recorder(
+        modes: &Mutex<Vec<StopMode>>,
+    ) -> impl Fn(StopMode) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> + '_
+    {
+        move |mode| {
+            modes.lock().unwrap().push(mode);
+            Box::pin(async move {
+                if mode == StopMode::Drain {
+                    std::future::pending::<()>().await;
+                }
+            })
         }
+    }
+
+    #[tokio::test]
+    async fn the_second_stage_forces_a_drain_and_waits_for_the_forced_stop() {
+        let modes = Mutex::new(Vec::new());
+        let force = CancellationToken::new();
+        let pressed = force.clone();
+        tokio::spawn(async move {
+            tokio::task::yield_now().await;
+            pressed.cancel();
+        });
+        stop_runtime(recorder(&modes), &force, std::future::pending()).await;
+        assert_eq!(*modes.lock().unwrap(), vec![StopMode::Drain, StopMode::Now]);
+    }
+
+    #[tokio::test]
+    async fn sigterm_while_draining_forces_too() {
+        let modes = Mutex::new(Vec::new());
+        stop_runtime(
+            recorder(&modes),
+            &CancellationToken::new(),
+            std::future::ready(()),
+        )
+        .await;
+        assert_eq!(*modes.lock().unwrap(), vec![StopMode::Drain, StopMode::Now]);
+    }
+
+    #[tokio::test]
+    async fn a_drain_that_finishes_is_the_whole_stop() {
+        let modes = Mutex::new(Vec::new());
+        let record = |mode| {
+            modes.lock().unwrap().push(mode);
+            std::future::ready(())
+        };
+        stop_runtime(record, &CancellationToken::new(), std::future::pending()).await;
+        assert_eq!(*modes.lock().unwrap(), vec![StopMode::Drain]);
     }
 }

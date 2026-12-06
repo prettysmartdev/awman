@@ -29,7 +29,7 @@ impl CleanCommandFrontend for CliFrontend {
         print!("Delete the above? [y/N]: ");
         let _ = std::io::stdout().flush();
         let mut buf = String::new();
-        if std::io::stdin().read_line(&mut buf).is_err() {
+        if super::helpers::read_input_line(&mut buf).is_err() {
             return Ok(false);
         }
         Ok(matches!(buf.trim(), "y" | "Y"))

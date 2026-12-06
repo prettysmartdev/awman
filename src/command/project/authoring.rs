@@ -16,6 +16,8 @@
 //! exists:
 //! 1. the agent-independent refusals: a command that writes the workspace
 //!    under a read-only mount, and the mount-access step every launch uses;
+//!    then the mount-scope question (`require_repository_mount`): a Default
+//!    session below its Git root must mount the whole repository;
 //! 2. agent selection, then its definition trust (a pending custom definition
 //!    is reviewed through the frontend or refused);
 //! 3. the policy step every launch uses (strict modes, modes the agent
@@ -274,10 +276,20 @@ pub async fn prepare_authoring(
         &engines.agent_engine,
     )
     .map_err(|e| report(frontend, e))?;
+    // Every authoring session mounts the whole repository: the mount-scope
+    // question comes after the refusals and before any agent question.
+    crate::command::commands::edit::require_repository_mount(session, frontend, label)?;
     let agent = resolve_agent(session, request.agent, label, frontend)?;
     // Review a custom definition before anything resolves it, for every
-    // session: a Default authoring launch prompts exactly as chat does.
-    crate::command::commands::agent_trust::ensure_agent_trusted(session, &agent, frontend)?;
+    // session: a Default authoring launch prompts exactly as chat does. The
+    // definition is read off the executor; the review is asked here.
+    let (session_for, agent_for) = (session.clone(), agent.clone());
+    crate::command::launch::off_executor(move || {
+        crate::command::commands::agent_trust::check_agent_trust(&session_for, &agent_for)
+    })
+    .await
+    .and_then(|check| check.ask(frontend))
+    .map_err(|e| report(frontend, e))?;
     // The policy step every launch uses, then a named project's admission:
     // definitions, Git and the project store are read off the executor.
     let (engines_for, session_for, agent_for) = (engines.clone(), session.clone(), agent.clone());

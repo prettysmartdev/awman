@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use super::{SessionLaunch, SessionLaunchFrontend};
-use crate::command::commands::agent_trust::ensure_agent_trusted;
+use crate::command::commands::agent_trust::check_agent_trust;
 use crate::command::commands::launch_policy::{
     overlay_guest_paths, settings_profile, AgentPolicyOutcome, AgentPolicyRequest,
     LaunchModeDecision, LaunchPolicy,
@@ -178,9 +178,18 @@ pub(crate) async fn admit(
     };
 
     // Agent, then its trust review before anything resolves its definition.
+    // Definitions and trust records are read off the executor; the review
+    // itself is asked here, through the frontend.
     let agent = policy_for.resolve_agent(&intent.flags.agent)?;
-    ensure_agent_trusted(invoker, &agent, frontend)?;
-    let definition = engines.agent_engine.resolve_definition(invoker, &agent)?;
+    let (session_for, agent_for) = (invoker.clone(), agent.clone());
+    super::off_executor(move || check_agent_trust(&session_for, &agent_for))
+        .await?
+        .ask(frontend)?;
+    let (session_for, agent_for, agent_engine) =
+        (invoker.clone(), agent.clone(), engines.agent_engine.clone());
+    let definition =
+        super::off_executor(move || Ok(agent_engine.resolve_definition(&session_for, &agent_for)?))
+            .await?;
 
     // Transport, then the native start mode.
     let launch = policy_for.single_agent_launch_mode(

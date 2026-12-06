@@ -231,6 +231,23 @@ pub enum EditError {
     },
     #[error("{}", render_session_failure(.0))]
     Session(Box<EditSessionFailure>),
+    /// A work-item authoring agent (`new spec`) exited unsuccessfully. A
+    /// local work item it worked on stays at `kept`.
+    #[error(
+        "{command}: agent exited with code {exit_code}{}",
+        kept.as_ref().map(|path| format!("; work item kept at {}", path.display())).unwrap_or_default()
+    )]
+    AgentExited {
+        command: String,
+        exit_code: i32,
+        kept: Option<std::path::PathBuf>,
+    },
+    /// The agent exited successfully but left the work item at `path` blank.
+    #[error("{command}: agent left a blank work item at {}", path.display())]
+    BlankWorkItem {
+        command: String,
+        path: std::path::PathBuf,
+    },
 }
 
 fn render_session_failure(failure: &EditSessionFailure) -> String {
@@ -438,7 +455,9 @@ impl Command for EditCommand {
 /// Every edit session mounts the whole repository (`session.git_root()`):
 /// the target mapping depends on it. Ask for mount-scope consent like other
 /// launches and refuse, rather than silently widen, a current-directory-only
-/// choice. Must run before anything is staged or launched.
+/// choice. `prepare_authoring` asks it for every `edit` and `new` launch,
+/// after the agent-independent refusals and before any question, seed,
+/// stage or draft.
 ///
 /// A named project has no such choice: each binding's approved mount scope
 /// and the admitted launch plan decide every mount (WI 0118).

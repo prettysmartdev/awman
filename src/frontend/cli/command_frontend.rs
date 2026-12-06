@@ -94,6 +94,8 @@ pub struct CliFrontend {
     pub(crate) host_output_policy: crate::data::terminal::HostOutputPolicy,
     pub(crate) acp_output_filter: Option<crate::frontend::terminal_output_filter::HostOutputFilter>,
     pub(crate) attach_exit_code: Arc<AtomicI32>,
+    /// The invocation's two-stage Ctrl-C (see `frontend::cli::interrupt`).
+    pub(crate) interrupt: super::interrupt::CliInterrupt,
 }
 
 #[async_trait::async_trait]
@@ -492,6 +494,7 @@ impl CliFrontend {
             host_output_policy: crate::data::terminal::HostOutputPolicy::default(),
             acp_output_filter: None,
             attach_exit_code: Arc::new(AtomicI32::new(0)),
+            interrupt: super::interrupt::CliInterrupt::new(),
         }
     }
 

@@ -283,12 +283,39 @@ pub fn untrusted_error(review: &AgentTrustReview) -> CommandError {
 ///
 /// Runs before any `AgentRegistry::resolve` in `ready`, `chat`, `exec prompt`
 /// and `exec workflow`. An unknown or invalid definition fails here with the
-/// same error resolve would give. A decline is exit 1.
+/// same error resolve would give. A decline is exit 1. An async caller runs
+/// [`check_agent_trust`] off the executor and [`TrustCheck::ask`] on it.
 pub fn ensure_agent_trusted(
     session: &Session,
     agent: &AgentName,
     frontend: &mut dyn AgentTrustFrontend,
 ) -> Result<TrustOutcome, CommandError> {
+    check_agent_trust(session, agent)?.ask(frontend)
+}
+
+/// What [`check_agent_trust`] found before anyone is asked.
+#[derive(Debug)]
+pub enum TrustCheck {
+    /// Nothing to ask.
+    Settled(TrustOutcome),
+    /// A custom definition with no approval for its current content.
+    Pending(Box<PendingTrust>),
+}
+
+/// A definition review waiting for the user's answer.
+#[derive(Debug)]
+pub struct PendingTrust {
+    env: crate::data::config::env::EnvSnapshot,
+    root: PathBuf,
+    agent: AgentName,
+    untrusted: crate::engine::agent::registry::UntrustedAgent,
+    review: AgentTrustReview,
+}
+
+/// The file-reading half of [`ensure_agent_trusted`]: load the definition
+/// and its trust record, and build the review a pending one needs. Asks
+/// nothing, so it can run off the executor.
+pub fn check_agent_trust(session: &Session, agent: &AgentName) -> Result<TrustCheck, CommandError> {
     let env = session.env();
     let root = Some(session.definition_root());
     let untrusted =
@@ -302,9 +329,9 @@ pub fn ensure_agent_trusted(
         })?;
     let def = untrusted.definition();
     match AgentRegistry::trust_status(env, def, root)? {
-        TrustStatus::FirstParty => return Ok(TrustOutcome::FirstParty),
-        TrustStatus::NotRequired => return Ok(TrustOutcome::NotRequired),
-        TrustStatus::Approved => return Ok(TrustOutcome::AlreadyApproved),
+        TrustStatus::FirstParty => return Ok(TrustCheck::Settled(TrustOutcome::FirstParty)),
+        TrustStatus::NotRequired => return Ok(TrustCheck::Settled(TrustOutcome::NotRequired)),
+        TrustStatus::Approved => return Ok(TrustCheck::Settled(TrustOutcome::AlreadyApproved)),
         TrustStatus::Pending => {}
     }
     let mut review = AgentTrustReview::from_definition(env, def);
@@ -314,15 +341,36 @@ pub fn ensure_agent_trusted(
     review
         .notices
         .extend(untrusted.existing_dockerfile_notice(&paths));
-    let prompt = crate::command::prompts::agent_trust_confirm(&review);
-    match frontend.confirm_agent_definition(&review, &prompt)? {
-        TrustDecision::Approve => {
-            AgentRegistry::record_approval(env, def, root)?;
-            Ok(TrustOutcome::Approved)
+    Ok(TrustCheck::Pending(Box::new(PendingTrust {
+        env: env.clone(),
+        root: session.definition_root().to_path_buf(),
+        agent: agent.clone(),
+        untrusted,
+        review,
+    })))
+}
+
+impl TrustCheck {
+    /// Ask about a pending definition; an approval is recorded.
+    pub fn ask(self, frontend: &mut dyn AgentTrustFrontend) -> Result<TrustOutcome, CommandError> {
+        let pending = match self {
+            TrustCheck::Settled(outcome) => return Ok(outcome),
+            TrustCheck::Pending(pending) => pending,
+        };
+        let prompt = crate::command::prompts::agent_trust_confirm(&pending.review);
+        match frontend.confirm_agent_definition(&pending.review, &prompt)? {
+            TrustDecision::Approve => {
+                AgentRegistry::record_approval(
+                    &pending.env,
+                    pending.untrusted.definition(),
+                    Some(&pending.root),
+                )?;
+                Ok(TrustOutcome::Approved)
+            }
+            TrustDecision::Decline => Err(CommandError::AgentDefinitionDeclined {
+                agent: pending.agent.as_str().to_string(),
+            }),
         }
-        TrustDecision::Decline => Err(CommandError::AgentDefinitionDeclined {
-            agent: agent.as_str().to_string(),
-        }),
     }
 }
 

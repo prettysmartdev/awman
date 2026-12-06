@@ -15,57 +15,107 @@
 
 use crate::data::step_status::StepStatus;
 
-thread_local! {
-    static RELAY_INTERRUPT: std::cell::RefCell<Option<tokio_util::sync::CancellationToken>> = const { std::cell::RefCell::new(None) };
+/// The token a terminal prompt answers to: the invocation's own for a local
+/// run, one dialog's while a relayed dialog is drawn. The terminal is one per
+/// process, so the slot is too; guards nest and restore what they replaced.
+static INPUT_INTERRUPT: std::sync::Mutex<Option<tokio_util::sync::CancellationToken>> =
+    std::sync::Mutex::new(None);
+
+fn swap_input_interrupt(
+    token: Option<tokio_util::sync::CancellationToken>,
+) -> Option<tokio_util::sync::CancellationToken> {
+    let mut slot = INPUT_INTERRUPT
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    std::mem::replace(&mut *slot, token)
 }
 
-/// Scope the existing input renderers to one relayed dialog. Polling terminal
-/// input lets Dispatch interrupt a prompt while it continues reading frames.
-pub(crate) struct RelayInputGuard(Option<tokio_util::sync::CancellationToken>);
+fn input_interrupt() -> Option<tokio_util::sync::CancellationToken> {
+    INPUT_INTERRUPT
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+}
 
-impl RelayInputGuard {
+/// Make terminal prompts interruptible by `token` while the guard lives: a
+/// prompt reads keys in raw mode, Ctrl-C cancels `token` and the prompt
+/// returns `Interrupted`, and a `token` cancelled elsewhere ends the prompt.
+/// The CLI holds one for the whole invocation; a relayed dialog nests its own.
+pub(crate) struct InputInterruptGuard(Option<tokio_util::sync::CancellationToken>);
+
+impl InputInterruptGuard {
     pub(crate) fn new(token: &tokio_util::sync::CancellationToken) -> Self {
-        Self(RELAY_INTERRUPT.with(|current| current.replace(Some(token.clone()))))
+        Self(swap_input_interrupt(Some(token.clone())))
     }
 }
 
-impl Drop for RelayInputGuard {
+impl Drop for InputInterruptGuard {
     fn drop(&mut self) {
-        RELAY_INTERRUPT.with(|current| current.replace(self.0.take()));
+        swap_input_interrupt(self.0.take());
     }
 }
+
+/// Scope the input renderers to one relayed dialog. Polling terminal input
+/// lets Dispatch interrupt a prompt while it continues reading frames.
+pub(crate) type RelayInputGuard = InputInterruptGuard;
 
 fn relay_interrupted() -> bool {
-    RELAY_INTERRUPT.with(|current| {
-        current
-            .borrow()
-            .as_ref()
-            .is_some_and(|token| token.is_cancelled())
-    })
+    input_interrupt().is_some_and(|token| token.is_cancelled())
 }
 
 fn interrupt_relay() {
-    RELAY_INTERRUPT.with(|current| {
-        if let Some(token) = current.borrow().as_ref() {
-            token.cancel();
-        }
-    });
+    if let Some(token) = input_interrupt() {
+        token.cancel();
+    }
+}
+
+/// Whether prompts read through the interruptible raw-mode editor: a token is
+/// in scope and stdin is a terminal. Piped stdin is read line by line.
+fn interruptible_input() -> Option<tokio_util::sync::CancellationToken> {
+    use std::io::IsTerminal;
+    input_interrupt().filter(|_| std::io::stdin().is_terminal())
 }
 
 pub(crate) fn read_input_line(buf: &mut String) -> std::io::Result<usize> {
-    use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
-    if !RELAY_INTERRUPT.with(|current| current.borrow().is_some()) {
+    use crossterm::event;
+    let Some(token) = interruptible_input() else {
         return std::io::stdin().read_line(buf);
-    }
+    };
     let _raw = RawModeGuard::enable()?;
+    edit_line(
+        &mut |timeout| {
+            if !event::poll(timeout)? {
+                return Ok(None);
+            }
+            Ok(Some(event::read()?))
+        },
+        &token,
+        buf,
+        &mut |text| {
+            eprint!("{text}");
+            let _ = std::io::Write::flush(&mut std::io::stderr());
+        },
+    )
+}
+
+/// The raw-mode line editor behind [`read_input_line`]. `next_event` polls
+/// for one terminal event within the timeout; `echo` draws typed text.
+/// Ctrl-C cancels `token` and Esc gives up, both as `Interrupted`; a `token`
+/// cancelled elsewhere ends the read the same way. Ctrl-D is end of input.
+fn edit_line(
+    next_event: &mut dyn FnMut(
+        std::time::Duration,
+    ) -> std::io::Result<Option<crossterm::event::Event>>,
+    token: &tokio_util::sync::CancellationToken,
+    buf: &mut String,
+    echo: &mut dyn FnMut(&str),
+) -> std::io::Result<usize> {
+    use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
     loop {
-        if relay_interrupted() {
+        if token.is_cancelled() {
             return Err(std::io::ErrorKind::Interrupted.into());
         }
-        if !event::poll(std::time::Duration::from_millis(25))? {
-            continue;
-        }
-        let Event::Key(key) = event::read()? else {
+        let Some(Event::Key(key)) = next_event(std::time::Duration::from_millis(25))? else {
             continue;
         };
         if key.kind == KeyEventKind::Release {
@@ -73,27 +123,26 @@ pub(crate) fn read_input_line(buf: &mut String) -> std::io::Result<usize> {
         }
         match key.code {
             KeyCode::Enter => {
-                eprint!("\r\n");
+                echo("\r\n");
                 buf.push('\n');
                 return Ok(buf.len());
             }
             KeyCode::Esc => return Err(std::io::ErrorKind::Interrupted.into()),
             KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                interrupt_relay();
+                token.cancel();
                 return Err(std::io::ErrorKind::Interrupted.into());
             }
             KeyCode::Char('d') if key.modifiers.contains(KeyModifiers::CONTROL) => return Ok(0),
             KeyCode::Backspace if !buf.is_empty() => {
                 buf.pop();
-                eprint!("\x08 \x08");
+                echo("\x08 \x08");
             }
             KeyCode::Char(ch) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
                 buf.push(ch);
-                eprint!("{ch}");
+                echo(ch.encode_utf8(&mut [0; 4]));
             }
             _ => {}
         }
-        let _ = std::io::Write::flush(&mut std::io::stderr());
     }
 }
 
@@ -155,7 +204,7 @@ pub fn read_multiline(prompt: &str) -> Option<String> {
     eprintln!("awman: (enter a blank line or press Ctrl+D when done)");
     let mut lines: Vec<String> = Vec::new();
     let mut read_anything = false;
-    if RELAY_INTERRUPT.with(|current| current.borrow().is_some()) {
+    if interruptible_input().is_some() {
         while let Some(line) = read_raw_line() {
             read_anything = true;
             let line = line.strip_suffix('\n').unwrap_or(&line);
@@ -313,5 +362,102 @@ pub fn read_prerequisite_report(
                 _ => {}
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::edit_line;
+    use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+    use tokio_util::sync::CancellationToken;
+
+    fn key(code: KeyCode, modifiers: KeyModifiers) -> Event {
+        Event::Key(KeyEvent::new(code, modifiers))
+    }
+
+    /// Feed `events` one poll at a time, then report no input forever.
+    fn scripted(
+        events: Vec<Event>,
+    ) -> impl FnMut(std::time::Duration) -> std::io::Result<Option<Event>> {
+        let mut events = events.into_iter();
+        move |_| Ok(events.next())
+    }
+
+    #[test]
+    fn ctrl_c_at_a_prompt_cancels_the_invocation_and_interrupts_the_read() {
+        let token = CancellationToken::new();
+        let mut buf = String::new();
+        let result = edit_line(
+            &mut scripted(vec![
+                key(KeyCode::Char('r'), KeyModifiers::NONE),
+                key(KeyCode::Char('c'), KeyModifiers::CONTROL),
+                key(KeyCode::Enter, KeyModifiers::NONE),
+            ]),
+            &token,
+            &mut buf,
+            &mut |_| {},
+        );
+        assert_eq!(
+            result.unwrap_err().kind(),
+            std::io::ErrorKind::Interrupted,
+            "Ctrl-C must not fall through to a default answer"
+        );
+        assert!(
+            token.is_cancelled(),
+            "Ctrl-C is the invocation's first stage"
+        );
+    }
+
+    #[test]
+    fn an_interrupt_from_elsewhere_ends_a_waiting_prompt() {
+        let token = CancellationToken::new();
+        let waiting = token.clone();
+        let mut polls = 0;
+        let mut buf = String::new();
+        let result = edit_line(
+            &mut |_| {
+                polls += 1;
+                if polls == 3 {
+                    // The signal listener's first stage, mid-prompt.
+                    waiting.cancel();
+                }
+                Ok(None)
+            },
+            &token,
+            &mut buf,
+            &mut |_| {},
+        );
+        assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::Interrupted);
+    }
+
+    #[test]
+    fn enter_returns_the_typed_line_and_ctrl_d_is_end_of_input() {
+        let token = CancellationToken::new();
+        let mut buf = String::new();
+        let mut echoed = String::new();
+        let read = edit_line(
+            &mut scripted(vec![
+                key(KeyCode::Char('c'), KeyModifiers::NONE),
+                key(KeyCode::Char('x'), KeyModifiers::NONE),
+                key(KeyCode::Backspace, KeyModifiers::NONE),
+                key(KeyCode::Enter, KeyModifiers::NONE),
+            ]),
+            &token,
+            &mut buf,
+            &mut |text| echoed.push_str(text),
+        )
+        .unwrap();
+        assert_eq!((read, buf.as_str()), (2, "c\n"));
+        assert!(echoed.starts_with("cx"));
+        let mut buf = String::new();
+        let read = edit_line(
+            &mut scripted(vec![key(KeyCode::Char('d'), KeyModifiers::CONTROL)]),
+            &token,
+            &mut buf,
+            &mut |_| {},
+        )
+        .unwrap();
+        assert_eq!(read, 0);
+        assert!(!token.is_cancelled());
     }
 }

@@ -115,7 +115,6 @@ pub(crate) async fn run(
             CommandError::WorkItem(e)
         })?;
     }
-    require_repository_mount(session, frontend, label)?;
 
     let mut collected = session
         .effective_config()

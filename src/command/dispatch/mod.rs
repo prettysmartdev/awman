@@ -948,7 +948,7 @@ impl<F: DispatchFrontend + CliRelayFrontend> Dispatch<F> {
             .relay_argv(path)
             .map_err(|error| cli_relay_failure(error.to_string()))?;
         connection
-            .run(self.frontend, args, facts.term_size)
+            .run(self.frontend, args, facts.term_size, self.cancel)
             .await
             .map(CliCompletion::Relayed)
             .map_err(cli_relay_failure)
@@ -1101,14 +1101,6 @@ enum CliRenderEvent {
     Finish(tokio::sync::oneshot::Sender<()>),
 }
 
-fn cli_interrupt_repeat(last: &mut Option<std::time::Instant>) -> bool {
-    let now = std::time::Instant::now();
-    let repeat =
-        last.is_some_and(|last| now.duration_since(last) < std::time::Duration::from_secs(2));
-    *last = Some(now);
-    repeat
-}
-
 impl CliRelayConnection {
     async fn open(
         address: &std::path::Path,
@@ -1201,6 +1193,7 @@ impl CliRelayConnection {
         mut frontend: F,
         args: Vec<String>,
         pty_size: crate::data::frontend_protocol::TermSize,
+        interrupt: tokio_util::sync::CancellationToken,
     ) -> Result<crate::data::frontend_protocol::CommandResultWire, String> {
         use crate::data::frontend_protocol::{EngineFrame, FrontendFrame, SubmitInput};
         use crate::data::message::UserMessage;
@@ -1251,13 +1244,15 @@ impl CliRelayConnection {
             })
             .await
             .map_err(|e| e.to_string())?;
-        let mut last_interrupt = None;
+        // The invocation's interrupt (the frontend's first Ctrl-C, or Ctrl-C
+        // typed at a relayed prompt) is forwarded once as `Cancel`; the daemon
+        // stops the command. A later Ctrl-C is the frontend's to handle.
+        let mut forwarded = false;
         loop {
             tokio::select! {
-                signal = tokio::signal::ctrl_c() => {
-                    signal.map_err(|e| e.to_string())?;
-                    let repeat = cli_interrupt_repeat(&mut last_interrupt);
-                    self.sender.send(&FrontendFrame::Cancel {tab_id: self.tab_id.clone(), repeat}).await.map_err(|e| e.to_string())?;
+                () = interrupt.cancelled(), if !forwarded => {
+                    forwarded = true;
+                    self.sender.send(&FrontendFrame::Cancel {tab_id: self.tab_id.clone(), repeat: false}).await.map_err(|e| e.to_string())?;
                     for (dialog_id, token) in dialogs.drain() {
                         token.cancel();
                         self.sender.send(&FrontendFrame::DialogResponse {dialog_id, response: crate::data::dialog::DialogResponse::Interrupted}).await.map_err(|e| e.to_string())?;
@@ -1266,9 +1261,10 @@ impl CliRelayConnection {
                 answer = answer_rx.recv() => {
                     let (dialog_id, response) = answer.ok_or("the CLI renderer stopped")?;
                     if dialogs.remove(&dialog_id).is_some() {
-                        if response == crate::data::dialog::DialogResponse::Interrupted {
-                            let repeat = cli_interrupt_repeat(&mut last_interrupt);
-                            self.sender.send(&FrontendFrame::Cancel {tab_id: self.tab_id.clone(), repeat}).await.map_err(|e| e.to_string())?;
+                        if response == crate::data::dialog::DialogResponse::Interrupted && !forwarded {
+                            forwarded = true;
+                            interrupt.cancel();
+                            self.sender.send(&FrontendFrame::Cancel {tab_id: self.tab_id.clone(), repeat: false}).await.map_err(|e| e.to_string())?;
                         }
                         self.sender.send(&FrontendFrame::DialogResponse {dialog_id, response}).await.map_err(|e| e.to_string())?;
                     }

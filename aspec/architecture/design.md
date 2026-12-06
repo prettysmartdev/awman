@@ -145,6 +145,23 @@ versions. Existing files are not deleted or renamed by path resolution.
 - Compute workflow step options
 - Validate unsupplied flags
 
+**Interrupts.** Process signals belong to Layer 3; Layers 0–2 never read
+them. A frontend hands a command the invocation's cancellation token
+(`Dispatch::with_cancellation`), and the command observes it: an agent
+launch stops and removes its agent, a relayed CLI run forwards one `Cancel`
+to the daemon, a remote `--follow` or setup wait stops locally (the server
+job keeps running) and `daemon logs --follow` ends. The CLI's Ctrl-C has two
+stages (`src/frontend/cli/interrupt.rs`), read by a listener task of its own
+so they advance while the command blocks: the first cancels the token and
+the CLI waits for the command; the second exits 130 unless the command
+claimed it (`CliInterrupt::claim_force`) to finish its own forced stop, as
+the foreground daemon does (`DaemonStop { drain, force }`: drain, then
+`StopMode::Now`); any later one exits. CLI prompts on a terminal read keys
+in raw mode with the same token in scope (`InputInterruptGuard`), so Ctrl-C
+at a prompt is the first stage and the question is aborted, never answered
+with its default. The daemon itself reads only SIGTERM, from a service
+manager.
+
 ### Layer 4: Binary (`src/main.rs`)
 - Single entry point
 - Sets up chosen frontend (CLI, TUI, API, or squad)
@@ -621,8 +638,10 @@ mount genuinely differs:
   before any seed or draft exists; a destination check follows once the
   path is known) refuses a command that writes the workspace
   (`AuthoringRequest::writes_workspace`) under a read-only mount, runs the
-  mount-access step, the trust review and the policy step, and admits a
-  named project's launch plan and leases; the policy, plan and project
+  mount-access step, then asks the mount-scope question
+  (`edit::require_repository_mount`: every authoring session mounts the
+  whole repository), then the trust review and the policy step, and admits a
+  named project's launch plan and leases; the trust check, policy, plan and project
   store reads run off the executor, as does context resolution
   (`agent_session::resolve_context`). They run the agent with
   `launch_policy::agent_session::run_agent_session` (the shared
@@ -664,7 +683,7 @@ mount genuinely differs:
   frontend cancels the command's token on Ctrl-C for a local run and waits
   for the command, which stops and removes its audit agent; a relayed run
   forwards the interrupt to the daemon). Layer 2 never reads process
-  signals. Ready
+  signals (see "Interrupts" under Layer 3). Ready
   carries the launcher, its project scope and the audit's `--allow-docker` /
   `--headless` as `ReadyEngineOptions::refresh: Option<RefreshAudit>`, so a
   run that cannot audit (session setup, plain `ready`) has none of them; init,

@@ -46,7 +46,6 @@ pub(super) async fn run(
             return Err(CommandError::WorkItem(e));
         }
     }
-    require_repository_mount(session, frontend, LABEL)?;
     let collected =
         session
             .effective_config()

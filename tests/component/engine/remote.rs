@@ -958,9 +958,12 @@ mod command_detach {
         .unwrap();
         let engines = Engines::for_env(env).unwrap();
 
-        // The interrupt fires once the follow has connected to the events route.
+        // The invocation's interrupt fires once the follow has connected to
+        // the events route.
         let connected = requests.clone();
-        let interrupt = Box::pin(async move {
+        let interrupt = tokio_util::sync::CancellationToken::new();
+        let pressed = interrupt.clone();
+        tokio::spawn(async move {
             wait_for_async("the follow to connect", DEADLINE, || {
                 let seen = connected
                     .lock()
@@ -970,6 +973,7 @@ mod command_detach {
                 async move { seen.then_some(()) }
             })
             .await;
+            pressed.cancel();
         });
         let command = RemoteCommand::new(
             RemoteSubcommand::ExecPrompt(RemoteExecPromptFlags {
@@ -983,7 +987,7 @@ mod command_detach {
             engines,
             session,
         )
-        .with_follow_interrupt(interrupt);
+        .with_interrupt(interrupt);
         let messages = Messages::default();
         let outcome = tokio::time::timeout(
             DEADLINE,
