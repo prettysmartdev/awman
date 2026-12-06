@@ -11,7 +11,6 @@ use crate::command::launch::LaunchReportFrontend;
 use crate::data::agent_policy::ResolvedAgentPolicy;
 use crate::data::config::overlays::ContextOverlaySpec;
 use crate::data::message::{MessageLevel, UserMessage};
-use crate::data::project::ResolvedProjectWorkspace;
 use crate::data::session::{AgentName, Session};
 use crate::data::workspace::WorkspaceAccess;
 use crate::engine::agent::AgentRunOptions;
@@ -61,11 +60,7 @@ pub async fn build_instance(
             agent: (*agent).clone(),
             run_opts: run_opts.clone(),
             session: session.clone(),
-            // The engine that enforces the access the policy step decided.
-            launch_engine: crate::command::commands::workspace_access::agent_engine_for(
-                policy.workspace_access,
-                &engines.agent_engine,
-            ),
+            launch_engine: launch_engine(engines, policy),
             credentials,
             policy: *policy,
             step: None,
@@ -100,22 +95,33 @@ pub fn resolve_agent(
         })
 }
 
-/// The credentials step every launch shares, run after the image is ready:
-/// refreshed near expiry, and the refresh's host ping never resolves an
-/// executable in the session's roots or the admitted plan's.
+/// The engine that enforces the access the policy step decided. It both
+/// resolves the credentials and builds, as in `chat`.
+fn launch_engine(
+    engines: &Engines,
+    policy: &ResolvedAgentPolicy,
+) -> Arc<crate::engine::agent::AgentEngine> {
+    crate::command::commands::workspace_access::agent_engine_for(
+        policy.workspace_access,
+        &engines.agent_engine,
+    )
+}
+
+/// The credentials step every launch shares, run after the image is ready.
+/// An authoring launch never refreshes on the host (only a workflow step
+/// runs the pre-step guard).
 pub async fn resolve_credentials(
     engines: &Engines,
     session: &Session,
     agent: &AgentName,
-    plan: Option<&Arc<ResolvedProjectWorkspace>>,
+    policy: &ResolvedAgentPolicy,
     label: &str,
     frontend: &mut dyn LaunchReportFrontend,
 ) -> Result<AgentCredentials, CommandError> {
-    let resolved = crate::command::launch::credentials::launch_credentials(
+    crate::command::launch::credentials::resolve(
         engines,
-        &engines.agent_engine,
+        &launch_engine(engines, policy),
         session,
-        plan,
         agent,
     )
     .await
@@ -124,14 +130,7 @@ pub async fn resolve_credentials(
             level: MessageLevel::Error,
             text: format!("{label}: failed to resolve agent auth: {e}"),
         });
-    })?;
-    if let Some(warning) = resolved.warning {
-        frontend.write_message(UserMessage {
-            level: MessageLevel::Warning,
-            text: format!("{label}: {warning}"),
-        });
-    }
-    Ok(resolved.credentials)
+    })
 }
 
 /// An authoring launch's context overlays and system prompt. Resolution
@@ -200,7 +199,7 @@ pub async fn run_agent_session(
         engines,
         session,
         request.agent,
-        request.run_opts.workspace_plan.as_ref(),
+        &request.policy,
         label,
         frontend,
     )

@@ -23,7 +23,7 @@ pub struct SessionLaunchFlags {
     pub model: Option<String>,
     pub launch_mode: Option<LaunchMode>,
     pub overlay: Vec<String>,
-    /// `--agent-flag` values; `None` lets config `agentFlags` apply.
+    /// `--agent-flag` values; `None` lets config `agents.flags` apply.
     pub agent_flags: Option<Vec<String>>,
     pub session_worktree: Option<SessionWorktreeTarget>,
     /// `--automation[=auto|require_full]` (WI 0070); `None` when omitted.

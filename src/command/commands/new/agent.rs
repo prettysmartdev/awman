@@ -56,10 +56,6 @@ pub(super) async fn run(
             flag: "from".into(),
             reason,
         })?;
-    let summary = f.input.summary(command.modes.non_interactive, || {
-        frontend.ask_agent_summary()
-    })?;
-
     let session = &command.session;
     let env = session.env();
     let root = session.definition_root();
@@ -79,9 +75,13 @@ pub(super) async fn run(
             .repo_dir()
             .ok_or_else(|| CommandError::Other("no repository definition directory".into()))?,
     };
-    // Admit the launch before any definition file exists (WI 0118).
+    // Admit the launch before the question and before any definition file
+    // exists (WI 0118): nothing it decides depends on the answer.
     let prepared = prepare_new(command, "new agent", f.global, frontend).await?;
     require_destination(&prepared, f.global, &destination, "new agent", frontend)?;
+    let summary = f.input.summary(command.modes.non_interactive, || {
+        frontend.ask_agent_summary()
+    })?;
     let created_dirs = missing_dirs(&destination);
     let paths = dirs.publish(scope, &bodies)?;
     let files_written = paths.iter().map(|p| p.display().to_string()).collect();

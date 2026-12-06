@@ -36,6 +36,12 @@ use crate::data::fs::edit_target::{
 };
 use crate::data::WorkflowFormat;
 
+/// Why a staged edit could not be staged (step 4).
+enum StageFailure {
+    Context(crate::command::work_item::WorkItemError),
+    Copy(crate::data::error::DataError),
+}
+
 /// Run `edit workflow|skill|agent` for one resolved kind.
 ///
 /// `prepared` is the launch `new` admitted before writing its seed; `edit`
@@ -109,7 +115,7 @@ pub(crate) async fn run(
             CommandError::WorkItem(e)
         })?;
     }
-    require_repository_mount(session, frontend, label, &format!("a {}", kind.as_str()))?;
+    require_repository_mount(session, frontend, label)?;
 
     let mut collected = session
         .effective_config()
@@ -165,26 +171,45 @@ pub(crate) async fn run(
         _ => None,
     };
 
-    // 4. Staged only: a private copy under the writable repo context.
+    // 4. Staged only: a private copy under the writable repo context. The
+    //    origin lookup runs `git` and staging copies the bundle, so both
+    //    run off the executor.
     let stage = if target.edits_in_place() {
         None
     } else {
-        let git_root = session.git_root().to_path_buf();
-        let origin_url = engines.git_engine.remote_effective_url(&git_root, "origin");
-        let ctx = require_writable_repo_context(session, origin_url.as_deref(), &mut collected)
-            .map_err(|e| {
+        let (session, git, stage_target) =
+            (session.clone(), engines.git_engine.clone(), target.clone());
+        let (staged, returned) = crate::command::launch::off_executor(move || {
+            let mut collected = collected;
+            let origin_url = git.remote_effective_url(session.git_root(), "origin");
+            let staged =
+                require_writable_repo_context(&session, origin_url.as_deref(), &mut collected)
+                    .map_err(StageFailure::Context)
+                    .and_then(|ctx| {
+                        EditStage::create(
+                            &stage_target,
+                            stage_paths(&ctx.host_dir, uuid::Uuid::new_v4()),
+                        )
+                        .map_err(StageFailure::Copy)
+                    });
+            Ok((staged, collected))
+        })
+        .await?;
+        collected = returned;
+        let stage = staged.map_err(|failure| match failure {
+            StageFailure::Context(e) => {
                 error(frontend, label, &e.to_string());
                 CommandError::WorkItem(e)
-            })?;
-        let stage = EditStage::create(&target, stage_paths(&ctx.host_dir, uuid::Uuid::new_v4()))
-            .map_err(|e| {
+            }
+            StageFailure::Copy(e) => {
                 error(
                     frontend,
                     label,
                     &format!("could not stage the {}: {e}", kind.as_str()),
                 );
                 CommandError::from(e)
-            })?;
+            }
+        })?;
         frontend.write_message(UserMessage {
             level: MessageLevel::Info,
             text: format!("{label}: draft at {}", stage.paths().host_dir.display()),

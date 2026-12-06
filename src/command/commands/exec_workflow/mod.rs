@@ -62,7 +62,7 @@ pub struct ExecWorkflowCommandFlags {
     pub launch_mode: Option<crate::data::config::agents::LaunchMode>,
     pub overlay: Vec<String>,
     /// `--agent-flag` values for the workflow's default agent; `None` lets
-    /// config `agentFlags` apply.
+    /// config `agents.flags` apply.
     pub agent_flags: Option<Vec<String>>,
     pub max_concurrent: Option<usize>,
     /// When true, a leader agent designs and runs a workflow for the work item.

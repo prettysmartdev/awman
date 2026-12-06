@@ -7,7 +7,6 @@ use crate::command::commands::launch_policy::{
 };
 use crate::command::commands::workspace_access::agent_engine_for;
 use crate::command::dispatch::Engines;
-use crate::data::message::{MessageLevel, UserMessage};
 use crate::data::session::{AgentName, Session};
 use crate::data::workspace::WorkspaceAccess;
 use crate::engine::agent::audit::{AuditLauncher, BuiltAudit};
@@ -68,22 +67,11 @@ impl AuditLauncher for CommandAuditLauncher {
         for notice in outcome.notices {
             reports.write_message(notice);
         }
-        // Resolving may refresh a near-expiry credential on the host: a
-        // blocking step, kept off the async executor.
-        let resolved_credentials = credentials::launch_credentials(
-            engines,
-            &engines.agent_engine,
-            session,
-            options.workspace_plan.as_ref(),
-            agent,
-        )
-        .await?;
-        if let Some(warning) = resolved_credentials.warning {
-            reports.write_message(UserMessage {
-                level: MessageLevel::Warning,
-                text: format!("audit: {warning}"),
-            });
-        }
+        // The engine that enforces the decided access resolves the
+        // credentials and builds, as for every launch.
+        let launch_engine =
+            agent_engine_for(outcome.policy.workspace_access, &engines.agent_engine);
+        let credentials = credentials::resolve(engines, &launch_engine, session, agent).await?;
         let facts = super::launch_facts(engines, agent, &options);
         let instance = build_agent(
             engines,
@@ -91,11 +79,8 @@ impl AuditLauncher for CommandAuditLauncher {
                 agent: agent.clone(),
                 run_opts: options,
                 session: session.clone(),
-                launch_engine: agent_engine_for(
-                    outcome.policy.workspace_access,
-                    &engines.agent_engine,
-                ),
-                credentials: resolved_credentials.credentials,
+                launch_engine,
+                credentials,
                 policy: outcome.policy,
                 step: None,
                 facts: facts.clone(),
@@ -112,20 +97,3 @@ impl AuditLauncher for CommandAuditLauncher {
 /// through `AgentImageFrontend::audit_session`, which pairs them with the
 /// agent's terminal once the build succeeded.
 impl LaunchReports for &mut dyn AgentImageFrontend {}
-
-/// Run `work` (an init or setup run that may launch an audit), cancelling
-/// `cancel` on Ctrl-C and then still waiting for `work`, which stops and
-/// removes its audit agent before it returns.
-pub(crate) async fn cancel_on_ctrl_c<F: std::future::Future>(
-    cancel: &tokio_util::sync::CancellationToken,
-    work: F,
-) -> F::Output {
-    tokio::pin!(work);
-    tokio::select! {
-        output = &mut work => output,
-        _ = tokio::signal::ctrl_c() => {
-            cancel.cancel();
-            work.await
-        }
-    }
-}

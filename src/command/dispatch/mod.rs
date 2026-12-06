@@ -1546,7 +1546,7 @@ pub(crate) fn parse_on_existing_worktree(
 }
 
 /// Typed `--agent-flag` values: `None` when the flag was not passed (so config
-/// `agentFlags` applies), otherwise the list in order. Empty entries are
+/// `agents.flags` applies), otherwise the list in order. Empty entries are
 /// rejected with the same rule config uses.
 pub(crate) fn parse_agent_flags(
     raw: &[String],

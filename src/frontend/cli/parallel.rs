@@ -425,6 +425,12 @@ impl crate::command::commands::agent_setup::AgentLaunchFrontend for CliParallelF
     fn set_pty_active(&mut self, active: bool) {
         self.inner.set_pty_active(active);
     }
+
+    fn automation_host(
+        &self,
+    ) -> Result<crate::command::automation::launch::AutomationHosting, CommandError> {
+        self.inner.automation_host()
+    }
 }
 
 impl crate::command::commands::agent_setup::HasAgentFrontend for CliParallelFrontend {

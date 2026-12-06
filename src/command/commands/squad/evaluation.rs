@@ -813,12 +813,12 @@ impl LocalTaskEvaluator {
         // the keychain is locked) fails the evaluation with that reason; the
         // typed error keeps its class and code, and the daemon log says
         // where it happened.
-        // The credentials step every launch shares (refreshed near expiry).
-        let credentials = crate::command::launch::credentials::launch_credentials(
+        // The credentials step every launch shares (never a host refresh:
+        // only a workflow step runs the pre-step guard).
+        let credentials = crate::command::launch::credentials::resolve(
             &self.engines,
             &launch_engine,
             &session,
-            workspace_plan.as_ref(),
             &agent,
         )
         .await
@@ -830,10 +830,6 @@ impl LocalTaskEvaluator {
                 "squad leader: cannot resolve agent credentials in the squad daemon"
             );
         })?;
-        if let Some(warning) = &credentials.warning {
-            tracing::warn!(task = %task.name, "squad leader: {warning}");
-        }
-        let credentials = credentials.credentials;
         let identity = crate::engine::squad::launcher::SquadContainerIdentity::new(
             task.name.clone(),
             session.id().to_string(),

@@ -11,10 +11,6 @@
 
 pub mod agent_session;
 
-pub use crate::command::commands::agent_trust::{
-    ensure_agent_trusted, ensure_workflow_agents_trusted, AgentTrustFrontend, AgentTrustReview,
-    HostCommandReview, TrustDecision, TrustOutcome,
-};
 use crate::command::context::scope::{RepoContextScope, RepoContextSource};
 use crate::command::error::CommandError;
 use crate::data::config::agents::LaunchMode;
@@ -724,11 +720,11 @@ impl<'a> LaunchPolicy<'a> {
         self.warn_redundant_agent_flags(&ec, sink);
     }
 
-    /// Warn once per agent and flag when `agentFlags` (or `--agent-flag`)
-    /// names a flag awman already passes on that agent's interactive
+    /// Warn once per agent and flag when the configured `agents.flags.<agent>`
+    /// list names a flag awman already passes on that agent's interactive
     /// launches (codex `--no-daemon`). The engine drops the duplicate on
-    /// those launches; a headless launch keeps it as configured, and
-    /// the agent may reject it there (`codex exec` refuses `--no-daemon`).
+    /// those launches; a headless launch keeps it as configured, and the
+    /// agent may reject it there (`codex exec` refuses `--no-daemon`).
     fn warn_redundant_agent_flags(&self, ec: &EffectiveConfig, sink: &mut dyn UserMessageSink) {
         for agent in FIRST_PARTY_AGENTS {
             let Some(def) = first_party(agent) else {
@@ -739,11 +735,7 @@ impl<'a> LaunchPolicy<'a> {
                 if configured.iter().any(|c| c == flag) {
                     sink.write_message(UserMessage {
                         level: MessageLevel::Warning,
-                        text: format!(
-                            "agentFlags for {agent} includes `{flag}`, which awman already passes \
-                             on interactive {agent} launches; it is not added twice there, and \
-                             headless runs may reject it. Remove it from agentFlags."
-                        ),
+                        text: redundant_agent_flag_warning(agent, flag),
                     });
                 }
             }
@@ -1059,6 +1051,19 @@ impl LaunchPolicy<'_> {
     }
 }
 
+/// The warning for a configured `agents.flags.<agent>` entry awman already
+/// passes on interactive launches. Such a value starts with `-`, which
+/// `config set` cannot write, so the fix names the file to edit through
+/// `awman config get`.
+fn redundant_agent_flag_warning(agent: &str, flag: &str) -> String {
+    format!(
+        "agents.flags.{agent} includes `{flag}`, which awman already passes on interactive \
+         {agent} launches; it is not added twice there, and headless runs may reject it. \
+         Remove `{flag}` from agents.flags.{agent} in the config file \
+         `awman config get agents.flags.{agent}` names."
+    )
+}
+
 #[cfg(test)]
 mod agent_policy_tests {
     //! WI 0070: the pure resolver over all four flag combinations, agents
@@ -1081,6 +1086,17 @@ mod agent_policy_tests {
             auto_gap: None,
             strict: false,
         }
+    }
+
+    #[test]
+    fn a_redundant_agent_flag_warning_names_the_current_key_and_a_full_command() {
+        let text = redundant_agent_flag_warning("codex", "--no-daemon");
+        assert!(text.starts_with("agents.flags.codex includes `--no-daemon`"));
+        assert!(
+            text.contains("`awman config get agents.flags.codex`"),
+            "{text}"
+        );
+        assert!(!text.contains("agentFlags"), "{text}");
     }
 
     #[test]

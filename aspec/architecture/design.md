@@ -405,11 +405,17 @@ Every agent launch is assembled from the same Layer 2 steps in
   effective yolo/auto, strict-mode authorization, modes the agent cannot
   deliver and transport, with the admitted mount access. It has no side
   effects and is the only place those are decided.
-- **Credentials** (`launch::credentials::launch_credentials`, async): resolve
-  the agent's credentials on the blocking pool; a file-delivered credential
-  near expiry is refreshed on the host first (bounded, advisory, awaited on
-  the executor, its ping excluded from the session's and the admitted plan's
-  roots) and resolved again.
+- **Credentials** (`launch::credentials::resolve`, async): resolve the
+  agent's credentials on the blocking pool, with the engine that enforces the
+  launch's decided access (the same engine the build step uses). It never
+  reaches the host agent. A workflow step alone calls
+  `launch::credentials::workflow_step_guard` instead: the same resolution,
+  and when a file-delivered credential is within the refresh threshold of
+  expiry, one bounded, advisory host refresh (`security.md` trigger (c),
+  its ping excluded from the session's and the step's plan roots) and a
+  second resolution. Chat, `exec prompt`, authoring, audits and squad and
+  dynamic leaders never refresh at launch; a live session is kept fresh by
+  the monitor's tick (trigger (b)).
 - **Build** (`launch::build_agent`): resolve the paradigm options from the
   caller's run options and credentials, stamp a squad identity, then the same
   launch notices, read-only and native-mode reports, the build, and the
@@ -552,16 +558,20 @@ mount genuinely differs:
 - **Authoring helpers** (`new`, `edit`, spec drafts) check the runtime rule
   (`project::authoring::require_authoring_runtime`: a container-class
   runtime) first, before any question or lookup. Their admission
-  (`project::authoring::prepare_authoring`, before any seed or draft
-  exists) refuses a command that writes the workspace
+  (`project::authoring::prepare_authoring`, before any title, kind or
+  summary question, since none of its decisions depends on the answers, and
+  before any seed or draft exists; a destination check follows once the
+  path is known) refuses a command that writes the workspace
   (`AuthoringRequest::writes_workspace`) under a read-only mount, runs the
   mount-access step, the trust review and the policy step, and admits a
   named project's launch plan and leases; the policy, plan and project
   store reads run off the executor, as does context resolution
   (`agent_session::resolve_context`). They run the agent with
   `launch_policy::agent_session::run_agent_session` (the shared
-  `session::run`): image readiness, then credentials (with the admitted
-  plan), then the build, as in Prepare. The one deliberate exception is a
+  `session::run`): image readiness, then credentials (resolved by the
+  engine that enforces the decided access, which also builds), then the
+  build, as in Prepare. Each failure is reported once, by the step that
+  failed, with the command's label; `new spec` adds no second report. The one deliberate exception is a
   remote work item's draft edit (`spec_service::run_remote_spec_edit`): its
   draft must exist between credentials and the build, and its draft sync
   runs beside the agent and reports to the frontend while the agent runs,
@@ -584,16 +594,19 @@ mount genuinely differs:
   `AuditLauncher` (`launch::audit::CommandAuditLauncher`) through their
   options, as it hands them the image builder. It runs the policy step (the
   definition's `auto` mode as a default, so the agent can edit its
-  Dockerfile; never yolo), the credentials step (off the async executor, as
-  it may refresh a credential on the host) and the build step; the engine
+  Dockerfile; never yolo), the credentials step (resolution only, off the
+  async executor) and the build step; the engine
   runs the built agent with `session::run`. The frontend binds the audit's
   I/O and session lifecycle with one required method,
   `AgentImageFrontend::audit_session`: terminal frontends return the same
   `LaunchSessionFrontend` lifecycle as every stdio launch, frontends with no
   terminal return `AuditSession::detached`, and wrappers forward it. Its cancellation is the
   invocation's token, handed down in the engine options like the launcher
-  (a closed tab or an API cancel request; `init`, `project setup` and `ready`
-  also cancel it on Ctrl-C through `launch::audit::cancel_on_ctrl_c`). Ready
+  (a closed tab, an API cancel request, or Ctrl-C in the CLI: the CLI
+  frontend cancels the command's token on Ctrl-C for a local run and waits
+  for the command, which stops and removes its audit agent; a relayed run
+  forwards the interrupt to the daemon). Layer 2 never reads process
+  signals. Ready
   carries the launcher, its project scope and the audit's `--allow-docker` /
   `--headless` as `ReadyEngineOptions::refresh: Option<RefreshAudit>`, so a
   run that cannot audit (session setup, plain `ready`) has none of them; init,

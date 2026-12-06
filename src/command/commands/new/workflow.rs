@@ -8,6 +8,9 @@ pub(super) async fn run(
 ) -> Result<NewOutcome, CommandError> {
     const LABEL: &str = "new workflow";
     require_authoring_runtime(&command.engines, LABEL, frontend)?;
+    // Admit the launch before any question, and before the seed exists
+    // (WI 0118): nothing it decides depends on the answers.
+    let prepared = prepare_new(command, LABEL, f.global, frontend).await?;
     let headless = command.modes.non_interactive;
     let title = f.input.title(headless, || frontend.ask_workflow_title())?;
     let summary = f
@@ -44,8 +47,6 @@ pub(super) async fn run(
     } else {
         setup.path().to_path_buf()
     };
-    // Admit the launch before the seed exists (WI 0118).
-    let prepared = prepare_new(command, LABEL, f.global, frontend).await?;
     require_destination(&prepared, f.global, &path, LABEL, frontend)?;
     let created_dirs = missing_dirs(&dir);
     write_seed(&root, &path, &seed)?;

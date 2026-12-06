@@ -106,9 +106,20 @@ impl HasAgentFrontend for Front {
     fn container_frontend(&mut self) -> Box<dyn AgentFrontend> {
         Box::new(Piped)
     }
+    fn container_frontend_for_pty(&mut self) -> Box<dyn AgentFrontend> {
+        Box::new(Piped)
+    }
 }
 impl AgentTrustFrontend for Front {}
 impl AgentLaunchFrontend for Front {
+    fn automation_host(
+        &self,
+    ) -> Result<
+        awman::command::automation::launch::AutomationHosting,
+        awman::command::error::CommandError,
+    > {
+        Ok(awman::command::automation::launch::AutomationHosting::Foreground)
+    }
     fn set_pty_active(&mut self, active: bool) {
         self.log.0.lock().unwrap().push(Event::Pty(active));
     }

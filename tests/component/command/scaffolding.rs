@@ -41,11 +41,24 @@ impl HasAgentFrontend for Scaffolder {
     ) -> Box<dyn awman::engine::agent_runtime::frontend::AgentFrontend> {
         panic!("scaffolding must not launch an agent")
     }
+    fn container_frontend_for_pty(
+        &mut self,
+    ) -> Box<dyn awman::engine::agent_runtime::frontend::AgentFrontend> {
+        panic!("scaffolding must not launch an agent")
+    }
 }
 impl AgentTrustFrontend for Scaffolder {}
 impl AgentLaunchFrontend for Scaffolder {
     fn set_pty_active(&mut self, _: bool) {
         panic!("scaffolding must not acquire terminal IO")
+    }
+    fn automation_host(
+        &self,
+    ) -> Result<
+        awman::command::automation::launch::AutomationHosting,
+        awman::command::error::CommandError,
+    > {
+        Ok(awman::command::automation::launch::AutomationHosting::Foreground)
     }
 }
 impl awman::command::launch::LaunchReports for Scaffolder {}

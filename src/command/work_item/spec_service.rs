@@ -174,9 +174,10 @@ pub struct RemoteSpecEditEnd {
     pub draft_host_path: PathBuf,
 }
 
-/// `new spec` body. Resolves the creation target and the template, runs the
-/// title/type/summary questions through the supplied frontend, then hands a
-/// local file or a remote draft to an agent for completion.
+/// `new spec` body. Resolves the creation target and the template, admits
+/// the agent launch, runs the title/type/summary questions through the
+/// supplied frontend, then hands a local file or a remote draft to an agent
+/// for completion.
 /// Called by `NewCommand::Spec`.
 pub(crate) async fn create_new_spec(
     engines: &Engines,
@@ -190,7 +191,7 @@ pub(crate) async fn create_new_spec(
     let non_interactive = modes.non_interactive;
     // Before any question or lookup: the agent can run here at all.
     crate::command::project::authoring::require_authoring_runtime(engines, LABEL, frontend)?;
-    crate::command::commands::edit::require_repository_mount(&session, frontend, LABEL, "a spec")?;
+    crate::command::commands::edit::require_repository_mount(&session, frontend, LABEL)?;
     let git_root = session.git_root().to_path_buf();
     let config = session.effective_config();
     let template_path = config.work_items_template(&git_root);
@@ -249,6 +250,43 @@ pub(crate) async fn create_new_spec(
             .map_err(|e| report(frontend, LABEL, e))?;
     }
 
+    let collected = session
+        .effective_config()
+        .collected_overlays(Vec::new(), None, None)?;
+    // Agent and named-project admission (bindings, trust, plan, leases):
+    // none depends on the answers below, so a refusal comes before any
+    // question, and all before a local file or a remote draft exists. A
+    // local work item is written in the workspace; a remote one through a
+    // draft.
+    let prepared = crate::command::project::authoring::prepare_authoring(
+        engines,
+        &session,
+        crate::command::project::authoring::AuthoringRequest {
+            label: LABEL,
+            agent: &None,
+            other_guest_paths: crate::command::commands::launch_policy::overlay_guest_paths(
+                &collected,
+            ),
+            modes,
+            writes_workspace: matches!(target, WorkItemCreationTarget::Local { .. }),
+        },
+        frontend,
+    )
+    .await?;
+    // A local work item's directory is known now: refuse one outside the
+    // mounted repository (or the admitted plan) before any question.
+    if let WorkItemCreationTarget::Local { directory } = &target {
+        crate::data::fs::path_guard::validate_under_root(
+            &work_root,
+            directory,
+            "new spec requires a work item directory inside the mounted repository",
+        )?;
+        if let Some(project) = &prepared.project {
+            project
+                .guest_path(directory)
+                .map_err(|e| report_command(frontend, LABEL, e))?;
+        }
+    }
     let (kind, title, summary) = match &seed {
         Some(seed) => {
             let source_body = seed
@@ -287,27 +325,6 @@ pub(crate) async fn create_new_spec(
             (kind, title, summary)
         }
     };
-    let collected = session
-        .effective_config()
-        .collected_overlays(Vec::new(), None, None)?;
-    // Agent and named-project admission (bindings, trust, plan, leases):
-    // all before a local file or a remote draft exists. A local work item is
-    // written in the workspace; a remote one through a draft.
-    let prepared = crate::command::project::authoring::prepare_authoring(
-        engines,
-        &session,
-        crate::command::project::authoring::AuthoringRequest {
-            label: LABEL,
-            agent: &None,
-            other_guest_paths: crate::command::commands::launch_policy::overlay_guest_paths(
-                &collected,
-            ),
-            modes,
-            writes_workspace: matches!(target, WorkItemCreationTarget::Local { .. }),
-        },
-        frontend,
-    )
-    .await?;
     let agent = prepared.agent.clone();
     let mut run_opts = AgentRunOptions {
         non_interactive,
@@ -324,16 +341,6 @@ pub(crate) async fn create_new_spec(
     } = prepared;
     match target {
         WorkItemCreationTarget::Local { directory } => {
-            crate::data::fs::path_guard::validate_under_root(
-                &work_root,
-                &directory,
-                "new spec requires a work item directory inside the mounted repository",
-            )?;
-            if let Some(project) = &admission {
-                project
-                    .guest_path(&directory)
-                    .map_err(|e| report_command(frontend, LABEL, e))?;
-            }
             let (context_overlays, system_prompt) = resolve_context(
                 engines,
                 &session,
@@ -572,15 +579,8 @@ pub async fn run_remote_spec_edit_with_overlays(
     // The image is ready, then the credentials resolved, before a draft
     // exists, exactly as for chat.
     crate::command::launch::ensure_image(engines, session, agent, frontend).await?;
-    let credentials = resolve_credentials(
-        engines,
-        session,
-        agent,
-        run_opts.workspace_plan.as_ref(),
-        label,
-        frontend,
-    )
-    .await?;
+    let credentials =
+        resolve_credentials(engines, session, agent, &agent_policy, label, frontend).await?;
     let git_root = session.git_root().to_path_buf();
     let origin_url = engines.git_engine.remote_effective_url(&git_root, "origin");
     let mut collected = session

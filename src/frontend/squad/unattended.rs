@@ -483,12 +483,28 @@ impl crate::command::commands::agent_setup::HasAgentFrontend for UnattendedFront
             pending: None,
         })
     }
+
+    /// Nothing is attached: an agent session takes the same unattended
+    /// sink as every other container output.
+    fn container_frontend_for_pty(&mut self) -> Box<dyn AgentFrontend> {
+        self.container_frontend()
+    }
 }
 
 /// Nothing is attached to an unattended squad run, so there is no host stdio
 /// to gate and no stuck dialog to colour.
 impl crate::command::commands::agent_setup::AgentLaunchFrontend for UnattendedFrontend {
     fn set_pty_active(&mut self, _active: bool) {}
+
+    /// The squad daemon runs the leader in its own process, as before.
+    fn automation_host(
+        &self,
+    ) -> Result<
+        crate::command::automation::launch::AutomationHosting,
+        crate::command::error::CommandError,
+    > {
+        Ok(crate::command::automation::launch::AutomationHosting::Foreground)
+    }
 }
 
 impl WorkflowFrontend for UnattendedFrontend {
