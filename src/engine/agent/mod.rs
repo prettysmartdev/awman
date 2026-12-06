@@ -45,7 +45,7 @@ pub mod session_seed;
 mod workspace_trust;
 
 pub use definition::*;
-pub use frontend::AgentImageFrontend;
+pub use frontend::{AgentImageFrontend, AuditSession};
 pub use registry::{AgentRegistry, ResolvedAgent};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

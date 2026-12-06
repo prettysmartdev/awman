@@ -1082,115 +1082,26 @@ impl InitEngine {
             }
             InitPhase::RebuildingAfterAudit => {
                 if matches!(self.summary.audit, StepStatus::Done) {
-                    let dockerfile_path = self.dockerfile_path.clone();
-                    let paths = RepoDockerfilePaths::new(&root);
-                    let tag = crate::data::image_tags::setup_project_image_tag(&setup);
-                    frontend.report_step_status(
-                        &InitStep::RebuildingAfterAudit.into(),
-                        StepStatus::Running,
-                    );
-                    let mut sink = |line: &str| {
-                        frontend.report_step_status(&SetupStep::output(line), StepStatus::Running);
-                    };
-                    let result = setup_build_request(&tag, &dockerfile_path, &setup)
-                        .and_then(|request| self.runtime.build_image(&request, &mut sink));
-                    match result {
-                        Ok(()) => {
-                            self.summary.image_rebuild = StepStatus::Done;
-                            frontend.report_step_status(
-                                &InitStep::RebuildingAfterAudit.into(),
-                                StepStatus::Done,
-                            );
-                        }
-                        Err(e) => {
-                            let msg = e.to_string();
-                            self.summary.image_rebuild = StepStatus::Failed(msg.clone());
-                            frontend.report_step_status(
-                                &InitStep::RebuildingAfterAudit.into(),
-                                StepStatus::Failed(msg),
-                            );
-                        }
-                    }
-                    // Also rebuild agent image.
-                    if matches!(self.summary.image_rebuild, StepStatus::Done) {
-                        let agent_dockerfile = paths.agent_dockerfile(self.options.agent.as_str());
-                        if agent_dockerfile.exists() {
-                            let definition = self
-                                .definition
-                                .as_ref()
-                                .expect("init preflight resolved the definition");
-                            let sync = crate::engine::agent::provision_agent_dockerfile(
-                                definition, &paths, &tag,
-                            )
-                            .await?;
-                            for warning in sync.warnings {
-                                frontend.write_message(crate::data::message::UserMessage {
-                                    level: crate::data::message::MessageLevel::Warning,
-                                    text: warning,
-                                });
-                            }
-                            let agent_tag = crate::data::image_tags::setup_agent_image_tag(
-                                &setup,
-                                self.options.agent.as_str(),
-                            );
-                            let mut agent_sink = |line: &str| {
-                                frontend.report_step_status(
-                                    &SetupStep::output(line),
-                                    StepStatus::Running,
-                                );
-                            };
-                            let result = setup_build_request(&agent_tag, &agent_dockerfile, &setup)
-                                .and_then(|request| {
-                                    self.runtime.build_image(&request, &mut agent_sink)
-                                });
-                            if let Err(error) = result {
-                                let status = StepStatus::Failed(
-                                    crate::engine::agent::custom_build_failure(definition, error),
-                                );
-                                self.summary.agent_image_build = status.clone();
-                                frontend
-                                    .report_step_status(&InitStep::BuildAgentImage.into(), status);
-                            }
-                        }
-                        // Every other agent image of a project derives from the
-                        // rebuilt project base, so refresh each one that has
-                        // a Dockerfile in the project folder.
-                        if project_owned {
-                            // Only trusted, known agent definitions (M7).
-                            let (buildable, skipped) =
-                                crate::engine::agent::registry::AgentRegistry::buildable_agent_dockerfiles(
-                                    &self.session,
-                                    paths.discover_agent_dockerfiles(),
-                                );
-                            for skip in skipped {
-                                frontend.write_message(skip.warning());
-                            }
-                            for (agent, dockerfile) in buildable {
-                                if agent == self.options.agent.as_str() {
-                                    continue;
-                                }
-                                let agent_tag =
-                                    crate::data::image_tags::setup_agent_image_tag(&setup, &agent);
-                                let mut agent_sink = |line: &str| {
-                                    frontend.report_step_status(
-                                        &SetupStep::output(line),
-                                        StepStatus::Running,
-                                    );
-                                };
-                                let result = setup_build_request(&agent_tag, &dockerfile, &setup)
-                                    .and_then(|request| {
-                                        self.runtime.build_image(&request, &mut agent_sink)
-                                    });
-                                if let Err(error) = result {
-                                    let status = StepStatus::Failed(format!("{agent}: {error}"));
-                                    self.summary.agent_image_build = status.clone();
-                                    frontend.report_step_status(
-                                        &InitStep::BuildAgentImage.into(),
-                                        status,
-                                    );
-                                }
-                            }
-                        }
+                    let images = crate::engine::image_prep::setup_images::build_setup_images(
+                        crate::engine::image_prep::setup_images::SetupImageBuild {
+                            runtime: self.runtime.as_ref(),
+                            session: &self.session,
+                            setup: &setup,
+                            dockerfile: &self.dockerfile_path,
+                            selected: self.options.agent.as_str(),
+                            no_cache: false,
+                            steps: Some(crate::engine::image_prep::setup_images::SetupImageSteps {
+                                base: InitStep::RebuildingAfterAudit.into(),
+                                agent: |_| InitStep::BuildAgentImage.into(),
+                            }),
+                        },
+                        frontend,
+                    )
+                    .await;
+                    self.summary.image_rebuild = images.base;
+                    // The bootstrap's agent status stands unless a rebuild failed.
+                    if matches!(images.agents, StepStatus::Failed(_)) {
+                        self.summary.agent_image_build = images.agents;
                     }
                 } else {
                     self.summary.image_rebuild = StepStatus::Skipped;

@@ -218,6 +218,13 @@ runtime's direct build operation.
 Only agent images are imported; the base stays in the selected source store.
 Bootstrap preparation must complete before the audit launches, and a successful
 audit forces a new preparation pass for every trusted project agent Dockerfile.
+On a building runtime that pass is one engine helper
+(`image_prep::setup_images::build_setup_images`) shared by `init`, `ready
+--refresh` and `project setup --build`: the base image, then every trusted
+agent Dockerfile (the selected agent first), each definition resolved again and
+its generated Dockerfile synchronized before the build. Callers differ only in
+the progress steps they report and in `--no-cache`; every agent failure is
+kept, never only the last.
 With an enabled compatible local builder, `SessionSetup` checks source input
 hashes and builds missing or stale images,
 even when an older copy is installed. Workflow prerequisite solves (static,
@@ -434,7 +441,11 @@ mount genuinely differs:
   definition's `auto` mode as a default, so the agent can edit its
   Dockerfile; never yolo), the credentials step (off the async executor, as
   it may refresh a credential on the host) and the build step; the engine
-  runs the built agent with `session::run`. Its cancellation is the
+  runs the built agent with `session::run`. The frontend binds the audit's
+  I/O and session lifecycle with one required method,
+  `AgentImageFrontend::audit_session`: terminal frontends return the same
+  `LaunchSessionFrontend` lifecycle as every stdio launch, frontends with no
+  terminal return `AuditSession::detached`, and wrappers forward it. Its cancellation is the
   invocation's token, handed down in the engine options like the launcher
   (a closed tab or an API cancel request; `init`, `project setup` and `ready`
   also cancel it on Ctrl-C). A launch failure (including an audit image that

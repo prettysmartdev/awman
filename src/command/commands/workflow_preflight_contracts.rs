@@ -369,6 +369,13 @@ mod stale_images {
         ) -> Box<dyn crate::engine::agent_runtime::frontend::AgentFrontend> {
             Box::new(NullAgentFrontend)
         }
+        /// A preflight fake with no terminal: an audit's output is dropped.
+        fn audit_session(
+            &mut self,
+            _: crate::data::launch_metadata::LaunchFacts,
+        ) -> crate::engine::agent::AuditSession<'_> {
+            crate::engine::agent::AuditSession::detached(Box::new(NullAgentFrontend), self)
+        }
     }
 
     struct Repo {

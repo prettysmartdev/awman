@@ -847,6 +847,17 @@ impl crate::engine::agent::AgentImageFrontend for ApiDispatchFrontend {
             self.state_writer.clone(),
         ))
     }
+
+    /// An API command has no terminal: an audit's output streams to the
+    /// command's event stream as container output, and there is no terminal
+    /// to give back.
+    fn audit_session(
+        &mut self,
+        _: crate::data::launch_metadata::LaunchFacts,
+    ) -> crate::engine::agent::AuditSession<'_> {
+        let io = crate::engine::agent::AgentImageFrontend::container_frontend(self);
+        crate::engine::agent::AuditSession::detached(io, self)
+    }
 }
 
 /// The event-source phase of a setup or teardown phase step.

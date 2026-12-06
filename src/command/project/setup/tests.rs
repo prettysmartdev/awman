@@ -6,6 +6,7 @@
 use super::*;
 use crate::command::project::ops::{ProjectDraft, ProjectOperations, RepoDraft, RepoDraftSource};
 use crate::command::project::session::{BindingAuthorizer, ProjectSessionBinder};
+use crate::data::config::EnvSnapshot;
 use crate::data::project::{ProjectRecord, ProjectStore};
 use crate::data::session::{AgentHandle, SessionOpenOptions, StaticGitRootResolver};
 use crate::engine::agent_runtime::execution::{
@@ -348,24 +349,37 @@ impl UserMessageSink for Accept {
     fn replay_queued(&mut self) {}
 }
 impl AgentImageFrontend for Accept {
-    fn audit_frontend(
+    /// Counts audits and records their exits; cancels on start when asked.
+    fn audit_session(
         &mut self,
         _: crate::data::launch_metadata::LaunchFacts,
-    ) -> Box<dyn AgentFrontend> {
+    ) -> crate::engine::agent::AuditSession<'_> {
         self.audits += 1;
-        Box::new(Null)
-    }
-    fn audit_finished(&mut self, code: i32) {
-        self.exits.push(code);
-    }
-    fn audit_started(&mut self, _: &AgentExecution) {
-        if self.cancel_on_start {
-            self.cancel.as_ref().unwrap().cancel();
+        crate::engine::agent::AuditSession {
+            io: Box::new(Null),
+            lifecycle: Box::new(AcceptLifecycle(self)),
         }
     }
     fn report_step_status(&mut self, _: &SetupStep, _: StepStatus) {}
     fn container_frontend(&mut self) -> Box<dyn AgentFrontend> {
         Box::new(Null)
+    }
+}
+struct AcceptLifecycle<'a>(&'a mut Accept);
+impl crate::engine::agent_runtime::session::SessionFrontend for AcceptLifecycle<'_> {
+    fn started(&mut self, _: &AgentExecution) {
+        if self.0.cancel_on_start {
+            self.0.cancel.as_ref().unwrap().cancel();
+        }
+    }
+    fn stop_failed(&mut self, _: &EngineError) {}
+    fn drain_output(
+        &mut self,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
+        Box::pin(async {})
+    }
+    fn finished(&mut self, code: i32) {
+        self.0.exits.push(code);
     }
 }
 impl InitFrontend for Accept {
@@ -1533,4 +1547,40 @@ async fn project_build_without_audit_honors_the_builder_setting() {
             if enabled { 3 } else { 0 }
         );
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn project_build_without_audit_reports_every_failed_agent_image() {
+    let w = world(
+        "command::project::setup::orchestration_tests::project_build_without_audit_reports_every_failed_agent_image",
+        0,
+        1,
+    );
+    let outcome = run_flags(
+        &w,
+        ProjectSetupFlags {
+            audit: Some(false),
+            build: true,
+            agent: Some("codex".into()),
+        },
+    )
+    .await;
+    assert_eq!(outcome.summary.image_build, StepStatus::Done);
+    let StepStatus::Failed(reason) = &outcome.summary.agent_image_build else {
+        panic!("{:?}", outcome.summary)
+    };
+    // The selected agent builds first; a later failure never hides it.
+    assert!(
+        reason.starts_with("codex: ") && reason.contains("; claude: "),
+        "{reason}"
+    );
+    let root = w.session.setup_root();
+    assert_eq!(
+        references(&w),
+        [
+            crate::data::image_tags::setup_project_image_tag(&root),
+            crate::data::image_tags::setup_agent_image_tag(&root, "codex"),
+            crate::data::image_tags::setup_agent_image_tag(&root, "claude"),
+        ]
+    );
 }

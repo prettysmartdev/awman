@@ -968,14 +968,13 @@ impl<'a> ProjectOperations<'a> {
             setup_source: draft.setup_source,
             default_agent: draft.default_agent.clone(),
         };
-        let env = self.env;
         let setup_source = draft.setup_source;
         let mut setup_error: Option<CommandError> = None;
         let mut prepare = |stage: &Path| -> Result<(), DataError> {
             if setup_source != SetupSource::Project {
                 return Ok(());
             }
-            match crate::command::project::setup::scaffold_project_setup(stage, env) {
+            match crate::command::project::setup::scaffold_project_setup(stage) {
                 Ok(_) => Ok(()),
                 Err(e) => {
                     let message = e.to_string();

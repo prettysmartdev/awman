@@ -104,6 +104,15 @@ impl<F: ?Sized + HasAgentFrontend> crate::engine::agent::AgentImageFrontend
     fn container_frontend(&mut self) -> Box<dyn AgentFrontend> {
         self.inner.container_frontend()
     }
+
+    /// This adapter prepares a launch's image and never runs an audit; it
+    /// holds no terminal, so one would stream like build output.
+    fn audit_session(
+        &mut self,
+        _: crate::data::launch_metadata::LaunchFacts,
+    ) -> crate::engine::agent::AuditSession<'_> {
+        crate::engine::agent::AuditSession::detached(self.inner.container_frontend(), self)
+    }
 }
 
 /// The surface every command that launches an agent needs from its frontend.

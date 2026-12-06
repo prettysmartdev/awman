@@ -125,28 +125,22 @@ impl crate::command::commands::agent_setup::AgentLaunchFrontend for CliFrontend 
 /// `init` has no `--json` flag, so `is_json_mode()` is always false there
 /// and the merge is behaviour-preserving.
 impl crate::engine::agent::AgentImageFrontend for CliFrontend {
-    fn audit_frontend(
+    /// The audit takes the terminal like every stdio launch, through the
+    /// same session lifecycle.
+    fn audit_session(
         &mut self,
         _facts: crate::data::launch_metadata::LaunchFacts,
-    ) -> Box<dyn AgentFrontend> {
-        self.begin_agent_session()
-    }
-
-    fn drain_audit_output(
-        &mut self,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
-        self.wait_output_drained()
-    }
-
-    fn audit_started(
-        &mut self,
-        execution: &crate::engine::agent_runtime::execution::AgentExecution,
-    ) {
-        self.set_stuck_sender(execution.stuck_sender());
-    }
-
-    fn audit_finished(&mut self, exit_code: i32) {
-        self.finish_agent_session(exit_code);
+    ) -> crate::engine::agent::AuditSession<'_> {
+        crate::engine::agent::AuditSession {
+            io: self.begin_agent_session(),
+            lifecycle: Box::new(
+                crate::command::commands::agent_setup::LaunchSessionFrontend {
+                    frontend: self,
+                    label: "audit",
+                    on_started: || {},
+                },
+            ),
+        }
     }
 
     fn report_step_status(

@@ -95,31 +95,25 @@ impl HasAgentFrontend for InstanceCommandFrontend {
 /// both extend it (F-33), and both reported image-setup steps identically
 /// before the merge.
 impl crate::engine::agent::AgentImageFrontend for InstanceCommandFrontend {
-    fn audit_frontend(
+    /// The audit is described in the container window and takes the tab's
+    /// terminal like every stdio launch, through the same session lifecycle.
+    fn audit_session(
         &mut self,
         facts: crate::data::launch_metadata::LaunchFacts,
-    ) -> Box<dyn AgentFrontend> {
+    ) -> crate::engine::agent::AuditSession<'_> {
         if !self.is_headless_cli() {
             crate::command::launch::LaunchReports::report_launch(self, facts);
         }
-        self.begin_agent_session()
-    }
-
-    fn audit_started(
-        &mut self,
-        execution: &crate::engine::agent_runtime::execution::AgentExecution,
-    ) {
-        self.set_stuck_sender(execution.stuck_sender());
-    }
-
-    fn audit_finished(&mut self, exit_code: i32) {
-        self.finish_agent_session(exit_code);
-    }
-
-    fn drain_audit_output(
-        &mut self,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
-        self.wait_output_drained()
+        crate::engine::agent::AuditSession {
+            io: self.begin_agent_session(),
+            lifecycle: Box::new(
+                crate::command::commands::agent_setup::LaunchSessionFrontend {
+                    frontend: self,
+                    label: "audit",
+                    on_started: || {},
+                },
+            ),
+        }
     }
 
     fn report_step_status(

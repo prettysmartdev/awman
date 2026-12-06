@@ -935,20 +935,21 @@ impl ReadyEngine {
                         self.import_other_agent_images(frontend, &git_root).await;
                         self.options.build = old_build;
                         self.image_policy = old_policy;
-                        let failure = self.summary.image_results[prior..]
+                        // Every failed image is reported, not only the first.
+                        let mut failures: Vec<String> = self.summary.image_results[prior..]
                             .iter()
-                            .find(|r| r.has_failure())
+                            .filter(|r| r.has_failure())
                             .map(|r| format!("audit rebuild of {} failed", r.tag))
-                            .or_else(|| match &self.summary.agent_image {
-                                StepStatus::Failed(message) => {
-                                    Some(format!("audit rebuild failed: {message}"))
-                                }
-                                _ => None,
-                            });
-                        self.summary.image_rebuild = match failure {
-                            Some(message) => StepStatus::Failed(message),
-                            None => StepStatus::Done,
-                        };
+                            .collect();
+                        if failures.is_empty() {
+                            if let StepStatus::Failed(message) = &self.summary.agent_image {
+                                failures.push(format!("audit rebuild failed: {message}"));
+                            }
+                        }
+                        self.summary.image_rebuild =
+                            crate::engine::image_prep::setup_images::SetupImageStatus::agents_from(
+                                failures,
+                            );
                         frontend.report_step_status(
                             &ReadyStep::RebuildingAfterAudit.into(),
                             self.summary.image_rebuild.clone(),
@@ -961,110 +962,31 @@ impl ReadyEngine {
                             .to_string(),
                         );
                     } else if changed {
-                        frontend.report_step_status(
-                            &ReadyStep::RebuildingAfterAudit.into(),
-                            StepStatus::Running,
-                        );
-                        let tag = project_image_tag(&git_root);
-                        let dockerfile_path_clone = dockerfile_path.clone();
-                        let mut sink = |line: &str| {
-                            frontend
-                                .report_step_status(&SetupStep::output(line), StepStatus::Running);
+                        let images = crate::engine::image_prep::setup_images::build_setup_images(
+                            crate::engine::image_prep::setup_images::SetupImageBuild {
+                                runtime: self.runtime.as_ref(),
+                                session: &self.session,
+                                setup: &setup,
+                                dockerfile: &dockerfile_path,
+                                selected: self.options.agent.as_str(),
+                                no_cache: self.options.no_cache,
+                                steps: Some(
+                                    crate::engine::image_prep::setup_images::SetupImageSteps {
+                                        base: ReadyStep::RebuildingAfterAudit.into(),
+                                        agent: |agent| {
+                                            ReadyStep::BuildAgentImageFor(agent.to_string()).into()
+                                        },
+                                    },
+                                ),
+                            },
+                            frontend,
+                        )
+                        .await;
+                        self.summary.base_image = images.base.clone();
+                        self.summary.image_rebuild = match images.failure() {
+                            Some(failure) => StepStatus::Failed(failure.to_string()),
+                            None => StepStatus::Done,
                         };
-                        let result = self.runtime.build_image(
-                            &setup_build_request(
-                                &setup,
-                                &tag,
-                                &dockerfile_path_clone,
-                                &git_root,
-                                self.options.no_cache,
-                            ),
-                            &mut sink,
-                        );
-                        match result {
-                            Ok(()) => {
-                                self.summary.base_image = StepStatus::Done;
-                                self.summary.image_rebuild = StepStatus::Done;
-                                frontend.report_step_status(
-                                    &ReadyStep::RebuildingAfterAudit.into(),
-                                    StepStatus::Done,
-                                );
-                            }
-                            Err(e) => {
-                                let msg = e.to_string();
-                                self.summary.base_image = StepStatus::Failed(msg.clone());
-                                self.summary.image_rebuild = StepStatus::Failed(msg.clone());
-                                frontend.report_step_status(
-                                    &ReadyStep::RebuildingAfterAudit.into(),
-                                    StepStatus::Failed(msg),
-                                );
-                                self.phase = ReadyPhase::Complete;
-                                return Ok(self.phase.clone());
-                            }
-                        }
-
-                        let paths = RepoDockerfilePaths::new(&git_root);
-                        let (buildable, skipped) =
-                            crate::engine::agent::AgentRegistry::buildable_agent_dockerfiles(
-                                &self.session,
-                                paths.discover_agent_dockerfiles(),
-                            );
-                        for skip in skipped {
-                            frontend.write_message(skip.warning());
-                        }
-                        for (agent, dockerfile) in buildable {
-                            let result = async {
-                                let name = AgentName::new(&agent)?;
-                                let definition =
-                                    self.agent_engine.resolve_definition(&self.session, &name)?;
-                                let sync = crate::engine::agent::provision_agent_dockerfile(
-                                    &definition,
-                                    &paths,
-                                    &tag,
-                                )
-                                .await?;
-                                for warning in sync.warnings {
-                                    frontend.write_message(crate::data::message::UserMessage {
-                                        level: crate::data::message::MessageLevel::Warning,
-                                        text: warning,
-                                    });
-                                }
-                                let mut sink = |line: &str| {
-                                    frontend.report_step_status(
-                                        &SetupStep::output(line),
-                                        StepStatus::Running,
-                                    )
-                                };
-                                self.runtime
-                                    .build_image(
-                                        &setup_build_request(
-                                            &setup,
-                                            &agent_image_tag(&git_root, &agent),
-                                            &dockerfile,
-                                            &git_root,
-                                            self.options.no_cache,
-                                        ),
-                                        &mut sink,
-                                    )
-                                    .map_err(|error| {
-                                        EngineError::Other(
-                                            crate::engine::agent::custom_build_failure(
-                                                &definition,
-                                                error,
-                                            ),
-                                        )
-                                    })
-                            }
-                            .await;
-                            if let Err(error) = result {
-                                let status = StepStatus::Failed(format!("{agent}: {error}"));
-                                self.summary.image_rebuild = status.clone();
-                                frontend.report_step_status(
-                                    &ReadyStep::BuildAgentImageFor(agent).into(),
-                                    status,
-                                );
-                            }
-                        }
                     } else {
                         self.summary.image_rebuild = StepStatus::Skipped;
                     }

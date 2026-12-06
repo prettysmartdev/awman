@@ -36,6 +36,12 @@ impl crate::engine::agent::AgentImageFrontend for Headless {
     ) -> Box<dyn crate::engine::agent_runtime::frontend::AgentFrontend> {
         panic!("headless init must not launch a container")
     }
+    fn audit_session(
+        &mut self,
+        _: crate::data::launch_metadata::LaunchFacts,
+    ) -> crate::engine::agent::AuditSession<'_> {
+        panic!("headless init must not run an audit")
+    }
 }
 impl InitFrontend for Headless {
     fn ask_replace_aspec(&mut self) -> Result<bool, EngineError> {

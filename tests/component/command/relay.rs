@@ -60,7 +60,10 @@ fn refresh_uses_the_tab_terminal_on_local_and_daemon_tui_backends() {
                 let facts = LaunchFacts::agent(AgentName::new("claude").unwrap(), None)
                     .on_runtime(Some(runtime))
                     .via(LaunchMode::Stdio);
-                let mut agent = frontend.audit_frontend(facts.clone());
+                let awman::engine::agent::AuditSession {
+                    io: mut agent,
+                    mut lifecycle,
+                } = frontend.audit_session(facts.clone());
                 let mut io = agent.take_io();
                 assert_eq!(
                     io.initial_size,
@@ -76,7 +79,8 @@ fn refresh_uses_the_tab_terminal_on_local_and_daemon_tui_backends() {
                 agent.report_status(AgentStatus::Running {
                     container_name: "refresh".into(),
                 });
-                frontend.audit_finished(7);
+                lifecycle.finished(7);
+                drop(lifecycle);
                 let events = events.lock().unwrap();
                 assert!(events.iter().any(|e| matches!(e, ContainerSlotEvent::LaunchDescribed { launch } if launch.facts == facts)));
                 assert!(events.iter().any(|e| matches!(e, ContainerSlotEvent::SequentialRunning { container_name, .. } if container_name == "refresh")));

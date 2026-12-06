@@ -216,6 +216,15 @@ impl crate::engine::agent::AgentImageFrontend for SetupReadyFrontend {
             log: self.log.clone(),
         })
     }
+
+    /// API session setup has no terminal: an audit's output becomes setup
+    /// events like build output, and there is no terminal to give back.
+    fn audit_session(
+        &mut self,
+        _: crate::data::launch_metadata::LaunchFacts,
+    ) -> crate::engine::agent::AuditSession<'_> {
+        crate::engine::agent::AuditSession::detached(self.container_frontend(), self)
+    }
 }
 
 // ─── SetupContainerSink ────────────────────────────────────────────────────

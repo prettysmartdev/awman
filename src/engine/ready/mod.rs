@@ -4,7 +4,7 @@ use crate::data::config::resolved_builtin::ResolvedBuiltinConfig;
 
 use crate::data::preparation::PreparationPolicy;
 use crate::data::session::{AgentName, Session};
-use crate::data::setup_step::{ReadyStep, SetupStep};
+use crate::data::setup_step::ReadyStep;
 use crate::data::step_status::StepStatus;
 use crate::engine::agent::{audit::AuditRunFailure, AgentEngine};
 use crate::engine::agent_runtime::{AgentRuntimeEngine, ImageAcquisition, ReadyAgentOptions};
