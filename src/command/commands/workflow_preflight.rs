@@ -802,6 +802,9 @@ async fn until_cancelled<T>(
     cancel: &tokio_util::sync::CancellationToken,
     work: impl std::future::Future<Output = Result<T, CommandError>>,
 ) -> Result<T, CommandError> {
+    // Image preparation is a deep future; keep it on the heap so the
+    // workflow command's own future stays small on the caller's stack.
+    let work = Box::pin(work);
     tokio::select! {
         biased;
         _ = cancel.cancelled() => Err(CommandError::Aborted),
