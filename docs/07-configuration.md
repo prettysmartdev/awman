@@ -303,7 +303,7 @@ project setup
 | `--audit` | Run the refresh agent without asking |
 | `--no-audit` | Don't run it, and don't ask |
 | `--headless` | Use unattended setup answers; with `--audit`, run the agent without interaction |
-| `--build` | Build the project's images, even when the agent is not run |
+| `--build` | Build the project's images, even when the agent is not run or fails |
 | `--agent <name>` | Prepare and run with this agent instead of the configured default |
 
 With neither `--audit` nor `--no-audit`, you are asked; a run with nobody to ask declines. `init` in a project-owned project tab does the same (it skips the `aspec/` and work item questions).
@@ -325,7 +325,7 @@ agent images after the audit succeeds. With the builder disabled or another
 source type, preparation imports existing images from the configured source;
 it cannot build the Dockerfile changes locally. The result reports that rebuilding is unavailable; it does not claim that the changed images were prepared.
 
-The repositories are mounted read-only for the refresh agent; only the project folder at `/awman/project` is writable. If launching, the agent run or the rebuild fails, awman reports which, exits with an error, and keeps the project and its files so you can fix the problem and run it again. Declining launches nothing. The refresh needs an agent that [works in a project](03-agent-sessions.md#which-agents-work-in-a-project), such as Claude, Codex or Copilot.
+The repositories are mounted read-only for the refresh agent; only the project folder at `/awman/project` is writable. If launching, the agent run or the rebuild fails, or you cancel the refresh (Ctrl-C), awman reports which, exits with an error, and keeps the project and its files so you can fix the problem and run it again. With `--build`, a refresh that did not succeed still builds every project image (a cancelled run builds nothing more). Declining launches nothing. The refresh needs an agent that [works in a project](03-agent-sessions.md#which-agents-work-in-a-project), such as Claude, Codex or Copilot.
 
 With primary-repository setup, `ready --refresh` in the project tab also examines every bound repository and updates the selected Dockerfile in the primary repository. The primary repository is writable; the other repositories are read-only. A Default tab refresh examines only its own repository.
 

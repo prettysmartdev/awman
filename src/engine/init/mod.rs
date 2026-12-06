@@ -18,7 +18,6 @@ use crate::engine::agent::AgentEngine;
 use crate::engine::agent_runtime::AgentRuntimeEngine;
 use crate::engine::error::EngineError;
 use crate::engine::git::GitEngine;
-use crate::engine::image_prep::setup_images::AgentImageOutcome;
 use crate::engine::init::frontend::DockerfileSetupChoice;
 use tokio_util::sync::CancellationToken;
 
@@ -313,10 +312,7 @@ impl InitEngine {
     fn record_snapshotted_files(&mut self) -> Result<(), EngineError> {
         if let Some(tree) = self.tree.clone() {
             for snapshot in std::mem::take(&mut self.snapshots) {
-                if let Some(file) = snapshot
-                    .finish(&tree)
-                    .map_err(|e| EngineError::Other(e.to_string()))?
-                {
+                if let Some(file) = snapshot.finish(&tree)? {
                     self.summary.record_file(file);
                 }
             }
@@ -540,7 +536,7 @@ impl InitEngine {
                 );
                 // Every project file below is written through this tree: no
                 // linked ancestor (a symlinked `.awman/`, say) is followed.
-                let tree = RepoTree::open(&root).map_err(|e| EngineError::Other(e.to_string()))?;
+                let tree = RepoTree::open(&root)?;
                 // Snapshot before creating .awman/ so we can tell whether
                 // config.json already existed when init began. A project's
                 // root `config.json` always exists: it is the project record.
@@ -576,18 +572,14 @@ impl InitEngine {
                             path.display()
                         ))
                     })?;
-                    snapshots.push(
-                        FileSnapshot::take(&tree, rel, kind)
-                            .map_err(|e| EngineError::Other(e.to_string()))?,
-                    );
+                    snapshots.push(FileSnapshot::take(&tree, rel, kind)?);
                 }
                 self.snapshots = snapshots;
                 // `.awman/` must be a real directory: the config and agent
                 // Dockerfile are written into it.
                 tree.create_dir_all(
                     &RepoRelPath::new(std::path::Path::new(".awman")).expect("plain name"),
-                )
-                .map_err(|e| EngineError::Other(e.to_string()))?;
+                )?;
                 self.tree = Some(tree);
                 InitPhase::AwaitingAspecDecision
             }
@@ -644,8 +636,7 @@ impl InitEngine {
                     // engines can write into it.
                     tree.create_dir_all(
                         &RepoRelPath::new(std::path::Path::new("aspec")).expect("plain name"),
-                    )
-                    .map_err(|e| EngineError::Other(e.to_string()))?;
+                    )?;
                 }
                 self.summary.aspec_folder = StepStatus::Done;
                 InitPhase::SettingUpDockerfile
@@ -702,8 +693,7 @@ impl InitEngine {
                                     &tree,
                                     &rel,
                                     templates::project_dockerfile_dev().as_bytes(),
-                                )
-                                .map_err(|e| EngineError::Other(e.to_string()))?;
+                                )?;
                                 if let InitFileStatus::Skipped { reason } = &status {
                                     frontend.write_message(crate::data::message::UserMessage {
                                         level: crate::data::message::MessageLevel::Warning,
@@ -808,30 +798,24 @@ impl InitEngine {
                     .definition
                     .as_ref()
                     .expect("init preflight resolved the definition");
-                {
-                    let dl =
-                        crate::engine::agent::provision_agent_dockerfile(def, &paths, &project_tag)
-                            .await;
-                    if let Err(e) = dl {
-                        if def.is_custom() {
-                            return Err(EngineError::Other(format!(
-                                "agent Dockerfile render failed: {e}"
-                            )));
-                        }
-                        frontend.write_message(crate::data::message::UserMessage {
-                            level: crate::data::message::MessageLevel::Warning,
-                            text: format!(
-                                "agent Dockerfile download failed: {e}; continuing without it"
-                            ),
-                        });
-                    } else if let Ok(sync) = dl {
-                        for warning in sync.warnings {
-                            frontend.write_message(crate::data::message::UserMessage {
-                                level: crate::data::message::MessageLevel::Warning,
-                                text: warning,
-                            });
-                        }
-                    }
+                let synced = crate::engine::image_prep::setup_images::sync_agent_dockerfile(
+                    def,
+                    &paths,
+                    &project_tag,
+                    frontend,
+                )
+                .await;
+                match synced {
+                    Ok(_) => {}
+                    // A custom recipe that cannot be rendered stops init.
+                    Err(e) if def.is_custom() => return Err(e),
+                    // The bootstrap downloads it again before building.
+                    Err(e) => frontend.write_message(crate::data::message::UserMessage {
+                        level: crate::data::message::MessageLevel::Warning,
+                        text: format!(
+                            "agent Dockerfile download failed: {e}; continuing without it"
+                        ),
+                    }),
                 }
                 InitPhase::WritingConfig
             }
@@ -905,24 +889,16 @@ impl InitEngine {
             }
             InitPhase::BuildingImage => {
                 let images = self.bootstrap_images(frontend).await;
-                self.summary.image_build = images.base.clone();
+                self.summary.image_build = images.base_status();
                 self.summary.agent_image_build = images.agents_status();
-                let failure = match (&images.base, images.outcome(self.options.agent.as_str())) {
-                    (StepStatus::Failed(error), _) => Some(format!(
-                        "the bootstrap base image {} could not be built: {error}",
-                        crate::data::image_tags::setup_project_image_tag(&setup)
-                    )),
-                    (_, Some(AgentImageOutcome::Prepared(_))) => None,
-                    (_, Some(AgentImageOutcome::Failed(error))) => Some(error.clone()),
-                    _ => Some("the audit agent's image could not be prepared".into()),
+                let failure = match images.selected(self.options.agent.as_str()) {
+                    Some(Ok(_)) => None,
+                    // A cancelled bootstrap is a cancelled audit.
+                    _ if self.options.cancel.is_cancelled() => Some(AuditRunFailure::Cancelled),
+                    Some(Err(error)) => Some(AuditRunFailure::Launch(error)),
+                    None => Some(AuditRunFailure::Cancelled),
                 };
                 if let Some(failure) = failure {
-                    // A cancelled bootstrap is a cancelled audit.
-                    let failure = if self.options.cancel.is_cancelled() {
-                        AuditRunFailure::Cancelled
-                    } else {
-                        AuditRunFailure::launch(failure)
-                    };
                     self.record_audit(frontend, Err(failure));
                     self.summary.image_rebuild = StepStatus::Skipped;
                     InitPhase::AwaitingWorkItemsDecision
@@ -973,8 +949,8 @@ impl InitEngine {
             }
             InitPhase::RebuildingAfterAudit => {
                 if matches!(self.summary.audit, StepStatus::Done) {
-                    let images = self.rebuild_after_audit(frontend).await;
-                    self.summary.image_rebuild = images.base.clone();
+                    let images = self.rebuild_setup_images(frontend).await;
+                    self.summary.image_rebuild = images.base_status();
                     // The bootstrap's agent status stands unless a rebuild failed.
                     let agents = images.agents_status();
                     if matches!(agents, StepStatus::Failed(_)) {

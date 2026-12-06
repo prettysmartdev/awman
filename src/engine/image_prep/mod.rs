@@ -55,16 +55,18 @@ impl BuildPolicy {
     fn allows_build(self) -> bool {
         matches!(self, Self::Ready { .. } | Self::SessionSetup)
     }
-    fn force_build(self) -> bool {
+    /// Whether an installed image is built again. Otherwise a building
+    /// runtime keeps an installed tag (`ready` is idempotent).
+    pub(crate) fn forces_build(self) -> bool {
         matches!(self, Self::Ready { build: true, .. })
     }
-    fn no_cache(self) -> bool {
+    pub(crate) fn no_cache(self) -> bool {
         matches!(self, Self::Ready { no_cache: true, .. })
     }
     // WI 0125: --refresh refreshes templates, not image acquisition. Only
     // --build/--no-cache force acquisition when the builder is disabled.
     fn refresh_import(self) -> bool {
-        self.force_build() || self.no_cache()
+        self.forces_build() || self.no_cache()
     }
     pub(crate) fn audit_rebuild(self) -> Self {
         match self {
@@ -331,6 +333,15 @@ impl AgentImagePreparer {
     pub(crate) fn project_dockerfile(&self) -> &std::path::Path {
         &self.context.project_dockerfile
     }
+    /// Whether `tag` is in the runtime's image store, asked on the blocking
+    /// pool. A failed lookup counts as absent.
+    pub(crate) async fn installed(&self, tag: &str) -> bool {
+        let runtime = self.runtime.clone();
+        let tag = tag.to_string();
+        self.blocking(move || runtime.image_exists(&tag).unwrap_or(false))
+            .await
+            .unwrap_or(false)
+    }
     fn builder(&mut self) -> Arc<dyn LocalImageBuilder> {
         self.local_builder
             .get_or_insert_with(|| {
@@ -421,17 +432,28 @@ impl AgentImagePreparer {
         }
     }
 
-    /// Whether a source is configured for the default agent image (the
-    /// `runtime.builtin.images` entry, else `runtime.builtin.imageSource`).
-    pub(crate) fn default_image_has_source(&self) -> bool {
-        let tag = self.agent_tag(&self.context.default_agent);
-        self.image_sources.default.is_some() || self.image_sources.images.contains_key(&tag)
-    }
-    pub(crate) fn can_rebuild_default(&mut self) -> bool {
+    /// Why a successful audit's preparation pass cannot run, if it cannot:
+    /// an importing runtime picks up the edited setup files only when a
+    /// source is configured for the default agent image (its
+    /// `runtime.builtin.images` entry, else `runtime.builtin.imageSource`)
+    /// and the local builder builds it. `init`, `project setup` and `ready
+    /// --refresh` all warn with this and skip the pass.
+    pub(crate) fn audit_rebuild_unavailable(&mut self) -> Option<ReadyImageWarning> {
+        if self.runtime.capabilities().image_acquisition
+            != crate::engine::agent_runtime::ImageAcquisition::Import
+        {
+            return None;
+        }
         let agent = self.context.default_agent.clone();
         let tag = self.agent_tag(&agent);
-        let plan = self.plan(&tag, &agent);
-        self.default_image_has_source() && matches!(plan.selection, BuilderSelection::Local(_))
+        let source_configured =
+            self.image_sources.default.is_some() || self.image_sources.images.contains_key(&tag);
+        let builds = matches!(
+            self.plan(&tag, &agent).selection,
+            BuilderSelection::Local(_)
+        );
+        (!source_configured || !builds)
+            .then_some(ReadyImageWarning::AuditRebuildUnavailable { source_configured })
     }
 
     /// Check all outputs before the first write, using the same cached plans
@@ -443,7 +465,7 @@ impl AgentImagePreparer {
         self.validated_policy = Some(policy);
         self.prevalidation_failures.clear();
         let mut agents = vec![self.context.default_agent.clone()];
-        if policy.force_build() {
+        if policy.forces_build() {
             for (agent, _) in crate::data::RepoDockerfilePaths::new(&self.context.git_root)
                 .discover_agent_dockerfiles()
             {
@@ -473,7 +495,7 @@ impl AgentImagePreparer {
                 .err()
                 .map(|e| e.to_string())
                 .or_else(|| {
-                    if policy.force_build() && resolved.reference.contains('@') {
+                    if policy.forces_build() && resolved.reference.contains('@') {
                         Some(format!(
                             "{tag}: digest-addressed image references are not writable build outputs"
                         ))

@@ -186,6 +186,7 @@ fn render_project_setup(o: &ProjectSetupOutcome) -> String {
         AuditOutcome::AuditFailed(reason) => {
             format!("The Dockerfile refresh agent failed: {reason}. The project and its files are kept. Review the agent output and any file changes, fix the reported issue, then run `awman ready --project {project} --refresh` to retry.")
         }
+        AuditOutcome::Cancelled => format!("The Dockerfile refresh was cancelled. The project and its files are kept. Run `awman ready --project {project} --refresh` to run it again."),
         AuditOutcome::RebuildFailed(reason) => format!(
             "The Dockerfile refresh agent completed, but rebuilding the project images failed: \
              {reason}. The project and edited Dockerfiles are kept. Fix the reported build error, then run `awman ready --project {project}` to rebuild."

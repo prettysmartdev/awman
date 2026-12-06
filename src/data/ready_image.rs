@@ -159,9 +159,9 @@ pub enum ReadyImageWarning {
     /// The import from a buildable source failed; rebuilding it there is
     /// the way forward.
     RebuildInSourceStore { tag: String },
-    /// The audit changed `Dockerfile.dev`, but this session cannot rebuild
-    /// the default image: no builder is enabled for it, or no source is
-    /// configured to import a rebuilt image from.
+    /// A setup audit finished, but this session cannot rebuild the default
+    /// image: no builder is enabled for it, or no source is configured to
+    /// import a rebuilt image from.
     AuditRebuildUnavailable { source_configured: bool },
 }
 
@@ -212,16 +212,18 @@ impl std::fmt::Display for ReadyImageWarning {
                 source_configured: true,
             } => write!(
                 f,
-                "Dockerfile changed: rebuild the image in its source store (or enable \
-                 `builtin.builder.enabled` with a `docker-local` or `apple-local` source), then \
-                 run `awman ready --build` to re-import it"
+                "the audit finished, but this session cannot rebuild its images: rebuild them \
+                 in their source store (or enable `runtime.builtin.builder.enabled` with a \
+                 `docker-local` or `apple-local` source), then run `awman ready --build` to \
+                 re-import them"
             ),
             Self::AuditRebuildUnavailable {
                 source_configured: false,
             } => write!(
                 f,
-                "Dockerfile changed: rebuild the image externally and configure \
-                 `builtin.imageSource`, then run `awman ready --build` to import it"
+                "the audit finished, but this session cannot rebuild its images: rebuild them \
+                 externally and configure `runtime.builtin.imageSource`, then run `awman ready \
+                 --build` to import them"
             ),
         }
     }

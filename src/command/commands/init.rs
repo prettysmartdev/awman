@@ -302,34 +302,18 @@ impl InitCommand {
         // accepted one whose plan cannot be admitted is reported as a launch
         // failure and init continues, as `project setup` does.
         let decision = engine.run_until_audit_decision(frontend).await?;
-        let scope = if engine.session().project_membership().is_some()
+        let _audit_leases = if engine.session().project_membership().is_some()
             && decision == AuditDecision::Accepted
         {
-            match crate::command::project::setup::project_refresh_scope(
-                engine.session(),
+            crate::command::project::setup::admit_accepted_audit(
+                &mut engine,
                 &self.engines,
                 &agent_name,
-            ) {
-                Ok(scope) => Some(scope),
-                Err(error) => {
-                    engine.abandon_audit(
-                        frontend,
-                        crate::engine::init::AuditRunFailure::Launch(std::sync::Arc::new(
-                            crate::engine::error::EngineError::from(error),
-                        )),
-                    );
-                    None
-                }
-            }
+                frontend,
+            )
         } else {
-            None
+            Vec::new()
         };
-        let _leases = crate::command::project::agent_launch::leases(
-            engine.session(),
-            scope.as_ref().map(|s| s.plan.as_ref()),
-            self.engines.runtime.as_ref(),
-        )?;
-        engine.set_audit_scope(scope);
         let run = engine.run_to_completion(frontend);
         let summary = match crate::command::launch::audit::cancel_on_ctrl_c(&self.cancel, run).await
         {
@@ -368,6 +352,9 @@ impl UserMessageSink for HeadlessInitFrontend<'_> {
     }
     fn replay_queued(&mut self) {
         self.inner.replay_queued();
+    }
+    fn report_image_stale(&mut self, warning: &crate::data::execution_event::ImageStaleWarning) {
+        self.inner.report_image_stale(warning);
     }
 }
 

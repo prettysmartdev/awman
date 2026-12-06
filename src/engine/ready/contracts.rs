@@ -104,14 +104,16 @@ impl ReadyFrontend for Frontend {
 }
 
 fn engine(sandbox: &TestSandbox, selected: &str, pinger: Arc<Pinger>) -> ReadyEngine {
-    engine_with(sandbox, selected, pinger, PreparationPolicy::Full)
+    engine_with(sandbox, selected, pinger, PreparationPolicy::Full, None)
 }
 
+/// A ready engine over `runtime`, else the sandbox's Docker runtime.
 fn engine_with(
     sandbox: &TestSandbox,
     selected: &str,
     pinger: Arc<Pinger>,
     preparation: PreparationPolicy,
+    runtime: Option<Arc<dyn AgentRuntimeEngine>>,
 ) -> ReadyEngine {
     let env = EnvSnapshot::from_full_env(
         sandbox
@@ -135,9 +137,11 @@ fn engine_with(
         )
         .unwrap(),
     );
-    let runtime = Arc::new(crate::engine::container::ContainerRuntime::docker_in(
-        env.clone(),
-    ));
+    let runtime = runtime.unwrap_or_else(|| {
+        Arc::new(crate::engine::container::ContainerRuntime::docker_in(
+            env.clone(),
+        ))
+    });
     let overlay = Arc::new(OverlayEngine::with_auth_resolver(
         AuthPathResolver::at_home(sandbox.home()),
     ));
@@ -151,11 +155,7 @@ fn engine_with(
         ReadyEngineOptions {
             agent: AgentName::new(selected).unwrap(),
             refresh: None,
-            build: false,
-            no_cache: false,
-            allow_docker: false,
-            non_interactive: true,
-            env_passthrough: None,
+            image_policy: ready_policy(false),
             preparation,
             cancel: Default::default(),
         },
@@ -463,11 +463,11 @@ async fn ready_build_failure_is_still_a_failed_stage_not_an_image_stale_warning(
         ReadyEngineOptions {
             agent: AgentName::new("claude").unwrap(),
             refresh: None,
-            build: true,
-            no_cache: true,
-            allow_docker: false,
-            non_interactive: true,
-            env_passthrough: None,
+            image_policy: crate::engine::image_prep::BuildPolicy::Ready {
+                build: true,
+                no_cache: true,
+                refresh: false,
+            },
             preparation: crate::data::preparation::PreparationPolicy::Full,
             cancel: Default::default(),
         },
@@ -515,18 +515,14 @@ async fn ready_build_failure_is_still_a_failed_stage_not_an_image_stale_warning(
 
     // The same build-capability path serves Docker and Apple Containers.
     // Plain ready may reuse these images, but must not claim it built them.
-    engine.options.build = false;
-    engine.options.no_cache = false;
+    engine.options.image_policy = ready_policy(false);
     engine.phase = ReadyPhase::BuildingBaseImage;
     frontend.steps.clear();
-    engine.step(&mut frontend).await.unwrap();
-    assert_eq!(engine.summary().base_image, StepStatus::Done);
-    assert!(frontend.steps.is_empty(), "{:?}", frontend.steps);
-
     dockerfiles(&sandbox, &["claude"]);
     let agent_tag = crate::data::image_tags::agent_image_tag(&sandbox.work(), "claude");
     runtime.install(&agent_tag, Some("previous-agent"));
     engine.step(&mut frontend).await.unwrap();
+    assert_eq!(engine.summary().base_image, StepStatus::Done);
     assert_eq!(engine.summary().agent_image, StepStatus::Done);
     assert!(frontend.steps.is_empty(), "{:?}", frontend.steps);
     assert_eq!(runtime.built(), vec![tag], "reuse must not build again");
@@ -557,7 +553,7 @@ async fn pinned_agents_are_never_pinged_on_the_host() {
 
 /// Ready with the default agent's image present: run `verify_agent_cli` with
 /// the image answering `--version` with `line`.
-fn verify_with(
+async fn verify_with(
     agent: &str,
     line: Option<&str>,
 ) -> (StepStatus, Vec<UserMessage>, Vec<(String, String)>) {
@@ -577,14 +573,16 @@ fn verify_with(
     );
     engine.summary.agent_image = StepStatus::Done;
     let mut frontend = Frontend::default();
-    engine.verify_agent_cli(&mut frontend, "awman-x-agent:latest");
+    engine
+        .verify_agent_cli(&mut frontend, "awman-x-agent:latest")
+        .await;
     let probes = runtime.version_probes.lock().unwrap().clone();
     (engine.summary().agent_image, frontend.messages, probes)
 }
 
-#[test]
-fn ready_reports_the_cli_version_that_runs_inside_the_image() {
-    let (status, messages, probes) = verify_with("opencode-v2", Some("opencode v2.3.2"));
+#[tokio::test]
+async fn ready_reports_the_cli_version_that_runs_inside_the_image() {
+    let (status, messages, probes) = verify_with("opencode-v2", Some("opencode v2.3.2")).await;
     assert_eq!(status, StepStatus::Done);
     assert_eq!(
         probes,
@@ -594,44 +592,44 @@ fn ready_reports_the_cli_version_that_runs_inside_the_image() {
         .iter()
         .any(|m| m.text == "OpenCode 2 CLI 2.3.2 verified inside awman-x-agent:latest"));
 
-    let (status, _, _) = verify_with("opencode", Some("1.19.6"));
+    let (status, _, _) = verify_with("opencode", Some("1.19.6")).await;
     assert_eq!(status, StepStatus::Done);
-    let (status, _, probes) = verify_with("cursor", Some("2026.11.17-f532c45"));
+    let (status, _, probes) = verify_with("cursor", Some("2026.11.17-f532c45")).await;
     assert_eq!(status, StepStatus::Done);
     assert!(probes.is_empty());
 }
 
-#[test]
-fn a_v1_binary_never_satisfies_opencode_v2_readiness_or_vice_versa() {
-    let (status, _, _) = verify_with("opencode-v2", Some("1.19.6"));
+#[tokio::test]
+async fn a_v1_binary_never_satisfies_opencode_v2_readiness_or_vice_versa() {
+    let (status, _, _) = verify_with("opencode-v2", Some("1.19.6")).await;
     assert!(
         matches!(&status, StepStatus::Failed(m) if m.contains("expected opencode 2.x, found 1.19.6")
             && m.contains("Update .awman/Dockerfile.opencode-v2")),
         "{status:?}"
     );
-    let (status, _, _) = verify_with("opencode", Some("opencode v2.3.2"));
+    let (status, _, _) = verify_with("opencode", Some("opencode v2.3.2")).await;
     assert!(
         matches!(&status, StepStatus::Failed(m) if m.contains("expected opencode 1.x")),
         "{status:?}"
     );
-    let (status, _, _) = verify_with("cursor", Some(""));
+    let (status, _, _) = verify_with("cursor", Some("")).await;
     assert_eq!(status, StepStatus::Done);
 }
 
-#[test]
-fn major_checks_accept_upgrades_and_only_warn_when_unprobed() {
-    let (status, _, _) = verify_with("opencode", Some("1.20.0"));
+#[tokio::test]
+async fn major_checks_accept_upgrades_and_only_warn_when_unprobed() {
+    let (status, _, _) = verify_with("opencode", Some("1.20.0")).await;
     assert_eq!(status, StepStatus::Done);
-    let (status, _, _) = verify_with("opencode", None);
+    let (status, _, _) = verify_with("opencode", None).await;
     assert!(
         matches!(&status, StepStatus::Warn(m) if m.contains("could not verify")),
         "{status:?}"
     );
-    let (status, _, probes) = verify_with("cursor", None);
+    let (status, _, probes) = verify_with("cursor", None).await;
     assert_eq!(status, StepStatus::Done);
     assert!(probes.is_empty());
     // An agent without a major requirement is untouched (no probe).
-    let (status, _, probes) = verify_with("claude", Some("garbage"));
+    let (status, _, probes) = verify_with("claude", Some("garbage")).await;
     assert_eq!(status, StepStatus::Done);
     assert!(probes.is_empty());
 }
@@ -641,7 +639,22 @@ fn major_checks_accept_upgrades_and_only_warn_when_unprobed() {
 use crate::data::preparation::{AuthenticationCheck, PreparationPolicy};
 
 fn images_only(sandbox: &TestSandbox, selected: &str, pinger: Arc<Pinger>) -> ReadyEngine {
-    engine_with(sandbox, selected, pinger, PreparationPolicy::ImagesOnly)
+    engine_with(
+        sandbox,
+        selected,
+        pinger,
+        PreparationPolicy::ImagesOnly,
+        None,
+    )
+}
+
+/// `ready`'s image policy, with `--build` when `build`.
+fn ready_policy(build: bool) -> crate::engine::image_prep::BuildPolicy {
+    crate::engine::image_prep::BuildPolicy::Ready {
+        build,
+        no_cache: false,
+        refresh: false,
+    }
 }
 
 /// A frontend that fails the test on any audit prompt or container launch.
@@ -739,6 +752,8 @@ async fn prepare_only_rejects_an_audit_request() {
     engine.options.refresh = Some(super::RefreshAudit {
         launcher: Arc::new(NoAudits),
         scope: None,
+        allow_docker: false,
+        non_interactive: true,
     });
     let mut frontend = Frontend::default();
     let error = engine.step(&mut frontend).await.unwrap_err().to_string();
@@ -790,12 +805,17 @@ async fn prepare_only_build_failure_is_a_failure_and_still_reports_authenticatio
     .unwrap();
     dockerfiles(&sandbox, &["claude"]);
     let pinger = Arc::new(Pinger::default());
-    let mut engine = images_only(&sandbox, "claude", pinger.clone());
     let runtime = Arc::new(BuildRuntime::default());
     let tag = crate::data::image_tags::project_image_tag(&sandbox.work());
     runtime.fail(&tag, true);
-    engine.runtime = runtime;
-    engine.options.build = true;
+    let mut engine = engine_with(
+        &sandbox,
+        "claude",
+        pinger.clone(),
+        PreparationPolicy::ImagesOnly,
+        Some(runtime),
+    );
+    engine.options.image_policy = ready_policy(true);
     engine.phase = ReadyPhase::Preflight;
     let mut frontend = Frontend::default();
     let summary = engine.run_to_completion(&mut frontend).await.unwrap();
@@ -815,7 +835,6 @@ async fn prepare_only_success_says_authentication_was_not_checked() {
     std::fs::write(sandbox.work().join("Dockerfile.dev"), "FROM scratch\n").unwrap();
     dockerfiles(&sandbox, &["claude", "codex"]);
     let pinger = Arc::new(Pinger::default());
-    let mut engine = images_only(&sandbox, "claude", pinger.clone());
     let runtime = Arc::new(BuildRuntime::default());
     runtime.install(
         &crate::data::image_tags::project_image_tag(&sandbox.work()),
@@ -827,7 +846,13 @@ async fn prepare_only_success_says_authentication_was_not_checked() {
             Some(agent),
         );
     }
-    engine.runtime = runtime;
+    let mut engine = engine_with(
+        &sandbox,
+        "claude",
+        pinger.clone(),
+        PreparationPolicy::ImagesOnly,
+        Some(runtime),
+    );
     engine.phase = ReadyPhase::Preflight;
     let mut frontend = Frontend::default();
     let summary = engine.run_to_completion(&mut frontend).await.unwrap();
@@ -915,11 +940,7 @@ fn importing_engine(
         ReadyEngineOptions {
             agent: AgentName::new("claude").unwrap(),
             refresh: None,
-            build,
-            no_cache: false,
-            allow_docker: false,
-            non_interactive: true,
-            env_passthrough: None,
+            image_policy: ready_policy(build),
             preparation: PreparationPolicy::Full,
             cancel: Default::default(),
         },
@@ -934,8 +955,9 @@ async fn missing_source_failure_text_names_tag_and_config_fields() {
     let store = Arc::new(crate::engine::image_prep::contracts::Store::default());
     let mut engine = importing_engine(&sandbox, store.clone(), false);
     let tag = crate::data::image_tags::agent_image_tag(&sandbox.work(), "claude");
+    let setup = crate::engine::image_prep::image_setup_root(&engine.session);
     engine
-        .import_default_agent_image(&mut Frontend::default())
+        .prepare_images(&setup, &mut Frontend::default())
         .await;
     let summary = engine.summary();
     let Some(StepStatus::Failed(text)) = &summary.image_source else {
@@ -980,8 +1002,9 @@ async fn an_installed_image_without_a_source_stays_done() {
         crate::engine::image_prep::contracts::identity(&tag),
     );
     let mut engine = importing_engine(&sandbox, store.clone(), false);
+    let setup = crate::engine::image_prep::image_setup_root(&engine.session);
     engine
-        .import_default_agent_image(&mut Frontend::default())
+        .prepare_images(&setup, &mut Frontend::default())
         .await;
     let summary = engine.summary();
     assert_eq!(summary.agent_image, StepStatus::Done);
@@ -1003,4 +1026,50 @@ impl crate::engine::agent::audit::AuditLauncher for NoAudits {
     ) -> Result<crate::engine::agent::audit::BuiltAudit, crate::engine::error::EngineError> {
         panic!("audit for {agent} must not launch in this contract")
     }
+}
+
+/// `ready --build` prepares every agent Dockerfile through the one pass. An
+/// untrusted one is a required failure reported once, on the pass's row; the
+/// other-agent check neither decides nor reports it again.
+#[tokio::test]
+async fn ready_build_reports_an_untrusted_other_agent_once() {
+    use crate::data::setup_step::ReadyStep;
+    use crate::engine::agent::image_freshness::test_runtime::BuildRuntime;
+    let sandbox = TestSandbox::for_test(TestCase::component(
+        "engine::ready::ready_build_reports_an_untrusted_other_agent_once",
+    ));
+    std::fs::write(sandbox.work().join("Dockerfile.dev"), "FROM scratch\n").unwrap();
+    dockerfiles(&sandbox, &["claude", "stranger"]);
+    let runtime = Arc::new(BuildRuntime::default());
+    let mut engine = engine_with(
+        &sandbox,
+        "claude",
+        Arc::new(Pinger::default()),
+        PreparationPolicy::ImagesOnly,
+        Some(runtime.clone()),
+    );
+    engine.options.image_policy = ready_policy(true);
+    engine.phase = ReadyPhase::Preflight;
+    let mut frontend = Frontend::default();
+    let summary = engine.run_to_completion(&mut frontend).await.unwrap();
+    let stranger: SetupStep = ReadyStep::BuildAgentImageFor("stranger".into()).into();
+    let rows: Vec<_> = frontend
+        .steps
+        .iter()
+        .filter(|(step, _)| *step == stranger)
+        .collect();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert!(matches!(rows[0].1, StepStatus::Failed(_)));
+    assert!(summary
+        .image_results
+        .iter()
+        .any(|r| r.agent == "stranger" && r.has_failure() && !r.optional));
+    assert_eq!(summary.base_image, StepStatus::Done);
+    assert_eq!(summary.agent_image, StepStatus::Done);
+    assert_eq!(
+        runtime.built().len(),
+        2,
+        "the base and the selected agent: {:?}",
+        runtime.built()
+    );
 }

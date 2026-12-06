@@ -1092,7 +1092,7 @@ async fn cancelled_refresh_does_not_launch_or_report_success() {
     .run_with_frontend(&mut frontend)
     .await
     .unwrap();
-    assert_eq!(outcome.audit, AuditOutcome::AuditFailed("cancelled".into()));
+    assert_eq!(outcome.audit, AuditOutcome::Cancelled);
     assert!(matches!(frontend.summaries[0].audit, StepStatus::Failed(_)));
     assert!(w.runtime.launches.lock().unwrap().is_empty());
     assert!(w.store_ok());
@@ -1121,7 +1121,7 @@ async fn cancelling_a_running_refresh_stops_the_agent_and_never_rebuilds() {
     .run_with_frontend(&mut frontend)
     .await
     .unwrap();
-    assert_eq!(outcome.audit, AuditOutcome::AuditFailed("cancelled".into()));
+    assert_eq!(outcome.audit, AuditOutcome::Cancelled);
     assert_eq!(
         frontend.exits,
         [crate::data::command_status::CANCELLED_EXIT_CODE]

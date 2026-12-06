@@ -124,7 +124,32 @@ pub(crate) fn failure_message_at(error: &EngineError, endpoint: Option<&Endpoint
 pub fn local_unavailability(err: &EngineError) -> Option<&LocalDockerUnavailable> {
     match err {
         EngineError::Io { source, .. } => source.get_ref()?.downcast_ref(),
+        EngineError::LocalDockerUnavailable(failure) => Some(failure),
         _ => None,
+    }
+}
+
+/// `error` with a local source condition taken out of its `Io` carrier, so
+/// it keeps its type and displays without the generic I/O wrapper. Every
+/// other error is returned unchanged.
+pub fn surface_local_unavailability(error: EngineError) -> EngineError {
+    match error {
+        EngineError::Io { path, source } => {
+            if source
+                .get_ref()
+                .is_some_and(|inner| inner.is::<LocalDockerUnavailable>())
+            {
+                let kind = source.kind();
+                match source.into_inner().map(|inner| inner.downcast()) {
+                    Some(Ok(failure)) => EngineError::LocalDockerUnavailable(*failure),
+                    Some(Err(inner)) => EngineError::io(path, std::io::Error::new(kind, inner)),
+                    None => EngineError::io(path, std::io::Error::from(kind)),
+                }
+            } else {
+                EngineError::Io { path, source }
+            }
+        }
+        other => other,
     }
 }
 

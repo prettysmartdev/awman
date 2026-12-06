@@ -11,7 +11,7 @@ use awman::command::project::setup::*;
 use awman::data::project::*;
 use awman::data::step_status::StepStatus;
 use awman::engine::git::GitEngine;
-use awman::engine::init::{AuditRunFailure, InitSummary};
+use awman::engine::init::{AuditDecision, AuditRunFailure, InitSummary};
 use std::path::Path;
 
 fn claude_dockerfile(w: &World) {
@@ -404,7 +404,7 @@ async fn bootstrap_build_failure_is_a_launch_failure_and_nothing_is_launched() {
     let AuditOutcome::LaunchFailed(reason) = &outcome.audit else {
         panic!("{:?}", outcome.audit)
     };
-    assert!(reason.contains("bootstrap base image"), "{reason}");
+    assert!(reason.contains("project base image"), "{reason}");
     assert!(matches!(outcome.summary.image_build, StepStatus::Failed(_)));
     assert!(w.runtime.launches.lock().unwrap().is_empty());
     assert!(
@@ -478,16 +478,16 @@ fn audit_outcomes_keep_launch_audit_and_rebuild_failures_apart() {
         ..Default::default()
     };
     assert_eq!(
-        AuditOutcome::from_run(false, &done, None),
+        AuditOutcome::from_run(AuditDecision::Declined, &done, None),
         AuditOutcome::Declined
     );
     assert_eq!(
-        AuditOutcome::from_run(true, &done, None),
+        AuditOutcome::from_run(AuditDecision::Accepted, &done, None),
         AuditOutcome::Completed
     );
     let launch = AuditRunFailure::launch("no image");
     assert_eq!(
-        AuditOutcome::from_run(true, &done, Some(&launch)),
+        AuditOutcome::from_run(AuditDecision::Accepted, &done, Some(&launch)),
         AuditOutcome::LaunchFailed("no image".into())
     );
     let failed = InitSummary {
@@ -496,7 +496,7 @@ fn audit_outcomes_keep_launch_audit_and_rebuild_failures_apart() {
     };
     let audit = AuditRunFailure::Exited(3);
     assert_eq!(
-        AuditOutcome::from_run(true, &failed, Some(&audit)),
+        AuditOutcome::from_run(AuditDecision::Accepted, &failed, Some(&audit)),
         AuditOutcome::AuditFailed("exited with code 3".into())
     );
     let rebuild = InitSummary {
@@ -504,7 +504,15 @@ fn audit_outcomes_keep_launch_audit_and_rebuild_failures_apart() {
         ..done.clone()
     };
     assert_eq!(
-        AuditOutcome::from_run(true, &rebuild, None),
+        AuditOutcome::from_run(AuditDecision::Accepted, &rebuild, None),
         AuditOutcome::RebuildFailed("toolchain unavailable".into())
+    );
+    assert_eq!(
+        AuditOutcome::from_run(
+            AuditDecision::Accepted,
+            &done,
+            Some(&AuditRunFailure::Cancelled)
+        ),
+        AuditOutcome::Cancelled
     );
 }
