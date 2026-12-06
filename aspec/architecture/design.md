@@ -409,10 +409,11 @@ mount genuinely differs:
 - **Workflows** (`command::commands::workflow_admission`). A static workflow
   is admitted once: runtime, mount access, transport, settings profiles, and
   every step and `on_failure` agent through the policy step, by one agent
-  precedence (`Workflow::step_agent`: step, workflow, then the invocation's
-  configured agent). A dynamic run admits its leader and every agent offered
-  to it before the leader runs, then admits the generated workflow inside the
-  leader's repair loop, so the leader gets every refusal back to correct; a
+  precedence (`Workflow::agent_for`: step, workflow, then the invocation's
+  configured agent; an `on_failure` agent that resolves to none runs the
+  fallback agent, `Workflow::remediation_agent`). A dynamic run admits its
+  leader and every agent offered to it before the leader runs, then admits
+  the generated workflow inside the leader's repair loop, so the leader gets every refusal back to correct; a
   resumed workflow is admitted the same way. The step factory resolves the
   same policy again for its run options (where it can no longer refuse),
   then uses the shared credentials and build steps.

@@ -538,25 +538,15 @@ impl Command for ExecWorkflowCommand {
             };
 
         // 5. Parse CLI overlay specs early so errors surface before PTY is activated.
-        let cli_typed = {
-            let mut all = Vec::new();
-            for s in &self.flags.overlay {
-                match parse_overlay_list_with_env(s, self.session.env()) {
-                    Ok(parsed) => all.extend(parsed),
-                    Err(reason) => {
-                        let e = CommandError::InvalidOverlaySpec {
-                            spec: s.clone(),
-                            reason,
-                        };
-                        frontend.write_message(UserMessage {
-                            level: MessageLevel::Error,
-                            text: format!("exec workflow: invalid overlay spec: {e}"),
-                        });
-                        return Err(e);
-                    }
-                }
+        let cli_typed = match parse_cli_overlays(&self.session, &self.flags.overlay) {
+            Ok(cli) => cli,
+            Err(e) => {
+                frontend.write_message(UserMessage {
+                    level: MessageLevel::Error,
+                    text: format!("exec workflow: invalid overlay spec: {e}"),
+                });
+                return Err(e);
             }
-            all
         };
 
         let prepared = PreparedRun {

@@ -304,8 +304,7 @@ pub(crate) struct CommandLayerFactory {
 }
 
 /// The plan and working directory one workflow agent launches with, mounting
-/// every bound repository. Equivalent to [`step_project_view`] without `repos`;
-/// kept for callers that have no entry scope (the dynamic leader).
+/// every bound repository. Equivalent to [`step_project_view`] without `repos`.
 pub fn step_project_launch(
     plan: Option<&Arc<crate::data::project::ResolvedProjectWorkspace>>,
     repo: Option<&str>,

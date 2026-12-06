@@ -19,7 +19,7 @@ use crate::command::error::CommandError;
 use crate::data::config::agents::{AcpFallback, LaunchMode};
 use crate::data::config::EffectiveConfig;
 use crate::data::message::{MessageLevel, UserMessage, UserMessageSink};
-use crate::data::session::{AgentName, Session, FALLBACK_AGENT};
+use crate::data::session::{AgentName, Session};
 use crate::data::settings_profile::SettingsProfileName;
 use crate::data::workflow_definition::{Workflow, WorkflowStep};
 use crate::data::workspace::WorkspaceAccess;
@@ -134,12 +134,9 @@ impl<'a> WorkflowAdmission<'a> {
             });
         }
         for (label, remediation) in workflow.remediations() {
-            let name = workflow
-                .agent_for(remediation.agent.as_deref(), default.as_deref())
-                .unwrap_or(FALLBACK_AGENT);
             agents.push(WorkflowAgent {
                 label: format!("{label} on_failure agent"),
-                agent: AgentName::new(name)?,
+                agent: AgentName::new(workflow.remediation_agent(remediation, default.as_deref()))?,
                 access: self.access,
                 model_requested: remediation.model.is_some() || default_model,
             });
