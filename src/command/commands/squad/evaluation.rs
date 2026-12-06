@@ -785,32 +785,20 @@ impl LocalTaskEvaluator {
         // would. A daemon without access to them (for example, started where
         // the keychain is locked) fails the evaluation with that reason.
         // The credentials step every launch shares (refreshed near expiry).
-        let credentials = {
-            let (engines, launch_engine, session, plan, leader) = (
-                self.engines.clone(),
-                Arc::clone(&launch_engine),
-                session.clone(),
-                workspace_plan.clone(),
-                agent.clone(),
-            );
-            tokio::task::spawn_blocking(move || {
-                crate::command::launch::credentials::launch_credentials(
-                    &engines,
-                    &launch_engine,
-                    &session,
-                    plan.as_deref(),
-                    &leader,
-                )
-            })
-            .await
-            .map_err(|e| CommandError::Other(format!("resolving credentials failed: {e}")))?
-            .map_err(|e| {
-                crate::engine::error::EngineError::Other(format!(
-                    "squad leader '{}': cannot resolve agent credentials in the squad daemon: {e}",
-                    agent.as_str()
-                ))
-            })?
-        };
+        let credentials = crate::command::launch::credentials::launch_credentials_async(
+            &self.engines,
+            &launch_engine,
+            &session,
+            workspace_plan.as_ref(),
+            &agent,
+        )
+        .await
+        .map_err(|e| {
+            CommandError::Other(format!(
+                "squad leader '{}': cannot resolve agent credentials in the squad daemon: {e}",
+                agent.as_str()
+            ))
+        })?;
         if let Some(warning) = &credentials.warning {
             tracing::warn!(task = %task.name, "squad leader: {warning}");
         }
@@ -873,10 +861,7 @@ impl LocalTaskEvaluator {
                         .clone(),
                 );
             }
-            run_options.yolo = leader_policy.yolo.then_some(YoloMode::Enabled);
-            run_options.auto = leader_policy
-                .auto
-                .then_some(crate::engine::container::options::AutoMode::Enabled);
+            leader_policy.apply_modes(&mut run_options);
             // The shared build step: notices, the identity stamp, the build,
             // then the facts of what was built.
             let instance = crate::command::launch::build_agent(

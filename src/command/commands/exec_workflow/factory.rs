@@ -562,7 +562,6 @@ impl CommandLayerFactory {
                 });
             }
         }
-        let policy = outcome.policy;
         let mut run_opts = AgentRunOptions {
             workspace_plan: step_plan,
             working_dir_override: step_cwd,
@@ -601,6 +600,7 @@ impl CommandLayerFactory {
             context_overlays,
             grant_env: self.grant_env.clone(),
         };
+        let policy = outcome.policy;
         let request = crate::command::commands::launch_policy::settings_profile::ProfileRequest {
             name: step
                 .settings_profile

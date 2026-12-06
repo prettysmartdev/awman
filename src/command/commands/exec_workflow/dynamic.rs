@@ -1493,17 +1493,13 @@ impl ExecWorkflowCommand {
         for note in &outcome.notices {
             shared.lock().unwrap().write_message(note.clone());
         }
-        let run_opts = AgentRunOptions {
+        let mut run_opts = AgentRunOptions {
             command_secrets: self.engines.command_secrets(),
             directory_overlays: collected.directories,
             include_all_skills: collected.include_all_skills,
             named_skills: collected.named_skills,
             env_passthrough: (!collected.env_passthrough.is_empty())
                 .then_some(collected.env_passthrough),
-            yolo: outcome.yolo.then_some(YoloMode::Enabled),
-            auto: outcome
-                .auto
-                .then_some(crate::engine::container::options::AutoMode::Enabled),
             yolo_authorized: self.flags.yolo_authorized,
             initial_prompt: Some(prompt.to_string()),
             model: model.map(|m| m.to_string()),
@@ -1535,26 +1531,16 @@ impl ExecWorkflowCommand {
             grant_env,
             ..Default::default()
         };
+        outcome.apply_modes(&mut run_opts);
         // The credentials step every launch shares (refreshed near expiry).
-        let credentials = {
-            let (engines, session, plan, agent) = (
-                self.engines.clone(),
-                session.clone(),
-                project_plan.cloned(),
-                agent.clone(),
-            );
-            tokio::task::spawn_blocking(move || {
-                crate::command::launch::credentials::launch_credentials(
-                    &engines,
-                    &engines.agent_engine,
-                    &session,
-                    plan.as_deref(),
-                    &agent,
-                )
-            })
-            .await
-            .map_err(|e| CommandError::Other(format!("resolving credentials failed: {e}")))??
-        };
+        let credentials = crate::command::launch::credentials::launch_credentials_async(
+            &self.engines,
+            &self.engines.agent_engine,
+            session,
+            project_plan,
+            agent,
+        )
+        .await?;
         if let Some(warning) = credentials.warning {
             shared.lock().unwrap().write_message(UserMessage {
                 level: MessageLevel::Warning,
