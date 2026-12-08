@@ -66,7 +66,10 @@ fn render_keyed(
     };
     let mut text: Vec<String> = body.lines().map(|l| format!("  {l}")).collect();
     text.push(String::new());
-    text.extend(keys.iter().map(|(key, label)| format!("  [{key}] {label}")));
+    text.extend(
+        keys.iter()
+            .map(|(key, label)| format!("  {} {label}", dialogs::key_hint(*key))),
+    );
     text.push(String::new());
     let width = text
         .iter()

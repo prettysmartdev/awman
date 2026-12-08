@@ -286,6 +286,16 @@ pub fn centered_rect(percent_x: u16, percent_y: u16, area: Rect) -> Rect {
     .split(popup_layout[1])[1]
 }
 
+/// The key hint for a Layer 2 choice key, as `[Enter]` or `[y]`. Layer 2
+/// labels never name keys (cli.md), so every frontend draws the key itself;
+/// `'\n'` is the Enter choice, as in the CLI and web prompts.
+pub(crate) fn key_hint(key: char) -> String {
+    match key {
+        '\n' => "[Enter]".to_string(),
+        key => format!("[{key}]"),
+    }
+}
+
 /// Compute a fixed-size centered rect.
 pub fn centered_fixed(cols: u16, rows: u16, area: Rect) -> Rect {
     let x = area.x + area.width.saturating_sub(cols) / 2;

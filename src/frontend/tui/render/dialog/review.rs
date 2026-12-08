@@ -352,11 +352,7 @@ pub(crate) fn render_review(state: &ReviewState, area: Rect, frame: &mut Frame) 
         } else {
             (format!("{label} (scroll to the end first)"), dim)
         };
-        let first = if *ch == '\n' {
-            String::new()
-        } else {
-            format!("[{ch}] ")
-        };
+        let first = format!("{} ", crate::frontend::tui::dialogs::key_hint(*ch));
         let rest = " ".repeat(first.width());
         for row in wrap_words(&text, text_w, &first, &rest) {
             let style = if *ch == '\n' && state.accepts(*ch) {
@@ -550,5 +546,42 @@ mod selection_tests {
             assert!(text.contains("repo:repository-7:42"), "{text}");
             assert!(text.contains("[n] More choices"), "{text}");
         }
+    }
+
+    /// Layer 2 labels name no keys, so the footer names Enter for the
+    /// `'\n'` choice itself, as the CLI and web prompts do.
+    #[test]
+    fn the_enter_choice_is_labelled_with_its_key() {
+        let prompt = Prompt::new(
+            "Prerequisites",
+            "Something is missing.",
+            vec![
+                Choice::new('\n', "Configure missing prerequisites", true),
+                Choice::new('q', "Cancel", false),
+            ],
+            None,
+        );
+        let state: ReviewState = crate::command::prompts::review_request(
+            &prompt,
+            ReviewBody::Prose(prompt.body.clone()),
+            Vec::new(),
+        )
+        .into();
+        let mut terminal = Terminal::new(TestBackend::new(80, 20)).unwrap();
+        terminal
+            .draw(|frame| render_review(&state, frame.area(), frame))
+            .unwrap();
+        let text = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect::<String>();
+        assert!(
+            text.contains("[Enter] Configure missing prerequisites"),
+            "{text}"
+        );
+        assert!(text.contains("[q] Cancel"), "{text}");
     }
 }
