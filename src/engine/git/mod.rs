@@ -1750,12 +1750,56 @@ impl GitEngine {
         let output = run_git_logged(&self.env, &args, git_root, sink)?;
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
-            return Err(EngineError::Git(format!(
-                "git worktree add failed: {}",
-                stderr.trim()
-            )));
+            let mut message = format!("git worktree add failed: {}", stderr.trim());
+            // "already exists": another writer made the branch after our
+            // probe. It is theirs, so it is never rolled back.
+            let ours = branch_created && !stderr.contains("already exists");
+            if ours && !self.undo_failed_branch_add(git_root, worktree_path, branch, &base, sink) {
+                message.push_str(&format!(
+                    "; branch '{branch}' it created could not be removed and was kept"
+                ));
+            }
+            return Err(EngineError::Git(message));
         }
         Ok((branch_created, base))
+    }
+
+    /// Undo a failed `git worktree add -b`. Git creates the branch before it
+    /// checks files out, so a checkout failure (a full disk, say) leaves a
+    /// branch no worktree uses. Remove any half-made worktree, then delete the
+    /// branch only while it still points at `base` (`update-ref -d` is a
+    /// compare-and-swap, so a branch another writer moved is kept). Returns
+    /// whether no branch of ours is left behind.
+    fn undo_failed_branch_add(
+        &self,
+        git_root: &Path,
+        worktree_path: &Path,
+        branch: &str,
+        base: &str,
+        sink: &mut dyn GitFrontend,
+    ) -> bool {
+        if worktree_path.join(".git").exists() {
+            let Some(path) = worktree_path.to_str() else {
+                return false;
+            };
+            let removed = run_git_logged(
+                &self.env,
+                &["worktree", "remove", "--force", path],
+                git_root,
+                sink,
+            );
+            if !matches!(removed, Ok(ref out) if out.status.success()) {
+                return false;
+            }
+        }
+        if !self.branch_exists(git_root, branch) {
+            return true;
+        }
+        let reference = format!("refs/heads/{branch}");
+        matches!(
+            run_git_logged(&self.env, &["update-ref", "-d", &reference, base], git_root, sink),
+            Ok(ref out) if out.status.success()
+        )
     }
 
     pub fn remove_worktree_logged(

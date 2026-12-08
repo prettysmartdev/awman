@@ -377,6 +377,35 @@ fn rollback_never_deletes_a_branch_that_existed_before_the_run() {
     assert!(occupied.join("keep.txt").is_file());
 }
 
+/// `git worktree add -b` creates its branch before it makes the worktree.
+/// When that fails afterwards (a full disk in the field; a read-only parent
+/// directory here) the branch it created is removed, so a retry is not
+/// refused by a stray branch no worktree uses.
+#[cfg(unix)]
+#[test]
+fn a_failed_worktree_add_removes_the_branch_it_created() {
+    use std::os::unix::fs::PermissionsExt;
+    let s = crate::support::sandbox(
+        "command::project::worktrees::a_failed_worktree_add_removes_the_branch_it_created",
+    );
+    let f = fixture(&s, false, false);
+    let git = GitEngine::with_env(f.env.clone());
+    let mut sink = Sink::default();
+    let root = f.pin.primary_binding().host_root.clone();
+
+    let parent = s.work().join("locked");
+    std::fs::create_dir_all(&parent).unwrap();
+    std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let path = parent.join("doomed");
+    let result = git.create_worktree_logged(&root, &path, "doomed", &mut sink);
+    std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let err = result.expect_err("a read-only parent refuses the worktree");
+    assert!(err.to_string().contains("git worktree add failed"), "{err}");
+    assert!(!git.branch_exists(&root, "doomed"), "{err}");
+    assert!(!path.exists());
+}
+
 /// Behaviour review F05: two projects that share repositories and run an
 /// identically named workflow never address the same worktree or branch.
 #[test]
