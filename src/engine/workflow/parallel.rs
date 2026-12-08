@@ -518,6 +518,8 @@ impl WorkflowEngine {
             stuck: false,
             yolo_deadline: None,
             countdown_kind: CountdownKind::StuckStep,
+            countdown_deferred: false,
+            countdown_dismissed_for: None,
             output_watch: None,
             last_report: None,
             reported_problem: None,
@@ -596,6 +598,7 @@ impl WorkflowEngine {
                                 s.yolo_deadline =
                                     Some(Instant::now() + timing::yolo_countdown_duration());
                                 s.countdown_kind = CountdownKind::StuckStep;
+                                s.countdown_deferred = false;
                                 true
                             }
                             _ => false,
@@ -666,7 +669,13 @@ impl WorkflowEngine {
             return false;
         }
         self.note_reported_status(name, status.as_ref());
+        let repeat = self.repeats_dismissed_report(name, status.as_ref());
         let response = self.reported_response(status.as_ref());
+        // The user dismissed this report's countdown: a repeat of it changes
+        // nothing until the agent reports something new.
+        if repeat && matches!(response, ReportedResponse::Countdown(_)) {
+            return false;
+        }
         if let Some(s) = &status {
             self.narrate_report(name, s, response);
         }
@@ -685,16 +694,23 @@ impl WorkflowEngine {
             }
             ReportedResponse::Countdown(kind) => {
                 let clock = Arc::clone(&self.clock);
+                // Active-tab suppression (WI 0141): a `done` while the user
+                // is interacting with this agent arms the countdown without
+                // showing it; `tick_parallel_yolo` starts it once they are
+                // quiet, as `drive_agent_countdown` does for a single step.
+                let deferred =
+                    kind == CountdownKind::AgentDone && self.frontend.user_interacting_with(name);
                 let Some(slot) = self.active_steps.iter_mut().find(|s| s.step_name == name) else {
                     return false;
                 };
                 if slot.yolo_deadline.is_some() && slot.countdown_kind == kind {
                     return false;
                 }
-                let replaced = slot.yolo_deadline.is_some();
+                let replaced = slot.yolo_deadline.is_some() && !slot.countdown_deferred;
                 slot.yolo_deadline =
                     Some(Instant::now() + program_status::countdown_duration(kind));
                 slot.countdown_kind = kind;
+                slot.countdown_deferred = deferred;
                 slot.output_watch = if kind == CountdownKind::AgentError {
                     slot.output_tail
                         .clone()
@@ -705,7 +721,9 @@ impl WorkflowEngine {
                 if replaced {
                     self.frontend.parallel_step_yolo_countdown_finished(name);
                 }
-                self.frontend.parallel_step_countdown_started(name, kind);
+                if !deferred {
+                    self.frontend.parallel_step_countdown_started(name, kind);
+                }
                 false
             }
         }
@@ -715,10 +733,28 @@ impl WorkflowEngine {
     fn cancel_parallel_countdown(&mut self, name: &str) {
         if let Some(slot) = self.active_steps.iter_mut().find(|s| s.step_name == name) {
             slot.output_watch = None;
-            if slot.yolo_deadline.take().is_some() {
+            // A deferred countdown was never shown, so there is nothing to finish.
+            let shown = !std::mem::take(&mut slot.countdown_deferred);
+            if slot.yolo_deadline.take().is_some() && shown {
                 self.frontend.parallel_step_yolo_countdown_finished(name);
             }
         }
+    }
+
+    /// The user dismissed `name`'s countdown (Esc, or Ctrl-W to its board):
+    /// stop it, and keep it stopped until the agent reports something new.
+    /// Siblings' countdowns are untouched.
+    fn dismiss_parallel_countdown(&mut self, name: &str) {
+        let Some(kind) = self
+            .active_steps
+            .iter()
+            .find(|s| s.step_name == name && s.yolo_deadline.is_some())
+            .map(|s| s.countdown_kind)
+        else {
+            return;
+        };
+        self.cancel_parallel_countdown(name);
+        self.note_countdown_dismissed(name, kind);
     }
 
     /// A parallel agent-problem countdown expired: kill just
@@ -758,15 +794,21 @@ impl WorkflowEngine {
         review_ready: &mut HashSet<String>,
     ) -> Result<(), EngineError> {
         let now = Instant::now();
-        let ticking: Vec<(String, Instant, CountdownKind)> = self
+        let ticking: Vec<(String, Instant, CountdownKind, bool)> = self
             .active_steps
             .iter()
             .filter_map(|s| {
-                s.yolo_deadline
-                    .map(|d| (s.step_name.clone(), d, s.countdown_kind))
+                s.yolo_deadline.map(|d| {
+                    (
+                        s.step_name.clone(),
+                        d,
+                        s.countdown_kind,
+                        s.countdown_deferred,
+                    )
+                })
             })
             .collect();
-        for (name, deadline, kind) in ticking {
+        for (name, mut deadline, kind, deferred) in ticking {
             // "Any output" cancels an `AgentError` countdown: the agent
             // recovered by itself.
             if kind == CountdownKind::AgentError && self.parallel_output_arrived(&name) {
@@ -778,14 +820,22 @@ impl WorkflowEngine {
                 self.cancel_parallel_countdown(&name);
                 continue;
             }
-            // Active-tab suppression (WI 0141): an `AgentDone` countdown is
-            // held at its full length while the user interacts with this
-            // agent, so the countdown they see starts once they are quiet.
-            if kind == CountdownKind::AgentDone && self.frontend.user_interacting_with(&name) {
+            // Active-tab suppression (WI 0141): a deferred `AgentDone`
+            // countdown waits at its full length, unseen, while the user
+            // interacts with this agent, and starts once they are quiet. A
+            // countdown already on screen is never held: the user's own keys
+            // (Esc among them) must not freeze it or its cancel.
+            if deferred {
+                deadline = now + program_status::countdown_duration(kind);
+                let interacting = self.frontend.user_interacting_with(&name);
                 if let Some(slot) = self.active_steps.iter_mut().find(|s| s.step_name == name) {
-                    slot.yolo_deadline = Some(now + program_status::countdown_duration(kind));
+                    slot.yolo_deadline = Some(deadline);
+                    slot.countdown_deferred = interacting;
                 }
-                continue;
+                if interacting {
+                    continue;
+                }
+                self.frontend.parallel_step_countdown_started(&name, kind);
             }
             let remaining = deadline.saturating_duration_since(now);
             let kind_total = if kind == CountdownKind::StuckStep {
@@ -798,7 +848,7 @@ impl WorkflowEngine {
                 .parallel_step_yolo_countdown_tick(&name, remaining, kind_total)?
             {
                 YoloTickOutcome::Cancel => {
-                    self.cancel_parallel_countdown(&name);
+                    self.dismiss_parallel_countdown(&name);
                     false
                 }
                 YoloTickOutcome::AdvanceNow => true,
@@ -1226,6 +1276,9 @@ impl WorkflowEngine {
             EngineRequest::OpenControlBoard { step_name } => {
                 // Scope the board to the focused container; peers keep running.
                 self.focus_parallel_step(&step_name);
+                // Ctrl-W on a countdown ends it, as Esc does: the board's
+                // answer (or its dismissal) decides, never a stale deadline.
+                self.dismiss_parallel_countdown(&step_name);
                 let mut available = self.parallel_group_board_actions(group, retryable)?;
                 available.opened_by_report = opened_by_report;
                 if final_review {

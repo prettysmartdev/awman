@@ -1712,7 +1712,10 @@ This lets you monitor all tabs' countdown state without leaving your current wor
 
 - **Switching to a tab that is counting down** opens the yolo dialog immediately at the remaining time — the timer is never restarted from 60 seconds.
 - **Switching away** with **Ctrl+A** / **Ctrl+D** while the dialog is open closes the dialog and lets the countdown continue in the background. You are never forced to resolve it first.
-- **Esc** dismisses the active-tab dialog manually. If the container goes silent again, a fresh 60-second countdown begins — there is no backoff.
+- **The dialog is modal**: while it is up, the agent beneath it receives no keystrokes. Other keys are ignored and leave the dialog open.
+- **Esc** cancels the countdown of the agent on screen and closes the dialog; other agents' countdowns keep running. A countdown started by the agent's `done` report stays cancelled until the agent reports `done` again after working — a repeat of the same report does not restart it. If a silent container goes silent again, a fresh 60-second countdown begins — there is no backoff.
+- **Ctrl+W** cancels the on-screen agent's countdown the same way and opens the Workflow Control Board for that agent. Choosing an action there, or closing the board with Esc, leaves the countdown cancelled.
+- **Ctrl+S** switches to the next parallel agent whether or not the dialog is up. The dialog then shows the newly focused agent's own countdown, if it has one.
 - **Output resuming mid-countdown** clears the stuck state, cancels the countdown, and returns the tab to its normal colour.
 
 **When the countdown expires:**

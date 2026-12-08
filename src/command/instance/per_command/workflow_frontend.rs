@@ -166,9 +166,10 @@ impl WorkflowFrontend for InstanceCommandFrontend {
         self.countdown_kind = kind;
     }
 
-    /// Active-tab suppression is an input to the engine, which holds an
-    /// `AgentDone` countdown back while this is true (and keeps processing
-    /// exits and reports). Never blocks.
+    /// Active-tab suppression is an input to the engine, which defers the
+    /// start of an `AgentDone` countdown while this is true (and keeps
+    /// processing exits and reports); a countdown already shown is never
+    /// held. Never blocks.
     fn user_interacting_with(&self, step_name: &str) -> bool {
         self.should_defer_for_step(step_name)
     }

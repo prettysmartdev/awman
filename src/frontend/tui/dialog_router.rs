@@ -621,11 +621,10 @@ pub(super) fn handle_dialog_char(app: &mut App, c: char) {
                 app.command_dialog_active = false;
             }
         }
-        // The countdown is the TUI's own view of engine state, not a question
-        // the engine asked: a character only closes it.
-        Some(Dialog::WorkflowYoloCountdown { .. }) => {
-            app.active_dialog = None;
-        }
+        // The countdown is modal: the agent beneath it takes no input while
+        // it is up. A character is swallowed and the dialog stays; only Esc,
+        // Ctrl-W and the navigation carve-outs act on it.
+        Some(Dialog::WorkflowYoloCountdown { .. }) => {}
 
         Some(Dialog::WorkflowStepConfirm(_)) => {
             // Only Ctrl+W is handled as a char here — it escalates to the full WCB.

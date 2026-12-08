@@ -241,6 +241,16 @@ struct ActiveParallelStep {
     /// (`StuckStep`) or an OSC 7501 report (`AgentDone` / `AgentBlocked` /
     /// `AgentError`). Meaningless while `yolo_deadline` is `None`.
     countdown_kind: CountdownKind,
+    /// An `AgentDone` countdown armed while the user was interacting with
+    /// this agent (active-tab suppression): not shown to the frontend yet,
+    /// and started at full length once the user is quiet. A countdown that
+    /// is already shown is never held.
+    countdown_deferred: bool,
+    /// The report whose countdown the user dismissed (Esc, or Ctrl-W to the
+    /// board). A repeat of it (same transition) does not arm a new
+    /// countdown; any other report forgets the dismissal, so the agent's
+    /// next genuine `done` counts down again.
+    countdown_dismissed_for: Option<EffectiveStatus>,
     /// Watches for output during a parallel `AgentError` countdown.
     output_watch: Option<program_status::OutputWatch>,
     /// The agent's latest OSC 7501 status (WI 0141), shown on boards opened
