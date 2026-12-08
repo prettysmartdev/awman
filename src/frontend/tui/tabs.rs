@@ -174,6 +174,9 @@ pub struct ContainerSlot {
     pub yolo_mode: bool,
     pub yolo_state: SharedYoloState,
     pub yolo_cancel_flag: SharedYoloCancelFlag,
+    /// The user dismissed this slot's countdown (Esc or Ctrl-W). Its dialog
+    /// stays closed until Layer 2 ends the countdown or starts a new one.
+    pub yolo_dismissed: bool,
     pub stuck_rx: Option<tokio::sync::broadcast::Receiver<StuckEvent>>,
 }
 
@@ -230,6 +233,7 @@ impl ContainerSlot {
             yolo_mode: false,
             yolo_state: Arc::new(Mutex::new(None)),
             yolo_cancel_flag: Arc::new(AtomicBool::new(false)),
+            yolo_dismissed: false,
             stuck_rx: None,
         }
     }
@@ -370,6 +374,9 @@ pub struct Tab {
     /// and is restored when the group finishes. Non-empty exactly while a
     /// parallel group is active.
     pub dormant_slots: Vec<ContainerSlot>,
+    /// The user dismissed the tab's sequential countdown (Esc or Ctrl-W).
+    /// Its dialog stays closed until that countdown ends.
+    pub yolo_dismissed: bool,
     /// Set after a mid-workflow container exit closes the window: PTY bytes
     /// that were still in flight from the dead container must not re-open it
     /// via `drain_container_output`'s auto-open branch. Cleared when the next
@@ -569,6 +576,7 @@ impl Tab {
             container_slots: Vec::new(),
             focused_slot_idx: 0,
             dormant_slots: Vec::new(),
+            yolo_dismissed: false,
             suppress_container_auto_open: false,
             command_result_rx: None,
             dialog_request_rx: None,

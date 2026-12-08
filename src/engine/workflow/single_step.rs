@@ -333,6 +333,8 @@ impl WorkflowEngine {
             stuck: false,
             yolo_deadline: None,
             countdown_kind: CountdownKind::StuckStep,
+            countdown_deferred: false,
+            countdown_dismissed_for: None,
             output_watch: None,
             last_report: None,
             reported_problem: None,

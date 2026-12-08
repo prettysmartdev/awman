@@ -1510,3 +1510,366 @@ repos = ["web"]
     drop(trace);
     s.finish();
 }
+
+/// A yolo frontend that records every countdown callback of either path
+/// (`started:`/`tick:`/`finished:`/`board:` + step), answers
+/// `user_interacting_with` from a switch the test flips, cancels a step's
+/// countdown on its next tick once the test asks (the user's Esc), and
+/// dismisses every board (Esc on the WCB) until the test winds the run down.
+struct CountdownFrontend {
+    events: tokio::sync::mpsc::UnboundedSender<String>,
+    interacting: Arc<std::sync::atomic::AtomicBool>,
+    cancel: Arc<Mutex<HashSet<String>>>,
+    requests: Arc<Mutex<Option<tokio::sync::mpsc::UnboundedSender<EngineRequest>>>>,
+    closing: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl CountdownFrontend {
+    fn tick(&mut self, step_name: &str) -> YoloTickOutcome {
+        if self.cancel.lock().unwrap().remove(step_name) {
+            return YoloTickOutcome::Cancel;
+        }
+        let _ = self.events.send(format!("tick:{step_name}"));
+        YoloTickOutcome::Continue
+    }
+}
+
+impl UserMessageSink for CountdownFrontend {
+    fn write_message(&mut self, _: UserMessage) {}
+    fn replay_queued(&mut self) {}
+}
+
+impl WorkflowFrontend for CountdownFrontend {
+    fn supports_interactive_recovery(&self) -> bool {
+        true
+    }
+    fn attach_engine(&mut self, handles: EngineHandles) {
+        if let Some(requests) = handles.requests {
+            *self.requests.lock().unwrap() = Some(requests);
+        }
+    }
+    fn show_workflow_control_board(
+        &mut self,
+        _: &WorkflowState,
+        actions: &AvailableActions,
+    ) -> Result<NextAction, EngineError> {
+        let _ = self.events.send(format!(
+            "board:{}",
+            actions.focused_step.as_deref().unwrap_or_default()
+        ));
+        if self.closing.load(std::sync::atomic::Ordering::SeqCst) {
+            return Ok(NextAction::Abort);
+        }
+        Ok(NextAction::Dismiss)
+    }
+    fn confirm_resume(&mut self, _: &ResumeMismatch) -> Result<bool, EngineError> {
+        Ok(true)
+    }
+    fn user_interacting_with(&self, _: &str) -> bool {
+        self.interacting.load(std::sync::atomic::Ordering::SeqCst)
+    }
+    fn yolo_countdown_started(&mut self, step_name: &str, _: CountdownKind) {
+        let _ = self.events.send(format!("started:{step_name}"));
+    }
+    fn yolo_countdown_tick(
+        &mut self,
+        step_name: &str,
+        _: Duration,
+        _: Duration,
+    ) -> Result<YoloTickOutcome, EngineError> {
+        Ok(self.tick(step_name))
+    }
+    fn yolo_countdown_finished(&mut self, step_name: &str) {
+        let _ = self.events.send(format!("finished:{step_name}"));
+    }
+    fn parallel_step_countdown_started(&mut self, step_name: &str, _: CountdownKind) {
+        let _ = self.events.send(format!("started:{step_name}"));
+    }
+    fn parallel_step_yolo_countdown_tick(
+        &mut self,
+        step_name: &str,
+        _: Duration,
+        _: Duration,
+    ) -> Result<YoloTickOutcome, EngineError> {
+        Ok(self.tick(step_name))
+    }
+    fn parallel_step_yolo_countdown_finished(&mut self, step_name: &str) {
+        let _ = self.events.send(format!("finished:{step_name}"));
+    }
+    fn report_step_status(&mut self, _: &WorkflowStep, _: WorkflowStepStatus) {}
+    fn report_workflow_completed(&mut self, _: &WorkflowOutcome) {}
+}
+
+fn reported(state: ProgramState, msg: Option<&str>) -> StuckEvent {
+    StuckEvent::Reported(Some(EffectiveStatus {
+        state,
+        kind: None,
+        progress: None,
+        msg: msg.map(str::to_string),
+        app: None,
+        id: None,
+    }))
+}
+
+/// Wait for `want`, skipping every other event (ticks, other steps').
+async fn next_event(rx: &mut tokio::sync::mpsc::UnboundedReceiver<String>, want: &str) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(event) = rx.recv().await {
+            if event == want {
+                return;
+            }
+        }
+        panic!("frontend dropped");
+    })
+    .await
+    .unwrap_or_else(|_| panic!("no `{want}` in time"));
+}
+
+/// Everything the frontend saw within `quiet`.
+async fn events_within(
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<String>,
+    quiet: Duration,
+) -> Vec<String> {
+    let mut seen = Vec::new();
+    let _ = tokio::time::timeout(quiet, async {
+        while let Some(event) = rx.recv().await {
+            seen.push(event);
+        }
+    })
+    .await;
+    seen
+}
+
+type SharedRequests = Arc<Mutex<Option<tokio::sync::mpsc::UnboundedSender<EngineRequest>>>>;
+
+struct CountdownScenario {
+    task: tokio::task::JoinHandle<WorkflowOutcome>,
+    trace: Arc<Mutex<Trace>>,
+    events: tokio::sync::mpsc::UnboundedReceiver<String>,
+    launches: tokio::sync::mpsc::UnboundedReceiver<String>,
+    interacting: Arc<std::sync::atomic::AtomicBool>,
+    cancel: Arc<Mutex<HashSet<String>>>,
+    requests: SharedRequests,
+    closing: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl CountdownScenario {
+    /// A yolo run of `build` and `lint`, side by side or one after the other,
+    /// with every agent held until the test releases it.
+    async fn start(s: &TestSandbox, parallel: bool) -> Self {
+        let trace = Arc::new(Mutex::new(Trace::default()));
+        let (events_tx, events) = tokio::sync::mpsc::unbounded_channel();
+        let interacting = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let cancel = Arc::new(Mutex::new(HashSet::new()));
+        let requests: SharedRequests = Arc::new(Mutex::new(None));
+        let closing = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (started, launches) = tokio::sync::mpsc::unbounded_channel();
+        let session = Session::open_at_directory_root(
+            s.work(),
+            SessionOpenOptions {
+                env: Some(environment(s)),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut workflow = definition(parallel);
+        workflow.steps.truncate(2);
+        let mut engine = WorkflowEngine::new(
+            &session,
+            WorkflowSpec::new(workflow).with_work_item_context(None),
+            WorkflowEngineDeps {
+                frontend: Box::new(CountdownFrontend {
+                    events: events_tx,
+                    interacting: interacting.clone(),
+                    cancel: cancel.clone(),
+                    requests: requests.clone(),
+                    closing: closing.clone(),
+                }),
+                agent_factory: Box::new(Runtime {
+                    trace: trace.clone(),
+                    hold: true,
+                    started,
+                }),
+            },
+        )
+        .unwrap();
+        engine.set_yolo(true);
+        let task = tokio::spawn(async move { engine.run_to_completion().await.unwrap() });
+        let mut scenario = Self {
+            task,
+            trace,
+            events,
+            launches,
+            interacting,
+            cancel,
+            requests,
+            closing,
+        };
+        for _ in 0..if parallel { 2 } else { 1 } {
+            scenario.launched().await;
+        }
+        scenario
+    }
+
+    async fn launched(&mut self) -> String {
+        tokio::time::timeout(Duration::from_secs(5), self.launches.recv())
+            .await
+            .unwrap()
+            .unwrap()
+    }
+
+    fn report(&self, step: &str, event: StuckEvent) {
+        let sender = self.trace.lock().unwrap().reports[step].clone();
+        sender.send(event).unwrap();
+    }
+
+    fn set_interacting(&self, on: bool) {
+        self.interacting
+            .store(on, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn esc(&self, step: &str) {
+        self.cancel.lock().unwrap().insert(step.into());
+    }
+
+    fn ctrl_w(&self, step: &str) {
+        self.requests
+            .lock()
+            .unwrap()
+            .as_ref()
+            .expect("engine attached its request channel")
+            .send(EngineRequest::OpenControlBoard {
+                step_name: step.into(),
+            })
+            .unwrap();
+    }
+
+    /// Abort the run from its board and release every agent.
+    async fn finish(mut self, s: TestSandbox) {
+        self.closing
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        self.ctrl_w("build");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while !self.task.is_finished() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the run never ended"
+            );
+            for held in self.trace.lock().unwrap().held.drain(..) {
+                let _ = held.send(0);
+            }
+            let _ = tokio::time::timeout(Duration::from_millis(100), self.launches.recv()).await;
+        }
+        self.task.await.unwrap();
+        s.finish();
+    }
+}
+
+/// Esc or Ctrl-W on an agent's `done` countdown ends it for good: a repeat of
+/// the same report (or a display-only update of it) does not bring it back,
+/// closing the board does not bring it back, and only the agent's next
+/// genuine `done` (after it worked again) counts down again.
+async fn dismissed_countdown_stays_gone_until_a_new_done(s: TestSandbox, parallel: bool) {
+    use ProgramState::{Done, Working};
+    let mut run = CountdownScenario::start(&s, parallel).await;
+    let quiet = Duration::from_millis(400);
+
+    run.report("build", reported(Done, None));
+    next_event(&mut run.events, "started:build").await;
+    next_event(&mut run.events, "tick:build").await;
+
+    // Esc. The key press itself marks the user as interacting with `build`.
+    run.set_interacting(true);
+    run.esc("build");
+    next_event(&mut run.events, "finished:build").await;
+    run.set_interacting(false);
+
+    run.report("build", reported(Done, None));
+    run.report("build", reported(Done, Some("still done")));
+    let seen = events_within(&mut run.events, quiet).await;
+    assert!(
+        !seen.iter().any(|e| e == "started:build"),
+        "a repeated report re-armed the dismissed countdown: {seen:?}"
+    );
+
+    // The agent works again and reports a new `done`: that one counts down.
+    run.report("build", reported(Working, None));
+    run.report("build", reported(Done, None));
+    next_event(&mut run.events, "started:build").await;
+    next_event(&mut run.events, "tick:build").await;
+
+    // Ctrl-W ends the countdown and opens the board for that step; Esc on
+    // the board leaves the countdown ended, repeats included.
+    run.ctrl_w("build");
+    let seen = events_within(&mut run.events, quiet).await;
+    assert!(
+        seen.iter().any(|e| e == "finished:build") && seen.iter().any(|e| e == "board:build"),
+        "Ctrl-W did not end the countdown and open the board: {seen:?}"
+    );
+    run.report("build", reported(Done, None));
+    let seen = events_within(&mut run.events, quiet).await;
+    assert!(
+        !seen
+            .iter()
+            .any(|e| e == "started:build" || e == "tick:build"),
+        "the countdown came back after the board closed: {seen:?}"
+    );
+    run.report("build", reported(Working, None));
+    run.report("build", reported(Done, None));
+    next_event(&mut run.events, "started:build").await;
+    run.finish(s).await;
+}
+
+#[tokio::test]
+async fn dismissed_parallel_countdown_stays_gone_until_a_new_done() {
+    let s = TestSandbox::for_test(TestCase::component(
+        "engine::workflow::contracts::dismissed_parallel_countdown_stays_gone_until_a_new_done",
+    ));
+    dismissed_countdown_stays_gone_until_a_new_done(s, true).await;
+}
+
+#[tokio::test]
+async fn dismissed_sequential_countdown_stays_gone_until_a_new_done() {
+    let s = TestSandbox::for_test(TestCase::component(
+        "engine::workflow::contracts::dismissed_sequential_countdown_stays_gone_until_a_new_done",
+    ));
+    dismissed_countdown_stays_gone_until_a_new_done(s, false).await;
+}
+
+/// Each parallel agent's countdown is its own: dismissing one leaves a
+/// sibling's running. Active-tab suppression defers only the *start* of an
+/// `AgentDone` countdown, as on the sequential path: a `done` that arrives
+/// while the user is typing shows nothing until they stop.
+#[tokio::test]
+async fn parallel_countdowns_are_per_agent_and_defer_only_their_start() {
+    use ProgramState::{Done, Working};
+    let s = TestSandbox::for_test(TestCase::component(
+        "engine::workflow::contracts::parallel_countdowns_are_per_agent_and_defer_only_their_start",
+    ));
+    let quiet = Duration::from_millis(400);
+    let mut run = CountdownScenario::start(&s, true).await;
+    run.report("build", reported(Done, None));
+    run.report("lint", reported(Done, None));
+    next_event(&mut run.events, "started:build").await;
+    next_event(&mut run.events, "started:lint").await;
+
+    run.esc("build");
+    let seen = events_within(&mut run.events, quiet).await;
+    assert!(seen.iter().any(|e| e == "finished:build"), "{seen:?}");
+    assert!(!seen.iter().any(|e| e == "finished:lint"), "{seen:?}");
+    assert!(seen.iter().any(|e| e == "tick:lint"), "{seen:?}");
+
+    // `build` reports a new `done` while the user is typing: nothing shows.
+    run.report("build", reported(Working, None));
+    run.set_interacting(true);
+    run.report("build", reported(Done, None));
+    let seen = events_within(&mut run.events, quiet).await;
+    assert!(
+        !seen.iter().any(|e| e.ends_with(":build")),
+        "a deferred countdown was shown: {seen:?}"
+    );
+    run.set_interacting(false);
+    next_event(&mut run.events, "started:build").await;
+    next_event(&mut run.events, "tick:build").await;
+    run.finish(s).await;
+}

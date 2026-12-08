@@ -346,7 +346,7 @@ Press **Ctrl-S** to move focus to the next running container. The newly-focused 
 
 Ctrl-S only cycles focus when more than one container is currently running. With a single container, Ctrl-S has no special effect and is passed through to the container's PTY as usual (some programs use it for flow control).
 
-**With a yolo countdown modal open:** Ctrl-S still rotates focus, exactly as it does otherwise — a modal on one container never blocks you from checking on its siblings. The modal closes when you rotate away; if the container you rotate back to is still counting down, its modal reopens automatically (the countdown itself is never paused or restarted by rotating focus, since each container's timer runs independently in the background — see [Stuck and yolo behavior, per container](05-workflows.md#stuck-and-yolo-behavior-per-container)).
+**With a yolo countdown modal open:** the modal takes every keystroke, so the agent beneath receives no input; Esc cancels that agent's countdown only. Ctrl-S still rotates focus, exactly as it does otherwise — a modal on one container never blocks you from checking on its siblings. The modal closes when you rotate away; if the container you rotate back to is still counting down, its modal reopens automatically (the countdown itself is never paused or restarted by rotating focus, since each container's timer runs independently in the background — see [Stuck and yolo behavior, per container](05-workflows.md#stuck-and-yolo-behavior-per-container)).
 
 ### Ctrl-M with multiple containers
 
@@ -923,8 +923,9 @@ An action that isn't available is greyed out with the reason, and its arrow does
 | Close-tab dialog | **Esc** | Cancel |
 | Cancel-workflow confirmation | **y** | Kill the running container and stop the workflow (resumable) |
 | Cancel-workflow confirmation | **n** or **Esc** | Keep running |
-| Yolo countdown | **Esc** | Cancel the auto-advance |
-| Yolo countdown | **Ctrl+W** | Open the full control board |
+| Yolo countdown | **Esc** | Cancel the on-screen agent's countdown (it stays cancelled until that agent reports `done` again) |
+| Yolo countdown | **Ctrl+W** | Cancel the on-screen agent's countdown and open the full control board |
+| Yolo countdown | **Ctrl+S** | Switch to the next parallel agent; the dialog follows its countdown |
 | Lightweight step-confirm | **Enter** | Advance to next step |
 | Lightweight step-confirm | **Esc** | Pause workflow |
 | Lightweight step-confirm | **Ctrl+W** | Open full control board |

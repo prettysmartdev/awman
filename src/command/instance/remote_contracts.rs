@@ -1029,3 +1029,105 @@ async fn window_requests_name_the_engine_slot_not_the_launch() {
         );
     }
 }
+
+/// Daemon backend: Esc on a parallel step's countdown reaches exactly that
+/// step's engine-side flag. The relay publishes each step's countdown; the
+/// viewer hands the presenter a per-step flag (what the TUI's Esc sets on the
+/// on-screen slot), which leaves as a step-scoped `CancelCountdown`; and the
+/// relay raises only that step's engine flag — never a sibling's, never the
+/// sequential one. There is no backbone window in this group.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn esc_on_a_step_countdown_reaches_only_that_steps_engine_flag() {
+    use crate::command::instance::relay::TabRelay;
+    use crate::data::frontend_protocol::TabKindWire;
+    use crate::data::launch_metadata::{LaunchFacts, LaunchId};
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let mut unit = unit(
+        "command::instance::remote::contracts::esc_on_a_step_countdown_reaches_only_that_steps_engine_flag",
+    );
+    let tab_id = TabId::new();
+    let engine_feeds = crate::command::instance::feeds::TabCommandFeeds::new();
+    let mut relay = TabRelay::new(
+        tab_id.clone(),
+        &session_at(&unit.root),
+        TabKindWire::Normal,
+        engine_feeds.clone(),
+        None,
+        (100, 30),
+    );
+    let mut engine_flags = Vec::new();
+    engine_feeds
+        .container
+        .push(ContainerSlotEvent::GroupStarted);
+    for (step, secs) in [("build", 7), ("lint", 5)] {
+        let launch = LaunchMetadata::new(LaunchId::new(), LaunchFacts::default().for_step(step));
+        let launch_id = launch.launch_id;
+        let flag = Arc::new(AtomicBool::new(false));
+        engine_flags.push(flag.clone());
+        for event in [
+            ContainerSlotEvent::Launched { launch, io: None },
+            ContainerSlotEvent::YoloStarted {
+                step_name: step.into(),
+                launch_id,
+                cancel_flag: flag,
+            },
+            ContainerSlotEvent::YoloTick {
+                step_name: step.into(),
+                launch_id,
+                remaining_secs: secs,
+            },
+        ] {
+            engine_feeds.container.push(event);
+        }
+    }
+    relay.pump(None);
+    unit.welcome(instance_snapshot(vec![tab_snapshot(
+        &unit.root,
+        tab_id.clone(),
+        relay.snapshot().slots,
+    )]));
+    let InitialTabOpened::Normal { tab } = unit.backend.open_initial(session_spec(&unit.root))
+    else {
+        panic!("expected the daemon tab");
+    };
+    unit.sent();
+    let presenter_flags: HashMap<String, Arc<AtomicBool>> = tab
+        .feeds
+        .container
+        .events
+        .lock()
+        .unwrap()
+        .drain(..)
+        .filter_map(|event| match event {
+            ContainerSlotEvent::YoloStarted {
+                step_name,
+                cancel_flag,
+                ..
+            } => Some((step_name, cancel_flag)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(presenter_flags.len(), 2, "each step's countdown is its own");
+
+    // Esc on `build`, the agent on screen.
+    presenter_flags["build"].store(true, Ordering::SeqCst);
+    let cancels: Vec<Option<String>> = unit
+        .sent()
+        .into_iter()
+        .filter_map(|frame| match frame {
+            FrontendFrame::CancelCountdown { step_name, .. } => Some(step_name),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(cancels, [Some("build".to_string())]);
+    for step in &cancels {
+        relay.cancel_countdown(step.as_deref());
+    }
+    assert!(engine_flags[0].load(Ordering::SeqCst), "build's countdown");
+    assert!(!engine_flags[1].load(Ordering::SeqCst), "lint is untouched");
+    assert!(
+        !engine_feeds.yolo_cancel_flag.load(Ordering::SeqCst),
+        "the sequential countdown is untouched"
+    );
+}

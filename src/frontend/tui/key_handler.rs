@@ -117,8 +117,8 @@ fn intercept_dialog_keys(app: &mut App, key: crossterm::event::KeyEvent) -> bool
     }
 
     // TUI-2: Yolo countdown dialog allows tab switching — dismiss the dialog
-    // (countdown continues in the tab label) and switch tabs. With only 1 tab,
-    // swallow the key so the generic char handler doesn't close the dialog.
+    // (countdown continues in the tab label) and switch tabs. With only 1 tab
+    // the key is swallowed: the modal stays up.
     if matches!(app.active_dialog, Some(Dialog::WorkflowYoloCountdown(_)))
         && key.modifiers.contains(KeyModifiers::CONTROL)
     {
@@ -138,29 +138,6 @@ fn intercept_dialog_keys(app: &mut App, key: crossterm::event::KeyEvent) -> bool
             }
             _ => {}
         }
-    }
-
-    // Ctrl-S also rotates the focused parallel container while the yolo
-    // countdown modal is open on it, mirroring the Ctrl-A/D tab-switch
-    // carve-out above (a modal shouldn't block the one navigation action
-    // that lets the user check on/dismiss a sibling container). The modal is
-    // dismissed here; `tick_all_tabs` re-derives it next tick from whichever
-    // slot is now focused, so it reopens automatically on rotating back to a
-    // slot whose countdown is still running.
-    if matches!(app.active_dialog, Some(Dialog::WorkflowYoloCountdown(_)))
-        && key.code == KeyCode::Char('s')
-        && key.modifiers.contains(KeyModifiers::CONTROL)
-        && app.active_tab().has_multiple_slots()
-    {
-        app.active_dialog = None;
-        app.active_tab_mut().cycle_focused_slot();
-        let tab = app.active_tab();
-        tab.shared.signals.touch_user_for_step(
-            tab.focused_slot()
-                .map(|slot| slot.step_name.as_str())
-                .filter(|s| !s.is_empty()),
-        );
-        return true;
     }
 
     // TUI-3: In MultilineInput dialogs, bare Enter inserts a newline while
@@ -191,11 +168,18 @@ fn intercept_dialog_keys(app: &mut App, key: crossterm::event::KeyEvent) -> bool
     // WI-0096 §6: Ctrl-S cycles the focused parallel container when more than
     // one is active. With zero or one slot it falls through untouched, so a
     // single container still receives Ctrl-S (flow control) via the PTY.
+    // The yolo countdown modal never blocks it: the modal is closed here and
+    // `refresh_yolo_countdown_dialog` reopens it next tick for the newly
+    // focused agent's own countdown, if it has one.
+    let countdown_up = matches!(app.active_dialog, Some(Dialog::WorkflowYoloCountdown(_)));
     if key.code == KeyCode::Char('s')
         && key.modifiers.contains(KeyModifiers::CONTROL)
-        && app.active_dialog.is_none()
+        && (app.active_dialog.is_none() || countdown_up)
         && app.active_tab().has_multiple_slots()
     {
+        if countdown_up {
+            app.active_dialog = None;
+        }
         let tab = app.active_tab_mut();
         tab.cycle_focused_slot();
         tab.shared.signals.touch_user_for_step(
