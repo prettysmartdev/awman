@@ -405,6 +405,8 @@ contracts = ["component-command"]
 requires = []
 paths = ["tests/component/command/**", "src/command/**", "src/data/credential_update.rs", "src/data/automation_store/credentials*", "src/engine/credential_refresh/**", "src/engine/agent/credential_routes.rs", "src/data/project/**", "src/data/session.rs", "src/data/workflow_definition.rs", "src/data/workflow_cleanup.rs", "src/data/workflow_state.rs", "src/data/workflow_prompt_template.rs", "src/data/config/**", "src/engine/init/**", "src/engine/remote/**", "src/engine/context_prompt.rs", "src/engine/container/**", "src/engine/agent/**", "src/engine/image_prep/**", "src/assets/dynamic/workflow-usage.md", "src/data/templates/audit_prompts.rs"]
 filter = "test(/^command::/) - test(/^command::settings_profiles::/) - test(/^command::native_resume::/) - test(/^command::builtin::/) - test(/^command::daemon::/) - test(/^command::differential::/) - test(/^command::models::/) - test(/^command::edit_artifacts::/)"
+# Multi-step project journeys take 12-20s each on hosted macOS runners.
+budget_seconds = 60
 
 [suites.component-command-edit-artifacts]
 tier = "component"
