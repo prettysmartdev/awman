@@ -103,7 +103,9 @@ budget_seconds = 1
 guarantees = ["tempdir"]
 
 [tiers.component]
-budget_seconds = 20
+# Per-test limit. Hosted Windows and macOS runners are several times slower
+# than Linux, and multi-step journeys reach 20s there.
+budget_seconds = 60
 guarantees = ["tempdir", "loopback", "subprocess", "awman-binary", "fake-cli", "local-git"]
 
 [tiers.boundary]
@@ -335,8 +337,6 @@ filter = "test(/^worker::tests::/)"
 # `cfg(target_os = "linux")` by design: the payload needs the Linux host's /bin/sh,
 # /proc, setsid and GNU timeout. They run in the linux-x64 cell of this suite and are
 # absent, not passing, in the macOS and Windows cells.
-# The release fake-world tests take 14-18s each on hosted Windows runners, so the
-# component tier's 20s per-test budget is too tight there.
 [suites.unit-xtask]
 tier = "component"
 kind = "nextest"
@@ -346,7 +346,6 @@ contracts = ["unit-xtask"]
 requires = []
 paths = []
 always = true
-budget_seconds = 60
 
 [suites.unit-awman-builtin]
 tier = "component"
@@ -405,8 +404,6 @@ contracts = ["component-command"]
 requires = []
 paths = ["tests/component/command/**", "src/command/**", "src/data/credential_update.rs", "src/data/automation_store/credentials*", "src/engine/credential_refresh/**", "src/engine/agent/credential_routes.rs", "src/data/project/**", "src/data/session.rs", "src/data/workflow_definition.rs", "src/data/workflow_cleanup.rs", "src/data/workflow_state.rs", "src/data/workflow_prompt_template.rs", "src/data/config/**", "src/engine/init/**", "src/engine/remote/**", "src/engine/context_prompt.rs", "src/engine/container/**", "src/engine/agent/**", "src/engine/image_prep/**", "src/assets/dynamic/workflow-usage.md", "src/data/templates/audit_prompts.rs"]
 filter = "test(/^command::/) - test(/^command::settings_profiles::/) - test(/^command::native_resume::/) - test(/^command::builtin::/) - test(/^command::daemon::/) - test(/^command::differential::/) - test(/^command::models::/) - test(/^command::edit_artifacts::/)"
-# Multi-step project journeys take 12-20s each on hosted macOS runners.
-budget_seconds = 60
 
 [suites.component-command-edit-artifacts]
 tier = "component"
