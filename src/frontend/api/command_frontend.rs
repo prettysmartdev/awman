@@ -29,15 +29,10 @@ use crate::engine::agent_output::{FinalMessageSink, OutputStream, Translated};
 
 use async_trait::async_trait;
 
-use crate::command::commands::agent_auth::{AgentAuthDecision, AgentAuthFrontend};
-use crate::command::commands::agent_setup::{
-    AgentSetupDecision, AgentSetupFrontend, HasAgentFrontend,
-};
+use crate::command::commands::agent_setup::HasAgentFrontend;
 use crate::command::commands::agents::AgentsCommandFrontend;
-use crate::command::commands::chat::ChatCommandFrontend;
 use crate::command::commands::config::{ConfigCommandFrontend, ConfigEditRequest, ConfigFieldRow};
 use crate::command::commands::edit::EditCommandFrontend;
-use crate::command::commands::exec_prompt::ExecPromptCommandFrontend;
 use crate::command::commands::exec_workflow::{
     ExecWorkflowCommandFrontend, WorkflowResumeDecision, WorkflowResumePrompt, WorkflowSummary,
 };
@@ -60,7 +55,6 @@ use crate::data::fs::api_db::{FailedStep, FailedStepPhase};
 use crate::data::message::{UserMessage, UserMessageSink};
 use crate::data::ready_phase::ReadyPhase;
 use crate::data::ready_summary::ReadySummary;
-use crate::data::session::AgentName;
 use crate::data::step_status::StepStatus;
 use crate::data::workflow_definition::WorkflowStep;
 use crate::data::workflow_state::{PhaseKind, WorkflowState};
@@ -847,6 +841,17 @@ impl crate::engine::agent::AgentImageFrontend for ApiDispatchFrontend {
             self.state_writer.clone(),
         ))
     }
+
+    /// An API command has no terminal: an audit's output streams to the
+    /// command's event stream as container output, and there is no terminal
+    /// to give back.
+    fn audit_session(
+        &mut self,
+        _: crate::data::launch_metadata::LaunchFacts,
+    ) -> crate::engine::agent::AuditSession<'_> {
+        let io = crate::engine::agent::AgentImageFrontend::container_frontend(self);
+        crate::engine::agent::AuditSession::detached(io, self)
+    }
 }
 
 /// The event-source phase of a setup or teardown phase step.
@@ -1014,34 +1019,6 @@ impl MountScopeFrontend for ApiDispatchFrontend {
         _cwd: &Path,
     ) -> Result<MountScopeDecision, CommandError> {
         Ok(self.headless.mount_scope())
-    }
-}
-
-// ─── AgentSetupFrontend ─────────────────────────────────────────────────────
-
-impl AgentSetupFrontend for ApiDispatchFrontend {
-    fn ask_agent_setup(
-        &mut self,
-        _requested: &AgentName,
-        _default: &AgentName,
-        default_available: bool,
-        _image_only: bool,
-    ) -> Result<AgentSetupDecision, CommandError> {
-        Ok(self.headless.agent_setup(default_available))
-    }
-
-    fn record_fallback(&mut self, _requested: &AgentName, _fallback: &AgentName) {}
-}
-
-// ─── AgentAuthFrontend ──────────────────────────────────────────────────────
-
-impl AgentAuthFrontend for ApiDispatchFrontend {
-    fn ask_agent_auth_consent(
-        &mut self,
-        _agent: &AgentName,
-        _env_var_names: &[&str],
-    ) -> Result<AgentAuthDecision, CommandError> {
-        Ok(self.headless.agent_auth_consent())
     }
 }
 
@@ -1546,6 +1523,7 @@ impl WorkflowFrontend for ApiDispatchFrontend {
 impl WorktreeLifecycleFrontend for ApiDispatchFrontend {
     fn ask_pre_worktree_uncommitted_files(
         &mut self,
+        _repository: &std::path::Path,
         _files: &[String],
         suggested_message: &str,
     ) -> Result<PreWorktreeDecision, CommandError> {
@@ -1704,9 +1682,6 @@ impl ReadyFrontend for ApiDispatchFrontend {
     ) -> Result<bool, EngineError> {
         Ok(self.headless.create_dockerfile())
     }
-    fn ask_run_audit_on_template(&mut self) -> Result<bool, EngineError> {
-        Ok(self.headless.run_audit_on_template())
-    }
     fn report_phase(&mut self, phase: &ReadyPhase) {
         self.event_bus.emit(EventPayload::StatusMessage {
             phase: "ready".to_string(),
@@ -1859,16 +1834,6 @@ impl crate::command::commands::daemon::lifecycle::DaemonCommandFrontend for ApiD
     }
 }
 
-impl ChatCommandFrontend for ApiDispatchFrontend {
-    fn report_agent_policy(
-        &mut self,
-        policy: crate::data::agent_policy::ResolvedAgentPolicy,
-        step: Option<&str>,
-    ) {
-        emit_agent_policy(&self.event_bus, policy, step);
-    }
-}
-
 /// The resolved native start mode / workspace access of one launch (WI
 /// 0070) as a `status_message` with phase `agent_policy` whose message is
 /// the JSON object `{native_start_mode, workspace_access, launch_mode, step}`.
@@ -1958,6 +1923,7 @@ impl crate::command::commands::agent_setup::AgentLaunchFrontend for ApiDispatchF
     }
 }
 
+#[async_trait::async_trait]
 impl AcpFrontend for ApiDispatchFrontend {
     fn render_update(&mut self, update: SessionUpdate) {
         self.event_bus.emit(EventPayload::StatusMessage {
@@ -1966,42 +1932,20 @@ impl AcpFrontend for ApiDispatchFrontend {
         });
     }
 
-    fn request_permission(&mut self, request: PermissionRequest) -> PermissionDecision {
+    async fn request_permission(&mut self, request: PermissionRequest) -> PermissionDecision {
         self.headless.acp_permission(&request.options)
     }
 
-    fn next_prompt(&mut self) -> Option<String> {
+    async fn next_prompt(&mut self) -> Option<String> {
         None
     }
 }
 
-impl ExecPromptCommandFrontend for ApiDispatchFrontend {
-    fn report_agent_policy(
-        &mut self,
-        policy: crate::data::agent_policy::ResolvedAgentPolicy,
-        step: Option<&str>,
-    ) {
-        emit_agent_policy(&self.event_bus, policy, step);
-    }
+/// One prompted-session surface for `chat` and `exec prompt` over the API.
+impl crate::command::launch::SessionLaunchFrontend for ApiDispatchFrontend {}
 
-    fn report_workspace_access(
-        &mut self,
-        access: crate::data::workspace::WorkspaceAccess,
-        _step: Option<&str>,
-    ) {
-        if access.is_read_only() {
-            self.event_bus.emit(EventPayload::StatusMessage {
-                phase: "workspace_access".to_string(),
-                message:
-                    "Workspace mounted read-only; writable: /awman/output, mounted contexts, /tmp."
-                        .to_string(),
-            });
-        }
-    }
-}
-
-#[async_trait]
-impl ExecWorkflowCommandFrontend for ApiDispatchFrontend {
+/// Launch reports for every API command that starts an agent.
+impl crate::command::launch::LaunchReports for ApiDispatchFrontend {
     fn report_agent_policy(
         &mut self,
         policy: crate::data::agent_policy::ResolvedAgentPolicy,
@@ -2030,7 +1974,10 @@ impl ExecWorkflowCommandFrontend for ApiDispatchFrontend {
             message,
         });
     }
+}
 
+#[async_trait]
+impl ExecWorkflowCommandFrontend for ApiDispatchFrontend {
     fn record_cancel_cleanup(
         &mut self,
         cleanup: &crate::data::workflow_cleanup::WorkflowCleanup,
@@ -2147,7 +2094,7 @@ mod source_choice_contracts {
             notes: vec![],
         });
         assert_eq!(
-            ReadyFrontend::ask_image_source(&mut frontend, &prompt),
+            ReadyFrontend::ask_image_source(&mut frontend, &prompt).unwrap(),
             ImageSourceAnswer::Unavailable
         );
         assert!(events.try_recv().is_err(), "no event may be emitted");
@@ -2257,6 +2204,7 @@ mod phase_capture_tests {
                 workdir: s.work(),
                 host_env: env,
                 env: Default::default(),
+                literal_env: Default::default(),
                 overlays: vec![],
                 builtin_launch: None,
             },

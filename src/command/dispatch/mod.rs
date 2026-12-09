@@ -7,6 +7,7 @@
 //! [`BuiltCommand`] enum containing the constructed `*Command` struct.
 
 use crate::command::commands::link::{LinkCommand, LinkFrontend};
+use crate::data::project::ProjectErrorCode;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -14,13 +15,13 @@ use tokio::sync::RwLock;
 
 use crate::command::commands::agents::{AgentsCommand, AgentsCommandFrontend};
 use crate::command::commands::attach::{AttachCommand, AttachCommandFrontend};
-use crate::command::commands::chat::{ChatCommand, ChatCommandFrontend};
+use crate::command::commands::chat::ChatCommand;
 use crate::command::commands::clean::{CleanCommand, CleanCommandFrontend};
 use crate::command::commands::config::{ConfigCommand, ConfigCommandFrontend};
 use crate::command::commands::daemon::api::{DaemonApiCommand, DaemonApiCommandFrontend};
 use crate::command::commands::daemon::lifecycle::{DaemonCommand, DaemonCommandFrontend};
 use crate::command::commands::edit::{EditCommand, EditCommandFrontend};
-use crate::command::commands::exec_prompt::{ExecPromptCommand, ExecPromptCommandFrontend};
+use crate::command::commands::exec_prompt::ExecPromptCommand;
 use crate::command::commands::exec_workflow::{ExecWorkflowCommand, ExecWorkflowCommandFrontend};
 use crate::command::commands::init::{InitCommand, InitCommandFrontend};
 use crate::command::commands::new::{NewCommand, NewCommandFrontend};
@@ -34,6 +35,7 @@ use crate::command::commands::worker::WorkerLinkCommand;
 use crate::command::commands::Command;
 use crate::command::dispatch::catalogue::{CommandCatalogue, FrontendKind, GatewayNeed};
 use crate::command::error::CommandError;
+use crate::command::launch::SessionLaunchFrontend;
 use crate::data::message::UserMessageSink;
 use crate::data::session::{Session, SessionMountAuthority};
 
@@ -108,11 +110,14 @@ pub trait CommandFrontend: UserMessageSink + Send + Sync {
             "this frontend has no queue picker".into(),
         ))
     }
+    /// Run a picked item in this checkout or a fresh clone. The default asks
+    /// nobody and answers `prompt`'s dismissal (a fresh clone); `Aborted`
+    /// stops the pick.
     fn confirm_queue_checkout(
         &mut self,
-        _prompt: &crate::data::prompt::Prompt<crate::command::worker::queue_source::CheckoutChoice>,
-    ) -> crate::command::worker::queue_source::CheckoutChoice {
-        crate::command::worker::queue_source::CheckoutChoice::FreshClone
+        prompt: &crate::data::prompt::Prompt<crate::command::worker::queue_source::CheckoutChoice>,
+    ) -> Result<crate::command::worker::queue_source::CheckoutChoice, CommandError> {
+        prompt.default_on_dismiss.ok_or(CommandError::Aborted)
     }
     fn bind_worker_run(
         &mut self,
@@ -136,6 +141,20 @@ pub trait CommandFrontend: UserMessageSink + Send + Sync {
     /// bytes on a host terminal.
     fn set_host_output_policy(&mut self, _policy: crate::data::terminal::HostOutputPolicy) {}
 
+    /// Ask `prompt` (`command::prompts::browser_link_approval`). Only a
+    /// frontend that can put it to the person at this terminal overrides
+    /// this; every other one denies.
+    fn confirm_browser_link(
+        &mut self,
+        _prompt: &crate::data::prompt::Prompt<bool>,
+    ) -> Result<bool, CommandError> {
+        Ok(false)
+    }
+
+    fn read_link_token(&mut self) -> Result<String, CommandError> {
+        Err(CommandError::Other("token input unavailable".into()))
+    }
+
     /// Whether there is somewhere to read an answer from right now.
     ///
     /// The frontend reports the *fact*; Layer 2 applies the rule
@@ -146,14 +165,6 @@ pub trait CommandFrontend: UserMessageSink + Send + Sync {
     ///
     /// Before WI 0114 F-50 the rule itself lived in Layer 3, in
     /// `frontend::effective_non_interactive`, and each frontend re-applied it.
-    fn confirm_browser_link(&mut self) -> Result<bool, CommandError> {
-        Ok(false)
-    }
-
-    fn read_link_token(&mut self) -> Result<String, CommandError> {
-        Err(CommandError::Other("token input unavailable".into()))
-    }
-
     fn input_available(&self) -> bool {
         self.kind().can_ask_a_human()
     }
@@ -214,11 +225,10 @@ pub trait DispatchFrontend:
     CommandFrontend
     + InitCommandFrontend
     + ReadyCommandFrontend
-    + ChatCommandFrontend
+    + SessionLaunchFrontend
     + AttachCommandFrontend
     + AgentsCommandFrontend
     + ConfigCommandFrontend
-    + ExecPromptCommandFrontend
     + ExecWorkflowCommandFrontend
     + DaemonCommandFrontend
     + DaemonApiCommandFrontend
@@ -236,11 +246,10 @@ impl<T> DispatchFrontend for T where
     T: CommandFrontend
         + InitCommandFrontend
         + ReadyCommandFrontend
-        + ChatCommandFrontend
+        + SessionLaunchFrontend
         + AttachCommandFrontend
         + AgentsCommandFrontend
         + ConfigCommandFrontend
-        + ExecPromptCommandFrontend
         + ExecWorkflowCommandFrontend
         + DaemonCommandFrontend
         + DaemonApiCommandFrontend
@@ -415,7 +424,7 @@ impl<F: CommandFrontend> Dispatch<F> {
         if let SessionMountAuthority::RevalidationRequired { reason } = session.mount_authority() {
             return Err(CommandError::ProjectUnavailable {
                 name: project.to_string(),
-                code: "project_unavailable",
+                code: ProjectErrorCode::ProjectUnavailable,
                 reason: reason.clone(),
             });
         }
@@ -948,7 +957,7 @@ impl<F: DispatchFrontend + CliRelayFrontend> Dispatch<F> {
             .relay_argv(path)
             .map_err(|error| cli_relay_failure(error.to_string()))?;
         connection
-            .run(self.frontend, args, facts.term_size)
+            .run(self.frontend, args, facts.term_size, self.cancel)
             .await
             .map(CliCompletion::Relayed)
             .map_err(cli_relay_failure)
@@ -1101,14 +1110,6 @@ enum CliRenderEvent {
     Finish(tokio::sync::oneshot::Sender<()>),
 }
 
-fn cli_interrupt_repeat(last: &mut Option<std::time::Instant>) -> bool {
-    let now = std::time::Instant::now();
-    let repeat =
-        last.is_some_and(|last| now.duration_since(last) < std::time::Duration::from_secs(2));
-    *last = Some(now);
-    repeat
-}
-
 impl CliRelayConnection {
     async fn open(
         address: &std::path::Path,
@@ -1201,6 +1202,7 @@ impl CliRelayConnection {
         mut frontend: F,
         args: Vec<String>,
         pty_size: crate::data::frontend_protocol::TermSize,
+        interrupt: tokio_util::sync::CancellationToken,
     ) -> Result<crate::data::frontend_protocol::CommandResultWire, String> {
         use crate::data::frontend_protocol::{EngineFrame, FrontendFrame, SubmitInput};
         use crate::data::message::UserMessage;
@@ -1251,13 +1253,15 @@ impl CliRelayConnection {
             })
             .await
             .map_err(|e| e.to_string())?;
-        let mut last_interrupt = None;
+        // The invocation's interrupt (the frontend's first Ctrl-C, or Ctrl-C
+        // typed at a relayed prompt) is forwarded once as `Cancel`; the daemon
+        // stops the command. A later Ctrl-C is the frontend's to handle.
+        let mut forwarded = false;
         loop {
             tokio::select! {
-                signal = tokio::signal::ctrl_c() => {
-                    signal.map_err(|e| e.to_string())?;
-                    let repeat = cli_interrupt_repeat(&mut last_interrupt);
-                    self.sender.send(&FrontendFrame::Cancel {tab_id: self.tab_id.clone(), repeat}).await.map_err(|e| e.to_string())?;
+                () = interrupt.cancelled(), if !forwarded => {
+                    forwarded = true;
+                    self.sender.send(&FrontendFrame::Cancel {tab_id: self.tab_id.clone(), repeat: false}).await.map_err(|e| e.to_string())?;
                     for (dialog_id, token) in dialogs.drain() {
                         token.cancel();
                         self.sender.send(&FrontendFrame::DialogResponse {dialog_id, response: crate::data::dialog::DialogResponse::Interrupted}).await.map_err(|e| e.to_string())?;
@@ -1266,9 +1270,10 @@ impl CliRelayConnection {
                 answer = answer_rx.recv() => {
                     let (dialog_id, response) = answer.ok_or("the CLI renderer stopped")?;
                     if dialogs.remove(&dialog_id).is_some() {
-                        if response == crate::data::dialog::DialogResponse::Interrupted {
-                            let repeat = cli_interrupt_repeat(&mut last_interrupt);
-                            self.sender.send(&FrontendFrame::Cancel {tab_id: self.tab_id.clone(), repeat}).await.map_err(|e| e.to_string())?;
+                        if response == crate::data::dialog::DialogResponse::Interrupted && !forwarded {
+                            forwarded = true;
+                            interrupt.cancel();
+                            self.sender.send(&FrontendFrame::Cancel {tab_id: self.tab_id.clone(), repeat: false}).await.map_err(|e| e.to_string())?;
                         }
                         self.sender.send(&FrontendFrame::DialogResponse {dialog_id, response}).await.map_err(|e| e.to_string())?;
                     }
@@ -1281,7 +1286,7 @@ impl CliRelayConnection {
                         EngineFrame::Notice {text, ..} => {let _ = render_tx.send(CliRenderEvent::Notice(text));}
                         EngineFrame::DialogRequest {dialog_id, tab_id, request} if tab_id == self.tab_id => {
                             let interrupted = lifetime.child_token();
-                            if request.awaits_answer() {dialogs.insert(dialog_id.clone(), interrupted.clone());}
+                            dialogs.insert(dialog_id.clone(), interrupted.clone());
                             let _ = render_tx.send(CliRenderEvent::Dialog {id: dialog_id, request: Box::new(request), interrupted});
                         }
                         EngineFrame::DialogClosed {dialog_id, ..} => {
@@ -1429,12 +1434,12 @@ impl BuiltCommand {
         run_built_command!(self, frontend, {
             Init => InitCommandFrontend,
             Ready => ReadyCommandFrontend,
-            Chat => ChatCommandFrontend,
+            Chat => SessionLaunchFrontend,
             Attach => AttachCommandFrontend,
             Agents => AgentsCommandFrontend,
             Config => ConfigCommandFrontend,
             WorkerLink => CommandFrontend,
-            ExecPrompt => ExecPromptCommandFrontend,
+            ExecPrompt => SessionLaunchFrontend,
             Daemon => DaemonCommandFrontend,
             DaemonApi => DaemonApiCommandFrontend,
             Link => LinkFrontend,
@@ -1547,7 +1552,7 @@ pub(crate) fn parse_on_existing_worktree(
 }
 
 /// Typed `--agent-flag` values: `None` when the flag was not passed (so config
-/// `agentFlags` applies), otherwise the list in order. Empty entries are
+/// `agents.flags` applies), otherwise the list in order. Empty entries are
 /// rejected with the same rule config uses.
 pub(crate) fn parse_agent_flags(
     raw: &[String],

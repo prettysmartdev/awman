@@ -1,64 +1,85 @@
-//! `ChatCommandFrontend` impl for the CLI.
-//!
-//! `ChatCommandFrontend` requires a `container_frontend()` accessor on
-//! top of `UserMessageSink + MountScopeFrontend + AgentSetupFrontend +
-//! AgentAuthFrontend`. The supertraits are already implemented on
-//! `CliFrontend`; we only need to provide the accessor here.
+//! The CLI's agent-launch surface: the agent I/O (`HasAgentFrontend`), the
+//! terminal hand-off every launcher shares (`AgentLaunchFrontend`: `chat`,
+//! `exec prompt`, `exec workflow`, authoring, audits and `agents attach`)
+//! and the prompted-session frontend (`SessionLaunchFrontend`).
 
 use crate::command::commands::agent_setup::HasAgentFrontend;
-use crate::command::commands::chat::ChatCommandFrontend;
 use crate::engine::agent_runtime::frontend::AgentFrontend;
 
 use crate::frontend::cli::command_frontend::CliFrontend;
 
 impl HasAgentFrontend for CliFrontend {
     fn container_frontend(&mut self) -> Box<dyn AgentFrontend> {
-        let inner = (|| {
-            if self.worker_events.is_some() {
-                let io = self.take_non_interactive_io();
-                return crate::command::worker::events::recording_frontend(
-                    Box::new(
-                        super::container_frontend_marker::CliInteractiveContainerProxy {
-                            container_io: Some(io),
-                        },
-                    ),
-                    self.worker_events.clone(),
-                );
-            }
-            Box::new(super::container_frontend_marker::CliContainerProxy)
-        })();
+        let mut io = self.take_non_interactive_io();
+        // Commands with a final JSON result reserve stdout for that document.
+        // Worker runs already suppress raw stdout in their output reader.
+        if self.is_json_mode() && !self.worker_json {
+            io.stdout = io.stderr.clone();
+        }
+        let inner = crate::command::worker::events::recording_frontend(
+            Box::new(
+                super::container_frontend_marker::CliInteractiveContainerProxy {
+                    container_io: Some(io),
+                },
+            ),
+            self.worker_events.clone(),
+        );
         crate::engine::agent_runtime::frontend::with_stuck_timeout(inner, self.agent_stuck_timeout)
     }
 
     fn container_frontend_for_pty(&mut self) -> Box<dyn AgentFrontend> {
-        let inner = (|| {
-            if self.non_interactive {
-                return self.container_frontend();
-            }
-            let io = self.take_interactive_io();
-            crate::command::worker::events::recording_frontend(
-                Box::new(
-                    super::container_frontend_marker::CliInteractiveContainerProxy {
-                        container_io: Some(io),
-                    },
-                ),
-                self.worker_events.clone(),
-            )
-        })();
+        if self.non_interactive {
+            // Already carries the stuck timeout.
+            return self.container_frontend();
+        }
+        let io = self.take_interactive_io();
+        let inner = crate::command::worker::events::recording_frontend(
+            Box::new(
+                super::container_frontend_marker::CliInteractiveContainerProxy {
+                    container_io: Some(io),
+                },
+            ),
+            self.worker_events.clone(),
+        );
         crate::engine::agent_runtime::frontend::with_stuck_timeout(inner, self.agent_stuck_timeout)
     }
 }
 
-impl ChatCommandFrontend for CliFrontend {}
+/// One prompted-session surface for `chat` and `exec prompt` on the CLI.
+impl crate::command::launch::SessionLaunchFrontend for CliFrontend {}
 
 /// One `AgentLaunchFrontend` for the CLI: `chat`, `exec prompt`,
 /// `exec workflow` and `new spec` all gated host stdio the same way before F-35.
 impl crate::command::commands::agent_setup::AgentLaunchFrontend for CliFrontend {
+    /// Runs in the invoking process: an intentional foreground run.
+    fn automation_host(
+        &self,
+    ) -> Result<
+        crate::command::automation::launch::AutomationHosting,
+        crate::command::error::CommandError,
+    > {
+        Ok(crate::command::automation::launch::AutomationHosting::Foreground)
+    }
+
+    fn finish_agent_session(&mut self, _exit_code: i32) {
+        self.unbind_container_stdio();
+        self.container_stdin_tx = None;
+        self.set_pty_active(false);
+        crate::data::message::UserMessageSink::replay_queued(&mut self.messages);
+    }
+
+    fn wait_output_drained(
+        &mut self,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
+        Box::pin(async {
+            for drain in std::mem::take(&mut self.output_drains) {
+                let _ = drain.await;
+            }
+        })
+    }
+
     fn set_pty_active(&mut self, active: bool) {
         self.messages.set_pty_active(active);
-        if !active && self.is_agent_attach() {
-            self.unbind_container_stdio();
-        }
     }
 
     /// `chat` and `exec prompt`: print one status line per state change the
@@ -106,6 +127,15 @@ impl crate::command::commands::agent_setup::AgentLaunchFrontend for CliFrontend 
 /// `init` has no `--json` flag, so `is_json_mode()` is always false there
 /// and the merge is behaviour-preserving.
 impl crate::engine::agent::AgentImageFrontend for CliFrontend {
+    /// The audit takes the terminal like every stdio launch, through the
+    /// same session lifecycle.
+    fn audit_session(
+        &mut self,
+        _facts: crate::data::launch_metadata::LaunchFacts,
+    ) -> crate::engine::agent::AuditSession<'_> {
+        crate::command::commands::agent_setup::terminal_audit_session(self)
+    }
+
     fn report_step_status(
         &mut self,
         step: &crate::data::setup_step::SetupStep,

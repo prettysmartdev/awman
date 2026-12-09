@@ -37,7 +37,7 @@ pub(super) async fn run(
     f: NewAgentFlags,
     frontend: &mut dyn NewCommandFrontend,
 ) -> Result<NewOutcome, CommandError> {
-    command.engines.require_container_runtime()?;
+    require_authoring_runtime(&command.engines, "new agent", frontend)?;
     let invalid_name = |reason: String| CommandError::InvalidArgumentValue {
         command: vec!["new".into(), "agent".into()],
         argument: "name".into(),
@@ -56,10 +56,6 @@ pub(super) async fn run(
             flag: "from".into(),
             reason,
         })?;
-    let summary = f
-        .input
-        .summary(f.non_interactive, || frontend.ask_agent_summary())?;
-
     let session = &command.session;
     let env = session.env();
     let root = session.definition_root();
@@ -79,9 +75,13 @@ pub(super) async fn run(
             .repo_dir()
             .ok_or_else(|| CommandError::Other("no repository definition directory".into()))?,
     };
-    // Admit the launch before any definition file exists (WI 0118).
-    let prepared = prepare_new(command, "new agent", frontend)?;
+    // Admit the launch before the question and before any definition file
+    // exists (WI 0118): nothing it decides depends on the answer.
+    let prepared = prepare_new(command, "new agent", f.global, frontend).await?;
     require_destination(&prepared, f.global, &destination, "new agent", frontend)?;
+    let summary = f.input.summary(command.modes.non_interactive, || {
+        frontend.ask_agent_summary()
+    })?;
     let created_dirs = missing_dirs(&destination);
     let paths = dirs.publish(scope, &bodies)?;
     let files_written = paths.iter().map(|p| p.display().to_string()).collect();
@@ -100,12 +100,7 @@ pub(super) async fn run(
         crate::data::fs::edit_target::ArtifactKind::Agent,
         &path,
         f.global,
-        NewSession {
-            headless: f.non_interactive,
-            yolo: f.yolo,
-            yolo_authorized: f.yolo_authorized,
-            summary,
-        },
+        summary,
         prepared,
         seed,
         frontend,

@@ -231,6 +231,7 @@ fn an_overlay_is_mounted_read_only_at_the_requested_path() {
             image: &base,
             workdir: &workdir,
             env: &env,
+            literal_env: &Default::default(),
             overlays: &overlays,
             builtin_launch: None,
         })
@@ -295,6 +296,7 @@ fn secret_values_with_equals_and_newline_arrive_byte_for_byte() {
             image: &base,
             workdir: &workdir,
             env: &env,
+            literal_env: &Default::default(),
             overlays: &[],
             builtin_launch: None,
         })
@@ -434,6 +436,7 @@ fn teardown_git_uses_the_private_credential_cache_only_for_the_session_host() {
             image: &image,
             workdir: &workdir,
             env: &env,
+            literal_env: &Default::default(),
             overlays: &[],
             builtin_launch: None,
         })
@@ -529,6 +532,7 @@ fn failed_background_creation_is_cleaned_without_a_returned_id() {
                 image: &image,
                 workdir: &engine.sandbox.work(),
                 env: &env,
+                literal_env: &Default::default(),
                 overlays: &[],
                 builtin_launch: None,
             },

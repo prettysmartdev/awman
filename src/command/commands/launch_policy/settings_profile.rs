@@ -14,6 +14,15 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 pub const EXECUTION_LABEL: &str = "awman.profile-execution";
+
+/// Why a run's history was withheld: its output did not finish draining.
+const OUTPUT_INCOMPLETE: &str = crate::data::agent_failure::OUTPUT_INCOMPLETE;
+
+/// The profile withheld this run's history because its output was
+/// incomplete ([`CommandError::ProfileOutputIncomplete`]).
+pub(crate) fn output_incomplete(manifest: &ProfileManifest) -> bool {
+    manifest.history_unavailable.as_deref() == Some(OUTPUT_INCOMPLETE)
+}
 #[derive(Debug, Clone, Default)]
 pub struct ProfileRequest {
     pub name: Option<SettingsProfileName>,
@@ -96,6 +105,58 @@ impl Drop for CleanupCompletion {
         }
     }
 }
+/// Owns an entered profile until a launch hands it off. A launch that fails
+/// after entering (credentials, option resolution, build) drops the guard,
+/// which leaves the profile as interrupted, so a retry or restart never finds
+/// it still claimed by a launch that never started.
+pub struct ProfileGuard {
+    profile: Option<ProfileSession>,
+    runtime: Arc<dyn AgentRuntimeEngine>,
+}
+
+impl ProfileGuard {
+    pub fn new(profile: Option<ProfileSession>, runtime: Arc<dyn AgentRuntimeEngine>) -> Self {
+        Self { profile, runtime }
+    }
+    pub fn get(&self) -> Option<&ProfileSession> {
+        self.profile.as_ref()
+    }
+    pub fn get_mut(&mut self) -> Option<&mut ProfileSession> {
+        self.profile.as_mut()
+    }
+    /// Hand the profile to the started execution that will leave it.
+    pub fn take(&mut self) -> Option<ProfileSession> {
+        self.profile.take()
+    }
+}
+
+impl Drop for ProfileGuard {
+    fn drop(&mut self) {
+        let Some(profile) = self.profile.take() else {
+            return;
+        };
+        let runtime = self.runtime.clone();
+        let leave = async move {
+            if let Err(error) = profile
+                .leave(
+                    runtime,
+                    crate::data::fs::agent_profiles::TurnStateAtExit::Interrupted,
+                )
+                .await
+            {
+                tracing::warn!(%error, "profile of a failed launch remains closing");
+            }
+        };
+        match tokio::runtime::Handle::try_current() {
+            Ok(handle) => drop(handle.spawn(leave)),
+            Err(_) => tracing::warn!(
+                "profile of a failed launch could not be left outside a runtime; \
+                 the next launch reconciles it"
+            ),
+        }
+    }
+}
+
 pub struct ProfileSession {
     completion: std::sync::Mutex<Option<CleanupCompletion>>,
     lease: ProfileLease,
@@ -206,10 +267,9 @@ impl ProfileSession {
             .take();
         let result = self.leave_inner(runtime, turn).await;
         if let Some(completion) = completion {
-            let confirmed = result.as_ref().is_ok_and(|m| {
-                m.state.admits_writer()
-                    && m.history_unavailable.as_deref() != Some("output_incomplete")
-            });
+            let confirmed = result
+                .as_ref()
+                .is_ok_and(|m| m.state.admits_writer() && !output_incomplete(m));
             completion.finish(confirmed)?;
         }
         result
@@ -263,6 +323,47 @@ pub async fn enter(
         .await
         .map_err(|e| CommandError::Other(format!("profile admission worker failed: {e}")))?
 }
+/// The side-effect-free refusals of [`enter`]: the agent declares a profile
+/// state layout, the runtime can mount it, and a requested native session
+/// can be resumed on this route. A launch admits these before it creates
+/// anything; [`enter_sync`] checks them again.
+pub fn admit(
+    session: &Session,
+    agent: &AgentName,
+    request: &ProfileRequest,
+    run: &AgentRunOptions,
+    def: &AgentDefinition,
+    runtime: &dyn AgentRuntimeEngine,
+) -> Result<(), CommandError> {
+    if request.name.is_none() {
+        return Ok(());
+    }
+    if def.profile_state.is_none() {
+        return Err(unsupported(agent, "agent declares no profile state layout"));
+    }
+    if runtime.capabilities().kit_declarative || !runtime.capabilities().arbitrary_host_mounts {
+        return Err(unsupported(
+            agent,
+            "runtime cannot mount private profile state",
+        ));
+    }
+    if request.agent_session.is_some() {
+        let resume_run = resume_run(request, run);
+        def.resume_selector(&resume_run)?;
+        def.verify_resume_flags(
+            &resume_run,
+            &crate::engine::agent::resolve_agent_flags(session, agent, run),
+        )?;
+    }
+    Ok(())
+}
+
+fn resume_run(request: &ProfileRequest, run: &AgentRunOptions) -> AgentRunOptions {
+    let mut resume_run = run.clone();
+    resume_run.native_session = request.agent_session.clone();
+    resume_run
+}
+
 pub fn enter_sync(
     session: &Session,
     agent: &AgentName,
@@ -271,28 +372,11 @@ pub fn enter_sync(
     def: &AgentDefinition,
     runtime: Arc<dyn AgentRuntimeEngine>,
 ) -> Result<Option<ProfileSession>, CommandError> {
-    let Some(name) = &request.name else {
+    admit(session, agent, request, run, def, runtime.as_ref())?;
+    let (Some(name), Some(spec)) = (&request.name, &def.profile_state) else {
         return Ok(None);
     };
-    let spec = def
-        .profile_state
-        .as_ref()
-        .ok_or_else(|| unsupported(agent, "agent declares no profile state layout"))?;
-    if runtime.capabilities().kit_declarative || !runtime.capabilities().arbitrary_host_mounts {
-        return Err(unsupported(
-            agent,
-            "runtime cannot mount private profile state",
-        ));
-    }
-    let mut resume_run = run.clone();
-    resume_run.native_session = request.agent_session.clone();
-    if request.agent_session.is_some() {
-        def.resume_selector(&resume_run)?;
-        def.verify_resume_flags(
-            &resume_run,
-            &crate::engine::agent::resolve_agent_flags(session, agent, run),
-        )?;
-    }
+    let resume_run = resume_run(request, run);
     let repo = ProfileRepoBinding::from_session(session)?;
     let paths = DataPaths::from_env(session.env())?;
     let layout = ProfileLayout::new(&paths, &repo, agent, name);
@@ -322,7 +406,7 @@ pub fn enter_sync(
             // policy must never publish a partially initialized generation.
             let stage = lease.begin_staging()?;
             let snapshot = match spec.seed(
-                session.env().home_dir().as_deref(),
+                session.env().home_dir().as_ref(),
                 Some(paths.home()),
                 &stage,
             ) {
@@ -731,9 +815,9 @@ async fn reconcile_inner(
             ),
         });
         if output_incomplete {
-            m.history_unavailable = Some("output_incomplete".into());
+            m.history_unavailable = Some(OUTPUT_INCOMPLETE.into());
             if let Some(publication) = &mut m.last_publication {
-                publication.reason = Some("output_incomplete".into());
+                publication.reason = Some(OUTPUT_INCOMPLETE.into());
             }
         }
         inactive(&mut m);

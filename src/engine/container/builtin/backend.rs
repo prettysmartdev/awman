@@ -68,6 +68,8 @@ pub struct BuiltinBackend {
 #[derive(Clone, Default)]
 pub struct BackgroundState {
     pub env: HashMap<String, String>,
+    /// awman's grant settings; they win over a per-exec step `env`.
+    pub literal_env: HashMap<String, String>,
     pub secret_env: Vec<(String, crate::engine::auth::credential::SecretString)>,
     pub user: Option<String>,
 }
@@ -187,16 +189,6 @@ impl BuiltinBackend {
                 "builtin launch settings (the session's network policy, vCPUs and memory)".into(),
             )
         })?;
-        if let Some(requested) = &launch.repo_state_dir {
-            let same = *requested == self.settings.state_dir
-                || requested.canonicalize().ok().as_deref() == Some(self.paths.home.as_path());
-            if !same {
-                return Err(EngineError::BuiltinStateDirMismatch {
-                    process: self.settings.state_dir.clone(),
-                    session: requested.clone(),
-                });
-            }
-        }
         Ok(launch)
     }
     /// Run the probe script in sandbox `id` and return its stdout, bounded by
@@ -474,6 +466,38 @@ impl BuiltinBackend {
     }
 }
 impl ContainerBackend for BuiltinBackend {
+    fn project_resources_present(
+        &self,
+        project_id: crate::data::project::ProjectId,
+    ) -> Result<bool, EngineError> {
+        let project = project_id.to_string();
+        // Include stopped sandboxes and other awman instances. A stopped VM
+        // still owns its mounts until its catalog entry is removed.
+        Ok(self
+            .driver
+            .list()?
+            .iter()
+            .any(|sandbox| sandbox.labels.get("awman.project") == Some(&project)))
+    }
+
+    fn project_runtime_endpoint(&self) -> Result<String, EngineError> {
+        use std::os::unix::fs::MetadataExt;
+        let root = self
+            .paths
+            .home
+            .canonicalize()
+            .map_err(|e| EngineError::io(&self.paths.home, e))?;
+        let metadata = std::fs::metadata(&root).map_err(|e| EngineError::io(&root, e))?;
+        // Stable across process restarts and image-source changes, but not
+        // across state-directory replacement or selection of another catalog.
+        Ok(format!(
+            "builtin:{}:{}:{}",
+            root.display(),
+            metadata.dev(),
+            metadata.ino()
+        ))
+    }
+
     fn inspect_image(
         &self,
         tag: &str,
@@ -801,8 +825,19 @@ impl ContainerBackend for BuiltinBackend {
     fn image_exists(&self, tag: &str) -> Result<bool, EngineError> {
         Ok(self.driver.image_config(tag)?.is_some())
     }
+    /// Builtin reads the image rootfs, so its home is the declared `HOME`
+    /// or else the image user's absolute home in `/etc/passwd`; an image with
+    /// neither is refused with the same error as every other runtime.
     fn image_home_dir(&self, tag: &str) -> Result<Option<String>, EngineError> {
-        Ok(self.driver.image_config(tag)?.and_then(|c| c.home))
+        let Some(config) = self.driver.image_config(tag)? else {
+            return Ok(None);
+        };
+        match config.home {
+            Some(home) if home.starts_with('/') => Ok(Some(home)),
+            _ => Err(EngineError::ImageHomeUnknown {
+                image: tag.to_string(),
+            }),
+        }
     }
     fn image_identity(&self, tag: &str) -> Result<Option<ImageIdentity>, EngineError> {
         Ok(self.identities()?.remove(tag).map(|record| record.identity))
@@ -827,7 +862,7 @@ impl ContainerBackend for BuiltinBackend {
         _line: &mut dyn FnMut(&str),
     ) -> Result<(), EngineError> {
         Err(unsupported(
-            "image building; build externally and import with ready",
+            "image building; build externally and import with `awman ready`",
         ))
     }
     fn import_image(
@@ -990,6 +1025,7 @@ impl ContainerBackend for BuiltinBackend {
             image,
             workdir,
             env,
+            literal_env,
             overlays,
             ..
         } = *request;
@@ -1047,6 +1083,7 @@ impl ContainerBackend for BuiltinBackend {
                 id.clone(),
                 BackgroundState {
                     env: env.clone(),
+                    literal_env: literal_env.clone(),
                     secret_env: secret_env.to_vec(),
                     user: config.user,
                 },
@@ -1082,6 +1119,7 @@ impl ContainerBackend for BuiltinBackend {
                 id.clone(),
                 BackgroundState {
                     env: HashMap::new(),
+                    literal_env: HashMap::new(),
                     secret_env: plan
                         .command
                         .env
@@ -1135,6 +1173,7 @@ impl ContainerBackend for BuiltinBackend {
         if let Some(env) = env {
             vars.extend(env.clone());
         }
+        vars.extend(state.literal_env);
         for (key, value) in state.secret_env {
             vars.insert(key, value.expose().to_string());
         }
@@ -1352,6 +1391,32 @@ mod workspace_access_tests {
             );
             assert_eq!(labels[REPO_LABEL], "example.test/repo");
         }
+    }
+
+    /// Builtin states the image-home rule itself: an image with neither a
+    /// declared `HOME` nor an `/etc/passwd` home is refused by the backend.
+    #[test]
+    fn builtin_refuses_an_image_without_an_absolute_home() {
+        let s = TestSandbox::for_test(TestCase::component("engine::container::builtin::backend::workspace_access_tests::builtin_refuses_an_image_without_an_absolute_home"));
+        let root = s.root().join("builtin");
+        let backend = BuiltinBackend {
+            driver: Arc::new(ImageOnlyDriver),
+            paths: BuiltinPaths { home: root.clone() },
+            settings: BuiltinRuntimeSettings {
+                state_dir: root,
+                ambient_overrides: Vec::new(),
+                test_isolation: true,
+            },
+            owner: "test-owner".into(),
+            background_env: Mutex::new(Default::default()),
+            notices: Mutex::new(Vec::new()),
+            cancel_grace: Duration::from_secs(1),
+        };
+        let error = backend.image_home_dir("image:latest").unwrap_err();
+        assert!(
+            matches!(&error, EngineError::ImageHomeUnknown { image } if image == "image:latest"),
+            "{error}"
+        );
     }
 
     #[test]

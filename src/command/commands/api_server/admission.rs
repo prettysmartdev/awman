@@ -125,8 +125,9 @@ impl CommandSubmission {
         self.validate_for(FrontendKind::WORKER_LOCAL)
     }
     fn validate_for(&self, frontend: FrontendKind) -> Result<ParsedArgs, AdmissionError> {
-        Labels::new(self.labels.clone().into_inner())
-            .map_err(|e| AdmissionError::CommandValidation(CommandError::Other(e.to_string())))?;
+        Labels::new(self.labels.clone().into_inner()).map_err(|e| {
+            AdmissionError::CommandValidation(CommandError::InvalidRequest(e.to_string()))
+        })?;
         let catalogue = CommandCatalogue::get();
         let path: Vec<&str> = self.subcommand.split_whitespace().collect();
         if let Err(CommandError::NotAvailableForFrontend { command, .. }) =
@@ -159,8 +160,9 @@ impl CommandSubmission {
         let Some(work_item) = &self.work_item else {
             return Ok(());
         };
-        let reject =
-            |reason: String| AdmissionError::CommandValidation(CommandError::Other(reason));
+        let reject = |reason: String| {
+            AdmissionError::CommandValidation(CommandError::InvalidRequest(reason))
+        };
         if !matches!(canonical, ["exec", "prompt" | "workflow"]) {
             return Err(reject(format!(
                 "work_item is only accepted for exec prompt and exec workflow, not `{}`",

@@ -2,7 +2,6 @@
 
 use crate::command::instance::frontend::InstanceCommandFrontend;
 use crate::data::config::work_items::WorkItemsConfig;
-use crate::data::dialog::{DialogRequest, DialogResponse};
 use crate::data::message::UserMessageSink;
 use crate::data::prompt::Prompt;
 use crate::engine::error::EngineError;
@@ -15,32 +14,14 @@ impl InitFrontend for InstanceCommandFrontend {
         if let Some(defaults) = self.cli_defaults() {
             return Ok(defaults.replace_aspec());
         }
-        let response = self
-            .ask_dialog(DialogRequest::YesNo {
-                title: "Replace aspec?".into(),
-                body: "An aspec/ folder already exists. Replace it with fresh templates?".into(),
-            })
-            .map_err(|e| EngineError::Other(e.to_string()))?;
-        Ok(matches!(
-            response,
-            DialogResponse::Yes | DialogResponse::Char('y')
-        ))
+        Ok(self.pick_from_keyed_prompt(&crate::command::prompts::replace_aspec())?)
     }
 
     fn ask_run_audit(&mut self) -> Result<bool, EngineError> {
         if let Some(defaults) = self.cli_defaults() {
             return Ok(defaults.run_audit());
         }
-        let response = self
-            .ask_dialog(DialogRequest::YesNo {
-                title: "Run audit?".into(),
-                body: "Run the audit to check the project setup?".into(),
-            })
-            .map_err(|e| EngineError::Other(e.to_string()))?;
-        Ok(matches!(
-            response,
-            DialogResponse::Yes | DialogResponse::Char('y')
-        ))
+        Ok(self.pick_from_keyed_prompt(&crate::command::prompts::run_audit())?)
     }
 
     fn ask_work_items_setup(&mut self) -> Result<Option<WorkItemsConfig>, EngineError> {
@@ -61,21 +42,9 @@ impl InitFrontend for InstanceCommandFrontend {
         }
         self.messages
             .info(format!("init: looked for a Dockerfile at {display_path}"));
-        let choice = self
-            .pick_from_prompt(prompt)
-            .map_err(|e| EngineError::Other(e.to_string()))?;
+        let choice = self.pick_from_keyed_prompt(prompt)?;
         let path = if choice == DockerfileSetupChoice::UseExisting {
-            let text_response = self
-                .ask_dialog(DialogRequest::TextInput {
-                    title: "Dockerfile path".into(),
-                    prompt: "Path relative to repo root:".into(),
-                    default_text: None,
-                })
-                .map_err(|e| EngineError::Other(e.to_string()))?;
-            match text_response {
-                DialogResponse::Text(text) => Some(text),
-                _ => None,
-            }
+            self.ask_text_prompt(&crate::command::prompts::existing_dockerfile_path())?
         } else {
             None
         };
@@ -86,7 +55,19 @@ impl InitFrontend for InstanceCommandFrontend {
         self.messages.info(format!("init: {phase:?}"));
     }
 
-    fn report_summary(&mut self, _summary: &InitSummary) {
-        self.messages.success("init completed");
+    fn report_summary(&mut self, summary: &InitSummary) {
+        for (label, reason) in summary.failed_steps() {
+            self.messages.error_msg(format!("{label} failed: {reason}"));
+        }
+        if summary.failed() {
+            self.messages
+                .error_msg("Setup did not complete; review the errors above.");
+        } else if summary.audit == crate::data::step_status::StepStatus::Done {
+            self.messages
+                .success("Setup completed; the refresh agent finished and images were prepared.");
+        } else {
+            self.messages
+                .info("Setup completed; the refresh agent was not run.");
+        }
     }
 }

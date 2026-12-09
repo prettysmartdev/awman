@@ -69,7 +69,7 @@ impl NewCommandFrontend for InstanceCommandFrontend {
     fn ask_skill_summary(&mut self) -> Result<String, CommandError> {
         let response = self.ask_dialog(DialogRequest::MultilineInput {
             title: "Skill summary".into(),
-            prompt: "Describe what the skill should do (Ctrl+Enter to submit):".into(),
+            prompt: "Describe what the skill should do:".into(),
             default_text: None,
         })?;
         match response {

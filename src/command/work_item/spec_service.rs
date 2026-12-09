@@ -15,21 +15,21 @@ use super::edit::{prepare_draft_edit, wait_with_draft_sync};
 use super::{
     ResolvedWorkItem, WorkItemCreationTarget, WorkItemError, WorkItemOrigin, WorkItemResolver,
 };
-use crate::command::commands::agent_setup::AgentLaunchFrontend;
+use crate::command::commands::edit::EditError;
 use crate::command::commands::launch_policy::agent_session::{
-    build_instance, run_agent_session, AgentSessionError, AgentSessionRequest,
+    build_instance, resolve_context, resolve_credentials, run_agent_session, AgentSessionError,
+    AgentSessionRequest,
 };
-use crate::command::commands::launch_policy::LaunchPolicy;
 use crate::command::commands::prompt_templates::render_new_spec_prompt;
 use crate::command::dispatch::Engines;
 use crate::command::error::CommandError;
+use crate::command::launch::LaunchReportFrontend;
 use crate::data::issue::Issue;
-use crate::data::message::{MessageLevel, UserMessage, UserMessageSink};
+use crate::data::message::{MessageLevel, UserMessage};
 use crate::data::prompt::Prompt;
 use crate::data::session::{AgentName, Session};
 use crate::engine::agent::AgentRunOptions;
 use crate::engine::agent_runtime::AgentExitInfo;
-use crate::engine::auth::AgentCredentials;
 use crate::engine::error::EngineError;
 use crate::engine::issue::IssueSource;
 
@@ -63,8 +63,8 @@ impl WorkItemKind {
     }
 }
 
-/// Questions used only by spec creation. Editing needs `AgentLaunchFrontend`.
-pub trait NewSpecFrontend: UserMessageSink + AgentLaunchFrontend + Send + Sync {
+/// Questions used only by spec creation. Editing needs `LaunchReportFrontend`.
+pub trait NewSpecFrontend: LaunchReportFrontend + Send + Sync {
     /// Prompt the user for the title of the new spec. Returns the title text.
     /// A frontend without an input surface must refuse to invent an answer.
     fn ask_spec_title(&mut self) -> Result<String, CommandError> {
@@ -126,7 +126,7 @@ pub async fn resolve_spec_edit_target(
     session: &Session,
     reference: &str,
     label: &str,
-    frontend: &mut dyn AgentLaunchFrontend,
+    frontend: &mut dyn LaunchReportFrontend,
 ) -> Result<SpecEditTarget, CommandError> {
     let resolver = WorkItemResolver::new(session.clone(), Arc::clone(&engines.git_engine));
     let item = resolver
@@ -175,21 +175,23 @@ pub struct RemoteSpecEditEnd {
     pub draft_host_path: PathBuf,
 }
 
-/// `new spec` body. Resolves the creation target and the template, runs the
-/// title/type/summary questions through the supplied frontend, then hands a
-/// local file or a remote draft to an agent for completion.
+/// `new spec` body. Resolves the creation target and the template, admits
+/// the agent launch, runs the title/type/summary questions through the
+/// supplied frontend, then hands a local file or a remote draft to an agent
+/// for completion.
 /// Called by `NewCommand::Spec`.
 pub(crate) async fn create_new_spec(
     engines: &Engines,
     session: Session,
     flags: crate::command::commands::new::NewSpecFlags,
+    modes: crate::command::project::authoring::AuthoringModes,
     cancel: &CancellationToken,
     frontend: &mut dyn NewSpecFrontend,
 ) -> Result<NewSpecOutcome, CommandError> {
     const LABEL: &str = "new spec";
-    let non_interactive = flags.non_interactive;
-    engines.require_container_runtime()?;
-    crate::command::commands::edit::require_repository_mount(&session, frontend, LABEL, "a spec")?;
+    let non_interactive = modes.non_interactive;
+    // Before any question or lookup: the agent can run here at all.
+    crate::command::project::authoring::require_authoring_runtime(engines, LABEL, frontend)?;
     let git_root = session.git_root().to_path_buf();
     let config = session.effective_config();
     let template_path = config.work_items_template(&git_root);
@@ -248,6 +250,43 @@ pub(crate) async fn create_new_spec(
             .map_err(|e| report(frontend, LABEL, e))?;
     }
 
+    let collected = session
+        .effective_config()
+        .collected_overlays(Vec::new(), None, None)?;
+    // Agent and named-project admission (bindings, trust, plan, leases):
+    // none depends on the answers below, so a refusal comes before any
+    // question, and all before a local file or a remote draft exists. A
+    // local work item is written in the workspace; a remote one through a
+    // draft.
+    let prepared = crate::command::project::authoring::prepare_authoring(
+        engines,
+        &session,
+        crate::command::project::authoring::AuthoringRequest {
+            label: LABEL,
+            agent: &None,
+            other_guest_paths: crate::command::commands::launch_policy::overlay_guest_paths(
+                &collected,
+            ),
+            modes,
+            writes_workspace: matches!(target, WorkItemCreationTarget::Local { .. }),
+        },
+        frontend,
+    )
+    .await?;
+    // A local work item's directory is known now: refuse one outside the
+    // mounted repository (or the admitted plan) before any question.
+    if let WorkItemCreationTarget::Local { directory } = &target {
+        crate::data::fs::path_guard::validate_under_root(
+            &work_root,
+            directory,
+            "new spec requires a work item directory inside the mounted repository",
+        )?;
+        if let Some(project) = &prepared.project {
+            project
+                .guest_path(directory)
+                .map_err(|e| report_command(frontend, LABEL, e))?;
+        }
+    }
     let (kind, title, summary) = match &seed {
         Some(seed) => {
             let source_body = seed
@@ -286,73 +325,31 @@ pub(crate) async fn create_new_spec(
             (kind, title, summary)
         }
     };
-    if let WorkItemCreationTarget::Local { .. } = &target {
-        if engines.agent_engine.read_only_workspace() {
-            return Err(CommandError::Other(
-                "a spec cannot be created through a read-only repository mount".into(),
-            ));
-        }
-    }
-    let collected = session
-        .effective_config()
-        .collected_overlays(Vec::new(), None, None)?;
-    // Agent, named-project admission (bindings, trust, plan, leases) and
-    // credentials: all before a local file or a remote draft exists.
-    let prepared = crate::command::project::authoring::prepare_authoring(
-        engines,
-        &session,
-        crate::command::project::authoring::AuthoringRequest {
-            label: LABEL,
-            agent: &None,
-            other_guest_paths: collected
-                .directories
-                .iter()
-                .map(|d| PathBuf::from(&d.container))
-                .collect(),
-        },
-        frontend,
-    )?;
     let agent = prepared.agent.clone();
     let mut run_opts = AgentRunOptions {
         non_interactive,
-        yolo_authorized: flags.yolo_authorized,
-        yolo: flags
-            .yolo
-            .then_some(crate::engine::container::options::YoloMode::Enabled),
+        // The effective yolo comes from the policy step (`apply`).
+        yolo_authorized: modes.yolo.explicit,
         command_secrets: engines.command_secrets(),
         ..Default::default()
     };
     prepared.apply(&mut run_opts);
     let workspace_access = prepared.workspace_access();
+    let agent_policy = prepared.policy();
     let crate::command::project::authoring::PreparedAuthoring {
-        credentials,
-        project: admission,
-        ..
+        project: admission, ..
     } = prepared;
     match target {
         WorkItemCreationTarget::Local { directory } => {
-            crate::data::fs::path_guard::validate_under_root(
-                &work_root,
-                &directory,
-                "new spec requires a work item directory inside the mounted repository",
-            )?;
-            if let Some(project) = &admission {
-                project
-                    .guest_path(&directory)
-                    .map_err(|e| report_command(frontend, LABEL, e))?;
-            }
-            let policy = LaunchPolicy::for_session(&session).with_git(&engines.git_engine);
-            let policy = match workspace_access {
-                Some(access) => policy.with_workspace_access(access),
-                None => policy,
-            };
-            let (context_overlays, system_prompt) = policy.resolve_context_overlays(
+            let (context_overlays, system_prompt) = resolve_context(
+                engines,
+                &session,
                 &collected.context_overlays,
                 &agent,
-                None,
-                None,
+                workspace_access,
                 frontend,
-            )?;
+            )
+            .await?;
             let number = crate::data::fs::work_item_files::next_work_item_number(&directory)
                 .map_err(|e| report_data(frontend, LABEL, "failed to number the work item", e))?;
             let body = apply_work_item_template(
@@ -400,12 +397,10 @@ pub(crate) async fn create_new_spec(
             };
             run_opts.context_overlays = context_overlays;
             run_opts.system_prompt = system_prompt;
-            run_opts.directory_overlays = collected.directories;
-            run_opts.ssh_directories = collected.ssh_directories;
-            run_opts.include_all_skills = collected.include_all_skills;
-            run_opts.named_skills = collected.named_skills;
-            run_opts.env_passthrough =
-                (!collected.env_passthrough.is_empty()).then_some(collected.env_passthrough);
+            crate::command::commands::launch_policy::apply_collected_overlays(
+                collected,
+                &mut run_opts,
+            );
             run_opts.initial_prompt = Some(render_new_spec_prompt(
                 &path,
                 kind.as_str(),
@@ -421,7 +416,7 @@ pub(crate) async fn create_new_spec(
                     label: LABEL,
                     agent: &agent,
                     run_opts,
-                    credentials: Some(credentials),
+                    policy: agent_policy,
                 },
                 cancel,
                 frontend,
@@ -430,11 +425,12 @@ pub(crate) async fn create_new_spec(
             match execution {
                 Ok(info) if info.exit_code == 0 => {}
                 Ok(info) => {
-                    return Err(CommandError::Other(format!(
-                        "new spec: agent exited with code {}; work item kept at {}",
-                        info.exit_code,
-                        dest.display()
-                    )))
+                    return Err(EditError::AgentExited {
+                        command: LABEL.into(),
+                        exit_code: info.exit_code,
+                        kept: Some(dest),
+                    }
+                    .into())
                 }
                 Err(AgentSessionError::Launch(error)) => return Err(discard_seed(frontend, error)),
                 Err(AgentSessionError::Wait(error)) => return Err(error.into()),
@@ -443,12 +439,13 @@ pub(crate) async fn create_new_spec(
             let content = crate::data::fs::work_item_files::read_local_work_item(
                 &work_root, &work_root, &dest,
             )
-            .map_err(|e| CommandError::Other(e.to_string()))?;
+            .map_err(|e| CommandError::WorkItem(e.into()))?;
             if content.content.trim().is_empty() {
-                return Err(CommandError::Other(format!(
-                    "new spec: agent left a blank work item at {}",
-                    dest.display()
-                )));
+                return Err(EditError::BlankWorkItem {
+                    command: LABEL.into(),
+                    path: dest,
+                }
+                .into());
             }
             Ok(NewSpecOutcome {
                 created_path: Some(dest.display().to_string()),
@@ -472,7 +469,7 @@ pub(crate) async fn create_new_spec(
                 RemoteSpecEdit {
                     agent: &agent,
                     run_opts,
-                    credentials: Some(credentials),
+                    policy: agent_policy,
                     source,
                     mode: DraftSyncMode::Create {
                         title: title.clone(),
@@ -515,7 +512,8 @@ pub struct RemoteSpecEdit<'a> {
     pub agent: &'a AgentName,
     /// The run's flags; the prompt and context overlays are filled in here.
     pub run_opts: AgentRunOptions,
-    pub credentials: Option<AgentCredentials>,
+    /// The policy step's decision (`PreparedAuthoring::policy`).
+    pub policy: crate::data::agent_policy::ResolvedAgentPolicy,
     pub source: Arc<dyn IssueSource>,
     pub mode: DraftSyncMode,
     /// Initial creation content. Updates always take the raw body from the
@@ -535,12 +533,19 @@ pub struct RemoteSpecEdit<'a> {
 /// warning names it). Once the agent runs, returns execution and sync results
 /// separately so the caller can report both failures. Failed or paused sync
 /// retains the draft; successful sync removes it, including a no-op.
+///
+/// The one authoring launch that does not use `run_agent_session`
+/// (design.md "Agent launch pipeline"): the draft must exist between image
+/// readiness and the build, and its sync reports to the frontend while the
+/// agent runs. It keeps the shared image, credentials, launching message,
+/// terminal hand-off and cancellation stop. The runtime rule was decided by
+/// `require_authoring_runtime`.
 pub async fn run_remote_spec_edit(
     engines: &Engines,
     session: &Session,
     edit: RemoteSpecEdit<'_>,
     cancel: &CancellationToken,
-    frontend: &mut dyn AgentLaunchFrontend,
+    frontend: &mut dyn LaunchReportFrontend,
 ) -> Result<RemoteSpecEditEnd, CommandError> {
     run_remote_spec_edit_with_overlays(engines, session, edit, Vec::new(), cancel, frontend).await
 }
@@ -554,26 +559,30 @@ pub async fn run_remote_spec_edit_with_overlays(
     edit: RemoteSpecEdit<'_>,
     overlays: Vec<crate::data::config::overlays::TypedOverlay>,
     cancel: &CancellationToken,
-    frontend: &mut dyn AgentLaunchFrontend,
+    frontend: &mut dyn LaunchReportFrontend,
 ) -> Result<RemoteSpecEditEnd, CommandError> {
     let RemoteSpecEdit {
         agent,
         mut run_opts,
-        credentials,
+        policy: agent_policy,
         source,
         mode,
         seed,
         prompt,
         label,
     } = edit;
-    // Sandbox-class runtimes: agent spawn lands in WI 0090.
-    engines
-        .require_container_runtime()
-        .map_err(CommandError::from)?;
     // A named project's draft is created only after its launch was admitted.
     if session.project_membership().is_some() && run_opts.workspace_plan.is_none() {
         return Err(CommandError::ProjectPlanMissing);
     }
+    if cancel.is_cancelled() {
+        return Err(CommandError::Aborted);
+    }
+    // The image is ready, then the credentials resolved, before a draft
+    // exists, exactly as for chat.
+    crate::command::launch::ensure_image(engines, session, agent, cancel, frontend).await?;
+    let credentials =
+        resolve_credentials(engines, session, agent, &agent_policy, label, frontend).await?;
     let git_root = session.git_root().to_path_buf();
     let origin_url = engines.git_engine.remote_effective_url(&git_root, "origin");
     let mut collected = session
@@ -598,7 +607,7 @@ pub async fn run_remote_spec_edit_with_overlays(
     // the seed (a copy of the issue body), so a failure deletes it rather
     // than leaving private issue text in the context directory.
     let discard_draft = |draft: crate::data::fs::work_item_draft::WorkItemDraft,
-                         frontend: &mut dyn AgentLaunchFrontend,
+                         frontend: &mut dyn LaunchReportFrontend,
                          error: CommandError| {
         if let Err(e) = draft.remove() {
             frontend.write_message(UserMessage {
@@ -611,36 +620,25 @@ pub async fn run_remote_spec_edit_with_overlays(
         }
         error
     };
-    // The spec agent as resolved, on the runtime it is about to be built on.
-    frontend.report_launch(
-        crate::data::launch_metadata::LaunchFacts::agent(agent.clone(), run_opts.model.clone())
-            .on_runtime(engines.runtime.runtime_kind())
-            .via(run_opts.launch_mode),
-    );
     let instance = {
         // A named project's admitted plan declares the context access.
-        let policy = LaunchPolicy::for_session(session).with_git(&engines.git_engine);
-        let policy = match &run_opts.workspace_plan {
-            Some(plan) => policy.with_workspace_access(plan.access()),
-            None => policy,
-        };
-        let resolved = policy.resolve_context_overlays(
+        let resolved = resolve_context(
+            engines,
+            session,
             &collected.context_overlays,
             agent,
-            None,
-            None,
+            run_opts.workspace_plan.as_ref().map(|plan| plan.access()),
             &mut *frontend,
-        );
+        )
+        .await;
         match resolved {
             Ok((context_overlays, system_prompt)) => {
                 run_opts.context_overlays = context_overlays;
                 run_opts.system_prompt = system_prompt;
-                run_opts.directory_overlays = collected.directories;
-                run_opts.ssh_directories = collected.ssh_directories;
-                run_opts.include_all_skills = collected.include_all_skills;
-                run_opts.named_skills = collected.named_skills;
-                run_opts.env_passthrough =
-                    (!collected.env_passthrough.is_empty()).then_some(collected.env_passthrough);
+                crate::command::commands::launch_policy::apply_collected_overlays(
+                    collected,
+                    &mut run_opts,
+                );
                 run_opts.initial_prompt = Some(prompt(&container_path));
                 build_instance(
                     engines,
@@ -649,10 +647,12 @@ pub async fn run_remote_spec_edit_with_overlays(
                         label,
                         agent,
                         run_opts,
-                        credentials,
+                        policy: agent_policy,
                     },
+                    credentials,
                     frontend,
                 )
+                .await
             }
             Err(e) => Err(e),
         }
@@ -661,17 +661,20 @@ pub async fn run_remote_spec_edit_with_overlays(
         Ok(instance) => instance,
         Err(e) => return Err(discard_draft(prepared.draft, frontend, e)),
     };
-    frontend.write_message(UserMessage {
-        level: MessageLevel::Info,
-        text: "Launching agent container…".into(),
-    });
-    frontend.set_pty_active(true);
-    let cf = frontend.container_frontend_for_pty();
+    if cancel.is_cancelled() {
+        return Err(discard_draft(
+            prepared.draft,
+            frontend,
+            CommandError::Aborted,
+        ));
+    }
+    frontend.write_message(crate::command::launch::launching_message(engines));
+    let cf = frontend.begin_agent_session();
     let mut execution = match instance.run_with_frontend(cf) {
         Ok(e) => e,
         Err(e) => {
-            frontend.set_pty_active(false);
-            frontend.replay_queued();
+            frontend.wait_output_drained().await;
+            frontend.finish_agent_session(1);
             frontend.write_message(UserMessage {
                 level: MessageLevel::Error,
                 text: format!("{label}: failed to run container: {e}"),
@@ -691,11 +694,18 @@ pub async fn run_remote_spec_edit_with_overlays(
         source,
         git_root,
     });
-    let outcome =
-        wait_with_draft_sync(&mut execution, running, events, cancel, &mut *frontend).await;
-    frontend.set_pty_active(false);
+    let outcome = wait_with_draft_sync(
+        label,
+        &mut execution,
+        engines.runtime.clone(),
+        running,
+        events,
+        cancel,
+        &mut *frontend,
+    )
+    .await;
     frontend.wait_output_drained().await;
-    frontend.replay_queued();
+    frontend.finish_agent_session(outcome.exit_code());
 
     Ok(RemoteSpecEditEnd {
         execution: outcome.execution,
@@ -716,16 +726,18 @@ async fn run_remote_edit(
     let synced = outcome.sync.map_err(CommandError::DraftSync)?;
     match outcome.execution {
         Err(e) => Err(CommandError::from(e)),
-        Ok(info) if info.exit_code != 0 => Err(CommandError::Other(format!(
-            "{label}: agent exited with code {}",
-            info.exit_code
-        ))),
+        Ok(info) if info.exit_code != 0 => Err(EditError::AgentExited {
+            command: label.into(),
+            exit_code: info.exit_code,
+            kept: None,
+        }
+        .into()),
         Ok(_) => Ok(synced.issue),
     }
 }
 
 fn report(
-    frontend: &mut dyn AgentLaunchFrontend,
+    frontend: &mut dyn LaunchReportFrontend,
     label: &str,
     error: WorkItemError,
 ) -> CommandError {
@@ -737,7 +749,7 @@ fn report(
 }
 
 fn report_command(
-    frontend: &mut dyn AgentLaunchFrontend,
+    frontend: &mut dyn LaunchReportFrontend,
     label: &str,
     error: CommandError,
 ) -> CommandError {
@@ -749,7 +761,7 @@ fn report_command(
 }
 
 fn report_data(
-    frontend: &mut dyn AgentLaunchFrontend,
+    frontend: &mut dyn LaunchReportFrontend,
     label: &str,
     what: &str,
     error: crate::data::error::DataError,

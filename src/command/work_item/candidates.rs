@@ -190,6 +190,24 @@ fn selection_error(
     }
 }
 
+/// The refusal of an ambiguous work item when nobody can choose (headless,
+/// check-only or a frontend that cannot ask): it names every verified
+/// candidate's exact reference. Shown, then returned.
+pub fn refuse_ambiguous_work_item(
+    reference: &str,
+    project: &str,
+    candidates: &[WorkItemCandidate],
+    unavailable: Vec<(String, String)>,
+    sink: &mut dyn crate::data::message::UserMessageSink,
+) -> crate::command::error::CommandError {
+    let error = selection_error(reference, project, candidates, unavailable);
+    sink.write_message(UserMessage {
+        level: MessageLevel::Error,
+        text: error.to_string(),
+    });
+    error.into()
+}
+
 /// Select only through the workflow prerequisite frontend. This function is
 /// shared by static and dynamic commands and never performs I/O or allocation.
 pub fn review_discovered_work_item(
@@ -208,35 +226,47 @@ pub fn review_discovered_work_item(
             mut candidates,
             unavailable,
         } => {
+            if check_only || !frontend.can_ask_prerequisites() {
+                return Err(refuse_ambiguous_work_item(
+                    &reference,
+                    project,
+                    &candidates,
+                    unavailable,
+                    frontend,
+                ));
+            }
             let rows = candidates
                 .iter()
                 .enumerate()
                 .map(|(i, c)| c.row(i))
                 .collect::<Vec<_>>();
-            let error = selection_error(&reference, project, &candidates, unavailable);
-            if check_only || !frontend.can_ask_prerequisites() {
-                frontend.write_message(UserMessage {
-                    level: MessageLevel::Error,
-                    text: error.to_string(),
-                });
-                return Err(error.into());
+            let mut body = format!(
+                "Project: {project}\nReference: {reference}\n\nMore than one source may match. Choose the work item to use for this run."
+            );
+            if !unavailable.is_empty() {
+                body.push_str("\n\nSources that could not be verified:");
+                for (source, reason) in &unavailable {
+                    body.push_str(&format!("\n  {}: {}", safe_line(source), safe_line(reason)));
+                }
+                body.push_str("\nOnly verified candidates are listed below.");
             }
             let count = candidates.len();
             let labels = rows
                 .iter()
                 .map(|row| {
                     format!(
-                        "[{}] {} {} — {}",
+                        "{}\n    Source: {} ({})\n    Location: {}\n    Exact reference: {}",
+                        row.title,
                         row.labels.join(", "),
                         row.kind,
                         row.identity,
-                        row.title
+                        row.select_ref
                     )
                 })
                 .collect::<Vec<_>>();
             let selected = crate::command::commands::workflow_prerequisites::select_prerequisite(
                 &format!("Choose the work item for {reference:?}"),
-                &error.to_string(),
+                &body,
                 &labels,
                 frontend,
             )?;

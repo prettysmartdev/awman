@@ -15,12 +15,14 @@ use crate::{
         project::launch_plan::{preflight_project_agent, resolve_launch_plan, LaunchPlanRequest},
     },
     data::{
-        config::env::EnvSnapshot,
         config::work_items::WorkItemsConfig,
         fs::repo_tree::{RepoRelPath, RepoTree},
         init_files::{create_project_dockerfile, InitFileStatus},
-        message::{MessageLevel, UserMessage, UserMessageSink},
-        project::{SetupRequirements, SetupRoot, SetupSource},
+        message::{UserMessage, UserMessageSink},
+        project::{
+            ProjectLeaseStore, ProjectUseLease, ProjectUseOwner, SetupRequirements, SetupRoot,
+            SetupSource,
+        },
         prompt::Prompt,
         session::{AgentName, Session},
         setup_step::SetupStep,
@@ -33,7 +35,7 @@ use crate::{
         init::{
             frontend::{DockerfileSetupChoice, DockerfileSetupDecision, InitFrontend},
             summary::InitSummary,
-            AuditRunFailure, AuditScope, InitEngine, InitEngineOptions, InitPhase,
+            AuditDecision, AuditRunFailure, AuditScope, InitEngine, InitEngineOptions, InitPhase,
         },
     },
 };
@@ -65,10 +67,7 @@ const SETUP_DIRS: [&str; 4] = [
 /// never writes outside `project_dir`, never touches a bound repo. Pure host
 /// file work (no image build, no agent). The root `config.json` is the
 /// project record and is written only by the project store.
-pub fn scaffold_project_setup(
-    project_dir: &Path,
-    _env: &EnvSnapshot,
-) -> Result<SetupScaffoldReport, CommandError> {
+pub fn scaffold_project_setup(project_dir: &Path) -> Result<SetupScaffoldReport, CommandError> {
     let mut report = SetupScaffoldReport::default();
     match scaffold_into(project_dir, &mut report) {
         Ok(()) => Ok(report),
@@ -253,14 +252,55 @@ pub enum AuditOutcome {
     LaunchFailed(String),
     /// The refresh agent ran and failed.
     AuditFailed(String),
+    /// The audit was cancelled before or while its agent ran.
+    Cancelled,
     /// The audit succeeded but rebuilding the project images failed.
     RebuildFailed(String),
 }
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ProjectSetupOutcome {
+    /// The name of the project that was set up.
+    pub project_name: String,
     pub summary: InitSummary,
     pub audit: AuditOutcome,
+}
+
+impl ProjectSetupOutcome {
+    /// The run's result in one sentence, with the next step when the refresh
+    /// or an image build failed. Every frontend shows it after the steps.
+    pub fn summary_line(&self) -> String {
+        let project = super::actions::shell_quote(&self.project_name);
+        let images_failed = self.summary.images_failed();
+        match &self.audit {
+            AuditOutcome::NotOffered | AuditOutcome::Declined if images_failed => {
+                "Project setup did not prepare every image; review the failed steps above.".into()
+            }
+            AuditOutcome::NotOffered => "Project setup finished.".into(),
+            AuditOutcome::Declined => {
+                "Project setup finished; the Dockerfile refresh agent was not run.".into()
+            }
+            AuditOutcome::Completed => {
+                "Project setup finished; the Dockerfile refresh agent completed and the project \
+                 images were rebuilt."
+                    .into()
+            }
+            AuditOutcome::LaunchFailed(reason) => {
+                format!("The Dockerfile refresh agent could not be launched: {reason}. The project is kept. Resolve the launch error, then run `awman ready --project {project} --refresh` to retry.")
+            }
+            AuditOutcome::AuditFailed(reason) => {
+                format!("The Dockerfile refresh agent failed: {reason}. The project and its files are kept. Review the agent output and any file changes, fix the reported issue, then run `awman ready --project {project} --refresh` to retry.")
+            }
+            AuditOutcome::Cancelled => format!(
+                "The Dockerfile refresh was cancelled. The project and its files are kept. Run \
+                 `awman ready --project {project} --refresh` to run it again."
+            ),
+            AuditOutcome::RebuildFailed(reason) => format!(
+                "The Dockerfile refresh agent completed, but rebuilding the project images failed: \
+                 {reason}. The project and edited Dockerfiles are kept. Fix the reported build error, then run `awman ready --project {project}` to rebuild."
+            ),
+        }
+    }
 }
 
 impl AuditOutcome {
@@ -268,22 +308,26 @@ impl AuditOutcome {
     pub fn is_failure(&self) -> bool {
         matches!(
             self,
-            Self::LaunchFailed(_) | Self::AuditFailed(_) | Self::RebuildFailed(_)
+            Self::LaunchFailed(_) | Self::AuditFailed(_) | Self::Cancelled | Self::RebuildFailed(_)
         )
     }
 
-    /// Classify a finished run.
+    /// Classify a finished run. A post-audit pass this runtime cannot run
+    /// (a warning) is a rebuild failure: the images were not refreshed.
     pub fn from_run(
-        accepted: bool,
+        decision: AuditDecision,
         summary: &InitSummary,
         failure: Option<&AuditRunFailure>,
     ) -> Self {
-        if !accepted {
+        if decision == AuditDecision::Declined {
             return Self::Declined;
         }
         match failure {
-            Some(AuditRunFailure::Launch(reason)) => return Self::LaunchFailed(reason.clone()),
-            Some(AuditRunFailure::Audit(reason)) => return Self::AuditFailed(reason.clone()),
+            Some(AuditRunFailure::Cancelled) => return Self::Cancelled,
+            Some(failure @ AuditRunFailure::Launch(_)) => {
+                return Self::LaunchFailed(failure.reason())
+            }
+            Some(failure) => return Self::AuditFailed(failure.reason()),
             None => {}
         }
         match (
@@ -291,25 +335,29 @@ impl AuditOutcome {
             &summary.image_rebuild,
             &summary.agent_image_build,
         ) {
-            (StepStatus::Done, StepStatus::Failed(e), _) => Self::RebuildFailed(e.clone()),
+            (StepStatus::Done, StepStatus::Failed(e) | StepStatus::Warn(e), _) => {
+                Self::RebuildFailed(e.clone())
+            }
             (StepStatus::Done, _, StepStatus::Failed(e)) => Self::RebuildFailed(e.clone()),
             (StepStatus::Done, _, _) => Self::Completed,
             (StepStatus::Failed(e), _, _) => Self::AuditFailed(e.clone()),
-            (other, _, _) => Self::LaunchFailed(format!("the audit did not run ({other:?})")),
+            (other, _, _) => {
+                Self::LaunchFailed(format!("the audit did not run ({})", other.label()))
+            }
         }
     }
 }
 
 /// The refresh audit's scope for `session`: the project's multi-repository
 /// launch plan with every binding mounted read-only and the project folder
-/// writable at `/awman/project`, preflighted for `agent` (prompt delivery and
+/// writable at `/awman/project` (or, for a primary-repository project, its
+/// Dockerfile writable there), preflighted for `agent` (prompt delivery and
 /// additional-directory support) before anything is built or launched.
-pub fn project_audit_scope(
+fn project_refresh_scope(
     session: &Session,
     engines: &Engines,
     agent: &AgentName,
 ) -> Result<AuditScope, CommandError> {
-    require_project_owned(session)?;
     let plan = resolve_launch_plan(
         session,
         engines.runtime.as_ref(),
@@ -331,9 +379,59 @@ pub fn project_audit_scope(
     )?;
     // The audit reads every repository but writes only `/awman/project`;
     // enforcement never depends on the prompt.
-    Ok(AuditScope::for_plan(std::sync::Arc::new(
-        plan.with_read_only_repos(),
-    ))?)
+    let plan = std::sync::Arc::new(plan.for_setup_audit());
+    if session.setup_root().is_project_owned() {
+        Ok(AuditScope::for_plan(plan)?)
+    } else {
+        let dockerfile = session
+            .effective_config()
+            .dockerfile_path(session.setup_root().path());
+        Ok(AuditScope::for_primary_plan(plan, &dockerfile)?)
+    }
+}
+
+/// Admit `session`'s project refresh audit for `agent`: its scope and the
+/// leases its run holds (the project use lease, and the writable-setup lease
+/// when its plan mounts project setup read-write). `ready --refresh` fails
+/// with the error; `init` and `project setup` report it as the audit's
+/// launch failure ([`admit_accepted_audit`]).
+pub(crate) fn admit_refresh_audit(
+    session: &Session,
+    engines: &Engines,
+    agent: &AgentName,
+) -> Result<(AuditScope, Vec<ProjectUseLease>), CommandError> {
+    let scope = project_refresh_scope(session, engines, agent)?;
+    let leases = crate::command::project::agent_launch::leases(
+        session,
+        Some(&scope.plan),
+        engines.runtime.as_ref(),
+    )?;
+    Ok((scope, leases))
+}
+
+/// Admit an accepted `init` or `project setup` audit into `engine` and return
+/// the leases it holds. One that cannot be admitted is reported as the
+/// audit's launch failure: nothing is built and the run continues after the
+/// audit.
+pub(crate) fn admit_accepted_audit(
+    engine: &mut InitEngine,
+    engines: &Engines,
+    agent: &AgentName,
+    frontend: &mut dyn InitFrontend,
+) -> Vec<ProjectUseLease> {
+    match admit_refresh_audit(engine.session(), engines, agent) {
+        Ok((scope, leases)) => {
+            engine.set_audit_scope(Some(scope));
+            leases
+        }
+        Err(error) => {
+            engine.abandon_audit(
+                frontend,
+                AuditRunFailure::Launch(std::sync::Arc::new(EngineError::from(error))),
+            );
+            Vec::new()
+        }
+    }
 }
 
 /// A pinned named-project session whose setup source is the project folder.
@@ -352,8 +450,10 @@ fn require_project_owned(session: &Session) -> Result<&Path, CommandError> {
         _ => Err(CommandError::ProjectSetupMissing {
             setup_source: "project",
             missing: vec![format!(
-                "{} (restore the project folder or change the setup source)",
-                root.display()
+                "{} (restore the project folder, or use the primary repository's setup with \
+                 `awman project edit {} --setup-source primary-repo`)",
+                root.display(),
+                shell_words::quote(pin.name.as_str()),
             )],
         }),
     }
@@ -368,6 +468,11 @@ pub struct ProjectSetupCommand {
     engines: Engines,
     session: Session,
     headless: Option<HeadlessDefaults>,
+    local_builder:
+        Option<std::sync::Arc<dyn crate::engine::image_prep::builder::LocalImageBuilder>>,
+    /// The invocation's cancel (a closed tab or an API cancel request); it
+    /// stops the audit agent, as Ctrl-C does.
+    cancel: tokio_util::sync::CancellationToken,
 }
 
 impl ProjectSetupCommand {
@@ -377,7 +482,25 @@ impl ProjectSetupCommand {
             engines,
             session,
             headless: None,
+            local_builder: None,
+            cancel: tokio_util::sync::CancellationToken::new(),
         }
+    }
+
+    /// Stop the audit agent when `cancel` fires.
+    pub fn with_cancellation(mut self, cancel: tokio_util::sync::CancellationToken) -> Self {
+        self.cancel = cancel;
+        self
+    }
+
+    /// Build and import builtin images with `builder` instead of the host
+    /// builder.
+    pub fn with_local_builder(
+        mut self,
+        builder: std::sync::Arc<dyn crate::engine::image_prep::builder::LocalImageBuilder>,
+    ) -> Self {
+        self.local_builder = Some(builder);
+        self
     }
 
     /// Answer questions from `defaults` instead of the frontend. An
@@ -394,9 +517,11 @@ impl ProjectSetupCommand {
     pub fn from_context(ctx: &BuildContext) -> Result<Self, CommandError> {
         let audit = match (ctx.flags.bool("audit"), ctx.flags.bool("no-audit")) {
             (true, true) => {
-                return Err(CommandError::Other(
-                    "--audit and --no-audit cannot be combined".into(),
-                ))
+                return Err(CommandError::InvalidFlagValue {
+                    command: vec!["project".into(), "setup".into()],
+                    flag: "no-audit".into(),
+                    reason: "--audit and --no-audit cannot be combined".into(),
+                })
             }
             (true, false) => Some(true),
             (false, true) => Some(false),
@@ -410,10 +535,14 @@ impl ProjectSetupCommand {
             },
             ctx.engines.clone(),
             ctx.session.clone(),
-        );
+        )
+        .with_cancellation(ctx.cancel.clone());
         Ok(
             match crate::command::commands::init::InitCommand::headless_for(ctx.caller.frontend()) {
                 Some(defaults) => command.with_headless(defaults),
+                None if ctx.flags.bool("headless") => {
+                    command.with_headless(HeadlessDefaults::cli())
+                }
                 None => command,
             },
         )
@@ -443,137 +572,81 @@ impl ProjectSetupCommand {
                 .unwrap_or_else(|| self.session.configured_agent().as_str().to_string()),
         )?;
         let setup_root = self.session.setup_root();
-        // Resolve and preflight the multi-repo plan only when the audit may
-        // run. A plan that cannot be admitted is a launch failure of the
-        // optional audit, reported without launching anything.
-        let scope = match self.flags.audit {
-            Some(false) => None,
-            _ => Some(project_audit_scope(&self.session, &self.engines, &agent)),
-        };
-        let (audit, scope_error) = match scope {
-            Some(Ok(scope)) => (Some(scope), None),
-            Some(Err(e)) => (None, Some(e.to_string())),
-            None => (None, None),
-        };
-        // The audit container has `/awman/project` read-write: hold the use
-        // and writable-setup leases for the whole setup run so the project
-        // cannot be deleted or edited under it (security review M3/F06).
-        let _leases = match &audit {
-            Some(scope) => crate::command::commands::chat::project_launch::leases(
-                &self.session,
-                Some(&scope.plan),
-                self.engines.runtime.as_ref(),
-            )?,
-            None => Vec::new(),
-        };
         let mut options = InitEngineOptions::for_repo(
             agent.clone(),
             false,
             self.session.git_root().to_path_buf(),
             crate::command::prompts::dockerfile_setup(),
+            crate::command::launch::audit::CommandAuditLauncher::shared(self.engines.clone()),
         );
         options.setup_root = setup_root.clone();
-        options.audit = audit;
+        options.audit_non_interactive = self.headless.is_some();
+        options.local_builder = self.local_builder.clone();
+        options.cancel = self.cancel.clone();
         let mut engine = InitEngine::new(
             std::sync::Arc::new(self.session.clone()),
             self.engines.git_engine.clone(),
-            self.engines.overlay_engine.clone(),
             runtime.clone(),
             self.engines.agent_engine.clone(),
             options,
         );
-        let mut answering = ProjectSetupFrontend {
+        // The project is in use for the whole run, from its first settings
+        // write. The writable-setup lease comes later: the store's
+        // revision-checked settings writes refuse while one is held.
+        let leases = ProjectLeaseStore::from_env(self.session.env())?;
+        let endpoint = crate::command::project::agent_launch::launch_endpoint(runtime.as_ref());
+        let project = self
+            .session
+            .project()
+            .ok_or(CommandError::ProjectPlanMissing)?;
+        let (project_id, project_name) = (project.project_id, project.name.to_string());
+        let _use = leases.acquire_launch_use(
+            project_id,
+            ProjectUseOwner::Session(self.session.id()),
+            endpoint,
+        )?;
+        let mut setup = ProjectSetupFrontend {
             inner: frontend,
             audit: self.flags.audit,
             headless: self.headless.clone(),
-            scope_error: scope_error.clone(),
-            accepted: false,
         };
-        let mut summary = engine
-            .run_to_completion(&mut answering)
-            .await
-            .map_err(CommandError::from)?;
-        let accepted = answering.accepted;
-        let failure = match (&scope_error, accepted) {
-            (Some(reason), true) => Some(AuditRunFailure::Launch(reason.clone())),
-            _ => engine.audit_failure().cloned(),
-        };
-        let audit = AuditOutcome::from_run(accepted, &summary, failure.as_ref());
-        // `--build` without an audit still prepares the project images,
-        // from the project folder, under the same build rules.
-        if self.flags.build && !accepted {
-            build_project_images(
-                runtime.as_ref(),
-                &setup_root,
-                &self.session,
-                agent.as_str(),
-                &mut summary,
-                frontend,
-            );
-        }
-        frontend.replay_queued();
-        Ok(ProjectSetupOutcome { summary, audit })
-    }
-}
-
-/// Build the project base image and every agent image with a Dockerfile in
-/// the project folder, with the project folder as the build context.
-pub fn build_project_images(
-    runtime: &dyn crate::engine::agent_runtime::AgentRuntimeEngine,
-    setup_root: &SetupRoot,
-    session: &Session,
-    agent: &str,
-    summary: &mut InitSummary,
-    sink: &mut dyn InitFrontend,
-) {
-    use crate::data::image_tags::{setup_agent_image_tag, setup_project_image_tag};
-    use crate::engine::container::BuildRequest;
-    let dockerfile = session
-        .effective_config()
-        .dockerfile_path(setup_root.path());
-    let base = setup_project_image_tag(setup_root);
-    let mut out =
-        |line: &str| sink.report_step_status(&SetupStep::output(line), StepStatus::Running);
-    let built = BuildRequest::for_setup_root(&base, &dockerfile, setup_root, false)
-        .and_then(|request| runtime.build_image(&request, &mut out));
-    summary.image_build = match built {
-        Ok(()) => StepStatus::Done,
-        Err(e) => StepStatus::Failed(e.to_string()),
-    };
-    if !matches!(summary.image_build, StepStatus::Done) {
-        summary.agent_image_build = StepStatus::Skipped;
-        return;
-    }
-    summary.agent_image_build = StepStatus::Skipped;
-    let paths = setup_root.dockerfiles(None);
-    // Only Dockerfiles of known, trusted agent definitions are built (M7).
-    let (mut agents, skipped) =
-        crate::engine::agent::registry::AgentRegistry::buildable_agent_dockerfiles(
-            session,
-            paths.discover_agent_dockerfiles(),
-        );
-    for name in skipped {
-        sink.write_message(crate::data::message::UserMessage {
-            level: crate::data::message::MessageLevel::Warning,
-            text: format!(
-                "skipped .awman/Dockerfile.{name}: no trusted agent definition named {name:?}"
-            ),
-        });
-    }
-    agents.sort_by_key(|(name, _)| name != agent);
-    for (name, file) in agents {
-        let tag = setup_agent_image_tag(setup_root, &name);
-        let mut out =
-            |line: &str| sink.report_step_status(&SetupStep::output(line), StepStatus::Running);
-        let result = BuildRequest::for_setup_root(&tag, &file, setup_root, false)
-            .and_then(|request| runtime.build_image(&request, &mut out));
-        summary.agent_image_build = match result {
-            Ok(()) if !matches!(summary.agent_image_build, StepStatus::Failed(_)) => {
-                StepStatus::Done
+        // Config and path choices are finished before the audit plan is
+        // frozen. Store writes update the engine's session pin without
+        // granting new binding authority; settings writes keep the pin's
+        // setup source, which was checked on entry.
+        let decision = engine.run_until_audit_decision(&mut setup).await?;
+        let _audit_leases = match decision {
+            AuditDecision::Accepted => {
+                admit_accepted_audit(&mut engine, &self.engines, &agent, &mut setup)
             }
-            Ok(()) => summary.agent_image_build.clone(),
-            Err(e) => StepStatus::Failed(format!("{name}: {e}")),
+            AuditDecision::Declined => Vec::new(),
         };
+        // `--build` prepares the project images, from the project folder,
+        // under the same build rules, unless a successful audit already
+        // prepared them all again. Ctrl-C cancels the whole run.
+        let build = self.flags.build;
+        let cancel = self.cancel.clone();
+        let run = async {
+            let mut summary = engine.run_to_completion(&mut setup).await?;
+            if build && summary.audit != StepStatus::Done && !cancel.is_cancelled() {
+                let images = engine.rebuild_setup_images(&mut setup).await;
+                summary.image_build = images.base_status();
+                summary.agent_image_build = images.agents_status();
+            }
+            Ok::<_, EngineError>(summary)
+        };
+        // A cancel (Ctrl-C in the CLI) stops the run, which still stops and
+        // removes its audit agent before it returns.
+        let summary = run.await?;
+        let frontend = setup.inner;
+        let audit = AuditOutcome::from_run(decision, &summary, engine.audit_failure());
+        frontend.report_summary(&summary);
+        frontend.replay_queued();
+        Ok(ProjectSetupOutcome {
+            project_name,
+            summary,
+            audit,
+        })
     }
 }
 
@@ -584,8 +657,6 @@ struct ProjectSetupFrontend<'a> {
     inner: &'a mut dyn InitFrontend,
     audit: Option<bool>,
     headless: Option<HeadlessDefaults>,
-    scope_error: Option<String>,
-    accepted: bool,
 }
 
 impl UserMessageSink for ProjectSetupFrontend<'_> {
@@ -595,9 +666,19 @@ impl UserMessageSink for ProjectSetupFrontend<'_> {
     fn replay_queued(&mut self) {
         self.inner.replay_queued();
     }
+    fn report_image_stale(&mut self, warning: &crate::data::execution_event::ImageStaleWarning) {
+        self.inner.report_image_stale(warning);
+    }
 }
 
 impl AgentImageFrontend for ProjectSetupFrontend<'_> {
+    fn audit_session(
+        &mut self,
+        facts: crate::data::launch_metadata::LaunchFacts,
+    ) -> crate::engine::agent::AuditSession<'_> {
+        self.inner.audit_session(facts)
+    }
+
     fn report_step_status(&mut self, step: &SetupStep, status: StepStatus) {
         self.inner.report_step_status(step, status);
     }
@@ -613,24 +694,12 @@ impl InitFrontend for ProjectSetupFrontend<'_> {
         Ok(false)
     }
     fn ask_run_audit(&mut self) -> Result<bool, EngineError> {
-        let accepted = match (self.audit, &self.headless) {
-            (Some(explicit), _) => explicit,
+        match (self.audit, &self.headless) {
+            (Some(explicit), _) => Ok(explicit),
             // Unattended creation must request the audit explicitly.
-            (None, Some(defaults)) => defaults.run_audit(),
-            (None, None) => self.inner.ask_run_audit()?,
-        };
-        self.accepted = accepted;
-        if accepted {
-            if let Some(reason) = &self.scope_error {
-                self.inner.write_message(UserMessage {
-                    level: MessageLevel::Error,
-                    text: format!("project refresh agent cannot launch: {reason}"),
-                });
-                // Nothing to audit with: skip the bootstrap builds as well.
-                return Ok(false);
-            }
+            (None, Some(defaults)) => Ok(defaults.run_audit()),
+            (None, None) => self.inner.ask_run_audit(),
         }
-        Ok(accepted)
     }
     fn ask_work_items_setup(&mut self) -> Result<Option<WorkItemsConfig>, EngineError> {
         Ok(None)
@@ -651,443 +720,10 @@ impl InitFrontend for ProjectSetupFrontend<'_> {
     fn report_phase(&mut self, phase: &InitPhase) {
         self.inner.report_phase(phase);
     }
-    fn report_summary(&mut self, summary: &InitSummary) {
-        self.inner.report_summary(summary);
-    }
+    fn report_summary(&mut self, _: &InitSummary) {}
 }
 
-/// Full refresh-audit orchestration with a fake runtime whose agent exits
-/// with a chosen code (an execution can only be constructed in-crate): a
-/// successful audit rebuilds the project base, then every agent image, from
-/// the project folder; an agent failure and a rebuild failure are reported
-/// apart. Two private repositories with different toolchains are bound.
+/// Full refresh-audit orchestration against a fake runtime.
 #[cfg(test)]
-mod orchestration_tests {
-    use super::*;
-    use crate::command::project::ops::{
-        ProjectDraft, ProjectOperations, RepoDraft, RepoDraftSource,
-    };
-    use crate::command::project::session::{BindingAuthorizer, ProjectSessionBinder};
-    use crate::data::project::{ProjectRecord, ProjectStore};
-    use crate::data::session::{AgentHandle, SessionOpenOptions, StaticGitRootResolver};
-    use crate::engine::agent_runtime::execution::{
-        AgentExecution, AgentExitInfo, AgentHandlePreview, AgentInstance, CancelHandle,
-        ExecutionBackend,
-    };
-    use crate::engine::agent_runtime::frontend::{AgentFrontend, AgentIo};
-    use crate::engine::agent_runtime::{
-        AgentRuntimeEngine, AgentStats, Capabilities, ImageAcquisition, ResolvedAgentOptions,
-    };
-    use crate::engine::container::BuildRequest;
-    use awman_test_support::fixtures::{ConfigTree, RepoBuilder};
-    use awman_test_support::{TestCase, TestSandbox};
-    use std::sync::{Arc, Mutex};
-
-    struct Exit(i32);
-    impl ExecutionBackend for Exit {
-        fn wait_blocking(self: Box<Self>) -> Result<AgentExitInfo, EngineError> {
-            Ok(AgentExitInfo {
-                exit_code: self.0,
-                signal: None,
-                started_at: chrono::Utc::now(),
-                ended_at: chrono::Utc::now(),
-            })
-        }
-        fn cancel(&self) -> Result<(), EngineError> {
-            Ok(())
-        }
-        fn cancel_handle(&self) -> CancelHandle {
-            CancelHandle::new(|| Ok(()))
-        }
-    }
-    struct Agent(i32);
-    impl AgentInstance for Agent {
-        fn handle_preview(&self) -> AgentHandlePreview {
-            AgentHandlePreview {
-                id: "audit".into(),
-                name: "audit".into(),
-                image: "audit".into(),
-            }
-        }
-        fn run_with_frontend(
-            self: Box<Self>,
-            _: Box<dyn AgentFrontend>,
-        ) -> Result<AgentExecution, EngineError> {
-            let (tx, _) = tokio::sync::broadcast::channel(4);
-            Ok(AgentExecution::new(
-                AgentHandle {
-                    id: "audit".into(),
-                    name: "audit".into(),
-                    image_tag: "audit".into(),
-                    started_at: chrono::Utc::now(),
-                },
-                Box::new(Exit(self.0)),
-                Arc::new(tx),
-                None,
-            ))
-        }
-    }
-
-    /// Records builds/launches; the agent exits with `exit`; builds after
-    /// the first `succeed_builds` fail.
-    struct Runtime {
-        caps: Capabilities,
-        exit: i32,
-        succeed_builds: usize,
-        builds: Mutex<Vec<BuildRequest>>,
-        launches: Mutex<Vec<Option<String>>>,
-    }
-    impl AgentRuntimeEngine for Runtime {
-        fn ready_agent(
-            &self,
-            _: &str,
-            _: crate::engine::agent_runtime::ReadyAgentOptions,
-            _: &mut dyn UserMessageSink,
-        ) -> Result<(), EngineError> {
-            Ok(())
-        }
-        fn image_exists(&self, _: &str) -> Result<bool, EngineError> {
-            Ok(true)
-        }
-        fn image_home_dir(&self, _: &str) -> Result<Option<String>, EngineError> {
-            Ok(Some("/home/awman".into()))
-        }
-        fn build_image(
-            &self,
-            request: &BuildRequest,
-            _: &mut dyn FnMut(&str),
-        ) -> Result<(), EngineError> {
-            let mut builds = self.builds.lock().unwrap();
-            builds.push(request.clone());
-            if builds.len() > self.succeed_builds {
-                return Err(EngineError::Container("toolchain unavailable".into()));
-            }
-            Ok(())
-        }
-        fn runtime_name(&self) -> &'static str {
-            "test"
-        }
-        fn display_name(&self) -> &'static str {
-            "fake runtime"
-        }
-        fn capabilities(&self) -> &Capabilities {
-            &self.caps
-        }
-        fn is_available(&self) -> bool {
-            true
-        }
-        fn build(
-            &self,
-            options: ResolvedAgentOptions,
-        ) -> Result<Box<dyn AgentInstance>, EngineError> {
-            let ResolvedAgentOptions::Container(options) = options else {
-                panic!("container paradigm");
-            };
-            self.launches
-                .lock()
-                .unwrap()
-                .push(options.seeded_prompt.clone());
-            Ok(Box::new(Agent(self.exit)))
-        }
-        fn list_running(&self, _: &Session) -> Result<Vec<AgentHandle>, EngineError> {
-            Ok(Vec::new())
-        }
-        fn list_running_all(&self) -> Result<Vec<AgentHandle>, EngineError> {
-            Ok(Vec::new())
-        }
-        fn list_running_with_name_prefix(&self, _: &str) -> Result<Vec<AgentHandle>, EngineError> {
-            Ok(Vec::new())
-        }
-        fn stats(&self, _: &AgentHandle) -> Result<AgentStats, EngineError> {
-            unreachable!()
-        }
-        fn stop(&self, _: &AgentHandle) -> Result<(), EngineError> {
-            Ok(())
-        }
-        fn attach(&self, _: &AgentHandle) -> Result<Box<dyn AgentInstance>, EngineError> {
-            unreachable!()
-        }
-    }
-
-    struct Null;
-    impl UserMessageSink for Null {
-        fn write_message(&mut self, _: UserMessage) {}
-        fn replay_queued(&mut self) {}
-    }
-    impl AgentFrontend for Null {
-        fn report_status(&mut self, _: crate::engine::agent_runtime::frontend::AgentStatus) {}
-        fn report_progress(&mut self, _: crate::engine::agent_runtime::frontend::AgentProgress) {}
-        fn take_io(&mut self) -> AgentIo {
-            let (stdout, _) = tokio::sync::mpsc::unbounded_channel();
-            let (stderr, _) = tokio::sync::mpsc::unbounded_channel();
-            let (stdin_tx, stdin_rx) = tokio::sync::mpsc::unbounded_channel();
-            AgentIo {
-                stdout,
-                stderr,
-                stdin_tx,
-                stdin_rx,
-                resize: None,
-                initial_size: None,
-            }
-        }
-    }
-    /// Accepts the audit when asked.
-    struct Accept;
-    impl UserMessageSink for Accept {
-        fn write_message(&mut self, _: UserMessage) {}
-        fn replay_queued(&mut self) {}
-    }
-    impl AgentImageFrontend for Accept {
-        fn report_step_status(&mut self, _: &SetupStep, _: StepStatus) {}
-        fn container_frontend(&mut self) -> Box<dyn AgentFrontend> {
-            Box::new(Null)
-        }
-    }
-    impl InitFrontend for Accept {
-        fn ask_replace_aspec(&mut self) -> Result<bool, EngineError> {
-            unreachable!("never offered for project setup")
-        }
-        fn ask_run_audit(&mut self) -> Result<bool, EngineError> {
-            Ok(true)
-        }
-        fn ask_work_items_setup(&mut self) -> Result<Option<WorkItemsConfig>, EngineError> {
-            unreachable!("never offered for project setup")
-        }
-        fn ask_dockerfile_setup(
-            &mut self,
-            _: &Prompt<DockerfileSetupChoice>,
-            _: &Path,
-            _: &str,
-        ) -> Result<DockerfileSetupDecision, EngineError> {
-            Ok(DockerfileSetupDecision::CreateNew)
-        }
-        fn report_phase(&mut self, _: &InitPhase) {}
-        fn report_summary(&mut self, _: &InitSummary) {}
-    }
-
-    struct World {
-        _s: TestSandbox,
-        record: ProjectRecord,
-        session: Session,
-        engines: Engines,
-        runtime: Arc<Runtime>,
-    }
-
-    fn world(name: &'static str, exit: i32, succeed_builds: usize) -> World {
-        let s = crate::data::project::testing::sandbox(TestCase::component(name));
-        ConfigTree::new()
-            .global(serde_json::json!({"agents": {"auth": {"refresh": {"enabled": false}}}}))
-            .write(&s, None);
-        let env = EnvSnapshot::from_full_env(
-            s.env()
-                .iter()
-                .map(|(k, v)| {
-                    (
-                        k.to_string_lossy().into_owned(),
-                        v.to_string_lossy().into_owned(),
-                    )
-                })
-                .collect(),
-        );
-        let api = RepoBuilder::new(&s, "api")
-            .file("Cargo.toml", "[package]\n")
-            .init();
-        let web = RepoBuilder::new(&s, "web")
-            .file("package.json", "{}\n")
-            .init();
-        let store = ProjectStore::from_env(&env).unwrap();
-        let git = crate::engine::git::GitEngine::with_env(env.clone());
-        let record = ProjectOperations::new(&store, &git, &env, BindingAuthorizer::LocalOwner)
-            .create(&ProjectDraft {
-                name: "Payments".into(),
-                repos: [api.path(), web.path()]
-                    .iter()
-                    .map(|p| RepoDraft {
-                        slug: None,
-                        source: RepoDraftSource::Local {
-                            path: p.to_path_buf(),
-                        },
-                        mount_scope: None,
-                    })
-                    .collect(),
-                primary: 0,
-                setup_source: SetupSource::Project,
-                default_agent: None,
-            })
-            .unwrap()
-            .record;
-        let binder = ProjectSessionBinder::new(&store, &git).with_env(&env);
-        let owner = BindingAuthorizer::LocalOwner;
-        let (membership, pin) = binder
-            .membership_for_tab(record.metadata.id, None, None, &owner)
-            .unwrap();
-        let primary = pin.primary_binding().host_root.clone();
-        let mut session = Session::open_or_workdir_fallback(
-            primary.clone(),
-            &StaticGitRootResolver::new(&primary),
-            SessionOpenOptions {
-                env: Some(env.clone()),
-                project: Some(membership),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        binder.pin_for_invocation(&mut session, &owner).unwrap();
-        let base = crate::data::image_tags::setup_project_image_tag(&session.setup_root());
-        for agent in ["claude", "codex"] {
-            std::fs::write(
-                record.dir.join(format!(".awman/Dockerfile.{agent}")),
-                format!("FROM {base}\nRUN echo {agent}\n"),
-            )
-            .unwrap();
-        }
-        let runtime = Arc::new(Runtime {
-            caps: Capabilities {
-                arbitrary_host_mounts: true,
-                kit_declarative: false,
-                has_image_store: true,
-                image_acquisition: ImageAcquisition::Build,
-                per_launch_vm_settings: false,
-                reports_resource_stats: false,
-            },
-            exit,
-            succeed_builds,
-            builds: Default::default(),
-            launches: Default::default(),
-        });
-        let dyn_runtime: Arc<dyn AgentRuntimeEngine> = runtime.clone();
-        let auth = crate::data::fs::AuthPathResolver::at_home(s.home());
-        let overlay = Arc::new(crate::engine::overlay::OverlayEngine::with_auth_resolver(
-            auth.clone(),
-        ));
-        let placeholder = Session::open_at_directory_root(s.work(), Default::default()).unwrap();
-        let engines = Engines {
-            runtime: dyn_runtime.clone(),
-            container_runtime: None,
-            sandbox_runtime: None,
-            git_engine: Arc::new(git),
-            overlay_engine: overlay.clone(),
-            auth_engine: Arc::new(crate::engine::auth::AuthEngine::with_paths(
-                auth,
-                crate::data::fs::ApiPaths::from_env(&env).unwrap(),
-            )),
-            agent_engine: Arc::new(crate::engine::agent::AgentEngine::new(overlay, dyn_runtime)),
-            workflow_state_store: Arc::new(crate::data::WorkflowStateStore::new(&placeholder)),
-            credential_monitor: None,
-            global_config: Arc::new(Default::default()),
-            ephemeral_secrets: Arc::new(Default::default()),
-            lease_workflow_review: None,
-        };
-        World {
-            _s: s,
-            record,
-            session,
-            engines,
-            runtime,
-        }
-    }
-
-    async fn run(w: &World) -> ProjectSetupOutcome {
-        ProjectSetupCommand::new(
-            ProjectSetupFlags {
-                audit: None,
-                build: false,
-                agent: Some("claude".into()),
-            },
-            w.engines.clone(),
-            w.session.clone(),
-        )
-        .run_with_frontend(&mut Accept)
-        .await
-        .unwrap()
-    }
-
-    fn references(w: &World) -> Vec<String> {
-        w.runtime
-            .builds
-            .lock()
-            .unwrap()
-            .iter()
-            .map(|b| {
-                assert_eq!(b.context, w.record.dir, "project folder is the context");
-                b.reference.clone()
-            })
-            .collect()
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn completed_audit_rebuilds_the_project_base_then_every_agent_image() {
-        let w = world(
-            "command::project::setup::orchestration_tests::completed_audit_rebuilds_the_project_base_then_every_agent_image",
-            0,
-            usize::MAX,
-        );
-        let outcome = run(&w).await;
-        assert_eq!(
-            outcome.audit,
-            AuditOutcome::Completed,
-            "{:?}",
-            outcome.summary
-        );
-        let root = w.session.setup_root();
-        let base = crate::data::image_tags::setup_project_image_tag(&root);
-        let agent = |a| crate::data::image_tags::setup_agent_image_tag(&root, a);
-        assert_eq!(
-            references(&w),
-            [
-                base.clone(),
-                agent("claude"),
-                base,
-                agent("claude"),
-                agent("codex")
-            ],
-            "bootstrap base+agent, then the post-audit base and every agent"
-        );
-        let launches = w.runtime.launches.lock().unwrap();
-        assert_eq!(launches.len(), 1);
-        let prompt = launches[0].as_deref().unwrap();
-        assert!(prompt.contains("/workspace/repos/api") && prompt.contains("/workspace/repos/web"));
-        assert!(prompt.contains("/awman/project/Dockerfile.dev"));
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_failing_agent_is_an_audit_failure_and_nothing_is_rebuilt() {
-        let w = world(
-            "command::project::setup::orchestration_tests::a_failing_agent_is_an_audit_failure_and_nothing_is_rebuilt",
-            3,
-            usize::MAX,
-        );
-        let outcome = run(&w).await;
-        assert_eq!(
-            outcome.audit,
-            AuditOutcome::AuditFailed("audit exited with code 3".into())
-        );
-        assert_eq!(references(&w).len(), 2, "only the bootstrap images");
-        assert!(matches!(outcome.summary.image_rebuild, StepStatus::Skipped));
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_failed_post_audit_rebuild_is_reported_apart_from_the_audit() {
-        let w = world(
-            "command::project::setup::orchestration_tests::a_failed_post_audit_rebuild_is_reported_apart_from_the_audit",
-            0,
-            2,
-        );
-        let outcome = run(&w).await;
-        let AuditOutcome::RebuildFailed(reason) = &outcome.audit else {
-            panic!("{:?}", outcome.audit)
-        };
-        assert!(reason.contains("toolchain unavailable"), "{reason}");
-        assert_eq!(outcome.summary.audit, StepStatus::Done);
-        assert!(w.store_ok());
-    }
-
-    impl World {
-        fn store_ok(&self) -> bool {
-            ProjectStore::from_env(self.session.env())
-                .unwrap()
-                .find(self.record.metadata.id)
-                .is_ok()
-        }
-    }
-}
+#[path = "setup/tests.rs"]
+pub(crate) mod orchestration_tests;

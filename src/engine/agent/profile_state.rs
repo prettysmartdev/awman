@@ -1,6 +1,7 @@
 //! Definition-selected sanitized settings and history staging. Guest state is
 //! untrusted input; only allowlisted settings and provider history are retained.
 use super::session_seed::copy_profile_tree;
+use crate::data::fs::path_guard::TrustedBase;
 use crate::data::fs::private_files::{create_private_dir, write_private_json_atomic};
 use crate::data::settings_profile::NativeSessionId;
 use crate::engine::error::EngineError;
@@ -28,6 +29,10 @@ pub struct SeedRule {
     pub path: String,
     pub sanitizer: SeedSanitizer,
 }
+/// Where Claude reads its global config at run time: `CLAUDE_CONFIG_DIR`
+/// points at the settings directory, so `~/.claude.json` lives inside it.
+pub(crate) const CLAUDE_RUNTIME_CONFIG: &str = ".claude/.claude.json";
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProfileStateSpec {
     pub identity: HistoryIdentity,
@@ -60,6 +65,13 @@ pub struct ExportedSnapshot {
     pub history_unavailable: Option<String>,
 }
 impl ProfileStateSpec {
+    /// Whether the profile carries Claude's global config.
+    fn claude_config(&self) -> bool {
+        self.settings
+            .iter()
+            .any(|rule| rule.sanitizer == SeedSanitizer::ClaudeConfig)
+    }
+
     /// Stable identity for the provider-owned paths and schemas in this state
     /// contract. Profile manifests use it to refuse imports after an adapter
     /// or provider layout changes under the same custom agent name.
@@ -134,6 +146,9 @@ impl ProfileStateSpec {
     }
 
     fn selected(&self, p: &Path) -> bool {
+        if p == Path::new(CLAUDE_RUNTIME_CONFIG) && self.claude_config() {
+            return true;
+        }
         let path = p.to_string_lossy();
         !self.excluded(&path)
             && self
@@ -147,14 +162,18 @@ impl ProfileStateSpec {
                         || v.starts_with(&format!("{path}/"))
                 })
     }
-    pub fn import(&self, source: &Path, dest: &Path) -> Result<(), EngineError> {
+    pub fn import(&self, source: &TrustedBase, dest: &Path) -> Result<(), EngineError> {
         copy_profile_tree(source, dest, &|p| self.selected(p), &|p, b| {
             self.transform(p, b)
         })?;
         self.ensure_roots(dest)
     }
     fn transform(&self, p: &Path, bytes: Vec<u8>) -> Result<Vec<u8>, EngineError> {
-        if let Some(rule) = self.settings.iter().find(|r| Path::new(&r.path) == p) {
+        if let Some(rule) = self.settings.iter().find(|r| {
+            Path::new(&r.path) == p
+                || (r.sanitizer == SeedSanitizer::ClaudeConfig
+                    && p == Path::new(CLAUDE_RUNTIME_CONFIG))
+        }) {
             sanitize(&rule.sanitizer, &bytes)
         } else {
             Ok(bytes)
@@ -162,7 +181,7 @@ impl ProfileStateSpec {
     }
     pub fn seed(
         &self,
-        home: Option<&Path>,
+        home: Option<&TrustedBase>,
         data_home: Option<&Path>,
         staging: &Path,
     ) -> Result<ExportedSnapshot, EngineError> {
@@ -203,24 +222,24 @@ impl ProfileStateSpec {
             return Err(EngineError::Config("output_incomplete".into()));
         }
         let tree = staging.join("tree");
-        super::session_seed::copy_profile_tree_with_owner(
-            run,
-            &tree,
-            &|p| self.selected(p),
-            &|p, b| {
-                let bytes = self.transform(p, b)?;
-                match redaction {
-                    Some(r) if r.is_retired() => {
-                        Err(EngineError::Config("output_incomplete".into()))
-                    }
-                    Some(r) => Ok(r.redact_bytes(&bytes)),
-                    None => Ok(bytes),
-                }
-            },
-            false,
-        )?;
+        super::session_seed::copy_run_tree(run, &tree, &|p| self.selected(p), &|p, b| {
+            let bytes = self.transform(p, b)?;
+            match redaction {
+                Some(r) if r.is_retired() => Err(EngineError::Config("output_incomplete".into())),
+                Some(r) => Ok(r.redact_bytes(&bytes)),
+                None => Ok(bytes),
+            }
+        })?;
         if redaction.is_some_and(|r| r.is_retired()) {
             return Err(EngineError::Config("output_incomplete".into()));
+        }
+        if self.claude_config() {
+            let runtime = tree.join(CLAUDE_RUNTIME_CONFIG);
+            match std::fs::rename(&runtime, tree.join(".claude.json")) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(EngineError::io(&runtime, error)),
+            }
         }
         let mut snapshot = self.snapshot(&tree, staging)?;
         if run

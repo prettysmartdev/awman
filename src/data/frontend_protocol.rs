@@ -717,7 +717,7 @@ pub enum ProjectFieldWire {
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProjectIssueWire {
-    pub code: String,
+    pub code: crate::data::project::ProjectErrorCode,
     pub field: ProjectFieldWire,
     pub message: String,
 }
@@ -929,6 +929,9 @@ pub enum ProjectResult {
     },
     /// The frontend keeps its wizard input and shows `issues` per field.
     Error {
+        /// A [`ProjectErrorCode`](crate::data::project::ProjectErrorCode)
+        /// spelling, or the code of the command failure that stopped the
+        /// request.
         code: String,
         message: String,
         #[serde(default)]
@@ -936,7 +939,12 @@ pub enum ProjectResult {
     },
 }
 impl ProjectResult {
-    pub fn error(code: impl Into<String>, message: impl Into<String>) -> Self {
+    pub fn error(code: crate::data::project::ProjectErrorCode, message: impl Into<String>) -> Self {
+        Self::failed(code.as_str(), message)
+    }
+
+    /// A request stopped by a failure whose code is `code`.
+    pub fn failed(code: &str, message: impl Into<String>) -> Self {
         Self::Error {
             code: code.into(),
             message: message.into(),

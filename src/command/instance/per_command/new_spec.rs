@@ -21,7 +21,7 @@ impl NewSpecFrontend for InstanceCommandFrontend {
     fn ask_spec_summary(&mut self) -> Result<String, CommandError> {
         let response = self.ask_dialog(DialogRequest::MultilineInput {
             title: "Spec summary".into(),
-            prompt: "Enter a brief summary (Ctrl+Enter to submit):".into(),
+            prompt: "Enter a brief summary:".into(),
             default_text: None,
         })?;
         match response {
@@ -37,7 +37,7 @@ impl NewSpecFrontend for InstanceCommandFrontend {
         prompt: &crate::data::prompt::Prompt<WorkItemKind>,
     ) -> Result<WorkItemKind, CommandError> {
         // No dismissal default on this prompt: abandoning the interview
-        // abandons it, which is what `pick_from_prompt` does with a `None`.
-        self.pick_from_prompt(prompt)
+        // abandons it, which is what `pick_from_keyed_prompt` does with a `None`.
+        self.pick_from_keyed_prompt(prompt)
     }
 }

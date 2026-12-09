@@ -11,6 +11,7 @@ use awman::command::project::editor::{candidate_from_baseline, ProjectEditor};
 use awman::command::project::ops::*;
 use awman::command::project::session::BindingAuthorizer;
 use awman::data::config::EnvSnapshot;
+use awman::data::project::ProjectErrorCode;
 use awman::data::project::*;
 use awman::engine::git::GitEngine;
 use awman_test_support::fixtures::RepoBuilder;
@@ -123,7 +124,7 @@ fn a_browser_cannot_smuggle_owner_only_config_through_a_metadata_save() {
         panic!("refused");
     };
     assert_eq!(issues.len(), 1);
-    assert_eq!(issues[0].code, "project_owner_only");
+    assert_eq!(issues[0].code, ProjectErrorCode::ProjectOwnerOnly);
     assert_eq!(issues[0].field, ProjectEditorField::Authority);
     assert_eq!(
         f.bytes(),
@@ -161,11 +162,11 @@ fn browsers_and_api_keys_cannot_approve_delete_or_read_the_approval_review() {
     for ops in &callers {
         let revision = f.store.find(f.id()).unwrap().revision;
         let err = ops.approve(f.id(), &revision).unwrap_err();
-        assert_eq!(err.code, "project_binding_unauthorized");
+        assert_eq!(err.code, ProjectErrorCode::ProjectBindingUnauthorized);
         let err = ops.delete(f.id(), &revision).unwrap_err();
-        assert_eq!(err.code, "project_binding_unauthorized");
+        assert_eq!(err.code, ProjectErrorCode::ProjectBindingUnauthorized);
         let err = ApprovalReview::new(ops).review(f.id()).unwrap_err();
-        assert_eq!(err.code, "project_binding_unauthorized");
+        assert_eq!(err.code, ProjectErrorCode::ProjectBindingUnauthorized);
         let projection = ProjectEditor::new(ops).open(f.id()).unwrap().actions;
         assert!(!projection.is_available(ProjectManagementAction::Approve));
         assert!(!projection.is_available(ProjectManagementAction::Delete));
@@ -195,7 +196,7 @@ fn observers_read_filtered_state_and_mutate_nothing() {
     let ProjectBatchSave::Refused { issues, .. } = editor.save(f.id(), &draft).unwrap() else {
         panic!("refused");
     };
-    assert_eq!(issues[0].code, "project_observer_forbidden");
+    assert_eq!(issues[0].code, ProjectErrorCode::ProjectObserverForbidden);
     let revision = f.store.find(f.id()).unwrap().revision;
     for err in [
         ops.approve(f.id(), &revision).unwrap_err(),
@@ -209,7 +210,7 @@ fn observers_read_filtered_state_and_mutate_nothing() {
         )
         .unwrap_err(),
     ] {
-        assert_eq!(err.code, "project_observer_forbidden");
+        assert_eq!(err.code, ProjectErrorCode::ProjectObserverForbidden);
     }
     assert_eq!(f.store.find(f.id()).unwrap().metadata.name.as_str(), "Shop");
 }
@@ -223,15 +224,18 @@ fn a_caller_that_cannot_see_every_binding_cannot_find_or_edit_the_project() {
     let ops = f.ops(BindingAuthorizer::LaunchContext { roots: &only_api });
     assert!(ops.list().projects.is_empty());
     let editor = ProjectEditor::new(&ops);
-    assert_eq!(editor.open(f.id()).unwrap_err().code, "project_not_found");
+    assert_eq!(
+        editor.open(f.id()).unwrap_err().code,
+        ProjectErrorCode::ProjectNotFound
+    );
     let owner = f.ops(BindingAuthorizer::LocalOwner);
     let draft = candidate_from_baseline(&ProjectEditor::new(&owner).open(f.id()).unwrap());
     assert_eq!(
         editor.save(f.id(), &draft).unwrap_err().code,
-        "project_not_found"
+        ProjectErrorCode::ProjectNotFound
     );
     assert_eq!(
         editor.preview(f.id(), &draft).unwrap_err().code,
-        "project_not_found"
+        ProjectErrorCode::ProjectNotFound
     );
 }

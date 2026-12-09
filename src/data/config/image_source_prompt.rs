@@ -167,12 +167,9 @@ pub enum ImageSourceAnswer {
     /// Stage 2 answer: write it.
     Confirmed,
     /// The person chose "leave unconfigured" (stage 1) or "don't save"
-    /// (stage 2).
+    /// (stage 2), dismissed a question, or input ended. An interrupt is not
+    /// an answer: the frontend returns `Aborted` instead.
     LeaveUnconfigured,
-    /// Esc / Ctrl-C / dialog dismissed / command interrupted.
-    Cancelled,
-    /// Input ended (closed stdin, Ctrl-D) before an answer.
-    Eof,
     /// This frontend cannot ask a person. The default.
     Unavailable,
 }

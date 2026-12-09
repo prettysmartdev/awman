@@ -6,7 +6,7 @@
 use super::launch_plan::{fixture, Runtime};
 use awman::{
     command::{
-        commands::worktree_lifecycle::{ProjectWorktreeSet, WorktreeName},
+        commands::worktree_lifecycle::{ProjectWorktreePlan, ProjectWorktreeSet, WorktreeName},
         error::CommandError,
         project::launch_plan::{resolve_launch_plan, reverify_launch_plan, LaunchPlanRequest},
     },
@@ -82,13 +82,14 @@ fn two_writable_bindings_get_isolated_worktrees_at_stable_slug_paths() {
     );
     let f = fixture(&s, false, false);
     let git = Arc::new(GitEngine::with_env(f.env.clone()));
-    let mut set = ProjectWorktreeSet::plan(
+    let mut set = ProjectWorktreePlan::new(
         Arc::clone(&git),
         &f.pin,
         uuid::Uuid::new_v4(),
         &name(),
         WorkspaceAccess::ReadWrite,
     )
+    .and_then(ProjectWorktreePlan::lease)
     .unwrap();
     assert!(set.is_isolated());
     let mut sink = Sink::default();
@@ -139,15 +140,17 @@ fn two_writable_bindings_get_isolated_worktrees_at_stable_slug_paths() {
         plan.access(),
     )
     .unwrap();
-    let step = awman::command::commands::exec_workflow::step_project_launch(
+    let step = awman::command::commands::exec_workflow::step_project_view(
         Some(&plan),
         Some("web"),
+        None,
         WorkspaceAccess::ReadWrite,
     )
     .unwrap();
-    let retry = awman::command::commands::exec_workflow::step_project_launch(
+    let retry = awman::command::commands::exec_workflow::step_project_view(
         Some(&plan),
         Some("web"),
+        None,
         WorkspaceAccess::ReadWrite,
     )
     .unwrap();
@@ -178,13 +181,14 @@ fn second_repository_failure_removes_only_new_unused_worktrees() {
     std::fs::create_dir_all(&occupied).unwrap();
     std::fs::write(occupied.join("keep.txt"), "not ours\n").unwrap();
 
-    let mut set = ProjectWorktreeSet::plan(
+    let mut set = ProjectWorktreePlan::new(
         Arc::clone(&git),
         &f.pin,
         uuid::Uuid::new_v4(),
         &name(),
         WorkspaceAccess::ReadWrite,
     )
+    .and_then(ProjectWorktreePlan::lease)
     .unwrap();
     let primary = set.primary_lifecycle().unwrap();
     let mut sink = Sink::default();
@@ -212,13 +216,14 @@ fn dirty_worktrees_are_retained_and_secondaries_are_reported_not_published() {
     );
     let f = fixture(&s, false, false);
     let git = Arc::new(GitEngine::with_env(f.env.clone()));
-    let mut set = ProjectWorktreeSet::plan(
+    let mut set = ProjectWorktreePlan::new(
         Arc::clone(&git),
         &f.pin,
         uuid::Uuid::new_v4(),
         &name(),
         WorkspaceAccess::ReadWrite,
     )
+    .and_then(ProjectWorktreePlan::lease)
     .unwrap();
     let mut sink = Sink::default();
     let root = f.pin.primary_binding().host_root.clone();
@@ -243,13 +248,14 @@ fn dirty_worktrees_are_retained_and_secondaries_are_reported_not_published() {
         .unwrap();
     git.delete_branch_logged(&root, &primary.branch, &mut sink)
         .unwrap();
-    let mut set = ProjectWorktreeSet::plan(
+    let mut set = ProjectWorktreePlan::new(
         Arc::clone(&git),
         &f.pin,
         uuid::Uuid::new_v4(),
         &name(),
         WorkspaceAccess::ReadWrite,
     )
+    .and_then(ProjectWorktreePlan::lease)
     .unwrap();
     let checkouts = prepare_all(&mut set, &git, &root, &mut sink).unwrap();
     std::fs::write(checkouts[1].run_checkout.join("change.txt"), "web\n").unwrap();
@@ -282,13 +288,14 @@ fn plain_directory_bindings_are_refused_before_any_worktree_is_created() {
     let git = Arc::new(GitEngine::with_env(f.env.clone()));
     let mut pin = f.pin.clone();
     pin.bindings[1].is_git = false;
-    let error = ProjectWorktreeSet::plan(
+    let error = ProjectWorktreePlan::new(
         Arc::clone(&git),
         &pin,
         uuid::Uuid::new_v4(),
         &name(),
         WorkspaceAccess::ReadWrite,
     )
+    .and_then(ProjectWorktreePlan::lease)
     .err()
     .unwrap();
     assert!(
@@ -298,13 +305,14 @@ fn plain_directory_bindings_are_refused_before_any_worktree_is_created() {
     let root = f.pin.primary_binding().host_root.clone();
     assert_eq!(git.list_worktrees(&root).unwrap().len(), 1);
     // A read-only run mounts the direct checkouts and isolates nothing.
-    let read_only = ProjectWorktreeSet::plan(
+    let read_only = ProjectWorktreePlan::new(
         git,
         &pin,
         uuid::Uuid::new_v4(),
         &name(),
         WorkspaceAccess::ReadOnly,
     )
+    .and_then(ProjectWorktreePlan::lease)
     .unwrap();
     assert!(!read_only.is_isolated());
     assert!(read_only.primary_lifecycle().is_none());
@@ -320,13 +328,14 @@ fn rollback_never_deletes_a_branch_that_existed_before_the_run() {
     let mut sink = Sink::default();
     let root = f.pin.primary_binding().host_root.clone();
     let plan = || {
-        ProjectWorktreeSet::plan(
+        ProjectWorktreePlan::new(
             Arc::clone(&git),
             &f.pin,
             uuid::Uuid::new_v4(),
             &name(),
             WorkspaceAccess::ReadWrite,
         )
+        .and_then(ProjectWorktreePlan::lease)
         .unwrap()
     };
     let branch = plan().primary_lifecycle().unwrap().branch().to_string();
@@ -368,6 +377,35 @@ fn rollback_never_deletes_a_branch_that_existed_before_the_run() {
     assert!(occupied.join("keep.txt").is_file());
 }
 
+/// `git worktree add -b` creates its branch before it makes the worktree.
+/// When that fails afterwards (a full disk in the field; a read-only parent
+/// directory here) the branch it created is removed, so a retry is not
+/// refused by a stray branch no worktree uses.
+#[cfg(unix)]
+#[test]
+fn a_failed_worktree_add_removes_the_branch_it_created() {
+    use std::os::unix::fs::PermissionsExt;
+    let s = crate::support::sandbox(
+        "command::project::worktrees::a_failed_worktree_add_removes_the_branch_it_created",
+    );
+    let f = fixture(&s, false, false);
+    let git = GitEngine::with_env(f.env.clone());
+    let mut sink = Sink::default();
+    let root = f.pin.primary_binding().host_root.clone();
+
+    let parent = s.work().join("locked");
+    std::fs::create_dir_all(&parent).unwrap();
+    std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let path = parent.join("doomed");
+    let result = git.create_worktree_logged(&root, &path, "doomed", &mut sink);
+    std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let err = result.expect_err("a read-only parent refuses the worktree");
+    assert!(err.to_string().contains("git worktree add failed"), "{err}");
+    assert!(!git.branch_exists(&root, "doomed"), "{err}");
+    assert!(!path.exists());
+}
+
 /// Behaviour review F05: two projects that share repositories and run an
 /// identically named workflow never address the same worktree or branch.
 #[test]
@@ -380,13 +418,14 @@ fn workflow_worktrees_are_namespaced_by_project() {
     let mut other = f.pin.clone();
     other.dir_name = awman::data::project::ProjectDirName::parse("search").unwrap();
     let plan = |pin: &awman::data::project::ProjectPin| {
-        ProjectWorktreeSet::plan(
+        ProjectWorktreePlan::new(
             Arc::clone(&git),
             pin,
             uuid::Uuid::new_v4(),
             &name().in_project(&pin.dir_name),
             WorkspaceAccess::ReadWrite,
         )
+        .and_then(ProjectWorktreePlan::lease)
         .unwrap()
         .primary_lifecycle()
         .unwrap()
@@ -421,9 +460,10 @@ fn every_view_of_an_invocation_shares_its_image_pins() {
         plan.access(),
     )
     .unwrap();
-    let (step, _) = awman::command::commands::exec_workflow::step_project_launch(
+    let (step, _) = awman::command::commands::exec_workflow::step_project_view(
         Some(&plan),
         Some("web"),
+        None,
         WorkspaceAccess::ReadOnly,
     )
     .unwrap();
@@ -501,13 +541,14 @@ fn host_ping_exclusions_cover_every_binding_checkout_and_setup() {
     );
     let f = fixture(&s, false, false);
     let git = Arc::new(GitEngine::with_env(f.env.clone()));
-    let mut set = ProjectWorktreeSet::plan(
+    let mut set = ProjectWorktreePlan::new(
         Arc::clone(&git),
         &f.pin,
         uuid::Uuid::new_v4(),
         &name(),
         WorkspaceAccess::ReadWrite,
     )
+    .and_then(ProjectWorktreePlan::lease)
     .unwrap();
     let mut sink = Sink::default();
     let root = f.pin.primary_binding().host_root.clone();
@@ -586,13 +627,14 @@ fn an_unverifiable_new_secondary_is_kept_with_concurrent_changes() {
         awman::data::config::env::EnvSnapshot::from_full_env(vars)
             .with_invocation(s.work(), vec!["awman".into()]),
     ));
-    let mut set = ProjectWorktreeSet::plan(
+    let mut set = ProjectWorktreePlan::new(
         Arc::clone(&git),
         &f.pin,
         uuid::Uuid::new_v4(),
         &name(),
         WorkspaceAccess::ReadWrite,
     )
+    .and_then(ProjectWorktreePlan::lease)
     .unwrap();
     let mut sink = Sink::default();
     let root = f.pin.primary_binding().host_root.clone();
@@ -611,4 +653,194 @@ fn an_unverifiable_new_secondary_is_kept_with_concurrent_changes() {
     );
 }
 
+mod recreation;
 mod teardown_effects;
+
+use awman::command::commands::worktree_lifecycle::{
+    DirtyMergeTargetDecision, ExistingWorktreeChoice, ExistingWorktreeDecision, MergeFailure,
+    PostWorkflowWorktreeAction, PostWorkflowWorktreePrompt, PreWorktreeDecision,
+    WorktreeLifecycleFrontend, WorktreeMergeMode,
+};
+
+struct SourceReview {
+    roots: Vec<PathBuf>,
+    git: Arc<GitEngine>,
+    decisions: std::collections::VecDeque<PreWorktreeDecision>,
+    asked: Vec<PathBuf>,
+}
+impl UserMessageSink for SourceReview {
+    fn write_message(&mut self, _: UserMessage) {}
+    fn replay_queued(&mut self) {}
+}
+impl GitFrontend for SourceReview {}
+impl WorktreeLifecycleFrontend for SourceReview {
+    fn ask_pre_worktree_uncommitted_files(
+        &mut self,
+        repository: &Path,
+        files: &[String],
+        _: &str,
+    ) -> Result<PreWorktreeDecision, CommandError> {
+        assert!(!files.is_empty());
+        for root in &self.roots {
+            assert_eq!(
+                self.git.list_worktrees(root).unwrap().len(),
+                1,
+                "review must finish before allocation"
+            );
+        }
+        self.asked.push(repository.to_path_buf());
+        Ok(self
+            .decisions
+            .pop_front()
+            .expect("one decision per dirty repository"))
+    }
+    fn ask_existing_worktree(
+        &mut self,
+        _: &Path,
+        _: &str,
+    ) -> Result<ExistingWorktreeDecision, CommandError> {
+        panic!("fresh run")
+    }
+    fn report_worktree_created(&mut self, _: &Path, _: &str) {}
+    fn ask_post_workflow_action(
+        &mut self,
+        _: &PostWorkflowWorktreePrompt,
+    ) -> Result<PostWorkflowWorktreeAction, CommandError> {
+        panic!("preparation only")
+    }
+    fn ask_worktree_commit_before_merge(
+        &mut self,
+        _: &str,
+        _: &[String],
+        _: &str,
+    ) -> Result<Option<String>, CommandError> {
+        panic!("preparation only")
+    }
+    fn ask_merge_mode(&mut self, _: &str) -> Result<WorktreeMergeMode, CommandError> {
+        panic!("preparation only")
+    }
+    fn ask_dirty_merge_target(
+        &mut self,
+        _: &str,
+        _: &[String],
+        _: &str,
+    ) -> Result<DirtyMergeTargetDecision, CommandError> {
+        panic!("preparation only")
+    }
+    fn ask_launch_merge_fix_agent(&mut self, _: &MergeFailure) -> Result<bool, CommandError> {
+        panic!("preparation only")
+    }
+    fn confirm_worktree_cleanup(&mut self, _: &str, _: &Path) -> Result<bool, CommandError> {
+        panic!("preparation only")
+    }
+    fn report_merge_conflict(&mut self, _: &str, _: &Path, _: &Path) {}
+    fn report_worktree_discarded(&mut self, _: &str) {}
+    fn report_worktree_kept(&mut self, _: &Path, _: &str) {}
+}
+
+#[tokio::test]
+async fn every_dirty_binding_is_reviewed_before_allocation_with_independent_decisions() {
+    let s = crate::support::sandbox("command::project::worktrees::every_dirty_binding_is_reviewed_before_allocation_with_independent_decisions");
+    let f = super::launch_plan::fixture_with(&s, false, false, &["docs", "clean"]);
+    let git = Arc::new(GitEngine::with_env(f.env.clone()));
+    let roots: Vec<_> = f.pin.bindings.iter().map(|b| b.host_root.clone()).collect();
+    std::fs::write(roots[0].join("src/lib.rs"), "// primary edits\n").unwrap();
+    std::fs::write(roots[1].join("untracked.txt"), "leave here\n").unwrap();
+    std::fs::write(roots[2].join("untracked.txt"), "include me\n").unwrap();
+    let mut review = SourceReview {
+        roots: roots.clone(),
+        git: git.clone(),
+        asked: vec![],
+        decisions: [
+            PreWorktreeDecision::Commit {
+                message: "primary WIP".into(),
+            },
+            PreWorktreeDecision::UseLastCommit,
+            PreWorktreeDecision::Commit {
+                message: "docs WIP".into(),
+            },
+        ]
+        .into(),
+    };
+    let mut set = ProjectWorktreePlan::new(
+        git.clone(),
+        &f.pin,
+        uuid::Uuid::new_v4(),
+        &name(),
+        WorkspaceAccess::ReadWrite,
+    )
+    .and_then(ProjectWorktreePlan::lease)
+    .unwrap();
+    let (_, guard) = set
+        .prepare(&mut review, ExistingWorktreeChoice::Ask, false)
+        .unwrap()
+        .unwrap();
+    guard.transfer();
+    let checkouts = set.checkouts().to_vec();
+    assert_eq!(review.asked, roots[..3]);
+    assert!(review.decisions.is_empty());
+    assert_eq!(checkouts.len(), 4);
+    let checkout = |index: usize| {
+        &checkouts
+            .iter()
+            .find(|c| c.binding == f.pin.bindings[index].id)
+            .unwrap()
+            .run_checkout
+    };
+    assert_eq!(
+        std::fs::read_to_string(checkout(0).join("src/lib.rs")).unwrap(),
+        "// primary edits\n"
+    );
+    assert!(!checkout(1).join("untracked.txt").exists());
+    assert!(roots[1].join("untracked.txt").exists());
+    assert_eq!(
+        std::fs::read_to_string(checkout(2).join("untracked.txt")).unwrap(),
+        "include me\n"
+    );
+    assert!(git.is_clean(&roots[0]).unwrap());
+    assert!(git.is_clean(&roots[2]).unwrap());
+}
+
+#[tokio::test]
+async fn aborting_a_secondary_status_review_creates_no_worktrees() {
+    let s = crate::support::sandbox(
+        "command::project::worktrees::aborting_a_secondary_status_review_creates_no_worktrees",
+    );
+    let f = super::launch_plan::fixture_with(&s, false, false, &["docs"]);
+    let git = Arc::new(GitEngine::with_env(f.env.clone()));
+    let roots: Vec<_> = f.pin.bindings.iter().map(|b| b.host_root.clone()).collect();
+    for root in &roots {
+        std::fs::write(root.join("untracked.txt"), "untouched\n").unwrap();
+    }
+    let mut review = SourceReview {
+        roots: roots.clone(),
+        git: git.clone(),
+        asked: vec![],
+        decisions: [
+            PreWorktreeDecision::UseLastCommit,
+            PreWorktreeDecision::Abort,
+        ]
+        .into(),
+    };
+    let mut set = ProjectWorktreePlan::new(
+        git.clone(),
+        &f.pin,
+        uuid::Uuid::new_v4(),
+        &name(),
+        WorkspaceAccess::ReadWrite,
+    )
+    .and_then(ProjectWorktreePlan::lease)
+    .unwrap();
+    assert!(matches!(
+        set.prepare(&mut review, ExistingWorktreeChoice::Ask, false),
+        Err(CommandError::Aborted)
+    ));
+    assert_eq!(review.asked, roots[..2]);
+    for root in &roots {
+        assert_eq!(git.list_worktrees(root).unwrap().len(), 1);
+        assert_eq!(
+            std::fs::read_to_string(root.join("untracked.txt")).unwrap(),
+            "untouched\n"
+        );
+    }
+}

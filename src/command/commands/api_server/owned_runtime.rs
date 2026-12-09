@@ -38,7 +38,7 @@ pub fn stop_command_containers(
     let mut stopped = 0;
     let mut failure = None;
     for handle in &handles {
-        match crate::command::commands::agents::kill::stop_and_remove_agent(runtime, handle) {
+        match crate::engine::agent_runtime::session::stop_and_remove_agent(runtime, handle) {
             Ok(_) => stopped += 1,
             Err(error) => {
                 tracing::warn!(
@@ -300,6 +300,14 @@ impl AgentRuntimeEngine for CommandOwnedRuntime {
         self.inner.reattach_after_owner_exit()
     }
 
+    fn remove_agent_checked(
+        &self,
+        handle: &AgentHandle,
+        execution: &str,
+    ) -> Result<(), EngineError> {
+        self.inner.remove_agent_checked(handle, execution)
+    }
+
     fn remove_agent(&self, id: &str) -> Result<(), EngineError> {
         self.inner.remove_agent(id)
     }
@@ -335,6 +343,16 @@ impl AgentRuntimeEngine for CommandOwnedRuntime {
         sink: &mut dyn crate::data::message::UserMessageSink,
     ) -> Result<ImportedImage, EngineError> {
         self.inner.import_image(request, sink)
+    }
+
+    fn import_image_in(
+        &self,
+        request: &ImageImportRequest,
+        env: &crate::data::config::env::EnvSnapshot,
+        sink: &mut dyn crate::data::message::UserMessageSink,
+        cancel: &crate::engine::oci::CancelToken,
+    ) -> Result<ImportedImage, EngineError> {
+        self.inner.import_image_in(request, env, sink, cancel)
     }
 
     fn import_image_cancellable(

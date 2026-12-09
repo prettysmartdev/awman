@@ -1,5 +1,5 @@
-//! Dialogs that belong to no larger family: setup and consent prompts,
-//! notices, the fatal-error modal.
+//! Dialogs that belong to no larger family: keyed prompts, notices, the
+//! fatal-error modal.
 //!
 //! Split out of `render/dialog.rs` by WI 0114 F-51: one `render_*` per
 //! dialog variant, so the 1,700-line `match` in `render_dialog` is one call
@@ -8,99 +8,17 @@
 use super::super::*;
 use crate::frontend::tui::dialogs;
 
-pub(crate) fn render_agent_setup(state: &dialogs::AgentSetupState, area: Rect, frame: &mut Frame) {
-    let title = if state.image_only {
-        format!("Build {} image?", state.agent_name)
-    } else {
-        format!("Set up {}?", state.agent_name)
-    };
-    let title_w = unicode_width::UnicodeWidthStr::width(title.as_str()) as u16 + 4;
-    let fallback_w = state
-        .fallback_name
-        .as_deref()
-        .map(unicode_width::UnicodeWidthStr::width)
-        .unwrap_or(0) as u16
-        + 22;
-    let width = title_w
-        .max(fallback_w)
-        .max(55)
-        .min(area.width.saturating_sub(4));
-    let height = if state.has_fallback && state.fallback_name.is_some() {
-        10
-    } else {
-        9
-    };
-    let dialog_area = dialogs::centered_fixed(width, height, area);
-    let inner = dialogs::render_dialog_frame(&title, Color::Yellow, dialog_area, frame);
-    let mut lines = vec![Line::from(""), Line::from("  [y] Yes   [n] No")];
-    if state.has_fallback {
-        if let Some(ref fb) = state.fallback_name {
-            lines.push(Line::from(format!("  [f] Fallback to {fb}")));
-        }
-    }
-    lines.push(Line::from(""));
-    lines.push(Line::from(Span::styled(
-        "  [Esc] Abort",
-        Style::default().fg(Color::DarkGray),
-    )));
-    frame.render_widget(Paragraph::new(lines), inner);
-}
-
+/// A Layer 2 prompt (`MountScope`) as a keyed dialog. The prompt's own
+/// dismissal answer names the Esc hint.
 pub(crate) fn render_mount_scope(state: &dialogs::MountScopeState, area: Rect, frame: &mut Frame) {
-    // Paths can be long — auto-grow to fit, but cap to area.
-    let path_w = unicode_width::UnicodeWidthStr::width(state.git_root.as_str())
-        .max(unicode_width::UnicodeWidthStr::width(state.cwd.as_str())) as u16
-        + 14; // "  Git root: " / "  CWD:      " prefixes.
-    let width = path_w.max(60).min(area.width.saturating_sub(4));
-    let dialog_area = dialogs::centered_fixed(width, 11, area);
-    let inner = dialogs::render_dialog_frame("Mount Scope", Color::Yellow, dialog_area, frame);
-    let lines: Vec<Line> = vec![
-        Line::from(format!("  Git root: {}", state.git_root)),
-        Line::from(format!("  CWD:      {}", state.cwd)),
-        Line::from(""),
-        Line::from("  [r] Mount git root"),
-        Line::from("  [c] Mount current dir only"),
-        Line::from(""),
-        Line::from(Span::styled(
-            "  [a / Esc] Abort",
-            Style::default().fg(Color::DarkGray),
-        )),
-    ];
-    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
-}
-
-pub(crate) fn render_agent_auth(state: &dialogs::AgentAuthState, area: Rect, frame: &mut Frame) {
-    let max_var_w = state
-        .env_vars
+    let prompt = &state.prompt;
+    let keys: Vec<(char, String)> = prompt
+        .choices
         .iter()
-        .map(|s| unicode_width::UnicodeWidthStr::width(s.as_str()))
-        .max()
-        .unwrap_or(0) as u16
-        + 8;
-    let agent_w = unicode_width::UnicodeWidthStr::width(state.agent_name.as_str()) as u16 + 12;
-    let width = max_var_w
-        .max(agent_w)
-        .max(55)
-        .min(area.width.saturating_sub(4));
-    let height = (state.env_vars.len() as u16 + 8)
-        .min(area.height.saturating_sub(4))
-        .max(9);
-    let dialog_area = dialogs::centered_fixed(width, height, area);
-    let inner =
-        dialogs::render_dialog_frame("Agent credentials?", Color::Yellow, dialog_area, frame);
-    let mut lines = vec![
-        Line::from(format!("  Agent: {}", state.agent_name)),
-        Line::from("  Env vars to inject:"),
-    ];
-    for var in &state.env_vars {
-        lines.push(Line::from(format!("    - {var}")));
-    }
-    lines.push(Line::from(""));
-    lines.push(Line::from(Span::styled(
-        "  [y] Accept   [n] Decline   [o] Decline once   [Esc] cancel",
-        Style::default().fg(Color::DarkGray),
-    )));
-    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+        .map(|c| (c.key, c.label.clone()))
+        .collect();
+    let dismiss = crate::command::prompts::dismiss_label(prompt);
+    render_keyed(&prompt.title, &prompt.body, &keys, &dismiss, area, frame);
 }
 
 pub(crate) fn render_loading(title: &str, area: Rect, frame: &mut Frame) {
@@ -114,57 +32,70 @@ pub(crate) fn render_loading(title: &str, area: Rect, frame: &mut Frame) {
     );
 }
 
+/// A `Custom` dialog: a Layer 2 prompt flattened to its keys.
 pub(crate) fn render_custom(
     title: &str,
     body: &str,
     keys: &[(char, String)],
+    dismiss_label: &str,
     area: Rect,
     frame: &mut Frame,
 ) {
-    let body_lines = body.lines().count() as u16;
-    let title_w = unicode_width::UnicodeWidthStr::width(title) as u16 + 4;
-    // Use display width, not byte length, so wide chars/emoji size
-    // the dialog correctly. Account for padding + borders.
-    let max_body_width = body
-        .lines()
-        .map(unicode_width::UnicodeWidthStr::width)
-        .max()
-        .unwrap_or(40) as u16;
-    let max_key_label_width = keys
+    render_keyed(title, body, keys, dismiss_label, area, frame);
+}
+
+/// The one renderer for a keyed question: its body, one line per choice
+/// under its key, and the Esc hint, labelled as Layer 2 names the dismissal
+/// (`prompts::dismiss_label`). A single-key question is an
+/// acknowledgement, so Enter takes its one choice too (see
+/// `dialog_router::handle_dialog_submit`).
+///
+/// The height counts every wrapped row at the dialog's inner width, so the
+/// Esc hint is always the last line on screen.
+fn render_keyed(
+    title: &str,
+    body: &str,
+    keys: &[(char, String)],
+    dismiss: &str,
+    area: Rect,
+    frame: &mut Frame,
+) {
+    let hint = match keys {
+        [(_, only)] => format!("  [Enter] {only}   [Esc] {dismiss}"),
+        _ => format!("  [Esc] {dismiss}"),
+    };
+    let mut text: Vec<String> = body.lines().map(|l| format!("  {l}")).collect();
+    text.push(String::new());
+    text.extend(
+        keys.iter()
+            .map(|(key, label)| format!("  {} {label}", dialogs::key_hint(*key))),
+    );
+    text.push(String::new());
+    let width = text
         .iter()
-        .map(|(_, l)| unicode_width::UnicodeWidthStr::width(l.as_str()) + 6)
+        .chain(std::iter::once(&hint))
+        .map(|l| unicode_width::UnicodeWidthStr::width(l.as_str()))
+        .chain(std::iter::once(
+            unicode_width::UnicodeWidthStr::width(title) + 4,
+        ))
         .max()
         .unwrap_or(0) as u16;
-    let width = max_body_width
-        .max(max_key_label_width)
-        .max(title_w)
-        .saturating_add(6)
+    let width = width
+        .saturating_add(4)
         .max(55)
         .min(area.width.saturating_sub(4));
-    let height = (keys.len() as u16 + body_lines + 7)
-        .min(area.height.saturating_sub(2))
-        .max(9);
-    let dialog_area = dialogs::centered_fixed(width, height, area);
-    let inner = dialogs::render_dialog_frame(title, Color::Yellow, dialog_area, frame);
-    let mut lines: Vec<Line> = body.lines().map(Line::from).collect();
-    lines.push(Line::from(""));
-    for (ch, label) in keys {
-        lines.push(Line::from(format!("  [{ch}] {label}")));
-    }
-    // Always offer an Esc hint at the bottom — Custom is also used
-    // for prompts where the natural cancel key is Esc. A single-key
-    // Custom is an acknowledgement rather than a choice, so Enter
-    // accepts it too (see `dialog_router::handle_dialog_submit`).
-    lines.push(Line::from(""));
+    let mut lines: Vec<Line> = text.into_iter().map(Line::from).collect();
     lines.push(Line::from(Span::styled(
-        if keys.len() == 1 {
-            "  [Enter] continue   [Esc] cancel"
-        } else {
-            "  [Esc] cancel"
-        },
+        hint,
         Style::default().fg(Color::DarkGray),
     )));
-    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+    let paragraph = Paragraph::new(lines).wrap(Wrap { trim: false });
+    // Two borders and two rows of padding (`render_dialog_frame`).
+    let rows = paragraph.line_count(width.saturating_sub(4).max(1)) as u16;
+    let height = rows.saturating_add(4).max(9).min(area.height);
+    let dialog_area = dialogs::centered_fixed(width, height, area);
+    let inner = dialogs::render_dialog_frame(title, Color::Yellow, dialog_area, frame);
+    frame.render_widget(paragraph, inner);
 }
 
 pub(crate) fn render_fatal_error(title: &str, body: &str, area: Rect, frame: &mut Frame) {
@@ -192,18 +123,10 @@ pub(crate) fn render_fatal_error(title: &str, body: &str, area: Rect, frame: &mu
     frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
 }
 
-pub(crate) fn render_notice(
-    title: &str,
-    body: &str,
-    copy_key: Option<&String>,
-    copy_zshrc_snippet: Option<&String>,
-    area: Rect,
-    frame: &mut Frame,
-) {
+pub(crate) fn render_notice(title: &str, body: &str, area: Rect, frame: &mut Frame) {
     let body_lines = body.lines().count() as u16;
     let title_w = unicode_width::UnicodeWidthStr::width(title) as u16 + 4;
-    // The squad key snippet contains a box-drawn banner and an indented
-    // export line; size to the widest line so neither wraps.
+    // Size to the widest line so none wraps.
     let max_body_width = body
         .lines()
         .map(unicode_width::UnicodeWidthStr::width)
@@ -214,31 +137,85 @@ pub(crate) fn render_notice(
         .saturating_add(6)
         .max(55)
         .min(area.width.saturating_sub(4));
-    // One hint line always ("[Enter] dismiss"), plus one more for
-    // each copy action this notice actually offers.
-    let hint_lines = 1 + copy_key.is_some() as u16 + copy_zshrc_snippet.is_some() as u16;
-    let height = (body_lines + 5 + hint_lines)
-        .min(area.height.saturating_sub(2))
-        .max(8);
+    // One hint line: "[Enter] dismiss".
+    let height = (body_lines + 6).min(area.height.saturating_sub(2)).max(8);
     let dialog_area = dialogs::centered_fixed(width, height, area);
     let inner = dialogs::render_dialog_frame(title, Color::Yellow, dialog_area, frame);
     let mut lines: Vec<Line> = body.lines().map(Line::from).collect();
     lines.push(Line::from(""));
-    if copy_key.is_some() {
-        lines.push(Line::from(Span::styled(
-            "  [c] copy key",
-            Style::default().fg(Color::DarkGray),
-        )));
-    }
-    if copy_zshrc_snippet.is_some() {
-        lines.push(Line::from(Span::styled(
-            "  [z] copy .zshrc snippet",
-            Style::default().fg(Color::DarkGray),
-        )));
-    }
     lines.push(Line::from(Span::styled(
         "  [Enter] dismiss",
         Style::default().fg(Color::DarkGray),
     )));
     frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ratatui::backend::TestBackend;
+    use ratatui::Terminal;
+
+    fn screen(width: u16, height: u16, draw: impl Fn(&mut Frame)) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal.draw(|frame| draw(frame)).unwrap();
+        let buffer = terminal.backend().buffer();
+        (0..height)
+            .map(|y| {
+                (0..width)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// The Esc hint is a keyed dialog's last line and is always on screen,
+    /// however long the body or narrow the terminal (a body that wrapped
+    /// used to push it below the frame).
+    #[test]
+    fn every_keyed_dialog_keeps_its_esc_hint_on_screen() {
+        let root = std::path::Path::new("/Users/someone/src/a/rather/deeply/nested/checkout");
+        let mount = dialogs::MountScopeState {
+            git_root: root.display().to_string(),
+            cwd: root.join("web").display().to_string(),
+            prompt: crate::command::prompts::mount_scope(root, &root.join("web")),
+        };
+        let long = format!("{}\n\n{}", mount.prompt.body, mount.prompt.body);
+        let keys = vec![
+            ('c', "Commit first".to_string()),
+            ('a', "Abort".to_string()),
+        ];
+        for (width, height) in [(80, 24), (60, 30), (120, 40)] {
+            let text = screen(width, height, |frame| {
+                render_mount_scope(&mount, frame.area(), frame)
+            });
+            assert!(text.contains("[Esc] Abort"), "{text}");
+            let text = screen(width, height, |frame| {
+                render_custom(
+                    "Uncommitted files",
+                    &long,
+                    &keys,
+                    "Abort",
+                    frame.area(),
+                    frame,
+                )
+            });
+            assert!(text.contains("[Esc] Abort"), "{text}");
+            let text = screen(width, height, |frame| {
+                render_custom(
+                    "Note",
+                    &long,
+                    &keys[..1],
+                    crate::command::prompts::ABORT_LABEL,
+                    frame.area(),
+                    frame,
+                )
+            });
+            assert!(
+                text.contains("[Enter] Commit first   [Esc] Cancel"),
+                "{text}"
+            );
+        }
+    }
 }

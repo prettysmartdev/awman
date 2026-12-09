@@ -88,6 +88,24 @@ fn enqueue(token: String) -> ProjectEnqueueRequest {
     }
 }
 
+#[tokio::test]
+async fn empty_writable_settings_do_not_admit_late_host_configuration() {
+    let s = crate::support::sandbox(
+        "command::project::admission::empty_writable_settings_do_not_admit_late_host_configuration",
+    );
+    let (api, seed, _, runtime) = fixture(&s);
+    let project = seed.project().unwrap().project_id;
+    let issued = service().issue(&api, project, request()).await.unwrap();
+    std::fs::create_dir_all(s.home().join(".codex")).unwrap();
+    std::fs::write(s.home().join(".codex/config.toml"), "model = 'late'\n").unwrap();
+    let error = service()
+        .enqueue(&api, project, enqueue(issued.admission_token))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), "project_admission_unsupported");
+    assert!(runtime.launches.lock().unwrap().is_empty());
+}
+
 #[cfg(not(windows))]
 #[tokio::test]
 async fn target_enqueue_restart_dequeue_and_replay_checks_use_the_sealed_plan() {
@@ -135,6 +153,10 @@ async fn target_enqueue_restart_dequeue_and_replay_checks_use_the_sealed_plan() 
         api.engines.clone(),
         Default::default(),
         api.paths.command_output_dir(&cmd.session_id, &cmd.id),
+        awman::command::dispatch::catalogue::FrontendKind::Daemon {
+            feature: awman::data::daemon_state::FeatureName::Worker,
+            listener: awman::data::daemon_state::CommandListener::Local,
+        },
     )
     .unwrap();
     let error = built
@@ -444,6 +466,10 @@ async fn a_skill_added_after_admission_never_reaches_a_queued_agent() {
         Default::default(),
         api.paths
             .command_output_dir(&commands[0].session_id, &commands[0].id),
+        awman::command::dispatch::catalogue::FrontendKind::Daemon {
+            feature: awman::data::daemon_state::FeatureName::Worker,
+            listener: awman::data::daemon_state::CommandListener::Local,
+        },
     )
     .unwrap();
     assert!(built
@@ -568,6 +594,10 @@ async fn a_sealed_prompt_job_cannot_be_reinterpreted_as_a_queued_workflow() {
         api.engines.clone(),
         Default::default(),
         s.work().join("outputs"),
+        awman::command::dispatch::catalogue::FrontendKind::Daemon {
+            feature: awman::data::daemon_state::FeatureName::Worker,
+            listener: awman::data::daemon_state::CommandListener::Local,
+        },
     )
     .err()
     .expect("a prompt-only admission cannot authorize a workflow");

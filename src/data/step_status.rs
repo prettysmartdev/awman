@@ -18,6 +18,10 @@ impl StepStatus {
         )
     }
 
+    pub fn is_failed(&self) -> bool {
+        matches!(self, StepStatus::Failed(_))
+    }
+
     pub fn label(&self) -> String {
         match self {
             StepStatus::Pending => "pending".to_string(),

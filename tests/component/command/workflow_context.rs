@@ -43,6 +43,36 @@ struct Runtime {
     container: Arc<awman::engine::container::ContainerRuntime>,
 }
 impl AgentRuntimeEngine for Runtime {
+    fn probe_agent_cli_version(
+        &self,
+        _: &str,
+        _: &awman::engine::agent::definition::CliMajorRequirement,
+    ) -> awman::engine::container::agent_version::CliVersionStatus {
+        awman::engine::container::agent_version::CliVersionStatus::Unknown {
+            reason: "test runtime".into(),
+        }
+    }
+    fn remove_agent_checked(
+        &self,
+        handle: &awman::data::session::AgentHandle,
+        execution: &str,
+    ) -> Result<(), awman::engine::error::EngineError> {
+        let _ = (handle, execution);
+        Err(awman::engine::error::EngineError::NotImplemented(
+            "identity-checked agent removal",
+        ))
+    }
+    fn import_image_in(
+        &self,
+        request: &awman::engine::agent_runtime::ImageImportRequest,
+        env: &awman::data::config::env::EnvSnapshot,
+        sink: &mut dyn awman::data::message::UserMessageSink,
+        cancel: &awman::engine::oci::CancelToken,
+    ) -> Result<awman::engine::agent_runtime::ImportedImage, awman::engine::error::EngineError>
+    {
+        let _ = env;
+        self.import_image_cancellable(request, sink, cancel)
+    }
     fn ready_agent(
         &self,
         _: &str,
@@ -53,6 +83,18 @@ impl AgentRuntimeEngine for Runtime {
     }
     fn image_exists(&self, _: &str) -> Result<bool, EngineError> {
         Ok(true)
+    }
+    /// This runtime cannot read image metadata: a repository launch keeps
+    /// its installed images with a warning (a project-owned or pinned run
+    /// would fail closed as unverifiable).
+    fn inspect_image(
+        &self,
+        _: &str,
+    ) -> Result<Option<awman::engine::container::runtime::ImageMetadata>, EngineError> {
+        Err(EngineError::UnsupportedOnRuntime {
+            runtime: "docker",
+            operation: "image inspection",
+        })
     }
     fn image_home_dir(&self, _: &str) -> Result<Option<String>, EngineError> {
         Ok(Some("/home/awman".into()))
@@ -183,6 +225,7 @@ fn workflow_flags(reference: &str, dynamic: bool) -> ExecWorkflowCommandFlags {
         yolo: false,
         yolo_authorized: false,
         auto: true,
+        auto_explicit: false,
         agent: Some("claude".into()),
         model: None,
         launch_mode: None,

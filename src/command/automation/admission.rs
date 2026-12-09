@@ -239,9 +239,6 @@ impl AdmissionCell {
     pub fn startup_satisfied(&self) -> bool {
         self.startup_satisfied
     }
-    pub fn is_stopping(&self) -> bool {
-        self.stopping || self.ended
-    }
     pub fn active_turn(&self) -> Option<(&TurnId, TurnPhase)> {
         self.turn.as_ref().map(|t| (&t.turn_id, t.phase))
     }
@@ -1075,34 +1072,6 @@ impl AdmissionCell {
             .as_ref()
             .filter(|t| &t.turn_id == turn_id)
             .and_then(|t| t.grant_epoch)
-    }
-
-    /// Ingress was authorized but its durable `WriteStarted` marker failed:
-    /// no byte is written. The turn fails and the execution stops (input is
-    /// never authorized on uncommitted state).
-    pub fn write_not_started(&mut self, turn_id: &TurnId, f: AutomationFailure) -> Vec<Effect> {
-        let before = self.snapshot.clone();
-        let mut effects = Vec::new();
-        if self
-            .turn
-            .as_ref()
-            .is_some_and(|t| &t.turn_id == turn_id && t.phase == TurnPhase::WriteStarted)
-        {
-            let turn = self.turn.take().expect("turn");
-            effects.push(self.turn_result(
-                turn,
-                TurnStatus::Failed,
-                CompletionSource::None,
-                None,
-                Some(f.clone()),
-            ));
-        }
-        if !self.stopping {
-            self.stopping = true;
-            effects.push(Effect::Stop(f));
-        }
-        self.commit(before, false, &mut effects);
-        effects
     }
 
     /// The write finished (`ok`) or failed after it may have started.

@@ -22,6 +22,8 @@ use std::collections::{BTreeMap, BTreeSet};
 struct Runtime {
     images: Mutex<BTreeMap<String, ImageMetadata>>,
     built: Mutex<Vec<BuildRequest>>,
+    /// The recipe text each build read, while it was building.
+    recipes: Mutex<Vec<String>>,
     removed: Mutex<Vec<String>>,
     fail_remove: Mutex<BTreeSet<String>>,
     hold_first: AtomicBool,
@@ -32,6 +34,27 @@ struct Runtime {
     release_build: (Mutex<bool>, std::sync::Condvar),
 }
 impl AgentRuntimeEngine for Runtime {
+    fn remove_agent_checked(
+        &self,
+        handle: &crate::data::session::AgentHandle,
+        execution: &str,
+    ) -> Result<(), crate::engine::error::EngineError> {
+        let _ = (handle, execution);
+        Err(crate::engine::error::EngineError::NotImplemented(
+            "identity-checked agent removal",
+        ))
+    }
+    fn import_image_in(
+        &self,
+        request: &crate::engine::agent_runtime::ImageImportRequest,
+        env: &crate::data::config::env::EnvSnapshot,
+        sink: &mut dyn crate::data::message::UserMessageSink,
+        cancel: &crate::engine::oci::CancelToken,
+    ) -> Result<crate::engine::agent_runtime::ImportedImage, crate::engine::error::EngineError>
+    {
+        let _ = env;
+        self.import_image_cancellable(request, sink, cancel)
+    }
     fn runtime_name(&self) -> &'static str {
         "docker"
     }
@@ -81,6 +104,15 @@ impl AgentRuntimeEngine for Runtime {
     ) -> Result<(), EngineError> {
         panic!("no agents run")
     }
+    fn probe_agent_cli_version(
+        &self,
+        _tag: &str,
+        _pin: &crate::engine::agent::definition::CliMajorRequirement,
+    ) -> crate::engine::container::agent_version::CliVersionStatus {
+        crate::engine::container::agent_version::CliVersionStatus::Unknown {
+            reason: format!("{} cannot probe images", self.runtime_name()),
+        }
+    }
     fn image_exists(&self, tag: &str) -> Result<bool, EngineError> {
         Ok(self.images.lock().unwrap().contains_key(tag))
     }
@@ -106,6 +138,7 @@ impl AgentRuntimeEngine for Runtime {
             }
         }
         on_line("contract builder output");
+        self.recipes.lock().unwrap().push(recipe.clone());
         self.built.lock().unwrap().push(request.clone());
         if self.hold_first.swap(false, Ordering::SeqCst) {
             self.build_entered.notify_one();
@@ -757,24 +790,21 @@ async fn bound_lease_preflight_reuses_prepared_agents_and_refuses_unbound_agents
     let mut session = session(&s, "bound-checkout", Some("FROM scratch\n"));
     provision(&s, &mut session, runtime.clone(), db, &lease).await;
     let engines = engines(&session, runtime.clone());
-    let paths = crate::data::RepoDockerfilePaths::new(session.git_root());
     let mut sink = CleanSink(Default::default());
     crate::command::commands::workflow_preflight::ensure_agent_image(
         &engines,
-        session.git_root(),
-        &paths,
         "claude",
         &session,
+        &Default::default(),
         &mut sink,
     )
     .await
     .unwrap();
     let error = crate::command::commands::workflow_preflight::ensure_agent_image(
         &engines,
-        session.git_root(),
-        &paths,
         "codex",
         &session,
+        &Default::default(),
         &mut sink,
     )
     .await
@@ -915,4 +945,58 @@ async fn lease_dockerfiles_cannot_read_symlinks_or_paths_outside_the_checkout() 
         std::fs::remove_file(&path).unwrap();
         std::fs::write(&path, "FROM scratch\n").unwrap();
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lease_builds_use_staged_copies_of_the_bytes_their_labels_hash() {
+    use crate::data::image_inputs::{agent_inputs_hash, project_inputs, DirBuildContext};
+    let s = TestSandbox::for_test(TestCase::component("command::worker::image_contracts::lease_builds_use_staged_copies_of_the_bytes_their_labels_hash"));
+    let runtime = Arc::new(Runtime::default());
+    let db = db(&s);
+    let record = lease(&db, "staged");
+    let project = "FROM debian:stable\nRUN echo base\n";
+    let mut session = session(&s, "staged-checkout", Some(project));
+    provision(&s, &mut session, runtime.clone(), db.clone(), &record).await;
+    let built = runtime.built.lock().unwrap().clone();
+    let recipes = runtime.recipes.lock().unwrap().clone();
+    assert_eq!(built.len(), 2);
+    for request in &built {
+        assert_eq!(
+            request.staged_recipe.as_deref(),
+            Some(request.dockerfile.as_path()),
+            "{} builds a private staged copy",
+            request.reference
+        );
+        assert!(!request.dockerfile.starts_with(session.git_root()));
+        assert!(!request.dockerfile.exists(), "the staged copy is removed");
+    }
+    // The project build read exactly the bytes its label (and its
+    // content-keyed tag) hashes.
+    assert_eq!(recipes[0], project);
+    let hash = project_inputs(
+        Some(project.as_bytes()),
+        &DirBuildContext::new(session.git_root()),
+    )
+    .hash;
+    assert_eq!(built[0].labels[INPUTS_LABEL], hash.as_str());
+    assert_eq!(
+        session.lease_images().unwrap().project,
+        crate::data::image_tags::lease_project_image_tag(
+            &RepoKey::for_repo(Some(&record.item.repo.url), session.git_root()),
+            &hash
+        )
+    );
+    // The agent build is pinned to the lease's project image and labelled
+    // with the hash of the saved recipe on that image.
+    let project_id = runtime.images.lock().unwrap()[&built[0].reference]
+        .id
+        .clone();
+    assert_eq!(recipes[1], format!("FROM {project_id}\nRUN echo agent\n"));
+    assert_eq!(
+        built[1].labels[INPUTS_LABEL],
+        agent_inputs_hash(b"FROM awman-original:latest\nRUN echo agent\n", &project_id).as_str()
+    );
+    // Close the store and session first: Windows cannot remove open files.
+    drop((session, db, runtime));
+    s.finish();
 }

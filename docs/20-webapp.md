@@ -39,7 +39,7 @@ interactive terminal on the daemon's computer:
 awman link web-<code>
 ```
 
-Review the requesting origin and approve the request at the CLI prompt. A
+Review the requesting origin and approve the request at the CLI prompt by typing **y**. Typing **n**, an empty answer, Esc or the end of input denies it; anything else is asked again. Ctrl+C stops `awman link` without sending a decision. A
 browser grant authorizes that browser for the engine on that listener. Grants
 last twelve hours and are dropped when the daemon stops. Within those twelve
 hours, reloading the page does not need a new approval; see
@@ -342,6 +342,12 @@ is available as a button. When a text input has focus, the browser keeps
 switch tabs. The in-app shortcut list shows available alternatives. The web
 app does not use the TUI's **Ctrl+P** for projects; the browser keeps it, and
 you use the [project strip](#the-project-strip) instead.
+
+An engine question answers to its own keys, the same ones the TUI and the CLI
+use (for the mount-scope question, **r** mounts the Git root, **c** the current
+directory and **a** aborts). Keys are case-sensitive, and while a question is
+open the shortcut list shows its keys first. Esc gives the question's
+dismissal answer, which its button names.
 
 The **Stop** button in the command box and **Actions → Stop command** always
 stop the running command (a workflow asks for confirmation first). **Ctrl+C** copies selected

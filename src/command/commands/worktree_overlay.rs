@@ -25,3 +25,19 @@ pub(crate) fn worktree_git_overlay(
         permission: crate::engine::container::options::OverlayPermission::ReadWrite,
     }))
 }
+
+/// The worktree Git overlay as an agent container's command mount, on a
+/// Unix host. The Git directory is mounted at its host-absolute path, which
+/// a Windows host cannot spell in a Linux guest (and the worktree's pointer
+/// names a drive path no guest resolves), so workflow agents there run
+/// without it, as they did before steps received it; host-side phases still
+/// get the overlay.
+pub(crate) fn agent_git_mount(
+    overlay: &crate::engine::container::options::OverlaySpec,
+) -> Option<crate::engine::overlay::DirectorySpec> {
+    cfg!(unix).then(|| crate::engine::overlay::DirectorySpec {
+        host: overlay.host_path.to_string_lossy().into_owned(),
+        container: overlay.container_path.to_string_lossy().into_owned(),
+        permission: overlay.permission,
+    })
+}

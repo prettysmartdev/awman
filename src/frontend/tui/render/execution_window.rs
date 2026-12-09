@@ -294,7 +294,13 @@ fn render_agents_dashboard(tab: &tabs::Tab, area: Rect, frame: &mut Frame) {
         Paragraph::new(vec![
             Line::from(""),
             Line::from(Span::styled(footer, dim)),
-            Line::from(Span::styled(format!(" Tip: {}", overview.tip), dim)),
+            Line::from(Span::styled(
+                format!(
+                    " Tip: {}",
+                    crate::frontend::tui::tips::dashboard_tip(overview.tip_seed)
+                ),
+                dim,
+            )),
         ]),
         chunks[2],
     );

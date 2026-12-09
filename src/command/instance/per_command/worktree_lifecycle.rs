@@ -1,67 +1,39 @@
-//! `WorktreeLifecycleFrontend` impl for the TUI.
+//! `WorktreeLifecycleFrontend` impl for the instance host (TUI, web and
+//! relayed CLI). Every question is a Layer 2 prompt (`command::prompts`)
+//! drawn by `pick_from_keyed_prompt`; a relayed headless CLI answers from its
+//! profile instead.
 
 use std::path::Path;
 
 use crate::command::commands::worktree_lifecycle::{
-    dirty_merge_target_body, dirty_target_commit_message, existing_worktree_body,
-    DirtyMergeTargetDecision, ExistingWorktreeDecision, MergeFailure, PostWorkflowWorktreeAction,
-    PostWorkflowWorktreePrompt, PreWorktreeDecision, WorktreeLifecycleFrontend, WorktreeMergeMode,
-    DIRTY_COMMIT_PROMPT, DIRTY_COMMIT_TITLE, DIRTY_MERGE_TARGET_KEYS, DIRTY_MERGE_TARGET_TITLE,
-    EXISTING_WORKTREE_KEYS, EXISTING_WORKTREE_TITLE, MERGE_FIX_PROMPT_OUTPUT_LINES,
+    DirtyMergeTargetChoice, DirtyMergeTargetDecision, ExistingWorktreeDecision, MergeFailure,
+    PostWorkflowWorktreeAction, PostWorkflowWorktreePrompt, PreWorktreeChoice, PreWorktreeDecision,
+    WorktreeLifecycleFrontend, WorktreeMergeMode,
 };
 use crate::command::error::CommandError;
 use crate::command::instance::frontend::InstanceCommandFrontend;
-use crate::data::dialog::{DialogRequest, DialogResponse};
+use crate::command::prompts;
 use crate::data::message::UserMessageSink;
-
-fn format_file_list(files: &[String]) -> String {
-    let shown: Vec<&str> = files.iter().take(10).map(|s| s.as_str()).collect();
-    let mut body = shown.join("\n");
-    if files.len() > 10 {
-        body.push_str(&format!("\n... and {} more", files.len() - 10));
-    }
-    body
-}
 
 impl WorktreeLifecycleFrontend for InstanceCommandFrontend {
     fn ask_pre_worktree_uncommitted_files(
         &mut self,
+        repository: &std::path::Path,
         files: &[String],
         suggested_message: &str,
     ) -> Result<PreWorktreeDecision, CommandError> {
         if let Some(defaults) = self.cli_defaults() {
             return Ok(defaults.pre_worktree_uncommitted_files(suggested_message));
         }
-        let file_list = format_file_list(files);
-        let body = format!("{} uncommitted file(s):\n\n{}", files.len(), file_list);
-        let response = self.ask_dialog(DialogRequest::Custom {
-            title: "Uncommitted files".into(),
-            body,
-            keys: vec![
-                ('c', "Commit first".into()),
-                ('u', "Use last commit".into()),
-                ('a', "Abort".into()),
-            ],
-        })?;
-        Ok(match response {
-            DialogResponse::Char('c') => {
-                let msg_response = self.ask_dialog(DialogRequest::TextInput {
-                    title: "Commit message".into(),
-                    prompt: "Enter commit message (or press Enter to accept):".into(),
-                    default_text: Some(suggested_message.to_string()),
-                })?;
-                match msg_response {
-                    DialogResponse::Text(msg) if !msg.is_empty() => {
-                        PreWorktreeDecision::Commit { message: msg }
-                    }
-                    _ => PreWorktreeDecision::Commit {
-                        message: suggested_message.to_string(),
-                    },
-                }
+        let choice =
+            self.pick_from_keyed_prompt(&prompts::pre_worktree_uncommitted(repository, files))?;
+        let message = match choice {
+            PreWorktreeChoice::Commit => {
+                self.ask_text_prompt(&prompts::commit_message(suggested_message))?
             }
-            DialogResponse::Char('u') => PreWorktreeDecision::UseLastCommit,
-            _ => PreWorktreeDecision::Abort,
-        })
+            _ => None,
+        };
+        Ok(choice.decide(message))
     }
 
     fn ask_existing_worktree(
@@ -72,18 +44,7 @@ impl WorktreeLifecycleFrontend for InstanceCommandFrontend {
         if let Some(defaults) = self.cli_defaults() {
             return Ok(defaults.existing_worktree());
         }
-        let response = self.ask_dialog(DialogRequest::Custom {
-            title: EXISTING_WORKTREE_TITLE.into(),
-            body: existing_worktree_body(path, branch),
-            keys: EXISTING_WORKTREE_KEYS
-                .iter()
-                .map(|(key, label)| (*key, (*label).into()))
-                .collect(),
-        })?;
-        Ok(match response {
-            DialogResponse::Char('n') => ExistingWorktreeDecision::Recreate,
-            _ => ExistingWorktreeDecision::Resume,
-        })
+        self.pick_from_keyed_prompt(&prompts::existing_worktree(path, branch))
     }
 
     fn report_worktree_resumed(&mut self, path: &Path, _branch: &str) {
@@ -109,75 +70,30 @@ impl WorktreeLifecycleFrontend for InstanceCommandFrontend {
         if let Some(defaults) = self.cli_defaults() {
             return Ok(defaults.post_workflow_action(prompt));
         }
-        let response = self.ask_dialog(DialogRequest::Custom {
-            title: prompt.title.clone(),
-            body: prompt.body.clone(),
-            keys: vec![
-                ('m', prompt.merge_label.clone()),
-                ('d', prompt.discard_label.clone()),
-                ('k', prompt.keep_label.clone()),
-            ],
-        })?;
-        Ok(match response {
-            DialogResponse::Char('m') => PostWorkflowWorktreeAction::Merge,
-            DialogResponse::Char('d') => PostWorkflowWorktreeAction::Discard,
-            _ => PostWorkflowWorktreeAction::Keep,
-        })
+        self.pick_from_keyed_prompt(&prompts::post_workflow_action(prompt))
     }
 
+    /// A dismissed message box commits nothing.
     fn ask_worktree_commit_before_merge(
         &mut self,
-        _branch: &str,
+        branch: &str,
         files: &[String],
         suggested_message: &str,
     ) -> Result<Option<String>, CommandError> {
         if let Some(defaults) = self.cli_defaults() {
             return Ok(defaults.worktree_commit_before_merge(suggested_message));
         }
-        let file_list = format_file_list(files);
-        let body = format!(
-            "{} uncommitted file(s) will be committed before merge:\n{}",
-            files.len(),
-            file_list
-        );
-        self.messages.info(body);
-        let response = self.ask_dialog(DialogRequest::YesNo {
-            title: "Commit before merge?".into(),
-            body: "Commit uncommitted files before merging?".into(),
-        })?;
-        if matches!(response, DialogResponse::Yes | DialogResponse::Char('y')) {
-            let msg_response = self.ask_dialog(DialogRequest::TextInput {
-                title: "Commit message".into(),
-                prompt: "Enter commit message (or press Enter to accept):".into(),
-                default_text: Some(suggested_message.to_string()),
-            })?;
-            match msg_response {
-                DialogResponse::Text(msg) if !msg.is_empty() => Ok(Some(msg)),
-                _ => Ok(Some(suggested_message.to_string())),
-            }
-        } else {
-            Ok(None)
+        if !self.pick_from_keyed_prompt(&prompts::worktree_commit_before_merge(branch, files))? {
+            return Ok(None);
         }
+        self.ask_text_prompt(&prompts::commit_message(suggested_message))
     }
 
     fn ask_merge_mode(&mut self, branch: &str) -> Result<WorktreeMergeMode, CommandError> {
         if let Some(defaults) = self.cli_defaults() {
             return Ok(defaults.merge_mode());
         }
-        let response = self.ask_dialog(DialogRequest::Custom {
-            title: "Merge mode".into(),
-            body: format!("How should branch '{branch}' be merged into the main branch?"),
-            keys: vec![
-                ('m', "Merge (no squash)".into()),
-                ('s', "Squash".into()),
-                ('l', "Leave branch alone".into()),
-            ],
-        })?;
-        Ok(match response {
-            DialogResponse::Char('m') => WorktreeMergeMode::Merge,
-            DialogResponse::Char('s') => WorktreeMergeMode::Squash,
-            _ => WorktreeMergeMode::LeaveBranch,
-        })
+        self.pick_from_keyed_prompt(&prompts::merge_mode(branch))
     }
 
     fn ask_dirty_merge_target(
@@ -189,40 +105,22 @@ impl WorktreeLifecycleFrontend for InstanceCommandFrontend {
         if let Some(defaults) = self.cli_defaults() {
             return Ok(defaults.dirty_merge_target());
         }
-        let response = self.ask_dialog(DialogRequest::Custom {
-            title: DIRTY_MERGE_TARGET_TITLE.into(),
-            body: dirty_merge_target_body(target_branch, files),
-            keys: DIRTY_MERGE_TARGET_KEYS
-                .iter()
-                .map(|(key, label)| (*key, (*label).into()))
-                .collect(),
-        })?;
-        Ok(match response {
-            DialogResponse::Char('c') => {
-                let msg_response = self.ask_dialog(DialogRequest::TextInput {
-                    title: DIRTY_COMMIT_TITLE.into(),
-                    prompt: DIRTY_COMMIT_PROMPT.into(),
-                    default_text: Some(suggested_message.to_string()),
-                })?;
-                dirty_target_commit_response(msg_response, suggested_message)
+        let choice =
+            self.pick_from_keyed_prompt(&prompts::dirty_merge_target(target_branch, files))?;
+        let message = match choice {
+            DirtyMergeTargetChoice::Commit => {
+                self.ask_text_prompt(&prompts::commit_message(suggested_message))?
             }
-            DialogResponse::Char('s') => DirtyMergeTargetDecision::Stash,
-            _ => DirtyMergeTargetDecision::Abort,
-        })
+            _ => None,
+        };
+        Ok(choice.decide(message))
     }
 
     fn ask_launch_merge_fix_agent(&mut self, failure: &MergeFailure) -> Result<bool, CommandError> {
         if let Some(defaults) = self.cli_defaults() {
             return Ok(defaults.launch_merge_fix_agent());
         }
-        let response = self.ask_dialog(DialogRequest::YesNo {
-            title: failure.prompt_title(),
-            body: failure.prompt_body(MERGE_FIX_PROMPT_OUTPUT_LINES),
-        })?;
-        Ok(matches!(
-            response,
-            DialogResponse::Yes | DialogResponse::Char('y')
-        ))
+        self.pick_from_keyed_prompt(&prompts::merge_fix_launch(failure))
     }
 
     fn confirm_worktree_cleanup(
@@ -233,17 +131,7 @@ impl WorktreeLifecycleFrontend for InstanceCommandFrontend {
         if let Some(defaults) = self.cli_defaults() {
             return Ok(defaults.confirm_worktree_cleanup());
         }
-        let response = self.ask_dialog(DialogRequest::YesNo {
-            title: "Clean up worktree?".into(),
-            body: format!(
-                "Delete worktree at {} and branch '{branch}'?",
-                path.display()
-            ),
-        })?;
-        Ok(matches!(
-            response,
-            DialogResponse::Yes | DialogResponse::Char('y')
-        ))
+        self.pick_from_keyed_prompt(&prompts::worktree_cleanup(branch, path))
     }
 
     fn report_merge_conflict(&mut self, branch: &str, worktree_path: &Path, _git_root: &Path) {
@@ -266,15 +154,5 @@ impl WorktreeLifecycleFrontend for InstanceCommandFrontend {
             "Worktree kept at {} (branch: {branch})",
             path.display()
         ));
-    }
-}
-
-fn dirty_target_commit_response(
-    response: DialogResponse,
-    suggested: &str,
-) -> DirtyMergeTargetDecision {
-    match response {
-        DialogResponse::Text(text) => dirty_target_commit_message(Some(&text), suggested),
-        _ => dirty_target_commit_message(None, suggested),
     }
 }

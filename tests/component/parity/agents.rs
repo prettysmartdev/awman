@@ -255,15 +255,23 @@ pub async fn agent_selects_its_own_definition(
         args.extend_from_slice(extra);
         args.push("hello");
         let (exit, text) = run(&s, &env, &repo, &args);
-        assert_eq!(exit, Exit::Code(0), "{agent} {extra:?}: {text}");
         let calls = calls_since(&w.docker, m);
         let launched = launches(&calls);
+        // OpenCode 1.x has no --yolo: an explicit one is refused before
+        // launch, as invalid usage.
+        if agent == "opencode" && !extra.is_empty() {
+            assert_eq!(exit, Exit::Code(2), "{text}");
+            assert!(text.contains("no equivalent of --yolo"), "{text}");
+            assert!(launched.is_empty(), "{calls:#?}");
+            continue;
+        }
+        assert_eq!(exit, Exit::Code(0), "{agent} {extra:?}: {text}");
         assert_eq!(launched.len(), 1, "{agent}: {calls:#?}");
         let shape = launch_shape(launched[0]);
         assert_eq!(shape["image"], tag.as_str());
         let yolo = !extra.is_empty();
         let expected: Vec<&str> = match (agent, yolo) {
-            // 1.x: unchanged; --yolo has never mapped to a flag.
+            // 1.x: no mode flag (an explicit --yolo was refused above).
             ("opencode", _) => vec!["opencode", "run", "hello"],
             // 2.x: always standalone; the seed arrives on stdin.
             ("opencode-v2", false) => vec!["opencode", "--standalone", "run"],

@@ -241,6 +241,16 @@ struct ActiveParallelStep {
     /// (`StuckStep`) or an OSC 7501 report (`AgentDone` / `AgentBlocked` /
     /// `AgentError`). Meaningless while `yolo_deadline` is `None`.
     countdown_kind: CountdownKind,
+    /// An `AgentDone` countdown armed while the user was interacting with
+    /// this agent (active-tab suppression): not shown to the frontend yet,
+    /// and started at full length once the user is quiet. A countdown that
+    /// is already shown is never held.
+    countdown_deferred: bool,
+    /// The report whose countdown the user dismissed (Esc, or Ctrl-W to the
+    /// board). A repeat of it (same transition) does not arm a new
+    /// countdown; any other report forgets the dismissal, so the agent's
+    /// next genuine `done` counts down again.
+    countdown_dismissed_for: Option<EffectiveStatus>,
     /// Watches for output during a parallel `AgentError` countdown.
     output_watch: Option<program_status::OutputWatch>,
     /// The agent's latest OSC 7501 status (WI 0141), shown on boards opened
@@ -986,8 +996,8 @@ impl WorkflowEngine {
     /// `abort_on_failure_triggered`, so the command layer still runs teardown
     /// in its cancelled mode. Idempotent: a second call finds no live
     /// containers and only re-reports.
-    pub fn cancel_run(&mut self) -> Result<WorkflowOutcome, EngineError> {
-        self.stop_active_agents();
+    pub async fn cancel_run(&mut self) -> Result<WorkflowOutcome, EngineError> {
+        self.stop_active_agents().await;
         self.abort_on_failure_triggered = false;
         self.msg_warning("Workflow cancelled");
         for s in &self.workflow.steps {
@@ -1004,28 +1014,27 @@ impl WorkflowEngine {
         Ok(outcome)
     }
 
-    /// Kill every container still in `active_steps` and stop it through the
-    /// runtime, the way `awman agents kill` does. The `CancelHandle` unblocks
-    /// the wait task; `stop_agent` is what makes the container actually die.
-    fn stop_active_agents(&mut self) {
+    /// Stop every container still in `active_steps` by the factory's one
+    /// stop sequence (interrupt, then stop and remove); a failed stop is
+    /// shown to the user.
+    async fn stop_active_agents(&mut self) {
         let slots: Vec<ActiveParallelStep> = self.active_steps.drain(..).collect();
-        for slot in &slots {
-            if let Some(ch) = &slot.cancel_handle {
-                let _ = ch.cancel();
-            } else if let Some(exec) = &slot.execution {
-                let _ = exec.cancel();
-            }
+        for slot in slots {
             if slot.yolo_deadline.is_some() {
                 self.frontend
                     .parallel_step_yolo_countdown_finished(&slot.step_name);
             }
-            if let Err(e) = self.agent_factory.stop_agent(&slot.handle) {
-                tracing::warn!(
-                    step = %slot.step_name,
-                    container = %slot.container_name,
-                    error = %e,
-                    "cancel: stopping the step container failed"
-                );
+            let interrupt = slot.cancel_handle.or_else(|| {
+                slot.execution
+                    .as_ref()
+                    .and_then(AgentExecution::cancel_handle)
+            });
+            if let Err(e) = self.agent_factory.stop_agent(&slot.handle, interrupt).await {
+                let error = self.redaction.redact(&e.to_string());
+                self.msg_warning(format!(
+                    "cancel: stopping step '{}' ({}) failed; it may still be running: {error}",
+                    slot.step_name, slot.container_name
+                ));
             }
         }
     }
@@ -1052,7 +1061,7 @@ impl WorkflowEngine {
 
         loop {
             if self.cancel_requested() {
-                return self.cancel_run();
+                return self.cancel_run().await;
             }
             if self.state.is_complete() && self.requires_final_review() {
                 match self.review_completed_workflow().await? {

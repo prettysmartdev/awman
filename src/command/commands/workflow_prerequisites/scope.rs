@@ -72,7 +72,8 @@ impl PrerequisiteScope {
             | PushAuthHttps { .. }
             | GitHubToken { .. }
             | PushedBranch
-            | NotDetachedHead => false,
+            | NotDetachedHead
+            | WorkItemSelection => false,
         }
     }
 

@@ -340,12 +340,14 @@ impl WorkflowPrerequisiteFlow {
         session: &Session,
         options: WorkflowPrerequisiteFlowOptions,
     ) -> Self {
-        let data_home = crate::data::fs::data_paths::data_home(session.env()).ok();
+        let data_home = crate::data::fs::data_paths::data_home(session.env())
+            .ok()
+            .map(PathBuf::from);
         let grant_store = data_home.as_deref().map(PrerequisiteGrantStore::load);
         let home = session
             .env()
             .home_dir()
-            .unwrap_or_else(|| PathBuf::from("/"));
+            .map_or_else(|| PathBuf::from("/"), PathBuf::from);
         Self {
             workflow_git_source: Self::capture_git_source(
                 engines,
@@ -723,7 +725,11 @@ impl WorkflowPrerequisiteFlow {
                 .checks
                 .iter()
                 .filter(|check| {
-                    !matches!(check.prerequisite, WorkflowPrerequisite::AgentImage { .. })
+                    !matches!(
+                        check.prerequisite,
+                        WorkflowPrerequisite::AgentImage { .. }
+                            | WorkflowPrerequisite::WorkItemSelection
+                    )
                 })
                 .map(
                     |check| crate::data::workflow_prerequisites::PrerequisiteNeed {
@@ -885,7 +891,7 @@ impl WorkflowPrerequisiteFlow {
                 _ => "origin".into(),
             };
             let resolution = match &check.prerequisite {
-                WorkflowPrerequisite::AgentImage { .. } => Resolution::Unchanged,
+                WorkflowPrerequisite::AgentImage { .. } | WorkflowPrerequisite::WorkItemSelection => Resolution::Unchanged,
                 WorkflowPrerequisite::GitIdentity => {
                     self.resolve_identity(&check, &mut grants, frontend, can_ask)?
                 }

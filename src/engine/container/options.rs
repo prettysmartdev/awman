@@ -3,6 +3,9 @@
 //! Each supported container launch setting has a typed variant. Adding an
 //! option requires one variant and one branch in `ResolvedContainerOptions::ingest`.
 
+mod project_skills;
+pub use project_skills::{ProjectSkillMask, SettingsSkillMount, SkillMaskRefusal};
+
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -202,6 +205,8 @@ pub enum ContainerOption {
     ProgramStatus(crate::engine::agent_runtime::program_status::ProgramStatusBridgeConfig),
     /// Retain an execution-private source whose overlay was emitted separately.
     RetainMountGuard(MountGuard),
+    ProjectSkillMask(ProjectSkillMask),
+    SettingsSkillMount(SettingsSkillMount),
     Image(ImageRef),
     Entrypoint(Entrypoint),
     Overlay(OverlaySpec),
@@ -297,7 +302,7 @@ pub enum ContainerOption {
     /// Per-agent mode flags (yolo, auto, plan) — emitted as literal argv
     /// strings after the entrypoint in `build_run_argv`.
     AgentModeFlags(Vec<String>),
-    /// User-configured extra agent arguments (`agentFlags` / `--agent-flag`) —
+    /// User-configured extra agent arguments (`agents.flags` / `--agent-flag`) —
     /// appended after every awman-generated agent flag and before the seeded
     /// prompt.
     AgentFlags(Vec<String>),
@@ -540,6 +545,8 @@ pub(crate) const OUTPUT_SECRET_ENV_LABEL: &str = "awman.output-secret-env";
 #[derive(Debug, Clone, Default)]
 pub struct ResolvedContainerOptions {
     pub project_workspace: Option<crate::data::project::ProjectLaunchView>,
+    pub project_skill_masks: Vec<ProjectSkillMask>,
+    pub settings_skill_mounts: Vec<SettingsSkillMount>,
     pub mount_guard: Option<crate::data::mount_authority::MountSourceGuard>,
     pub output_redaction: crate::engine::auth::redaction::RedactionSet,
     pub host_env: Option<crate::data::config::env::EnvSnapshot>,
@@ -975,6 +982,17 @@ impl ResolvedContainerOptions {
             });
         }
         let expected = project_mounts(view.plan());
+        for mask in &self.project_skill_masks {
+            mask.verify(view)?;
+            if mounts.iter().filter(|m| *m == mask.overlay()).count() != 1 {
+                return Err(bad("project skill mask is missing or duplicated"));
+            }
+        }
+        let is_mask = |mount: &OverlaySpec| {
+            self.project_skill_masks
+                .iter()
+                .any(|m| m.overlay() == mount)
+        };
         for required in &expected {
             let actual: Vec<_> = mounts
                 .iter()
@@ -996,7 +1014,10 @@ impl ResolvedContainerOptions {
             // Only the plan's own repository mounts live under
             // `/workspace/repos`; any other mount there would look like an
             // unlisted repository (security review L11).
-            if a.container_path.starts_with("/workspace/repos") && !expected.contains(a) {
+            if a.container_path.starts_with("/workspace/repos")
+                && !expected.contains(a)
+                && !is_mask(a)
+            {
                 return Err(bad(
                     "only the project's repositories may be mounted under /workspace/repos",
                 ));
@@ -1005,7 +1026,20 @@ impl ResolvedContainerOptions {
                 if a.container_path.starts_with(&b.container_path)
                     || b.container_path.starts_with(&a.container_path)
                 {
-                    return Err(bad("project mount destinations overlap"));
+                    let masked_child = (is_mask(a)
+                        && expected.contains(b)
+                        && a.container_path.starts_with(&b.container_path))
+                        || (is_mask(b)
+                            && expected.contains(a)
+                            && b.container_path.starts_with(&a.container_path));
+                    if !masked_child
+                        && !self
+                            .settings_skill_mounts
+                            .iter()
+                            .any(|pair| pair.allows(a, b))
+                    {
+                        return Err(bad("project mount destinations overlap"));
+                    }
                 }
                 let ah =
                     std::fs::canonicalize(&a.host_path).unwrap_or_else(|_| a.host_path.clone());
@@ -1112,6 +1146,10 @@ impl ResolvedContainerOptions {
             &lookup,
         )?;
         r.register_output_secrets();
+        // Parent settings directories must be mounted before their immutable
+        // skill children on every container backend.
+        r.overlays
+            .sort_by_key(|mount| mount.container_path.components().count());
         r.validate()?;
         // Render through the existing shared argv tail on every container
         // backend. ACP and interactive launches never receive structured flags.
@@ -1149,6 +1187,12 @@ impl ResolvedContainerOptions {
             }
             ContainerOption::ProgramStatus(config) => self.program_status = config,
             ContainerOption::RetainMountGuard(guard) => self.prompt_files.push(guard),
+            ContainerOption::ProjectSkillMask(mask) => {
+                self.overlays.push(mask.overlay().clone());
+                self.prompt_files.push(mask.guard().clone());
+                self.project_skill_masks.push(mask);
+            }
+            ContainerOption::SettingsSkillMount(pair) => self.settings_skill_mounts.push(pair),
             ContainerOption::Image(v) => self.image = Some(v),
             ContainerOption::Entrypoint(v) => self.entrypoint = Some(v),
             ContainerOption::Overlay(v) => self.overlays.push(v),
@@ -1594,7 +1638,7 @@ pub fn awman_state_roots(
 ) -> Result<Vec<PathBuf>, crate::engine::error::EngineError> {
     let config = crate::data::fs::data_paths::config_home(env)?;
     let data = crate::data::fs::data_paths::data_home(env)?;
-    Ok(vec![config.join("projects"), config, data])
+    Ok(vec![config.join("projects"), config, data.into()])
 }
 
 /// The shared knowledge stores (`<awman home>/context/global` and

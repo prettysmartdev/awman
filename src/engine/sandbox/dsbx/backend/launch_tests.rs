@@ -141,7 +141,9 @@ impl Fixture {
     }
 
     fn data_home(&self) -> PathBuf {
-        crate::data::fs::data_paths::data_home(&self.snapshot).unwrap()
+        crate::data::fs::data_paths::data_home(&self.snapshot)
+            .unwrap()
+            .into()
     }
 
     /// Calls since the last `reset_calls`, one argv string per call.
@@ -391,7 +393,7 @@ fn fresh_launch_creates_registers_applies_and_only_then_runs_the_agent() {
     );
     assert_eq!(
         calls[6],
-        format!("run --name {name} -e AWMAN_LAUNCH_ID -e PLAIN -e TERM -- --print hello")
+        format!("run --name {name} -e AWMAN_LAUNCH_ID -e PLAIN -e TERM -- --print -- hello")
     );
     // The secret travelled on stdin only, never in argv or any message.
     assert_eq!(

@@ -7,7 +7,6 @@ use crate::command::error::CommandError;
 use crate::data::config::config_json::set_config_field;
 use crate::data::config::file::{global_config_path, ConfigFile, FileKind};
 use crate::data::daemon_state::FeatureName;
-use crate::data::dialog::{DialogRequest, DialogResponse};
 use crate::data::message::UserMessageSink;
 use crate::data::session::Session;
 use crate::engine::daemon::executor::{ExecutorSnapshot, Permit, SharedExecutor};
@@ -16,6 +15,17 @@ use super::frontend::InstanceCommandFrontend;
 
 const HOST_KEY: &str = "daemon.maxConcurrentJobs";
 const ENGINE_KEY: &str = "daemon.features.engine.maxConcurrentJobs";
+
+/// An answer to `command::prompts::engine_capacity`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CapacityChoice {
+    /// Save higher limits and continue.
+    Increase,
+    /// Wait for a running job to finish.
+    Wait,
+    /// Cancel this command.
+    Cancel,
+}
 
 /// Called on the command worker, never on a Tokio worker or the UI thread.
 pub(super) async fn acquire(
@@ -44,25 +54,15 @@ pub(super) async fn acquire(
         if changes.is_empty() {
             continue;
         }
-        let settings = changes
-            .iter()
-            .map(|(key, value)| format!("{key} = {value}"))
-            .collect::<Vec<_>>()
-            .join("\n");
-        let response = frontend.ask_dialog(DialogRequest::Custom {
-            title: "Engine capacity reached".into(),
-            body: format!(
-                "This command has not started.\nEngine jobs: {} / {}\nAll daemon jobs: {} / {}\n\nIncrease capacity and continue?\nThese limits will be saved globally and applied now:\n{settings}\n\nOr wait for a job to finish, or cancel this command.",
-                engine.running, engine.share, running, snapshot.cap,
-            ),
-            keys: vec![
-                ('i', "Increase and continue".into()),
-                ('w', "Wait for a slot".into()),
-                ('c', "Cancel".into()),
-            ],
-        })?;
-        match response {
-            DialogResponse::Char('i') => {
+        let prompt = crate::command::prompts::engine_capacity(
+            engine.running,
+            engine.share,
+            running,
+            snapshot.cap,
+            &changes,
+        );
+        match frontend.pick_from_keyed_prompt(&prompt)? {
+            CapacityChoice::Increase => {
                 increase(session, reloader, &changes)?;
                 let applied = executor.snapshot();
                 if changes.iter().any(|(key, value)| {
@@ -79,8 +79,8 @@ pub(super) async fn acquire(
                 }
                 // Recheck admission; another command may have taken the slot.
             }
-            DialogResponse::Char('w') => return wait(executor, frontend).await,
-            _ => return Err(CommandError::Aborted),
+            CapacityChoice::Wait => return wait(executor, frontend).await,
+            CapacityChoice::Cancel => return Err(CommandError::Aborted),
         }
     }
 }
@@ -155,6 +155,7 @@ mod tests {
     use crate::command::dispatch::{catalogue::CommandCatalogue, parsed_input::parse};
     use crate::command::instance::{feeds::TabCommandFeeds, frontend::DialogChannels};
     use crate::data::config::env::EnvSnapshot;
+    use crate::data::dialog::{DialogRequest, DialogResponse};
     use crate::data::session::SessionOpenOptions;
     use crate::engine::agent_runtime::frontend::AgentIo;
     use awman_test_support::{TestCase, TestSandbox};

@@ -290,14 +290,17 @@ impl ContainerRuntime {
 
     /// Build a container image, streaming output line-by-line through
     /// `on_line`. Returns an error when the build fails or the backend
-    /// cannot build images.
+    /// cannot build images. The request carries its own labels: image prep
+    /// hashes the staged recipe it builds and sets them
+    /// ([`BuildRequest::with_inputs`]); nothing is re-read here.
+    ///
+    /// [`BuildRequest::with_inputs`]: crate::engine::container::BuildRequest::with_inputs
     pub fn build_image(
         &self,
         request: &crate::engine::container::BuildRequest,
         on_line: &mut dyn FnMut(&str),
     ) -> Result<(), EngineError> {
-        let request = crate::engine::image_prep::label_runtime_build(self, request)?;
-        self.backend.build_image(&request, on_line)
+        self.backend.build_image(request, on_line)
     }
 
     pub fn inspect_image(&self, tag: &str) -> Result<Option<ImageMetadata>, EngineError> {
@@ -327,15 +330,20 @@ impl ContainerRuntime {
         self.backend.list_images_by_repo(repo)
     }
 
-    /// Read the image's baked-in `$HOME` from its config. Used by
-    /// `AgentEngine::build_options` to mount agent settings overlays at the
-    /// path the running container's user actually reads — when the
+    /// The image's effective `$HOME` (see `ContainerBackend::image_home_dir`).
+    /// Used by `AgentEngine::build_options` to mount agent settings overlays
+    /// at the path the running container's user actually reads — when the
     /// `Dockerfile.<agent>` has been changed but the image hasn't been
-    /// rebuilt, the image's User/HOME is the authority, not the Dockerfile.
-    /// Returns `None` when the image is missing or the runtime is
-    /// unreachable.
-    pub fn image_home_dir(&self, tag: &str) -> Option<String> {
-        self.backend.image_home_dir(tag).ok().flatten()
+    /// rebuilt, the image is the authority, not the Dockerfile. The one
+    /// place lookup failures are filtered: `None` when the image is missing
+    /// or the runtime is unreachable (the agent then runs at `/root`), and
+    /// [`EngineError::ImageHomeUnknown`] passed through.
+    pub fn image_home_dir(&self, tag: &str) -> Result<Option<String>, EngineError> {
+        match self.backend.image_home_dir(tag) {
+            Err(e @ EngineError::ImageHomeUnknown { .. }) => Err(e),
+            Err(_) => Ok(None),
+            Ok(home) => Ok(home),
+        }
     }
 
     /// Best-effort check whether an image tag exists locally on the runtime.
@@ -496,6 +504,7 @@ impl ContainerRuntime {
             workdir: project.view.cwd(),
             overlays: project.overlays,
             env: project.env,
+            literal_env: request.literal_env,
             builtin_launch: project.builtin_launch,
             command: "sleep infinity",
             step_env: None,
@@ -705,7 +714,7 @@ impl AgentRuntimeEngine for ContainerRuntime {
     }
 
     fn image_home_dir(&self, tag: &str) -> Result<Option<String>, EngineError> {
-        Ok(ContainerRuntime::image_home_dir(self, tag))
+        ContainerRuntime::image_home_dir(self, tag)
     }
 
     fn probe_agent_cli_version(

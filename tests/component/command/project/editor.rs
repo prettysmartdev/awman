@@ -10,6 +10,7 @@ use awman::command::project::ops::ProjectOperations;
 use awman::command::project::session::BindingAuthorizer;
 use awman::data::frontend_protocol::{RepoDraftSourceWire, RepoDraftWire};
 use awman::data::project::approval::ProjectApprovalStore;
+use awman::data::project::ProjectErrorCode;
 use awman::data::project::*;
 use awman::engine::git::GitEngine;
 
@@ -45,11 +46,8 @@ fn approval(w: &World, id: ProjectId) -> Option<String> {
         .unwrap()
 }
 
-fn fields(issues: &[ProjectEditorIssue]) -> Vec<(String, ProjectEditorField)> {
-    issues
-        .iter()
-        .map(|i| (i.code.clone(), i.field.clone()))
-        .collect()
+fn fields(issues: &[ProjectEditorIssue]) -> Vec<(ProjectErrorCode, ProjectEditorField)> {
+    issues.iter().map(|i| (i.code, i.field.clone())).collect()
 }
 
 #[test]
@@ -67,19 +65,14 @@ fn a_draft_spanning_several_sections_is_previewed_then_saved_in_one_write() {
     assert!(baseline
         .actions
         .is_available(ProjectManagementAction::EditConfig));
-    // Ordinary configuration with effective value and provenance, never
-    // `project.*` metadata.
+    // Ordinary configuration a project file may hold, with effective value
+    // and provenance: never `project.*` metadata or global-only keys.
     assert!(!baseline.config.is_empty());
     assert!(baseline
         .config
         .iter()
-        .all(|c| !c.key.starts_with("project")));
-    let runtime = baseline
-        .config
-        .iter()
-        .find(|c| c.key == "runtime.kind")
-        .unwrap();
-    assert_eq!(runtime.provenance, "global");
+        .all(|c| !c.key.starts_with("project") && c.key != "runtime.kind"));
+    assert!(baseline.config.iter().all(|c| !c.provenance.is_empty()));
 
     let web = record.metadata.binding_by_slug("web").unwrap().id;
     let mut draft = candidate_from_baseline(&baseline);
@@ -142,7 +135,7 @@ fn a_draft_spanning_several_sections_is_previewed_then_saved_in_one_write() {
     assert_eq!(
         fields(&issues),
         [(
-            "project_revision_conflict".into(),
+            ProjectErrorCode::ProjectRevisionConflict,
             ProjectEditorField::Revision
         )]
     );
@@ -228,22 +221,25 @@ fn validation_failures_are_reported_per_field_and_write_nothing() {
     assert!(!preview.ok);
     let found = fields(&preview.issues);
     assert!(
-        found.contains(&("project_name_invalid".into(), ProjectEditorField::Name)),
+        found.contains(&(
+            ProjectErrorCode::ProjectNameInvalid,
+            ProjectEditorField::Name
+        )),
         "{found:?}"
     );
     assert!(
         found.contains(&(
-            "project_binding_unavailable".into(),
+            ProjectErrorCode::ProjectBindingUnavailable,
             ProjectEditorField::Repo(2)
         )),
         "{found:?}"
     );
     assert!(found.contains(&(
-        "project_config_metadata".into(),
+        ProjectErrorCode::ProjectConfigMetadata,
         ProjectEditorField::Config("project.name".into())
     )));
     assert!(found.contains(&(
-        "project_config_key_invalid".into(),
+        ProjectErrorCode::ProjectConfigKeyInvalid,
         ProjectEditorField::Config("no.such.key".into())
     )));
     let ProjectBatchSave::Refused { .. } = editor.save(record.metadata.id, &draft).unwrap() else {
@@ -258,11 +254,11 @@ fn validation_failures_are_reported_per_field_and_write_nothing() {
     draft.metadata.primary = CandidatePrimary::Index(7);
     let found = fields(&editor.preview(record.metadata.id, &draft).unwrap().issues);
     assert!(found.contains(&(
-        "project_binding_duplicate".into(),
+        ProjectErrorCode::ProjectBindingDuplicate,
         ProjectEditorField::Repo(1)
     )));
     assert!(found.contains(&(
-        "project_primary_required".into(),
+        ProjectErrorCode::ProjectPrimaryRequired,
         ProjectEditorField::Primary
     )));
 }
@@ -285,14 +281,13 @@ fn a_live_writable_setup_lease_refuses_the_save_without_changing_approval() {
         .acquire_writable_setup(record.metadata.id)
         .unwrap();
     let opened = editor.open(record.metadata.id).unwrap();
-    assert_eq!(
-        opened
-            .actions
-            .get(ProjectManagementAction::EditMetadata)
-            .unwrap()
-            .unavailable,
-        Some(ProjectActionUnavailable::InUse)
-    );
+    assert!(opened
+        .actions
+        .is_available(ProjectManagementAction::EditMetadata));
+    assert!(opened
+        .actions
+        .is_available(ProjectManagementAction::EditConfig));
+    assert!(!opened.read_only);
     let ProjectBatchSave::Refused { issues, .. } = editor.save(record.metadata.id, &draft).unwrap()
     else {
         panic!("refused");
@@ -337,9 +332,95 @@ fn an_unapproved_project_opens_read_only_with_its_review_and_cannot_be_saved() {
     else {
         panic!("refused");
     };
-    assert!(issues.iter().any(|i| i.code == "project_needs_approval"));
+    assert!(issues
+        .iter()
+        .any(|i| i.code == ProjectErrorCode::ProjectNeedsApproval));
     assert_eq!(
         w.record(record.metadata.id).status,
         ProjectStatus::NeedsApproval
     );
+}
+
+#[test]
+fn stale_setup_save_reports_runtime_recovery_instead_of_an_active_chat() {
+    let w = World::new("command::project::editor::stale_setup_save_reports_runtime_recovery_instead_of_an_active_chat");
+    let record = w.create("Shop", SetupSource::Project);
+    let owner = Owner::new(&w);
+    let reconciler = super::lease_reconcile::reconciler(&w);
+    let ops = owner.ops(&w).with_reconciler(&reconciler);
+    let editor = ProjectEditor::new(&ops);
+    let mut draft = candidate_from_baseline(&editor.open(record.metadata.id).unwrap());
+    draft.metadata.name = "Store".into();
+    let (_, marker) = super::lease_reconcile::crashed_use(
+        &w,
+        record.metadata.id,
+        ProjectUseOwner::WritableSetup(uuid::Uuid::new_v4()),
+    );
+    w.docker.on(&["ps"]).exit(1);
+    let before = bytes(&record);
+    let ProjectBatchSave::Refused { issues, .. } = editor.save(record.metadata.id, &draft).unwrap()
+    else {
+        panic!("runtime inspection failure must block the save");
+    };
+    assert_eq!(issues[0].code, ProjectErrorCode::ProjectInUse);
+    assert!(issues[0].message.contains("could not verify"), "{issues:?}");
+    assert!(!issues[0].message.contains("close its active chat"));
+    assert_eq!(before, bytes(&record));
+    assert!(marker.exists());
+    w.docker.on(&["ps"]).stdout("leftover-container\n").exit(0);
+    let preview = editor.preview(record.metadata.id, &draft).unwrap();
+    assert!(!preview.ok);
+    assert!(preview.issues[0].message.contains("Stop and remove"));
+    w.docker.on(&["ps"]).stdout("").exit(0);
+    assert!(editor.save(record.metadata.id, &draft).unwrap().is_saved());
+    assert!(!marker.exists());
+}
+
+#[test]
+fn idle_tab_does_not_block_recovery_and_saving_project_settings() {
+    let w = World::new(
+        "command::project::editor::idle_tab_does_not_block_recovery_and_saving_project_settings",
+    );
+    let record = w.create("Shop", SetupSource::Project);
+    let owner = Owner::new(&w);
+    let _idle_tab = owner
+        .store
+        .leases()
+        .acquire_use_for(
+            record.metadata.id,
+            ProjectUseOwner::Session(awman::data::session::SessionId::new()),
+        )
+        .unwrap();
+    let (_, marker) = super::lease_reconcile::crashed_use(
+        &w,
+        record.metadata.id,
+        ProjectUseOwner::WritableSetup(uuid::Uuid::new_v4()),
+    );
+    // An unrelated Default-project container is present. Only the named
+    // project's label is relevant to recovery, even if it uses the same repo.
+    w.docker.on(&["ps"]).stdout("default-project-container\n");
+    let filter = format!("label=awman.project={}", record.metadata.id);
+    w.docker
+        .on(&["ps", "-a", "--no-trunc", "--filter", &filter])
+        .stdout("");
+    let reconciler = super::lease_reconcile::reconciler(&w);
+    let ops = owner.ops(&w).with_reconciler(&reconciler);
+    let editor = ProjectEditor::new(&ops);
+    let baseline = editor.open(record.metadata.id).unwrap();
+    assert!(!marker.exists());
+    assert!(w
+        .docker
+        .calls()
+        .iter()
+        .any(|call| call.argv.contains(&filter)));
+    assert!(baseline
+        .actions
+        .is_available(ProjectManagementAction::EditConfig));
+    let mut draft = candidate_from_baseline(&baseline);
+    draft.config.push(CandidateConfigChange::Set {
+        key: "agents.default".into(),
+        value: serde_json::json!("codex"),
+    });
+    assert!(editor.preview(record.metadata.id, &draft).unwrap().ok);
+    assert!(editor.save(record.metadata.id, &draft).unwrap().is_saved());
 }

@@ -3,6 +3,7 @@
 use async_trait::async_trait;
 use serde::Serialize;
 
+use crate::command::commands::launch_policy::ModeRequest;
 use crate::command::commands::skill_library::{
     pull_all_libraries, pull_library, resolve_pull_target, PullOutcome,
 };
@@ -10,7 +11,8 @@ use crate::command::commands::Command;
 use crate::command::dispatch::{BuildContext, Engines};
 use crate::command::error::CommandError;
 use crate::command::project::authoring::{
-    missing_dirs, prepare_authoring, remove_unused_seed, AuthoringRequest, PreparedAuthoring,
+    missing_dirs, prepare_authoring, remove_unused_seed, require_authoring_runtime, AuthoringModes,
+    AuthoringRequest, PreparedAuthoring,
 };
 use crate::data::fs::{SkillDirs, WorkflowDirs};
 use crate::data::message::{MessageLevel, UserMessage, UserMessageSink};
@@ -69,13 +71,6 @@ fn answer(
     Ok(value.trim().to_owned())
 }
 
-struct NewSession {
-    headless: bool,
-    yolo: bool,
-    yolo_authorized: bool,
-    summary: String,
-}
-
 /// What one `new` attempt wrote before its agent ran: removed again if the
 /// agent never ran and nothing changed it (WI 0118).
 struct CreatedSeed {
@@ -83,12 +78,14 @@ struct CreatedSeed {
     dirs: Vec<std::path::PathBuf>,
 }
 
-/// Resolve the agent, admit a named-project launch and resolve credentials
-/// before any seed exists. Config-level directory overlays are the only
-/// extra mounts a creation session adds.
-fn prepare_new(
+/// Resolve the agent and admit a named-project launch before any seed
+/// exists. Config-level directory overlays are the only extra mounts a
+/// creation session adds. A repository-scope seed is written into the
+/// workspace; a `--global` one is staged.
+async fn prepare_new(
     command: &NewCommand,
     label: &str,
+    global: bool,
     frontend: &mut dyn NewCommandFrontend,
 ) -> Result<PreparedAuthoring, CommandError> {
     let collected =
@@ -102,14 +99,15 @@ fn prepare_new(
         AuthoringRequest {
             label,
             agent: &None,
-            other_guest_paths: collected
-                .directories
-                .iter()
-                .map(|d| std::path::PathBuf::from(&d.container))
-                .collect(),
+            other_guest_paths: crate::command::commands::launch_policy::overlay_guest_paths(
+                &collected,
+            ),
+            modes: command.modes,
+            writes_workspace: !global,
         },
         frontend,
     )
+    .await
 }
 
 /// A repository-scope destination must lie in the admitted setup source.
@@ -138,7 +136,7 @@ async fn author_artifact(
     kind: crate::data::fs::edit_target::ArtifactKind,
     path: &std::path::Path,
     global: bool,
-    authoring: NewSession,
+    summary: String,
     prepared: PreparedAuthoring,
     seed: CreatedSeed,
     frontend: &mut dyn NewCommandFrontend,
@@ -149,10 +147,9 @@ async fn author_artifact(
     let flags = EditArtifactFlags {
         common: EditCommonFlags {
             reference: path.display().to_string(),
-            headless: authoring.headless,
-            yolo: authoring.yolo,
-            yolo_authorized: authoring.yolo_authorized,
-            prompt: Some(authoring.summary),
+            headless: command.modes.non_interactive,
+            yolo: command.modes.yolo,
+            prompt: Some(summary),
             ..Default::default()
         },
         global,
@@ -215,49 +212,40 @@ fn write_seed(
         path,
         "creation target escapes its root",
     )?;
-    let tree = RepoTree::open(root).map_err(|e| CommandError::Other(e.to_string()))?;
+    let tree = RepoTree::open(root)?;
     let rel = tree
         .relative(path)
-        .ok_or_else(|| CommandError::Other("creation target escapes its root".into()))?;
-    match tree
-        .create_new(&rel, body.as_bytes())
-        .map_err(|e| CommandError::Other(e.to_string()))?
-    {
+        .ok_or_else(|| crate::data::error::DataError::InvalidPath {
+            path: path.to_path_buf(),
+            reason: "creation target escapes its root".into(),
+        })
+        .map_err(CommandError::Data)?;
+    match tree.create_new(&rel, body.as_bytes())? {
         CreateOutcome::Created => Ok(()),
-        CreateOutcome::Existing => Err(CommandError::Other(format!(
-            "{} already exists",
-            path.display()
-        ))),
+        CreateOutcome::Existing => Err(CommandError::SeedExists {
+            path: path.to_path_buf(),
+        }),
     }
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct NewSpecFlags {
-    pub yolo: bool,
-    pub yolo_authorized: bool,
     pub input: NewInput,
     pub kind: Option<crate::command::work_item::spec_service::WorkItemKind>,
-    pub non_interactive: bool,
     /// Raw `--work-item` reference that seeds the new spec (WI 0147).
     pub work_item: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct NewWorkflowFlags {
-    pub yolo: bool,
-    pub yolo_authorized: bool,
     pub input: NewInput,
-    pub non_interactive: bool,
     pub global: bool,
     pub format: String,
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct NewSkillFlags {
-    pub yolo: bool,
-    pub yolo_authorized: bool,
     pub input: NewInput,
-    pub non_interactive: bool,
     pub global: bool,
     pub pull: Option<String>,
     pub pull_all: bool,
@@ -266,10 +254,7 @@ pub struct NewSkillFlags {
 
 #[derive(Debug, Clone, Default)]
 pub struct NewAgentFlags {
-    pub yolo: bool,
-    pub yolo_authorized: bool,
     pub input: NewInput,
-    pub non_interactive: bool,
     /// The positional name; becomes the file stem.
     pub name: String,
     pub global: bool,
@@ -388,15 +373,23 @@ pub trait NewCommandFrontend:
 
 pub struct NewCommand {
     sub: NewSubcommand,
+    /// `--headless` and `--yolo`, the only modes a creation asks for.
+    modes: AuthoringModes,
     engines: Engines,
     session: Session,
     cancel: tokio_util::sync::CancellationToken,
 }
 
 impl NewCommand {
-    pub fn new(sub: NewSubcommand, engines: Engines, session: Session) -> Self {
+    pub fn new(
+        sub: NewSubcommand,
+        modes: AuthoringModes,
+        engines: Engines,
+        session: Session,
+    ) -> Self {
         Self {
             sub,
+            modes,
             engines,
             session,
             cancel: tokio_util::sync::CancellationToken::new(),
@@ -417,8 +410,6 @@ impl NewCommand {
         let sub = match ctx.caller.leaf() {
             "spec" => NewSubcommand::Spec(NewSpecFlags {
                 input: NewInput::from_context(ctx),
-                yolo: ctx.flags.bool("yolo"),
-                yolo_authorized: ctx.flags.explicit("yolo"),
                 kind: ctx.flags.string("kind").map(|kind| match kind.as_str() {
                     "feature" => crate::command::work_item::spec_service::WorkItemKind::Feature,
                     "bug" => crate::command::work_item::spec_service::WorkItemKind::Bug,
@@ -427,14 +418,10 @@ impl NewCommand {
                     }
                     _ => crate::command::work_item::spec_service::WorkItemKind::Task,
                 }),
-                non_interactive: ctx.flags.bool("headless"),
                 work_item: ctx.flags.string("work-item"),
             }),
             "workflow" => NewSubcommand::Workflow(NewWorkflowFlags {
                 input: NewInput::from_context(ctx),
-                yolo: ctx.flags.bool("yolo"),
-                yolo_authorized: ctx.flags.explicit("yolo"),
-                non_interactive: ctx.flags.bool("headless"),
                 global: ctx.flags.bool("global"),
                 format: ctx.flags.require_str("format")?,
             }),
@@ -454,9 +441,6 @@ impl NewCommand {
                 }
                 NewSubcommand::Skill(NewSkillFlags {
                     input: NewInput::from_context(ctx),
-                    yolo: ctx.flags.bool("yolo"),
-                    yolo_authorized: ctx.flags.explicit("yolo"),
-                    non_interactive: ctx.flags.bool("headless"),
                     global: ctx.flags.bool("global"),
                     pull,
                     pull_all,
@@ -470,17 +454,21 @@ impl NewCommand {
                     title: None,
                     summary: ctx.flags.string("prompt"),
                 },
-                yolo: ctx.flags.bool("yolo"),
-                yolo_authorized: ctx.flags.explicit("yolo"),
-                non_interactive: ctx.flags.bool("headless"),
                 name: ctx.args.require("name")?,
                 global: ctx.flags.bool("global"),
                 from: ctx.flags.string("from"),
             }),
             _ => return Err(CommandError::unknown_command(&ctx.path())),
         };
-        Ok(Self::new(sub, ctx.engines.clone(), ctx.session.clone())
-            .with_cancellation(ctx.cancel.clone()))
+        let modes = AuthoringModes {
+            yolo: ModeRequest::from_flags(ctx, "yolo"),
+            non_interactive: ctx.flags.bool("headless"),
+            ..Default::default()
+        };
+        Ok(
+            Self::new(sub, modes, ctx.engines.clone(), ctx.session.clone())
+                .with_cancellation(ctx.cancel.clone()),
+        )
     }
 
     pub fn subcommand(&self) -> &NewSubcommand {

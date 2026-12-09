@@ -605,8 +605,10 @@ pub struct ImageStaleWarning {
     /// The agent, for an agent image.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<String>,
-    /// The inputs hash of the working tree the rebuild was for.
-    pub expected_inputs: String,
+    /// The inputs hash of the working tree the rebuild was for; `None` when
+    /// the build failed before its inputs were read (unknown).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_inputs: Option<String>,
     /// The kept image's `dev.awman.inputs` label; `None` when unlabeled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub installed_inputs: Option<String>,
@@ -742,7 +744,7 @@ mod image_stale_tests {
             image: "awman-x:latest".into(),
             kind: StaleImageKind::Project,
             agent: None,
-            expected_inputs: "ab".into(),
+            expected_inputs: Some("ab".into()),
             installed_inputs: None,
             reason: "exit 1".into(),
         };

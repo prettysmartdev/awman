@@ -248,29 +248,23 @@ async fn api_process_overrides_are_refused_before_session_and_queue_allocation()
 }
 
 #[test]
-fn one_shot_startup_binds_repository_refresh_settings_before_engines() {
+fn one_shot_startup_refuses_repository_process_settings() {
     use awman_test_support::fixtures::{ConfigTree, RepoBuilder};
     let s = crate::support::sandbox(
-        "command::config::one_shot_startup_binds_repository_refresh_settings_before_engines",
+        "command::config::one_shot_startup_refuses_repository_process_settings",
     );
     let repo = RepoBuilder::new(&s, "project").init();
     ConfigTree::new()
         .repo(serde_json::json!({"agents":{"auth":{"refresh":{"threshold":"10m"}}}}))
         .write(&s, Some(repo.path()));
     let env = crate::support::env_snapshot(&s).with_invocation(repo.path().to_path_buf(), vec![]);
-    for path in [
-        vec!["config", "show"],
-        vec!["config", "set"],
-        vec!["exec", "prompt"],
-    ] {
-        let outcome =
-            awman::command::startup::Startup::new(path.iter().map(|s| s.to_string()).collect())
-                .run(repo.path().to_path_buf(), env.clone())
-                .unwrap();
-        assert_eq!(
-            outcome.engines.process_binding().auth_refresh.threshold,
-            std::time::Duration::from_secs(600)
-        );
-    }
+    // The one-shot CLI binds exactly what the TUI and daemon bind; a
+    // repository value would make the surfaces disagree, so it is refused.
+    let err = awman::command::startup::Startup::new(vec!["exec".into(), "prompt".into()])
+        .run(repo.path().to_path_buf(), env)
+        .err()
+        .expect("repository process setting refused");
+    let err = format!("{err:?}");
+    assert!(err.contains("agents.auth.refresh.threshold"), "{err}");
     s.finish();
 }

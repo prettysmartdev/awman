@@ -87,79 +87,101 @@ pub(super) async fn agents_for_lease(
     let repo = crate::data::image_inputs::RepoKey::for_lease(&item.repo.url, session.git_root());
     let mut binding = crate::data::worker::lease_images::LeaseImageBinding::default();
     let mut project_id = String::new();
-    if let Some(builder) = &builder {
-        let dockerfile = session
-            .effective_config()
-            .dockerfile_path(session.git_root());
-        let relative = dockerfile
-            .strip_prefix(session.git_root())
-            .map_err(|_| invalid("lease Dockerfile must be inside the repository".into()))?;
-        let bytes = match crate::data::image_inputs::BuildContext::read(
-            &crate::data::image_inputs::DirBuildContext::new(session.git_root()),
-            &relative.to_string_lossy(),
-        ) {
-            Ok(bytes) => Some(bytes),
-            Err(error)
-                if error.kind() == std::io::ErrorKind::NotFound
-                    && std::fs::symlink_metadata(&dockerfile).is_err() =>
-            {
-                None
+    // The checkout's recipes are read once, as agent-writable setup
+    // (bounded, regular files, never through a link), hashed, and built
+    // from private staged copies of exactly those bytes.
+    let image_inputs = match &builder {
+        Some(_) => Some(
+            crate::engine::agent::image_freshness::SessionImageInputs::at(
+                session.git_root(),
+                &session
+                    .effective_config()
+                    .dockerfile_path(session.git_root()),
+                session.env(),
+            )
+            .map_err(|e| invalid(e.to_string()))?
+            .confined(),
+        ),
+        None => None,
+    };
+    if let (Some(builder), Some(inputs)) = (&builder, &image_inputs) {
+        if inputs
+            .project_dockerfile
+            .strip_prefix(&inputs.git_root)
+            .is_err()
+        {
+            return Err(invalid(
+                "lease Dockerfile must be inside the repository".into(),
+            ));
+        }
+        // Stage under a placeholder tag: the lease tag is keyed on the
+        // staged bytes' hash. Each staged copy lives until its build ends.
+        let staged = {
+            let inputs = inputs.clone();
+            builder
+                .blocking(move || inputs.stage_project("", false))
+                .await
+                .and_then(|staged| staged)
+                .map_err(|e| invalid(e.to_string()))?
+        };
+        match staged {
+            Some(mut staged) => {
+                for source in &staged.unresolved {
+                    tracing::warn!(source = %source.source, reason = ?source.reason, "lease image input cannot be resolved; run `awman ready --build` to refresh fetched or unresolved content");
+                }
+                if !staged.unresolved.is_empty() {
+                    staged.inputs = staged.inputs.scoped_to_lease(lease.id.as_str());
+                }
+                binding.project =
+                    crate::data::image_tags::lease_project_image_tag(&repo, &staged.inputs);
+                staged.request.reference = binding.project.clone();
+                project_id = builder
+                    .prepare(
+                        &staged,
+                        repo.clone(),
+                        crate::data::worker::lease_images::LeaseImageKind::Project,
+                    )
+                    .await
+                    .map_err(|e| invalid(e.to_string()))?;
             }
-            Err(error) => return Err(invalid(error.to_string())),
-        };
-        let mut inputs = crate::data::image_inputs::project_inputs_at(
-            bytes.as_deref(),
-            &crate::data::image_inputs::DirBuildContext::new(session.git_root()),
-            &dockerfile
-                .strip_prefix(session.git_root())
-                .map_err(|_| invalid("lease Dockerfile must be inside the repository".into()))?
-                .to_string_lossy(),
-        );
-        for source in &inputs.unresolved {
-            tracing::warn!(source = %source.source, reason = ?source.reason, "lease image input cannot be resolved; use ready --build to refresh fetched or unresolved content");
+            // Repositories with no recipe share awman's default project
+            // image, built from a staged copy of the template as the
+            // checkout's reader hashes it (its ignore policy beside it).
+            None => {
+                let base_repo =
+                    crate::data::image_inputs::RepoKey::from_label("awman/default-base");
+                let mut template = {
+                    let inputs = inputs.clone();
+                    builder
+                        .blocking(move || inputs.stage_default_project("", false))
+                        .await
+                        .and_then(|staged| staged)
+                        .map_err(|e| invalid(e.to_string()))?
+                };
+                binding.project =
+                    crate::data::image_tags::lease_project_image_tag(&base_repo, &template.inputs);
+                template.request.reference = binding.project.clone();
+                project_id = builder
+                    .prepare(
+                        &template,
+                        base_repo,
+                        crate::data::worker::lease_images::LeaseImageKind::Project,
+                    )
+                    .await
+                    .map_err(|e| invalid(e.to_string()))?;
+            }
         }
-        if !inputs.unresolved.is_empty() {
-            inputs.hash = inputs.hash.scoped_to_lease(lease.id.as_str());
-        }
-        // Repositories with no recipe share awman's default project image.
-        let base_repo = if inputs.dockerfile_present {
-            repo.clone()
-        } else {
-            crate::data::image_inputs::RepoKey::from_label("awman/default-base")
-        };
-        binding.project =
-            crate::data::image_tags::lease_project_image_tag(&base_repo, &inputs.hash);
-        let dockerfile = if bytes.is_none() {
-            let path = private_dir.join("Dockerfile.project");
-            crate::data::fs::config_file::write_config_file_within(
-                private_dir,
-                &path,
-                crate::data::templates::project_dockerfile_dev(),
-            )
-            .map_err(|e| invalid(e.to_string()))?;
-            path
-        } else {
-            dockerfile
-        };
-        project_id = builder
-            .prepare(
-                crate::engine::container::BuildRequest::runtime(
-                    &binding.project,
-                    &dockerfile,
-                    session.git_root(),
-                    false,
-                ),
-                inputs.hash,
-                base_repo,
-                crate::data::worker::lease_images::LeaseImageKind::Project,
-            )
-            .await
-            .map_err(|e| invalid(e.to_string()))?;
     }
     let mut generated = Vec::new();
     for name in &names {
         let agent = AgentName::new(name.as_str()).map_err(|e| invalid(e.to_string()))?;
-        if paths.agent_dockerfile(name).exists() {
+        // Anything at the path, a link included, is the checkout's own
+        // recipe: never followed here, and the confined reader refuses a
+        // link when it reads it.
+        if tokio::fs::symlink_metadata(paths.agent_dockerfile(name))
+            .await
+            .is_ok()
+        {
             continue;
         }
         if !crate::engine::agent::first_party::is_first_party(name) {
@@ -171,7 +193,7 @@ pub(super) async fn agents_for_lease(
             .map_err(|e| invalid(e.to_string()))?;
         crate::engine::agent::provision_agent_dockerfile(
             &definition,
-            &paths,
+            &crate::engine::agent::image_freshness::RecipeReader::confined(session.git_root()),
             &if builder.is_some() {
                 binding.project.clone()
             } else {
@@ -182,42 +204,46 @@ pub(super) async fn agents_for_lease(
         .map_err(|e| invalid(e.to_string()))?;
         generated.push(format!("/.awman/Dockerfile.{name}"));
     }
-    if let Some(builder) = &builder {
+    if let (Some(builder), Some(inputs)) = (&builder, &image_inputs) {
         for name in &names {
-            let bytes = crate::data::image_inputs::BuildContext::read(
-                &crate::data::image_inputs::DirBuildContext::new(session.git_root()),
-                &format!(".awman/Dockerfile.{name}"),
-            )
-            .map_err(|e| invalid(e.to_string()))?;
-            let mut hash = crate::data::image_inputs::agent_inputs_hash_in(
-                session.git_root(),
-                name,
-                &bytes,
-                &project_id,
+            let (inputs, agent, base, lease_id, agent_repo) = (
+                inputs.clone(),
+                name.clone(),
+                project_id.clone(),
+                lease.id.as_str().to_string(),
+                repo.clone(),
             );
-            if !crate::data::image_inputs::resolve_copy_sources(&String::from_utf8_lossy(&bytes))
-                .is_empty()
-            {
-                tracing::warn!(agent = %name, "agent recipe copies build context; image reuse is limited to this lease");
-                hash = hash.scoped_to_lease(lease.id.as_str());
-            }
-            let tag = crate::data::image_tags::lease_agent_image_tag(&repo, &hash, name);
-            let recipe = super::images::agent_recipe(
-                &bytes,
-                &crate::data::image_tags::project_image_tag(session.git_root()),
-                &project_id,
-                &private_dir.join(format!("Dockerfile.{name}")),
-            )
-            .map_err(|e| invalid(e.to_string()))?;
+            // Read the recipe once through the checkout's confined reader,
+            // hash those bytes and stage exactly them, with the recipe's own
+            // ignore policy beside the copy and its `FROM` bound to the
+            // lease's project image.
+            let staged = builder
+                .blocking(move || {
+                    let recipe = inputs.read_agent_recipe(&agent)?.ok_or_else(|| {
+                        crate::engine::error::EngineError::AgentDockerfileMissing {
+                            path: inputs.agent_dockerfile(&agent),
+                            agent: agent.clone(),
+                        }
+                    })?;
+                    let mut hash = inputs.agent_inputs(&agent, &recipe, &base);
+                    if !crate::data::image_inputs::resolve_copy_sources(&String::from_utf8_lossy(
+                        &recipe.bytes,
+                    ))
+                    .is_empty()
+                    {
+                        tracing::warn!(agent = %agent, "agent recipe copies build context; image reuse is limited to this lease");
+                        hash = hash.scoped_to_lease(&lease_id);
+                    }
+                    let tag = crate::data::image_tags::lease_agent_image_tag(&agent_repo, &hash, &agent);
+                    inputs.stage_agent(&agent, &tag, &recipe, &base, hash, false)
+                })
+                .await
+                .and_then(|staged| staged)
+                .map_err(|e| invalid(e.to_string()))?;
+            let tag = staged.request.reference.clone();
             builder
                 .prepare(
-                    crate::engine::container::BuildRequest::runtime(
-                        &tag,
-                        &recipe,
-                        session.git_root(),
-                        false,
-                    ),
-                    hash,
+                    &staged,
                     repo.clone(),
                     crate::data::worker::lease_images::LeaseImageKind::Agent {
                         agent: name.clone(),

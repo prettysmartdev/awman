@@ -9,6 +9,7 @@ use super::routes::AppState;
 use crate::command::error::CommandError;
 use crate::command::project::admission::{AdmissionCaller, ProjectAdmissions};
 use crate::data::daemon_state::Principal;
+use crate::data::project::ProjectErrorCode;
 use crate::data::project::{admission::ProjectAdmissionRequest, ProjectId};
 use axum::{
     extract::{Path, State},
@@ -76,7 +77,7 @@ async fn handle(
             tracing::warn!(target: "awman::admission", %error, "project admission failed");
             ApiError {
                 status: StatusCode::INTERNAL_SERVER_ERROR,
-                code: "project_admission_unavailable",
+                code: ProjectErrorCode::ProjectAdmissionUnavailable.as_str(),
                 message: "project admission is unavailable on this target".into(),
             }
             .into_response()

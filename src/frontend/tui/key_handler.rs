@@ -117,8 +117,8 @@ fn intercept_dialog_keys(app: &mut App, key: crossterm::event::KeyEvent) -> bool
     }
 
     // TUI-2: Yolo countdown dialog allows tab switching — dismiss the dialog
-    // (countdown continues in the tab label) and switch tabs. With only 1 tab,
-    // swallow the key so the generic char handler doesn't close the dialog.
+    // (countdown continues in the tab label) and switch tabs. With only 1 tab
+    // the key is swallowed: the modal stays up.
     if matches!(app.active_dialog, Some(Dialog::WorkflowYoloCountdown(_)))
         && key.modifiers.contains(KeyModifiers::CONTROL)
     {
@@ -138,29 +138,6 @@ fn intercept_dialog_keys(app: &mut App, key: crossterm::event::KeyEvent) -> bool
             }
             _ => {}
         }
-    }
-
-    // Ctrl-S also rotates the focused parallel container while the yolo
-    // countdown modal is open on it, mirroring the Ctrl-A/D tab-switch
-    // carve-out above (a modal shouldn't block the one navigation action
-    // that lets the user check on/dismiss a sibling container). The modal is
-    // dismissed here; `tick_all_tabs` re-derives it next tick from whichever
-    // slot is now focused, so it reopens automatically on rotating back to a
-    // slot whose countdown is still running.
-    if matches!(app.active_dialog, Some(Dialog::WorkflowYoloCountdown(_)))
-        && key.code == KeyCode::Char('s')
-        && key.modifiers.contains(KeyModifiers::CONTROL)
-        && app.active_tab().has_multiple_slots()
-    {
-        app.active_dialog = None;
-        app.active_tab_mut().cycle_focused_slot();
-        let tab = app.active_tab();
-        tab.shared.signals.touch_user_for_step(
-            tab.focused_slot()
-                .map(|slot| slot.step_name.as_str())
-                .filter(|s| !s.is_empty()),
-        );
-        return true;
     }
 
     // TUI-3: In MultilineInput dialogs, bare Enter inserts a newline while
@@ -191,11 +168,18 @@ fn intercept_dialog_keys(app: &mut App, key: crossterm::event::KeyEvent) -> bool
     // WI-0096 §6: Ctrl-S cycles the focused parallel container when more than
     // one is active. With zero or one slot it falls through untouched, so a
     // single container still receives Ctrl-S (flow control) via the PTY.
+    // The yolo countdown modal never blocks it: the modal is closed here and
+    // `refresh_yolo_countdown_dialog` reopens it next tick for the newly
+    // focused agent's own countdown, if it has one.
+    let countdown_up = matches!(app.active_dialog, Some(Dialog::WorkflowYoloCountdown(_)));
     if key.code == KeyCode::Char('s')
         && key.modifiers.contains(KeyModifiers::CONTROL)
-        && app.active_dialog.is_none()
+        && (app.active_dialog.is_none() || countdown_up)
         && app.active_tab().has_multiple_slots()
     {
+        if countdown_up {
+            app.active_dialog = None;
+        }
         let tab = app.active_tab_mut();
         tab.cycle_focused_slot();
         tab.shared.signals.touch_user_for_step(
@@ -695,45 +679,37 @@ pub(super) fn squad_edit_by_name(app: &mut App, name: &str) {
 /// Returns `true` if the key was consumed; `false` to let it fall through to
 /// the generic dialog handler (for char keys like 'a', Esc, etc.).
 ///
-/// Each arrow is gated on the engine's matching `can_*` flag: the board already
-/// renders an unavailable action greyed out with its reason, and sending the
-/// action anyway just makes the engine re-present the same board — a keystroke
-/// that looks broken. An unavailable arrow is swallowed instead, leaving the
-/// board up (WI-0115 §1).
+/// Each key is gated on the board offering its choice
+/// ([`WorkflowControlBoardState::choices`]): the board already renders an
+/// unavailable action greyed out with its reason, and sending the action
+/// anyway just makes the engine re-present the same board — a keystroke that
+/// looks broken. An unavailable arrow is swallowed instead, leaving the board
+/// up (WI-0115 §1).
 fn handle_workflow_control_board_key(app: &mut App, key: crossterm::event::KeyEvent) -> bool {
+    use crate::data::dialog::WorkflowChoice as C;
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
 
     let Some(Dialog::WorkflowControlBoard(state)) = &app.active_dialog else {
         return false;
     };
-    let (can_finish, can_launch_next, can_restart, can_go_back, can_continue, can_retry) = (
-        state.can_finish,
-        state.can_launch_next,
-        state.can_restart,
-        state.can_go_back,
-        state.can_continue_current,
-        state.retry_failed_step.is_some(),
-    );
+    let offers = |choice: C| state.offers(choice);
 
-    let response = match key.code {
-        KeyCode::Right if can_launch_next => DialogResponse::Char('>'),
-        KeyCode::Down if can_continue => DialogResponse::Char('v'),
-        KeyCode::Up if can_restart => DialogResponse::Char('^'),
-        KeyCode::Left if can_go_back => DialogResponse::Char('<'),
+    let choice = match key.code {
+        KeyCode::Right if offers(C::LaunchNext) => C::LaunchNext,
+        KeyCode::Down if offers(C::ContinueCurrent) => C::ContinueCurrent,
+        KeyCode::Up if offers(C::RestartCurrent) => C::RestartCurrent,
+        KeyCode::Left if offers(C::CancelToPrevious) => C::CancelToPrevious,
         // An arrow for an action this board does not offer: consume it so it
         // cannot fall through to the generic handler, and leave the board up.
         KeyCode::Right | KeyCode::Down | KeyCode::Up | KeyCode::Left => return true,
         // Many terminals cannot distinguish Ctrl+Enter from bare Enter
         // without the kitty keyboard protocol, so accept plain Enter too.
-        KeyCode::Enter if can_finish => DialogResponse::Char('f'),
+        KeyCode::Enter if offers(C::FinishWorkflow) => C::FinishWorkflow,
         KeyCode::Enter if ctrl => return false,
-        KeyCode::Char('c') if ctrl => DialogResponse::Char('a'),
-        // Retry a failed parallel peer. Only claimed when the board offers it:
-        // otherwise `r` keeps falling through to the generic handler.
-        KeyCode::Char('r') if can_retry && !ctrl => DialogResponse::Char('r'),
+        KeyCode::Char('c') if ctrl => C::Abort,
         _ => return false,
     };
-    app.send_dialog_response(response);
+    app.send_dialog_response(DialogResponse::Workflow(choice));
     app.active_dialog = None;
     app.command_dialog_active = false;
     true
@@ -747,8 +723,6 @@ fn report_new_tab_failure(app: &mut App, message: String) {
     app.active_dialog = Some(Dialog::Notice {
         title: "could not open new tab".to_string(),
         body: message,
-        copy_key: None,
-        copy_zshrc_snippet: None,
     });
     app.command_dialog_active = false;
 }

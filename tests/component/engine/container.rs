@@ -45,6 +45,8 @@ fn docker_and_apple_build_labels_inspect_filter_and_remove_images() {
         for key in ["TMPDIR", "TEMP", "TMP"] {
             values.insert(key.into(), s.root().display().to_string());
         }
+        // A user who forces the classic builder does not reach awman's builds.
+        values.insert("DOCKER_BUILDKIT".into(), "0".into());
         let env = awman::data::config::env::EnvSnapshot::from_full_env(values);
         let runtime = if name == "docker" {
             ContainerRuntime::docker_in(env)
@@ -88,11 +90,85 @@ fn docker_and_apple_build_labels_inspect_filter_and_remove_images() {
             .argv
             .windows(2)
             .any(|args| args == ["--label", "dev.awman.repo=example.test/team/repo"]));
+        if name == "docker" {
+            assert_eq!(
+                build.env.get("DOCKER_BUILDKIT").map(String::as_str),
+                Some("1"),
+                "Docker builds always use BuildKit"
+            );
+        }
         assert!(calls.iter().any(|call| if name == "docker" {
             call.argv == ["rmi", "project:latest"]
         } else {
             call.argv == ["image", "rm", "project:latest"]
         }));
+    }
+}
+
+#[test]
+fn a_docker_cli_without_buildkit_refuses_the_build_with_the_fix() {
+    use awman::engine::container::{BuildRequest, ContainerRuntime};
+    use awman::engine::error::{BuilderFailure, EngineError};
+    for buildx in [false, true] {
+        let s = crate::support::sandbox(
+            "engine::container::a_docker_cli_without_buildkit_refuses_the_build_with_the_fix",
+        );
+        let fake = s.install_fake(crate::support::fake_cli_exe(), "docker");
+        fake.on(&["build"])
+            .stderr("ERROR: BuildKit is enabled but the buildx component is missing or broken.")
+            .exit(1);
+        fake.on(&["buildx", "version"])
+            .exit(if buildx { 0 } else { 1 });
+        let mut values: std::collections::BTreeMap<String, String> = s
+            .env()
+            .iter()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.to_string_lossy().into_owned(),
+                )
+            })
+            .collect();
+        // A fake under the sandbox is not the developer's CLI.
+        for key in ["TMPDIR", "TEMP", "TMP"] {
+            values.insert(key.into(), s.root().display().to_string());
+        }
+        values.insert("DOCKER_BUILDKIT".into(), "0".into());
+        let runtime = ContainerRuntime::docker_in(
+            awman::data::config::env::EnvSnapshot::from_full_env(values),
+        );
+        let request = BuildRequest::runtime(
+            "project:latest",
+            &s.work().join("Dockerfile.dev"),
+            &s.work(),
+            false,
+        );
+        let error = runtime.build_image(&request, &mut |_| {}).unwrap_err();
+        if buildx {
+            // buildx answers: the build failed for its own reasons.
+            assert!(
+                matches!(error, EngineError::ImageBuildExitNonzero { .. }),
+                "{error}"
+            );
+        } else {
+            assert!(
+                matches!(
+                    error,
+                    EngineError::ImageBuilder(BuilderFailure::BuildKitUnavailable { .. })
+                ),
+                "{error}"
+            );
+            assert!(error.to_string().contains("Docker Buildx"), "{error}");
+        }
+        let calls = fake.calls();
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|call| call.argv.first().is_some_and(|a| a == "build"))
+                .count(),
+            1,
+            "never retried with the classic builder"
+        );
     }
 }
 
@@ -141,6 +217,7 @@ fn docker_and_apple_deliver_git_cache_credentials_only_on_private_stdin() {
                 image: "fixture:local",
                 workdir: &s.work(),
                 env: &Default::default(),
+                literal_env: &Default::default(),
                 overlays: &[],
                 builtin_launch: None,
             })

@@ -29,24 +29,88 @@ pub(crate) enum PrerequisiteStart {
 
 pub(crate) use crate::command::work_item::FrozenWorkItem;
 
+pub(super) struct ReviewedPrerequisites {
+    needs: crate::data::workflow_prerequisites::WorkflowPrerequisites,
+    report: WorkflowPrerequisiteReport,
+}
+
 impl ExecWorkflowCommand {
     /// Read-only work-item stage of the existing prerequisite review. Complete
     /// this before template expansion, worktree planning or image preparation.
-    pub(super) async fn review_work_item(
+    /// An ambiguous item's choice is summarized by `plan`, the run's
+    /// complete scope.
+    pub(super) fn review_work_item(
         &self,
+        plan: &WorkflowPreflightPlan,
+        discovery: crate::command::work_item::WorkItemDiscovery,
+        frontend: &mut dyn ExecWorkflowCommandFrontend,
+    ) -> Result<(Option<FrozenWorkItem>, Option<ReviewedPrerequisites>), CommandError> {
+        use crate::data::workflow_prerequisites::{
+            PrerequisiteCheck, PrerequisiteStatus, WorkflowPrerequisite,
+        };
+        let mut reviewed = None;
+        if let crate::command::work_item::WorkItemDiscovery::Ambiguous {
+            candidates,
+            unavailable,
+            ..
+        } = &discovery
+        {
+            let flow = self.prerequisite_flow(plan.needs.origin);
+            let can_ask = !self.flags.prerequisites.check_only
+                && !self.flags.non_interactive
+                && frontend.can_ask_prerequisites();
+            let mut report = flow.preflight_with_messages(&plan.needs, can_ask, frontend);
+            report.checks.insert(0, PrerequisiteCheck {
+                prerequisite: WorkflowPrerequisite::WorkItemSelection,
+                status: PrerequisiteStatus::Missing,
+                explanation: format!("Choose a work item from {} verified candidates; {} sources could not be verified.", candidates.len(), unavailable.len()),
+                needed_by: vec![],
+                remediations: vec![],
+            });
+            frontend.show_workflow_prerequisites(
+                &report,
+                if can_ask {
+                    PrerequisiteReportNext::Questions {
+                        unresolved: flow
+                            .options()
+                            .policy
+                            .unresolved_or(crate::data::config::workflows::UnresolvedMode::Warn),
+                    }
+                } else {
+                    PrerequisiteReportNext::CheckOnly
+                },
+            )?;
+            reviewed = Some(ReviewedPrerequisites {
+                needs: plan.needs.clone(),
+                report,
+            });
+        }
+        let frozen = self.freeze_work_item(discovery, frontend)?;
+        if let Some(reviewed) = &mut reviewed {
+            let check = &mut reviewed.report.checks[0];
+            check.status = PrerequisiteStatus::Satisfied;
+            check.explanation = frozen
+                .as_ref()
+                .map(|f| f.origin_note.clone())
+                .unwrap_or_default();
+        }
+        Ok((frozen, reviewed))
+    }
+
+    /// Choose and freeze the discovered work item, without a prerequisite
+    /// summary: for a dynamic run that may resume, whose scope is not known
+    /// until the resume question is answered. An ambiguous item goes
+    /// through [`Self::review_work_item`] instead.
+    pub(super) fn freeze_work_item(
+        &self,
+        discovery: crate::command::work_item::WorkItemDiscovery,
         frontend: &mut dyn ExecWorkflowCommandFrontend,
     ) -> Result<Option<FrozenWorkItem>, CommandError> {
-        use crate::command::work_item::{review_discovered_work_item, WorkItemResolver};
-        let resolver =
-            WorkItemResolver::new(self.session.clone(), Arc::clone(&self.engines.git_engine));
-        let discovery = resolver
-            .discover_for_workflow(
-                self.flags.work_item.as_deref(),
-                self.flags.prerequisites.check_only || self.flags.non_interactive,
-                frontend,
-            )
-            .await?;
-        review_discovered_work_item(
+        let resolver = crate::command::work_item::WorkItemResolver::new(
+            self.session.clone(),
+            Arc::clone(&self.engines.git_engine),
+        );
+        crate::command::work_item::review_discovered_work_item(
             discovery,
             &resolver.project_name(),
             self.flags.prerequisites.check_only || self.flags.non_interactive,
@@ -80,17 +144,26 @@ impl ExecWorkflowCommand {
     /// Probe, show, ask and decide, before the worktree, the image or any
     /// container exists, so every question is asked while the person is
     /// still at the keyboard. `--check-prerequisites` stops here.
+    /// `images_prepared`: the caller already made every image ready (a squad
+    /// run), so they are only reported, never refreshed or built again.
     pub(super) async fn start_prerequisites(
         &self,
         plan: &WorkflowPreflightPlan,
         work_item: Option<&FrozenWorkItem>,
+        reviewed: Option<ReviewedPrerequisites>,
         workflow_name: String,
+        images_prepared: bool,
         frontend: &SharedWorkflowFrontend,
     ) -> Result<PrerequisiteStart, CommandError> {
         let flow = self.prerequisite_flow(plan.needs.origin);
         let can_ask =
             !self.flags.prerequisites.check_only && frontend.with(|f| f.can_ask_prerequisites());
-        let mut report = frontend.with(|f| flow.preflight_with_messages(&plan.needs, can_ask, f));
+        let reviewed = reviewed.filter(|review| review.needs == plan.needs);
+        let already_shown = reviewed.is_some();
+        let mut report = match reviewed {
+            Some(review) => review.report,
+            None => frontend.with(|f| flow.preflight_with_messages(&plan.needs, can_ask, f)),
+        };
         if self.session.project().is_some() {
             if let Some(item) = work_item {
                 report.notes.push(item.origin_note.clone());
@@ -108,7 +181,7 @@ impl ExecWorkflowCommand {
                 worktree_used: false,
             }));
         }
-        if can_ask {
+        if can_ask && !already_shown {
             frontend.with(|f| {
                 f.show_workflow_prerequisites(
                     &report,
@@ -157,9 +230,15 @@ impl ExecWorkflowCommand {
                 &self.engines,
                 &self.session,
                 (!can_ask).then_some(prepared.flow.options().headless.clone()),
+                images_prepared,
+                &self.cancel,
                 &mut frontend.clone(),
             )
             .await;
+        // A cancelled run ends here: nothing was decided to report.
+        if let Err(CommandError::Aborted) = image_result {
+            return Err(CommandError::Aborted);
+        }
         if !can_ask {
             frontend.with(|f| {
                 f.show_workflow_prerequisites(&prepared.report, PrerequisiteReportNext::Decided)
@@ -207,10 +286,12 @@ pub(crate) fn apply_grant_overlays(
     image_tag: &str,
     sink: &mut dyn UserMessageSink,
 ) -> (Vec<(usize, GrantOverlays)>, StepCommandOptionsByStep) {
+    // `resolve_phase_overlays` already looked up this image's home for every
+    // entry; an entry it refused is an `Err` in `resolved` and gets no grant.
     let container_home = engines
         .container_runtime
         .as_ref()
-        .and_then(|rt| rt.image_home_dir(image_tag));
+        .and_then(|rt| rt.image_home_dir(image_tag).ok().flatten());
     let mut keep = Vec::new();
     let mut options = Vec::new();
     // Match the session scope before granting a private in-container helper.
@@ -293,16 +374,11 @@ pub(crate) fn apply_grant_overlays(
         }
         // The run's fixed identity reaches every setup/teardown container,
         // including steps that receive no credential.
-        for (name, value) in &grant.identity_env {
-            env.insert(name.clone(), value.clone());
-        }
+        env.add_grant(&grant);
         if grant.is_empty() {
             continue;
         }
         overlays.extend(grant.overlays.iter().cloned());
-        for (name, value) in &grant.env_literals {
-            env.insert(name.clone(), value.clone());
-        }
         if !grant.display.is_empty() {
             sink.write_message(UserMessage {
                 level: MessageLevel::Info,

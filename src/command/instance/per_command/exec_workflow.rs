@@ -5,8 +5,14 @@ use crate::command::commands::exec_workflow::{
 };
 use crate::command::error::CommandError;
 use crate::command::instance::frontend::InstanceCommandFrontend;
-use crate::data::dialog::{DialogRequest, DialogResponse};
 use crate::data::message::UserMessageSink;
+
+/// The TUI pairs every launch's facts with its agent window.
+impl crate::command::launch::LaunchReports for InstanceCommandFrontend {
+    fn report_launch(&mut self, facts: crate::data::launch_metadata::LaunchFacts) {
+        self.publish_launch(facts);
+    }
+}
 
 impl ExecWorkflowCommandFrontend for InstanceCommandFrontend {
     fn report_workflow_context_path(&mut self, host_path: &std::path::Path) {
@@ -33,39 +39,7 @@ impl ExecWorkflowCommandFrontend for InstanceCommandFrontend {
         if let Some(defaults) = self.cli_defaults() {
             return Ok(defaults.workflow_resume(prompt));
         }
-        // Keys are '1'..'3' over the offered start points, in the order the
-        // command layer built them (stopped / previous / next), plus 'f' to
-        // start over.
-        let mut keys: Vec<(char, String)> = prompt
-            .choice_labels()
-            .into_iter()
-            .enumerate()
-            .map(|(i, label)| (char::from_digit(i as u32 + 1, 10).unwrap_or('1'), label))
-            .collect();
-        keys.push(('f', prompt.fresh_label.clone()));
-
-        let response = self.ask_dialog(DialogRequest::Custom {
-            title: prompt.title.clone(),
-            body: prompt.body.clone(),
-            keys,
-        })?;
-
-        Ok(match response {
-            DialogResponse::Char(c) => match c.to_digit(10) {
-                Some(d) if d >= 1 => prompt
-                    .start_points
-                    .get(d as usize - 1)
-                    .map(|p| WorkflowResumeDecision::ResumeFrom(p.name.clone()))
-                    // A digit past the offered list: not an answer.
-                    .unwrap_or(WorkflowResumeDecision::Cancel),
-                // 'f' — the only way to discard the previous run.
-                _ => WorkflowResumeDecision::Fresh,
-            },
-            // Esc cancels the command. Starting over deletes the previous run's
-            // progress (and, in dynamic mode, its leader design), which is far
-            // too destructive to be what dismissing a dialog means.
-            _ => WorkflowResumeDecision::Cancel,
-        })
+        self.pick_from_keyed_prompt(&crate::command::prompts::workflow_resume(prompt))
     }
 
     fn notify_dynamic_workflow_resume_unavailable(
@@ -73,15 +47,8 @@ impl ExecWorkflowCommandFrontend for InstanceCommandFrontend {
         work_item: &str,
         reason: &str,
     ) -> Result<(), CommandError> {
-        self.ask_dialog(DialogRequest::Custom {
-            title: "Cannot resume previous workflow".into(),
-            body: format!(
-                "The worktree for work item {work_item} is still on disk, but the previous \
-                 dynamic workflow cannot be resumed:\n\n{reason}\n\n\
-                 A fresh dynamic workflow will be designed instead.",
-            ),
-            keys: vec![('c', "Continue — start a fresh dynamic workflow".into())],
-        })?;
-        Ok(())
+        self.pick_from_keyed_prompt(&crate::command::prompts::dynamic_resume_unavailable(
+            work_item, reason,
+        ))
     }
 }

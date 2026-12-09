@@ -155,14 +155,12 @@ impl WorkflowEngine {
     }
 
     pub(super) fn resolve_agent(&self, step: &WorkflowStep) -> Result<AgentName, EngineError> {
-        if let Some(name) = step.agent.as_deref() {
+        let default = self.effective_config.agent();
+        if let Some(name) = self
+            .workflow
+            .agent_for(step.agent.as_deref(), default.as_deref())
+        {
             return AgentName::new(name).map_err(EngineError::Data);
-        }
-        if let Some(name) = self.workflow.agent.as_deref() {
-            return AgentName::new(name).map_err(EngineError::Data);
-        }
-        if let Some(name) = self.effective_config.agent() {
-            return AgentName::new(&name).map_err(EngineError::Data);
         }
         Err(EngineError::Other(
             "no agent resolved for step (no step, workflow, or config default)".into(),

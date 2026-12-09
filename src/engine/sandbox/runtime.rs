@@ -120,6 +120,27 @@ impl SandboxRuntime {
 }
 
 impl AgentRuntimeEngine for SandboxRuntime {
+    fn remove_agent_checked(
+        &self,
+        handle: &crate::data::session::AgentHandle,
+        execution: &str,
+    ) -> Result<(), crate::engine::error::EngineError> {
+        let _ = (handle, execution);
+        Err(crate::engine::error::EngineError::NotImplemented(
+            "identity-checked agent removal",
+        ))
+    }
+    fn import_image_in(
+        &self,
+        request: &crate::engine::agent_runtime::ImageImportRequest,
+        env: &crate::data::config::env::EnvSnapshot,
+        sink: &mut dyn crate::data::message::UserMessageSink,
+        cancel: &crate::engine::oci::CancelToken,
+    ) -> Result<crate::engine::agent_runtime::ImportedImage, crate::engine::error::EngineError>
+    {
+        let _ = env;
+        self.import_image_cancellable(request, sink, cancel)
+    }
     fn runtime_name(&self) -> &'static str {
         self.backend.name()
     }
@@ -210,6 +231,15 @@ impl AgentRuntimeEngine for SandboxRuntime {
         SandboxRuntime::ready_agent(self, agent, opts.no_cache, sink)
     }
 
+    fn probe_agent_cli_version(
+        &self,
+        _tag: &str,
+        _pin: &crate::engine::agent::definition::CliMajorRequirement,
+    ) -> crate::engine::container::agent_version::CliVersionStatus {
+        crate::engine::container::agent_version::CliVersionStatus::Unknown {
+            reason: format!("{} cannot probe images", self.runtime_name()),
+        }
+    }
     fn image_exists(&self, _tag: &str) -> Result<bool, EngineError> {
         Err(EngineError::UnsupportedOnRuntime {
             runtime: self.runtime_name(),
@@ -217,11 +247,10 @@ impl AgentRuntimeEngine for SandboxRuntime {
         })
     }
 
+    /// Sandboxes run their own template, not a local image: no image home
+    /// is known, so the agent runs at the default home.
     fn image_home_dir(&self, _tag: &str) -> Result<Option<String>, EngineError> {
-        Err(EngineError::UnsupportedOnRuntime {
-            runtime: self.runtime_name(),
-            operation: "image HOME lookup",
-        })
+        Ok(None)
     }
 
     fn build_image(

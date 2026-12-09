@@ -16,14 +16,14 @@ use awman::command::commands::prompt_templates::edit::{
 };
 use awman::command::commands::prompt_templates::render_new_spec_prompt;
 use awman::command::commands::{
-    agent_auth::*, agent_setup::*, agent_trust::AgentTrustFrontend, mount_scope::*, Command,
+    agent_setup::*, agent_trust::AgentTrustFrontend, mount_scope::*, Command,
 };
 use awman::command::dispatch::Engines;
 use awman::command::error::CommandError;
 use awman::command::work_item::spec_service::NewSpecFrontend;
 use awman::command::work_item::WorkItemError;
 use awman::data::message::{MessageLevel, UserMessage, UserMessageSink};
-use awman::data::session::{AgentName, Session, SessionOpenOptions};
+use awman::data::session::{Session, SessionOpenOptions};
 use awman::engine::agent_runtime::frontend::{AgentFrontend, AgentIo, AgentProgress, AgentStatus};
 use awman_test_support::fakes::FakeCli;
 use awman_test_support::fixtures::{ConfigTree, RepoBuilder};
@@ -93,34 +93,24 @@ impl MountScopeFrontend for Front {
         Ok(MountScopeDecision::MountGitRoot)
     }
 }
-impl AgentSetupFrontend for Front {
-    fn ask_agent_setup(
-        &mut self,
-        _: &AgentName,
-        _: &AgentName,
-        _: bool,
-        _: bool,
-    ) -> Result<AgentSetupDecision, CommandError> {
-        Ok(AgentSetupDecision::Abort)
-    }
-    fn record_fallback(&mut self, _: &AgentName, _: &AgentName) {}
-}
-impl AgentAuthFrontend for Front {
-    fn ask_agent_auth_consent(
-        &mut self,
-        _: &AgentName,
-        _: &[&str],
-    ) -> Result<AgentAuthDecision, CommandError> {
-        Ok(AgentAuthDecision::DeclineOnce)
-    }
-}
 impl HasAgentFrontend for Front {
     fn container_frontend(&mut self) -> Box<dyn AgentFrontend> {
+        Box::new(Piped)
+    }
+    fn container_frontend_for_pty(&mut self) -> Box<dyn AgentFrontend> {
         Box::new(Piped)
     }
 }
 impl AgentTrustFrontend for Front {}
 impl AgentLaunchFrontend for Front {
+    fn automation_host(
+        &self,
+    ) -> Result<
+        awman::command::automation::launch::AutomationHosting,
+        awman::command::error::CommandError,
+    > {
+        Ok(awman::command::automation::launch::AutomationHosting::Foreground)
+    }
     fn set_pty_active(&mut self, active: bool) {
         self.log.0.lock().unwrap().push(Event::Pty(active));
     }
@@ -131,6 +121,7 @@ impl AgentLaunchFrontend for Front {
         self.log.0.lock().unwrap().push(Event::StatusConnected);
     }
 }
+impl awman::command::launch::LaunchReports for Front {}
 impl EditCommandFrontend for Front {}
 impl NewSpecFrontend for Front {
     fn ask_spec_title(&mut self) -> Result<String, CommandError> {
@@ -210,10 +201,10 @@ impl World {
     fn new_spec(&self, work_item: Option<&str>) -> NewCommand {
         NewCommand::new(
             NewSubcommand::Spec(NewSpecFlags {
-                non_interactive: false,
                 work_item: work_item.map(str::to_string),
                 ..Default::default()
             }),
+            Default::default(),
             self.engines.clone(),
             self.session.clone(),
         )
@@ -229,9 +220,8 @@ impl World {
                     prompt: None,
                     json: false,
                     allow_docker: false,
-                    yolo: false,
-                    yolo_authorized: false,
-                    auto: false,
+                    yolo: Default::default(),
+                    auto: Default::default(),
                     agent: None,
                     model: None,
                     overlays: vec![],
@@ -453,13 +443,10 @@ async fn creation_and_edit_sessions_connect_agent_status_before_waiting() {
         } else {
             let subcommand = match kind {
                 "new spec" => NewSubcommand::Spec(NewSpecFlags {
-                    yolo: true,
-                    yolo_authorized: true,
                     input: awman::command::commands::new::NewInput {
                         title: Some("Status spec".into()),
                         summary: Some("Status summary".into()),
                     },
-                    non_interactive: true,
                     work_item: None,
                     ..Default::default()
                 }),
@@ -468,26 +455,31 @@ async fn creation_and_edit_sessions_connect_agent_status_before_waiting() {
                         title: Some("workflow".into()),
                         summary: Some("Status summary".into()),
                     },
-                    non_interactive: true,
                     global: false,
                     format: "toml".into(),
-                    ..Default::default()
                 }),
                 "new skill" => NewSubcommand::Skill(NewSkillFlags {
                     input: awman::command::commands::new::NewInput {
                         title: Some("skill".into()),
                         summary: Some("Status summary".into()),
                     },
-                    non_interactive: true,
                     global: false,
                     pull: None,
                     pull_all: false,
                     subdir: None,
-                    ..Default::default()
                 }),
                 _ => unreachable!(),
             };
-            let command = NewCommand::new(subcommand, w.engines.clone(), w.session.clone());
+            let modes = awman::command::project::authoring::AuthoringModes {
+                non_interactive: true,
+                // Only `new spec` asks for yolo here.
+                yolo: awman::command::commands::launch_policy::ModeRequest {
+                    value: kind == "new spec",
+                    explicit: kind == "new spec",
+                },
+                ..Default::default()
+            };
+            let command = NewCommand::new(subcommand, modes, w.engines.clone(), w.session.clone());
             tokio::spawn(async move { command.run_with_frontend(front).await.map(|_| ()) })
         };
         agent_running(&w.docker, &mut task).await;
@@ -1163,9 +1155,8 @@ impl Remote {
                     prompt,
                     json: false,
                     allow_docker: false,
-                    yolo: false,
-                    yolo_authorized: false,
-                    auto: false,
+                    yolo: Default::default(),
+                    auto: Default::default(),
                     agent: None,
                     model: None,
                     overlays: vec![],
@@ -1671,7 +1662,6 @@ async fn seeded_creation_passes_the_source_and_supplied_brief_to_the_agent() {
     let (front, _) = w.front("unused");
     let command = NewCommand::new(
         NewSubcommand::Spec(NewSpecFlags {
-            non_interactive: true,
             work_item: Some("#73".into()),
             input: awman::command::commands::new::NewInput {
                 title: Some("New title".into()),
@@ -1679,6 +1669,7 @@ async fn seeded_creation_passes_the_source_and_supplied_brief_to_the_agent() {
             },
             ..Default::default()
         }),
+        headless(),
         w.engines.clone(),
         w.session.clone(),
     );
@@ -2002,7 +1993,7 @@ mod linear_edit {
             let CommandError::Edit(EditError::Session(failure)) = error else {
                 panic!("{error:?}")
             };
-            assert!(failure.execution.unwrap().contains("7"));
+            assert!(failure.execution.unwrap().to_string().contains("7"));
             let save = failure.save.unwrap();
             assert!(save.message.contains(reason), "{save:?}");
             assert_eq!(save.retained.as_slice(), std::slice::from_ref(&draft));
@@ -2046,11 +2037,10 @@ mod linear_edit {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn failed_launch_discards_the_unedited_private_draft() {
-        let mut r = LinearWorld::new("command::work_item_edit::linear_edit::failed_launch_discards_the_unedited_private_draft", json!({})).await;
-        // Remote drafts use writable context even with a read-only checkout.
-        // Exposing Docker in that launch is refused by build_instance, after
-        // draft allocation and before any agent can start.
+    async fn a_launch_refused_by_policy_allocates_no_private_draft() {
+        let mut r = LinearWorld::new("command::work_item_edit::linear_edit::a_launch_refused_by_policy_allocates_no_private_draft", json!({})).await;
+        // Exposing Docker to a read-only workspace is refused by the policy
+        // step at authoring admission, before a draft or container exists.
         r.w.engines.agent_engine = Arc::new(
             awman::engine::agent::AgentEngine::new(
                 r.w.engines.overlay_engine.clone(),
@@ -2068,10 +2058,7 @@ mod linear_edit {
             .await
             .unwrap_err();
         assert!(error.to_string().contains("--allow-docker"), "{error}");
-        let draft = log
-            .draft_path()
-            .expect("draft allocated before runtime preparation");
-        assert!(!draft.exists());
+        assert!(log.draft_path().is_none(), "no draft before admission");
         assert_updates(&r, &[]);
         assert!(r.w.drafts().is_empty());
         assert!(r.w.docker_runs().is_empty());
@@ -2113,13 +2100,13 @@ mod linear_edit {
         let before = r.w.work_item_files();
         let command = NewCommand::new(
             NewSubcommand::Spec(NewSpecFlags {
-                non_interactive: true,
                 input: awman::command::commands::new::NewInput {
                     title: Some("New Linear spec".into()),
                     summary: Some("Brief".into()),
                 },
                 ..Default::default()
             }),
+            headless(),
             r.w.engines.clone(),
             r.w.session.clone(),
         );
@@ -2339,5 +2326,12 @@ mod linear_edit {
             assert!(r.w.drafts().is_empty());
             r.finish().await;
         }
+    }
+}
+
+fn headless() -> awman::command::project::authoring::AuthoringModes {
+    awman::command::project::authoring::AuthoringModes {
+        non_interactive: true,
+        ..Default::default()
     }
 }

@@ -28,8 +28,6 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 
-use crate::command::commands::agent_auth::{AgentAuthDecision, AgentAuthFrontend};
-use crate::command::commands::agent_setup::{AgentSetupDecision, AgentSetupFrontend};
 use crate::command::commands::exec_workflow::{
     ExecWorkflowCommandFrontend, WorkflowResumeDecision, WorkflowResumePrompt, WorkflowSummary,
 };
@@ -44,7 +42,6 @@ use crate::command::headless::HeadlessDefaults;
 use crate::command::interaction::InteractionDecision;
 use crate::data::fs::{RunId, SharedSquadRunLog, SquadRunLog, SquadRunLogError, SquadRunLogs};
 use crate::data::message::{MessageLevel, UserMessage, UserMessageSink};
-use crate::data::session::AgentName;
 use crate::data::workflow_definition::WorkflowStep;
 use crate::data::workflow_state::{PhaseKind, WorkflowState};
 use crate::engine::agent_runtime::frontend::{AgentFrontend, AgentIo, AgentProgress, AgentStatus};
@@ -484,12 +481,28 @@ impl crate::command::commands::agent_setup::HasAgentFrontend for UnattendedFront
             pending: None,
         })
     }
+
+    /// Nothing is attached: an agent session takes the same unattended
+    /// sink as every other container output.
+    fn container_frontend_for_pty(&mut self) -> Box<dyn AgentFrontend> {
+        self.container_frontend()
+    }
 }
 
 /// Nothing is attached to an unattended squad run, so there is no host stdio
 /// to gate and no stuck dialog to colour.
 impl crate::command::commands::agent_setup::AgentLaunchFrontend for UnattendedFrontend {
     fn set_pty_active(&mut self, _active: bool) {}
+
+    /// The squad daemon runs the leader in its own process, as before.
+    fn automation_host(
+        &self,
+    ) -> Result<
+        crate::command::automation::launch::AutomationHosting,
+        crate::command::error::CommandError,
+    > {
+        Ok(crate::command::automation::launch::AutomationHosting::Foreground)
+    }
 }
 
 impl WorkflowFrontend for UnattendedFrontend {
@@ -627,41 +640,10 @@ impl MountScopeFrontend for UnattendedFrontend {
     }
 }
 
-impl AgentSetupFrontend for UnattendedFrontend {
-    fn ask_agent_setup(
-        &mut self,
-        _requested: &AgentName,
-        _default: &AgentName,
-        default_available: bool,
-        _image_only: bool,
-    ) -> Result<AgentSetupDecision, CommandError> {
-        Ok(self.headless.agent_setup(default_available))
-    }
-
-    fn record_fallback(&mut self, requested: &AgentName, fallback: &AgentName) {
-        tracing::warn!(
-            task = %self.task,
-            run_id = %self.run_id,
-            requested = requested.as_str(),
-            fallback = fallback.as_str(),
-            "squad fell back to a different agent"
-        );
-    }
-}
-
-impl AgentAuthFrontend for UnattendedFrontend {
-    fn ask_agent_auth_consent(
-        &mut self,
-        _agent: &AgentName,
-        _env_var_names: &[&str],
-    ) -> Result<AgentAuthDecision, CommandError> {
-        Ok(self.headless.agent_auth_consent())
-    }
-}
-
 impl WorktreeLifecycleFrontend for UnattendedFrontend {
     fn ask_pre_worktree_uncommitted_files(
         &mut self,
+        _repository: &std::path::Path,
         _files: &[String],
         suggested_message: &str,
     ) -> Result<PreWorktreeDecision, CommandError> {
@@ -754,6 +736,8 @@ impl WorktreeLifecycleFrontend for UnattendedFrontend {
         tracing::info!(task = %self.task, run_id = %self.run_id, path = %path.display(), branch, "squad worktree kept");
     }
 }
+
+impl crate::command::launch::LaunchReports for UnattendedFrontend {}
 
 impl ExecWorkflowCommandFrontend for UnattendedFrontend {
     fn report_workflow_summary(&mut self, summary: &WorkflowSummary) {

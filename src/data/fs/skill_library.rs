@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::data::error::DataError;
 use crate::data::fs::config_file::write_config_file_atomically;
+use crate::data::fs::path_guard::TrustedBase;
 use crate::data::session::AgentName;
 
 /// Filename of the persisted metadata file inside a pulled library directory.
@@ -41,9 +42,10 @@ fn default_subdir() -> String {
 ///
 /// A missing or unsafe file returns an error, never a default value — callers
 /// that want "not pulled yet" semantics must check for that themselves.
-pub fn read_library_meta(library_dir: &Path) -> Result<SkillLibraryMeta, DataError> {
+pub fn read_library_meta(library_dir: &TrustedBase) -> Result<SkillLibraryMeta, DataError> {
     let path = library_dir.join(LIBRARY_META_FILENAME);
-    let content = super::skill_dirs::read_skill_file(library_dir, LIBRARY_META_FILENAME)?;
+    let content = super::skill_dirs::read_host_file(library_dir, LIBRARY_META_FILENAME)?
+        .ok_or_else(|| DataError::io(&path, std::io::ErrorKind::NotFound.into()))?;
     serde_json::from_slice(&content).map_err(|e| DataError::config_parse(&path, e))
 }
 

@@ -11,10 +11,6 @@ pub enum DialogRequest {
         title: String,
         body: String,
     },
-    YesNoCancel {
-        title: String,
-        body: String,
-    },
     TextInput {
         title: String,
         prompt: String,
@@ -52,17 +48,8 @@ pub enum DialogRequest {
         options: Vec<(String, String)>,
     },
     WorkflowControlBoard(WorkflowControlBoardState),
-    WorkflowYoloCountdown(WorkflowYoloCountdownState),
     WorkflowStepConfirm(WorkflowStepConfirmState),
-    AgentSetup(AgentSetupState),
     MountScope(MountScopeState),
-    AgentAuth(AgentAuthState),
-    QuitConfirm,
-    CloseTabConfirm,
-    /// Confirmation prompt opened when the user presses Ctrl+C while a
-    /// workflow is running. `y` aborts the workflow (kills the container,
-    /// returns the current step to Pending), `n`/`Esc` keeps it running.
-    WorkflowCancelConfirm,
     ConfigShow {
         rows: Vec<ConfigShowRow>,
         /// Initially selected row, so the dialog can reopen on the field the
@@ -73,13 +60,17 @@ pub enum DialogRequest {
         /// and the reason displayed.
         rejected: Option<ConfigShowRejectedEdit>,
     },
-    Loading {
-        title: String,
-    },
+    /// A keyed question. Built from a Layer 2 `Prompt<D>` by
+    /// `InstanceCommandFrontend::pick_from_keyed_prompt`, which also decodes
+    /// the answer, so every word and key here is the prompt's.
     Custom {
         title: String,
         body: String,
         keys: Vec<(char, String)>,
+        /// What Esc (`Dismissed`) is called: the label of the prompt's
+        /// `default_on_dismiss` choice, or `prompts::ABORT_LABEL` when
+        /// dismissal aborts (`prompts::dismiss_label`).
+        dismiss_label: String,
     },
     /// A keyed question whose body scrolls under a footer that is always on
     /// screen (the note, the keys and the Esc hint). Used for the trust
@@ -87,15 +78,6 @@ pub enum DialogRequest {
     /// has been read in full, and for every question whose body can outgrow
     /// the terminal (workflow prerequisites, `config migrate`).
     Review(ReviewRequest),
-    /// The one-shot squad key disclosure, raised as a [`Dialog::Notice`].
-    /// Sent, never awaited: a notice has no answer to give back, and the
-    /// command thread must not block on the user dismissing it.
-    KeySetupNotice {
-        title: String,
-        body: String,
-        copy_key: String,
-        copy_zshrc_snippet: String,
-    },
 }
 
 /// A dialog response returned from the event loop to the command thread.
@@ -122,36 +104,148 @@ pub enum DialogResponse {
     /// between two files, with a silent `Ok(None)` whenever the split did not
     /// yield three parts.
     ConfigEdit(ConfigEditRequest),
+    /// The answer to a `WorkflowControlBoard` or `WorkflowStepConfirm`, as
+    /// the engine's own choice rather than a key a frontend picked.
+    Workflow(WorkflowChoice),
+    /// The answer to a `MountScope` question: one of its prompt's values.
+    MountScope(MountScopeDecision),
 }
 
+/// How much of the repository a launch below the Git root mounts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MountScopeDecision {
+    MountGitRoot,
+    MountCurrentDirOnly,
+    Abort,
+}
+
+/// One answer to the Workflow Control Board or the step-complete question.
+///
+/// Layer 2 owns this table: which choices a board shows and offers
+/// ([`WorkflowControlBoardState::choices`]), what each is called, and the key
+/// a keyed frontend types for it ([`WorkflowChoice::key`]). Frontends send
+/// the choice itself, so no frontend can invent a key the engine misreads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkflowChoice {
+    /// Run the next step in a new container (`→`).
+    LaunchNext,
+    /// Run the next step in the current container (`↓`).
+    ContinueCurrent,
+    /// Run the current step again (`↑`).
+    RestartCurrent,
+    /// Cancel back to the previous step (`←`).
+    CancelToPrevious,
+    FinishWorkflow,
+    /// Relaunch the failed parallel peer the board names.
+    RetryFailedStep,
+    Pause,
+    Abort,
+    /// From the step-complete question: open the full control board instead.
+    OpenControlBoard,
+}
+
+impl WorkflowChoice {
+    /// The key a keyed frontend (the CLI, the TUI's character keys) types
+    /// for this choice.
+    pub fn key(self) -> char {
+        match self {
+            Self::LaunchNext => '>',
+            Self::ContinueCurrent => 'v',
+            Self::RestartCurrent => '^',
+            Self::CancelToPrevious => '<',
+            Self::FinishWorkflow => 'f',
+            Self::RetryFailedStep => 'r',
+            Self::Pause => 'p',
+            Self::Abort => 'a',
+            Self::OpenControlBoard => 'W',
+        }
+    }
+}
+
+/// The available choice among `choices` whose key is `key`.
+pub fn workflow_choice_for_key(
+    choices: &[WorkflowChoiceOption],
+    key: char,
+) -> Option<WorkflowChoice> {
+    choices
+        .iter()
+        .filter(|option| option.available)
+        .map(|option| option.choice)
+        .find(|choice| choice.key() == key)
+}
+
+/// One workflow choice as a board or the step-complete question shows it.
+/// Layer 2 words the label and decides availability; a frontend adds only
+/// its key, glyph or button.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct WorkflowChoiceOption {
+    pub choice: WorkflowChoice,
+    pub label: String,
+    /// False when the choice is shown but cannot be taken now; the engine
+    /// refuses it.
+    pub available: bool,
+    /// Why an unavailable choice cannot be taken, when there is a reason to
+    /// give.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unavailable_reason: Option<String>,
+}
+
+impl WorkflowChoiceOption {
+    /// `choice`, available.
+    pub fn offered(choice: WorkflowChoice, label: impl Into<String>) -> Self {
+        Self::when(choice, label, true, None)
+    }
+
+    /// `choice`, available only when `available`, with `reason` shown while
+    /// it is not.
+    pub fn when(
+        choice: WorkflowChoice,
+        label: impl Into<String>,
+        available: bool,
+        reason: Option<String>,
+    ) -> Self {
+        Self {
+            choice,
+            label: label.into(),
+            available,
+            unavailable_reason: if available { None } else { reason },
+        }
+    }
+}
+
+/// Whether `choices` lets `choice` be taken now.
+pub fn offers_choice(choices: &[WorkflowChoiceOption], choice: WorkflowChoice) -> bool {
+    choices.iter().any(|o| o.available && o.choice == choice)
+}
+
+/// The Workflow Control Board, as Layer 2 words it.
+///
+/// Layer 2 (`command::prompts::workflow_control_board`) builds the whole table: which
+/// choices the board shows, their labels, which are available and why the
+/// others are not, its title and what Esc is called. Frontends render it and
+/// send the chosen [`WorkflowChoice`]; they keep only their keys, glyphs and
+/// layout.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct WorkflowControlBoardState {
+    pub title: String,
     pub step_name: String,
-    pub can_launch_next: bool,
-    pub can_continue_current: bool,
-    pub can_restart: bool,
-    pub can_go_back: bool,
-    pub can_finish: bool,
-    /// Human-readable reason explaining why "continue in current container"
-    /// is not available (e.g. "next step uses a different agent"). Rendered
-    /// in DarkGray underneath the disabled `[↓]` line so users understand
-    /// why it's greyed out.
-    pub continue_unavailable_reason: Option<String>,
-    pub cancel_to_previous_unavailable_reason: Option<String>,
-    pub finish_workflow_unavailable_reason: Option<String>,
-    /// Reason "Restart current step" is unavailable — set in a parallel group
-    /// where restart applies only to the focused container (WI-0096 §10).
-    /// Rendered in DarkGray under the dimmed Restart line.
-    pub restart_unavailable_reason: Option<String>,
+    /// The board was opened by the focused step's failure (its container
+    /// exited); `failure_lines` then describe that failure.
+    pub failed: bool,
+    /// The choices in display order: the four arrows (next in a new
+    /// container, next in the same container, restart, back), finish, retry
+    /// when a failed parallel peer can be relaunched, pause and abort. An
+    /// unavailable choice is shown with its reason; the engine refuses it.
+    pub choices: Vec<WorkflowChoiceOption>,
     /// Whether Esc hides the board while keeping the workflow active,
     /// including final review after containers exit. Copied from
-    /// `AvailableActions::can_dismiss`; [p] remains an explicit pause.
+    /// `AvailableActions::can_dismiss`. Otherwise Esc pauses; Pause stays an
+    /// explicit choice either way.
     pub can_dismiss: bool,
-    /// Custom label for the right-arrow (launch-next) action, copied from
-    /// `AvailableActions.launch_next_label`. `None` renders the default
-    /// "Next: new container". The dynamic leader step sets this to
-    /// "Start dynamic workflow".
-    pub launch_next_label: Option<String>,
+    /// What Esc (`Dismissed`) is called on this board.
+    pub dismiss_label: String,
     /// The step this Workflow Control Board's actions apply to (WI-0096 §10).
     /// In a parallel group this is the currently-focused container. Defaults to
     /// `step_name` for single-step workflows.
@@ -170,49 +264,53 @@ pub struct WorkflowControlBoardState {
     /// when the step is still running.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status_line: Option<String>,
-    /// A peer in the still-running parallel group that already failed and
-    /// can be relaunched now with `[r]`, copied from
-    /// `AvailableActions::retry_failed_step`. Rendered as a red line below the
-    /// arrow options.
-    pub retry_failed_step: Option<String>,
     /// True when the board was opened while a parallel group is running. The
     /// arrows then act on the whole group, and their labels say so.
     pub in_parallel_group: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct WorkflowYoloCountdownState {
-    pub step_name: String,
-    pub remaining_secs: u64,
-    /// Why the countdown runs; selects the wording.
-    #[serde(rename = "countdown_kind")]
-    pub kind: crate::data::workflow_state::CountdownKind,
+impl WorkflowControlBoardState {
+    /// The option for `choice`, when the board shows it.
+    pub fn option(&self, choice: WorkflowChoice) -> Option<&WorkflowChoiceOption> {
+        self.choices.iter().find(|o| o.choice == choice)
+    }
+
+    /// Whether the board lets `choice` be taken now.
+    pub fn offers(&self, choice: WorkflowChoice) -> bool {
+        offers_choice(&self.choices, choice)
+    }
 }
 
+/// The lighter question asked when a step completes and the next one is
+/// known. `command::prompts::workflow_step_confirm` words it.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct WorkflowStepConfirmState {
     pub completed_step: String,
     pub next_step: String,
+    pub title: String,
+    pub question: String,
+    /// Advance, or open the full control board.
+    pub choices: Vec<WorkflowChoiceOption>,
+    /// What Esc (`Dismissed`) is called: it pauses the workflow.
+    pub dismiss_label: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct AgentSetupState {
-    pub agent_name: String,
-    pub image_only: bool,
-    pub has_fallback: bool,
-    pub fallback_name: Option<String>,
+/// Built by `command::prompts::workflow_step_confirm`, which owns its words.
+impl WorkflowStepConfirmState {
+    /// The option for `choice`, when the question shows it.
+    pub fn option(&self, choice: WorkflowChoice) -> Option<&WorkflowChoiceOption> {
+        self.choices.iter().find(|o| o.choice == choice)
+    }
 }
 
+/// The question asked when the working directory is below the Git root.
+/// `prompt` (`command::prompts::mount_scope`) holds its wording, its choices
+/// and what a dismissal answers.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct MountScopeState {
     pub git_root: String,
     pub cwd: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct AgentAuthState {
-    pub agent_name: String,
-    pub env_vars: Vec<String>,
+    pub prompt: Prompt<MountScopeDecision>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -229,13 +327,9 @@ pub enum ReviewBody {
 }
 
 impl DialogRequest {
-    pub fn awaits_answer(&self) -> bool {
-        !matches!(self, Self::KeySetupNotice { .. } | Self::Loading { .. })
-    }
     pub fn kind_name(&self) -> &'static str {
         match self {
             Self::YesNo { .. } => "yes_no",
-            Self::YesNoCancel { .. } => "yes_no_cancel",
             Self::TextInput { .. } => "text_input",
             Self::SecretInput { .. } => "secret_input",
             Self::TerminalRelease { .. } => "terminal_release",
@@ -244,35 +338,21 @@ impl DialogRequest {
             Self::ListPicker { .. } => "list_picker",
             Self::KindSelect { .. } => "kind_select",
             Self::WorkflowControlBoard(_) => "workflow_control_board",
-            Self::WorkflowYoloCountdown(_) => "workflow_yolo_countdown",
             Self::WorkflowStepConfirm(_) => "workflow_step_confirm",
-            Self::AgentSetup(_) => "agent_setup",
             Self::MountScope(_) => "mount_scope",
-            Self::AgentAuth(_) => "agent_auth",
-            Self::QuitConfirm => "quit_confirm",
-            Self::CloseTabConfirm => "close_tab_confirm",
-            Self::WorkflowCancelConfirm => "workflow_cancel_confirm",
             Self::ConfigShow { .. } => "config_show",
-            Self::Loading { .. } => "loading",
             Self::Custom { .. } => "custom",
             Self::Review(_) => "review",
-            Self::KeySetupNotice { .. } => "key_setup_notice",
         }
     }
     /// Validates the answer shape and the set of choices offered by this request.
     pub fn accepts(&self, response: &DialogResponse) -> bool {
         use DialogResponse as R;
-        if !self.awaits_answer() {
-            return false;
-        }
         if matches!(response, R::Interrupted) {
             return true;
         }
         match self {
             Self::YesNo { .. } => {
-                matches!(response, R::Yes | R::No | R::Cancel | R::Dismissed)
-            }
-            Self::YesNoCancel { .. } => {
                 matches!(response, R::Yes | R::No | R::Cancel | R::Dismissed)
             }
             Self::TextInput { .. } | Self::MultilineInput { .. } => {
@@ -300,17 +380,18 @@ impl DialogRequest {
                 matches!(response,R::Char(key) if review.keys.iter().any(|(k,_)| k == key))
                     || matches!(response, R::Cancel | R::Dismissed)
             }
-            Self::QuitConfirm | Self::CloseTabConfirm => {
-                matches!(response, R::Yes | R::No | R::Cancel | R::Dismissed)
+            Self::WorkflowControlBoard(board) => {
+                matches!(response, R::Workflow(choice) if board.offers(*choice))
+                    || matches!(response, R::Cancel | R::Dismissed)
             }
-            Self::MountScope(_)
-            | Self::WorkflowCancelConfirm
-            | Self::WorkflowControlBoard(_)
-            | Self::WorkflowYoloCountdown(_)
-            | Self::WorkflowStepConfirm(_)
-            | Self::AgentSetup(_)
-            | Self::AgentAuth(_) => matches!(response, R::Char(_) | R::Cancel | R::Dismissed),
-            Self::Loading { .. } | Self::KeySetupNotice { .. } => false,
+            Self::WorkflowStepConfirm(confirm) => {
+                matches!(response, R::Workflow(choice) if offers_choice(&confirm.choices, *choice))
+                    || matches!(response, R::Cancel | R::Dismissed)
+            }
+            Self::MountScope(state) => {
+                matches!(response, R::MountScope(d) if state.prompt.choices.iter().any(|c| c.value == *d))
+                    || matches!(response, R::Cancel | R::Dismissed)
+            }
         }
     }
 }
@@ -322,7 +403,14 @@ pub struct ReviewRequest {
     pub note: String,
     pub keys: Vec<(char, String)>,
     pub gated_keys: Vec<char>,
-    pub dismiss_label: Option<String>,
+    /// The digit keys pick one of several long candidates. A frontend that
+    /// pins short key hints below the body may list their labels with the
+    /// body instead.
+    #[serde(default)]
+    pub candidates: bool,
+    /// What Esc (`Dismissed`) is called; always named by Layer 2
+    /// (`prompts::dismiss_label`).
+    pub dismiss_label: String,
 }
 impl ReviewRequest {
     pub fn new(
@@ -330,6 +418,7 @@ impl ReviewRequest {
         body: String,
         keys: Vec<(char, String)>,
         gated_keys: Vec<char>,
+        dismiss_label: String,
     ) -> Self {
         Self {
             title,
@@ -337,34 +426,9 @@ impl ReviewRequest {
             note: String::new(),
             keys,
             gated_keys,
-            dismiss_label: None,
-        }
-    }
-
-    /// A question with no gated key: `body` scrolls, Esc answers
-    /// `default_on_dismiss` and is labelled with that choice.
-    pub fn question<D: PartialEq>(prompt: &Prompt<D>, body: ReviewBody) -> Self {
-        let dismiss_label = prompt.default_on_dismiss.as_ref().and_then(|default| {
-            prompt
-                .choices
-                .iter()
-                .find(|choice| &choice.value == default)
-                .map(|choice| choice.label.clone())
-        });
-        Self {
+            candidates: false,
             dismiss_label,
-            ..Self::new(
-                prompt.title.clone(),
-                String::new(),
-                prompt
-                    .choices
-                    .iter()
-                    .map(|choice| (choice.key, choice.label.clone()))
-                    .collect(),
-                Vec::new(),
-            )
         }
-        .with_body(body)
     }
 
     pub fn with_body(mut self, body: ReviewBody) -> Self {
@@ -375,5 +439,139 @@ impl ReviewRequest {
     pub fn with_note(mut self, note: String) -> Self {
         self.note = note;
         self
+    }
+}
+
+impl DialogResponse {
+    /// The wire `kind` of this answer.
+    pub fn kind_name(&self) -> &'static str {
+        match self {
+            Self::Interrupted => "interrupted",
+            Self::Yes => "yes",
+            Self::No => "no",
+            Self::Cancel => "cancel",
+            Self::Text(_) => "text",
+            Self::Secret(_) => "secret",
+            Self::Index(_) => "index",
+            Self::Char(_) => "char",
+            Self::Dismissed => "dismissed",
+            Self::ConfigEdit(_) => "config_edit",
+            Self::Workflow(_) => "workflow",
+            Self::MountScope(_) => "mount_scope",
+        }
+    }
+}
+
+#[cfg(test)]
+mod web_fixture_tests {
+    use super::*;
+    use std::collections::BTreeSet;
+
+    /// Every request kind. A new variant fails to compile in `kind_name` and
+    /// in `listed` below until it is named here, and then fails the test
+    /// until the web has a fixture for it.
+    const REQUEST_KINDS: &[&str] = &[
+        "yes_no",
+        "text_input",
+        "secret_input",
+        "terminal_release",
+        "terminal_restore",
+        "multiline_input",
+        "list_picker",
+        "kind_select",
+        "workflow_control_board",
+        "workflow_step_confirm",
+        "mount_scope",
+        "config_show",
+        "custom",
+        "review",
+    ];
+
+    /// Every answer kind; see [`REQUEST_KINDS`].
+    const RESPONSE_KINDS: &[&str] = &[
+        "interrupted",
+        "yes",
+        "no",
+        "cancel",
+        "text",
+        "secret",
+        "index",
+        "char",
+        "dismissed",
+        "config_edit",
+        "workflow",
+        "mount_scope",
+    ];
+
+    /// A new variant breaks this match until it is added to the lists.
+    #[allow(dead_code)]
+    fn listed(request: &DialogRequest, response: &DialogResponse) {
+        match request {
+            DialogRequest::YesNo { .. }
+            | DialogRequest::TextInput { .. }
+            | DialogRequest::SecretInput { .. }
+            | DialogRequest::TerminalRelease { .. }
+            | DialogRequest::TerminalRestore
+            | DialogRequest::MultilineInput { .. }
+            | DialogRequest::ListPicker { .. }
+            | DialogRequest::KindSelect { .. }
+            | DialogRequest::WorkflowControlBoard(_)
+            | DialogRequest::WorkflowStepConfirm(_)
+            | DialogRequest::MountScope(_)
+            | DialogRequest::ConfigShow { .. }
+            | DialogRequest::Custom { .. }
+            | DialogRequest::Review(_) => {}
+        }
+        match response {
+            DialogResponse::Interrupted
+            | DialogResponse::Yes
+            | DialogResponse::No
+            | DialogResponse::Cancel
+            | DialogResponse::Text(_)
+            | DialogResponse::Secret(_)
+            | DialogResponse::Index(_)
+            | DialogResponse::Char(_)
+            | DialogResponse::Dismissed
+            | DialogResponse::ConfigEdit(_)
+            | DialogResponse::Workflow(_)
+            | DialogResponse::MountScope(_) => {}
+        }
+    }
+
+    fn fixtures(text: &str) -> Vec<serde_json::Value> {
+        serde_json::from_str(text).unwrap()
+    }
+
+    /// The web's dialog fixtures are the wire Rust speaks: every request and
+    /// answer decodes and encodes back to the same JSON, and together they
+    /// cover every kind there is.
+    #[test]
+    fn the_web_dialog_fixtures_round_trip_every_kind() {
+        let mut seen = BTreeSet::new();
+        for value in fixtures(include_str!(
+            "../../web/test/lib/fixtures/dialog-requests.json"
+        )) {
+            let request: DialogRequest =
+                serde_json::from_value(value.clone()).unwrap_or_else(|e| panic!("{e}: {value}"));
+            assert_eq!(serde_json::to_value(&request).unwrap(), value);
+            assert_eq!(value["kind"], request.kind_name());
+            seen.insert(request.kind_name());
+        }
+        assert_eq!(seen, REQUEST_KINDS.iter().copied().collect::<BTreeSet<_>>());
+
+        let mut seen = BTreeSet::new();
+        for value in fixtures(include_str!(
+            "../../web/test/lib/fixtures/dialog-responses.json"
+        )) {
+            let response: DialogResponse =
+                serde_json::from_value(value.clone()).unwrap_or_else(|e| panic!("{e}: {value}"));
+            assert_eq!(serde_json::to_value(&response).unwrap(), value);
+            assert_eq!(value["kind"], response.kind_name());
+            seen.insert(response.kind_name());
+        }
+        assert_eq!(
+            seen,
+            RESPONSE_KINDS.iter().copied().collect::<BTreeSet<_>>()
+        );
     }
 }

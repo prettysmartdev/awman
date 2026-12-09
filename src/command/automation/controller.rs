@@ -173,7 +173,6 @@ struct CellState {
     close_request: Option<Uuid>,
     startup_deadline: Instant,
     ack_deadline: Option<(TurnId, Instant)>,
-    identity_hook: Option<Arc<dyn Fn(NativeSessionId) + Send + Sync>>,
     finished: bool,
 }
 
@@ -243,9 +242,12 @@ fn store_error(e: crate::data::error::DataError) -> String {
 impl ExecutionController {
     /// Reserve the execution durably and register its cell. The returned
     /// handle owns the execution until [`OwnedExecution::finish`].
-    pub fn start(self: &Arc<Self>, launch: ControllerLaunch) -> Result<OwnedExecution, String> {
+    pub fn start(
+        self: &Arc<Self>,
+        launch: ControllerLaunch,
+    ) -> Result<OwnedExecution, crate::data::error::DataError> {
         if let Some(events) = &launch.host.events {
-            events.ensure_available().map_err(store_error)?;
+            events.ensure_available()?;
         }
         let ControllerLaunch {
             host,
@@ -264,10 +266,7 @@ impl ExecutionController {
         let snapshot = admission.snapshot().clone();
         // Liveness first: recovery never finalizes an execution whose
         // owner still holds this lease.
-        let lease = host
-            .store
-            .acquire_lease(&execution_id)
-            .map_err(store_error)?;
+        let lease = host.store.acquire_lease(&execution_id)?;
         reserve_execution_record(
             &host,
             &execution_id,
@@ -301,7 +300,6 @@ impl ExecutionController {
                 close_request: None,
                 startup_deadline: Instant::now() + startup,
                 ack_deadline: None,
-                identity_hook: None,
                 finished: false,
             }),
             stop: CancellationToken::new(),
@@ -745,13 +743,11 @@ fn replay_lookup(
 pub(super) fn next_turn_ordinal(
     store: &AutomationStore,
     command: &CommandId,
-) -> Result<u64, String> {
+) -> Result<u64, crate::data::error::DataError> {
     let mut cursor = None;
     let mut last = 0;
     loop {
-        let page = store
-            .list_turns(command, cursor.as_deref(), Some(200))
-            .map_err(store_error)?;
+        let page = store.list_turns(command, cursor.as_deref(), Some(200))?;
         if let Some(t) = page.items.last() {
             last = t.ordinal;
         }
@@ -773,11 +769,8 @@ pub(super) fn reserve_execution_record(
     runtime: String,
     requested_native: Option<NativeSessionId>,
     timeouts: &AutomationTimeouts,
-) -> Result<(), String> {
-    let previous = host
-        .store
-        .current_execution(&host.command_id)
-        .map_err(store_error)?;
+) -> Result<(), crate::data::error::DataError> {
+    let previous = host.store.current_execution(&host.command_id)?;
     let ordinal = previous.map_or(1, |p| p.execution_ordinal + 1);
     let record = ExecutionRecord {
         execution_id: execution_id.clone(),
@@ -810,9 +803,7 @@ pub(super) fn reserve_execution_record(
         pending_events: None,
         pending_event_cursor: None,
     };
-    host.store
-        .reserve_execution(NewExecution { record })
-        .map_err(store_error)
+    host.store.reserve_execution(NewExecution { record })
 }
 /// Dedup, admission, reservation, publication and the single guarded write,
 /// under the cell lock. `prompt` is `None` for close.
@@ -1066,7 +1057,10 @@ fn close_locked(
     digest: &str,
 ) -> Result<OperationReply, Refusal> {
     let before = state.admission.snapshot().clone();
-    let effects = state.admission.accept_close();
+    // Its one effect is the `stopping` state change (it is always
+    // `Effect::State`): `reserve_close` persists that snapshot and
+    // `publish_state` publishes it, so there is nothing else to apply.
+    state.admission.accept_close();
     let snapshot = state.admission.snapshot().clone();
     let request = CloseExecutionRequest {
         request_id,
@@ -1085,7 +1079,6 @@ fn close_locked(
             format!("the close could not be reserved: {e}"),
         ));
     }
-    let _ = effects;
     state.close_request = Some(request_id);
     publish_state(state);
     cell.stop.cancel();
@@ -1336,9 +1329,6 @@ fn apply_effects(cell: &Arc<Cell>, state: &mut CellState, effects: Vec<Effect>) 
                         native_session_id: id.clone(),
                     },
                 );
-                if let Some(hook) = &state.identity_hook {
-                    hook(id);
-                }
             }
             Effect::TurnCompleted { turn_id, result } => {
                 if !completion_committed || state.persist_failed {
@@ -1540,11 +1530,6 @@ impl OwnedExecution {
     /// acknowledgement expiry, protocol failure, close, cancel).
     pub fn stop_requested(&self) -> CancellationToken {
         self.cell.stop.clone()
-    }
-
-    /// Called with the native identity when it is first observed.
-    pub fn on_identity(&self, hook: Arc<dyn Fn(NativeSessionId) + Send + Sync>) {
-        self.state().identity_hook = Some(hook);
     }
 
     /// The runtime launch operation begins: start the absolute startup

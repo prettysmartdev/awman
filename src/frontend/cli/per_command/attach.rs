@@ -125,15 +125,10 @@ fn spawn_input(
 #[async_trait]
 impl AttachCommandFrontend for CliFrontend {
     fn begin_attach(&mut self, _: &TerminalId) -> CancellationToken {
-        let cancel = CancellationToken::new();
+        // A child of the invocation's token: the CLI's Ctrl-C (its first
+        // stage) detaches; the command's own cancel stays local to it.
+        let cancel = self.interrupt.cancel_token().child_token();
         self.attach_cancel = Some(cancel.clone());
-        let pending_cancel = cancel.clone();
-        tokio::spawn(async move {
-            tokio::select! {
-                _ = pending_cancel.cancelled() => {},
-                _ = tokio::signal::ctrl_c() => pending_cancel.cancel(),
-            }
-        });
         self.attach_hangup = CancellationToken::new();
         self.attach_exit_code
             .store(0, std::sync::atomic::Ordering::Relaxed);
@@ -183,7 +178,6 @@ impl AttachCommandFrontend for CliFrontend {
                     biased;
                     _ = hangup.cancelled() => { reason = DetachReason::Hangup; break; }
                     _ = cancel.cancelled() => break,
-                    _ = tokio::signal::ctrl_c() => break,
                     _ = &mut hup => { reason = DetachReason::Hangup; break; }
                     _ = resize_tick.tick(), if writable => {
                         let size = crossterm::terminal::size().ok();

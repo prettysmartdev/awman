@@ -6,6 +6,7 @@
 //! code did before the move; methods it defines are `pub(super)` so the
 //! other halves of the engine can still call them.
 
+use super::factory::succeeded;
 use super::*;
 
 impl WorkflowEngine {
@@ -59,7 +60,10 @@ impl WorkflowEngine {
         // Launch the initial batch.
         while self.active_steps.len() < slot_cap {
             match queue.pop_front() {
-                Some(step) => self.launch_parallel_step(step, &mut waits, &stuck_tx, false)?,
+                Some(step) => {
+                    self.launch_parallel_step(step, &mut waits, &stuck_tx, false)
+                        .await?
+                }
                 None => break,
             }
         }
@@ -92,13 +96,16 @@ impl WorkflowEngine {
                     .map(|slot| slot.step_name.clone())
                     .or_else(|| group_names.last().cloned())
                     .unwrap_or_default();
-                match self.handle_parallel_engine_request(
-                    EngineRequest::OpenControlBoard { step_name },
-                    &group_names,
-                    None,
-                    true,
-                    false,
-                )? {
+                match self
+                    .handle_parallel_engine_request(
+                        EngineRequest::OpenControlBoard { step_name },
+                        &group_names,
+                        None,
+                        true,
+                        false,
+                    )
+                    .await?
+                {
                     ParallelRequestOutcome::Continue => {}
                     ParallelRequestOutcome::Ended(wo) => return Ok(GroupOutcome::Ended(wo)),
                     ParallelRequestOutcome::Rewound => return Ok(GroupOutcome::Rewound),
@@ -106,7 +113,8 @@ impl WorkflowEngine {
                         review_ready.remove(&name);
                         self.restart_parallel_step(
                             &name, &mut waits, &mut queue, slot_cap, &stuck_tx,
-                        )?;
+                        )
+                        .await?;
                         final_review_shown = false;
                     }
                 }
@@ -128,7 +136,7 @@ impl WorkflowEngine {
                     // Cancellation also wins over a runtime wait error, while
                     // every slot still owns the handle needed to stop it.
                     if self.cancel_requested() {
-                        return Ok(GroupOutcome::Ended(self.cancel_parallel_group()?));
+                        return Ok(GroupOutcome::Ended(self.cancel_parallel_group().await?));
                     }
                     let exit = self.resolve_step_exit(result)?;
                     // Persist the buffered output on a genuine failure before the
@@ -139,7 +147,7 @@ impl WorkflowEngine {
                     // suppress teardown). The slot is still active, so the
                     // group cancel stops and removes it with the others.
                     if exit.exit_code != 0 && self.cancel_requested() {
-                        return Ok(GroupOutcome::Ended(self.cancel_parallel_group()?));
+                        return Ok(GroupOutcome::Ended(self.cancel_parallel_group().await?));
                     }
                     // WI 0141: the agent's reported problem outranks the exit
                     // code (an awman kill after the countdown, or a self-exit
@@ -151,7 +159,7 @@ impl WorkflowEngine {
                     let auth_recovered = exit.error_message.is_none()
                         && problem.is_none()
                         && exit.exit_code != 0
-                        && self.recover_auth_failure(&name)?;
+                        && self.recover_auth_failure(&name).await?;
                     self.remove_active_step(&name);
                     review_ready.remove(&name);
                     self.last_exit_info = exit.info;
@@ -189,7 +197,7 @@ impl WorkflowEngine {
 
                     // Never launch a queued step once a cancel arrived.
                     if self.cancel_requested() {
-                        return Ok(GroupOutcome::Ended(self.cancel_parallel_group()?));
+                        return Ok(GroupOutcome::Ended(self.cancel_parallel_group().await?));
                     }
 
                     if auth_recovered {
@@ -200,7 +208,7 @@ impl WorkflowEngine {
                         queue.push_front(step);
                         if self.active_steps.len() < slot_cap {
                             if let Some(next) = queue.pop_front() {
-                                self.launch_parallel_step(next, &mut waits, &stuck_tx, true)?;
+                                self.launch_parallel_step(next, &mut waits, &stuck_tx, true).await?;
                             }
                         }
                     } else if let WorkflowStepStatus::Failed { exit_code } = status {
@@ -229,7 +237,7 @@ impl WorkflowEngine {
                                 Some(&name),
                                 false,
                                 false,
-                            )? {
+                            ).await? {
                                 ParallelRequestOutcome::Continue => {}
                                 ParallelRequestOutcome::Ended(wo) => {
                                     return Ok(GroupOutcome::Ended(wo));
@@ -247,7 +255,7 @@ impl WorkflowEngine {
                                         &mut queue,
                                         slot_cap,
                                         &stuck_tx,
-                                    )?;
+                                    ).await?;
                                 }
                             }
                         }
@@ -255,14 +263,14 @@ impl WorkflowEngine {
                         // An unresolved failure freezes the queue (docs/05-workflows.md):
                         // peers keep running, but nothing new starts until it is retried.
                         if let Some(next) = queue.pop_front() {
-                            self.launch_parallel_step(next, &mut waits, &stuck_tx, true)?;
+                            self.launch_parallel_step(next, &mut waits, &stuck_tx, true).await?;
                         }
                     }
                 }
                 // After `waits` (the loop is biased): a container that already
                 // exited is recorded first.
                 _ = cancel.cancelled() => {
-                    return Ok(GroupOutcome::Ended(self.cancel_parallel_group()?));
+                    return Ok(GroupOutcome::Ended(self.cancel_parallel_group().await?));
                 }
                 Some((name, attempt, event)) = stuck_rx.recv() => {
                     // A status from an attempt that is no longer the step's
@@ -302,7 +310,7 @@ impl WorkflowEngine {
                             final_review_group && failed.is_empty() && queue.is_empty()
                                 && self.all_active_final_steps_ready(&review_ready),
                             true,
-                        )? {
+                        ).await? {
                             ParallelRequestOutcome::Continue => {}
                             ParallelRequestOutcome::Ended(wo) => return Ok(GroupOutcome::Ended(wo)),
                             ParallelRequestOutcome::Rewound => return Ok(GroupOutcome::Rewound),
@@ -316,7 +324,7 @@ impl WorkflowEngine {
                                     &mut queue,
                                     slot_cap,
                                     &stuck_tx,
-                                )?;
+                                ).await?;
                             }
                         }
                     }
@@ -338,7 +346,7 @@ impl WorkflowEngine {
                         retryable.as_deref(),
                         final_review_ready,
                         false,
-                    )? {
+                    ).await? {
                         ParallelRequestOutcome::Continue => {}
                         ParallelRequestOutcome::Ended(wo) => return Ok(GroupOutcome::Ended(wo)),
                         ParallelRequestOutcome::Rewound => return Ok(GroupOutcome::Rewound),
@@ -352,7 +360,7 @@ impl WorkflowEngine {
                                 &mut queue,
                                 slot_cap,
                                 &stuck_tx,
-                            )?;
+                            ).await?;
                         }
                     }
                 }
@@ -368,7 +376,7 @@ impl WorkflowEngine {
                         &stuck_tx,
                         final_batch,
                         &mut review_ready,
-                    )?;
+                    ).await?;
                 }
             }
         }
@@ -380,7 +388,7 @@ impl WorkflowEngine {
     /// Launch one step of a parallel group: resolve agent/model, spawn the
     /// container, wire its stuck broadcast into the fan-in channel, move its
     /// execution into a wait future, and record an `ActiveParallelStep` slot.
-    pub(super) fn launch_parallel_step(
+    pub(super) async fn launch_parallel_step(
         &mut self,
         step: WorkflowStep,
         waits: &mut ParallelWaits,
@@ -397,7 +405,7 @@ impl WorkflowEngine {
             .report_step_launching(&step.name, prepared.attempt);
         self.frontend
             .report_step_status(&step, WorkflowStepStatus::Running);
-        let launch = match self.spawn_prepared_step(&step, prepared) {
+        let launch = match self.spawn_prepared_step(&step, prepared).await {
             Ok(launch) => launch,
             Err(error) => {
                 if matches!(
@@ -415,7 +423,7 @@ impl WorkflowEngine {
                     .iter()
                     .map(|slot| slot.step_name.clone())
                     .collect();
-                self.stop_active_agents();
+                self.stop_active_agents().await;
                 for name in live {
                     self.state.set_status(&name, StepState::Pending);
                     let sibling = self.find_step(&name)?;
@@ -493,7 +501,9 @@ impl WorkflowEngine {
         waits.push(Box::pin(async move {
             let mut execution = execution;
             let r = execution.wait().await;
-            factory.execution_finished(execution.handle().clone()).await;
+            factory
+                .execution_finished(execution.handle().clone(), succeeded(&r))
+                .await;
             (name, launch_id, r)
         }));
 
@@ -508,6 +518,8 @@ impl WorkflowEngine {
             stuck: false,
             yolo_deadline: None,
             countdown_kind: CountdownKind::StuckStep,
+            countdown_deferred: false,
+            countdown_dismissed_for: None,
             output_watch: None,
             last_report: None,
             reported_problem: None,
@@ -529,7 +541,10 @@ impl WorkflowEngine {
     /// The guard is recorded before the recovery attempt: even if the host
     /// refresh cannot advance, a matching failed step may be relaunched at most
     /// once during this workflow invocation.
-    pub(super) fn recover_auth_failure(&mut self, step_name: &str) -> Result<bool, EngineError> {
+    pub(super) async fn recover_auth_failure(
+        &mut self,
+        step_name: &str,
+    ) -> Result<bool, EngineError> {
         if self.auth_retries_used.contains(step_name) {
             return Ok(false);
         }
@@ -551,7 +566,8 @@ impl WorkflowEngine {
         };
         if !self
             .agent_factory
-            .recover_auth_failure(&agent, &output_tail)?
+            .recover_auth_failure(&agent, &output_tail)
+            .await?
         {
             return Ok(false);
         }
@@ -582,6 +598,7 @@ impl WorkflowEngine {
                                 s.yolo_deadline =
                                     Some(Instant::now() + timing::yolo_countdown_duration());
                                 s.countdown_kind = CountdownKind::StuckStep;
+                                s.countdown_deferred = false;
                                 true
                             }
                             _ => false,
@@ -652,7 +669,13 @@ impl WorkflowEngine {
             return false;
         }
         self.note_reported_status(name, status.as_ref());
+        let repeat = self.repeats_dismissed_report(name, status.as_ref());
         let response = self.reported_response(status.as_ref());
+        // The user dismissed this report's countdown: a repeat of it changes
+        // nothing until the agent reports something new.
+        if repeat && matches!(response, ReportedResponse::Countdown(_)) {
+            return false;
+        }
         if let Some(s) = &status {
             self.narrate_report(name, s, response);
         }
@@ -671,16 +694,23 @@ impl WorkflowEngine {
             }
             ReportedResponse::Countdown(kind) => {
                 let clock = Arc::clone(&self.clock);
+                // Active-tab suppression (WI 0141): a `done` while the user
+                // is interacting with this agent arms the countdown without
+                // showing it; `tick_parallel_yolo` starts it once they are
+                // quiet, as `drive_agent_countdown` does for a single step.
+                let deferred =
+                    kind == CountdownKind::AgentDone && self.frontend.user_interacting_with(name);
                 let Some(slot) = self.active_steps.iter_mut().find(|s| s.step_name == name) else {
                     return false;
                 };
                 if slot.yolo_deadline.is_some() && slot.countdown_kind == kind {
                     return false;
                 }
-                let replaced = slot.yolo_deadline.is_some();
+                let replaced = slot.yolo_deadline.is_some() && !slot.countdown_deferred;
                 slot.yolo_deadline =
                     Some(Instant::now() + program_status::countdown_duration(kind));
                 slot.countdown_kind = kind;
+                slot.countdown_deferred = deferred;
                 slot.output_watch = if kind == CountdownKind::AgentError {
                     slot.output_tail
                         .clone()
@@ -691,7 +721,9 @@ impl WorkflowEngine {
                 if replaced {
                     self.frontend.parallel_step_yolo_countdown_finished(name);
                 }
-                self.frontend.parallel_step_countdown_started(name, kind);
+                if !deferred {
+                    self.frontend.parallel_step_countdown_started(name, kind);
+                }
                 false
             }
         }
@@ -701,10 +733,28 @@ impl WorkflowEngine {
     fn cancel_parallel_countdown(&mut self, name: &str) {
         if let Some(slot) = self.active_steps.iter_mut().find(|s| s.step_name == name) {
             slot.output_watch = None;
-            if slot.yolo_deadline.take().is_some() {
+            // A deferred countdown was never shown, so there is nothing to finish.
+            let shown = !std::mem::take(&mut slot.countdown_deferred);
+            if slot.yolo_deadline.take().is_some() && shown {
                 self.frontend.parallel_step_yolo_countdown_finished(name);
             }
         }
+    }
+
+    /// The user dismissed `name`'s countdown (Esc, or Ctrl-W to its board):
+    /// stop it, and keep it stopped until the agent reports something new.
+    /// Siblings' countdowns are untouched.
+    fn dismiss_parallel_countdown(&mut self, name: &str) {
+        let Some(kind) = self
+            .active_steps
+            .iter()
+            .find(|s| s.step_name == name && s.yolo_deadline.is_some())
+            .map(|s| s.countdown_kind)
+        else {
+            return;
+        };
+        self.cancel_parallel_countdown(name);
+        self.note_countdown_dismissed(name, kind);
     }
 
     /// A parallel agent-problem countdown expired: kill just
@@ -732,7 +782,7 @@ impl WorkflowEngine {
     /// expiry advances (and frees the slot for the queue); an `AgentBlocked`
     /// expiry fails that step instead (WI 0141).
     #[allow(clippy::too_many_arguments)] // The parallel scheduler passes its coordinated phase queues together.
-    pub(super) fn tick_parallel_yolo(
+    pub(super) async fn tick_parallel_yolo(
         &mut self,
         waits: &mut ParallelWaits,
         queue: &mut VecDeque<WorkflowStep>,
@@ -744,15 +794,21 @@ impl WorkflowEngine {
         review_ready: &mut HashSet<String>,
     ) -> Result<(), EngineError> {
         let now = Instant::now();
-        let ticking: Vec<(String, Instant, CountdownKind)> = self
+        let ticking: Vec<(String, Instant, CountdownKind, bool)> = self
             .active_steps
             .iter()
             .filter_map(|s| {
-                s.yolo_deadline
-                    .map(|d| (s.step_name.clone(), d, s.countdown_kind))
+                s.yolo_deadline.map(|d| {
+                    (
+                        s.step_name.clone(),
+                        d,
+                        s.countdown_kind,
+                        s.countdown_deferred,
+                    )
+                })
             })
             .collect();
-        for (name, deadline, kind) in ticking {
+        for (name, mut deadline, kind, deferred) in ticking {
             // "Any output" cancels an `AgentError` countdown: the agent
             // recovered by itself.
             if kind == CountdownKind::AgentError && self.parallel_output_arrived(&name) {
@@ -764,14 +820,22 @@ impl WorkflowEngine {
                 self.cancel_parallel_countdown(&name);
                 continue;
             }
-            // Active-tab suppression (WI 0141): an `AgentDone` countdown is
-            // held at its full length while the user interacts with this
-            // agent, so the countdown they see starts once they are quiet.
-            if kind == CountdownKind::AgentDone && self.frontend.user_interacting_with(&name) {
+            // Active-tab suppression (WI 0141): a deferred `AgentDone`
+            // countdown waits at its full length, unseen, while the user
+            // interacts with this agent, and starts once they are quiet. A
+            // countdown already on screen is never held: the user's own keys
+            // (Esc among them) must not freeze it or its cancel.
+            if deferred {
+                deadline = now + program_status::countdown_duration(kind);
+                let interacting = self.frontend.user_interacting_with(&name);
                 if let Some(slot) = self.active_steps.iter_mut().find(|s| s.step_name == name) {
-                    slot.yolo_deadline = Some(now + program_status::countdown_duration(kind));
+                    slot.yolo_deadline = Some(deadline);
+                    slot.countdown_deferred = interacting;
                 }
-                continue;
+                if interacting {
+                    continue;
+                }
+                self.frontend.parallel_step_countdown_started(&name, kind);
             }
             let remaining = deadline.saturating_duration_since(now);
             let kind_total = if kind == CountdownKind::StuckStep {
@@ -784,7 +848,7 @@ impl WorkflowEngine {
                 .parallel_step_yolo_countdown_tick(&name, remaining, kind_total)?
             {
                 YoloTickOutcome::Cancel => {
-                    self.cancel_parallel_countdown(&name);
+                    self.dismiss_parallel_countdown(&name);
                     false
                 }
                 YoloTickOutcome::AdvanceNow => true,
@@ -799,7 +863,8 @@ impl WorkflowEngine {
                 // Completion reports never waive interactive final review.
                 self.mark_final_parallel_step_ready(&name, review_ready);
             } else {
-                self.yolo_advance_parallel(&name, waits, queue, slot_cap, launch_queued, stuck_tx)?;
+                self.yolo_advance_parallel(&name, waits, queue, slot_cap, launch_queued, stuck_tx)
+                    .await?;
             }
         }
         Ok(())
@@ -836,7 +901,7 @@ impl WorkflowEngine {
     /// Yolo countdown expired (or user forced advance) for one parallel slot:
     /// kill just that container, mark the step Succeeded, free the slot, and
     /// launch the next queued step if one is waiting.
-    pub(super) fn yolo_advance_parallel(
+    pub(super) async fn yolo_advance_parallel(
         &mut self,
         name: &str,
         waits: &mut ParallelWaits,
@@ -864,7 +929,8 @@ impl WorkflowEngine {
         self.frontend.report_workflow_progress(&progress);
         if launch_queued && self.active_steps.len() < slot_cap {
             if let Some(next) = queue.pop_front() {
-                self.launch_parallel_step(next, waits, stuck_tx, true)?;
+                self.launch_parallel_step(next, waits, stuck_tx, true)
+                    .await?;
             }
         }
         Ok(())
@@ -892,19 +958,19 @@ impl WorkflowEngine {
     /// every live container, close the group, and end the run as
     /// [`WorkflowOutcome::Cancelled`]. Unlike [`Self::abort_parallel_group`] it
     /// does not set `abort_on_failure_triggered`, so cancelled teardown runs.
-    pub(super) fn cancel_parallel_group(&mut self) -> Result<WorkflowOutcome, EngineError> {
+    pub(super) async fn cancel_parallel_group(&mut self) -> Result<WorkflowOutcome, EngineError> {
         let live: Vec<String> = self
             .active_steps
             .iter()
             .map(|s| s.step_name.clone())
             .collect();
-        self.stop_active_agents();
+        self.stop_active_agents().await;
         for name in &live {
             self.frontend
                 .report_parallel_step_exited(name, KILLED_EXIT_CODE);
         }
         self.frontend.report_parallel_group_finished();
-        self.cancel_run()
+        self.cancel_run().await
     }
 
     /// Kill every live container in the current parallel group and cancel all
@@ -941,7 +1007,7 @@ impl WorkflowEngine {
     /// container whatever state it is in — running (its container is killed
     /// first), finished, failed, or still queued. Launches at once when a slot
     /// is free, otherwise it goes to the front of the queue.
-    pub(super) fn restart_parallel_step(
+    pub(super) async fn restart_parallel_step(
         &mut self,
         name: &str,
         waits: &mut ParallelWaits,
@@ -964,7 +1030,8 @@ impl WorkflowEngine {
 
         let step = self.find_step(name)?;
         if self.active_steps.len() < slot_cap {
-            self.launch_parallel_step(step, waits, stuck_tx, true)?;
+            self.launch_parallel_step(step, waits, stuck_tx, true)
+                .await?;
         } else {
             self.state.set_status(name, StepState::Pending);
             self.frontend
@@ -1028,15 +1095,16 @@ impl WorkflowEngine {
         })
     }
 
-    fn complete_parallel_group(&mut self, group: &[String]) -> Result<(), EngineError> {
+    async fn complete_parallel_group(&mut self, group: &[String]) -> Result<(), EngineError> {
         // The next stage must not launch until the last container is stopped.
         // A cancel handle may only signal its wait task, so also use the
-        // factory's synchronous stop operation before recording success.
-        if let Some(slot) = self.active_steps.first() {
-            if let Some(handle) = &slot.cancel_handle {
-                let _ = handle.cancel();
-            }
-            self.agent_factory.stop_agent(&slot.handle)?;
+        // factory's stop operation before recording success.
+        let first = self
+            .active_steps
+            .first_mut()
+            .map(|slot| (slot.handle.clone(), slot.cancel_handle.take()));
+        if let Some((handle, interrupt)) = first {
+            self.agent_factory.stop_agent(&handle, interrupt).await?;
         }
         let active = self.kill_active_parallel_steps();
         for name in active {
@@ -1111,7 +1179,7 @@ impl WorkflowEngine {
     /// A mid-group board chose restart, back or next — each acts on the whole
     /// group. Ask the relevant follow-up questions, except when Next simply
     /// completes the sole remaining member.
-    fn resolve_parallel_group_action(
+    async fn resolve_parallel_group_action(
         &mut self,
         action: NextAction,
         group: &[String],
@@ -1167,7 +1235,7 @@ impl WorkflowEngine {
             NextAction::LaunchNext => {
                 if self.can_complete_parallel_group(group) {
                     self.msg_info("Completing the parallel group and moving on");
-                    self.complete_parallel_group(group)?;
+                    self.complete_parallel_group(group).await?;
                     return Ok(ParallelRequestOutcome::Rewound);
                 }
                 let exit = GroupExit::Next(self.direct_dependents_of(group));
@@ -1188,7 +1256,7 @@ impl WorkflowEngine {
     /// that already failed in it; a board opened now offers to relaunch it
     /// (`NextAction::RetryFailedStep`) instead of leaving it until the whole
     /// group drains.
-    pub(super) fn handle_parallel_engine_request(
+    pub(super) async fn handle_parallel_engine_request(
         &mut self,
         req: EngineRequest,
         group: &[String],
@@ -1208,6 +1276,9 @@ impl WorkflowEngine {
             EngineRequest::OpenControlBoard { step_name } => {
                 // Scope the board to the focused container; peers keep running.
                 self.focus_parallel_step(&step_name);
+                // Ctrl-W on a countdown ends it, as Esc does: the board's
+                // answer (or its dismissal) decides, never a stale deadline.
+                self.dismiss_parallel_countdown(&step_name);
                 let mut available = self.parallel_group_board_actions(group, retryable)?;
                 available.opened_by_report = opened_by_report;
                 if final_review {
@@ -1227,7 +1298,7 @@ impl WorkflowEngine {
                     NextAction::FinishWorkflow if final_review => {
                         self.log_wcb_action(&action);
                         Ok(ParallelRequestOutcome::Ended(
-                            self.finish_final_parallel_group(group)?,
+                            self.finish_final_parallel_group(group).await?,
                         ))
                     }
                     NextAction::Pause => {
@@ -1250,7 +1321,7 @@ impl WorkflowEngine {
                     | NextAction::LaunchNext
                         if available.acts_on_parallel_group =>
                     {
-                        self.resolve_parallel_group_action(action, group)
+                        self.resolve_parallel_group_action(action, group).await
                     }
                     // Finish / continue are scoped away while the group runs;
                     // treat anything else as a dismiss — the group keeps
@@ -1263,21 +1334,22 @@ impl WorkflowEngine {
 
     /// The review decision closes every surviving final-stage container
     /// before the caller can enter teardown.
-    fn finish_final_parallel_group(
+    async fn finish_final_parallel_group(
         &mut self,
         group: &[String],
     ) -> Result<WorkflowOutcome, EngineError> {
         let live: Vec<ActiveParallelStep> = self.active_steps.drain(..).collect();
         let mut stop_error = None;
-        for slot in &live {
-            if let Some(handle) = &slot.cancel_handle {
-                let _ = handle.cancel();
-            }
+        for slot in live {
             if slot.yolo_deadline.is_some() {
                 self.frontend
                     .parallel_step_yolo_countdown_finished(&slot.step_name);
             }
-            if let Err(error) = self.agent_factory.stop_agent(&slot.handle) {
+            if let Err(error) = self
+                .agent_factory
+                .stop_agent(&slot.handle, slot.cancel_handle)
+                .await
+            {
                 tracing::error!(step = %self.redaction.redact(&slot.step_name), error = %self.redaction.redact(&error.to_string()),
                     "final workflow agent could not be stopped");
                 stop_error.get_or_insert(error);

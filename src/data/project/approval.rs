@@ -73,29 +73,42 @@ impl AuthorizedProjectAccess {
     pub fn revision(&self) -> &ProjectRevision {
         &self.revision
     }
-    pub fn verify_record(&self, record: &super::ProjectRecord) -> Result<(), DataError> {
+    pub fn verify_record(&self, record: &super::ProjectRecord) -> Result<(), ApprovalCheckError> {
         if record.metadata.id != self.project_id
             || record.revision != self.revision
             || record.metadata.digest() != self.metadata_digest
+            // Identity first: it refuses a folder swapped for a link before
+            // the link is followed.
+            || real_folder_identity(&record.dir)? != self.folder_identity
             || record
                 .dir
                 .canonicalize()
-                .map_err(|e| DataError::io(&record.dir, e))?
+                .map_err(|e| ApprovalCheckError::Io(DataError::io(&record.dir, e)))?
                 != self.folder
-            || folder_identity(&record.dir)? != self.folder_identity
         {
-            return Err(DataError::Other(
-                "project authorization no longer matches its source record".into(),
-            ));
+            return Err(ApprovalCheckError::Mismatch);
         }
         Ok(())
     }
-    pub fn require(&self, id: ProjectId, action: ProjectAction) -> Result<(), DataError> {
+    /// Refuses with [`ApprovalCheckError::Mismatch`] unless this access was
+    /// issued for `id` and `action`.
+    pub fn require(&self, id: ProjectId, action: ProjectAction) -> Result<(), ApprovalCheckError> {
         if self.project_id != id || self.action != action {
-            return Err(DataError::Other("project action is not authorized".into()));
+            return Err(ApprovalCheckError::Mismatch);
         }
         Ok(())
     }
+}
+/// Why an [`AuthorizedProjectAccess`] does not cover a record or action.
+#[derive(Debug)]
+pub enum ApprovalCheckError {
+    /// It was issued for another project, action, revision or folder.
+    Mismatch,
+    /// The project folder is no longer a real directory (for example it was
+    /// swapped for a symbolic link).
+    NotADirectory(PathBuf),
+    /// The check could not read the project folder.
+    Io(DataError),
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Approval {
@@ -262,11 +275,19 @@ impl ProjectApprovalStore {
     }
 }
 pub(crate) fn folder_identity(path: &Path) -> Result<String, DataError> {
-    let meta = std::fs::symlink_metadata(path).map_err(|e| DataError::io(path, e))?;
+    real_folder_identity(path).map_err(|e| match e {
+        ApprovalCheckError::Io(e) => e,
+        ApprovalCheckError::NotADirectory(_) | ApprovalCheckError::Mismatch => {
+            DataError::Other("project folder must be a real directory".into())
+        }
+    })
+}
+/// The identity of `path`, which must be a real directory.
+fn real_folder_identity(path: &Path) -> Result<String, ApprovalCheckError> {
+    let meta = std::fs::symlink_metadata(path)
+        .map_err(|e| ApprovalCheckError::Io(DataError::io(path, e)))?;
     if !meta.is_dir() || meta.file_type().is_symlink() {
-        return Err(DataError::Other(
-            "project folder must be a real directory".into(),
-        ));
+        return Err(ApprovalCheckError::NotADirectory(path.into()));
     }
     #[cfg(unix)]
     {
@@ -275,12 +296,12 @@ pub(crate) fn folder_identity(path: &Path) -> Result<String, DataError> {
     }
     #[cfg(windows)]
     {
-        crate::data::fs::private_files::directory_identity(path)
+        crate::data::fs::private_files::directory_identity(path).map_err(ApprovalCheckError::Io)
     }
     #[cfg(not(any(unix, windows)))]
     {
-        Err(DataError::Other(
+        Err(ApprovalCheckError::Io(DataError::Other(
             "project folder identity is unavailable on this platform".into(),
-        ))
+        )))
     }
 }

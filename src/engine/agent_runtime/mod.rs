@@ -35,6 +35,7 @@ pub mod execution;
 pub mod frontend;
 pub mod output_tail;
 pub mod program_status;
+pub mod session;
 
 pub use background::{AgentExec, ExecOutput};
 pub use capabilities::{Capabilities, ImageAcquisition};
@@ -269,20 +270,18 @@ pub trait AgentRuntimeEngine: Send + Sync {
         false
     }
 
-    /// Remove a stopped agent by id or name (`awman clean`). Returns an error
-    /// when the runtime refuses, so callers can count per-item failures.
-    /// Remove only the observed stopped generation with its execution owner.
-    /// Backends without an atomic identity boundary refuse rather than delete by name.
+    /// Remove only the observed stopped generation of an agent, with its
+    /// execution owner. Backends without an atomic identity boundary refuse
+    /// rather than delete by name. No default: a wrapper that inherited one
+    /// would silently refuse what its inner runtime can do.
     fn remove_agent_checked(
         &self,
-        _handle: &AgentHandle,
-        _execution: &str,
-    ) -> Result<(), EngineError> {
-        Err(EngineError::NotImplemented(
-            "identity-checked agent removal",
-        ))
-    }
+        handle: &AgentHandle,
+        execution: &str,
+    ) -> Result<(), EngineError>;
 
+    /// Remove a stopped agent by id or name (`awman clean`). Returns an error
+    /// when the runtime refuses, so callers can count per-item failures.
     fn remove_agent(&self, _id: &str) -> Result<(), EngineError> {
         Err(EngineError::UnsupportedOnRuntime {
             runtime: self.runtime_name(),
@@ -312,19 +311,16 @@ pub trait AgentRuntimeEngine: Send + Sync {
     fn image_exists(&self, tag: &str) -> Result<bool, EngineError>;
 
     /// Execute `<pin.binary> --version` inside image `tag` and classify the
-    /// answer (WI 0157). Container-class runtimes override this; any other
-    /// runtime (and a wrapper that does not forward it) reports `Unknown`,
-    /// which never satisfies readiness as `Done` and never blocks a launch.
-    /// Never runs a host binary.
+    /// answer (WI 0157). A runtime that cannot probe images reports
+    /// `Unknown`, which never satisfies readiness as `Done` and never blocks
+    /// a launch. No default: a wrapper that did not forward it would silently
+    /// report `Unknown` for a runtime that can probe. Never runs a host
+    /// binary.
     fn probe_agent_cli_version(
         &self,
-        _tag: &str,
-        _pin: &crate::engine::agent::definition::CliMajorRequirement,
-    ) -> crate::engine::container::agent_version::CliVersionStatus {
-        crate::engine::container::agent_version::CliVersionStatus::Unknown {
-            reason: format!("{} cannot probe images", self.runtime_name()),
-        }
-    }
+        tag: &str,
+        pin: &crate::engine::agent::definition::CliMajorRequirement,
+    ) -> crate::engine::container::agent_version::CliVersionStatus;
 
     /// Read local image metadata without building, pulling or importing.
     /// Runtimes without an image store explicitly refuse this operation.
@@ -391,15 +387,16 @@ pub trait AgentRuntimeEngine: Send + Sync {
         self.import_image(request, sink)
     }
 
+    /// Import with the session's environment (registry credentials, proxy
+    /// settings). No default: a wrapper that inherited one would drop the
+    /// environment its inner runtime imports with.
     fn import_image_in(
         &self,
         request: &ImageImportRequest,
-        _env: &crate::data::config::env::EnvSnapshot,
+        env: &crate::data::config::env::EnvSnapshot,
         sink: &mut dyn crate::data::message::UserMessageSink,
         cancel: &crate::engine::oci::CancelToken,
-    ) -> Result<ImportedImage, EngineError> {
-        self.import_image_cancellable(request, sink, cancel)
-    }
+    ) -> Result<ImportedImage, EngineError>;
 
     /// Content identity (digests, platform, source) of a cached image, when
     /// the runtime records one. `Ok(None)`: no identity is recorded, which

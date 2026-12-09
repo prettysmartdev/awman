@@ -78,6 +78,12 @@ impl PrerequisitePreflight {
     ) -> Vec<PrerequisiteCheck> {
         use WorkflowPrerequisite::*;
         let check = match &need.prerequisite {
+            WorkItemSelection => Self::check(
+                need,
+                PrerequisiteStatus::Missing,
+                "Choose a work item in prerequisite review",
+                vec![],
+            ),
             AgentImage { tag, agent } => {
                 if self.options.runtime.capabilities().image_acquisition
                     == crate::engine::agent_runtime::ImageAcquisition::Kit

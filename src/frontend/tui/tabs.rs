@@ -24,10 +24,10 @@ use crate::frontend::tui::dialogs::{DialogRequest, DialogResponse};
 use crate::frontend::tui::git_sidebar::GitSidebarState;
 
 pub use crate::command::instance::feeds::{
-    AcpSlotState, AgentSignals, AgentsDashboardData, ContainerLifecycle, ContainerSlotEvent,
-    ContainerSlotIo, SharedAcpState, SharedAgentsDashboard, SharedContainerSlotEvents,
-    SharedGitDiffSummary, SharedTuiContext, SharedWorkflowPresentation, SharedYoloCancelFlag,
-    SharedYoloState, TabCommandFeeds as TabSharedState, WorkflowPresentation, ACP_HISTORY_LIMIT,
+    AgentSignals, AgentsDashboardData, ContainerLifecycle, ContainerSlotEvent, ContainerSlotIo,
+    SharedAgentsDashboard, SharedContainerSlotEvents, SharedGitDiffSummary, SharedTuiContext,
+    SharedWorkflowPresentation, SharedYoloCancelFlag, SharedYoloState,
+    TabCommandFeeds as TabSharedState, WorkflowPresentation,
 };
 pub use crate::data::instance_snapshot::{
     ContainerWindowState, ExecutionPhase, LastContainerSummary, StepViewStatus, WorkflowStepKind,
@@ -128,33 +128,13 @@ impl ContainerInfo {
     }
 }
 
-/// Which kind of agent window a [`ContainerSlot`] hosts.
-///
-/// A **stdio** slot bridges a real PTY/piped byte stream into the vt100 grid,
-/// using the `vt100_parser`, `region_scroll`, terminal-mode flags, and I/O
-/// channels on [`ContainerSlot`]. An **ACP** slot has no raw terminal stream:
-/// its structured updates live in the shared [`AcpSlotState`] instead, and the
-/// vt100 fields on the slot stay inert.
-///
-/// Keeping both behind one `ContainerSlot` type is what lets a parallel
-/// workflow group mix stdio and ACP windows in a single `container_slots`
-/// vec, so `focused_slot()` and the minimized-bar iteration stay uniform over
-/// one slot type.
-#[derive(Debug, Clone)]
-pub enum AgentWindowKind {
-    Stdio,
-    Acp(SharedAcpState),
-}
-
 /// One running container. This is THE container representation — a plain
 /// containerized command (`chat`, `exec prompt`) is simply a tab with one
 /// slot, and a parallel workflow group is a tab with N of them (WI-0096).
 ///
 /// Each slot owns its own PTY parser, terminal-mode flags, stats, and I/O
 /// channels. The slot at `Tab::focused_slot_idx` renders maximized; the
-/// others render as stacked minimized status bars. A slot's [`AgentWindowKind`]
-/// selects whether it is driven by that stdio/PTY machinery or by a structured
-/// ACP update stream (in which case the vt100 fields stay inert).
+/// others render as stacked minimized status bars.
 pub struct ContainerSlot {
     /// The launch this slot currently shows, exactly as Layer 2 published it
     /// (`SequentialLaunched`, `Launched`, `LaunchDescribed`, or the submitted
@@ -162,15 +142,6 @@ pub struct ContainerSlot {
     /// launch-scoped update is checked against; its facts are what the frame
     /// presenter formats. The TUI never fills a gap in it.
     pub launch: LaunchMetadata,
-    /// Whether this slot is a stdio (PTY/vt100) window or an ACP window.
-    /// Stdio is the default; ACP slots carry their shared render state here.
-    pub kind: AgentWindowKind,
-    /// Lines-from-bottom scroll offset into an ACP window's rendered
-    /// history. `0` follows the latest updates; increasing it scrolls toward
-    /// older output. View state of this presenter (the shared `AcpFeed` holds
-    /// only the producer's history), and never touches the vt100 scrollback
-    /// path stdio slots use. Unused for stdio slots.
-    pub acp_scroll_offset: usize,
     /// Routing key for step-keyed updates: the parallel/attach step this slot
     /// was opened for, or empty for the sequential backbone. Presentation of
     /// the step comes from `launch.facts.step`, never from this key.
@@ -203,6 +174,9 @@ pub struct ContainerSlot {
     pub yolo_mode: bool,
     pub yolo_state: SharedYoloState,
     pub yolo_cancel_flag: SharedYoloCancelFlag,
+    /// The user dismissed this slot's countdown (Esc or Ctrl-W). Its dialog
+    /// stays closed until Layer 2 ends the countdown or starts a new one.
+    pub yolo_dismissed: bool,
     pub stuck_rx: Option<tokio::sync::broadcast::Receiver<StuckEvent>>,
 }
 
@@ -237,8 +211,6 @@ impl ContainerSlot {
     pub fn new(step_name: String, launch: LaunchMetadata, scrollback: usize) -> Self {
         Self {
             launch,
-            kind: AgentWindowKind::Stdio,
-            acp_scroll_offset: 0,
             step_name,
             vt100_parser: vt100::Parser::new(24, 80, scrollback),
             region_scroll: crate::frontend::tui::region_scroll::RegionScrollEmulator::new(),
@@ -261,30 +233,8 @@ impl ContainerSlot {
             yolo_mode: false,
             yolo_state: Arc::new(Mutex::new(None)),
             yolo_cancel_flag: Arc::new(AtomicBool::new(false)),
+            yolo_dismissed: false,
             stuck_rx: None,
-        }
-    }
-
-    /// Create a fresh ACP window slot. The vt100 fields exist but stay inert
-    /// (no PTY stream feeds them); the window renders from `state` instead.
-    /// `state` is the same handle the ACP frontend appends updates to, so the
-    /// caller shares one `Arc` between the slot and the frontend.
-    pub fn new_acp(step_name: String, launch: LaunchMetadata, state: SharedAcpState) -> Self {
-        let mut slot = Self::new(step_name, launch, 0);
-        slot.kind = AgentWindowKind::Acp(state);
-        slot
-    }
-
-    /// Whether this slot hosts an ACP window (rather than a stdio/PTY one).
-    pub fn is_acp(&self) -> bool {
-        matches!(self.kind, AgentWindowKind::Acp(_))
-    }
-
-    /// The shared ACP render state, when this is an ACP slot.
-    pub fn acp_state(&self) -> Option<&SharedAcpState> {
-        match &self.kind {
-            AgentWindowKind::Acp(state) => Some(state),
-            AgentWindowKind::Stdio => None,
         }
     }
 
@@ -424,6 +374,9 @@ pub struct Tab {
     /// and is restored when the group finishes. Non-empty exactly while a
     /// parallel group is active.
     pub dormant_slots: Vec<ContainerSlot>,
+    /// The user dismissed the tab's sequential countdown (Esc or Ctrl-W).
+    /// Its dialog stays closed until that countdown ends.
+    pub yolo_dismissed: bool,
     /// Set after a mid-workflow container exit closes the window: PTY bytes
     /// that were still in flight from the dead container must not re-open it
     /// via `drain_container_output`'s auto-open branch. Cleared when the next
@@ -623,6 +576,7 @@ impl Tab {
             container_slots: Vec::new(),
             focused_slot_idx: 0,
             dormant_slots: Vec::new(),
+            yolo_dismissed: false,
             suppress_container_auto_open: false,
             command_result_rx: None,
             dialog_request_rx: None,

@@ -11,9 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use super::worktree_lifecycle::{add_unadopted_worktree, adopt_existing_worktree, PrimaryWorktree};
-use crate::command::commands::launch_policy::{AgentPolicyRequest, LaunchPolicy, ModeRequest};
 use crate::command::dispatch::catalogue::SessionWorktreeTarget;
-use crate::command::dispatch::Engines;
 use crate::command::error::CommandError;
 use crate::command::project::worktree_guard::{CreatedWorktree, PrelaunchWorktreeGuard};
 use crate::data::checkout_paths::{
@@ -833,13 +831,14 @@ pub async fn prepare_project_session_worktrees(
             "session-{}",
             &run_id.simple().to_string()[..12]
         ));
-        let mut set = super::worktree_lifecycle::ProjectWorktreeSet::plan(
+        let mut set = super::worktree_lifecycle::ProjectWorktreePlan::new(
             Arc::clone(&git),
             &pin,
             run_id,
             &name,
             crate::data::workspace::WorkspaceAccess::ReadWrite,
-        )?;
+        )?
+        .lease()?;
         let primary = resolve_blocking(
             &target,
             &invoker,
@@ -872,109 +871,6 @@ pub async fn prepare_project_session_worktrees(
     worker
         .await
         .map_err(|e| CommandError::Other(format!("project worktree preparation failed: {e}")))?
-}
-
-/// The launch inputs [`preflight_project_session`] checks.
-pub(crate) struct ProjectSessionLaunch<'a> {
-    pub agent: &'a crate::data::session::AgentName,
-    pub agent_flag: &'a Option<String>,
-    pub model_flag: &'a Option<String>,
-    pub launch_mode: Option<crate::data::config::LaunchMode>,
-    pub plan: bool,
-    pub yolo: ModeRequest,
-    pub auto: ModeRequest,
-    pub requested_access: crate::data::workspace::WorkspaceAccess,
-    pub allow_docker: bool,
-    pub non_interactive: bool,
-    pub overlays: &'a [String],
-    /// With `--automation`: the command path and its refusal of an ACP route.
-    pub automation: Option<(&'a [&'a str], &'a str)>,
-}
-
-/// Refuse a named-project launch for anything that is knowable without a
-/// checkout (agent route and policy, configuration, runtime capability, project
-/// layout and agent definition), before any worktree is allocated. The command
-/// resolves each of these again for the launch itself; nothing is written,
-/// asked or prepared here.
-pub(crate) fn preflight_project_session(
-    engines: &Engines,
-    session: &Session,
-    launch: ProjectSessionLaunch<'_>,
-) -> Result<(), CommandError> {
-    use super::chat::project_launch::access_for;
-    use super::launch_policy::LaunchModeDecision;
-    let policy = LaunchPolicy::for_session(session);
-    let decision = policy.single_agent_launch_mode(
-        launch.agent,
-        launch.agent_flag,
-        launch.model_flag,
-        launch.launch_mode,
-    )?;
-    let resolved = policy.resolve_agent_policy(
-        AgentPolicyRequest {
-            agent: launch.agent,
-            plan: launch.plan,
-            yolo: launch.yolo,
-            auto: launch.auto,
-            requested_access: launch.requested_access,
-            launch: decision,
-            allow_docker: launch.allow_docker,
-            non_interactive: launch.non_interactive,
-            model_requested: launch.model_flag.is_some(),
-        },
-        &engines.agent_engine,
-    )?;
-    let access = access_for(session, launch.plan, resolved.policy.workspace_access);
-    super::workspace_access::preflight_workspace_access(
-        access,
-        launch.allow_docker,
-        engines.runtime.as_ref(),
-    )?;
-    let engine = super::workspace_access::agent_engine_for(access, &engines.agent_engine);
-    let collected = session.effective_config().collected_overlays(
-        LaunchPolicy::parse_overlay_flags(launch.overlays)?,
-        None,
-        None,
-    )?;
-    policy.require_context_scopes(&collected.context_overlays)?;
-    let mode = if decision == LaunchModeDecision::Acp {
-        crate::data::config::LaunchMode::Acp
-    } else {
-        crate::data::config::LaunchMode::Stdio
-    };
-    if let Some(plan) = crate::command::project::launch_plan::resolve_launch_plan(
-        session,
-        engines.runtime.as_ref(),
-        &engines.git_engine,
-        crate::command::project::launch_plan::LaunchPlanRequest {
-            access,
-            agent: Some(launch.agent),
-            other_guest_paths: collected
-                .directories
-                .iter()
-                .map(|d| PathBuf::from(&d.container))
-                .collect(),
-            checkouts: &[],
-        },
-    )? {
-        crate::command::project::launch_plan::preflight_project_agent(
-            &plan,
-            &engine,
-            session,
-            launch.agent,
-            mode,
-        )?;
-    }
-    let definition = engine.resolve_definition(session, launch.agent)?;
-    if let Some((command, acp_refusal)) = launch.automation {
-        crate::command::automation::launch::require_adapter(command, &definition)?;
-        if decision == LaunchModeDecision::Acp {
-            return Err(CommandError::NativeCapabilityUnavailable(
-                acp_refusal.into(),
-            ));
-        }
-    }
-    Ok(())
 }
 
 impl crate::engine::git::GitFrontend for BlockingMessageSink {}

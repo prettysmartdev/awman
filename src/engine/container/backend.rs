@@ -39,15 +39,9 @@ pub(super) trait ContainerBackend: Send + Sync {
     /// exact project and invocation labels.
     fn project_resources_present(
         &self,
-        _project_id: crate::data::project::ProjectId,
-    ) -> Result<bool, EngineError> {
-        Err(EngineError::NotImplemented("project resource inspection"))
-    }
-    fn project_runtime_endpoint(&self) -> Result<String, EngineError> {
-        Err(EngineError::NotImplemented(
-            "project runtime endpoint identity",
-        ))
-    }
+        project_id: crate::data::project::ProjectId,
+    ) -> Result<bool, EngineError>;
+    fn project_runtime_endpoint(&self) -> Result<String, EngineError>;
     fn inspect_image(
         &self,
         tag: &str,
@@ -73,14 +67,10 @@ pub(super) trait ContainerBackend: Send + Sync {
     fn capabilities(&self) -> &'static Capabilities;
 
     /// Execute a no-mount image probe; importing or building is never part of this call.
-    fn run_probe(&self, _request: &ProbeRequest<'_>) -> Result<String, EngineError> {
-        Err(EngineError::NotImplemented("no-mount probe"))
-    }
+    fn run_probe(&self, request: &ProbeRequest<'_>) -> Result<String, EngineError>;
 
     /// Stable image content identity when available.
-    fn image_id(&self, _tag: &str) -> Result<Option<String>, EngineError> {
-        Ok(None)
-    }
+    fn image_id(&self, tag: &str) -> Result<Option<String>, EngineError>;
 
     /// Whether `attach` still reaches an agent after the launching process has
     /// exited. See `AgentRuntimeEngine::reattach_after_owner_exit`.
@@ -93,9 +83,7 @@ pub(super) trait ContainerBackend: Send + Sync {
     /// One-line notices from opening this backend (e.g. an in-place builtin
     /// catalog upgrade), drained once. Layer 2 presents them: stderr in
     /// command mode, the status area in the TUI.
-    fn take_notices(&self) -> Vec<String> {
-        Vec::new()
-    }
+    fn take_notices(&self) -> Vec<String>;
 
     // ─── Agents ─────────────────────────────────────────────────────────────
 
@@ -126,43 +114,18 @@ pub(super) trait ContainerBackend: Send + Sync {
 
     fn stats(&self, handle: &AgentHandle) -> Result<AgentStats, EngineError>;
 
-    /// One agent in depth. The default is built from the handle and
-    /// `stats()`; backends that record more (builtin labels, docker inspect)
-    /// override it.
-    fn inspect(&self, handle: &AgentHandle) -> Result<AgentDetail, EngineError> {
-        let running = self.list_running_all()?;
-        let current = running.iter().find(|h| h.id == handle.id);
-        let stopped = if current.is_none() {
-            self.list_stopped()?
-        } else {
-            Vec::new()
-        };
-        let current = current
-            .or_else(|| stopped.iter().find(|h| h.id == handle.id))
-            .ok_or_else(|| EngineError::AgentNotFound {
-                id: handle.id.clone(),
-            })?;
-        let reports = self.capabilities().reports_resource_stats;
-        let is_running = running.iter().any(|h| h.id == handle.id);
-        let stats = if reports && is_running {
-            self.stats(current)
-        } else {
-            Err(EngineError::Other("resource metrics unavailable".into()))
-        };
-        let mut detail = default_detail(reports, current, stats);
-        detail.running = is_running;
-        Ok(detail)
-    }
+    /// One agent in depth. Docker builds it from its listing and `stats()`
+    /// ([`inspect_from_listing`]); Apple adds its launcher owner and builtin
+    /// reports its own resource records.
+    fn inspect(&self, handle: &AgentHandle) -> Result<AgentDetail, EngineError>;
 
     /// Explicitly stop the resolved agent; propagate failures. Removal is separate.
     /// Read an execution label from a runtime-owned resource, never its name alone.
     fn resource_label(
         &self,
-        _handle: &AgentHandle,
-        _key: &str,
-    ) -> Result<Option<String>, EngineError> {
-        Err(EngineError::NotImplemented("resource label inspection"))
-    }
+        handle: &AgentHandle,
+        key: &str,
+    ) -> Result<Option<String>, EngineError>;
     fn stop(&self, handle: &AgentHandle) -> Result<(), EngineError>;
 
     /// Remove a stopped agent by id or name. Errors when the runtime refuses
@@ -172,13 +135,9 @@ pub(super) trait ContainerBackend: Send + Sync {
     /// Backends without an atomic identity boundary refuse rather than delete by name.
     fn remove_agent_checked(
         &self,
-        _handle: &AgentHandle,
-        _execution: &str,
-    ) -> Result<(), EngineError> {
-        Err(EngineError::NotImplemented(
-            "identity-checked agent removal",
-        ))
-    }
+        handle: &AgentHandle,
+        execution: &str,
+    ) -> Result<(), EngineError>;
 
     fn remove_agent(&self, id: &str) -> Result<(), EngineError>;
 
@@ -187,23 +146,21 @@ pub(super) trait ContainerBackend: Send + Sync {
     /// Whether `tag` exists in the backend's local image store.
     fn image_exists(&self, tag: &str) -> Result<bool, EngineError>;
 
-    /// Read the image's effective `$HOME` from its baked-in config. Used by
+    /// The image's effective `$HOME`, from the image itself. Used by
     /// `AgentEngine::build_options` to mount agent settings overlays at the
     /// path the running agent's user actually reads — which can diverge from
     /// the on-disk `Dockerfile.<agent>` after a Dockerfile change that hasn't
     /// been followed by an image rebuild. `Ok(None)` when the image is
-    /// missing, the runtime is unreachable, or the config has no `HOME`.
+    /// missing; [`EngineError::ImageHomeUnknown`] when the image's user has
+    /// no absolute home this backend can know (Docker and Apple:
+    /// [`effective_image_home`]; builtin also reads `/etc/passwd`).
     fn image_home_dir(&self, tag: &str) -> Result<Option<String>, EngineError>;
 
     /// Content identity of a cached image, when the backend records one.
     /// Build backends record none.
-    fn image_identity(&self, _tag: &str) -> Result<Option<ImageIdentity>, EngineError> {
-        Ok(None)
-    }
+    fn image_identity(&self, tag: &str) -> Result<Option<ImageIdentity>, EngineError>;
 
-    fn image_matches_source(&self, _request: &ImageImportRequest) -> Result<bool, EngineError> {
-        Ok(false)
-    }
+    fn image_matches_source(&self, request: &ImageImportRequest) -> Result<bool, EngineError>;
 
     /// Build `tag` from `dockerfile` in `context`, streaming output to
     /// `on_line`. Backends that cannot build answer `UnsupportedOnRuntime`.
@@ -228,20 +185,15 @@ pub(super) trait ContainerBackend: Send + Sync {
         request: &ImageImportRequest,
         sink: &mut dyn crate::data::message::UserMessageSink,
         cancel: &crate::engine::oci::CancelToken,
-    ) -> Result<ImportedImage, EngineError> {
-        cancel.check()?;
-        self.import_image(request, sink)
-    }
+    ) -> Result<ImportedImage, EngineError>;
 
     fn import_image_cancellable_in(
         &self,
         request: &ImageImportRequest,
-        _env: &crate::data::config::env::EnvSnapshot,
+        env: &crate::data::config::env::EnvSnapshot,
         sink: &mut dyn UserMessageSink,
         cancel: &crate::engine::oci::CancelToken,
-    ) -> Result<ImportedImage, EngineError> {
-        self.import_image_cancellable(request, sink, cancel)
-    }
+    ) -> Result<ImportedImage, EngineError>;
 
     /// List dangling awman images eligible for cleanup.
     fn list_dangling_images(&self) -> Result<Vec<ContainerImageInfo>, EngineError>;
@@ -264,13 +216,8 @@ pub(super) trait ContainerBackend: Send + Sync {
     /// All project sources and cwd are explicit; never add an identity-path workspace mount.
     fn start_project_background(
         &self,
-        _options: ResolvedContainerOptions,
-    ) -> Result<String, EngineError> {
-        Err(EngineError::UnsupportedOnRuntime {
-            runtime: self.name(),
-            operation: "project background workspace",
-        })
-    }
+        options: ResolvedContainerOptions,
+    ) -> Result<String, EngineError>;
 
     fn exec_in_background(
         &self,
@@ -288,4 +235,97 @@ pub(super) trait ContainerBackend: Send + Sync {
 
     /// Stop and remove a background agent. Best-effort.
     fn stop_and_remove(&self, id: &str) -> Result<(), EngineError>;
+}
+
+/// The inspection a backend without richer resource records reports: built
+/// from its handle listing and `stats()`.
+pub(super) fn inspect_from_listing(
+    backend: &dyn ContainerBackend,
+    handle: &AgentHandle,
+) -> Result<AgentDetail, EngineError> {
+    let running = backend.list_running_all()?;
+    let current = running.iter().find(|h| h.id == handle.id);
+    let stopped = if current.is_none() {
+        backend.list_stopped()?
+    } else {
+        Vec::new()
+    };
+    let current = current
+        .or_else(|| stopped.iter().find(|h| h.id == handle.id))
+        .ok_or_else(|| EngineError::AgentNotFound {
+            id: handle.id.clone(),
+        })?;
+    let reports = backend.capabilities().reports_resource_stats;
+    let is_running = running.iter().any(|h| h.id == handle.id);
+    let stats = if reports && is_running {
+        backend.stats(current)
+    } else {
+        Err(EngineError::Other("resource metrics unavailable".into()))
+    };
+    let mut detail = default_detail(reports, current, stats);
+    detail.running = is_running;
+    Ok(detail)
+}
+
+/// The home directory an image's agent runs with, for backends that read only
+/// the image config (Docker and Apple). A declared absolute `HOME` wins; a
+/// root (or unset) user runs at `/root`; a non-root user without one is
+/// refused, because its home is only known from the image's `/etc/passwd` at
+/// run time and a wrong guess would mount the agent's settings and
+/// credentials where it never reads them. Builtin, which reads the image
+/// rootfs, resolves `/etc/passwd` homes itself.
+pub(super) fn effective_image_home(
+    tag: &str,
+    env_home: Option<&str>,
+    user: Option<&str>,
+) -> Result<String, EngineError> {
+    let refuse = || EngineError::ImageHomeUnknown {
+        image: tag.to_string(),
+    };
+    if let Some(home) = env_home.map(str::trim).filter(|h| !h.is_empty()) {
+        return if home.starts_with('/') {
+            Ok(home.to_string())
+        } else {
+            Err(refuse())
+        };
+    }
+    let name = user
+        .map(str::trim)
+        .unwrap_or_default()
+        .split(':')
+        .next()
+        .unwrap_or_default();
+    if name.is_empty() || name == "root" || name == "0" {
+        Ok(super::DEFAULT_CONTAINER_HOME.into())
+    } else {
+        Err(refuse())
+    }
+}
+
+#[cfg(test)]
+mod effective_image_home_tests {
+    use super::effective_image_home;
+
+    #[test]
+    fn declared_home_wins_root_defaults_and_an_unknown_non_root_home_is_refused() {
+        let home = |env, user| effective_image_home("img", env, user);
+        assert_eq!(
+            home(Some("/home/awman"), Some("awman")).unwrap(),
+            "/home/awman"
+        );
+        assert_eq!(home(None, None).unwrap(), "/root");
+        assert_eq!(home(None, Some("root")).unwrap(), "/root");
+        assert_eq!(home(None, Some("0:0")).unwrap(), "/root");
+        for refused in [
+            home(None, Some("awman")),
+            home(None, Some("1000:1000")),
+            home(Some("rel"), None),
+        ] {
+            let error = refused.unwrap_err().to_string();
+            assert!(
+                error.contains("image img") && error.contains("ENV HOME=/path"),
+                "{error}"
+            );
+        }
+    }
 }

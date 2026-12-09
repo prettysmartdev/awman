@@ -7,7 +7,10 @@ use crate::data::{prompt::Prompt, session::Session};
 
 pub trait QueueFrontend: Send + Sync {
     fn pick_item(&mut self, items: &[QueueRow]) -> Result<Option<String>, CommandError>;
-    fn confirm_checkout(&mut self, prompt: &Prompt<CheckoutChoice>) -> CheckoutChoice;
+    fn confirm_checkout(
+        &mut self,
+        prompt: &Prompt<CheckoutChoice>,
+    ) -> Result<CheckoutChoice, CommandError>;
     fn input_available(&self) -> bool;
 }
 
@@ -158,7 +161,8 @@ impl QueuePickCommand {
         if let Some((source, run)) = &self.prepared {
             let mut run = run.clone();
             if let Some(prompt) = source.checkout_offer(&run.lease_id) {
-                if frontend.confirm_checkout(&prompt) == CheckoutChoice::Worktree {
+                if confirm_or_release(frontend, source, &run, &prompt)? == CheckoutChoice::Worktree
+                {
                     run = source
                         .choose_checkout(&run.lease_id, CheckoutChoice::Worktree)
                         .map_err(|e| {
@@ -203,9 +207,9 @@ impl QueuePickCommand {
             .map_err(|e| CommandError::Other(format!("queue pick: {e:?}")))?;
         if let Some(prompt) = source.checkout_offer(&run.lease_id) {
             let choice = if self.queue.json {
-                CheckoutChoice::FreshClone
+                crate::command::headless::HeadlessDefaults::cli().queue_checkout()
             } else {
-                frontend.confirm_checkout(&prompt)
+                confirm_or_release(frontend, &source, &run, &prompt)?
             };
             if choice == CheckoutChoice::Worktree {
                 run = source.choose_checkout(&run.lease_id, choice).map_err(|e| {
@@ -221,6 +225,22 @@ impl QueuePickCommand {
     }
 }
 
+/// Ask where a picked item runs. Aborting the question releases the lease
+/// back to the queue before the pick stops.
+fn confirm_or_release(
+    frontend: &mut dyn QueueFrontend,
+    source: &SharedQueueSource,
+    run: &PickRun,
+    prompt: &Prompt<CheckoutChoice>,
+) -> Result<CheckoutChoice, CommandError> {
+    frontend.confirm_checkout(prompt).inspect_err(|_| {
+        let _ = source.finish_lease(
+            &run.lease_id,
+            super::queue_source::LeaseCloseChoice::Release,
+        );
+    })
+}
+
 /// A checkout offer is made only from the actual repository origin.
 pub fn checkout_offer(
     session: &Session,
@@ -232,7 +252,7 @@ pub fn checkout_offer(
         .remote_url(session.git_root(), "origin")
         .ok()
         .filter(|origin| crate::data::worker::paths::same_remote(origin, &item.repo.url))
-        .map(|_| super::queue_source::checkout_prompt(&item.title))
+        .map(|_| crate::command::prompts::queue_checkout(&item.title))
 }
 
 /// A presentation factory supplies the caller's ordinary command frontend;
@@ -258,7 +278,10 @@ impl<F: crate::command::dispatch::DispatchFrontend> QueueFrontend for DispatchQu
     fn pick_item(&mut self, items: &[QueueRow]) -> Result<Option<String>, CommandError> {
         self.0.as_mut().unwrap().pick_queue_item(items)
     }
-    fn confirm_checkout(&mut self, prompt: &Prompt<CheckoutChoice>) -> CheckoutChoice {
+    fn confirm_checkout(
+        &mut self,
+        prompt: &Prompt<CheckoutChoice>,
+    ) -> Result<CheckoutChoice, CommandError> {
         self.0.as_mut().unwrap().confirm_queue_checkout(prompt)
     }
     fn input_available(&self) -> bool {
@@ -450,5 +473,75 @@ impl QueuePickCommand {
             .await
             .map_err(|e| CommandError::Other(e.to_string()))?
             .map_err(CommandError::Other)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::command::worker::queue_source::{
+        LeaseCloseChoice, PickError, QueueSnapshot, QueueSource,
+    };
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Default)]
+    struct Source(Mutex<Vec<(String, LeaseCloseChoice)>>);
+    impl QueueSource for Source {
+        fn snapshot(&self) -> QueueSnapshot {
+            QueueSnapshot::default()
+        }
+        fn generation(&self) -> u64 {
+            0
+        }
+        fn mark_seen(&self) {}
+        fn refresh(&self) {}
+        fn pick(&self, _: &str, _: &str) -> Result<PickRun, PickError> {
+            Err(PickError::Taken)
+        }
+        fn finish_lease(&self, lease_id: &str, choice: LeaseCloseChoice) -> Result<(), String> {
+            self.0.lock().unwrap().push((lease_id.into(), choice));
+            Ok(())
+        }
+    }
+
+    struct Aborting;
+    impl QueueFrontend for Aborting {
+        fn pick_item(&mut self, _: &[QueueRow]) -> Result<Option<String>, CommandError> {
+            Ok(None)
+        }
+        fn confirm_checkout(
+            &mut self,
+            _: &Prompt<CheckoutChoice>,
+        ) -> Result<CheckoutChoice, CommandError> {
+            Err(CommandError::Aborted)
+        }
+        fn input_available(&self) -> bool {
+            true
+        }
+    }
+
+    /// Aborting the checkout question stops the pick and releases the lease
+    /// it holds instead of running the item in a fresh clone.
+    #[test]
+    fn an_aborted_checkout_question_releases_the_lease() {
+        let source = Arc::new(Source::default());
+        let shared: SharedQueueSource = source.clone();
+        let run = PickRun {
+            lease_id: "lease-1".into(),
+            title: "WI 1".into(),
+            server: "s".into(),
+            cwd: "/w".into(),
+            command_line: String::new(),
+            argv: Vec::new(),
+        };
+        let prompt = crate::command::prompts::queue_checkout(&run.title);
+        assert!(matches!(
+            confirm_or_release(&mut Aborting, &shared, &run, &prompt),
+            Err(CommandError::Aborted)
+        ));
+        assert_eq!(
+            *source.0.lock().unwrap(),
+            vec![("lease-1".to_string(), LeaseCloseChoice::Release)]
+        );
     }
 }

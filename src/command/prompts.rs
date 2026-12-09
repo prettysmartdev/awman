@@ -21,6 +21,7 @@ use crate::command::commands::workflow_prerequisites::{
 use crate::command::dispatch::catalogue::{CommandCatalogue, FlagDefault};
 use crate::command::dispatch::frontend_action::FrontendAction;
 use crate::command::work_item::spec_service::WorkItemKind;
+use crate::data::dialog::{MountScopeDecision, ReviewBody, ReviewRequest};
 use crate::data::fs::task_store::MountScope;
 use crate::data::prompt::{Choice, Prompt, TextPrompt};
 use crate::data::workflow_prerequisites::{PrerequisiteCheck, Remediation};
@@ -31,6 +32,71 @@ use crate::engine::workflow::actions::{
     GroupExit, GroupMember, ParallelGroupDecision, ParallelGroupPrompts,
 };
 use std::path::{Path, PathBuf};
+
+mod confirm;
+mod image_source;
+mod workflow;
+mod worktree;
+
+pub use confirm::{
+    browser_link_approval, clean_confirm, delete_task_dir, squad_non_git_workspace,
+    squad_parent_directory_workspace, squad_replace_agent_pool, squad_replace_overlays,
+    squad_use_global_config,
+};
+pub use image_source::{
+    image_source_builder, image_source_field, image_source_kind, image_source_save,
+    image_source_scope,
+};
+pub use workflow::{
+    board_action, confirm_resume, dynamic_resume_unavailable, step_confirm_action,
+    workflow_control_board, workflow_resume, workflow_step_confirm, yolo_countdown,
+};
+pub use worktree::{
+    commit_message, dirty_merge_target, existing_worktree, merge_fix_launch, merge_mode,
+    post_workflow_action, pre_worktree_uncommitted, worktree_cleanup, worktree_commit_before_merge,
+};
+
+/// What Esc is called on a question whose dismissal aborts the command
+/// (`default_on_dismiss` is `None`). The one spelling every frontend shows.
+pub const ABORT_LABEL: &str = "Cancel";
+
+/// What Esc is called on `prompt`: the label of its `default_on_dismiss`
+/// choice, or [`ABORT_LABEL`] when dismissing aborts. Layer 2 always names
+/// the dismissal, so no frontend writes a fallback of its own.
+pub fn dismiss_label<D: PartialEq>(prompt: &Prompt<D>) -> String {
+    prompt
+        .default_on_dismiss
+        .as_ref()
+        .and_then(|default| {
+            prompt
+                .choices
+                .iter()
+                .find(|choice| &choice.value == default)
+        })
+        .map_or_else(|| ABORT_LABEL.to_string(), |choice| choice.label.clone())
+}
+
+/// `prompt` asked as a scrolling review: its choices under their own keys,
+/// `gated_keys` accepted only once the body has been read, and Esc named by
+/// [`dismiss_label`].
+pub fn review_request<D: PartialEq>(
+    prompt: &Prompt<D>,
+    body: ReviewBody,
+    gated_keys: Vec<char>,
+) -> ReviewRequest {
+    ReviewRequest::new(
+        prompt.title.clone(),
+        String::new(),
+        prompt
+            .choices
+            .iter()
+            .map(|choice| (choice.key, choice.label.clone()))
+            .collect(),
+        gated_keys,
+        dismiss_label(prompt),
+    )
+    .with_body(body)
+}
 
 /// Which kind of work item `awman new spec` is creating.
 ///
@@ -131,12 +197,12 @@ pub fn squad_task_mount_scope() -> Prompt<MountScope> {
 
 /// How `awman init` should proceed when it finds no project Dockerfile.
 ///
-/// `default_on_dismiss` is `Some(CreateNew)`: the bundled template is what
-/// every headless profile answers here
-/// ([`HeadlessDefaults::dockerfile_setup`](crate::command::headless::HeadlessDefaults::dockerfile_setup)),
-/// it is the only choice that leaves init able to finish, and it writes a
-/// file the user can replace or delete. Walking away from the question is not
-/// a reason to leave a repository half-initialised.
+/// `default_on_dismiss` is `Some(Skip)`: walking away from a question writes
+/// no file, so a dismissal leaves the repository without a Dockerfile and init
+/// reports the step as skipped. A headless run that cannot ask is a different
+/// thing — the profile's answer
+/// ([`HeadlessDefaults::dockerfile_setup`](crate::command::headless::HeadlessDefaults::dockerfile_setup))
+/// is `CreateNew`, so scripted inits still finish with the template.
 ///
 /// The title names no path: the resolved Dockerfile path is a fact the engine
 /// hands the frontend separately, and a frontend shows it beside the
@@ -162,7 +228,144 @@ pub fn dockerfile_setup() -> Prompt<DockerfileSetupChoice> {
                 DockerfileSetupChoice::Skip,
             ),
         ],
-        Some(DockerfileSetupChoice::CreateNew),
+        Some(DockerfileSetupChoice::Skip),
+    )
+}
+
+/// The path asked after "use an existing Dockerfile". No default: an empty or
+/// dismissed answer names no file, which
+/// [`DockerfileSetupChoice::decide`] reads as the setup question's dismissal
+/// (`Skip`), so nothing is written.
+pub fn existing_dockerfile_path() -> TextPrompt {
+    TextPrompt::new(
+        "Dockerfile path",
+        "Path to your Dockerfile, relative to the repository root.",
+        None,
+    )
+}
+
+/// `awman init`: an optional work items directory. Empty skips it.
+pub fn work_items_dir() -> TextPrompt {
+    TextPrompt::new(
+        "Work items directory",
+        "Configure a work items directory? Path relative to the repository root; \
+         leave empty to skip.",
+        None,
+    )
+}
+
+/// `awman init`: the template new work items start from. Empty means none.
+pub fn work_item_template() -> TextPrompt {
+    TextPrompt::new(
+        "Work item template",
+        "Path to the work item template; leave empty for none.",
+        None,
+    )
+}
+
+/// The title of the foreground queue's work-item picker. The rows are the
+/// queue's own; a frontend lists them and returns the picked index.
+pub const QUEUE_ITEM_PICKER_TITLE: &str = "Pick a work item";
+
+/// `awman init` found an `aspec/` folder. `default_on_dismiss` is `false`:
+/// walking away keeps the user's specification files.
+pub fn replace_aspec() -> Prompt<bool> {
+    Prompt::new(
+        "Replace aspec?",
+        "An aspec/ folder already exists. It holds your project specification files \
+         (architecture docs, design decisions and work item templates), and replacing it \
+         overwrites any customisations you have made. Replace it with fresh templates?",
+        vec![
+            Choice::new('y', "Replace it", true),
+            Choice::new('n', "Keep it", false),
+        ],
+        Some(false),
+    )
+}
+
+/// `awman init`: run the agent audit. `default_on_dismiss` is `false`: an
+/// audit starts an agent, which walking away must not do.
+pub fn run_audit() -> Prompt<bool> {
+    Prompt::new(
+        "Run audit?",
+        "The agent audit scans your repository and tailors Dockerfile.dev for its language, \
+         build tools and dependencies. It runs inside a container and changes only the \
+         generated Dockerfile. Run it now?",
+        vec![
+            Choice::new('y', "Run the audit", true),
+            Choice::new('n', "Skip it", false),
+        ],
+        Some(false),
+    )
+}
+
+/// `awman ready` found no project Dockerfile at `path`.
+/// `default_on_dismiss` is `false`: walking away writes no file.
+pub fn create_dockerfile(path: &Path) -> Prompt<bool> {
+    Prompt::new(
+        "Create Dockerfile?",
+        format!(
+            "No Dockerfile found at {}. Create one from the default template?",
+            path.display()
+        ),
+        vec![
+            Choice::new('y', "Create it", true),
+            Choice::new('n', "Do not create it", false),
+        ],
+        Some(false),
+    )
+}
+
+/// A picked work item belongs to this checkout's repository.
+/// `default_on_dismiss` is `FreshClone`: a fresh clone never touches the
+/// user's checkout.
+pub fn queue_checkout(title: &str) -> Prompt<crate::data::worker::queue::CheckoutChoice> {
+    use crate::data::worker::queue::CheckoutChoice;
+    Prompt::new(
+        "Run in your checkout?",
+        format!("{title} belongs to this repository."),
+        vec![
+            Choice::new(
+                'w',
+                "Run in a worktree of this checkout",
+                CheckoutChoice::Worktree,
+            ),
+            Choice::new('f', "Run in a fresh clone", CheckoutChoice::FreshClone),
+        ],
+        Some(CheckoutChoice::FreshClone),
+    )
+}
+
+/// The daemon's engine capacity is used up and this command has not started.
+/// `default_on_dismiss` is `Cancel`: walking away starts nothing and changes
+/// no setting.
+pub(crate) fn engine_capacity(
+    engine_running: usize,
+    engine_share: usize,
+    all_running: usize,
+    cap: usize,
+    settings: &[(&str, usize)],
+) -> Prompt<crate::command::instance::capacity::CapacityChoice> {
+    use crate::command::instance::capacity::CapacityChoice;
+    let settings = settings
+        .iter()
+        .map(|(key, value)| format!("{key} = {value}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    Prompt::new(
+        "Engine capacity reached",
+        format!(
+            "This command has not started.\nEngine jobs: {engine_running} / {engine_share}\n\
+             All daemon jobs: {all_running} / {cap}\n\nIncrease capacity and continue?\nThese \
+             limits will be saved globally and applied now:\n{settings}\n\nOr wait for a job \
+             to finish, or cancel this command."
+        ),
+        vec![
+            Choice::new('i', "Increase and continue", CapacityChoice::Increase),
+            Choice::new('w', "Wait for a slot", CapacityChoice::Wait),
+            Choice::new('c', "Cancel", CapacityChoice::Cancel),
+        ],
+        Some(CapacityChoice::Cancel),
     )
 }
 
@@ -256,9 +459,34 @@ pub fn agent_trust_confirm(review: &AgentTrustReview) -> Prompt<TrustDecision> {
     )
 }
 
+/// Whether a launch from below the Git root mounts the whole repository or
+/// only the working directory.
+///
+/// `default_on_dismiss` is `Some(Abort)`: walking away mounts nothing.
+pub fn mount_scope(git_root: &Path, cwd: &Path) -> Prompt<MountScopeDecision> {
+    Prompt::new(
+        "Mount scope",
+        format!(
+            "The working directory {} is below the Git root {}. Which should the container mount?",
+            cwd.display(),
+            git_root.display()
+        ),
+        vec![
+            Choice::new('r', "Mount the Git root", MountScopeDecision::MountGitRoot),
+            Choice::new(
+                'c',
+                "Mount the current directory only",
+                MountScopeDecision::MountCurrentDirOnly,
+            ),
+            Choice::new('a', "Abort", MountScopeDecision::Abort),
+        ],
+        Some(MountScopeDecision::Abort),
+    )
+}
+
 /// `awman agents kill` / `rm`: stop and remove one agent.
 ///
-/// When the agent belongs to a squad task or a TUI tab the body says so,
+/// When the agent belongs to a squad task or an open tab the body says so,
 /// because killing it fails that run. `default_on_dismiss` is `Some(Keep)`:
 /// walking away from a confirmation is a refusal.
 pub fn agents_kill_confirm(agent: &AgentSnapshot) -> Prompt<KillChoice> {
@@ -268,7 +496,7 @@ pub fn agents_kill_confirm(agent: &AgentSnapshot) -> Prompt<KillChoice> {
             "\nThis agent belongs to squad task `{slug}`; the squad run will fail."
         ));
     } else if let Some(tab) = agent.tab_number {
-        body.push_str(&format!("\nThis agent belongs to TUI tab {tab}."));
+        body.push_str(&format!("\nThis agent belongs to open tab {tab}."));
     }
     Prompt::new(
         "Stop and remove agent",
@@ -896,7 +1124,10 @@ pub fn prerequisite_report(
         PrerequisiteReportNext::Decided => vec![Choice::new('c', "Continue", true)],
         PrerequisiteReportNext::Questions { .. } if attention.is_empty() => {
             body.push("Everything this workflow needs is available.".into());
-            vec![Choice::new('\n', "Start the workflow", true)]
+            vec![
+                Choice::new('\n', "Start the workflow", true),
+                Choice::new('q', "Cancel", false),
+            ]
         }
         PrerequisiteReportNext::Questions { unresolved } => {
             let count = attention
@@ -948,11 +1179,10 @@ pub fn prerequisite_report(
                      agent starts (workflows.prerequisites.unresolved is \"fail\")."
                     .to_string(),
             });
-            vec![Choice::new(
-                '\n',
-                "Enter to configure missing prerequisites",
-                true,
-            )]
+            vec![
+                Choice::new('\n', "Configure missing prerequisites", true),
+                Choice::new('q', "Cancel", false),
+            ]
         }
     };
     let unknown = report
@@ -977,14 +1207,76 @@ pub fn prerequisite_report(
     )
 }
 
-/// Presenter confirmations. The daemon and TUI consume the same copy.
+#[cfg(test)]
+mod dismiss_label_tests {
+    use super::*;
+
+    /// Layer 2 always names Esc: the dismissal answer's label, or the one
+    /// abort label when dismissing aborts. No frontend writes its own.
+    #[test]
+    fn every_prompt_names_its_dismissal() {
+        assert_eq!(dismiss_label(&merge_mode("feature")), "Leave branch alone");
+        assert_eq!(dismiss_label(&work_item_kind()), ABORT_LABEL);
+
+        let review = review_request(
+            &work_item_kind(),
+            ReviewBody::Prose("Pick one".into()),
+            vec!['1'],
+        );
+        assert_eq!(review.dismiss_label, ABORT_LABEL);
+        assert_eq!(review.gated_keys, vec!['1']);
+        assert_eq!(review.keys.len(), work_item_kind().choices.len());
+    }
+}
+
+/// Choice values of [`frontend_prompt`] prompts: the wire contract the web
+/// mirrors as `FRONTEND_CHOICE` in `web/src/lib/client/types.ts`.
+pub mod frontend_choice {
+    pub const QUIT: &str = "quit";
+    pub const CLOSE_TAB: &str = "close_tab";
+    pub const CANCEL_WORKFLOW: &str = "cancel_workflow";
+    pub const OPEN_TAB: &str = "open_tab";
+    pub const DISMISS: &str = "dismiss";
+}
+
+/// Presenter confirmations. The daemon and TUI consume the same copy; each
+/// frontend adds its own key hints for the choices.
 pub fn frontend_prompt(kind: &str) -> Option<Prompt<String>> {
+    use frontend_choice::{CANCEL_WORKFLOW, CLOSE_TAB, DISMISS, OPEN_TAB, QUIT};
+    let choice = |key, label, value: &str| Choice::new(key, label, value.to_string());
     let (title, body, choices): (&str, &str, Vec<Choice<String>>) = match kind {
-        "quit_confirm" => ("Quit awman?", "  Press Ctrl-C again to quit awman\n\n  [Esc] cancel", vec![Choice::new('y',"quit","quit".into()),Choice::new('n',"cancel","dismiss".into())]),
-        "close_tab_confirm" => ("Close tab?", "  Press Ctrl-C again to quit awman\n  Press Ctrl-T to close this tab\n\n  [Esc] cancel", vec![Choice::new('y',"close tab","close_tab".into()),Choice::new('n',"cancel","dismiss".into())]),
-        "workflow_cancel_confirm" => ("Cancel Workflow Execution", "  Cancel workflow execution?\n\n  The running container will be killed and the\n  current step returned to Pending for resumption.\n\n  [y] cancel execution   [n / Esc] keep running", vec![Choice::new('y',"cancel execution","cancel".into()),Choice::new('n',"keep running","dismiss".into())]),
-        "new_tab" => ("New tab", "Select an authorised launch context and a directory beneath its root.", vec![Choice::new('y',"open tab","open_tab".into()),Choice::new('n',"cancel","dismiss".into())]),
+        "quit_confirm" => (
+            "Quit awman?",
+            "Quit awman?",
+            vec![choice('y', "quit", QUIT), choice('n', "cancel", DISMISS)],
+        ),
+        "close_tab_confirm" => (
+            "Close tab?",
+            "Close this tab or quit awman?",
+            vec![
+                choice('q', "quit awman", QUIT),
+                choice('y', "close tab", CLOSE_TAB),
+                choice('n', "cancel", DISMISS),
+            ],
+        ),
+        "workflow_cancel_confirm" => (
+            "Cancel Workflow Execution",
+            "Cancel workflow execution?\n\nThe running container will be killed and the \
+             current step returned to Pending for resumption.",
+            vec![
+                choice('y', "cancel execution", CANCEL_WORKFLOW),
+                choice('n', "keep running", DISMISS),
+            ],
+        ),
+        "new_tab" => (
+            "New tab",
+            "Select an authorised launch context and a directory beneath its root.",
+            vec![
+                choice('y', "open tab", OPEN_TAB),
+                choice('n', "cancel", DISMISS),
+            ],
+        ),
         _ => return None,
     };
-    Some(Prompt::new(title, body, choices, Some("dismiss".into())))
+    Some(Prompt::new(title, body, choices, Some(DISMISS.into())))
 }

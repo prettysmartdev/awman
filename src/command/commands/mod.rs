@@ -6,7 +6,6 @@
 //! `Command` impl whose `run_with_frontend(frontend) -> *Outcome` body holds
 //! all of the command's business logic.
 
-pub mod agent_auth;
 pub mod agent_setup;
 pub mod agent_trust;
 pub mod agents;
@@ -23,6 +22,7 @@ pub mod exec_workflow;
 pub mod squad;
 // WI 0142: hidden `awman view` secondary-frontend entry point (filled by engine-handoff).
 pub mod view;
+pub mod workflow_admission;
 pub mod workflow_preflight;
 pub mod workflow_prerequisites;
 pub mod workspace_access;

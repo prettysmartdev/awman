@@ -438,8 +438,6 @@ impl App {
         self.active_dialog = Some(Dialog::Notice {
             title: "could not open squad".to_string(),
             body: message,
-            copy_key: None,
-            copy_zshrc_snippet: None,
         });
     }
 
@@ -894,41 +892,24 @@ impl App {
         }
     }
 
-    /// Open, update or close the yolo-countdown modal for the focused slot.
+    /// Open, update or close the yolo-countdown modal for the on-screen agent.
     ///
-    /// The engine sets `yolo_state` through the frontend trait; this renders
-    /// it as a non-modal overlay dialog. During a parallel group only the
-    /// slot actually rendered maximized gets the modal — the others show
-    /// their countdown in the minimized bar instead.
+    /// The engine sets the countdown state through the frontend trait; this
+    /// renders it as a modal dialog over the agent it belongs to
+    /// ([`Tab::on_screen_countdown`]): the focused parallel step's own, else
+    /// the tab's sequential one. Other parallel agents show their countdown
+    /// in their minimized bar instead. Recomputed every tick, so rotating the
+    /// focus with Ctrl-S opens/closes the modal for whichever agent is now
+    /// on screen, and a dismissed countdown stays closed.
     fn refresh_yolo_countdown_dialog(&mut self) {
+        for tab in &mut self.tabs {
+            tab.settle_countdown_dismissal();
+        }
         if self.project_empty() || self.project_modal() || self.projects.highlight.is_some() {
             return;
         }
         let active = self.active_tab;
-        // Engine-driven yolo countdown: the engine sets yolo_state via the
-        // frontend trait; the TUI renders it as a non-modal overlay dialog.
-        //
-        // During a parallel group (`dormant_slots` non-empty) yolo countdowns
-        // are per-slot: only the slot actually rendered maximized gets the
-        // modal here — other yoloing slots show their countdown in the
-        // minimized bar instead (`render_one_minimized_bar`). Rotating the
-        // focus with Ctrl-S onto/off of a yoloing slot naturally opens/closes
-        // the modal on the next tick since this is recomputed fresh each time.
-        let active_tab = &self.tabs[active];
-        let yolo_snapshot = if active_tab.dormant_slots.is_empty() {
-            active_tab
-                .shared
-                .yolo_state
-                .lock()
-                .ok()
-                .and_then(|g| g.clone())
-        } else if active_tab.container_overlay_active() {
-            active_tab
-                .focused_slot()
-                .and_then(|s| s.yolo_state.lock().ok().and_then(|g| g.clone()))
-        } else {
-            None
-        };
+        let yolo_snapshot = self.tabs[active].on_screen_countdown();
         if let Some(state) = yolo_snapshot {
             if state.remaining_secs == 0 && self.command_dialog_active {
                 super::dialog_router::dismiss_dialog(self);
@@ -1068,7 +1049,6 @@ impl App {
         if let Some(request) = request {
             let dialog = match request {
                 DialogRequest::YesNo { title, body } => Dialog::YesNo { title, body },
-                DialogRequest::YesNoCancel { title, body } => Dialog::YesNoCancel { title, body },
                 DialogRequest::TextInput {
                     title,
                     prompt,
@@ -1123,14 +1103,8 @@ impl App {
                     Dialog::KindSelect { title, options }
                 }
                 DialogRequest::WorkflowControlBoard(state) => Dialog::WorkflowControlBoard(state),
-                DialogRequest::WorkflowYoloCountdown(state) => Dialog::WorkflowYoloCountdown(state),
                 DialogRequest::WorkflowStepConfirm(state) => Dialog::WorkflowStepConfirm(state),
-                DialogRequest::AgentSetup(state) => Dialog::AgentSetup(state),
                 DialogRequest::MountScope(state) => Dialog::MountScope(state),
-                DialogRequest::AgentAuth(state) => Dialog::AgentAuth(state),
-                DialogRequest::QuitConfirm => Dialog::QuitConfirm,
-                DialogRequest::CloseTabConfirm => Dialog::CloseTabConfirm,
-                DialogRequest::WorkflowCancelConfirm => Dialog::WorkflowCancelConfirm,
                 DialogRequest::ConfigShow {
                     rows,
                     selected,
@@ -1186,20 +1160,18 @@ impl App {
                     }
                     Dialog::ConfigShow(state)
                 }
-                DialogRequest::Loading { title } => Dialog::Loading { title },
-                DialogRequest::Custom { title, body, keys } => Dialog::Custom { title, body, keys },
-                DialogRequest::Review(state) => Dialog::Review(state.into()),
-                DialogRequest::KeySetupNotice {
+                DialogRequest::Custom {
                     title,
                     body,
-                    copy_key,
-                    copy_zshrc_snippet,
-                } => Dialog::Notice {
+                    keys,
+                    dismiss_label,
+                } => Dialog::Custom {
                     title,
                     body,
-                    copy_key: Some(copy_key),
-                    copy_zshrc_snippet: Some(copy_zshrc_snippet),
+                    keys,
+                    dismiss_label,
                 },
+                DialogRequest::Review(state) => Dialog::Review(state.into()),
             };
             self.active_dialog = Some(dialog);
             self.command_dialog_active = true;

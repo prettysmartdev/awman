@@ -24,7 +24,6 @@ use crate::command::commands::ready::ReadyOutcome;
 use crate::command::commands::remote::{
     RemoteExecOutcome, RemoteOutcome, RemoteSessionKillOutcome, RemoteSessionStartOutcome,
 };
-use crate::command::project::setup::{AuditOutcome, ProjectSetupOutcome};
 use crate::command::CommandOutcome;
 use crate::frontend::render_helpers::format_table;
 
@@ -47,7 +46,10 @@ pub fn render(outcome: &CommandOutcome, json: bool) -> Option<String> {
         CommandOutcome::Chat(o) => render_chat(o),
         CommandOutcome::Init(o) => render_init(o),
         CommandOutcome::ProjectSetup(o) if json => Some(to_json(o)),
-        CommandOutcome::ProjectSetup(o) => Some(render_project_setup(o)),
+        // The init steps stream during the run; the refresh agent's result is
+        // stated apart from them, so a failure never reads as successful
+        // preparation.
+        CommandOutcome::ProjectSetup(o) => Some(o.summary_line()),
         CommandOutcome::ProjectManage(o) => super::project::render_project_manage(o, json),
         CommandOutcome::Ready(o) => render_ready(o),
         CommandOutcome::ExecPrompt(o) => render_exec_prompt(o),
@@ -113,17 +115,11 @@ fn render_clean(_o: &crate::command::commands::clean::CleanOutcome) -> Option<St
 // confirmation, only when there's something interesting to say.
 
 fn render_chat(o: &ChatOutcome) -> Option<String> {
-    match o.exit_code {
-        Some(0) | None => None,
-        Some(code) => Some(format!("Chat session ended with exit code {code}.")),
-    }
+    (o.exit_code != 0).then(|| format!("Chat session ended with exit code {}.", o.exit_code))
 }
 
 fn render_exec_prompt(o: &ExecPromptOutcome) -> Option<String> {
-    match o.exit_code {
-        Some(0) | None => None,
-        Some(code) => Some(format!("exec prompt ended with exit code {code}.")),
-    }
+    (o.exit_code != 0).then(|| format!("exec prompt ended with exit code {}.", o.exit_code))
 }
 
 fn render_exec_workflow(o: &ExecWorkflowOutcome) -> Option<String> {
@@ -160,32 +156,6 @@ fn render_exec_workflow(o: &ExecWorkflowOutcome) -> Option<String> {
 
 fn render_init(_o: &InitOutcome) -> Option<String> {
     None
-}
-
-/// The init steps stream during the run; the refresh agent's result is stated
-/// apart from them, so a failure never reads as successful preparation.
-fn render_project_setup(o: &ProjectSetupOutcome) -> String {
-    match &o.audit {
-        AuditOutcome::NotOffered => "Project setup finished.".into(),
-        AuditOutcome::Declined => {
-            "Project setup finished; the Dockerfile refresh agent was not run.".into()
-        }
-        AuditOutcome::Completed => {
-            "Project setup finished; the Dockerfile refresh agent completed and the project \
-             images were rebuilt."
-                .into()
-        }
-        AuditOutcome::LaunchFailed(reason) => {
-            format!("The Dockerfile refresh agent could not be launched: {reason}")
-        }
-        AuditOutcome::AuditFailed(reason) => {
-            format!("The Dockerfile refresh agent failed: {reason}")
-        }
-        AuditOutcome::RebuildFailed(reason) => format!(
-            "The Dockerfile refresh agent completed, but rebuilding the project images failed: \
-             {reason}"
-        ),
-    }
 }
 
 fn render_ready(o: &ReadyOutcome) -> Option<String> {
@@ -250,19 +220,6 @@ fn render_config_show(o: &ConfigShowOutcome) -> String {
     let mut out = String::from("AWMAN CONFIG\n\n");
     out.push_str(&format_table(&headers, &rows));
     out.push_str(&format!("\n\n{}", o.resolved_backend));
-    if let Some(state) = &o.state {
-        let accepted = state
-            .auto_agent_auth_accepted
-            .map_or_else(|| na.to_string(), |b| b.to_string());
-        out.push_str(&format!(
-            "\n\nSTATE (read-only, not config: {})\n\n",
-            state.path
-        ));
-        out.push_str(&format_table(
-            &["Item", "Value"],
-            &[vec!["autoAgentAuthAccepted".to_string(), accepted]],
-        ));
-    }
     for note in &o.notes {
         out.push_str(&format!("\n\nNote: {note}"));
     }
@@ -394,6 +351,27 @@ fn render_edit(o: &EditOutcome, json: bool) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn project_setup_failure_names_the_real_project_in_its_retry_command() {
+        use crate::command::project::setup::{AuditOutcome, ProjectSetupOutcome};
+        let outcome = |name: &str, audit| ProjectSetupOutcome {
+            project_name: name.into(),
+            summary: Default::default(),
+            audit,
+        };
+        let text = outcome("web", AuditOutcome::LaunchFailed("no image".into())).summary_line();
+        assert!(
+            text.contains("run `awman ready --project web --refresh` to retry"),
+            "{text}"
+        );
+        let text =
+            outcome("My App", AuditOutcome::RebuildFailed("build failed".into())).summary_line();
+        assert!(
+            text.contains("run `awman ready --project 'My App'` to rebuild"),
+            "{text}"
+        );
+    }
 
     #[test]
     fn remote_new_spec_url_is_not_rendered_a_second_time() {

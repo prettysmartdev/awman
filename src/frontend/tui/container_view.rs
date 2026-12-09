@@ -179,15 +179,8 @@ pub fn render_container_bars(tab: &Tab, area: Rect, frame: &mut Frame, skip_focu
         if row + PARALLEL_BAR_HEIGHT > area.height {
             break;
         }
-        // Draw only stdio slots here; ACP slots are drawn by
-        // `acp_view::render_acp_bars`. Both walk the slots in the same order
-        // and advance one bar height per non-focused slot, so the two passes
-        // tile a mixed group's bars without overlap. For an all-stdio tab this
-        // is unchanged — every slot is drawn.
-        if !slot.is_acp() {
-            let bar_area = Rect::new(area.x, area.y + row, area.width, PARALLEL_BAR_HEIGHT);
-            render_one_minimized_bar(slot, bar_area, frame);
-        }
+        let bar_area = Rect::new(area.x, area.y + row, area.width, PARALLEL_BAR_HEIGHT);
+        render_one_minimized_bar(slot, bar_area, frame);
         row += PARALLEL_BAR_HEIGHT;
     }
 }
@@ -201,7 +194,7 @@ fn render_one_minimized_bar(slot: &ContainerSlot, area: Rect, frame: &mut Frame)
     slot_frame(slot, stats).render_minimized(area, frame);
 }
 
-/// The one live-frame input for a slot, shared by stdio and ACP bodies in
+/// The one live-frame input for a slot, for stdio and ACP launches in
 /// both sizes: the launch facts Layer 2 published for the launch the slot
 /// shows, plus that launch's own status and indicators. Nothing is inferred
 /// from the window body, the workflow view or the viewer's configuration.

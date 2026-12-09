@@ -1,5 +1,6 @@
 //! Target-owned project admission for queues, remote requests and squad runs.
 //! No client path/authority is accepted, and no UI selection is consulted.
+use crate::data::project::ProjectErrorCode;
 use crate::{
     command::{
         commands::LaunchPolicy,
@@ -19,20 +20,20 @@ use crate::{
         worker::{lease_images::LeaseImageBinding, JobSpec, ProjectJobSpec},
         workspace::WorkspaceAccess,
     },
-    engine::agent::{definition::AgentOrigin, AgentRunOptions},
+    engine::agent::definition::AgentOrigin,
 };
-use std::{collections::BTreeMap, sync::Arc};
+use std::collections::BTreeMap;
 
 fn refused(reason: impl Into<String>) -> CommandError {
     CommandError::Project(crate::command::error::ProjectOpErrorData {
-        code: "project_remote_mismatch",
+        code: ProjectErrorCode::ProjectRemoteMismatch,
         message: reason.into(),
     })
 }
 
 fn queued_skills_unsupported() -> CommandError {
     CommandError::Project(crate::command::error::ProjectOpErrorData {
-        code: "project_admission_unsupported",
+        code: ProjectErrorCode::ProjectAdmissionUnsupported,
         message: "queued project skills require frozen delivery".into(),
     })
 }
@@ -71,6 +72,10 @@ fn admission_path(session: &Session, run: uuid::Uuid) -> Result<std::path::PathB
 /// crash marker keeps deletion blocked until the owning queue reconciles it.
 pub struct AdmittedProjectJob {
     pub snapshot: ProjectRunSnapshot,
+    /// The agent the job was admitted to run: the first requested agent,
+    /// whose plan the admission resolved. The snapshot's image map is keyed
+    /// by name and so carries no order.
+    pub primary_agent: AgentName,
     pub contexts: RepoContextIdentities,
     pub session: Session,
     _leases: Vec<ProjectUseLease>,
@@ -107,8 +112,10 @@ impl AdmittedProjectJob {
         let crate::engine::container::options::ResolvedContainerOptions {
             // Validated below: the sealed plan, image and every host mount.
             project_workspace: _,
+            settings_skill_mounts: _,
             image: _,
             overlays: _,
+            project_skill_masks: _,
             agent_settings: _,
             system_prompt_file: _,
             system_prompt_env_file: _,
@@ -319,16 +326,12 @@ impl AdmittedProjectJob {
             context_identities: self.contexts.to_map(),
         }
     }
-    pub fn run_options(&self, agent: &AgentName) -> Result<AgentRunOptions, CommandError> {
-        let image = self
-            .snapshot
+    /// The immutable image admitted for `agent`; the job launches exactly it.
+    pub fn image_tag(&self, agent: &AgentName) -> Result<String, CommandError> {
+        self.snapshot
             .image_for(agent.as_str())
-            .ok_or_else(|| refused("agent was not admitted for this project job"))?;
-        Ok(AgentRunOptions {
-            workspace_plan: Some(Arc::new(self.snapshot.plan().clone())),
-            image_tag_override: Some(image.identity.clone()),
-            ..Default::default()
-        })
+            .map(|image| image.identity.clone())
+            .ok_or_else(|| refused("agent was not admitted for this project job"))
     }
 }
 
@@ -349,11 +352,11 @@ pub fn admit(
             "an existing invocation token must be resumed, never re-admitted",
         ));
     }
-    if agents.is_empty() {
+    let Some(primary_agent) = agents.first().cloned() else {
         return Err(refused(
             "project admission requires the complete agent pool",
         ));
-    }
+    };
     let store = ProjectStore::from_env(seed.env())?;
     let (pin, record) = ProjectSessionBinder::new(&store, &engines.git_engine)
         .with_env(seed.env())
@@ -460,7 +463,7 @@ pub fn admit(
             })
             .collect(),
     )?;
-    let leases = crate::command::commands::chat::project_launch::leases(
+    let leases = crate::command::project::agent_launch::leases(
         &session,
         Some(&plan),
         engines.runtime.as_ref(),
@@ -484,6 +487,7 @@ pub fn admit(
     bind_images(&mut session, &snapshot, agents)?;
     let skill_destinations = skill_destinations(engines, &session, agents)?;
     Ok(AdmittedProjectJob {
+        primary_agent,
         snapshot,
         contexts,
         session,
@@ -517,6 +521,10 @@ pub fn resume(
     agents: &[AgentName],
 ) -> Result<AdmittedProjectJob, CommandError> {
     job.validate()?;
+    let primary_agent = agents
+        .first()
+        .cloned()
+        .ok_or_else(|| refused("a project job names no agent"))?;
     let reference = job
         .project
         .as_ref()
@@ -606,13 +614,14 @@ pub fn resume(
     {
         return Err(refused("project job fields differ from target admission"));
     }
-    let leases = crate::command::commands::chat::project_launch::leases(
+    let leases = crate::command::project::agent_launch::leases(
         &session,
         Some(snapshot.plan()),
         engines.runtime.as_ref(),
     )?;
     let skill_destinations = skill_destinations(engines, &session, agents)?;
     Ok(AdmittedProjectJob {
+        primary_agent,
         snapshot,
         contexts,
         session,

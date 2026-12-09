@@ -13,6 +13,8 @@ fn size_startup_and_rss_are_recorded_without_thresholds() {
             .assert_success();
         starts.push(start.elapsed().as_micros() as u64);
     }
+    // Peak RSS is sampled from /proc on Linux only.
+    #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
     let mut rss: Option<u64> = None;
     let sample_command = if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
         "__awman-builtin-kernel-check"

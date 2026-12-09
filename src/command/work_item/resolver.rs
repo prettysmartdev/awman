@@ -35,8 +35,8 @@ use crate::engine::issue::{IssueSource, IssueSourceRouter};
 #[path = "candidates.rs"]
 mod candidates;
 pub use candidates::{
-    review_discovered_work_item, CandidateRow, FrozenWorkItem, SourceOutcome, WorkItemCandidate,
-    WorkItemDiscovery, WorkItemSourceDesc,
+    refuse_ambiguous_work_item, review_discovered_work_item, CandidateRow, FrozenWorkItem,
+    SourceOutcome, WorkItemCandidate, WorkItemDiscovery, WorkItemSourceDesc,
 };
 
 /// Provider key recorded for inline (request-supplied) work items.

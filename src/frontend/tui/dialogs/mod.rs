@@ -28,10 +28,6 @@ pub enum Dialog {
         title: String,
         body: String,
     },
-    YesNoCancel {
-        title: String,
-        body: String,
-    },
     TextInput {
         title: String,
         prompt: String,
@@ -61,9 +57,7 @@ pub enum Dialog {
     WorkflowControlBoard(WorkflowControlBoardState),
     WorkflowYoloCountdown(WorkflowYoloCountdownState),
     WorkflowStepConfirm(WorkflowStepConfirmState),
-    AgentSetup(AgentSetupState),
     MountScope(MountScopeState),
-    AgentAuth(AgentAuthState),
     /// The `Ctrl-Q` work-queue panel and its item body view (WI 0143).
     QueuePanel(crate::frontend::tui::queue::QueuePanelState),
     /// Release or cancel the lease of a work-item tab being closed mid-run.
@@ -110,6 +104,8 @@ pub enum Dialog {
         title: String,
         body: String,
         keys: Vec<(char, String)>,
+        /// What Esc is called, as Layer 2 named it.
+        dismiss_label: String,
     },
     Review(ReviewState),
     /// Unrecoverable startup error (e.g. an invalid `runtime:` value in the
@@ -120,20 +116,22 @@ pub enum Dialog {
         body: String,
     },
     /// One-shot informational modal with no command thread behind it: Enter and
-    /// Esc simply dismiss it. Used for the squad key-setup snippet, which must
-    /// be readable long enough to copy and must not scroll away in a status bar.
+    /// Esc simply dismiss it (e.g. a new tab that could not open).
     Notice {
         title: String,
         body: String,
-        /// The raw squad bearer key, when this notice is the key-setup
-        /// snippet — `[c]` copies it to the clipboard. `None` for notices
-        /// unrelated to a key (e.g. "daemon did not start"), which shows no
-        /// copy hint.
-        copy_key: Option<String>,
-        /// The bare shell export line alone, so `[z]` can copy just what
-        /// belongs in the rc file, without the banner and notes around it.
-        copy_zshrc_snippet: Option<String>,
     },
+}
+
+/// The TUI's own view of a running yolo countdown, derived each tick from
+/// the tab's (or focused slot's) countdown state. The engine never asks it
+/// as a question: it shows the countdown and lets the user cancel it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkflowYoloCountdownState {
+    pub step_name: String,
+    pub remaining_secs: u64,
+    /// Why the countdown runs; selects the wording.
+    pub kind: crate::data::workflow_state::CountdownKind,
 }
 
 /// The typed characters of a [`Dialog::SecretInput`]. Append-only editing, a
@@ -288,6 +286,16 @@ pub fn centered_rect(percent_x: u16, percent_y: u16, area: Rect) -> Rect {
     .split(popup_layout[1])[1]
 }
 
+/// The key hint for a Layer 2 choice key, as `[Enter]` or `[y]`. Layer 2
+/// labels never name keys (cli.md), so every frontend draws the key itself;
+/// `'\n'` is the Enter choice, as in the CLI and web prompts.
+pub(crate) fn key_hint(key: char) -> String {
+    match key {
+        '\n' => "[Enter]".to_string(),
+        key => format!("[{key}]"),
+    }
+}
+
 /// Compute a fixed-size centered rect.
 pub fn centered_fixed(cols: u16, rows: u16, area: Rect) -> Rect {
     let x = area.x + area.width.saturating_sub(cols) / 2;
@@ -363,40 +371,31 @@ pub fn render_yes_no(title: &str, body: &str, area: Rect, frame: &mut Frame) {
 
 /// Render the quit confirmation dialog (single tab).
 pub fn render_quit_confirm(area: Rect, frame: &mut Frame) {
-    let prompt = crate::command::prompts::frontend_prompt("quit_confirm").unwrap();
-    let width = 56u16.min(area.width.saturating_sub(4).max(40));
-    let dialog_area = centered_fixed(width, 8, area);
-    let inner = render_dialog_frame(&prompt.title, Color::Yellow, dialog_area, frame);
-    let text = prompt.body;
-    frame.render_widget(
-        Paragraph::new(text)
-            .wrap(ratatui::widgets::Wrap { trim: false })
-            .style(Style::default()),
-        inner,
-    );
+    let keys = "Press Ctrl-C again to quit awman\n\n[Esc] cancel";
+    render_frontend_prompt("quit_confirm", keys, (56, 9), area, frame);
 }
 
 /// Render the close-tab confirmation dialog (multiple tabs).
 pub fn render_close_tab_confirm(area: Rect, frame: &mut Frame) {
-    let prompt = crate::command::prompts::frontend_prompt("close_tab_confirm").unwrap();
-    let width = 60u16.min(area.width.saturating_sub(4).max(40));
-    let dialog_area = centered_fixed(width, 9, area);
-    let inner = render_dialog_frame(&prompt.title, Color::Yellow, dialog_area, frame);
-    let text = prompt.body;
-    frame.render_widget(
-        Paragraph::new(text).wrap(ratatui::widgets::Wrap { trim: false }),
-        inner,
-    );
+    let keys = "Press Ctrl-C again to quit awman\nPress Ctrl-T to close this tab\n\n[Esc] cancel";
+    render_frontend_prompt("close_tab_confirm", keys, (60, 10), area, frame);
 }
 
 /// Render the workflow-cancel confirmation dialog (Ctrl+C while a workflow
 /// is running).
 pub fn render_workflow_cancel_confirm(area: Rect, frame: &mut Frame) {
-    let prompt = crate::command::prompts::frontend_prompt("workflow_cancel_confirm").unwrap();
-    let width = 64u16.min(area.width.saturating_sub(4).max(40));
-    let dialog_area = centered_fixed(width, 11, area);
+    let keys = "[y] cancel execution   [n / Esc] keep running";
+    render_frontend_prompt("workflow_cancel_confirm", keys, (64, 11), area, frame);
+}
+
+/// Render a core [`crate::command::prompts::frontend_prompt`] followed by the
+/// TUI's own key hints, which name the keys this frontend binds.
+fn render_frontend_prompt(kind: &str, keys: &str, size: (u16, u16), area: Rect, frame: &mut Frame) {
+    let prompt = crate::command::prompts::frontend_prompt(kind).unwrap();
+    let width = size.0.min(area.width.saturating_sub(4).max(40));
+    let dialog_area = centered_fixed(width, size.1, area);
     let inner = render_dialog_frame(&prompt.title, Color::Yellow, dialog_area, frame);
-    let text = prompt.body;
+    let text = format!("{}\n\n{keys}", prompt.body);
     frame.render_widget(
         Paragraph::new(text).wrap(ratatui::widgets::Wrap { trim: false }),
         inner,
@@ -416,25 +415,6 @@ pub struct ReviewState {
 }
 
 impl ReviewState {
-    pub fn new(
-        title: String,
-        body: String,
-        keys: Vec<(char, String)>,
-        gated_keys: Vec<char>,
-    ) -> Self {
-        ReviewRequest::new(title, body, keys, gated_keys).into()
-    }
-    pub fn question<D: PartialEq>(prompt: &Prompt<D>, body: ReviewBody) -> Self {
-        ReviewRequest::question(prompt, body).into()
-    }
-    pub fn with_body(mut self, body: ReviewBody) -> Self {
-        self.request.body = body;
-        self
-    }
-    pub fn with_note(mut self, note: String) -> Self {
-        self.request.note = note;
-        self
-    }
     /// Whether the end of the body has been on screen.
     pub fn fully_seen(&self) -> bool {
         self.scroll >= self.max_scroll.get()

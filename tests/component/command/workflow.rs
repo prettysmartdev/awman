@@ -247,6 +247,36 @@ mod work_item_execution {
         inputs: Mutex<Vec<(std::path::PathBuf, String)>>,
     }
     impl AgentRuntimeEngine for Runtime {
+        fn probe_agent_cli_version(
+            &self,
+            _: &str,
+            _: &awman::engine::agent::definition::CliMajorRequirement,
+        ) -> awman::engine::container::agent_version::CliVersionStatus {
+            awman::engine::container::agent_version::CliVersionStatus::Unknown {
+                reason: "test runtime".into(),
+            }
+        }
+        fn remove_agent_checked(
+            &self,
+            handle: &awman::data::session::AgentHandle,
+            execution: &str,
+        ) -> Result<(), awman::engine::error::EngineError> {
+            let _ = (handle, execution);
+            Err(awman::engine::error::EngineError::NotImplemented(
+                "identity-checked agent removal",
+            ))
+        }
+        fn import_image_in(
+            &self,
+            request: &awman::engine::agent_runtime::ImageImportRequest,
+            env: &awman::data::config::env::EnvSnapshot,
+            sink: &mut dyn awman::data::message::UserMessageSink,
+            cancel: &awman::engine::oci::CancelToken,
+        ) -> Result<awman::engine::agent_runtime::ImportedImage, awman::engine::error::EngineError>
+        {
+            let _ = env;
+            self.import_image_cancellable(request, sink, cancel)
+        }
         fn ready_agent(
             &self,
             _: &str,
@@ -263,6 +293,18 @@ mod work_item_execution {
                 .unwrap()
                 .iter()
                 .any(|missing| tag == missing))
+        }
+        /// This runtime cannot read image metadata: a repository launch keeps
+        /// its installed images with a warning (a project-owned or pinned run
+        /// would fail closed as unverifiable).
+        fn inspect_image(
+            &self,
+            _: &str,
+        ) -> Result<Option<awman::engine::container::runtime::ImageMetadata>, EngineError> {
+            Err(EngineError::UnsupportedOnRuntime {
+                runtime: "docker",
+                operation: "image inspection",
+            })
         }
         fn image_home_dir(&self, _: &str) -> Result<Option<String>, EngineError> {
             Ok(Some("/home/awman".into()))
@@ -408,6 +450,7 @@ mod work_item_execution {
             yolo: false,
             yolo_authorized: false,
             auto: true,
+            auto_explicit: false,
             agent: Some("claude".into()),
             model: None,
             launch_mode: None,
@@ -430,20 +473,22 @@ mod work_item_execution {
         ExecPromptCommandFlags {
             prompt: None,
             work_item: Some(reference.into()),
-            non_interactive: true,
-            plan: false,
-            allow_docker: false,
-            yolo: false,
-            yolo_authorized: false,
-            auto: false,
-            auto_explicit: false,
-            agent: Some("claude".into()),
-            model: None,
-            launch_mode: None,
-            overlay: vec![],
-            agent_flags: None,
-            session_worktree: None,
-            automation: None,
+            session: awman::command::launch::SessionLaunchFlags {
+                non_interactive: true,
+                plan: false,
+                allow_docker: false,
+                yolo: Default::default(),
+                auto: Default::default(),
+                agent: Some("claude".into()),
+                model: None,
+                launch_mode: None,
+                overlay: vec![],
+                agent_flags: None,
+                session_worktree: None,
+                automation: None,
+                ..Default::default()
+            },
+            ..Default::default()
         }
     }
     async fn run_workflow(
@@ -558,12 +603,6 @@ mod work_item_execution {
                     "{error}"
                 );
                 assert!(
-                    error.contains(&format!(
-                        "{{\"subcommand\":\"init\",\"args\":[\"--agent\",\"{agent}\"]}}"
-                    )),
-                    "{error}"
-                );
-                assert!(
                     error.contains(&format!("awman init --agent {agent}")),
                     "{error}"
                 );
@@ -591,6 +630,57 @@ mod work_item_execution {
             assert!(!session.git_root().join(".awman/Dockerfile.claude").exists());
             assert!(!session.git_root().join(".awman/Dockerfile.codex").exists());
         }
+        s.finish();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn dynamic_config_acp_is_refused_before_the_leader_runs() {
+        let s = support::sandbox("command::workflow::work_item_execution::dynamic_config_acp_is_refused_before_the_leader_runs");
+        let session = session(&s, "local", "https://tracker.example/items");
+        ConfigTree::new()
+            .global(json!({"agents":{"auth":{"refresh":{"enabled":false}}}}))
+            .repo(json!({
+                "agents":{"launchMode":"acp"},
+                "workItems":{"source":"local"},
+                "workflows":{"dynamic":{"agentsToModels":{"opencode":["model"]}}}
+            }))
+            .write(&s, Some(session.git_root()));
+        let session = Session::open_at_git_root(
+            session.git_root().to_path_buf(),
+            session.git_root().to_path_buf(),
+            SessionOpenOptions {
+                env: Some(support::env_snapshot(&s)),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        std::fs::write(
+            session.git_root().join(".awman/Dockerfile.opencode"),
+            "FROM scratch\n",
+        )
+        .unwrap();
+        let (engines, runtime) = engines(&s, &session);
+        let mut flags = workflow_flags("7", true);
+        flags.agent = Some("opencode".into());
+        let bus = EventBus::new(1024);
+        let frontend = ApiDispatchFrontend::new("exec workflow", &[], bus.sender());
+        let error = ExecWorkflowCommand::new(flags, engines.clone(), session.clone())
+            .run_with_frontend(Box::new(frontend))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("ACP launch mode is not yet supported for workflow steps"),
+            "{error}"
+        );
+        assert!(
+            runtime.prompts.lock().unwrap().is_empty(),
+            "leader launched"
+        );
+        assert!(
+            !session.git_root().join(".awman/worktrees").exists(),
+            "a worktree was prepared before the refusal"
+        );
         s.finish();
     }
 

@@ -4,16 +4,11 @@ use crate::data::config::resolved_builtin::ResolvedBuiltinConfig;
 
 use crate::data::preparation::PreparationPolicy;
 use crate::data::session::{AgentName, Session};
-use crate::data::setup_step::{ReadyStep, SetupStep};
+use crate::data::setup_step::ReadyStep;
 use crate::data::step_status::StepStatus;
-use crate::engine::agent::AgentEngine;
-use crate::engine::agent_runtime::{
-    AgentRuntimeEngine, ImageAcquisition, ReadyAgentOptions, ResolvedAgentOptions,
-};
+use crate::engine::agent::{audit::AuditRunFailure, AgentEngine};
+use crate::engine::agent_runtime::{AgentRuntimeEngine, ImageAcquisition, ReadyAgentOptions};
 use crate::engine::error::EngineError;
-use crate::engine::git::GitEngine;
-
-use crate::engine::overlay::OverlayEngine;
 use std::sync::Arc;
 #[cfg(test)]
 mod contracts;
@@ -37,31 +32,43 @@ pub use host_agent::{
 #[derive(Debug, Clone)]
 pub struct ReadyEngineOptions {
     pub agent: AgentName,
-    pub refresh: bool,
-    pub build: bool,
-    pub no_cache: bool,
-    pub allow_docker: bool,
-    pub non_interactive: bool,
-    /// Env-passthrough list for audit container runs.
-    pub env_passthrough: Option<Vec<String>>,
+    /// `--refresh`: refresh the templates and run the Dockerfile audit.
+    /// `None` never audits (session setup, plain `ready`).
+    pub refresh: Option<RefreshAudit>,
+    /// How images are prepared: `Ready` with `ready`'s `--build` and
+    /// `--no-cache`, or `SessionSetup` (API setup builds missing or stale
+    /// source images without forcing a rebuild).
+    pub image_policy: crate::engine::image_prep::BuildPolicy,
     /// `Full` keeps the host-agent ping and optional audit. `ImagesOnly`
     /// (an explicit `ready --prepare-only`) prepares images and never
     /// runs either.
     pub preparation: PreparationPolicy,
+    /// The invocation's cancel (Ctrl-C, a closed tab or an API cancel
+    /// request): it stops builds, imports and the audit agent.
+    pub cancel: tokio_util::sync::CancellationToken,
+}
+
+/// What `ready --refresh` audits with.
+#[derive(Debug, Clone)]
+pub struct RefreshAudit {
+    /// Launches the audit agent with the command layer's shared steps.
+    pub launcher: Arc<dyn crate::engine::agent::audit::AuditLauncher>,
+    /// A named project's audit scope: every bound repository mounted and the
+    /// project setup writable. `None` audits the single repository.
+    pub scope: Option<crate::engine::init::AuditScope>,
+    /// `--allow-docker`: the audit agent may reach the host Docker daemon.
+    pub allow_docker: bool,
+    /// `--headless`: the audit agent runs without a terminal.
+    pub non_interactive: bool,
 }
 
 pub struct ReadyEngine {
     session: Arc<Session>,
-    git_engine: Arc<GitEngine>,
-    overlay_engine: Arc<OverlayEngine>,
     runtime: Arc<dyn AgentRuntimeEngine>,
     agent_engine: Arc<AgentEngine>,
     options: ReadyEngineOptions,
     phase: ReadyPhase,
     summary: ReadySummary,
-    /// Hash of `Dockerfile.dev` captured just before the audit runs, so we can
-    /// detect modifications made by the agent and trigger a rebuild.
-    pre_audit_dockerfile_hash: Option<u64>,
     /// The one handle permitted to execute an agent binary on the host
     /// (F-38). `awman ready`'s local-agent check is authorized trigger (a)
     /// in `security.md`.
@@ -71,8 +78,14 @@ pub struct ReadyEngine {
     /// two versions of a definition.
     definition: Option<crate::engine::agent::ResolvedAgent>,
     preparer: crate::engine::image_prep::AgentImagePreparer,
-    image_policy: crate::engine::image_prep::BuildPolicy,
-    cancel: crate::engine::oci::CancelToken,
+    /// The agents this run's image pass settled (prepared, failed or
+    /// untrusted). Their rows and failures are the pass's; the other-agent
+    /// check does not decide or report them again.
+    settled: Vec<String>,
+    /// Why the selected agent's image is not ready (its base, its own
+    /// preparation or its CLI), from the last image pass: the typed launch
+    /// failure an audit reports instead of starting.
+    image_error: Option<Arc<EngineError>>,
 }
 
 impl ReadyEngine {
@@ -92,13 +105,10 @@ impl ReadyEngine {
     }
 
     /// `resolved` comes from [`ReadyEngine::builtin_inputs`].
-    #[allow(clippy::too_many_arguments)]
     pub fn new(
         resolved: Option<ResolvedBuiltinConfig>,
         data_home: std::path::PathBuf,
         session: Arc<Session>,
-        git_engine: Arc<GitEngine>,
-        overlay_engine: Arc<OverlayEngine>,
         runtime: Arc<dyn AgentRuntimeEngine>,
         agent_engine: Arc<AgentEngine>,
         options: ReadyEngineOptions,
@@ -129,12 +139,8 @@ impl ReadyEngine {
         }
         .with_setup_root(crate::engine::image_prep::image_setup_root(&session))
         .with_definition_env(session.env().clone())
-        .with_default_source_agent(session.configured_agent().as_str());
-        let image_policy = crate::engine::image_prep::BuildPolicy::Ready {
-            build: options.build,
-            no_cache: options.no_cache,
-            refresh: options.refresh,
-        };
+        .with_default_source_agent(session.configured_agent().as_str())
+        .with_cancel(&options.cancel);
         let mut summary = ReadySummary::new(runtime_name);
         summary.preparation_policy = options.preparation;
         summary.image_action =
@@ -143,82 +149,27 @@ impl ReadyEngine {
                 true => ReadyImageAction::Import,
                 false => ReadyImageAction::Build,
             };
-        let cancel = preparer.cancel_token();
         // The ping must never run inside any bound checkout or the project
         // setup folder, so every pinned binding root is excluded as well.
-        let mut checkout_roots = vec![
-            session.git_root().to_path_buf(),
-            session.working_dir().to_path_buf(),
-            session.definition_root().to_path_buf(),
-        ];
-        if let Some(pin) = session.project() {
-            checkout_roots.extend(pin.bindings.iter().map(|b| b.host_root.clone()));
-            checkout_roots.push(pin.setup_root.path().to_path_buf());
-        }
-        let host_agent =
-            HostAgentPinger::with_env(session.env().clone()).with_checkout_roots(checkout_roots);
+        let host_agent = HostAgentPinger::with_env(session.env().clone())
+            .with_checkout_roots(host_agent::ping_excluded_roots(&session, None));
         Self {
             session,
-            git_engine,
-            overlay_engine,
             runtime: runtime.clone(),
             agent_engine,
             options,
             phase: ReadyPhase::Preflight,
             summary,
-            pre_audit_dockerfile_hash: None,
             host_agent: Arc::new(host_agent),
             definition: None,
             preparer,
-            image_policy,
-            cancel,
+            settled: Vec::new(),
+            image_error: None,
         }
     }
 
     #[cfg(test)]
     pub(crate) fn set_host_ping(&mut self, ping: Arc<dyn ReadyHostPing>) {
         self.host_agent = ping;
-    }
-
-    /// API setup builds missing source images without forcing a rebuild.
-    #[allow(clippy::too_many_arguments)]
-    pub fn for_session_setup(
-        resolved: Option<ResolvedBuiltinConfig>,
-        data_home: std::path::PathBuf,
-        session: Arc<Session>,
-        git_engine: Arc<GitEngine>,
-        overlay_engine: Arc<OverlayEngine>,
-        runtime: Arc<dyn AgentRuntimeEngine>,
-        agent_engine: Arc<AgentEngine>,
-        options: ReadyEngineOptions,
-    ) -> Self {
-        let mut engine = Self::new(
-            resolved,
-            data_home,
-            session,
-            git_engine,
-            overlay_engine,
-            runtime,
-            agent_engine,
-            options,
-        );
-        engine.image_policy = crate::engine::image_prep::BuildPolicy::SessionSetup;
-        engine
-    }
-
-    async fn coordinated_build(
-        &self,
-        request: crate::engine::container::BuildRequest,
-        frontend: &mut dyn ReadyFrontend,
-    ) -> Result<(), EngineError> {
-        self.preparer
-            .build_runtime_coordinated(request, frontend)
-            .await
-    }
-
-    /// Cancellation handle for an in-flight ready import. Dropping an import
-    /// future also cancels it, so async deadlines work on a current-thread runtime.
-    pub fn cancel_token(&self) -> crate::engine::oci::CancelToken {
-        self.preparer.cancel_token()
     }
 }

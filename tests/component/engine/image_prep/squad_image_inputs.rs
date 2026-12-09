@@ -7,7 +7,8 @@
 use crate::support;
 use awman::command::commands::mount_scope::MountScopeDecision;
 use awman::command::commands::squad::evaluation::{
-    LocalTaskEvaluator, PreparedImages, PreparedOutcome, SquadBuildLogs, SquadRunFrontends,
+    ImageSource, LocalTaskEvaluator, PreparedImages, PreparedOutcome, SquadBuildLogs,
+    SquadRunFrontends,
 };
 use awman::command::dispatch::Engines;
 use awman::command::error::CommandError;
@@ -173,6 +174,18 @@ async fn prepare(f: &Fixture, task: &Task) -> Run {
 }
 
 async fn prepare_with(f: &Fixture, task: &Task, context: &TaskImageContext) -> Run {
+    prepare_pool(f, task, context, None).await
+}
+
+/// [`prepare_with`] for a task whose own config file sets
+/// `workflows.dynamic.agentsToModels`, read from its session as a run reads
+/// it.
+async fn prepare_pool(
+    f: &Fixture,
+    task: &Task,
+    context: &TaskImageContext,
+    agents_to_models: Option<std::collections::HashMap<String, Vec<String>>>,
+) -> Run {
     let recorder = Arc::new(Recorder::default());
     let run_id = RunId::new();
     let run_log_dir = f.sandbox.work().join(format!("runs/{}", run_id.as_str()));
@@ -183,23 +196,41 @@ async fn prepare_with(f: &Fixture, task: &Task, context: &TaskImageContext) -> R
         task_dir: f.paths.task_dir(&task.name).unwrap(),
         run_log_dir,
         guidance: None,
-        agents_to_models: None,
-        default_leader: None,
         progress: recorder.clone(),
     };
     let mut session =
         awman::command::commands::workflow_prerequisites::TaskPrerequisitePlan::for_task(task)
             .open_session(&f.engines, Some(f.env.clone()))
             .unwrap();
+    if let Some(pool) = agents_to_models {
+        let path = f.paths.task_config_file(&task.name).unwrap();
+        let text = serde_json::json!({"workflows": {"dynamic": {"agentsToModels": pool}}});
+        let file = awman::data::config::ConfigFile::parse(
+            &text.to_string(),
+            awman::data::config::FileKind::Task,
+            &path,
+        )
+        .unwrap();
+        session.set_task_config(file).unwrap();
+    }
     let evaluator =
         LocalTaskEvaluator::new(f.engines.clone(), f.env.clone(), Arc::new(NoFrontends));
     let mut sink = Messages::default();
     let mut logs = SquadBuildLogs::new(&f.env, &task.name, &run_id)
         .unwrap()
         .with_progress(recorder.clone());
-    let prepared = evaluator
-        .prepare_run_images(&request, &mut session, context, &mut sink, &mut logs)
-        .await;
+    let source = ImageSource::TaskContext(context.clone());
+    let prepared = match evaluator
+        .run_pool(&request, &session, &source, &mut sink)
+        .await
+    {
+        Ok(pool) => {
+            evaluator
+                .prepare_run_images(&request, &mut session, context, &pool, &mut sink, &mut logs)
+                .await
+        }
+        Err(error) => Err(error),
+    };
     Run {
         prepared,
         session,
@@ -384,7 +415,14 @@ async fn failed_refresh_keeps_the_old_image_as_stale_and_a_missing_build_fails()
     // A task whose images were never built has nothing to fall back to.
     let root = seed_default(&f, "gamma");
     let missing = prepare(&f, &task_named("gamma", &root)).await;
-    let error = missing.prepared.unwrap_err().to_string();
+    let failure = missing.prepared.unwrap_err();
+    // The build failure keeps its type; the wrapper only names its log.
+    assert!(
+        matches!(&failure, CommandError::SquadImagePreparationFailed { error, .. }
+            if matches!(**error, CommandError::Engine(_))),
+        "{failure:?}"
+    );
+    let error = failure.to_string();
     assert!(error.contains("failed to build project image"), "{error}");
     assert!(error.contains("build log:"), "{error}");
     finished_once(&missing.events);
@@ -487,7 +525,10 @@ async fn unmovable_legacy_recipe_fails_before_any_build_and_changes_nothing() {
     let custom = std::fs::canonicalize(&custom).unwrap();
     let task = task("epsilon", &custom);
     let run = prepare(&f, &task).await;
-    let error = run.prepared.unwrap_err().to_string();
+    let failure = run.prepared.unwrap_err();
+    assert_eq!(failure.code(), "squad_legacy_recipes_refused");
+    let error = failure.to_string();
+    assert!(error.contains("`awman squad trigger epsilon`"), "{error}");
     assert!(error.contains("Nothing was changed"), "{error}");
     assert!(error.contains("copies the whole directory"), "{error}");
     let context = f.paths.task_dir("epsilon").unwrap();
@@ -620,5 +661,51 @@ async fn an_image_that_cannot_be_inspected_fails_preparation_instead_of_being_re
     assert!(error.contains("could not verify image"), "{error}");
     assert!(run.session.lease_images().is_none(), "nothing is pinned");
     finished_once(&run.events);
+    f.sandbox.finish();
+}
+
+/// Round 5 finding 2: a directory task's pool is computed once. A configured
+/// `workflows.dynamic.agentsToModels` (read from the task's own config file,
+/// which validates its keys as agent names) is checked by definition, not by
+/// recipe, so the first run (no recipes yet) is not refused; and a recipe in
+/// the context that the pool does not offer is not built.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_configured_pool_prepares_its_agents_from_the_first_run() {
+    let f = fixture("engine::image_prep::squad_image_inputs::a_configured_pool_prepares_its_agents_from_the_first_run");
+    let root = f.paths.task_dir("pool").unwrap();
+    std::fs::create_dir_all(&root).unwrap();
+    let task = task("pool", &root);
+    let context = f.paths.task_image_context(&task.name).unwrap();
+    let pool = std::collections::HashMap::from([
+        ("claude".to_string(), vec!["m".to_string()]),
+        ("codex".to_string(), vec!["m".to_string()]),
+    ]);
+    let first = prepare_pool(&f, &task, &context, Some(pool.clone())).await;
+    let prepared = first
+        .prepared
+        .as_ref()
+        .unwrap_or_else(|e| panic!("{e}\n{:?}", first.messages))
+        .as_ref()
+        .unwrap();
+    assert_eq!(
+        prepared.agents.keys().cloned().collect::<Vec<_>>(),
+        ["claude", "codex"]
+    );
+    for agent in ["claude", "codex"] {
+        assert!(
+            root.join(format!(".awman/Dockerfile.{agent}")).is_file(),
+            "{agent}'s recipe is written by preparation"
+        );
+    }
+
+    // A recipe the pool does not offer is neither offered nor built.
+    std::fs::write(root.join(".awman/Dockerfile.opencode"), RECIPE).unwrap();
+    let before = f.docker.calls().len();
+    let second = prepare_pool(&f, &task, &context, Some(pool)).await;
+    let again = second.prepared.unwrap().unwrap();
+    assert!(!again.agents.contains_key("opencode"), "{again:?}");
+    assert!(builds(&f.docker, before)
+        .iter()
+        .all(|argv| tag_of(argv) != agent_image_tag(&root, "opencode")));
     f.sandbox.finish();
 }

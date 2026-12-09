@@ -242,13 +242,28 @@ fn report_lines(
     lines
 }
 
+/// A candidate selection's digit keys and their labels.
+fn candidate_keys(state: &ReviewState) -> impl Iterator<Item = (char, &str)> {
+    state
+        .keys
+        .iter()
+        .filter(|(key, _)| state.candidates && key.is_ascii_digit())
+        .map(|(key, label)| (*key, label.as_str()))
+}
+
 /// The review dialog. Sized to its content, up to the terminal; the body
 /// scrolls under the footer. A gated choice is shown as unavailable until
 /// the end of the body has been on screen.
 pub(crate) fn render_review(state: &ReviewState, area: Rect, frame: &mut Frame) {
     let gated = !state.gated_keys.is_empty();
+    // Long candidate labels scroll with the body, with their short keys
+    // pinned below it so the choices cannot squeeze the explanation away.
+    let candidates: String = candidate_keys(state)
+        .map(|(key, label)| format!("\n\n[{key}] {label}"))
+        .collect();
     let natural = match &state.body {
-        ReviewBody::Exact(text) | ReviewBody::Prose(text) => natural_width(text),
+        ReviewBody::Exact(text) => natural_width(text),
+        ReviewBody::Prose(text) => natural_width(&format!("{text}{candidates}")),
         ReviewBody::Prerequisites(_) => MAX_TEXT_WIDTH,
     }
     .max(natural_width(&state.note).min(80))
@@ -291,9 +306,11 @@ pub(crate) fn render_review(state: &ReviewState, area: Rect, frame: &mut Frame) 
                 .flat_map(|line| hard_wrap(line, text_w))
                 .map(Line::from),
         ),
-        ReviewBody::Prose(text) => {
-            body.extend(prose_rows(text, text_w).into_iter().map(Line::from))
-        }
+        ReviewBody::Prose(text) => body.extend(
+            prose_rows(&format!("{text}{candidates}"), text_w)
+                .into_iter()
+                .map(Line::from),
+        ),
         ReviewBody::Prerequisites(report) => {
             body.extend(report_lines(report, text_w, state.satisfied_expanded))
         }
@@ -311,17 +328,31 @@ pub(crate) fn render_review(state: &ReviewState, area: Rect, frame: &mut Frame) 
             .collect()
     };
     let mut keys: Vec<Line<'static>> = Vec::new();
+    let selection_keys: Vec<_> = candidate_keys(state)
+        .map(|(key, _)| key.to_string())
+        .collect();
+    if !selection_keys.is_empty() {
+        keys.extend(
+            wrap_words(
+                &format!("[{}] Select item", selection_keys.join(",")),
+                text_w,
+                "",
+                "",
+            )
+            .into_iter()
+            .map(|row| Line::from(Span::styled(row, Style::default().fg(Color::Cyan)))),
+        );
+    }
     for (ch, label) in &state.keys {
+        if candidate_keys(state).any(|(key, _)| key == *ch) {
+            continue;
+        }
         let (text, style) = if state.accepts(*ch) {
             (label.clone(), Style::default())
         } else {
             (format!("{label} (scroll to the end first)"), dim)
         };
-        let first = if *ch == '\n' {
-            String::new()
-        } else {
-            format!("[{ch}] ")
-        };
+        let first = format!("{} ", crate::frontend::tui::dialogs::key_hint(*ch));
         let rest = " ".repeat(first.width());
         for row in wrap_words(&text, text_w, &first, &rest) {
             let style = if *ch == '\n' && state.accepts(*ch) {
@@ -349,8 +380,10 @@ pub(crate) fn render_review(state: &ReviewState, area: Rect, frame: &mut Frame) 
             )));
         }
     }
-    let dismiss = state.dismiss_label.as_deref().unwrap_or("cancel");
-    keys.push(Line::from(Span::styled(format!("[Esc] {dismiss}"), dim)));
+    keys.push(Line::from(Span::styled(
+        format!("[Esc] {}", state.dismiss_label),
+        dim,
+    )));
 
     // Lay out: the note sits in the footer (after a rule) unless that would
     // leave the body fewer than MIN_BODY_ROWS rows, in which case it is the
@@ -446,4 +479,109 @@ pub(crate) fn render_review(state: &ReviewState, area: Rect, frame: &mut Frame) 
     footer.push(Line::from(""));
     footer.extend(keys);
     frame.render_widget(Paragraph::new(footer), footer_area);
+}
+
+#[cfg(test)]
+mod selection_tests {
+    use super::*;
+    use crate::data::{
+        dialog::ReviewRequest,
+        prompt::{Choice, Prompt},
+    };
+    use ratatui::{backend::TestBackend, Terminal};
+
+    #[test]
+    fn long_candidates_scroll_without_crowding_out_controls() {
+        let choices = (1..=7).map(|n| Choice::new(
+            char::from(b'0' + n),
+            format!("Candidate {n}\n    Source: repository-{n} (local)\n    Location: /a/very/long/path/to/repository-{n}/aspec/work-items/0042-a-long-title.md\n    Exact reference: repo:repository-{n}:42"),
+            n as usize,
+        )).chain(std::iter::once(Choice::new('n', "More choices", usize::MAX))).collect();
+        let prompt = Prompt::new(
+            "Choose the work item",
+            "Project: Example\nChoose the source for this run.",
+            choices,
+            None,
+        );
+        for (width, height) in [(100, 32), (80, 24), (48, 16)] {
+            let mut state: ReviewState = ReviewRequest {
+                candidates: true,
+                ..crate::command::prompts::review_request(
+                    &prompt,
+                    ReviewBody::Prose(prompt.body.clone()),
+                    Vec::new(),
+                )
+            }
+            .into();
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+            terminal
+                .draw(|frame| render_review(&state, frame.area(), frame))
+                .unwrap();
+            let text = terminal
+                .backend()
+                .buffer()
+                .content
+                .iter()
+                .map(|cell| cell.symbol())
+                .collect::<String>();
+            assert!(
+                text.contains("Project: Example"),
+                "{width}x{height}: {text}"
+            );
+            assert!(text.contains("[n] More choices"), "{text}");
+            assert!(text.contains("[Esc] Cancel"), "{text}");
+            assert!(state.max_scroll.get() > 0);
+            assert!(state.accepts('7'));
+            state.scroll = state.max_scroll.get();
+            terminal
+                .draw(|frame| render_review(&state, frame.area(), frame))
+                .unwrap();
+            let text = terminal
+                .backend()
+                .buffer()
+                .content
+                .iter()
+                .map(|cell| cell.symbol())
+                .collect::<String>();
+            assert!(text.contains("repo:repository-7:42"), "{text}");
+            assert!(text.contains("[n] More choices"), "{text}");
+        }
+    }
+
+    /// Layer 2 labels name no keys, so the footer names Enter for the
+    /// `'\n'` choice itself, as the CLI and web prompts do.
+    #[test]
+    fn the_enter_choice_is_labelled_with_its_key() {
+        let prompt = Prompt::new(
+            "Prerequisites",
+            "Something is missing.",
+            vec![
+                Choice::new('\n', "Configure missing prerequisites", true),
+                Choice::new('q', "Cancel", false),
+            ],
+            None,
+        );
+        let state: ReviewState = crate::command::prompts::review_request(
+            &prompt,
+            ReviewBody::Prose(prompt.body.clone()),
+            Vec::new(),
+        )
+        .into();
+        let mut terminal = Terminal::new(TestBackend::new(80, 20)).unwrap();
+        terminal
+            .draw(|frame| render_review(&state, frame.area(), frame))
+            .unwrap();
+        let text = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect::<String>();
+        assert!(
+            text.contains("[Enter] Configure missing prerequisites"),
+            "{text}"
+        );
+        assert!(text.contains("[q] Cancel"), "{text}");
+    }
 }

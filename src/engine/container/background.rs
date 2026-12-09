@@ -41,6 +41,11 @@ pub struct BackgroundLaunchRequest<'a> {
     pub workdir: &'a Path,
     /// Host-resolved `env()` overlay values, passed through by name.
     pub env: &'a HashMap<String, String>,
+    /// awman's own non-secret settings (workflow prerequisite grant config),
+    /// set as `KEY=VALUE` container literals that win over `env` and any
+    /// per-exec step `env` of the same name. See
+    /// [`PhaseStepContainerSpec::literal_env`](super::phase_step::PhaseStepContainerSpec::literal_env).
+    pub literal_env: &'a HashMap<String, String>,
     /// The phase's resolved overlays.
     pub overlays: &'a [OverlaySpec],
     /// The launching session's builtin launch settings (from
@@ -56,6 +61,7 @@ impl std::fmt::Debug for BackgroundLaunchRequest<'_> {
             .field("image", &self.image)
             .field("workdir", &self.workdir)
             .field("env_names", &self.env.keys().collect::<Vec<_>>())
+            .field("literal_env", &self.literal_env)
             .field("secret_env", &self.secret_env)
             .finish_non_exhaustive()
     }
@@ -199,6 +205,7 @@ pub(super) fn default_start_background(
         image,
         workdir,
         env,
+        literal_env,
         overlays,
         secret_env,
         labels,
@@ -207,7 +214,18 @@ pub(super) fn default_start_background(
     let name = name
         .map(str::to_owned)
         .unwrap_or_else(crate::engine::container::naming::generate_container_name);
-    let mut args = build_start_background_argv(&name, image, workdir, env, overlays);
+    // awman's literals win: a name they cover is neither passed by name nor
+    // set on the CLI child.
+    let env: HashMap<String, String> = env
+        .iter()
+        .filter(|(key, _)| !literal_env.contains_key(*key))
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect();
+    let secret_env: Vec<_> = secret_env
+        .iter()
+        .filter(|(key, _)| !literal_env.contains_key(key))
+        .collect();
+    let mut args = build_start_background_argv(&name, image, workdir, &env, literal_env, overlays);
     for (key, value) in labels {
         if key == "awman" {
             return Err(EngineError::Config(
@@ -217,16 +235,16 @@ pub(super) fn default_start_background(
         args.splice(2..2, ["--label".into(), format!("{key}={value}")]);
     }
     // Insert names before the image; values exist only in the CLI child env.
-    for (key, _) in secret_env {
+    for (key, _) in &secret_env {
         args.splice(args.len() - 2..args.len() - 2, ["-e".into(), key.clone()]);
     }
 
     let mut command = cli.command();
     command.args(&args);
-    for (k, v) in env {
+    for (k, v) in &env {
         command.env(k, v);
     }
-    for (key, value) in secret_env {
+    for (key, value) in &secret_env {
         command.env(key, value.expose());
     }
     let output = command
@@ -277,6 +295,7 @@ pub(super) fn build_start_background_argv(
     image: &str,
     workdir: &Path,
     env: &HashMap<String, String>,
+    literal_env: &HashMap<String, String>,
     overlays: &[OverlaySpec],
 ) -> Vec<String> {
     let workdir_str = workdir.display().to_string();
@@ -326,6 +345,15 @@ pub(super) fn build_start_background_argv(
     for k in env_names {
         args.push("-e".into());
         args.push(k.clone());
+    }
+    // awman's own non-secret grant settings are container literals. They are
+    // never set on the CLI child's environment: `GIT_CONFIG_*` there would
+    // configure the host runtime client's own Git and helpers.
+    let mut literals: Vec<(&String, &String)> = literal_env.iter().collect();
+    literals.sort();
+    for (key, value) in literals {
+        args.push("-e".into());
+        args.push(format!("{key}={value}"));
     }
 
     // Override image entrypoints (for example alpine/git's `git`): the

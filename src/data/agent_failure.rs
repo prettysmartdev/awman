@@ -6,10 +6,10 @@
 //! frames. A code is defined here once; the layer that detects the failure
 //! decides when to raise it.
 //!
-//! [`SYNCHRONOUS_STATUS`] records the HTTP status class of the codes a
-//! request can be refused with directly. The others describe an outcome of
-//! work that was already accepted and appear only in `result.failure` (or a
-//! frame), so they have no status of their own.
+//! A code a request can be refused with directly takes its HTTP status from
+//! the error that raised it (`CommandError::http_status`); the others
+//! describe an outcome of work that was already accepted and appear only in
+//! `result.failure` (or a frame), so they have no status of their own.
 //!
 //! `credentials_lost` already exists as
 //! [`failure_codes::CREDENTIALS_LOST`](crate::data::fs::api_db::failure_codes::CREDENTIALS_LOST)
@@ -21,6 +21,8 @@
 /// Contradictory effective mode selectors (`--plan` against a configured
 /// provider mode/sandbox flag, a profile or an override).
 pub const AGENT_MODE_CONFLICT: &str = "agent_mode_conflict";
+/// A permission mode (or mode combination) the selected agent cannot honour.
+pub const AGENT_MODE_UNSUPPORTED: &str = "agent_mode_unsupported";
 /// The launch's minimum status tier is not met for automated task delivery.
 pub const STATUS_SUPPORT_INSUFFICIENT: &str = "status_support_insufficient";
 /// A native facility the operation needs is proven missing on this route.
@@ -59,6 +61,7 @@ pub const EXECUTION_LOST: &str = "execution_lost";
 /// Every code this module defines.
 pub const ALL: &[&str] = &[
     AGENT_MODE_CONFLICT,
+    AGENT_MODE_UNSUPPORTED,
     STATUS_SUPPORT_INSUFFICIENT,
     NATIVE_CAPABILITY_UNAVAILABLE,
     NATIVE_SESSION_NOT_FOUND,
@@ -78,28 +81,6 @@ pub const ALL: &[&str] = &[
     EXECUTION_LOST,
 ];
 
-/// The HTTP status of each code a request can be refused with directly:
-/// invalid policy is 400, missing native state 404, and an ownership,
-/// readiness, staleness, capability or minimum-status conflict 409.
-pub const SYNCHRONOUS_STATUS: &[(&str, u16)] = &[
-    (AGENT_MODE_CONFLICT, 400),
-    (NATIVE_SESSION_NOT_FOUND, 404),
-    (STATUS_SUPPORT_INSUFFICIENT, 409),
-    (NATIVE_CAPABILITY_UNAVAILABLE, 409),
-    (SETTINGS_PROFILE_BUSY, 409),
-    (AGENT_NOT_READY, 409),
-    (STALE_EXECUTION, 409),
-    (STALE_REVISION, 409),
-];
-
-/// The synchronous HTTP status of `code`, if it has one.
-pub fn synchronous_status(code: &str) -> Option<u16> {
-    SYNCHRONOUS_STATUS
-        .iter()
-        .find(|(known, _)| *known == code)
-        .map(|(_, status)| *status)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -114,7 +95,7 @@ mod tests {
                 "{code}"
             );
         }
-        assert_eq!(ALL.len(), 18);
+        assert_eq!(ALL.len(), 19);
         // Reused, not redefined.
         assert!(!seen.contains(crate::data::fs::api_db::failure_codes::CREDENTIALS_LOST));
         for reused in [
@@ -127,27 +108,5 @@ mod tests {
         }
         // No version-qualification admission error exists.
         assert!(!seen.iter().any(|code| code.contains("unqualified")));
-    }
-
-    #[test]
-    fn synchronous_statuses_cover_only_defined_codes() {
-        for (code, status) in SYNCHRONOUS_STATUS {
-            assert!(ALL.contains(code), "{code}");
-            assert!(matches!(status, 400 | 404 | 409), "{code}: {status}");
-            assert_eq!(synchronous_status(code), Some(*status));
-        }
-        assert_eq!(synchronous_status(AGENT_MODE_CONFLICT), Some(400));
-        assert_eq!(synchronous_status(NATIVE_SESSION_NOT_FOUND), Some(404));
-        assert_eq!(synchronous_status(STALE_REVISION), Some(409));
-        // Outcomes of accepted work have no status of their own.
-        for code in [
-            STARTUP_TIMEOUT,
-            DELIVERY_UNKNOWN,
-            AGENT_TURN_FAILED,
-            RUNTIME_WAIT_FAILED,
-            EXECUTION_LOST,
-        ] {
-            assert_eq!(synchronous_status(code), None, "{code}");
-        }
     }
 }

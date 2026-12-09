@@ -2,8 +2,10 @@
 //! offered for a project, with contextual help (WI 0118, F11).
 //!
 //! The TUI and browser render exactly this projection (key hints, buttons,
-//! owner-shell guidance); they never decide availability themselves. The
-//! projection is advisory presentation data: every operation re-checks
+//! owner-shell guidance); they never decide availability themselves. Its help
+//! text is complete and names fixes only as `awman` commands, so frontends
+//! show it as is and use the unavailable reason only to disable the action.
+//! The projection is advisory presentation data: every operation re-checks
 //! authority when it runs.
 use crate::data::project::{
     lease::{ProjectLeaseStore, ProjectUseOwner},
@@ -82,7 +84,7 @@ pub struct ProjectActions {
 
 /// The owner-shell guidance a browser or API-key caller sees.
 fn owner_shell(command: &str) -> String {
-    format!("Only the local owner can do this: run `awman project {command}` in a shell on this machine, or use the TUI.")
+    format!("Only the local owner can do this: run `awman project {command}` on the machine that owns the project.")
 }
 
 impl ProjectActions {
@@ -216,7 +218,12 @@ pub fn decide(
         label: label.into(),
         hint,
     };
-    let observer_hint = || "Read-only observers can view projects but not change them.".to_string();
+    let busy_setup_hint = || {
+        format!("You can edit a draft now, but saving waits for the setup lease. `awman project edit {quoted} --dry-run` shows what holds it; finish active runs or follow the recovery steps it shows, then retry.")
+    };
+    let observer_hint = || {
+        "Read-only observers can view projects but not change them. Ask the local owner to make the change.".to_string()
+    };
     let mut actions = Vec::new();
 
     // Open the editor (read the baseline or the repair review).
@@ -225,7 +232,7 @@ pub fn decide(
             A::OpenEditor,
             Some(U::BindingUnauthorized),
             "Edit",
-            "This project binds directories outside the ones you may open.".into(),
+            "This project binds directories outside the ones you may open. Select an authorized project or ask the local owner to review its bindings.".into(),
         ),
         _ if !approved => state(
             A::OpenEditor,
@@ -251,7 +258,7 @@ pub fn decide(
             A::EditMetadata,
             Some(U::BindingUnauthorized),
             "Save",
-            "You may only change projects whose every directory you may open.".into(),
+            "You may only change projects whose every directory you may open. Ask the local owner to review the bindings or make this change.".into(),
         ),
         _ if !approved => state(
             A::EditMetadata,
@@ -265,9 +272,9 @@ pub fn decide(
         ),
         _ if busy_setup => state(
             A::EditMetadata,
-            Some(U::InUse),
+            None,
             "Save",
-            "An agent is editing this project's setup; save after it finishes.".into(),
+            busy_setup_hint(),
         ),
         _ => state(
             A::EditMetadata,
@@ -294,9 +301,9 @@ pub fn decide(
         ),
         ActionCaller::LocalOwner if busy_setup => state(
             A::EditConfig,
-            Some(U::InUse),
+            None,
             "Settings",
-            "An agent is editing this project's setup; save after it finishes.".into(),
+            busy_setup_hint(),
         ),
         ActionCaller::LocalOwner => state(
             A::EditConfig,
@@ -355,7 +362,7 @@ pub fn decide(
             A::Delete,
             Some(U::InUse),
             "Delete",
-            "Close this project's tabs and wait for its jobs to finish before deleting it.".into(),
+            "Close this project's sessions and wait for its jobs to finish before deleting it.".into(),
         ),
         ActionCaller::LocalOwner => state(
             A::Delete,
@@ -385,7 +392,8 @@ pub fn not_a_named_project() -> ProjectActionProjection {
     }
 }
 
-fn shell_quote(name: &str) -> String {
+/// `name` quoted for a shell command line, when it needs quoting.
+pub(crate) fn shell_quote(name: &str) -> String {
     if !name.is_empty()
         && name
             .chars()
@@ -509,8 +517,8 @@ mod tests {
             ..Default::default()
         };
         let p = decide(ActionCaller::LocalOwner, true, true, "S", "s", writer);
-        assert!(!p.is_available(A::EditMetadata));
-        assert!(!p.is_available(A::EditConfig));
+        assert!(p.is_available(A::EditMetadata));
+        assert!(p.is_available(A::EditConfig));
         assert!(!p.is_available(A::Delete));
         let unknown = ProjectUseState {
             unknown: true,

@@ -59,9 +59,18 @@ async fn rebuilt_images_launch_with_new_unknown_missing_and_failed_version_metad
             },
         )
         .unwrap();
-        let args: Vec<String> = ["--agent", agent, "--yolo", "review"]
-            .into_iter()
-            .map(str::to_string)
+        // OpenCode 2 is strict and needs an explicit --yolo; OpenCode 1 has
+        // none, so it runs under the API default instead.
+        let mode: &[&str] = if agent == "opencode" {
+            &[]
+        } else {
+            &["--yolo"]
+        };
+        let args: Vec<String> = ["--agent", agent]
+            .iter()
+            .chain(mode)
+            .chain(&["review"])
+            .map(|s| s.to_string())
             .collect();
         let bus = EventBus::new(32);
         let result = Dispatch::new(

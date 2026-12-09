@@ -44,11 +44,7 @@ pub fn credential_refresh_monitor(
             },
             crate::engine::auth::credential::CredentialBinding::platform_default(
                 AuthPathResolver::at_home(
-                    config
-                        .env()
-                        .home_dir()
-                        .or_else(dirs::home_dir)
-                        .unwrap_or_else(std::env::temp_dir),
+                    config.env().user_home().unwrap_or_else(std::env::temp_dir),
                 ),
             ),
             config.env(),
@@ -185,8 +181,7 @@ impl Engines {
         let auth_paths = AuthPathResolver::at_home(
             config
                 .env()
-                .home_dir()
-                .or_else(dirs::home_dir)
+                .user_home()
                 .ok_or(crate::data::error::DataError::HomeNotFound)?,
         );
         let api_paths = ApiPaths::from_env(config.env())?;
@@ -326,8 +321,8 @@ impl Engines {
             .as_ref()
             .ok_or(EngineError::NotImplemented(
                 "this command does not yet route to the sandbox runtime \
-                 (sbx); set runtime.kind to \"docker\" or \
-                 \"apple\" to use it here",
+                 (sbx); select a container runtime with \
+                 `awman config set runtime.kind docker` (or `apple`) to use it here",
             ))
     }
 
@@ -446,16 +441,6 @@ impl Engines {
         let bound = self.process_binding();
         let requested = ProcessBinding::from_config(config)?;
         if let Some(difference) = bound.difference(&requested) {
-            // Preserve the established repository state-directory refusal.
-            if difference.key == "runtime.builtin.stateDir"
-                && config.source_of(&difference.key) == crate::data::config::Layer::Repo
-            {
-                return Err(EngineError::BuiltinStateDirMismatch {
-                    process: bound.builtin_state_dir.unwrap(),
-                    session: requested.builtin_state_dir.unwrap(),
-                }
-                .into());
-            }
             return Err(CommandError::ProcessScopedSetting {
                 key: difference.key,
                 bound: difference.bound,

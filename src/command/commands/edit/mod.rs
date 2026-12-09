@@ -2,10 +2,12 @@
 
 use async_trait::async_trait;
 
-use crate::command::commands::agent_setup::AgentLaunchFrontend;
+use crate::command::commands::launch_policy::ModeRequest;
 use crate::command::commands::Command;
 use crate::command::dispatch::{BuildContext, Engines};
 use crate::command::error::CommandError;
+use crate::command::launch::LaunchReportFrontend;
+use crate::command::project::authoring::{AuthoringModes, AuthoringRequest};
 use crate::data::message::{MessageLevel, UserMessage, UserMessageSink};
 use crate::data::session::Session;
 use crate::engine::agent::AgentRunOptions;
@@ -18,13 +20,36 @@ pub struct EditCommonFlags {
     pub prompt: Option<String>,
     pub json: bool,
     pub allow_docker: bool,
-    pub yolo: bool,
-    pub yolo_authorized: bool,
-    pub auto: bool,
+    pub yolo: ModeRequest,
+    pub auto: ModeRequest,
     pub agent: Option<String>,
     pub model: Option<String>,
     pub overlays: Vec<String>,
     pub agent_flags: Option<Vec<String>>,
+}
+
+impl EditCommonFlags {
+    /// What this edit asks of the authoring admission and policy step.
+    pub(crate) fn authoring_request<'a>(
+        &'a self,
+        label: &'a str,
+        other_guest_paths: Vec<std::path::PathBuf>,
+        writes_workspace: bool,
+    ) -> AuthoringRequest<'a> {
+        AuthoringRequest {
+            label,
+            agent: &self.agent,
+            other_guest_paths,
+            writes_workspace,
+            modes: AuthoringModes {
+                yolo: self.yolo,
+                auto: self.auto,
+                allow_docker: self.allow_docker,
+                non_interactive: self.headless,
+                model_requested: self.model.is_some(),
+            },
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -172,9 +197,19 @@ pub struct SaveFailure {
     pub published: Vec<std::path::PathBuf>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Why an edit's agent session did not succeed.
+#[derive(Debug, thiserror::Error)]
+pub enum EditExecutionFailure {
+    #[error("agent exited with code {0}")]
+    Exited(i32),
+    /// Waiting for the started agent failed.
+    #[error("failed to wait for the agent: {0}")]
+    Wait(#[source] crate::engine::error::EngineError),
+}
+
+#[derive(Debug)]
 pub struct EditSessionFailure {
-    pub execution: Option<String>,
+    pub execution: Option<EditExecutionFailure>,
     pub save: Option<SaveFailure>,
     pub changed: Vec<String>,
 }
@@ -183,14 +218,42 @@ pub struct EditSessionFailure {
 pub enum EditError {
     #[error("{0}")]
     Target(String),
+    /// The current-directory mount was chosen for a command that writes
+    /// through the repository mount.
+    #[error(
+        "{command} needs the repository mount, but the current-directory mount was selected; \
+         run it again and choose to mount the Git root {}, or run it from there",
+        git_root.display()
+    )]
+    RepositoryMountRequired {
+        command: String,
+        git_root: std::path::PathBuf,
+    },
     #[error("{}", render_session_failure(.0))]
     Session(Box<EditSessionFailure>),
+    /// A work-item authoring agent (`new spec`) exited unsuccessfully. A
+    /// local work item it worked on stays at `kept`.
+    #[error(
+        "{command}: agent exited with code {exit_code}{}",
+        kept.as_ref().map(|path| format!("; work item kept at {}", path.display())).unwrap_or_default()
+    )]
+    AgentExited {
+        command: String,
+        exit_code: i32,
+        kept: Option<std::path::PathBuf>,
+    },
+    /// The agent exited successfully but left the work item at `path` blank.
+    #[error("{command}: agent left a blank work item at {}", path.display())]
+    BlankWorkItem {
+        command: String,
+        path: std::path::PathBuf,
+    },
 }
 
 fn render_session_failure(failure: &EditSessionFailure) -> String {
     let mut reasons = Vec::new();
     if let Some(execution) = &failure.execution {
-        reasons.push(execution.clone());
+        reasons.push(execution.to_string());
     }
     if let Some(save) = &failure.save {
         reasons.push(format!("saving failed: {}", save.message));
@@ -206,14 +269,14 @@ pub fn conclude(
     label: &str,
     target: EditTarget,
     flags: &EditCommonFlags,
-    execution: Result<i32, String>,
+    execution: Result<i32, crate::engine::error::EngineError>,
     save: Result<SaveSummary, SaveFailure>,
     sink: &mut dyn UserMessageSink,
 ) -> Result<EditOutcome, CommandError> {
     let execution = match execution {
         Ok(0) => None,
-        Ok(code) => Some(format!("agent exited with code {code}")),
-        Err(text) => Some(text),
+        Ok(code) => Some(EditExecutionFailure::Exited(code)),
+        Err(error) => Some(EditExecutionFailure::Wait(error)),
     };
     match save {
         Ok(summary) if execution.is_none() => Ok(EditOutcome {
@@ -262,7 +325,7 @@ pub fn conclude(
     }
 }
 
-pub trait EditCommandFrontend: UserMessageSink + AgentLaunchFrontend + Send + Sync {
+pub trait EditCommandFrontend: LaunchReportFrontend + Send + Sync {
     fn show_edit_outcome(&mut self, _outcome: &EditOutcome) {}
 }
 
@@ -303,9 +366,8 @@ impl EditCommand {
             prompt,
             json: ctx.flags.bool("json"),
             allow_docker: ctx.flags.bool("allow-docker"),
-            yolo: ctx.flags.bool("yolo"),
-            yolo_authorized: ctx.flags.explicit("yolo"),
-            auto: ctx.flags.bool("auto"),
+            yolo: ModeRequest::from_flags(ctx, "yolo"),
+            auto: ModeRequest::from_flags(ctx, "auto"),
             agent: ctx.flags.string("agent"),
             model: ctx.flags.string("model"),
             overlays: ctx.flags.strs("overlay").to_vec(),
@@ -364,6 +426,18 @@ impl Command for EditCommand {
         self,
         mut frontend: Self::Frontend,
     ) -> Result<Self::Outcome, CommandError> {
+        let kind = match &self.sub {
+            EditSubcommand::Spec(_) => EditKind::Spec,
+            EditSubcommand::Workflow(_) => EditKind::Workflow,
+            EditSubcommand::Skill(_) => EditKind::Skill,
+            EditSubcommand::Agent(_) => EditKind::Agent,
+        };
+        // Before any lookup or question: an edit runs only where its agent can.
+        crate::command::project::authoring::require_authoring_runtime(
+            &self.engines,
+            kind.label(),
+            frontend.as_mut(),
+        )?;
         let outcome = match self.sub.clone() {
             EditSubcommand::Spec(flags) => spec::run(&self, flags, frontend.as_mut()).await?,
             EditSubcommand::Workflow(flags) => {
@@ -381,15 +455,16 @@ impl Command for EditCommand {
 /// Every edit session mounts the whole repository (`session.git_root()`):
 /// the target mapping depends on it. Ask for mount-scope consent like other
 /// launches and refuse, rather than silently widen, a current-directory-only
-/// choice. Must run before anything is staged or launched.
+/// choice. `prepare_authoring` asks it for every `edit` and `new` launch,
+/// after the agent-independent refusals and before any question, seed,
+/// stage or draft.
 ///
 /// A named project has no such choice: each binding's approved mount scope
 /// and the admitted launch plan decide every mount (WI 0118).
 pub(crate) fn require_repository_mount(
     session: &Session,
-    frontend: &mut dyn AgentLaunchFrontend,
+    frontend: &mut dyn LaunchReportFrontend,
     label: &str,
-    what: &str,
 ) -> Result<(), CommandError> {
     if session.project_membership().is_some() {
         return Ok(());
@@ -399,28 +474,26 @@ pub(crate) fn require_repository_mount(
         session.git_root(),
         frontend,
     )?;
-    if mount != crate::data::fs::path_guard::canonicalize_lenient(session.git_root()) {
-        let message = format!(
-            "editing {what} requires the repository mount; the selected current-directory mount cannot be used"
-        );
+    if mount.current_dir_only().is_some() {
+        let error = EditError::RepositoryMountRequired {
+            command: label.to_string(),
+            git_root: session.git_root().to_path_buf(),
+        };
+        // The message starts with the command, so it carries no prefix.
         frontend.write_message(UserMessage {
             level: MessageLevel::Error,
-            text: format!("{label}: {message}"),
+            text: error.to_string(),
         });
-        return Err(EditError::Target(message).into());
+        return Err(error.into());
     }
     Ok(())
 }
 
 pub(crate) fn run_options(flags: &EditCommonFlags) -> AgentRunOptions {
     AgentRunOptions {
-        yolo_authorized: flags.yolo_authorized,
-        yolo: flags
-            .yolo
-            .then_some(crate::engine::container::options::YoloMode::Enabled),
-        auto: flags
-            .auto
-            .then_some(crate::engine::container::options::AutoMode::Enabled),
+        // The effective yolo/auto come from the policy step
+        // (`PreparedAuthoring::apply`).
+        yolo_authorized: flags.yolo.explicit,
         allow_docker: flags.allow_docker,
         non_interactive: flags.headless,
         model: flags.model.clone(),

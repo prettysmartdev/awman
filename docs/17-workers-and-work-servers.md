@@ -105,7 +105,7 @@ On Docker and Apple Containers, a pulled lease builds its project and agent imag
 
 Project recipes with unresolved COPY/ADD sources (including globs and `COPY .`) build separately for each lease. Agent recipes that copy files from the build context also build separately for each lease. This prevents one checkout from reusing another checkout's untracked inputs. Agent bases are pinned to the prepared project image ID; multi-stage recipes, untagged project references and `ARG` defaults are supported. Ambiguous awman project bases or unsupported FROM variables fail with a configuration error.
 
-A lease can launch only agents provisioned from its workflow or configured dynamic agent pool. Include any delegated agent in that pool. Lease Dockerfiles must be regular files inside the checkout; symlinks and paths outside it are refused.
+A lease can launch only agents provisioned from its workflow or configured dynamic agent pool. Include any delegated agent in that pool. Lease Dockerfiles (project and agent) and their `.dockerignore` files must be regular files of at most 1 MiB inside the checkout; a symlink anywhere on the path (including a directory named by `runtime.dockerfile`), a FIFO, or a path outside the checkout is refused. Each lease image is built from a private copy of exactly the Dockerfile bytes its content key was computed from (with the ignore rules read alongside it: the Dockerfile's own `.dockerignore`, else the checkout's root `.dockerignore`), so editing a Dockerfile or an ignore file while a lease is provisioning cannot change what is built under that key.
 
 A worker that does this reports the `lease_image_reuse` capability. Runtimes that import images (builtin) keep their previous behaviour and do not report it.
 
@@ -203,7 +203,7 @@ awman queue pick ITEM_ID --json
 envelope for `queue`, or the completed `CommandResult` for `queue pick`, and
 disables prompts. Without an item ID, `queue pick` opens an interactive picker
 when stdin is a terminal; use the arrow keys, `/` to filter, and Enter to
-select. JSON mode or non-interactive stdin requires an item ID. The list
+select. Esc or Ctrl-C at the picker stops the command with exit 130. JSON mode or non-interactive stdin requires an item ID. The list
 contains summary metadata and, when supplied by the server, a Markdown body
 preview and source URL. The claim remains authoritative for executable work.
 The CLI runs the picked item in the foreground and waits for completion,
@@ -222,7 +222,9 @@ it. See [Using the TUI](02-using-the-tui.md#work-queue-panel).
 ### Using the current checkout
 
 When the invoking checkout's origin matches the work item's repository,
-foreground CLI and TUI runs offer a worktree in that checkout or a fresh clone.
+foreground CLI and TUI runs offer a worktree in that checkout (`w`) or a fresh
+clone (`f`, also what Esc answers). Ctrl-C at that question releases the lease
+back to the queue and stops the command (exit 130).
 The worktree uses the lease branch and keeps the private inline body and Git
 credentials outside the checkout. JSON mode selects a fresh clone without
 prompting. Automatic daemon jobs always use isolated lease workspaces.

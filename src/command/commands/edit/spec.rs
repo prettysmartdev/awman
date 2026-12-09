@@ -5,13 +5,13 @@ use std::path::Path;
 
 use super::*;
 use crate::command::commands::launch_policy::agent_session::{
-    run_agent_session, AgentSessionError, AgentSessionRequest,
+    resolve_context, run_agent_session, AgentSessionError, AgentSessionRequest,
 };
 use crate::command::commands::launch_policy::LaunchPolicy;
 use crate::command::commands::prompt_templates::edit::{
     render_edit_prompt, EditLocation, EditPromptRequest, EditSubject,
 };
-use crate::command::project::authoring::{prepare_authoring, AuthoringRequest, PreparedAuthoring};
+use crate::command::project::authoring::{prepare_authoring, PreparedAuthoring};
 use crate::command::work_item::draft_sync::{DraftSyncMode, FinalDraftSyncOutcome};
 use crate::command::work_item::edit::reject_explicit_read_only_repo_context;
 use crate::command::work_item::spec_service::{
@@ -46,35 +46,23 @@ pub(super) async fn run(
             return Err(CommandError::WorkItem(e));
         }
     }
-    engines.require_container_runtime()?;
-    if matches!(&resolved, SpecEditTarget::Local { .. })
-        && engines.agent_engine.read_only_workspace()
-    {
-        return Err(target_error(
-            frontend,
-            "a local spec cannot be edited through a read-only repository mount".into(),
-        ));
-    }
-    require_repository_mount(session, frontend, LABEL, "a spec")?;
     let collected =
         session
             .effective_config()
             .collected_overlays(cli_overlays.clone(), None, None)?;
-    // Agent, named-project admission and credentials before any draft.
+    // Agent and named-project admission before any draft. A local spec is
+    // edited in the workspace; a remote one through a draft.
     let prepared = prepare_authoring(
         engines,
         session,
-        AuthoringRequest {
-            label: LABEL,
-            agent: &flags.agent,
-            other_guest_paths: collected
-                .directories
-                .iter()
-                .map(|d| std::path::PathBuf::from(&d.container))
-                .collect(),
-        },
+        flags.authoring_request(
+            LABEL,
+            crate::command::commands::launch_policy::overlay_guest_paths(&collected),
+            matches!(&resolved, SpecEditTarget::Local { .. }),
+        ),
         frontend,
-    )?;
+    )
+    .await?;
     // Work items may live in the primary repository independently of setup.
     // The resolver confines the read; the admitted plan must mount the target.
     let resolved = match (resolved, &prepared.project) {
@@ -105,18 +93,14 @@ pub(super) async fn run(
     let mut run_opts = run_options(flags);
     prepared.apply(&mut run_opts);
     let workspace_access = prepared.workspace_access();
+    let agent_policy = prepared.policy();
     let PreparedAuthoring {
-        credentials,
         project: _admission,
         ..
     } = prepared;
     run_opts.command_secrets = engines.command_secrets();
-    run_opts.directory_overlays = collected.directories;
-    run_opts.ssh_directories = collected.ssh_directories;
-    run_opts.include_all_skills = collected.include_all_skills;
-    run_opts.named_skills = collected.named_skills;
-    run_opts.env_passthrough =
-        (!collected.env_passthrough.is_empty()).then_some(collected.env_passthrough);
+    let context_specs = collected.context_overlays.clone();
+    crate::command::commands::launch_policy::apply_collected_overlays(collected, &mut run_opts);
 
     match resolved {
         SpecEditTarget::Local {
@@ -128,18 +112,15 @@ pub(super) async fn run(
             // Hash bytes, not metadata: rename saves and equal-size edits count.
             let (_, baseline) =
                 read_local_spec(&host_path).map_err(|message| target_error(frontend, message))?;
-            let policy = LaunchPolicy::for_session(session).with_git(&engines.git_engine);
-            let policy = match workspace_access {
-                Some(access) => policy.with_workspace_access(access),
-                None => policy,
-            };
-            let (context_overlays, system_prompt) = policy.resolve_context_overlays(
-                &collected.context_overlays,
+            let (context_overlays, system_prompt) = resolve_context(
+                engines,
+                session,
+                &context_specs,
                 &agent,
-                None,
-                None,
+                workspace_access,
                 frontend,
-            )?;
+            )
+            .await?;
             run_opts.context_overlays = context_overlays;
             run_opts.system_prompt = system_prompt;
             run_opts.initial_prompt = Some(prompt(
@@ -167,7 +148,7 @@ pub(super) async fn run(
                     label: LABEL,
                     agent: &agent,
                     run_opts,
-                    credentials: Some(credentials),
+                    policy: agent_policy,
                 },
                 command.cancel(),
                 frontend,
@@ -175,9 +156,7 @@ pub(super) async fn run(
             .await
             {
                 Err(AgentSessionError::Launch(error)) => return Err(error),
-                Err(AgentSessionError::Wait(error)) => {
-                    Err(format!("failed to wait for the agent: {error}"))
-                }
+                Err(AgentSessionError::Wait(error)) => Err(error),
                 Ok(info) => Ok(info.exit_code),
             };
             let save = check_local_spec(&host_path, &baseline);
@@ -208,7 +187,7 @@ pub(super) async fn run(
                 RemoteSpecEdit {
                     agent: &agent,
                     run_opts,
-                    credentials: Some(credentials),
+                    policy: agent_policy,
                     source,
                     mode: DraftSyncMode::Update { issue },
                     seed: seed.clone(),
@@ -253,10 +232,7 @@ pub(super) async fn run(
                     retained: vec![end.draft_host_path],
                     published: vec![],
                 });
-            let execution = end
-                .execution
-                .map(|info| info.exit_code)
-                .map_err(|error| format!("failed to wait for the agent: {error}"));
+            let execution = end.execution.map(|info| info.exit_code);
             conclude(LABEL, target, flags, execution, save, frontend)
         }
     }

@@ -153,11 +153,12 @@ fn check_images(
         "an absent image has an id".to_string()
     })?;
     let home = runtime.image_home_dir(world.present_image());
-    ensure(home.as_deref() == Some(PRESENT_HOME), || {
-        format!("image HOME {home:?}, expected {PRESENT_HOME}")
-    })?;
     ensure(
-        runtime.image_home_dir(world.absent_image()).is_none(),
+        home.as_ref().ok().and_then(Option::as_deref) == Some(PRESENT_HOME),
+        || format!("image HOME {home:?}, expected {PRESENT_HOME}"),
+    )?;
+    ensure(
+        matches!(runtime.image_home_dir(world.absent_image()), Ok(None)),
         || "an absent image has a HOME".to_string(),
     )
 }
@@ -201,6 +202,8 @@ fn launch<'a>(
     secrets: &'a [(String, SecretString)],
     name: &'a str,
 ) -> BackgroundLaunchRequest<'a> {
+    static NO_LITERALS: std::sync::LazyLock<HashMap<String, String>> =
+        std::sync::LazyLock::new(HashMap::new);
     BackgroundLaunchRequest {
         labels,
         secret_env: secrets,
@@ -208,6 +211,7 @@ fn launch<'a>(
         image: world.present_image(),
         workdir,
         env,
+        literal_env: &NO_LITERALS,
         overlays: &[],
         builtin_launch: None,
     }

@@ -152,7 +152,10 @@ impl AgentRegistry {
     pub fn buildable_agent_dockerfiles(
         session: &Session,
         found: Vec<(String, std::path::PathBuf)>,
-    ) -> (Vec<(String, std::path::PathBuf)>, Vec<String>) {
+    ) -> (
+        Vec<(String, std::path::PathBuf)>,
+        Vec<SkippedAgentDockerfile>,
+    ) {
         let mut buildable = Vec::new();
         let mut skipped = Vec::new();
         for (name, file) in found {
@@ -161,7 +164,7 @@ impl AgentRegistry {
                 .map(|agent| Self::resolve_for_session(session, &agent))
             {
                 Some(Ok(_)) => buildable.push((name, file)),
-                _ => skipped.push(name),
+                _ => skipped.push(SkippedAgentDockerfile(name)),
             }
         }
         (buildable, skipped)
@@ -414,5 +417,31 @@ fn trust_key(def: &AgentDefinition, git_root: Option<&Path>) -> Result<TrustKey,
         }
         AgentOrigin::Custom { path, .. } => Ok(TrustKey::Global { path: path.clone() }),
         AgentOrigin::FirstParty => unreachable!("first-party agents need no trust key"),
+    }
+}
+
+/// An `.awman/Dockerfile.<name>` that is not built because no trusted agent
+/// definition has that name. Its `Display` is the one warning init, ready and
+/// project setup show for it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkippedAgentDockerfile(pub String);
+
+impl std::fmt::Display for SkippedAgentDockerfile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let name = &self.0;
+        write!(
+            f,
+            "skipped .awman/Dockerfile.{name}: no trusted agent definition named {name:?}; check the agent name, define a custom agent with `awman new agent NAME` if needed, then run `awman ready --agent NAME` to review its definition and prepare its image"
+        )
+    }
+}
+
+impl SkippedAgentDockerfile {
+    /// The warning to show for this skip.
+    pub fn warning(&self) -> crate::data::message::UserMessage {
+        crate::data::message::UserMessage {
+            level: crate::data::message::MessageLevel::Warning,
+            text: self.to_string(),
+        }
     }
 }

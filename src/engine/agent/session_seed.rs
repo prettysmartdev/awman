@@ -1,21 +1,29 @@
-//! One-way seeding of a private session storage directory from the host
-//! (`SessionStorageDir::seed_from_home`).
+//! One-way seeding of private agent settings from host-owned trees.
 //!
-//! opencode-v2 receives a private, per-execution copy of host
-//! `~/.config/opencode` so the 2.x process can read the user's configuration
-//! without ever writing to the files OpenCode 1.x reads. Rules:
+//! Session storage (opencode-v2's private `~/.config/opencode`), settings
+//! overlays and profile imports receive a private, per-execution copy of the
+//! selected host entries, so the container never writes the files host agents
+//! read. Rules (design.md "Host settings delivery"):
 //!
-//! - regular files and directories only; unsafe entries fail the launch;
-//!   `node_modules` and `.git` are excluded;
+//! - the source is a [`TrustedBase`]: resolved once where it is produced;
+//!   every component below it is opened with no-follow and never followed;
+//! - regular files and directories only; unsafe entries fail the launch with
+//!   the entry, the reason and the fix; `node_modules` and `.git` are excluded;
+//! - files are read as stable, singly linked snapshots
+//!   ([`safe_tree::read_stable_at`]);
 //! - nothing is ever copied back;
 //! - a missing host directory starts the private directory empty;
 //! - at most [`SEED_MAX_ENTRIES`] entries and [`SEED_MAX_BYTES`] bytes. A
 //!   partial copy could drop a `deny` rule, so exceeding a cap fails the
 //!   launch instead of truncating;
-//! - files are created `0600`, directories `0700` (Unix).
+//! - files are private (`0600`, or `0700` for executable helpers), directories
+//!   `0700` (Unix).
 
 use std::path::{Component, Path};
 
+use crate::data::fs::path_guard::TrustedBase;
+#[cfg(unix)]
+use crate::data::fs::safe_tree::{self, TreeTrust};
 use crate::engine::error::EngineError;
 
 type FileTransform<'a> = dyn Fn(&Path, Vec<u8>) -> Result<Vec<u8>, EngineError> + 'a;
@@ -28,41 +36,121 @@ pub const SEED_MAX_BYTES: u64 = 32 * 1024 * 1024;
 #[cfg(unix)]
 const SKIPPED_NAMES: &[&str] = &["node_modules", ".git"];
 
-/// Copy `<host_home>/<relative>` into `dest` (which must already exist).
-pub fn seed_from_home(
-    host_home: Option<&Path>,
+/// Most bytes one file of a profile tree may hold.
+#[cfg(unix)]
+const PROFILE_FILE_MAX_BYTES: u64 = 512 * 1024 * 1024;
+
+/// Copy the selected entries of `<home>/<relative>` into `dest` (which must
+/// already exist). Returns whether the host directory existed: a missing one
+/// (or no HOME) leaves `dest` empty.
+pub(crate) fn seed_selected(
+    home: Option<&TrustedBase>,
+    data_home: Option<&Path>,
     relative: &str,
     dest: &Path,
-) -> Result<(), EngineError> {
-    seed_with_data_home(
-        host_home,
-        None,
+    include: &dyn Fn(&Path) -> bool,
+) -> Result<bool, EngineError> {
+    seed_selected_capped(
+        home,
+        data_home,
         relative,
         dest,
         SEED_MAX_ENTRIES,
         SEED_MAX_BYTES,
+        include,
     )
 }
 
-#[cfg(all(test, unix))]
-pub(crate) fn seed_with_caps(
-    host_home: Option<&Path>,
-    relative: &str,
-    dest: &Path,
-    max_entries: usize,
-    max_bytes: u64,
-) -> Result<(), EngineError> {
-    seed_with_data_home(host_home, None, relative, dest, max_entries, max_bytes)
-}
-
-pub(crate) fn seed_with_data_home(
-    host_home: Option<&Path>,
+fn seed_selected_capped(
+    home: Option<&TrustedBase>,
     data_home: Option<&Path>,
     relative: &str,
     dest: &Path,
     max_entries: usize,
     max_bytes: u64,
-) -> Result<(), EngineError> {
+    include: &dyn Fn(&Path) -> bool,
+) -> Result<bool, EngineError> {
+    #[cfg(unix)]
+    {
+        let Some((source_dir, source)) = open_seed_source(home, data_home, relative)? else {
+            return Ok(false);
+        };
+        let mut budget = Budget {
+            entries: 0,
+            bytes: 0,
+            max_entries,
+            max_bytes,
+            max_file_bytes: max_bytes,
+            root: format!("~/{relative}"),
+            trust: TreeTrust::HostOwned,
+        };
+        copy_selected_dir(
+            &source_dir,
+            &source,
+            dest,
+            &mut budget,
+            Path::new(""),
+            include,
+            &|_, bytes| Ok(bytes),
+        )?;
+        Ok(true)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (dest, max_entries, max_bytes, include);
+        if seed_source_exists(home, data_home, relative)? {
+            return Err(EngineError::Config(
+                "secure session config copying is unavailable on this platform".into(),
+            ));
+        }
+        Ok(false)
+    }
+}
+
+/// Whether [`seed_selected`] would copy anything from `<home>/<relative>`:
+/// the same validation and selection, inspecting the directory's entries
+/// without opening or copying any of them.
+pub(crate) fn any_selected(
+    home: Option<&TrustedBase>,
+    data_home: Option<&Path>,
+    relative: &str,
+    include: &dyn Fn(&Path) -> bool,
+) -> Result<bool, EngineError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let Some((source_dir, source)) = open_seed_source(home, data_home, relative)? else {
+            return Ok(false);
+        };
+        let listing =
+            nix::dir::Dir::from_fd(source_dir).map_err(|e| EngineError::io(&source, e.into()))?;
+        for entry in listing {
+            let entry = entry.map_err(|e| EngineError::io(&source, e.into()))?;
+            let name = std::ffi::OsStr::from_bytes(entry.file_name().to_bytes());
+            if name != "."
+                && name != ".."
+                && !SKIPPED_NAMES.iter().any(|skip| name == *skip)
+                && include(Path::new(name))
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = include;
+        seed_source_exists(home, data_home, relative)
+    }
+}
+
+/// The validated `~/<relative>` a seed may copy from: a selectable path that
+/// overlaps no protected directory. `None` when there is no HOME.
+fn seed_source(
+    home: Option<&TrustedBase>,
+    data_home: Option<&Path>,
+    relative: &str,
+) -> Result<Option<std::path::PathBuf>, EngineError> {
     let rel = Path::new(relative);
     if relative.is_empty()
         || !rel
@@ -74,8 +162,8 @@ pub(crate) fn seed_with_data_home(
             "invalid session storage seed path: {relative}"
         )));
     }
-    let Some(home) = host_home else {
-        return Ok(());
+    let Some(home) = home else {
+        return Ok(None);
     };
     let source = home.join(rel);
     // Validate the same real-location boundary as settings mounts, including
@@ -86,28 +174,43 @@ pub(crate) fn seed_with_data_home(
             source.display()
         )));
     }
-    let source_dir = match open_seed_root(home, rel) {
-        Ok(dir) => dir,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(EngineError::io(&source, e)),
+    Ok(Some(source))
+}
+
+/// Open the validated seed source with no-follow beneath HOME's trusted
+/// base. `None` when there is no HOME or the directory does not exist.
+#[cfg(unix)]
+fn open_seed_source(
+    home: Option<&TrustedBase>,
+    data_home: Option<&Path>,
+    relative: &str,
+) -> Result<Option<(std::os::fd::OwnedFd, std::path::PathBuf)>, EngineError> {
+    let (Some(home), Some(source)) = (home, seed_source(home, data_home, relative)?) else {
+        return Ok(None);
     };
-    #[cfg(unix)]
-    {
-        let mut budget = Budget {
-            entries: 0,
-            bytes: 0,
-            max_entries,
-            max_bytes,
-            root: format!("~/{relative}"),
-        };
-        copy_dir(source_dir, &source, dest, &mut budget)
+    match safe_tree::platform::open_host_dir(home, Path::new(relative)) {
+        Ok(dir) => Ok(Some((dir, source))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {
+            Err(refused(&source, safe_tree::StableReadError::LinkOrSpecial))
+        }
+        Err(e) => Err(EngineError::io(&source, e)),
     }
-    #[cfg(not(unix))]
-    {
-        let _ = (source_dir, dest, max_entries, max_bytes);
-        Err(EngineError::Config(
-            "secure session config copying is unavailable on this platform".into(),
-        ))
+}
+
+#[cfg(not(unix))]
+fn seed_source_exists(
+    home: Option<&TrustedBase>,
+    data_home: Option<&Path>,
+    relative: &str,
+) -> Result<bool, EngineError> {
+    let Some(source) = seed_source(home, data_home, relative)? else {
+        return Ok(false);
+    };
+    match std::fs::symlink_metadata(&source) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(EngineError::io(&source, e)),
     }
 }
 
@@ -117,14 +220,17 @@ struct Budget {
     bytes: u64,
     max_entries: usize,
     max_bytes: u64,
+    max_file_bytes: u64,
     root: String,
+    trust: TreeTrust,
 }
 
 #[cfg(unix)]
 impl Budget {
-    fn take(&mut self, bytes: u64) -> Result<(), EngineError> {
+    /// Count one entry, refusing once a cap is exceeded. A partial copy could
+    /// drop a restrictive rule.
+    fn take_entry(&mut self) -> Result<(), EngineError> {
         self.entries += 1;
-        self.bytes = self.bytes.saturating_add(bytes);
         if self.entries > self.max_entries {
             return Err(EngineError::Config(format!(
                 "{} has more than {} entries; awman copies it into the session and refuses a \
@@ -132,107 +238,92 @@ impl Budget {
                 self.root, self.max_entries
             )));
         }
-        if self.bytes > self.max_bytes {
-            return Err(EngineError::Config(format!(
-                "{} is larger than {} MiB; awman copies it into the session and refuses a \
-                 partial copy. Remove unneeded files from it and retry",
-                self.root,
-                self.max_bytes / (1024 * 1024)
-            )));
-        }
         Ok(())
     }
-}
 
-#[cfg(unix)]
-fn open_seed_root(home: &Path, relative: &Path) -> std::io::Result<std::fs::File> {
-    use nix::fcntl::{openat, OFlag};
-    use nix::sys::stat::Mode;
-    let flags = OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
-    // Canonicalize HOME only. Never canonicalize/follow a seed component.
-    let home = std::fs::canonicalize(home)?;
-    let mut dir = crate::data::fs::safe_tree::platform::context_root(&home, false)?;
-    for part in relative.components() {
-        dir = openat(&dir, Path::new(part.as_os_str()), flags, Mode::empty())?;
+    fn over_bytes(&self) -> EngineError {
+        EngineError::Config(format!(
+            "{} is larger than {} MiB; awman copies it into the session and refuses a \
+             partial copy. Remove unneeded files from it and retry",
+            self.root,
+            self.max_bytes / (1024 * 1024)
+        ))
     }
-    Ok(std::fs::File::from(dir))
+
+    /// The most bytes the next file may hold.
+    fn file_limit(&self) -> u64 {
+        self.max_bytes
+            .saturating_sub(self.bytes)
+            .min(self.max_file_bytes)
+    }
 }
 
-#[cfg(not(unix))]
-fn open_seed_root(home: &Path, relative: &Path) -> std::io::Result<std::fs::File> {
-    std::fs::symlink_metadata(home.join(relative))?;
-    Err(std::io::Error::new(
-        std::io::ErrorKind::Unsupported,
-        "secure session config copying is unavailable on this platform",
-    ))
-}
-
+/// Profile import and HOME seeding: a host-owned source tree beneath a
+/// trusted base. Selection runs before opening an excluded entry (credential
+/// sockets too).
 #[cfg(unix)]
-fn copy_dir(
-    dir: std::fs::File,
+pub fn copy_profile_tree(
+    source: &TrustedBase,
+    dest: &Path,
+    include: &dyn Fn(&Path) -> bool,
+    transform: &FileTransform<'_>,
+) -> Result<(), EngineError> {
+    copy_tree(source, dest, include, transform, TreeTrust::HostOwned)
+}
+
+/// Profile run-tree export: the container wrote this tree, so it may be owned
+/// by the guest user. It keeps no-follow traversal, regular-file checks,
+/// descriptor pinning (in the awman-owned `runs` directory above it) and the
+/// same byte and entry limits.
+#[cfg(unix)]
+pub fn copy_run_tree(
     source: &Path,
     dest: &Path,
-    budget: &mut Budget,
+    include: &dyn Fn(&Path) -> bool,
+    transform: &FileTransform<'_>,
 ) -> Result<(), EngineError> {
-    copy_selected_dir(
-        dir,
+    let staging = source.parent().unwrap_or(source).to_path_buf();
+    copy_tree(
         source,
         dest,
-        budget,
-        Path::new(""),
-        &|_| true,
-        &|_, bytes| Ok(bytes),
-        true,
+        include,
+        transform,
+        TreeTrust::GuestWritable { staging },
     )
 }
 
-/// Profile import/export uses the same descriptor-relative traversal as seed.
-/// Selection runs before opening an excluded entry (credential sockets too).
 #[cfg(unix)]
-pub fn copy_profile_tree(
+fn copy_tree(
     source: &Path,
     dest: &Path,
     include: &dyn Fn(&Path) -> bool,
     transform: &FileTransform<'_>,
+    trust: TreeTrust,
 ) -> Result<(), EngineError> {
-    copy_profile_tree_with_owner(source, dest, include, transform, true)
-}
-
-/// Run trees may be owned by the container's user rather than the host user.
-/// They still use no-follow traversal, regular-file checks and the same byte
-/// and entry limits. Host-side seed and import retain the ownership check.
-#[cfg(unix)]
-pub fn copy_profile_tree_with_owner(
-    source: &Path,
-    dest: &Path,
-    include: &dyn Fn(&Path) -> bool,
-    transform: &FileTransform<'_>,
-    require_owner: bool,
-) -> Result<(), EngineError> {
-    let dir = crate::data::fs::safe_tree::platform::context_root(source, false)
-        .map(std::fs::File::from)
-        .map_err(|e| EngineError::io(source, e))?;
+    let dir =
+        safe_tree::platform::context_root(source, false).map_err(|e| EngineError::io(source, e))?;
     let mut budget = Budget {
         entries: 0,
         bytes: 0,
         max_entries: 50_000,
         max_bytes: 2 * 1024 * 1024 * 1024,
+        max_file_bytes: PROFILE_FILE_MAX_BYTES,
         root: "profile state".into(),
+        trust,
     };
     copy_selected_dir(
-        dir,
+        &dir,
         source,
         dest,
         &mut budget,
         Path::new(""),
         include,
         transform,
-        require_owner,
     )
 }
 #[cfg(not(unix))]
 pub fn copy_profile_tree(
-    _source: &Path,
+    _source: &TrustedBase,
     _dest: &Path,
     _include: &dyn Fn(&Path) -> bool,
     _transform: &FileTransform<'_>,
@@ -242,12 +333,11 @@ pub fn copy_profile_tree(
     ))
 }
 #[cfg(not(unix))]
-pub fn copy_profile_tree_with_owner(
+pub fn copy_run_tree(
     _source: &Path,
     _dest: &Path,
     _include: &dyn Fn(&Path) -> bool,
     _transform: &FileTransform<'_>,
-    _require_owner: bool,
 ) -> Result<(), EngineError> {
     Err(EngineError::Config(
         "secure profile copying unavailable on this platform".into(),
@@ -255,22 +345,21 @@ pub fn copy_profile_tree_with_owner(
 }
 
 #[cfg(unix)]
-#[allow(clippy::too_many_arguments)]
 fn copy_selected_dir(
-    dir: std::fs::File,
+    dir: &std::os::fd::OwnedFd,
     source: &Path,
     dest: &Path,
     budget: &mut Budget,
     relative: &Path,
     include: &dyn Fn(&Path) -> bool,
     transform: &FileTransform<'_>,
-    require_owner: bool,
 ) -> Result<(), EngineError> {
-    use nix::fcntl::{openat, OFlag};
-    use nix::sys::stat::Mode;
+    use nix::fcntl::{openat, AtFlags, OFlag};
+    use nix::sys::stat::{fstatat, Mode, SFlag};
+    use safe_tree::StableReadError;
     use std::os::unix::ffi::OsStrExt;
     let listing = nix::dir::Dir::from_fd(
-        nix::unistd::dup(&dir).map_err(|e| EngineError::io(source, e.into()))?,
+        nix::unistd::dup(dir).map_err(|e| EngineError::io(source, e.into()))?,
     )
     .map_err(|e| EngineError::io(source, e.into()))?;
     for entry in listing {
@@ -285,110 +374,102 @@ fn copy_selected_dir(
         }
         let from = source.join(name);
         let to = dest.join(name);
+        let stat = fstatat(dir, name, AtFlags::AT_SYMLINK_NOFOLLOW)
+            .map_err(|e| EngineError::io(&from, e.into()))?;
+        let kind = SFlag::from_bits_truncate(stat.st_mode) & SFlag::S_IFMT;
+        if kind == SFlag::S_IFREG {
+            budget.take_entry()?;
+            let limit = budget.file_limit();
+            let file = match safe_tree::read_stable_at(dir, name, &budget.trust, limit) {
+                Ok(file) => file,
+                Err(StableReadError::TooLarge(size))
+                    if budget.bytes.saturating_add(size) > budget.max_bytes =>
+                {
+                    return Err(budget.over_bytes())
+                }
+                Err(e) => return Err(refused(&from, e)),
+            };
+            budget.bytes = budget.bytes.saturating_add(file.bytes.len() as u64);
+            let bytes = transform(&rel, file.bytes)?;
+            copy_private_file(&mut bytes.as_slice(), &to, file.mode & 0o111 != 0)?;
+            continue;
+        }
+        if kind != SFlag::S_IFDIR {
+            return Err(refused(&from, StableReadError::LinkOrSpecial));
+        }
         // Open relative to the held directory, then inspect the opened inode.
         // A swap to a symlink fails, including between enumeration and open.
-        let fd = openat(
-            &dir,
+        let input = match openat(
+            dir,
             name,
-            OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC,
+            OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
             Mode::empty(),
-        )
-        .map_err(|e| EngineError::io(&from, e.into()))?;
-        let input = std::fs::File::from(fd);
-        let meta = input.metadata().map_err(|e| EngineError::io(&from, e))?;
-        {
-            use std::os::unix::fs::MetadataExt;
-            if foreign_profile_owner(meta.uid(), nix::unistd::geteuid().as_raw(), require_owner) {
-                return Err(EngineError::Config("foreign profile state owner".into()));
+        ) {
+            Ok(input) => input,
+            Err(nix::errno::Errno::ELOOP | nix::errno::Errno::ENOTDIR) => {
+                return Err(refused(&from, StableReadError::Changed))
             }
-        }
-        if meta.is_dir() {
-            budget.take(0)?;
-            create_private_dir(&to)?;
-            copy_selected_dir(
-                input,
-                &from,
-                &to,
-                budget,
-                &rel,
-                include,
-                transform,
-                require_owner,
-            )?;
-        } else if meta.is_file() {
-            use std::os::unix::fs::MetadataExt;
-            if meta.nlink() != 1 {
-                return Err(EngineError::Config(format!(
-                    "unsafe session seed hard link: {}",
-                    from.display()
-                )));
-            }
-            if meta.len() > 512 * 1024 * 1024 {
-                return Err(EngineError::Config("profile file exceeds 512 MiB".into()));
-            }
-            budget.take(meta.len())?;
-            // Bound the actual read too, even if a file grows after metadata.
-            use std::io::Read;
-            let remaining = budget
-                .max_bytes
-                .saturating_sub(budget.bytes)
-                .saturating_add(meta.len());
-            let mut bytes = Vec::new();
-            input
-                .take(remaining + 1)
-                .read_to_end(&mut bytes)
-                .map_err(|e| EngineError::io(&from, e))?;
-            let copied = bytes.len() as u64;
-            if copied <= remaining {
-                let bytes = transform(&rel, bytes)?;
-                copy_private_file(&mut bytes.as_slice(), &to)?;
-            }
-            if copied > remaining {
-                return Err(EngineError::Config(format!(
-                    "{} grew beyond the session seed byte limit",
-                    budget.root
-                )));
-            }
-            budget.bytes = budget
-                .bytes
-                .saturating_sub(meta.len())
-                .saturating_add(copied);
-        } else {
-            return Err(EngineError::Config(format!(
-                "unsafe session seed entry: {}",
-                from.display()
-            )));
-        }
+            Err(e) => return Err(EngineError::io(&from, e.into())),
+        };
+        check_dir(&input, &stat, &from, &budget.trust)?;
+        budget.take_entry()?;
+        create_private_dir(&to)?;
+        copy_selected_dir(&input, &from, &to, budget, &rel, include, transform)?;
     }
     Ok(())
 }
 
+/// The opened directory is the one enumerated, and a host-owned tree belongs
+/// to the host user.
 #[cfg(unix)]
-fn foreign_profile_owner(file_uid: u32, host_uid: u32, require_owner: bool) -> bool {
-    require_owner && file_uid != host_uid
+fn check_dir(
+    input: &std::os::fd::OwnedFd,
+    stat: &nix::sys::stat::FileStat,
+    from: &Path,
+    trust: &TreeTrust,
+) -> Result<(), EngineError> {
+    let meta = nix::sys::stat::fstat(input).map_err(|e| EngineError::io(from, e.into()))?;
+    if meta.st_ino != stat.st_ino || meta.st_dev != stat.st_dev {
+        return Err(refused(from, safe_tree::StableReadError::Changed));
+    }
+    if matches!(trust, TreeTrust::HostOwned) && meta.st_uid != nix::unistd::geteuid().as_raw() {
+        return Err(refused(from, safe_tree::StableReadError::ForeignOwner));
+    }
+    Ok(())
+}
+
+/// A selected entry the security contract refuses (security.md "Host
+/// settings delivery"), named with the reason and what the person can do.
+#[cfg(unix)]
+fn refused(path: &Path, reason: safe_tree::StableReadError) -> EngineError {
+    EngineError::HostEntryRefused {
+        path: path.to_path_buf(),
+        reason,
+    }
 }
 
 #[cfg(unix)]
 fn create_private_dir(path: &Path) -> Result<(), EngineError> {
-    let mut builder = std::fs::DirBuilder::new();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
-    }
-    builder.create(path).map_err(|e| EngineError::io(path, e))
+    use std::os::unix::fs::DirBuilderExt;
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(path)
+        .map_err(|e| EngineError::io(path, e))
 }
 
 #[cfg(unix)]
-fn copy_private_file(input: &mut impl std::io::Read, to: &Path) -> Result<u64, EngineError> {
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut output = options.open(to).map_err(|e| EngineError::io(to, e))?;
+fn copy_private_file(
+    input: &mut impl std::io::Read,
+    to: &Path,
+    executable: bool,
+) -> Result<u64, EngineError> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut output = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(if executable { 0o700 } else { 0o600 })
+        .open(to)
+        .map_err(|e| EngineError::io(to, e))?;
     std::io::copy(input, &mut output).map_err(|e| EngineError::io(to, e))
 }
 
@@ -414,11 +495,195 @@ mod tests {
         Dir(sandbox, path)
     }
 
+    /// Seed `relative` from `home` (resolved as a trusted base, as the
+    /// environment produces it) with every entry selected.
+    fn seed(home: &Path, relative: &str, dest: &Path) -> Result<bool, EngineError> {
+        seed_selected(
+            Some(&TrustedBase::resolve(home)),
+            None,
+            relative,
+            dest,
+            &|_| true,
+        )
+    }
+
+    #[cfg(unix)]
+    fn seed_capped(
+        home: &Path,
+        relative: &str,
+        dest: &Path,
+        max_entries: usize,
+        max_bytes: u64,
+    ) -> Result<bool, EngineError> {
+        seed_selected_capped(
+            Some(&TrustedBase::resolve(home)),
+            None,
+            relative,
+            dest,
+            max_entries,
+            max_bytes,
+            &|_| true,
+        )
+    }
+
+    /// A HOME whose parent the user cannot write (macOS `/Users` is root
+    /// 755) reached through a symlinked ancestor (macOS `/var`, Fedora
+    /// `/home`). Restores write access on drop so the sandbox can clean up.
+    #[cfg(unix)]
+    struct LockedHome {
+        _dir: Dir,
+        locked: std::path::PathBuf,
+        alias_home: std::path::PathBuf,
+    }
+    #[cfg(unix)]
+    impl LockedHome {
+        fn new(populate: impl FnOnce(&Path)) -> Self {
+            use std::os::unix::fs::PermissionsExt;
+            let dir = tempdir();
+            let locked = dir.path().join("locked");
+            let home = locked.join("home");
+            std::fs::create_dir_all(&home).unwrap();
+            populate(&home);
+            std::os::unix::fs::symlink(&locked, dir.path().join("alias")).unwrap();
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o555)).unwrap();
+            let alias_home = dir.path().join("alias/home");
+            Self {
+                _dir: dir,
+                locked,
+                alias_home,
+            }
+        }
+        fn entries(&self) -> Vec<std::ffi::OsString> {
+            let mut names: Vec<_> = std::fs::read_dir(self.locked.join("home"))
+                .unwrap()
+                .map(|e| e.unwrap().file_name())
+                .collect();
+            names.sort();
+            names
+        }
+    }
+    #[cfg(unix)]
+    impl Drop for LockedHome {
+        fn drop(&mut self) {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&self.locked, std::fs::Permissions::from_mode(0o755));
+        }
+    }
+
     #[cfg(unix)]
     #[test]
-    fn run_tree_export_does_not_require_host_uid_ownership() {
-        assert!(foreign_profile_owner(2000, 1000, true));
-        assert!(!foreign_profile_owner(2000, 1000, false));
+    fn host_seeds_read_a_home_with_an_unwritable_parent_through_an_alias() {
+        let home = LockedHome::new(|home| {
+            std::fs::create_dir_all(home.join(".config/opencode")).unwrap();
+            std::fs::write(home.join(".config/opencode/opencode.json"), "{}").unwrap();
+            std::fs::write(home.join(".claude.json"), "{\"a\":1}").unwrap();
+        });
+        let before = home.entries();
+        let dest = tempdir();
+        assert!(seed(&home.alias_home, ".config/opencode", dest.path()).unwrap());
+        assert_eq!(
+            std::fs::read(dest.path().join("opencode.json")).unwrap(),
+            b"{}"
+        );
+
+        // Profile seeding copies from HOME itself, whose parent is locked.
+        let tree = tempdir();
+        std::fs::create_dir(tree.path().join("tree")).unwrap();
+        copy_profile_tree(
+            &TrustedBase::resolve(&home.alias_home),
+            &tree.path().join("tree"),
+            &|p| p == Path::new(".claude.json"),
+            &|_, bytes| Ok(bytes),
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::read(tree.path().join("tree/.claude.json")).unwrap(),
+            b"{\"a\":1}"
+        );
+
+        // A single host file (Claude's global config) is read the same way.
+        assert_eq!(
+            crate::data::fs::skill_dirs::read_host_file(
+                &TrustedBase::resolve(&home.alias_home),
+                ".claude.json"
+            )
+            .unwrap()
+            .unwrap(),
+            b"{\"a\":1}"
+        );
+        // Reading creates nothing beside or inside the host tree.
+        assert_eq!(home.entries(), before);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refusals_name_the_entry_and_the_remedy() {
+        let home = tempdir();
+        let other = tempdir();
+        let cfg = home.path().join(".config/opencode");
+        std::fs::create_dir_all(&cfg).unwrap();
+        std::fs::write(other.path().join("opencode.json"), "{}").unwrap();
+        std::os::unix::fs::symlink(
+            other.path().join("opencode.json"),
+            cfg.join("opencode.json"),
+        )
+        .unwrap();
+        let dest = tempdir();
+        let err = seed(home.path(), ".config/opencode", dest.path())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("opencode.json") && err.contains("regular file"),
+            "{err}"
+        );
+    }
+
+    /// A host-owned file another user owns is refused at once with the
+    /// ownership reason and fix, never retried as "kept changing". A system
+    /// file owned by root stands in for it (nothing here can chown).
+    #[cfg(unix)]
+    #[test]
+    fn a_foreign_owned_host_file_is_refused_with_the_ownership_fix() {
+        // A file another user owns: `/etc/hosts` (root's) for an ordinary
+        // user; as root, a private file handed to `nobody`.
+        let private = tempdir();
+        let base = if nix::unistd::geteuid().is_root() {
+            let file = private.path().join("hosts");
+            std::fs::write(&file, "127.0.0.1 localhost\n").unwrap();
+            nix::unistd::chown(&file, Some(nix::unistd::Uid::from_raw(65534)), None).unwrap();
+            TrustedBase::resolve(private.path())
+        } else {
+            TrustedBase::resolve(Path::new("/etc"))
+        };
+        let err = crate::data::fs::skill_dirs::read_host_file(&base, "hosts")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("hosts")
+                && err.contains("not owned by the current user")
+                && err.contains("chown")
+                && !err.contains("kept changing"),
+            "{err}"
+        );
+    }
+
+    /// The trusted base is resolved once at its source; a link below it (here
+    /// inside the profile store, beneath the data home) is refused rather than
+    /// followed.
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_below_the_trusted_base_is_refused_by_profile_copy() {
+        let data_home = tempdir();
+        let elsewhere = tempdir();
+        std::fs::create_dir_all(elsewhere.path().join("tree")).unwrap();
+        std::fs::write(elsewhere.path().join("tree/.claude.json"), "{}").unwrap();
+        std::fs::create_dir_all(data_home.path().join("profiles")).unwrap();
+        std::os::unix::fs::symlink(elsewhere.path(), data_home.path().join("profiles/g-1"))
+            .unwrap();
+        let source = TrustedBase::resolve(data_home.path()).beneath("profiles/g-1/tree");
+        let dest = tempdir();
+        assert!(copy_profile_tree(&source, dest.path(), &|_| true, &|_, b| Ok(b)).is_err());
+        assert_eq!(std::fs::read_dir(dest.path()).unwrap().count(), 0);
     }
 
     #[cfg(unix)]
@@ -434,7 +699,7 @@ mod tests {
         std::fs::write(cfg.join("agent/review.md"), "review").unwrap();
         std::fs::write(cfg.join("node_modules/pkg/index.js"), "x").unwrap();
 
-        seed_from_home(Some(home.path()), ".config/opencode", dest.path()).unwrap();
+        seed(home.path(), ".config/opencode", dest.path()).unwrap();
 
         assert_eq!(
             std::fs::read_to_string(dest.path().join("opencode.json")).unwrap(),
@@ -444,7 +709,6 @@ mod tests {
         assert!(!dest.path().join("node_modules").exists());
         assert!(!dest.path().join(".git").exists());
         assert!(std::fs::symlink_metadata(dest.path().join("linked")).is_err());
-        #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
@@ -463,8 +727,8 @@ mod tests {
     fn missing_host_directory_or_home_starts_empty() {
         let home = tempdir();
         let dest = tempdir();
-        seed_from_home(Some(home.path()), ".config/opencode", dest.path()).unwrap();
-        seed_from_home(None, ".config/opencode", dest.path()).unwrap();
+        assert!(!seed(home.path(), ".config/opencode", dest.path()).unwrap());
+        assert!(!seed_selected(None, None, ".config/opencode", dest.path(), &|_| true).unwrap());
         assert_eq!(std::fs::read_dir(dest.path()).unwrap().count(), 0);
     }
 
@@ -477,7 +741,7 @@ mod tests {
         std::fs::create_dir_all(home.path().join(".config")).unwrap();
         std::os::unix::fs::symlink(elsewhere.path(), home.path().join(".config/opencode")).unwrap();
         let dest = tempdir();
-        assert!(seed_from_home(Some(home.path()), ".config/opencode", dest.path()).is_err());
+        assert!(seed(home.path(), ".config/opencode", dest.path()).is_err());
         assert_eq!(std::fs::read_dir(dest.path()).unwrap().count(), 0);
     }
 
@@ -491,21 +755,15 @@ mod tests {
             std::fs::write(cfg.join(format!("f{i}")), "0123456789").unwrap();
         }
         let dest = tempdir();
-        let err = seed_with_caps(
-            Some(home.path()),
-            ".config/opencode",
-            dest.path(),
-            3,
-            1 << 20,
-        )
-        .unwrap_err()
-        .to_string();
+        let err = seed_capped(home.path(), ".config/opencode", dest.path(), 3, 1 << 20)
+            .unwrap_err()
+            .to_string();
         assert!(
             err.contains("~/.config/opencode") && err.contains("3 entries"),
             "{err}"
         );
         let dest = tempdir();
-        let err = seed_with_caps(Some(home.path()), ".config/opencode", dest.path(), 100, 25)
+        let err = seed_capped(home.path(), ".config/opencode", dest.path(), 100, 25)
             .unwrap_err()
             .to_string();
         assert!(
@@ -519,10 +777,7 @@ mod tests {
         let home = tempdir();
         let dest = tempdir();
         for bad in [".ssh", "../x", "/etc", "", ".config/gh"] {
-            assert!(
-                seed_from_home(Some(home.path()), bad, dest.path()).is_err(),
-                "{bad}"
-            );
+            assert!(seed(home.path(), bad, dest.path()).is_err(), "{bad}");
         }
     }
     #[cfg(unix)]
@@ -541,7 +796,7 @@ mod tests {
             std::fs::write(root.join("opencode/private-key"), "canary").unwrap();
             symlink(&root, home.path().join(".config")).unwrap();
             let dest = tempdir();
-            assert!(seed_from_home(Some(home.path()), ".config/opencode", dest.path()).is_err());
+            assert!(seed(home.path(), ".config/opencode", dest.path()).is_err());
             assert!(!dest.path().join("private-key").exists());
         }
         let home = tempdir();
@@ -552,7 +807,7 @@ mod tests {
         )
         .unwrap();
         let dest = tempdir();
-        assert!(seed_from_home(Some(home.path()), ".config/opencode", dest.path()).is_err());
+        assert!(seed(home.path(), ".config/opencode", dest.path()).is_err());
     }
 
     #[cfg(unix)]
@@ -565,7 +820,7 @@ mod tests {
             std::fs::create_dir_all(&cfg).unwrap();
             std::os::unix::fs::symlink(other.path(), cfg.join(name)).unwrap();
             let dest = tempdir();
-            assert!(seed_from_home(Some(home.path()), ".config/opencode", dest.path()).is_err());
+            assert!(seed(home.path(), ".config/opencode", dest.path()).is_err());
         }
     }
 
@@ -575,13 +830,14 @@ mod tests {
         let cfg = home.path().join(".config/opencode");
         std::fs::create_dir_all(&cfg).unwrap();
         let dest = tempdir();
-        assert!(seed_with_data_home(
-            Some(home.path()),
+        assert!(seed_selected_capped(
+            Some(&TrustedBase::resolve(home.path())),
             Some(&cfg),
             ".config/opencode",
             dest.path(),
             100,
-            1000
+            1000,
+            &|_| true,
         )
         .is_err());
     }
@@ -593,7 +849,11 @@ mod tests {
         let cfg = home.path().join(".config/opencode");
         std::fs::create_dir_all(&cfg).unwrap();
         std::fs::write(cfg.join("policy"), "old").unwrap();
-        let pinned = open_seed_root(home.path(), Path::new(".config/opencode")).unwrap();
+        let pinned = safe_tree::platform::open_host_dir(
+            &TrustedBase::resolve(home.path()),
+            Path::new(".config/opencode"),
+        )
+        .unwrap();
         std::fs::remove_file(cfg.join("policy")).unwrap();
         std::os::unix::fs::symlink("/etc/passwd", cfg.join("policy")).unwrap();
         let dest = tempdir();
@@ -602,9 +862,20 @@ mod tests {
             bytes: 0,
             max_entries: 100,
             max_bytes: 1000,
+            max_file_bytes: 1000,
             root: "fixture".into(),
+            trust: TreeTrust::HostOwned,
         };
-        assert!(copy_dir(pinned, &cfg, dest.path(), &mut budget).is_err());
+        assert!(copy_selected_dir(
+            &pinned,
+            &cfg,
+            dest.path(),
+            &mut budget,
+            Path::new(""),
+            &|_| true,
+            &|_, b| Ok(b),
+        )
+        .is_err());
         assert!(!dest.path().join("policy").exists());
     }
 }

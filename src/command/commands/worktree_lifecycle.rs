@@ -6,6 +6,7 @@
 //! directory and runs steps in it; it does not know whether that directory
 //! is a worktree or the main checkout.
 
+use crate::data::project::ProjectErrorCode;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -17,6 +18,9 @@ use crate::data::message::{MessageLevel, UserMessage};
 use crate::data::project::worktree_guard::{PrelaunchWorktree, WorktreeAdoptions, WorktreeOrigin};
 use crate::engine::error::{EngineError, MergeFailedDetail};
 use crate::engine::git::{squash_commit_message, GitEngine, GitFrontend};
+
+mod recreate;
+use recreate::RecreateCheckout;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PreWorktreeDecision {
@@ -49,31 +53,6 @@ pub enum ExistingWorktreeChoice {
     /// `Resume` (not asked twice); headless hosts answer their profile
     /// (API `Fail`, squad and piped CLI `Resume`).
     ResumeAccepted,
-}
-
-pub const EXISTING_WORKTREE_TITLE: &str = "Existing worktree";
-pub const EXISTING_WORKTREE_KEYS: &[(char, &str)] = &[
-    ('r', "Resume"),
-    ('n', "Recreate (discard branch and commits)"),
-];
-
-/// Body of the existing-worktree dialog. The frontend only renders it.
-pub fn existing_worktree_body(path: &Path, branch: &str) -> String {
-    format!(
-        "Worktree exists at {path} (branch: {branch}).\n\nResume keeps it as it is. \
-         Recreate deletes the worktree and the branch '{branch}' with all of its commits, \
-         then starts from the current HEAD.",
-        path = path.display(),
-    )
-}
-
-/// One-line existing-worktree prompt for line-oriented frontends.
-pub fn existing_worktree_prompt_line(path: &Path, branch: &str) -> String {
-    format!(
-        "awman: worktree {} already exists for branch {branch}. \
-         [r]esume / [R]ecreate (deletes the branch and its commits)?",
-        path.display(),
-    )
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -116,52 +95,50 @@ pub struct FinalizePolicy {
     pub on_merge_failure: Option<OnMergeFailure>,
 }
 
-/// Title of the dirty-merge-target dialog. Dialog copy lives here so the
-/// frontends only render it.
-pub const DIRTY_MERGE_TARGET_TITLE: &str = "Merge target has uncommitted changes";
+/// An answer to the uncommitted-files question asked before a worktree is
+/// created (`command::prompts::pre_worktree_uncommitted`). `Commit` asks for
+/// the commit message next.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PreWorktreeChoice {
+    Commit,
+    UseLastCommit,
+    Abort,
+}
 
-/// Shared choice and text-input copy for every interactive host.
-pub const DIRTY_MERGE_TARGET_KEYS: &[(char, &str)] =
-    &[('c', "Commit first"), ('s', "Stash"), ('a', "Abort")];
-pub const DIRTY_COMMIT_TITLE: &str = "Commit message";
-pub const DIRTY_COMMIT_PROMPT: &str = "Enter commit message (or press Enter to accept):";
-
-/// Only a submitted text response authorizes a commit; cancellation aborts.
-pub fn dirty_target_commit_message(
-    submitted: Option<&str>,
-    suggested: &str,
-) -> DirtyMergeTargetDecision {
-    match submitted {
-        Some(text) => DirtyMergeTargetDecision::Commit {
-            message: if text.trim().is_empty() {
-                suggested.into()
-            } else {
-                text.trim().into()
-            },
-        },
-        None => DirtyMergeTargetDecision::Abort,
+impl PreWorktreeChoice {
+    /// The decision, given the answer to the commit-message question
+    /// (`None` when it was dismissed). Only a submitted message authorizes a
+    /// commit; a dismissed one aborts.
+    pub fn decide(self, message: Option<String>) -> PreWorktreeDecision {
+        match (self, message) {
+            (Self::Commit, Some(message)) => PreWorktreeDecision::Commit { message },
+            (Self::UseLastCommit, _) => PreWorktreeDecision::UseLastCommit,
+            (Self::Commit, None) | (Self::Abort, _) => PreWorktreeDecision::Abort,
+        }
     }
 }
 
-/// Body of the dirty-merge-target dialog: the target branch and a listing of
-/// the dirty files (at most ten, then a count of the rest).
-pub fn dirty_merge_target_body(target_branch: &str, files: &[String]) -> String {
-    let mut body = format!(
-        "'{target_branch}' has {} uncommitted file(s); merging into it now could overwrite or mix in your edits:\n\n",
-        files.len()
-    );
-    body.push_str(
-        &files
-            .iter()
-            .take(10)
-            .cloned()
-            .collect::<Vec<_>>()
-            .join("\n"),
-    );
-    if files.len() > 10 {
-        body.push_str(&format!("\n... and {} more", files.len() - 10));
+/// An answer to the dirty-merge-target question
+/// (`command::prompts::dirty_merge_target`). `Commit` asks for the commit
+/// message next.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DirtyMergeTargetChoice {
+    Commit,
+    Stash,
+    Abort,
+}
+
+impl DirtyMergeTargetChoice {
+    /// The decision, given the answer to the commit-message question
+    /// (`None` when it was dismissed). Only a submitted message authorizes a
+    /// commit; a dismissed one aborts the merge.
+    pub fn decide(self, message: Option<String>) -> DirtyMergeTargetDecision {
+        match (self, message) {
+            (Self::Commit, Some(message)) => DirtyMergeTargetDecision::Commit { message },
+            (Self::Stash, _) => DirtyMergeTargetDecision::Stash,
+            (Self::Commit, None) | (Self::Abort, _) => DirtyMergeTargetDecision::Abort,
+        }
     }
-    body
 }
 
 /// Everything a frontend and the merge-fix prompt need about a failed
@@ -200,12 +177,6 @@ impl MergeFailure {
     /// than failing before it started (retry the command instead).
     pub fn merge_started(&self) -> bool {
         self.merge_in_progress || !self.unmerged_paths.is_empty()
-    }
-
-    /// Title of the launch-merge-fix-agent dialog. Dialog copy is built here
-    /// so TUI, CLI and API render the same words.
-    pub fn prompt_title(&self) -> String {
-        "Launch an agent to fix the merge? [y/N]".to_string()
     }
 
     /// Body of the launch-merge-fix-agent dialog: the failed command, its
@@ -287,6 +258,7 @@ pub struct PostWorkflowWorktreePrompt {
 pub trait WorktreeLifecycleFrontend: GitFrontend + Send + Sync {
     fn ask_pre_worktree_uncommitted_files(
         &mut self,
+        repository: &std::path::Path,
         files: &[String],
         suggested_message: &str,
     ) -> Result<PreWorktreeDecision, CommandError>;
@@ -340,8 +312,7 @@ pub trait WorktreeLifecycleFrontend: GitFrontend + Send + Sync {
 
     /// A merge-back failed (and `report_merge_conflict` has been called).
     /// `true` launches an agent to fix it; `false` keeps the worktree and
-    /// leaves the merge for the user. Render `failure.prompt_title()` and
-    /// `failure.prompt_body(..)`.
+    /// leaves the merge for the user. Ask `command::prompts::merge_fix_launch`.
     fn ask_launch_merge_fix_agent(&mut self, failure: &MergeFailure) -> Result<bool, CommandError>;
 
     fn confirm_worktree_cleanup(&mut self, branch: &str, path: &Path)
@@ -363,9 +334,11 @@ pub struct WorktreeLifecycle {
     branch: String,
     /// Set when the last preparation added the worktree (it did not reuse one).
     created: Option<CreatedWorktree>,
-    /// Other checkouts of the same project run (slug, path). Recreate is
-    /// refused while any exists, before the primary is touched.
-    recreate_blockers: Vec<(String, PathBuf)>,
+    /// The source checkout's uncommitted files were already reviewed for
+    /// this run, so neither preparation nor the secondaries ask again.
+    source_status_resolved: bool,
+    /// The whole project run's checkout set, verified together before recreation.
+    project_recreation: Vec<RecreateCheckout>,
 }
 
 /// Record that this launch uses a worktree it did not create, so the launch
@@ -477,7 +450,8 @@ impl WorktreeLifecycle {
                     worktree_path: path,
                     branch: crate::data::checkout_paths::awman_branch_name(name),
                     created: None,
-                    recreate_blockers: Vec::new(),
+                    source_status_resolved: false,
+                    project_recreation: Vec::new(),
                     finalization: Default::default(),
                 })
             }
@@ -499,7 +473,8 @@ impl WorktreeLifecycle {
             worktree_path,
             branch,
             created: None,
-            recreate_blockers: Vec::new(),
+            source_status_resolved: false,
+            project_recreation: Vec::new(),
             finalization: Default::default(),
         })
     }
@@ -519,7 +494,8 @@ impl WorktreeLifecycle {
             worktree_path,
             branch,
             created: None,
-            recreate_blockers: Vec::new(),
+            source_status_resolved: false,
+            project_recreation: Vec::new(),
             finalization: Default::default(),
         })
     }
@@ -599,12 +575,13 @@ impl WorktreeLifecycle {
         Ok(explicit != Some(ExistingWorktreeDecision::Recreate))
     }
 
-    pub async fn prepare(
+    /// Blocking (Git and the user's answers): async callers run it on the
+    /// blocking pool.
+    pub fn prepare(
         &mut self,
         frontend: &mut dyn WorktreeLifecycleFrontend,
     ) -> Result<PathBuf, CommandError> {
         self.prepare_with_existing(frontend, ExistingWorktreeChoice::Ask)
-            .await
     }
 
     /// [`Self::prepare`], with the existing-worktree question possibly
@@ -618,7 +595,7 @@ impl WorktreeLifecycle {
     /// `Recreate` deletes the worktree, and with it the state the accepted
     /// resume just rewound. Headless hosts still answer that case from their
     /// profile (WI 0134), so the API fails closed. `Ask` asks as usual.
-    pub async fn prepare_with_existing(
+    pub fn prepare_with_existing(
         &mut self,
         frontend: &mut dyn WorktreeLifecycleFrontend,
         choice: ExistingWorktreeChoice,
@@ -630,7 +607,15 @@ impl WorktreeLifecycle {
                 text: "current HEAD is detached; the new worktree branch may target an unexpected commit".to_string(),
             });
         }
-        if self.worktree_path.exists() {
+        // Explicit recreation can also recover a partially removed run whose
+        // primary is gone but whose secondary checkouts still exist.
+        if self.worktree_path.exists()
+            || (choice == ExistingWorktreeChoice::Explicit(ExistingWorktreeDecision::Recreate)
+                && self
+                    .project_recreation
+                    .iter()
+                    .any(|checkout| std::fs::symlink_metadata(&checkout.path).is_ok()))
+        {
             let decision = match choice {
                 ExistingWorktreeChoice::Explicit(d) => d,
                 ExistingWorktreeChoice::Ask => {
@@ -649,40 +634,29 @@ impl WorktreeLifecycle {
                     return Ok(self.worktree_path.clone());
                 }
                 ExistingWorktreeDecision::Recreate => {
-                    // Recreating one repository of a project run would discard
-                    // its branch and then collide with the old run's other
-                    // checkouts. Refuse before anything is deleted.
-                    let blockers: Vec<String> = self
-                        .recreate_blockers
-                        .iter()
-                        .filter(|(_, path)| path.exists())
-                        .map(|(slug, path)| format!("'{slug}' at {}", path.display()))
-                        .collect();
-                    if !blockers.is_empty() {
-                        return Err(CommandError::ProjectUnavailable {
-                            name: self.worktree_path.display().to_string(),
-                            code: "project_worktree_recreate_blocked",
-                            reason: format!(
-                                "recreating this run would discard its primary worktree while the \
-                                 previous run's checkouts of other repositories still exist ({}); \
-                                 resume the run, or review and remove those checkouts first",
-                                blockers.join(", ")
-                            ),
-                        });
+                    // Resolve cancellation before discarding any previous work.
+                    self.resolve_source_status(frontend)?;
+                    if self.project_recreation.is_empty() {
+                        self.git_engine
+                            .validate_worktree_owner(&self.git_root, &self.worktree_path)?;
+                        self.git_engine.delete_recreated_branch_logged(
+                            &self.git_root,
+                            &self.worktree_path,
+                            &self.branch,
+                            frontend,
+                        )?;
+                        self.git_engine.remove_worktree_logged(
+                            &self.git_root,
+                            &self.worktree_path,
+                            frontend,
+                        )?;
+                    } else {
+                        recreate::remove_project_checkouts(
+                            &self.git_engine,
+                            &self.project_recreation,
+                            frontend,
+                        )?;
                     }
-                    self.git_engine
-                        .validate_worktree_owner(&self.git_root, &self.worktree_path)?;
-                    self.git_engine.delete_recreated_branch_logged(
-                        &self.git_root,
-                        &self.worktree_path,
-                        &self.branch,
-                        frontend,
-                    )?;
-                    self.git_engine.remove_worktree_logged(
-                        &self.git_root,
-                        &self.worktree_path,
-                        frontend,
-                    )?;
                 }
                 ExistingWorktreeDecision::Fail => {
                     return Err(CommandError::WorktreeExists {
@@ -692,22 +666,7 @@ impl WorktreeLifecycle {
                 }
             }
         }
-        // Always check for dirty state before creating a new worktree,
-        // regardless of whether we're creating fresh or recreating.
-        let files = self
-            .git_engine
-            .uncommitted_files_logged(&self.git_root, frontend)?;
-        if !files.is_empty() {
-            let suggested = format!("WIP: pre-worktree commit for {}", self.branch);
-            match frontend.ask_pre_worktree_uncommitted_files(&files, &suggested)? {
-                PreWorktreeDecision::Commit { message } => {
-                    self.git_engine
-                        .commit_all_logged(&self.git_root, &message, frontend)?;
-                }
-                PreWorktreeDecision::UseLastCommit => {}
-                PreWorktreeDecision::Abort => return Err(CommandError::Aborted),
-            }
-        }
+        self.resolve_source_status(frontend)?;
         let mut branch_created = false;
         let mut creation_commit = None;
         add_unadopted_worktree(&self.git_engine, &self.worktree_path, || {
@@ -728,6 +687,32 @@ impl WorktreeLifecycle {
         });
         frontend.report_worktree_created(&self.worktree_path, &self.branch);
         Ok(self.worktree_path.clone())
+    }
+
+    /// Resolve a source checkout before allocating any of a project's worktrees.
+    fn resolve_source_status(
+        &mut self,
+        frontend: &mut dyn WorktreeLifecycleFrontend,
+    ) -> Result<(), CommandError> {
+        if self.source_status_resolved {
+            return Ok(());
+        }
+        let files = self
+            .git_engine
+            .uncommitted_files_logged(&self.git_root, frontend)?;
+        if !files.is_empty() {
+            let suggested = format!("WIP: pre-worktree commit for {}", self.branch);
+            match frontend.ask_pre_worktree_uncommitted_files(&self.git_root, &files, &suggested)? {
+                PreWorktreeDecision::Commit { message } => {
+                    self.git_engine
+                        .commit_all_logged(&self.git_root, &message, frontend)?;
+                }
+                PreWorktreeDecision::UseLastCommit => {}
+                PreWorktreeDecision::Abort => return Err(CommandError::Aborted),
+            }
+        }
+        self.source_status_resolved = true;
+        Ok(())
     }
 
     /// Check the merge target (the parent checkout) for uncommitted changes
@@ -820,7 +805,7 @@ impl WorktreeLifecycle {
     /// worktree is kept and the merge left for the user, today's behaviour)
     /// or `Ok(MergeFixRequested)`, after which the caller runs the merge-fix
     /// agent and calls [`Self::complete_merge_after_fix`].
-    pub async fn finalize(
+    pub fn finalize(
         &self,
         frontend: &mut dyn WorktreeLifecycleFrontend,
         had_error: bool,
@@ -994,7 +979,7 @@ impl WorktreeLifecycle {
     /// unresolved merge is an error here, while a declined agent is `Ok`, is
     /// deliberate: declining is today's behaviour; a fix the user asked for
     /// that did not work must end the command as failed.
-    pub async fn complete_merge_after_fix(
+    pub fn complete_merge_after_fix(
         &self,
         frontend: &mut dyn WorktreeLifecycleFrontend,
         failure: &MergeFailure,
@@ -1269,7 +1254,7 @@ impl ProjectRunLease {
     pub fn acquire(git: &GitEngine, primary_worktree: &Path) -> Result<Self, CommandError> {
         let busy = || CommandError::ProjectUnavailable {
             name: primary_worktree.display().to_string(),
-            code: "workflow_run_in_progress",
+            code: ProjectErrorCode::WorkflowRunInProgress,
             reason: format!(
                 "another awman invocation is using the worktrees at {}; wait for it to finish",
                 primary_worktree.display()
@@ -1315,7 +1300,7 @@ impl ProjectRunLease {
 ///
 /// The primary binding keeps the existing [`WorktreeLifecycle`] (its
 /// prompts, resume choice and merge/push/PR finalization). Secondary bindings
-/// are prepared without prompts and are never merged or pushed automatically.
+/// share the source-status review and are never merged or pushed automatically.
 /// Unchanged attempt-owned secondaries may be removed; others are reported.
 pub struct ProjectWorktreeSet {
     git: Arc<GitEngine>,
@@ -1326,13 +1311,25 @@ pub struct ProjectWorktreeSet {
     _lease: Option<ProjectRunLease>,
 }
 
-impl ProjectWorktreeSet {
-    /// Decide the worktree for every binding before anything is created.
+/// A named project run's worktrees, decided but not yet owned.
+///
+/// Planning has no side effects, so a caller that must ask questions or admit
+/// agents first (a dynamic run decides whether it resumes before admission)
+/// plans, reads the primary lifecycle, and takes the lease with
+/// [`Self::lease`] only once the run is admitted.
+pub struct ProjectWorktreePlan {
+    git: Arc<GitEngine>,
+    run_id: uuid::Uuid,
+    entries: Vec<ProjectWorktreeEntry>,
+}
+
+impl ProjectWorktreePlan {
+    /// Decide the worktree for every binding. Nothing is created or locked.
     ///
     /// A read-only run mounts the direct checkouts (no entries). A writable
     /// run refuses any plain-directory binding (`project_worktree_plain_directory`)
     /// because it cannot be isolated.
-    pub fn plan(
+    pub fn new(
         git: Arc<GitEngine>,
         pin: &crate::data::project::ProjectPin,
         run_id: uuid::Uuid,
@@ -1360,31 +1357,56 @@ impl ProjectWorktreeSet {
                 });
             }
         }
-        let secondaries: Vec<(String, PathBuf)> = entries
+        let recreation = entries
             .iter()
-            .filter(|e| !e.is_primary)
-            .map(|e| (e.slug.clone(), e.lifecycle.worktree_path().to_path_buf()))
+            .map(|entry| RecreateCheckout {
+                slug: entry.slug.clone(),
+                root: entry.original_root.clone(),
+                path: entry.lifecycle.worktree_path().to_path_buf(),
+                branch: entry.lifecycle.branch().to_string(),
+            })
             .collect();
         if let Some(primary) = entries.iter_mut().find(|e| e.is_primary) {
-            primary.lifecycle.recreate_blockers = secondaries;
+            primary.lifecycle.project_recreation = recreation;
         }
-        // Own the run before anything is created, resumed or adopted.
-        let lease = match entries.iter().find(|e| e.is_primary) {
-            Some(primary) => Some(ProjectRunLease::acquire(
-                &git,
-                primary.lifecycle.worktree_path(),
-            )?),
-            None => None,
-        };
         Ok(Self {
             git,
             run_id,
             entries,
+        })
+    }
+
+    /// The primary binding's lifecycle, for the questions a run asks before
+    /// it owns anything; `None` for a read-only run. The leased set keeps the
+    /// one the run prepares and finalizes.
+    pub fn primary(&self) -> Option<&WorktreeLifecycle> {
+        self.entries
+            .iter()
+            .find(|e| e.is_primary)
+            .map(|e| &e.lifecycle)
+    }
+
+    /// Own the run before anything is created, resumed or adopted. A second
+    /// invocation of the same run is refused here.
+    pub fn lease(self) -> Result<ProjectWorktreeSet, CommandError> {
+        let lease = match self.entries.iter().find(|e| e.is_primary) {
+            Some(primary) => Some(ProjectRunLease::acquire(
+                &self.git,
+                primary.lifecycle.worktree_path(),
+            )?),
+            None => None,
+        };
+        Ok(ProjectWorktreeSet {
+            git: self.git,
+            run_id: self.run_id,
+            entries: self.entries,
             checkouts: Vec::new(),
             _lease: lease,
         })
     }
+}
 
+impl ProjectWorktreeSet {
     pub fn run_id(&self) -> uuid::Uuid {
         self.run_id
     }
@@ -1394,8 +1416,8 @@ impl ProjectWorktreeSet {
         !self.entries.is_empty()
     }
 
-    /// The primary binding's lifecycle, for the existing prompting prepare
-    /// and finalize paths. `None` for a read-only run.
+    /// The primary binding's lifecycle, as [`Self::prepare`] left it, for
+    /// finalization. `None` for a read-only run.
     pub fn primary_lifecycle(&self) -> Option<WorktreeLifecycle> {
         self.entries
             .iter()
@@ -1408,35 +1430,55 @@ impl ProjectWorktreeSet {
         &self.checkouts
     }
 
-    /// Prepare every binding: the primary through [`WorktreeLifecycle::prepare_with_existing`]
-    /// (with its usual questions), then every secondary. On the first failure
-    /// everything this call created and left unused is removed again; dirty,
-    /// committed-to or pre-existing worktrees are kept and reported.
-    pub async fn prepare(
+    /// Review every source in binding order before creating any checkout.
+    /// Each repository gets its own decision, including the primary; headless
+    /// frontends apply their existing policy separately to each repository.
+    pub fn resolve_source_statuses(
+        &mut self,
+        frontend: &mut dyn WorktreeLifecycleFrontend,
+    ) -> Result<(), CommandError> {
+        for entry in &mut self.entries {
+            entry.lifecycle.resolve_source_status(frontend)?;
+        }
+        Ok(())
+    }
+
+    /// Prepare every binding, the one path a run takes: review every
+    /// source, prepare the primary through
+    /// [`WorktreeLifecycle::prepare_with_existing`] (with its usual
+    /// questions), then every secondary. `resumed` says the run resumes saved
+    /// work. Returns the primary checkout and the guard that records what this
+    /// attempt created until a container owns the checkouts
+    /// ([`Self::checkouts`]); on the first failure everything this call
+    /// created and left unused is removed again, and dirty, committed-to or
+    /// pre-existing worktrees are kept and reported. `None` for a read-only
+    /// run, which isolates nothing. Blocking: async callers run it on the
+    /// blocking pool.
+    pub fn prepare(
         &mut self,
         frontend: &mut dyn WorktreeLifecycleFrontend,
         choice: ExistingWorktreeChoice,
-    ) -> Result<Vec<crate::data::project::RepoCheckout>, CommandError> {
+        resumed: bool,
+    ) -> Result<Option<(PathBuf, PrelaunchWorktreeGuard)>, CommandError> {
         let Some(index) = self.entries.iter().position(|e| e.is_primary) else {
-            return Ok(Vec::new());
+            return Ok(None);
         };
+        self.resolve_source_statuses(frontend)?;
         let path = self.entries[index]
             .lifecycle
-            .prepare_with_existing(frontend, choice)
-            .await?;
+            .prepare_with_existing(frontend, choice)?;
         let created = self.entries[index].lifecycle.created_worktree().cloned();
-        let (checkouts, guard) = self.after_primary_guarded(
+        let (_, guard) = self.after_primary_guarded(
             PrimaryWorktree {
-                path,
+                path: path.clone(),
                 reused: created.is_none(),
                 branch: Some(self.entries[index].lifecycle.branch().to_string()),
                 created,
-                resumed: choice == ExistingWorktreeChoice::ResumeAccepted,
+                resumed,
             },
             frontend,
         )?;
-        guard.transfer();
-        Ok(checkouts)
+        Ok(Some((path, guard)))
     }
 
     /// Record a primary worktree that the caller prepared through its own
@@ -1579,12 +1621,12 @@ impl ProjectWorktreeSet {
                     return Err(match error {
                         CommandError::WorktreeExists { .. } => error,
                         CommandError::ProjectUnavailable {
-                            code: "project_worktree_branch_mismatch",
+                            code: ProjectErrorCode::ProjectWorktreeBranchMismatch,
                             ..
                         } => error,
                         other => CommandError::ProjectUnavailable {
                             name: entry.slug.clone(),
-                            code: "project_worktree_failed",
+                            code: ProjectErrorCode::ProjectWorktreeFailed,
                             reason: format!(
                                 "preparing the worktree for repository '{}' failed: {other}",
                                 entry.slug
@@ -1652,7 +1694,7 @@ impl ProjectWorktreeSet {
             if on.as_deref() != Some(entry.lifecycle.branch()) {
                 return Err(CommandError::ProjectUnavailable {
                     name: entry.slug.clone(),
-                    code: "project_worktree_branch_mismatch",
+                    code: ProjectErrorCode::ProjectWorktreeBranchMismatch,
                     reason: format!(
                         "the worktree for repository '{}' at {} is on {} instead of the run branch {}; switch it back or remove it before resuming",
                         entry.slug,
@@ -1678,7 +1720,7 @@ impl ProjectWorktreeSet {
         let dirty = self
             .git
             .uncommitted_files_logged(&entry.original_root, sink)?;
-        if !dirty.is_empty() {
+        if !dirty.is_empty() && !entry.lifecycle.source_status_resolved {
             sink.write_message(UserMessage {
                 level: MessageLevel::Warning,
                 text: format!(

@@ -13,6 +13,7 @@ use crate::command::{
     dispatch::catalogue::{CommandSpec, FrontendKind},
     error::CommandError,
 };
+use crate::data::project::ProjectErrorCode;
 use crate::data::project::{
     BindingSource, ProjectMembership, ProjectRecord, ProjectStatus, ProjectStore, ProjectStoreError,
 };
@@ -42,7 +43,7 @@ pub struct ProjectSelector<'a> {
     pub local_owner: bool,
 }
 
-fn refuse(code: &'static str, message: impl Into<String>) -> CommandError {
+fn refuse(code: ProjectErrorCode, message: impl Into<String>) -> CommandError {
     CommandError::Project(crate::command::error::ProjectOpErrorData {
         code,
         message: message.into(),
@@ -75,7 +76,7 @@ impl ProjectSelector<'_> {
         };
         if selector.is_empty() {
             return Err(refuse(
-                "project_selector_invalid",
+                ProjectErrorCode::ProjectSelectorInvalid,
                 "--project needs a project name or ID",
             ));
         }
@@ -86,9 +87,9 @@ impl ProjectSelector<'_> {
         let local_frontend = matches!(self.frontend, FrontendKind::Cli);
         if !local_frontend || !self.local_owner {
             return Err(refuse(
-                "project_binding_unauthorized",
-                "--project is a local-owner option: run the command from a shell or the TUI on \
-                 this machine, or open a tab in the project",
+                ProjectErrorCode::ProjectBindingUnauthorized,
+                "--project is a local-owner option: run the `awman` command from a shell on the \
+                 machine that owns the project",
             ));
         }
         let store = ProjectStore::from_env(session.env())?;
@@ -104,7 +105,7 @@ impl ProjectSelector<'_> {
                 return Ok(());
             }
             return Err(refuse(
-                "project_selector_conflict",
+                ProjectErrorCode::ProjectSelectorConflict,
                 format!(
                     "this session already belongs to another project; --project {} cannot move it",
                     record.metadata.name
@@ -118,7 +119,7 @@ impl ProjectSelector<'_> {
         };
         session
             .set_project_membership(membership)
-            .map_err(|e| refuse("project_unavailable", e.to_string()))
+            .map_err(|e| refuse(ProjectErrorCode::ProjectUnavailable, e.to_string()))
     }
 }
 
@@ -140,7 +141,7 @@ pub fn resolve(store: &ProjectStore, selector: &str) -> Result<ProjectRecord, Co
         {
             CommandError::ProjectUnavailable {
                 name: selector.to_string(),
-                code: "project_name_conflict",
+                code: ProjectErrorCode::ProjectNameConflict,
                 reason: format!(
                     "more than one project is named {selector}; select it by ID (see `awman project list`)"
                 ),

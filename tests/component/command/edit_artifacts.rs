@@ -3,10 +3,10 @@
 //! fake run is held, then releases it to exercise real save/validation paths.
 use crate::support;
 use awman::command::commands::edit::{
-    EditArtifactFlags, EditCommand, EditCommandFrontend, EditCommonFlags, EditSubcommand,
+    EditArtifactFlags, EditCommand, EditCommandFrontend, EditCommonFlags, EditError, EditSubcommand,
 };
 use awman::command::commands::{
-    agent_auth::*, agent_setup::*, agent_trust::AgentTrustFrontend, mount_scope::*, Command,
+    agent_setup::*, agent_trust::AgentTrustFrontend, mount_scope::*, Command,
 };
 use awman::command::dispatch::Engines;
 use awman::command::error::CommandError;
@@ -31,6 +31,7 @@ struct Messages(
     Arc<Mutex<Vec<String>>>,
     Option<MountScopeDecision>,
     Arc<Mutex<usize>>,
+    Arc<Mutex<Vec<bool>>>,
 );
 struct Front(Messages);
 impl UserMessageSink for Front {
@@ -45,36 +46,33 @@ impl MountScopeFrontend for Front {
         Ok(self.0 .1.unwrap_or(MountScopeDecision::MountGitRoot))
     }
 }
-impl AgentSetupFrontend for Front {
-    fn ask_agent_setup(
-        &mut self,
-        _: &AgentName,
-        _: &AgentName,
-        _: bool,
-        _: bool,
-    ) -> Result<AgentSetupDecision, CommandError> {
-        Ok(AgentSetupDecision::Abort)
-    }
-    fn record_fallback(&mut self, _: &AgentName, _: &AgentName) {}
-}
-impl AgentAuthFrontend for Front {
-    fn ask_agent_auth_consent(
-        &mut self,
-        _: &AgentName,
-        _: &[&str],
-    ) -> Result<AgentAuthDecision, CommandError> {
-        Ok(AgentAuthDecision::DeclineOnce)
-    }
-}
 impl HasAgentFrontend for Front {
     fn container_frontend(&mut self) -> Box<dyn AgentFrontend> {
+        Box::new(Piped)
+    }
+    fn container_frontend_for_pty(&mut self) -> Box<dyn AgentFrontend> {
         Box::new(Piped)
     }
 }
 impl AgentTrustFrontend for Front {}
 impl AgentLaunchFrontend for Front {
     fn set_pty_active(&mut self, _: bool) {}
+    fn automation_host(
+        &self,
+    ) -> Result<
+        awman::command::automation::launch::AutomationHosting,
+        awman::command::error::CommandError,
+    > {
+        Ok(awman::command::automation::launch::AutomationHosting::Foreground)
+    }
+    /// The frontend decides piped versus PTY I/O; record that the launch
+    /// took its session I/O.
+    fn begin_agent_session(&mut self) -> Box<dyn AgentFrontend> {
+        self.0 .3.lock().unwrap().push(true);
+        Box::new(Piped)
+    }
 }
+impl awman::command::launch::LaunchReports for Front {}
 impl EditCommandFrontend for Front {}
 impl awman::command::work_item::spec_service::NewSpecFrontend for Front {}
 impl awman::command::commands::new::NewCommandFrontend for Front {}
@@ -210,9 +208,8 @@ fn command_with_overlays(
         prompt: prompt.map(str::to_owned),
         json: false,
         allow_docker: false,
-        yolo: false,
-        yolo_authorized: false,
-        auto: false,
+        yolo: Default::default(),
+        auto: Default::default(),
         agent: None,
         model: None,
         overlays: overlays.iter().map(|s| s.to_string()).collect(),
@@ -261,11 +258,8 @@ async fn creation_authors_scoped_files_with_supplied_brief_and_yolo() {
                 "toml" | "yaml" => (
                     NewSubcommand::Workflow(NewWorkflowFlags {
                         input,
-                        non_interactive: true,
                         global,
                         format: kind.into(),
-                        yolo: true,
-                        yolo_authorized: true,
                     }),
                     format!("workflows/authoring-test.{kind}"),
                     if kind == "toml" {
@@ -277,10 +271,7 @@ async fn creation_authors_scoped_files_with_supplied_brief_and_yolo() {
                 "skill" => (
                     NewSubcommand::Skill(NewSkillFlags {
                         input,
-                        non_interactive: true,
                         global,
-                        yolo: true,
-                        yolo_authorized: true,
                         ..Default::default()
                     }),
                     "skills/authoring-test/SKILL.md".into(),
@@ -290,10 +281,7 @@ async fn creation_authors_scoped_files_with_supplied_brief_and_yolo() {
                     NewSubcommand::Agent(NewAgentFlags {
                         input,
                         name: "authoring-test".into(),
-                        non_interactive: true,
                         global,
-                        yolo: true,
-                        yolo_authorized: true,
                         ..Default::default()
                     }),
                     "agents/authoring-test.toml".into(),
@@ -311,10 +299,23 @@ async fn creation_authors_scoped_files_with_supplied_brief_and_yolo() {
                 w.root.join(".awman")
             }
             .join(relative);
-            let command = NewCommand::new(sub, w.engines.clone(), w.session.clone());
-            let task =
-                tokio::spawn(command.run_with_frontend(Box::new(Front(Messages::default()))));
+            let modes = awman::command::project::authoring::AuthoringModes {
+                non_interactive: true,
+                yolo: awman::command::commands::launch_policy::ModeRequest {
+                    value: true,
+                    explicit: true,
+                },
+                ..Default::default()
+            };
+            let command = NewCommand::new(sub, modes, w.engines.clone(), w.session.clone());
+            let messages = Messages::default();
+            let task = tokio::spawn(command.run_with_frontend(Box::new(Front(messages.clone()))));
             held(&w.docker, 0).await;
+            assert_eq!(
+                *messages.3.lock().unwrap(),
+                [true],
+                "authoring takes its session I/O exactly once"
+            );
             let run = w
                 .docker
                 .calls()
@@ -322,6 +323,10 @@ async fn creation_authors_scoped_files_with_supplied_brief_and_yolo() {
                 .find(|c| c.argv.first().is_some_and(|a| a == "run"))
                 .unwrap();
             let argv = run.argv.join(" ");
+            assert!(
+                !run.argv.iter().any(|a| a == "-t" || a == "-it"),
+                "headless authoring runs without a TTY: {argv}"
+            );
             let prompt = String::from_utf8(run.stdin).unwrap();
             assert!(prompt.contains("Keep the literal {path}"), "{prompt}");
             assert!(argv.contains("--dangerously-skip-permissions"), "{argv}");
@@ -392,24 +397,21 @@ async fn creation_requires_a_brief_and_never_overwrites_existing_targets() {
             let sub = match kind {
                 "workflow" => NewSubcommand::Workflow(NewWorkflowFlags {
                     input,
-                    non_interactive: true,
                     format: "toml".into(),
                     ..Default::default()
                 }),
                 "skill" => NewSubcommand::Skill(NewSkillFlags {
                     input,
-                    non_interactive: true,
                     ..Default::default()
                 }),
                 "agent" => NewSubcommand::Agent(NewAgentFlags {
                     input,
-                    non_interactive: true,
                     name: "existing".into(),
                     ..Default::default()
                 }),
                 _ => unreachable!(),
             };
-            let error = NewCommand::new(sub, w.engines.clone(), w.session.clone())
+            let error = NewCommand::new(sub, headless(), w.engines.clone(), w.session.clone())
                 .run_with_frontend(Box::new(Front(Messages::default())))
                 .await
                 .unwrap_err();
@@ -844,7 +846,12 @@ fn nested_cwd_asks_for_mount_scope_and_never_widens_a_narrower_choice() {
         // Both an in-place repository edit and a staged global edit mount the
         // repository, so both need consent.
         for global in [false, true] {
-            let messages = Messages(Default::default(), Some(decision), Default::default());
+            let messages = Messages(
+                Default::default(),
+                Some(decision),
+                Default::default(),
+                Default::default(),
+            );
             let result = rt.block_on(
                 command(&w, "workflow", "release", false, Some("change it"), global)
                     .run_with_frontend(Box::new(Front(messages.clone()))),
@@ -855,7 +862,11 @@ fn nested_cwd_asks_for_mount_scope_and_never_widens_a_narrower_choice() {
                     assert!(matches!(error, CommandError::Aborted), "{error}")
                 }
                 _ => assert!(
-                    error.to_string().contains("requires the repository mount"),
+                    matches!(
+                        &error,
+                        CommandError::Edit(EditError::RepositoryMountRequired { command, .. })
+                            if command == "edit workflow"
+                    ),
                     "{error}"
                 ),
             }
@@ -867,6 +878,88 @@ fn nested_cwd_asks_for_mount_scope_and_never_widens_a_narrower_choice() {
         walk(&w._sandbox.awman_home().join("context")).is_empty(),
         "nothing was staged"
     );
+}
+
+/// `new workflow|skill|agent` ask the mount scope before any title or
+/// summary question and before a seed exists, and refuse a narrower choice
+/// there.
+#[test]
+fn creation_asks_mount_scope_before_any_question_or_seed() {
+    use awman::command::commands::new::{
+        NewAgentFlags, NewCommand, NewSkillFlags, NewSubcommand, NewWorkflowFlags,
+    };
+    let w = world_with(
+        "command::edit_artifacts::creation_mount_scope_first",
+        &[("unrelated.txt", "keep")],
+        json!({}),
+        Some("sub/dir"),
+    );
+    let sorted = || {
+        let mut files = walk(&w.root);
+        files.sort();
+        files
+    };
+    let before = sorted();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    for kind in ["workflow", "skill", "agent"] {
+        for decision in [
+            MountScopeDecision::Abort,
+            MountScopeDecision::MountCurrentDirOnly,
+        ] {
+            // No title or summary: a question would be the first thing an
+            // un-gated creation reaches.
+            let sub = match kind {
+                "workflow" => NewSubcommand::Workflow(NewWorkflowFlags {
+                    format: "toml".into(),
+                    ..Default::default()
+                }),
+                "skill" => NewSubcommand::Skill(NewSkillFlags::default()),
+                "agent" => NewSubcommand::Agent(NewAgentFlags {
+                    name: "fresh".into(),
+                    ..Default::default()
+                }),
+                _ => unreachable!(),
+            };
+            let messages = Messages(
+                Default::default(),
+                Some(decision),
+                Default::default(),
+                Default::default(),
+            );
+            let error = rt
+                .block_on(
+                    NewCommand::new(
+                        sub,
+                        Default::default(),
+                        w.engines.clone(),
+                        w.session.clone(),
+                    )
+                    .run_with_frontend(Box::new(Front(messages.clone()))),
+                )
+                .unwrap_err();
+            let label = format!("new {kind}");
+            match decision {
+                MountScopeDecision::Abort => {
+                    assert!(matches!(error, CommandError::Aborted), "{kind}: {error}")
+                }
+                _ => assert!(
+                    matches!(
+                        &error,
+                        CommandError::Edit(EditError::RepositoryMountRequired { command, .. })
+                            if *command == label
+                    ),
+                    "{kind}: {error}"
+                ),
+            }
+            assert_eq!(
+                *messages.2.lock().unwrap(),
+                1,
+                "{kind}: mount scope asked once"
+            );
+        }
+    }
+    assert_eq!(sorted(), before, "no seed was written");
+    assert_eq!(docker_runs(&w), 0, "nothing was launched");
 }
 
 #[test]
@@ -907,5 +1000,12 @@ fn explicit_read_only_repo_context_is_never_hidden_by_an_earlier_read_write_over
             "{overlays:?}: nothing was staged"
         );
         assert!(std::fs::read_to_string(original).unwrap().contains("old"));
+    }
+}
+
+fn headless() -> awman::command::project::authoring::AuthoringModes {
+    awman::command::project::authoring::AuthoringModes {
+        non_interactive: true,
+        ..Default::default()
     }
 }

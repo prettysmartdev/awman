@@ -12,11 +12,18 @@ pub(super) fn handle(app: &mut App, action: Action) {
             let engine_tx = app.active_tab().engine_tx.clone();
             if let Some(tx) = engine_tx {
                 if matches!(app.active_dialog, Some(Dialog::WorkflowStepConfirm(_))) {
-                    app.send_dialog_response(DialogResponse::Char('W'));
+                    app.send_dialog_response(DialogResponse::Workflow(
+                        crate::data::dialog::WorkflowChoice::OpenControlBoard,
+                    ));
                     app.active_dialog = None;
                     app.command_dialog_active = false;
                 } else if app.command_dialog_active {
                     dialog_router::dismiss_dialog(app);
+                } else if matches!(app.active_dialog, Some(Dialog::WorkflowYoloCountdown(_))) {
+                    // Ctrl-W on a countdown ends it as Esc does; the board
+                    // then decides, and closing the board leaves it ended.
+                    app.active_tab_mut().dismiss_on_screen_countdown();
+                    app.active_dialog = None;
                 }
                 let focused_step = app
                     .active_tab()
@@ -78,18 +85,9 @@ pub(super) fn handle(app: &mut App, action: Action) {
                 return;
             }
             if matches!(app.active_dialog, Some(Dialog::WorkflowYoloCountdown(_))) {
-                let tab = app.active_tab();
-                if tab.dormant_slots.is_empty() {
-                    tab.shared
-                        .yolo_cancel_flag
-                        .store(true, std::sync::atomic::Ordering::Relaxed);
-                } else if let Some(slot) = tab.focused_slot() {
-                    // Parallel group: the modal is only ever shown for the
-                    // focused slot (see `tick_all_tabs`), so cancel that
-                    // slot's countdown rather than the tab-level one.
-                    slot.yolo_cancel_flag
-                        .store(true, std::sync::atomic::Ordering::Relaxed);
-                }
+                // The modal belongs to the on-screen agent: cancel exactly
+                // its countdown (a parallel step's own, or the sequential one).
+                app.active_tab_mut().dismiss_on_screen_countdown();
                 app.active_dialog = None;
                 return;
             }

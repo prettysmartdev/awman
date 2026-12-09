@@ -5,269 +5,130 @@
 
 use super::*;
 
+/// How one launch's private settings are delivered.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct SettingsDelivery {
+    /// Claude's copy gets the bypass-permissions setting.
+    pub yolo: bool,
+    /// Plant the agent's refreshable credential file in its copy.
+    pub materialize_credentials: bool,
+    /// A named-project session (stricter host-settings selection).
+    pub project: bool,
+}
+
 impl OverlayEngine {
-    /// Per-agent settings overlays. Returns the host paths that exist; an
-    /// empty list when the agent has no configured credentials on disk.
-    pub fn agent_settings_overlays(
+    /// Per-agent private settings copies, mounted under `container_home` so
+    /// settings paths agree with every other overlay. Missing host settings
+    /// start empty; agents with no settings delivery return an empty list.
+    /// Each copy is owned by the returned [`StagedSettings`]: a failure part
+    /// way drops (and removes) the copies already made.
+    pub(crate) fn agent_settings_overlays(
         &self,
         agent: &AgentName,
-        git_root: &Path,
-    ) -> Result<Vec<OverlaySpec>, EngineError> {
-        self.agent_settings_overlays_with(agent, false, git_root, None)
-    }
-
-    /// Like `agent_settings_overlays` but threading the `yolo` flag so the
-    /// Claude agent path can inject the bypass-permissions setting, and an
-    /// optional `container_home_override` so all overlay container paths
-    /// agree on the agent's home directory (matches `resolve_user_overlay`
-    /// and `skill_overlays`).
-    pub fn agent_settings_overlays_with(
-        &self,
-        agent: &AgentName,
-        yolo: bool,
-        git_root: &Path,
-        container_home_override: Option<&str>,
-    ) -> Result<Vec<OverlaySpec>, EngineError> {
-        let definition = resolve_definition(&self.snapshot(), agent, git_root);
-        self.agent_settings_overlays_with_credentials(
-            agent,
-            definition.as_deref(),
-            yolo,
-            git_root,
-            container_home_override,
-            false,
-            crate::data::fs::data_paths::data_home(&self.snapshot())
-                .ok()
-                .as_deref(),
-        )
-        .map(|(overlays, _)| overlays)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn agent_settings_overlays_with_credentials(
-        &self,
-        agent: &AgentName,
-        definition: Option<&AgentDefinition>,
-        yolo: bool,
-        git_root: &Path,
-        container_home_override: Option<&str>,
-        materialize_credentials: bool,
-        data_home: Option<&Path>,
-    ) -> Result<(Vec<OverlaySpec>, Vec<StagedCredentialFile>), EngineError> {
+        definition: &AgentDefinition,
+        container_home: &Path,
+        data_home: &Path,
+        delivery: SettingsDelivery,
+    ) -> Result<(Vec<StagedSettings>, Vec<StagedCredentialFile>), EngineError> {
         let home = self.auth_resolver.home();
-        let paths = self.auth_resolver.resolve(agent.as_str());
         let mut out = Vec::new();
         let mut staged_credentials = Vec::new();
-        let container_home = container_home_override
-            .map(|s| s.to_string())
-            .or_else(|| detect_container_home(home, agent.as_str(), git_root))
-            .unwrap_or_else(|| "/root".to_string());
-
-        // Which strategy applies is a definition fact (F-32). Most agents
-        // take the plain `Direct` mount; claude and antigravity stage a
-        // sanitized or keychain-seeded copy and keep an explicit strategy
-        // below. An agent with no resolved definition has no settings overlay.
-        let settings_mount = definition
-            .map(|d| d.settings_mount.clone())
-            .unwrap_or(SettingsMount::None);
-        match settings_mount {
-            SettingsMount::Claude => {
-                let has_config = paths
-                    .config_file
-                    .as_ref()
-                    .map(|p| p.exists())
-                    .unwrap_or(false);
-                if has_config {
-                    let cfg = paths.config_file.as_ref().unwrap();
-                    // Fail closed: never mount the host file itself. If it
-                    // cannot be sanitized, fall back to the synthesised minimal
-                    // config, and skip the overlay if even that fails.
-                    let staged =
-                        sanitize_claude_config(cfg).or_else(|_| synthesize_minimal_claude_config());
-                    if let Ok((dir, host_path)) = staged {
-                        let _retained = self.retain_tempdir(dir);
-                        out.push(OverlaySpec {
-                            host_path,
-                            container_path: PathBuf::from(format!("{container_home}/.claude.json")),
-                            permission: OverlayPermission::ReadWrite,
-                        });
-                    }
-                } else {
-                    // First-time user: no ~/.claude.json on host. Synthesize a
-                    // minimal config with the /workspace trust dialog accepted
-                    // so the agent doesn't prompt inside the container.
-                    let host_path = match synthesize_minimal_claude_config() {
-                        Ok((dir, path)) => {
-                            let _retained = self.retain_tempdir(dir);
-                            path
-                        }
-                        Err(_) => {
-                            // Can't create temp file — skip this overlay.
-                            PathBuf::new()
-                        }
-                    };
-                    if host_path.exists() {
-                        out.push(OverlaySpec {
-                            host_path,
-                            container_path: PathBuf::from(format!("{container_home}/.claude.json")),
-                            permission: OverlayPermission::ReadWrite,
-                        });
-                    }
+        let staged = |relative: &str, dir: tempfile::TempDir| StagedSettings {
+            relative: PathBuf::from(relative),
+            guest_path: container_home.join(relative),
+            guard: crate::engine::container::options::MountGuard::new_dir(dir),
+        };
+        // A failed private copy is never replaced with a live host mount.
+        // Returns the private copy and whether `~/<relative>` existed.
+        let stage = |relative: &str| -> Result<(tempfile::TempDir, bool), EngineError> {
+            // The snapshot's temporary directory is a trusted base: already
+            // canonical, so anchored no-follow access to the copy succeeds.
+            let parent = self.snapshot().temp_dir();
+            let tmp = tempfile::Builder::new()
+                .prefix("awman-agent-settings-")
+                .tempdir_in(&parent)
+                .map_err(|e| EngineError::io(parent.as_path(), e))?;
+            let existed = crate::engine::agent::host_settings::seed(
+                definition,
+                Some(home),
+                Some(data_home),
+                relative,
+                tmp.path(),
+                delivery.project,
+            )?;
+            Ok((tmp, existed))
+        };
+        for source in settings_sources(definition) {
+            let relative = source.relative();
+            let (tmp, existed) = stage(relative)?;
+            match source {
+                SettingsSource::Claude => {
+                    // With CLAUDE_CONFIG_DIR, Claude reads its global config
+                    // from inside the settings directory.
+                    crate::data::fs::private_files::write_private_json_atomic(
+                        &tmp.path().join(".claude.json"),
+                        &claude_config(home)?,
+                        || Ok(()),
+                    )?;
+                    configure_claude_settings(tmp.path(), delivery.yolo)
+                        .map_err(|e| EngineError::io(home.join(".claude/settings.json"), e))?;
+                    self.plant_credential_file(
+                        agent,
+                        tmp.path(),
+                        delivery.materialize_credentials,
+                        &mut staged_credentials,
+                    )?;
                 }
-                let has_settings_dir = paths
-                    .settings_dir
-                    .as_ref()
-                    .map(|p| p.exists())
-                    .unwrap_or(false);
-                if has_settings_dir {
-                    let dir = paths.settings_dir.as_ref().unwrap();
-                    let staged = sanitize_claude_settings_dir(dir, yolo).or_else(|error| {
-                        tracing::warn!(
-                            path = %dir.display(),
-                            %error,
-                            "could not sanitize Claude settings; using an empty safe overlay"
-                        );
-                        synthesize_minimal_claude_settings_dir(yolo)
-                    });
-                    if let Ok((tmp, path)) = staged {
-                        self.plant_credential_file(
-                            agent,
-                            &path,
-                            materialize_credentials,
-                            &mut staged_credentials,
-                        )?;
-                        let host_path = self.retain_tempdir(tmp);
-                        out.push(OverlaySpec {
-                            host_path,
-                            container_path: PathBuf::from(format!("{container_home}/.claude")),
-                            permission: OverlayPermission::ReadWrite,
-                        });
-                    }
-                } else {
-                    // First-time user: no ~/.claude/ on host. Synthesize a
-                    // minimal settings dir with LSP suppression.
-                    if let Ok((tmp, path)) = synthesize_minimal_claude_settings_dir(yolo) {
-                        self.plant_credential_file(
-                            agent,
-                            &path,
-                            materialize_credentials,
-                            &mut staged_credentials,
-                        )?;
-                        let host_path = self.retain_tempdir(tmp);
-                        out.push(OverlaySpec {
-                            host_path,
-                            container_path: PathBuf::from(format!("{container_home}/.claude")),
-                            permission: OverlayPermission::ReadWrite,
-                        });
+                // An optional settings source that does not exist must not
+                // introduce a mount (notably in sealed queued jobs).
+                SettingsSource::Direct {
+                    required: false, ..
+                } if !existed => continue,
+                SettingsSource::Direct { .. } => {}
+                SettingsSource::Antigravity => {
+                    for secret in (self.secret_files_provider)(agent) {
+                        write_secret_file(tmp.path(), &secret)
+                            .map_err(|e| EngineError::io(tmp.path(), e))?;
                     }
                 }
             }
-            // The generic strategy: mount `$HOME/<rel>` at
-            // `<container_home>/<rel>` when the host directory exists. Before
-            // F-32 this was five near-identical arms; cline (and the former
-            // built-in crush) reached `$HOME` directly because
-            // `AuthPathResolver` has no entry for it, which `$HOME/<rel>`
-            // reproduces exactly.
-            SettingsMount::Direct(rel) => {
-                use crate::data::config::agent_definition::is_deny_listed_host_dir;
-                for rel in std::iter::once(rel).chain(
-                    definition
-                        .into_iter()
-                        .flat_map(|d| d.extra_settings_mounts.iter().cloned()),
-                ) {
-                    if is_deny_listed_host_dir(&rel)
-                        || rel.is_empty()
-                        || !std::path::Path::new(&rel)
-                            .components()
-                            .all(|c| matches!(c, std::path::Component::Normal(_)))
-                    {
-                        let path = definition
-                            .and_then(|d| match &d.origin {
-                                crate::engine::agent::AgentOrigin::Custom { path, .. } => {
-                                    Some(path.clone())
-                                }
-                                _ => None,
-                            })
-                            .unwrap_or_else(|| home.join(&rel));
-                        return Err(EngineError::AgentDefinitionInvalid {
-                            path,
-                            problems: vec![format!(
-                                "settings.host_dir: '{rel}' is not an allowed host directory"
-                            )],
-                        });
-                    }
-                    let dir = home.join(&rel);
-                    if dir.is_dir() {
-                        let canonical_home =
-                            std::fs::canonicalize(home).map_err(|e| EngineError::io(home, e))?;
-                        let dir =
-                            std::fs::canonicalize(&dir).map_err(|e| EngineError::io(&dir, e))?;
-                        let allowed = dir.strip_prefix(&canonical_home).ok().is_some_and(|path| {
-                            !path.as_os_str().is_empty()
-                                && !is_deny_listed_host_dir(&path.to_string_lossy())
-                        }) && !overlaps_protected_root(&dir, home, data_home);
-                        if !allowed {
-                            return Err(EngineError::AgentDefinitionInvalid {
-                            path: home.join(&rel),
-                            problems: vec!["settings.host_dir resolves outside HOME or overlaps a protected directory".into()],
-                        });
-                        }
-                        out.push(OverlaySpec {
-                            host_path: dir,
-                            container_path: PathBuf::from(format!("{container_home}/{rel}")),
-                            permission: OverlayPermission::ReadWrite,
-                        });
-                    }
-                }
-            }
-            SettingsMount::Antigravity => {
-                // Antigravity reads its OAuth token from a fixed file inside
-                // `~/.gemini/antigravity-cli/` when the in-container keyring
-                // (Secret Service / D-Bus) is unreachable — which is always
-                // the case in our agent containers. We pull the same token
-                // from the host keychain and seed it into the staged dir.
-                let secret_files = (self.secret_files_provider)(agent);
-                let host_dir = paths.settings_dir.as_ref();
-                let dir_exists = host_dir.map(|p| p.exists()).unwrap_or(false);
-                if dir_exists || !secret_files.is_empty() {
-                    let staged = if dir_exists {
-                        stage_settings_dir_with_secrets(
-                            host_dir.unwrap(),
-                            &secret_files,
-                            "awman-antigravity-",
-                        )
-                    } else {
-                        // First-time user: no host `~/.gemini` but a keychain
-                        // token is still good enough for agy to authenticate.
-                        synthesize_settings_dir_with_secrets(
-                            &secret_files,
-                            "awman-antigravity-minimal-",
-                        )
-                    };
-                    let host_path = match staged {
-                        Ok((tmp, path)) => {
-                            let _retained = self.retain_tempdir(tmp);
-                            path
-                        }
-                        Err(_) => host_dir
-                            .cloned()
-                            .unwrap_or_else(|| PathBuf::from("/nonexistent")),
-                    };
-                    if host_path.exists() {
-                        out.push(OverlaySpec {
-                            host_path,
-                            container_path: PathBuf::from(format!("{container_home}/.gemini")),
-                            permission: OverlayPermission::ReadWrite,
-                        });
-                    }
-                }
-            }
-            // Agents without a settings mount (including unresolved custom
-            // definitions): no host overlays.
-            SettingsMount::None => {}
+            out.push(staged(relative, tmp));
         }
-
         Ok((out, staged_credentials))
+    }
+
+    /// Whether a named-project launch of `definition` would deliver any host
+    /// settings or secret files into its private settings directories. A
+    /// pure inspection of the selection [`Self::agent_settings_overlays`]
+    /// copies: nothing is staged and no mount is taken. Claude always
+    /// receives a generated global config.
+    pub fn delivers_project_host_settings(
+        &self,
+        agent: &AgentName,
+        definition: &AgentDefinition,
+    ) -> Result<bool, EngineError> {
+        let home = self.auth_resolver.home();
+        let data_home = crate::data::fs::data_paths::data_home(&self.snapshot())?;
+        let selects = |relative: &str| {
+            crate::engine::agent::host_settings::selects_any(
+                definition,
+                Some(home),
+                Some(&*data_home),
+                relative,
+                true,
+            )
+        };
+        for source in settings_sources(definition) {
+            let generated = match source {
+                SettingsSource::Claude => true,
+                SettingsSource::Antigravity => !(self.secret_files_provider)(agent).is_empty(),
+                SettingsSource::Direct { .. } => false,
+            };
+            if generated || selects(source.relative())? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     pub(crate) fn plant_credential_file(
@@ -299,6 +160,53 @@ impl OverlayEngine {
     }
 }
 
+/// One private settings directory a definition's settings delivery stages,
+/// below HOME.
+#[derive(Debug, Clone, Copy)]
+enum SettingsSource<'a> {
+    /// `.claude`, with a generated global config and settings.
+    Claude,
+    /// A plain copy; an optional (extra) source is mounted only when it
+    /// exists on the host.
+    Direct { relative: &'a str, required: bool },
+    /// `.gemini`, with the agent's secret files planted.
+    Antigravity,
+}
+
+impl SettingsSource<'_> {
+    fn relative(&self) -> &str {
+        match self {
+            Self::Claude => ".claude",
+            Self::Direct { relative, .. } => relative,
+            Self::Antigravity => ".gemini",
+        }
+    }
+}
+
+/// The settings directories `definition` delivers, in mount order: the one
+/// reading of [`SettingsMount`] staging and inspection share.
+fn settings_sources(definition: &AgentDefinition) -> Vec<SettingsSource<'_>> {
+    match &definition.settings_mount {
+        SettingsMount::None => Vec::new(),
+        SettingsMount::Claude => vec![SettingsSource::Claude],
+        SettingsMount::Antigravity => vec![SettingsSource::Antigravity],
+        SettingsMount::Direct(root) => std::iter::once(SettingsSource::Direct {
+            relative: root,
+            required: true,
+        })
+        .chain(
+            definition
+                .extra_settings_mounts
+                .iter()
+                .map(|relative| SettingsSource::Direct {
+                    relative,
+                    required: false,
+                }),
+        )
+        .collect(),
+    }
+}
+
 /// Whether canonical `dir` contains, or is inside, a directory a settings
 /// mount must never expose: awman's real data home (wherever XDG or
 /// `AWMAN_HOME` put it — it holds the trust store and global
@@ -316,7 +224,10 @@ pub(crate) fn overlaps_protected_root(dir: &Path, home: &Path, data_home: Option
     use crate::data::config::agent_definition::HOST_DIR_DENY_LIST;
     use crate::data::fs::agent_dirs::AGENTS_SUBDIR;
     let fold = |p: &Path| PathBuf::from(p.to_string_lossy().to_ascii_lowercase());
-    let canonical = |p: &Path| canonical_through_existing_ancestor(p).map(|p| fold(&p));
+    let canonical = |p: &Path| {
+        let resolved = crate::data::fs::path_guard::canonicalize_lenient(p);
+        resolved.is_absolute().then(|| fold(&resolved))
+    };
     let Some(dir) = canonical(dir) else {
         return true;
     };
@@ -341,20 +252,6 @@ pub(crate) fn overlaps_protected_root(dir: &Path, home: &Path, data_home: Option
         }
     }
     both_ways.iter().any(overlaps)
-}
-
-/// `path` canonicalized through its deepest existing ancestor, with the
-/// missing components appended unchanged.
-fn canonical_through_existing_ancestor(path: &Path) -> Option<PathBuf> {
-    let mut existing = path;
-    let mut rest = Vec::new();
-    loop {
-        if let Ok(canonical) = std::fs::canonicalize(existing) {
-            return Some(rest.iter().rev().fold(canonical, |p, c| p.join(c)));
-        }
-        rest.push(existing.file_name()?);
-        existing = existing.parent()?;
-    }
 }
 
 /// Merge a native-mode settings `patch` (shallow, keys replace) into
@@ -446,12 +343,32 @@ impl OverlayEngine {
             .ok_or_else(|| EngineError::Config("profile state layout absent".into()))?;
         let mut staged = Vec::new();
         match def.settings_mount {
-            SettingsMount::Claude => self.plant_credential_file(
-                agent,
-                &profile.run_dir.join(".claude"),
-                materialize,
-                &mut staged,
-            )?,
+            SettingsMount::Claude => {
+                use crate::data::fs::config_file::{
+                    read_config_file_within, write_config_file_within,
+                };
+                self.plant_credential_file(
+                    agent,
+                    &profile.run_dir.join(".claude"),
+                    materialize,
+                    &mut staged,
+                )?;
+                // CLAUDE_CONFIG_DIR places this file inside the writable
+                // directory, allowing the CLI's atomic replacements. The
+                // stored profile layout remains canonical; export maps the
+                // runtime file back.
+                let source = profile.run_dir.join(".claude.json");
+                let target = profile
+                    .run_dir
+                    .join(crate::engine::agent::profile_state::CLAUDE_RUNTIME_CONFIG);
+                // Replacement launches retain changes made in this same run.
+                // No-follow access also refuses guest-planted links.
+                if read_config_file_within(&profile.run_dir, &target)?.is_none() {
+                    let content = read_config_file_within(&profile.run_dir, &source)?
+                        .unwrap_or_else(|| "{}".into());
+                    write_config_file_within(&profile.run_dir, &target, &content)?;
+                }
+            }
             SettingsMount::Antigravity => {
                 let root = profile.run_dir.join(".gemini");
                 for file in (self.secret_files_provider)(agent) {
@@ -459,11 +376,15 @@ impl OverlayEngine {
                         .map_err(|e| EngineError::io(&root, e))?;
                 }
             }
-            _ => {}
+            SettingsMount::Direct(_) | SettingsMount::None => {}
         }
         let overlays = spec
             .roots
             .iter()
+            .filter(|root| {
+                !(matches!(def.settings_mount, SettingsMount::Claude)
+                    && root.home_relative == ".claude.json")
+            })
             .map(|r| OverlaySpec {
                 host_path: profile.run_dir.join(&r.home_relative),
                 container_path: Path::new(home).join(&r.home_relative),

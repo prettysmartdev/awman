@@ -50,6 +50,12 @@ pub trait LocalImageBuilder: Send + Sync {
     ) -> Result<BuiltImageIdentity, EngineError>;
 }
 
+impl std::fmt::Debug for dyn LocalImageBuilder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("LocalImageBuilder")
+    }
+}
+
 pub struct HostLocalImageBuilder {
     env: crate::data::config::env::EnvSnapshot,
     runner: Arc<dyn HostCommandRunner>,
@@ -422,19 +428,22 @@ impl LocalImageBuilder for HostLocalImageBuilder {
         control: &BuildControl,
         on_line: &mut dyn FnMut(&str),
     ) -> Result<BuiltImageIdentity, EngineError> {
-        let request = super::freshness::label_build(request, &self.env, |reference| {
-            if let Some(image) = self.inspect_metadata(&request.target, reference, control)? {
-                return Ok(Some(image.id));
+        // Image prep stages the recipe and labels the request from the
+        // bytes it hashed; a builder never reads the recipe to label it.
+        // A project-owned build's context is checked here, at the CLI
+        // boundary, like a runtime build's.
+        for label in [
+            crate::data::image_inputs::INPUTS_LABEL,
+            crate::data::image_inputs::REPO_LABEL,
+        ] {
+            if !request.labels.contains_key(label) {
+                return Err(EngineError::Config(format!(
+                    "source build of {} carries no {label} label",
+                    request.reference
+                )));
             }
-            match self.inspect(&request.target, reference, &request.platform, control)? {
-                SourceImage::Present(id) => Ok(id
-                    .config_digest()
-                    .or(id.manifest_digest())
-                    .map(ToString::to_string)),
-                _ => Ok(None),
-            }
-        })?;
-        let request = &request;
+        }
+        request.validate_setup_context()?;
         self.probe(&request.target, control)?;
         match &request.target {
             BuildTarget::Runtime => Err(EngineError::Config(
@@ -550,6 +559,9 @@ impl HostLocalImageBuilder {
             command.env_remove(key);
         }
         command.env("DOCKER_HOST", endpoint);
+        // BuildKit only: the staged `<staged>.dockerignore` is a BuildKit
+        // feature (see `ContainerCli::build_command`).
+        command.env("DOCKER_BUILDKIT", "1");
         command
     }
 }
@@ -566,7 +578,7 @@ impl HostLocalImageBuilder {
                 "source-bound Docker build needs a Docker endpoint".into(),
             ));
         };
-        let path = self.docker_build_path(endpoint, control)?;
+        self.require_buildkit(endpoint, control)?;
         let iid = tempfile::NamedTempFile::new().map_err(|e| {
             EngineError::ImageBuilder(BuilderFailure::ImageIdFileCreate {
                 detail: e.to_string(),
@@ -574,7 +586,7 @@ impl HostLocalImageBuilder {
         })?;
         let platform = request.platform.to_string();
         let argv = BuildArgv {
-            buildx: matches!(path, DockerBuildPath::BuildKit),
+            buildx: true,
             platform: Some(&platform),
             iidfile: Some(iid.path()),
             build_args: &request.build_args,
@@ -603,11 +615,12 @@ impl HostLocalImageBuilder {
 }
 
 impl HostLocalImageBuilder {
-    fn docker_build_path(
-        &self,
-        endpoint: &str,
-        control: &BuildControl,
-    ) -> Result<DockerBuildPath, EngineError> {
+    /// Check that `endpoint` builds with BuildKit through buildx's
+    /// `default` builder on the `docker` driver (so the image lands in that
+    /// Engine). Without buildx the build is refused: awman never uses the
+    /// classic builder, which would apply the live context-root
+    /// `.dockerignore` instead of the staged policy.
+    fn require_buildkit(&self, endpoint: &str, control: &BuildControl) -> Result<(), EngineError> {
         let probe = control.bounded(PROBE_TIMEOUT);
         let mut version = self.docker_command(endpoint);
         version.args(["buildx", "version"]);
@@ -618,7 +631,11 @@ impl HostLocalImageBuilder {
             .run_host(&target, version, &probe, &mut |_| {})?
             .success()
         {
-            return Ok(DockerBuildPath::Legacy);
+            return Err(EngineError::ImageBuilder(
+                BuilderFailure::BuildKitUnavailable {
+                    builder: target.describe(),
+                },
+            ));
         }
         let mut inspect = self.docker_command(endpoint);
         inspect.args(["buildx", "inspect", "default"]);
@@ -631,7 +648,7 @@ impl HostLocalImageBuilder {
             (key.trim() == "Driver").then(|| value.trim().to_string())
         });
         match (status.success(), driver.as_deref()) {
-            (true, Some("docker")) => Ok(DockerBuildPath::BuildKit),
+            (true, Some("docker")) => Ok(()),
             (true, other) => Err(EngineError::ImageBuilder(
                 BuilderFailure::UnsupportedBuildxDriver {
                     endpoint: endpoint.to_string(),
@@ -649,18 +666,6 @@ impl HostLocalImageBuilder {
     }
 }
 
-/// Which Docker build path a bound endpoint uses, decided the way the
-/// `docker` CLI decides it: BuildKit through buildx when buildx is
-/// installed, the legacy builder otherwise. awman never downgrades a
-/// buildx-capable CLI to the legacy builder.
-enum DockerBuildPath {
-    /// buildx is installed and the endpoint's `default` builder uses the
-    /// `docker` driver, so its output is stored in that same Engine.
-    BuildKit,
-    /// No buildx: `docker build` uses the legacy builder, as it would for
-    /// the Docker runtime on this host.
-    Legacy,
-}
 /// Environment that could redirect a Docker command away from the endpoint
 /// it is bound to.
 const DOCKER_AMBIENT_ENV: &[&str] = &[
@@ -1035,23 +1040,23 @@ mod contracts {
             }
         }
         let resolved = prep.plan(&tag, "claude").source.unwrap();
-        let request = BuildRequest {
-            labels: Default::default(),
-            target: BuildTarget::Docker { endpoint },
-            reference: tag,
-            dockerfile: s.work().join("Dockerfile.dev"),
-            context: s.work(),
-            platform: OciPlatform::host_linux(),
-            build_args: vec![],
-            no_cache: false,
-            cancel: Default::default(),
-            setup_root: None,
-            staged_recipe: None,
-        };
+        std::fs::write(s.work().join("Dockerfile.dev"), "FROM scratch\n").unwrap();
+        let mut staged = prep
+            .session_inputs()
+            .stage_project(&tag, false)
+            .unwrap()
+            .unwrap();
+        staged.request.target = BuildTarget::Docker { endpoint };
+        let repo = crate::data::image_inputs::RepoKey::from_label("example.test/repo");
         let mut completion = Completion::default();
-        prep.build_source(request, resolved.docker_endpoint.as_ref(), &mut completion)
-            .await
-            .unwrap_err();
+        prep.build_source(
+            staged,
+            &repo,
+            resolved.docker_endpoint.as_ref(),
+            &mut completion,
+        )
+        .await
+        .unwrap_err();
         let StepStatus::Failed(reason) = result.build else {
             unreachable!()
         };
@@ -1260,6 +1265,92 @@ mod contracts {
             assert_eq!(output.lines().count(), 20);
             assert!(error.to_string().contains("stderr: invalid build option"));
             assert!(!output.contains("build progress 0\n"));
+        }
+    }
+
+    /// Records each command (argv and the environment it sets) and fails
+    /// `buildx version`, as a Docker CLI without buildx does.
+    #[derive(Default)]
+    struct NoBuildx(std::sync::Mutex<Vec<RecordedCommand>>);
+    /// One command's argv and the environment it sets.
+    type RecordedCommand = (Vec<String>, Vec<(String, Option<String>)>);
+    impl HostCommandRunner for NoBuildx {
+        fn run(
+            &self,
+            command: Command,
+            _: &BuildControl,
+            _: &mut dyn FnMut(&str),
+        ) -> Result<std::process::ExitStatus, EngineError> {
+            let argv: Vec<String> = command
+                .get_args()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect();
+            let env = command
+                .get_envs()
+                .map(|(k, v)| {
+                    (
+                        k.to_string_lossy().into_owned(),
+                        v.map(|v| v.to_string_lossy().into_owned()),
+                    )
+                })
+                .collect();
+            let buildx_version = argv.windows(2).any(|w| w == ["buildx", "version"]);
+            self.0.lock().unwrap().push((argv, env));
+            Ok(std::process::ExitStatus::from_raw(if buildx_version {
+                1 << 8
+            } else {
+                0
+            }))
+        }
+    }
+
+    #[test]
+    fn source_docker_builds_refuse_without_buildkit_whatever_the_environment_says() {
+        let runner = Arc::new(NoBuildx::default());
+        let builder = HostLocalImageBuilder {
+            env: crate::data::config::env::EnvSnapshot::with_overrides([("DOCKER_BUILDKIT", "0")]),
+            runner: runner.clone(),
+        };
+        let request = BuildRequest {
+            labels: Default::default(),
+            target: BuildTarget::Docker {
+                // Not a local socket: no connection check stands in for the probe.
+                endpoint: "tcp://127.0.0.1:2375".into(),
+            },
+            reference: "agent:latest".into(),
+            dockerfile: "/nonexistent/Dockerfile".into(),
+            context: "/nonexistent".into(),
+            platform: OciPlatform::host_linux(),
+            build_args: vec![],
+            no_cache: false,
+            cancel: Default::default(),
+            setup_root: None,
+            staged_recipe: None,
+        };
+        let control = BuildControl::source_build(crate::engine::oci::CancelToken::new());
+        let error = builder
+            .build_local_docker(&request, &control, &mut |_| {})
+            .unwrap_err();
+        assert!(
+            matches!(
+                error,
+                EngineError::ImageBuilder(BuilderFailure::BuildKitUnavailable { .. })
+            ),
+            "{error}"
+        );
+        assert!(error.to_string().contains("Docker Buildx"), "names the fix");
+        let calls = runner.0.lock().unwrap();
+        assert!(
+            calls
+                .iter()
+                .all(|(argv, _)| !argv.iter().any(|a| a == "build")),
+            "the classic builder never runs: {calls:?}"
+        );
+        for (_, env) in calls.iter() {
+            assert!(
+                env.contains(&("DOCKER_BUILDKIT".into(), Some("1".into()))),
+                "every Docker command forces BuildKit: {env:?}"
+            );
         }
     }
 }

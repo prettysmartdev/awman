@@ -4,6 +4,32 @@ use crate::data::frontend_protocol::*;
 use crate::data::project::{BindingMountScope, ProjectId, RepoSlug, SetupSource};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
+/// The wizard input a project issue is about, for display.
+pub fn field_label(field: ProjectFieldWire) -> String {
+    match field {
+        ProjectFieldWire::Name => "Name".into(),
+        ProjectFieldWire::Repo(index) => format!("Repository {}", index + 1),
+        ProjectFieldWire::Slug(index) => format!("Repository {} slug", index + 1),
+        ProjectFieldWire::Primary => "Primary repository".into(),
+        ProjectFieldWire::SetupSource => "Setup source".into(),
+        ProjectFieldWire::DefaultAgent => "Default agent".into(),
+        ProjectFieldWire::General => "Project".into(),
+    }
+}
+
+/// The editor field a project issue is about, so the editor can mark it.
+pub fn editor_field(field: ProjectFieldWire) -> crate::data::project::ProjectEditorField {
+    use crate::data::project::ProjectEditorField as F;
+    match field {
+        ProjectFieldWire::Name => F::Name,
+        ProjectFieldWire::Repo(index) | ProjectFieldWire::Slug(index) => F::Repo(index),
+        ProjectFieldWire::Primary => F::Primary,
+        ProjectFieldWire::SetupSource => F::SetupSource,
+        ProjectFieldWire::DefaultAgent => F::Config("agents.default".into()),
+        ProjectFieldWire::General => F::General,
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Page {
     Name,
@@ -381,19 +407,10 @@ impl ProjectWizard {
                     lines.push(if v.ok {
                         "✓ Ready to create".into()
                     } else {
-                        "! Fix these issues before creating".into()
+                        "! Nothing has been created. Use Shift+Tab to go back and correct these fields, then press v here to check again.".into()
                     });
                     for issue in &v.issues {
-                        let field = match &issue.field {
-                            ProjectFieldWire::Name => "Name".to_string(),
-                            ProjectFieldWire::Repo(i) => format!("Repository {}", i + 1),
-                            ProjectFieldWire::Slug(i) => format!("Repository {} slug", i + 1),
-                            ProjectFieldWire::Primary => "Primary repository".into(),
-                            ProjectFieldWire::SetupSource => "Setup".into(),
-                            ProjectFieldWire::DefaultAgent => "Default agent".into(),
-                            ProjectFieldWire::General => "Project".into(),
-                        };
-                        lines.push(format!("! {field}: {}", issue.message));
+                        lines.push(format!("! {}: {}", field_label(issue.field), issue.message));
                     }
                     if let Some(p) = &v.preview {
                         lines.push(String::new());
@@ -436,19 +453,19 @@ impl ProjectWizard {
                             lines.push("✓ Required setup files are present".into());
                         }
                         if r.missing_config {
-                            lines.push("Missing setup config.json".into());
+                            lines.push("Missing setup config.json; prepare the selected setup with ready in the project tab after creation.".into());
                         }
                         if r.missing_project_dockerfile {
-                            lines.push(format!("Missing {}", r.project_dockerfile));
+                            lines.push(format!("Missing {}; create it through ready in the project tab after creation, or restore your existing Dockerfile.", r.project_dockerfile));
                         }
                         for agent in &r.missing_agent_dockerfiles {
-                            lines.push(format!("Missing agent Dockerfile: {agent}"));
+                            lines.push(format!("Missing agent Dockerfile: {agent}; use ready in the project tab to prepare that agent before launching it."));
                         }
                         if r.unwritable {
-                            lines.push("Setup origin is absent or unwritable".into());
+                            lines.push("Setup origin is absent or unwritable; restore the directory and write access, or go back and select another setup source.".into());
                         }
                         for path in &r.symlinked_entries {
-                            lines.push(format!("Inaccessible / linked setup entry: {path}"));
+                            lines.push(format!("Inaccessible / linked setup entry: {path}; restore an accessible real file or directory at this location before preparing setup."));
                         }
                         if p.offer_project_setup {
                             lines.push("Tip: primary setup is incomplete. Go back and choose project-owned setup to create the missing files.".into());
@@ -462,7 +479,7 @@ impl ProjectWizard {
                 lines.push(if self.first_tab_opened {
                     "Project created and its first tab is ready.".into()
                 } else if self.error.is_some() {
-                    "Project saved, but its first tab could not open. Retry or close this dialog."
+                    "Project saved, but its first tab could not open. Fix the error below and press Enter to retry, or Esc to close; the created project is kept."
                         .into()
                 } else {
                     "Project created and selected. Opening its first tab…".into()

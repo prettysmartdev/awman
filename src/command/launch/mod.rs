@@ -1,0 +1,257 @@
+//! The one agent launch pipeline for prompted sessions (design.md "Agent
+//! launch pipeline", WI 0165).
+//!
+//! `chat` and `exec prompt` describe *what* they want as a [`SessionLaunch`];
+//! this module owns *how*, in fixed stages:
+//!
+//! 1. [`admit`] — every refusal, before any side effect (the only exceptions
+//!    are the trust and mount-scope questions it may ask), including a queued
+//!    project job's whole re-verification.
+//! 2. [`prepare`] — side effects in a fixed order: outputs, worktrees, the
+//!    launch plan and leases, settings profile, image, credentials, context
+//!    and the complete run options. Each is owned by the [`tail`] or a guard.
+//!    A cancel stops it between steps and inside image readiness and
+//!    credential resolution.
+//! 3. [`start`](self::start) — check for cancellation, resolve paradigm
+//!    options (a queued job's mount union is checked against them) and
+//!    build, then report what was built.
+//! 4. [`run`] — one transport (stdio, ACP or native automation); the agent's
+//!    I/O is always released through `finish_agent_session`.
+//! 5. [`tail`] — settle worktrees, native identity and the profile. The first
+//!    error wins; later cleanup failures become warnings.
+//!
+//! Git and filesystem reads in admission and preparation (launch plans, a
+//! job's re-verification, context directories, credentials) run off the
+//! executor through [`off_executor`].
+//!
+//! Credentials ([`credentials`]) are only ever resolved by a launch. The one
+//! host refresh, `security.md` trigger (c), belongs to workflow steps alone
+//! ([`credentials::workflow_step_guard`]).
+
+mod admit;
+pub(crate) mod audit;
+mod build;
+pub(crate) mod credentials;
+mod flags;
+mod prepare;
+mod run;
+mod tail;
+
+pub(crate) use build::{
+    build_agent, build_agent_checked, launch_facts, BufferedLaunchReports, BuildRequest,
+};
+pub use build::{LaunchReportFrontend, LaunchReports};
+pub use flags::SessionLaunchFlags;
+pub(crate) use prepare::ensure_image;
+pub(crate) use tail::{NativeTurn, RunEnd};
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use tokio_util::sync::CancellationToken;
+
+use crate::command::dispatch::Engines;
+use crate::command::error::CommandError;
+use crate::command::worker::project::AdmittedProjectJob;
+use crate::data::message::{MessageLevel, UserMessage};
+use crate::data::session::Session;
+
+/// What a frontend presents for a prompted-session launch. One
+/// implementation per surface serves both `chat` and `exec prompt`, so the
+/// two commands present identically everywhere.
+pub trait SessionLaunchFrontend:
+    LaunchReportFrontend + crate::engine::acp::AcpFrontend + Send + Sync
+{
+    /// The linked worktree the launch runs in.
+    fn report_session_worktree(&mut self, _path: &std::path::Path, _branch: Option<&str>) {}
+}
+
+/// A prompted-session launch as its command describes it. Everything here is
+/// what genuinely differs between callers; the pipeline derives the rest.
+pub struct SessionLaunch {
+    /// The command path named in messages, automation records and refusals.
+    pub command: &'static [&'static str],
+    pub flags: SessionLaunchFlags,
+    /// The task, for a launch that starts with one (`exec prompt`). Chat
+    /// starts a blank conversation.
+    pub task: Option<String>,
+    /// The host directory mounted read-write at `/awman/output`.
+    pub output_dir: Option<PathBuf>,
+    /// Prerequisite grants (the fixed Git identity) for this invocation.
+    pub prerequisites: crate::data::config::flags::PrerequisiteFlags,
+    /// A queued project job's admission, re-verified instead of resolved.
+    pub admitted_project: Option<Arc<AdmittedProjectJob>>,
+}
+
+impl SessionLaunch {
+    /// A launch without a task, output directory or prerequisites.
+    pub fn new(command: &'static [&'static str], flags: SessionLaunchFlags) -> Self {
+        Self {
+            command,
+            flags,
+            task: None,
+            output_dir: None,
+            prerequisites: Default::default(),
+            admitted_project: None,
+        }
+    }
+
+    /// Message prefix (`chat`, `exec prompt`).
+    pub fn label(&self) -> String {
+        self.command.join(" ")
+    }
+}
+
+/// How a launch ended: the outcome of both `chat` and `exec prompt`.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct SessionLaunchOutcome {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub automation: Option<crate::data::automation_records::CommandAutomationResult>,
+    /// The last accepted turn's native-confirmed answer (automation only).
+    #[serde(skip)]
+    pub automation_final_message: Option<String>,
+    pub agent: String,
+    pub exit_code: i32,
+}
+
+/// Run one prompted-session launch through every stage.
+pub async fn launch_session(
+    engines: &Engines,
+    invoker: Session,
+    intent: SessionLaunch,
+    frontend: &mut dyn SessionLaunchFrontend,
+) -> Result<SessionLaunchOutcome, CommandError> {
+    let cancel = intent.flags.cancel.clone();
+    let admitted = admit::admit(engines, &invoker, &intent, frontend)
+        .await
+        .inspect_err(|e| report(frontend, &intent.label(), e))?;
+    let mut tail = tail::LaunchTail::new(&intent, &admitted.agent);
+    let outcome = async {
+        let prepared = prepare::prepare(
+            engines, &invoker, &intent, &admitted, &mut tail, &cancel, frontend,
+        )
+        .await?;
+        let started = start(
+            engines, &intent, &admitted, prepared, &mut tail, &cancel, frontend,
+        )
+        .await?;
+        run::run(
+            engines, &intent, &admitted, started, &mut tail, &cancel, frontend,
+        )
+        .await
+    }
+    .await
+    .inspect_err(|e| report(frontend, &intent.label(), e));
+    tail.finish(outcome, engines, frontend).await
+}
+
+/// One error report per failed launch, with the command's prefix.
+fn report(frontend: &mut dyn SessionLaunchFrontend, label: &str, error: &CommandError) {
+    if !matches!(error, CommandError::Aborted) {
+        frontend.write_message(UserMessage {
+            level: MessageLevel::Error,
+            text: format!("{label}: {error}"),
+        });
+    }
+}
+
+/// A launch cancelled before its agent started: the one cancellation
+/// warning, then [`CommandError::Aborted`] for the tail to undo what was
+/// prepared.
+pub(crate) fn cancelled(label: &str, frontend: &mut dyn SessionLaunchFrontend) -> CommandError {
+    frontend.write_message(crate::command::commands::agent_setup::cancelled_message(
+        label,
+    ));
+    CommandError::Aborted
+}
+
+/// [`cancelled`] when `cancel` has fired.
+pub(crate) fn check_cancelled(
+    cancel: &CancellationToken,
+    label: &str,
+    frontend: &mut dyn SessionLaunchFrontend,
+) -> Result<(), CommandError> {
+    if cancel.is_cancelled() {
+        return Err(cancelled(label, frontend));
+    }
+    Ok(())
+}
+
+/// Run blocking Git and filesystem work on the blocking pool, so a slow disk
+/// or a hung `git` never stalls the executor.
+pub(crate) async fn off_executor<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T, CommandError> + Send + 'static,
+) -> Result<T, CommandError> {
+    tokio::task::spawn_blocking(work)
+        .await
+        .map_err(|e| CommandError::Other(format!("launch preparation failed: {e}")))?
+}
+
+/// The one message every launch shows as its agent starts.
+pub(crate) fn launching_message(engines: &Engines) -> UserMessage {
+    UserMessage {
+        level: MessageLevel::Info,
+        text: format!("Launching agent ({})…", engines.runtime.display_name()),
+    }
+}
+
+/// An agent built on the runtime, not yet started.
+pub(crate) struct Started {
+    instance: Box<dyn crate::engine::agent_runtime::AgentInstance>,
+    run_opts: crate::engine::agent::AgentRunOptions,
+    acp: crate::command::project::agent_launch::AcpPaths,
+    /// The workspace session the agent runs in (worktree or scoped root).
+    session: Session,
+}
+
+/// Stage 3: check for cancellation, then [`build_agent_checked`]: resolve
+/// the paradigm options, check a queued job's mount union against them,
+/// build. The job's admission itself was re-verified by [`admit`].
+async fn start(
+    engines: &Engines,
+    intent: &SessionLaunch,
+    admitted: &admit::Admitted,
+    prepared: prepare::Prepared,
+    tail: &mut tail::LaunchTail,
+    cancel: &CancellationToken,
+    frontend: &mut dyn SessionLaunchFrontend,
+) -> Result<Started, CommandError> {
+    let prepare::Prepared {
+        session,
+        run_opts,
+        credentials,
+        acp,
+    } = prepared;
+    // Cancelled while preparing: start nothing, so unused worktrees go.
+    check_cancelled(cancel, &intent.label(), frontend)?;
+    let job = intent.admitted_project.clone();
+    let instance = build_agent_checked(
+        engines,
+        BuildRequest {
+            agent: admitted.agent.clone(),
+            run_opts: run_opts.clone(),
+            session: session.clone(),
+            launch_engine: admitted.launch_engine.clone(),
+            credentials,
+            policy: admitted.policy.policy,
+            step: None,
+            facts: build::launch_facts(engines, &admitted.agent, &run_opts),
+            squad: None,
+        },
+        // A queued project job never mounts more than it was admitted with.
+        move |_, resolved| match &job {
+            Some(job) => job.validate_mount_union(resolved),
+            None => Ok(()),
+        },
+        frontend,
+    )
+    .await?;
+    tail.bind_instance(instance.as_ref())?;
+    frontend.write_message(launching_message(engines));
+    Ok(Started {
+        instance,
+        run_opts,
+        acp,
+        session,
+    })
+}

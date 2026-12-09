@@ -223,14 +223,20 @@ async fn final_review_reopens_while_the_agent_output_stays_available() {
     output.send(b"Final agent output".to_vec()).unwrap();
     tab.drain_container_output();
     let board = serde_json::from_value(serde_json::json!({
-        "step_name": "final", "focused_step_name": "final",
-        "can_launch_next": false, "can_continue_current": false,
-        "can_restart": true, "can_go_back": true, "can_finish": true,
-        "continue_unavailable_reason": null, "cancel_to_previous_unavailable_reason": null,
-        "finish_workflow_unavailable_reason": null, "restart_unavailable_reason": null,
-        "can_dismiss": true, "launch_next_label": null,
+        "title": "Workflow Control", "step_name": "final", "focused_step_name": "final",
+        "failed": false,
+        "choices": [
+            {"choice": "launch_next", "label": "Next: new container", "available": false},
+            {"choice": "continue_current", "label": "Next: same container", "available": false},
+            {"choice": "restart_current", "label": "Restart current step", "available": true},
+            {"choice": "cancel_to_previous", "label": "Cancel to previous step", "available": true},
+            {"choice": "finish_workflow", "label": "Finish workflow", "available": true},
+            {"choice": "pause", "label": "Pause", "available": true},
+            {"choice": "abort", "label": "Abort", "available": true}
+        ],
+        "can_dismiss": true, "dismiss_label": "Dismiss",
         "parallel_peer_count": 0, "parallel_peers_running": 0,
-        "failure_lines": [], "retry_failed_step": null, "in_parallel_group": false
+        "failure_lines": [], "in_parallel_group": false
     }))
     .unwrap();
     let request = DialogRequest::WorkflowControlBoard(board);
@@ -284,7 +290,10 @@ async fn final_review_reopens_while_the_agent_output_stays_available() {
     app.poll_dialog_requests();
     assert!(draw(&mut app, 100, 40).contains("Finish workflow"));
     press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
-    assert_eq!(answer_rx.try_recv().unwrap(), DialogResponse::Char('f'));
+    assert_eq!(
+        answer_rx.try_recv().unwrap(),
+        DialogResponse::Workflow(crate::data::dialog::WorkflowChoice::FinishWorkflow)
+    );
     assert!(!app.active_tab().shared.command_cancel.is_cancelled());
 }
 
@@ -481,7 +490,7 @@ async fn capacity_dialog_scenario(s: &TestSandbox) {
         "[i] Increase and continue",
         "[w] Wait for a slot",
         "[c] Cancel",
-        "[Esc] cancel",
+        "[Esc] Cancel",
     ] {
         assert!(screen.contains(text), "missing {text}: {screen}");
     }
@@ -514,10 +523,7 @@ async fn closed_remote_dialog_is_discarded_without_losing_the_next_dialog() {
     let (tx, rx) = std::sync::mpsc::channel();
     app.tabs[0].dialog_request_rx = Some(rx);
     tx.send(DialogRequest::WorkflowStepConfirm(
-        dialogs::WorkflowStepConfirmState {
-            completed_step: "plan".into(),
-            next_step: "build".into(),
-        },
+        crate::command::prompts::workflow_step_confirm("plan", "build"),
     ))
     .unwrap();
     remote_tab::RemoteTabView::apply(
@@ -550,10 +556,7 @@ async fn resumed_report_clears_builtin_dialog_ownership_and_deadline() {
     let (tx, rx) = std::sync::mpsc::channel();
     app.tabs[0].dialog_response_tx = Some(tx);
     app.active_dialog = Some(Dialog::WorkflowStepConfirm(
-        dialogs::WorkflowStepConfirmState {
-            completed_step: "plan".into(),
-            next_step: "build".into(),
-        },
+        crate::command::prompts::workflow_step_confirm("plan", "build"),
     ));
     app.command_dialog_active = true;
     app.command_dialog_deadline = Some(std::time::Instant::now());
@@ -575,10 +578,7 @@ async fn board_activity_belongs_to_its_step_instead_of_the_focused_peer() {
     ));
     let mut app = app(&s);
     app.active_dialog = Some(Dialog::WorkflowStepConfirm(
-        dialogs::WorkflowStepConfirmState {
-            completed_step: "build".into(),
-            next_step: "test".into(),
-        },
+        crate::command::prompts::workflow_step_confirm("build", "test"),
     ));
     press(&mut app, KeyCode::Left, KeyModifiers::NONE);
     assert_eq!(
@@ -845,8 +845,6 @@ async fn squad_waiting_and_timeout_are_visible_and_ctrl_c_drops_dialogs() {
     app.active_dialog = Some(Dialog::Notice {
         title: "command dialog".into(),
         body: "pending".into(),
-        copy_key: None,
-        copy_zshrc_snippet: None,
     });
     app.command_dialog_active = true;
     press(&mut app, KeyCode::Char('c'), KeyModifiers::CONTROL);
@@ -894,5 +892,355 @@ async fn squad_new_tab_cancel_opens_nothing_and_relative_confirm_uses_home() {
     s.finish();
 }
 
+/// Ask through the instance frontend (the TUI's, the web's and a relayed
+/// CLI's) and answer each dialog it raises with `answer`.
+fn instance_answer<T: Send>(
+    ask: impl FnOnce(
+            &mut crate::command::instance::frontend::InstanceCommandFrontend,
+        ) -> Result<T, crate::command::error::CommandError>
+        + Send,
+    mut answer: impl FnMut(crate::data::dialog::DialogRequest) -> crate::data::dialog::DialogResponse,
+) -> Result<T, crate::command::error::CommandError> {
+    use crate::command::instance::{feeds::TabCommandFeeds, frontend::DialogChannels};
+    let (request_tx, request_rx) = std::sync::mpsc::channel();
+    let (response_tx, response_rx) = std::sync::mpsc::channel();
+    let (stdout, _) = tokio::sync::mpsc::unbounded_channel();
+    let (stdin_tx, stdin_rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut frontend = crate::command::instance::frontend::InstanceCommandFrontend::new(
+        crate::command::dispatch::parsed_input::parse("ready", CommandCatalogue::get()).unwrap(),
+        DialogChannels::new(request_tx, response_rx),
+        crate::engine::agent_runtime::frontend::AgentIo {
+            stdout: stdout.clone(),
+            stderr: stdout,
+            stdin_tx,
+            stdin_rx,
+            resize: None,
+            initial_size: None,
+        },
+        TabCommandFeeds::new(),
+    );
+    std::thread::scope(|scope| {
+        let asked = scope.spawn(move || ask(&mut frontend));
+        // The frontend (and its request sender) drops when the question ends.
+        while let Ok(request) = request_rx.recv_timeout(std::time::Duration::from_secs(5)) {
+            let _ = response_tx.send(answer(request));
+        }
+        asked.join().unwrap()
+    })
+}
+
+/// The same key gives the same answer to a worktree question in the local
+/// CLI, a relayed CLI and the TUI, and so does Esc: every one renders the
+/// question Layer 2 built and decodes the key through it.
+#[tokio::test]
+async fn a_worktree_key_means_the_same_answer_in_every_frontend() {
+    use crate::command::commands::worktree_lifecycle::{
+        PostWorkflowWorktreePrompt, WorktreeLifecycleFrontend as _,
+    };
+    use crate::frontend::cli::per_command::helpers::script::{key, line, ScriptedKeys};
+    use crate::frontend::cli::per_command::prompt_contracts::interactive_cli;
+    let s = TestSandbox::for_test(TestCase::component(
+        "frontend::tui::contracts::a_worktree_key_means_the_same_answer_in_every_frontend",
+    ));
+    let mut app = app(&s);
+    let path = std::path::Path::new("/repo/.awman/worktrees/wi-1");
+    let post = PostWorkflowWorktreePrompt {
+        branch: "awman/wi-1".into(),
+        target_branch: "main".into(),
+        had_error: false,
+        title: "Workflow Complete — Worktree Action".into(),
+        body: "Workflow completed successfully.".into(),
+        merge_label: "Merge into 'main'".into(),
+        discard_label: "Discard worktree".into(),
+        keep_label: "Keep worktree for later".into(),
+    };
+
+    // The TUI's answer to `request` when the person presses `pressed`.
+    let mut tui = |request: crate::data::dialog::DialogRequest, pressed: KeyCode| {
+        let (request_tx, request_rx) = std::sync::mpsc::channel();
+        let (response_tx, response_rx) = std::sync::mpsc::channel();
+        app.tabs[0].dialog_request_rx = Some(request_rx);
+        app.tabs[0].dialog_response_tx = Some(response_tx);
+        request_tx.send(request).unwrap();
+        app.poll_dialog_requests();
+        press(&mut app, pressed, KeyModifiers::NONE);
+        response_rx.try_recv().expect("the TUI answered")
+    };
+
+    macro_rules! same_everywhere {
+        (|$f:ident| $ask:expr, $keys:expr) => {{
+            for pressed in $keys.into_iter().map(KeyCode::Char).chain([KeyCode::Esc]) {
+                let typed = || match pressed {
+                    KeyCode::Char(ch) => line(&ch.to_string()),
+                    _ => vec![key(KeyCode::Esc)],
+                };
+                let mut cli = interactive_cli();
+                let local = {
+                    let _keys = ScriptedKeys::install(typed());
+                    let $f = &mut cli;
+                    $ask
+                };
+                let relayed = instance_answer(
+                    |$f| $ask,
+                    |request| {
+                        let _keys = ScriptedKeys::install(typed());
+                        crate::frontend::cli::per_command::relay::render_dialog(
+                            &mut cli,
+                            request,
+                            &tokio_util::sync::CancellationToken::new(),
+                        )
+                    },
+                );
+                let in_tui = instance_answer(|$f| $ask, |request| tui(request, pressed));
+                assert!(local.is_ok(), "{pressed:?}");
+                assert_eq!(local.as_ref().ok(), relayed.as_ref().ok(), "{pressed:?}");
+                assert_eq!(local.as_ref().ok(), in_tui.as_ref().ok(), "{pressed:?}");
+            }
+        }};
+    }
+
+    same_everywhere!(|f| f.ask_existing_worktree(path, "awman/wi-1"), ['r', 'n']);
+    same_everywhere!(|f| f.ask_post_workflow_action(&post), ['m', 'd', 'k']);
+    same_everywhere!(|f| f.ask_merge_mode("awman/wi-1"), ['m', 's', 'l']);
+    same_everywhere!(
+        |f| f.confirm_worktree_cleanup("awman/wi-1", path),
+        ['y', 'n']
+    );
+    drop(app);
+    s.finish();
+}
+
+/// Ctrl-C at any command question interrupts the command — the asking side
+/// sees `Aborted` — and never takes the question's dismissal default. Esc
+/// stays the dismissal, and with no question open Ctrl-C still offers quit.
+#[tokio::test]
+async fn ctrl_c_at_a_command_question_aborts_instead_of_answering() {
+    use crate::data::dialog::{DialogRequest as Q, DialogResponse as A};
+    let s = TestSandbox::for_test(TestCase::component(
+        "frontend::tui::contracts::ctrl_c_at_a_command_question_aborts_instead_of_answering",
+    ));
+    let mut app = app(&s);
+    let prompt = crate::command::prompts::replace_aspec();
+    let questions = [
+        Q::Custom {
+            title: prompt.title.clone(),
+            body: prompt.body.clone(),
+            keys: prompt
+                .choices
+                .iter()
+                .map(|c| (c.key, c.label.clone()))
+                .collect(),
+            dismiss_label: "Keep it".into(),
+        },
+        Q::KindSelect {
+            title: "Work item kind".into(),
+            options: vec![("1".into(), "Feature".into())],
+        },
+        Q::TextInput {
+            title: "Commit message".into(),
+            prompt: String::new(),
+            default_text: Some("Implement b".into()),
+        },
+    ];
+    for question in questions {
+        for (key, modifiers, expected) in [
+            (KeyCode::Char('c'), KeyModifiers::CONTROL, A::Interrupted),
+            (KeyCode::Esc, KeyModifiers::NONE, A::Dismissed),
+        ] {
+            let (request_tx, request_rx) = std::sync::mpsc::channel();
+            let (response_tx, response_rx) = std::sync::mpsc::channel();
+            app.tabs[0].dialog_request_rx = Some(request_rx);
+            app.tabs[0].dialog_response_tx = Some(response_tx);
+            request_tx.send(question.clone()).unwrap();
+            app.poll_dialog_requests();
+            assert!(app.command_dialog_active, "{question:?}");
+            press(&mut app, key, modifiers);
+            assert_eq!(response_rx.try_recv().unwrap(), expected, "{question:?}");
+            assert!(app.active_dialog.is_none());
+            assert!(!app.command_dialog_active);
+            assert!(!app.should_quit);
+        }
+    }
+    // Through the production asker an interrupt is `Aborted`, not the
+    // dismissal answer (`false`) the prompt would otherwise give.
+    let asked = instance_answer(
+        |f| f.pick_from_keyed_prompt(&crate::command::prompts::replace_aspec()),
+        |_| A::Interrupted,
+    );
+    assert!(matches!(
+        asked,
+        Err(crate::command::error::CommandError::Aborted)
+    ));
+    // Outside a command question Ctrl-C still offers to quit.
+    press(&mut app, KeyCode::Char('c'), KeyModifiers::CONTROL);
+    assert!(matches!(app.active_dialog, Some(Dialog::QuitConfirm)));
+    drop(app);
+    s.finish();
+}
+
+/// The TUI, the web and a relayed CLI get init's Dockerfile question and
+/// `ready`'s image-source questions as keyed dialogs from Layer 2's prompts:
+/// a dismissal writes nothing (`Skip`, `LeaveUnconfigured`) and an interrupt
+/// is `Aborted`, never an answer.
+#[test]
+fn instance_dockerfile_and_image_source_dismissals_write_nothing() {
+    use crate::data::config::image_source::ImageSourceKind;
+    use crate::data::config::image_source_prompt::*;
+    use crate::data::dialog::{DialogRequest as Q, DialogResponse as A};
+    use crate::engine::init::frontend::DockerfileSetupDecision as D;
+    use crate::engine::init::InitFrontend as _;
+    use crate::engine::ready::ReadyFrontend as _;
+    let prompt = crate::command::prompts::dockerfile_setup();
+    let root = std::path::Path::new("/repo");
+    for (path_answer, expected) in [
+        (A::Dismissed, D::Skip),
+        (A::Text(String::new()), D::Skip),
+        (
+            A::Text("build/Dockerfile".into()),
+            D::UseExisting("build/Dockerfile".into()),
+        ),
+    ] {
+        let decided = instance_answer(
+            |f| {
+                Ok(f.ask_dockerfile_setup(&prompt, root, "Dockerfile.dev")
+                    .unwrap())
+            },
+            |request| match request {
+                Q::Custom { .. } => A::Char('2'),
+                Q::TextInput { .. } => path_answer.clone(),
+                other => panic!("unexpected {other:?}"),
+            },
+        );
+        assert_eq!(decided.unwrap(), expected);
+    }
+    let dismissed = instance_answer(
+        |f| {
+            Ok(f.ask_dockerfile_setup(&prompt, root, "Dockerfile.dev")
+                .unwrap())
+        },
+        |_| A::Dismissed,
+    );
+    assert_eq!(dismissed.unwrap(), D::Skip);
+
+    let choose = ImageSourcePrompt::Choose(ImageSourceChoiceRequest {
+        subject: ImageSubject {
+            agent: "claude".into(),
+            tag: "awman-claude:1".into(),
+            is_default: true,
+            installed: false,
+        },
+        also_missing: vec![],
+        reason: MissingSourceReason::Unconfigured,
+        choices: vec![ImageSourceChoice {
+            kind: ImageSourceKind::Archive,
+            description: "Load an archive".into(),
+            fields: vec![ImageSourceField {
+                id: ImageSourceFieldId::Path,
+                label: "Archive path".into(),
+                help: "A docker save archive.".into(),
+                required: true,
+            }],
+            builder_offer: None,
+        }],
+        scopes: vec![
+            ImageSourceScopeOption {
+                scope: ImageSourceScope::Repo,
+                path: "/repo/.awman/config.json".into(),
+            },
+            ImageSourceScopeOption {
+                scope: ImageSourceScope::Global,
+                path: "/home/u/.awman/config.json".into(),
+            },
+        ],
+        notes: vec![],
+    });
+    let ask = |answer: fn(Q) -> A| {
+        instance_answer(
+            |f| {
+                f.ask_image_source(&choose)
+                    .map_err(crate::command::error::CommandError::from)
+            },
+            answer,
+        )
+    };
+    assert_eq!(
+        ask(|_| A::Dismissed).unwrap(),
+        ImageSourceAnswer::LeaveUnconfigured
+    );
+    assert!(matches!(
+        ask(|_| A::Interrupted),
+        Err(crate::command::error::CommandError::Aborted)
+    ));
+    let picked = ask(|request| match request {
+        Q::Custom { title, .. } if title.starts_with("Image source") => A::Char('1'),
+        Q::TextInput { .. } => A::Text("a.tar".into()),
+        Q::Custom { .. } => A::Char('g'),
+        other => panic!("unexpected {other:?}"),
+    });
+    assert!(matches!(
+        picked.unwrap(),
+        ImageSourceAnswer::Selected(ImageSourceSelection {
+            scope: ImageSourceScope::Global,
+            ..
+        })
+    ));
+    let saved = instance_answer(
+        |f| {
+            f.ask_image_source(&ImageSourcePrompt::Confirm(ImageSourcePreview {
+                scope: ImageSourceScope::Repo,
+                path: "/repo/.awman/config.json".into(),
+                field: "runtime.builtin.imageSource".into(),
+                fragment: "{}".into(),
+                effective: vec![],
+                builder: BuilderPreview::Unchanged { effective: false },
+                notes: vec![],
+            }))
+            .map_err(crate::command::error::CommandError::from)
+        },
+        |request| match request {
+            Q::Review(_) => A::Dismissed,
+            other => panic!("unexpected {other:?}"),
+        },
+    );
+    assert_eq!(saved.unwrap(), ImageSourceAnswer::LeaveUnconfigured);
+}
+
+/// Esc (or any dismissal) on the commit-message box commits nothing; only a
+/// submitted message does, and an empty one keeps the suggestion.
+#[test]
+fn a_dismissed_commit_message_commits_nothing() {
+    use crate::command::commands::worktree_lifecycle::WorktreeLifecycleFrontend as _;
+    use crate::data::dialog::{DialogRequest as Q, DialogResponse as A};
+    let files = ["a.rs".to_string()];
+    for (message, expected) in [
+        (A::Dismissed, None),
+        (A::Cancel, None),
+        (A::Text(String::new()), Some("Implement b")),
+        (A::Text("fix".into()), Some("fix")),
+    ] {
+        let committed = instance_answer(
+            |f| f.ask_worktree_commit_before_merge("b", &files, "Implement b"),
+            |request| match request {
+                Q::Custom { .. } => A::Char('y'),
+                Q::TextInput { .. } => message.clone(),
+                other => panic!("unexpected {other:?}"),
+            },
+        );
+        assert_eq!(committed.unwrap().as_deref(), expected);
+    }
+    let interrupted = instance_answer(
+        |f| f.ask_worktree_commit_before_merge("b", &files, "Implement b"),
+        |request| match request {
+            Q::Custom { .. } => A::Char('y'),
+            _ => A::Interrupted,
+        },
+    );
+    assert!(matches!(
+        interrupted,
+        Err(crate::command::error::CommandError::Aborted)
+    ));
+}
+
 mod launch_frames;
 mod squad_follow;
+mod yolo_countdown;

@@ -111,7 +111,23 @@ A definition is a TOML file with `schema = 1`. Unknown keys are rejected, so a t
 
 ### `[modes]` and `[tools]`
 
-`[modes]` takes optional arrays of argv tokens: `yolo`, `auto` and `plan`. A missing `yolo` or `auto` is a silent no-op.
+`[modes]` takes optional arrays of argv tokens: `yolo`, `auto` and `plan`. Without a `yolo` or `auto` entry, passing that flag yourself is refused before launch; a defaulted one (such as the API and worker `--yolo` default) is not applied, and awman warns.
+
+Setup reviews (`ready --refresh`, the `init` audit, and `project setup --audit`)
+use your declared `auto` flags so the agent can edit the Dockerfile. Without
+them, the agent keeps its normal approval behavior; awman does not enable yolo.
+For a named project, also declare `[workspace] additional_dirs = "flag"` with
+`additional_dirs_flag = "--your-directory-flag"`, or `additional_dirs =
+"unrestricted"` if the agent already accepts all mounted paths. A supported
+system-prompt delivery is required. awman refuses missing capabilities before
+launch rather than leaving repositories out of the review.
+
+Settings are mounted as private writable directories, including when project
+skills are delivered beneath them. Agents can save configuration by atomically
+replacing files; writes never propagate to your host settings. A custom agent
+with its own folder-trust mechanism should declare the required startup flags in
+`run.command` or its approved settings rather than relying on a built-in agent's
+trust format.
 
 **`--plan` is a native starting mode only.** It never makes the workspace read-only; use `--read-only-workspace` for that. A custom agent opts in by declaring how its own CLI starts in a plan or read-only mode:
 
@@ -162,8 +178,8 @@ See [The optional host check](#the-optional-host-check-ping).
 
 | Key | Meaning |
 |-----|---------|
-| `host_dir` | Directory relative to your host `$HOME` (for example `".config/pi"`), mounted read-write at the same relative path inside the container when it exists |
-| `skills_dir` | Directory relative to the container home where `skill()` overlays are mounted. If omitted, skill overlays are skipped for this agent |
+| `host_dir` | Directory relative to your host `$HOME` (for example `".config/pi"`), copied into a private read-write directory at the same relative path inside the container |
+| `skills_dir` | Directory relative to the container home where `skill()` overlays are mounted, one directory per skill (`<skills_dir>/<skill>/SKILL.md`). If omitted, a launch with a `skill()` overlay is refused (`skill_delivery_unsupported`) |
 
 `host_dir` is checked against a deny-list of sensitive directories — see [Security](#security-and-approval).
 
@@ -246,7 +262,7 @@ For multi-stage builds or unusual needs, point `image.dockerfile` at a Dockerfil
 dockerfile = "pi.Dockerfile"
 ```
 
-Start the file with `FROM {{AWMAN_BASE_IMAGE}}` to layer on top of your project's image; awman substitutes the placeholder when it copies the file into `.awman/`. If the line is missing, awman warns: `no FROM {{AWMAN_BASE_IMAGE}}; the project image will not be layered underneath`.
+Start the file with `FROM {{AWMAN_BASE_IMAGE}}` to layer on top of your project's image; awman substitutes the placeholder when it copies the file into `.awman/`. If the line is missing, awman warns: `no FROM {{AWMAN_BASE_IMAGE}}; the project image will not be layered underneath`. If the image switches to a non-root `USER`, also set `ENV HOME` for that user: on Docker and Apple Containers, awman refuses an image whose non-root user has no declared `HOME`, because it cannot otherwise know where the agent reads its settings and credentials.
 
 ### How images are rendered and rebuilt
 
@@ -290,7 +306,7 @@ awman: Approve agent definition 'pi'?
 choice [y/n]:
 ```
 
-The review shows, in order: the host command (if any — see below), the agent's display name, where the definition was loaded from, the homepage, the install steps (or the hand-written Dockerfile's path and size), the settings directory that will be mounted read-write (with a warning if it overlaps a built-in agent's settings directory), the names of the auth variables, the run environment, any note about an existing Dockerfile, and the definition's SHA-256.
+The review shows, in order: the host command (if any — see below), the agent's display name, where the definition was loaded from, the homepage, the install steps (or the hand-written Dockerfile's path and size), the settings directory that will be copied into a private read-write session directory (with a warning if it overlaps a built-in agent's settings directory), the names of the auth variables, the run environment, any note about an existing Dockerfile, and the definition's SHA-256.
 
 In the TUI the same review appears in a scrollable dialog: long commands wrap, ↑/↓ and PgUp/PgDn scroll, and a status line says whether more of the review is below. `y` is accepted only once you have scrolled to the end of the review (on a terminal too small to show it, approve from a larger one or from the CLI); `n` and Esc decline at any time. Control and bidirectional-formatting characters are shown as visible escapes (`\u{1b}`) everywhere in the review and in error messages, and are rejected in definition strings.
 
@@ -410,3 +426,9 @@ awman ready --agent crush                   # review, approve, build
 Both examples declare `[ping]`, so the approval prompt shows the host command (`crush run '<greeting>'`, `maki --print '<greeting>'`) — approve it, or delete the `[ping]` table to skip the host check. The examples do **not** forward any provider API keys automatically. Add the variables your provider needs as `env(VAR)` overlays, or list them under `[auth] env` in your copy of the definition. The Crush example mounts `~/.config/crush` and uses `run` for non-interactive mode; the Maki example uses a Dockerfile (`maki.Dockerfile`) next to the TOML.
 
 Anything that referred to `crush` or `maki` by name (`agent` in config, `agent = "crush"` in workflow steps, `--agent crush`) keeps working once the definition exists. Without it you get `unknown agent 'crush'; … define one with: awman new agent crush`.
+
+Custom agent settings directories are copied with bounded, no-follow reads. The
+entire declared directory is treated as configuration, since awman cannot infer
+a custom agent's runtime layout. Links, special files and oversized copies fail
+the launch. Point `settings.host_dir` at configuration, not a live state or cache
+tree. Session changes are discarded and never written back to the host.

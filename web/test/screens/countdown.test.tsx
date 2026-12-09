@@ -66,17 +66,6 @@ describe('live countdown overlay', () => {
     expect(h.send).toHaveBeenLastCalledWith({ type: 'cancel_countdown', tab_id: h.tab.tab_id, step_name: 'second' });
     expect(answers(h.send)).toHaveLength(0);
   });
-
-  it('fabricated per-slot countdown requests also follow the focused slot', () => {
-    const base = snapshot().tabs[0]!.slots[0]!;
-    const slot = (id: string, step: string): SlotSnapshot => ({ ...base, slot_id: id, step_name: step, terminal_id: null, acp: null, yolo: null, dormant: false });
-    const h = mount(t => ({ ...t, slots: [slot('slot_a', 'first'), slot('slot_b', 'second')], focused_slot: 'slot_b' }));
-    act(() => {
-      h.emit({ type: 'dialog_request', dialog_id: 'dlg_first', tab_id: h.tab.tab_id, request: { ...request('workflow_yolo_countdown'), step_name: 'first' } });
-      h.emit({ type: 'dialog_request', dialog_id: 'dlg_second', tab_id: h.tab.tab_id, request: { ...request('workflow_yolo_countdown'), step_name: 'second' } });
-    });
-    expect(within(document.querySelector<HTMLElement>('.embedded-banner')!).getByText('Step: second')).toBeTruthy();
-  });
 });
 
 describe('liveCountdownState (TUI refresh_yolo_countdown_dialog parity)', () => {

@@ -5,6 +5,7 @@ use awman::command::project::ops::*;
 use awman::command::project::session::BindingAuthorizer;
 use awman::data::config::EnvSnapshot;
 use awman::data::frontend_protocol::{ProjectDraftWire, RepoDraftSourceWire, RepoDraftWire};
+use awman::data::project::ProjectErrorCode;
 use awman::data::project::*;
 use awman::engine::git::GitEngine;
 use awman_test_support::fixtures::RepoBuilder;
@@ -28,8 +29,8 @@ fn draft(name: &str, repos: Vec<RepoDraft>) -> ProjectDraft {
         default_agent: None,
     }
 }
-fn codes(v: &ProjectValidation) -> Vec<String> {
-    v.issues.iter().map(|i| i.code.clone()).collect()
+fn codes(v: &ProjectValidation) -> Vec<ProjectErrorCode> {
+    v.issues.iter().map(|i| i.code).collect()
 }
 
 #[test]
@@ -47,7 +48,7 @@ fn project_owned_creation_saves_the_chosen_default_agent() {
     std::fs::write(&repo_config, r#"{"agent":"claude"}"#).unwrap();
     let validation = f.ops().validate(&d);
     assert!(!validation.ok);
-    assert!(codes(&validation).contains(&"project_repo_config_invalid".into()));
+    assert!(codes(&validation).contains(&ProjectErrorCode::ProjectRepoConfigInvalid));
     assert!(validation.issues.iter().any(|issue| {
         issue
             .message
@@ -70,10 +71,15 @@ fn project_owned_creation_saves_the_chosen_default_agent() {
     let saved = std::fs::read_to_string(&created.record.config_path).unwrap();
     assert!(saved.contains("\"default\": \"codex\""));
     d.setup_source = SetupSource::PrimaryRepo;
-    assert!(codes(&f.ops().validate(&d)).contains(&"project_default_agent_scope".into()));
+    assert!(codes(&f.ops().validate(&d)).contains(&ProjectErrorCode::ProjectDefaultAgentScope));
     d.setup_source = SetupSource::Project;
     d.default_agent = Some("bad agent".into());
-    assert!(codes(&f.ops().validate(&d)).contains(&"project_default_agent_invalid".into()));
+    assert!(codes(&f.ops().validate(&d)).contains(&ProjectErrorCode::ProjectDefaultAgentInvalid));
+    // The refusal keeps the issue's own code, not a generic `project_invalid`.
+    assert_eq!(
+        f.ops().create(&d).unwrap_err().code,
+        ProjectErrorCode::ProjectDefaultAgentInvalid
+    );
     s.finish();
 }
 /// Everything in the projects folder except awman's own lock directory.
@@ -171,7 +177,7 @@ fn two_repo_creation_previews_every_binding_and_cancel_leaves_nothing() {
     let again = ops
         .create(&draft("payments", vec![local(web.path())]))
         .unwrap_err();
-    assert_eq!(again.code, "project_name_conflict");
+    assert_eq!(again.code, ProjectErrorCode::ProjectNameConflict);
     assert_eq!(project_entries(&f.store).len(), 1);
     s.finish();
 }
@@ -212,29 +218,27 @@ fn overlapping_nested_symlinked_and_protected_roots_are_all_reported() {
     assert!(!v.ok);
     let c = codes(&v);
     for expected in [
-        "project_name_invalid",
-        "project_binding_overlap",
-        "project_mount_scope_required",
-        "project_binding_unauthorized",
-        "project_slug_conflict",
+        ProjectErrorCode::ProjectNameInvalid,
+        ProjectErrorCode::ProjectBindingOverlap,
+        ProjectErrorCode::ProjectMountScopeRequired,
+        ProjectErrorCode::ProjectBindingUnauthorized,
+        ProjectErrorCode::ProjectSlugConflict,
     ] {
-        assert!(
-            c.iter().any(|x| x == expected),
-            "missing {expected} in {c:?}"
-        );
+        assert!(c.contains(&expected), "missing {expected} in {c:?}");
     }
     // The alias is reported against its own row.
     assert!(v
         .issues
         .iter()
-        .any(|i| i.code == "project_binding_overlap" && matches!(i.field, ProjectField::Repo(1))));
+        .any(|i| i.code == ProjectErrorCode::ProjectBindingOverlap
+            && matches!(i.field, ProjectField::Repo(1))));
     // Every problem is reported together, and creation writes nothing.
     let error = ops.create(&d).unwrap_err();
     assert!(error.issues.len() >= 5, "{:?}", error.issues);
     assert!(project_entries(&f.store).is_empty());
     // A reserved name is refused as well.
     let v = ops.validate(&draft("Default", vec![local(api.path())]));
-    assert!(codes(&v).contains(&"project_name_invalid".to_string()));
+    assert!(codes(&v).contains(&ProjectErrorCode::ProjectNameInvalid));
     s.finish();
 }
 
@@ -276,7 +280,7 @@ fn stale_revisions_conflict_and_edits_reauthorize_the_whole_result() {
             ProjectEdit::Rename { name: "X".into() },
         )
         .unwrap_err();
-    assert_eq!(stale.code, "project_revision_conflict");
+    assert_eq!(stale.code, ProjectErrorCode::ProjectRevisionConflict);
     assert_eq!(stale.http_status(), 409);
     // Nested root under an existing binding: refused before writing.
     let mut nested = local(&api.path().join("."));
@@ -284,7 +288,7 @@ fn stale_revisions_conflict_and_edits_reauthorize_the_whole_result() {
     let overlap = ops
         .edit(id, &renamed.revision, ProjectEdit::AddRepo { repo: nested })
         .unwrap_err();
-    assert_eq!(overlap.code, "project_binding_overlap");
+    assert_eq!(overlap.code, ProjectErrorCode::ProjectBindingOverlap);
     assert_eq!(f.store.find(id).unwrap().revision, renamed.revision);
     let added = ops
         .edit(
@@ -306,7 +310,10 @@ fn stale_revisions_conflict_and_edits_reauthorize_the_whole_result() {
             },
         )
         .unwrap_err();
-    assert_eq!(primary_removal.code, "project_primary_required");
+    assert_eq!(
+        primary_removal.code,
+        ProjectErrorCode::ProjectPrimaryRequired
+    );
     let switched = ops
         .edit(
             id,
@@ -338,7 +345,7 @@ fn stale_revisions_conflict_and_edits_reauthorize_the_whole_result() {
     );
     assert_eq!(
         web_ops.approve(id, &owned.revision).unwrap_err().code,
-        "project_binding_unauthorized"
+        ProjectErrorCode::ProjectBindingUnauthorized
     );
     assert_eq!(
         web_ops
@@ -349,7 +356,7 @@ fn stale_revisions_conflict_and_edits_reauthorize_the_whole_result() {
             )
             .unwrap_err()
             .code,
-        "project_binding_unauthorized",
+        ProjectErrorCode::ProjectBindingUnauthorized,
         "the api binding is outside this browser's scope"
     );
     // Security review M6: a caller other than the local owner does not see a
@@ -361,11 +368,17 @@ fn stale_revisions_conflict_and_edits_reauthorize_the_whole_result() {
         .to_wire(web_ops.authorizer())
         .malformed
         .is_empty());
-    assert_eq!(web_ops.show(id).unwrap_err().code, "project_not_found");
+    assert_eq!(
+        web_ops.show(id).unwrap_err().code,
+        ProjectErrorCode::ProjectNotFound
+    );
     let elsewhere = s.work().join("elsewhere-secret");
     for path in [elsewhere.clone(), web.path().join("../elsewhere-secret")] {
         let validation = web_ops.validate(&draft("Probe", vec![local(&path)]));
-        assert_eq!(codes(&validation), ["project_binding_unauthorized"]);
+        assert_eq!(
+            codes(&validation),
+            [ProjectErrorCode::ProjectBindingUnauthorized]
+        );
         assert!(
             validation
                 .issues
@@ -397,7 +410,7 @@ fn stale_revisions_conflict_and_edits_reauthorize_the_whole_result() {
     // Delete checks the revision and keeps bound repositories.
     assert_eq!(
         ops.delete(id, &created.revision).unwrap_err().code,
-        "project_revision_conflict"
+        ProjectErrorCode::ProjectRevisionConflict
     );
     ops.delete(id, &owned.revision).unwrap();
     assert!(api.path().is_dir() && web.path().is_dir());

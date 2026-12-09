@@ -223,16 +223,14 @@ pub trait RemoteCommandFrontend: UserMessageSink + Send + Sync {
     }
 }
 
-/// A one-shot signal that stops a `--follow` locally (detaches). Production
-/// listens for Ctrl-C; an embedder or test may supply its own.
-pub type FollowInterrupt = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>;
-
 pub struct RemoteCommand {
     sub: RemoteSubcommand,
     engines: Engines,
     session: crate::data::session::Session,
-    /// Replaces the Ctrl-C listener of `--follow`; `None` listens for Ctrl-C.
-    follow_interrupt: Option<FollowInterrupt>,
+    /// The invocation's interrupt (`Dispatch::with_cancellation`; the CLI's
+    /// first Ctrl-C). It stops a `--follow` or a setup wait locally and
+    /// cancels nothing on the server.
+    interrupt: tokio_util::sync::CancellationToken,
 }
 
 impl RemoteCommand {
@@ -245,13 +243,14 @@ impl RemoteCommand {
             sub,
             engines,
             session,
-            follow_interrupt: None,
+            interrupt: tokio_util::sync::CancellationToken::new(),
         }
     }
 
-    /// Detach a `--follow` when `interrupt` completes instead of on Ctrl-C.
-    pub fn with_follow_interrupt(mut self, interrupt: FollowInterrupt) -> Self {
-        self.follow_interrupt = Some(interrupt);
+    /// Stop local waiting (`--follow`, setup polling) when `interrupt` is
+    /// cancelled.
+    pub fn with_interrupt(mut self, interrupt: tokio_util::sync::CancellationToken) -> Self {
+        self.interrupt = interrupt;
         self
     }
 
@@ -323,7 +322,8 @@ impl RemoteCommand {
             }
             _ => return Err(CommandError::unknown_command(&ctx.path())),
         };
-        Ok(Self::new(sub, ctx.engines.clone(), ctx.session.clone()))
+        Ok(Self::new(sub, ctx.engines.clone(), ctx.session.clone())
+            .with_interrupt(ctx.cancel.clone()))
     }
 
     pub fn subcommand(&self) -> &RemoteSubcommand {
@@ -381,23 +381,17 @@ impl Command for RemoteCommand {
                     &session,
                     &self.engines,
                     f,
-                    self.follow_interrupt,
+                    &self.interrupt,
                     &mut *frontend,
                 )
                 .await
             }
             RemoteSubcommand::ExecPrompt(f) => {
-                run_remote_exec_prompt(
-                    &session,
-                    &self.engines,
-                    f,
-                    self.follow_interrupt,
-                    &mut *frontend,
-                )
-                .await
+                run_remote_exec_prompt(&session, &self.engines, f, &self.interrupt, &mut *frontend)
+                    .await
             }
             RemoteSubcommand::SessionStart(f) => {
-                run_session_start(&session, &self.engines, f, &mut *frontend).await
+                run_session_start(&session, &self.engines, f, &self.interrupt, &mut *frontend).await
             }
             RemoteSubcommand::SessionKill(f) => {
                 run_session_kill(&session, &self.engines, f, &mut *frontend).await
@@ -460,7 +454,7 @@ async fn run_remote_exec(
     session: &crate::data::session::Session,
     engines: &Engines,
     params: RemoteExecParams<'_>,
-    interrupt: Option<FollowInterrupt>,
+    interrupt: &tokio_util::sync::CancellationToken,
     frontend: &mut dyn UserMessageSink,
 ) -> Result<RemoteExecOutcome, CommandError> {
     use crate::command::commands::remote_client::{ExecJobResponse, ExecutionEventSink};
@@ -720,21 +714,13 @@ async fn run_remote_exec(
             steps_seen: std::collections::HashSet::new(),
         };
 
-        // Ctrl-C cancels the follow locally. The listener is a future joined
-        // with the follow, not a task, so it is dropped when the follow ends;
-        // nothing is sent to the server and the command keeps running there.
-        let ctrl_c = async move {
-            if let Some(interrupt) = interrupt {
-                interrupt.await;
-            } else if tokio::signal::ctrl_c().await.is_err() {
-                // No signal support: never fire.
-                std::future::pending::<()>().await;
-            }
-        };
+        // The invocation's interrupt stops the follow locally. Its watcher is
+        // a future joined with the follow, so it ends with the follow; nothing
+        // is sent to the server and the command keeps running there.
         let policy = crate::engine::remote::ReconnectPolicy::default();
         let report = crate::engine::remote::run_cancellable(
             &cancel,
-            ctrl_c,
+            interrupt.cancelled(),
             client.follow_job_events(&command_id, &mut sink, &cancel, &policy),
         )
         .await;
@@ -835,7 +821,7 @@ async fn run_remote_exec_workflow(
     session: &crate::data::session::Session,
     engines: &Engines,
     flags: RemoteExecWorkflowFlags,
-    interrupt: Option<FollowInterrupt>,
+    interrupt: &tokio_util::sync::CancellationToken,
     frontend: &mut dyn UserMessageSink,
 ) -> Result<RemoteOutcome, CommandError> {
     use crate::command::commands::remote_client::ExecArg;
@@ -866,7 +852,7 @@ async fn run_remote_exec_prompt(
     session: &crate::data::session::Session,
     engines: &Engines,
     flags: RemoteExecPromptFlags,
-    interrupt: Option<FollowInterrupt>,
+    interrupt: &tokio_util::sync::CancellationToken,
     frontend: &mut dyn UserMessageSink,
 ) -> Result<RemoteOutcome, CommandError> {
     use crate::command::commands::remote_client::ExecArg;
@@ -893,6 +879,7 @@ async fn run_session_start(
     session: &crate::data::session::Session,
     engines: &Engines,
     flags: RemoteSessionStartFlags,
+    interrupt: &tokio_util::sync::CancellationToken,
     frontend: &mut dyn RemoteCommandFrontend,
 ) -> Result<RemoteOutcome, CommandError> {
     use crate::command::commands::remote_client::StartSessionRequest;
@@ -987,20 +974,12 @@ async fn run_session_start(
         text: format!("Waiting for session {session_id} setup to complete..."),
     });
 
-    let interrupted = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let interrupted_clone = interrupted.clone();
-    let ctrlc_task = tokio::spawn(async move {
-        let _ = tokio::signal::ctrl_c().await;
-        interrupted_clone.store(true, std::sync::atomic::Ordering::Relaxed);
-    });
-
     let mut last_status_str = String::new();
     let mut printed_steps: std::collections::HashMap<String, String> =
         std::collections::HashMap::new();
 
     loop {
-        if interrupted.load(std::sync::atomic::Ordering::Relaxed) {
-            ctrlc_task.abort();
+        if interrupt.is_cancelled() {
             frontend.write_message(UserMessage {
                 level: MessageLevel::Warning,
                 text: format!(
@@ -1024,7 +1003,9 @@ async fn run_session_start(
                     level: MessageLevel::Warning,
                     text: format!("Failed to poll status: {e}"),
                 });
-                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                let _ =
+                    tokio::time::timeout(std::time::Duration::from_secs(5), interrupt.cancelled())
+                        .await;
                 continue;
             }
         };
@@ -1057,7 +1038,6 @@ async fn run_session_start(
 
         match st.status {
             crate::data::session_setup_event::SessionSetupStatus::Ready => {
-                ctrlc_task.abort();
                 // The summary goes to the frontend as data; how it is drawn
                 // is Layer 3's (F-23). Layer 2 used to build the box itself.
                 if let Some(summary) = &st.ready_summary {
@@ -1074,7 +1054,6 @@ async fn run_session_start(
                 }));
             }
             crate::data::session_setup_event::SessionSetupStatus::Failed => {
-                ctrlc_task.abort();
                 // Print partial step table if any.
                 if !st.ready_step_statuses.is_empty() {
                     let mut text = String::from("Partial step status:\n");
@@ -1102,7 +1081,8 @@ async fn run_session_start(
             _ => {} // non-terminal, keep polling
         }
 
-        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+        let _ =
+            tokio::time::timeout(std::time::Duration::from_secs(5), interrupt.cancelled()).await;
     }
 }
 

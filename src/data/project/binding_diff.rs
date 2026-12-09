@@ -87,7 +87,7 @@ pub enum BindingChange {
 pub struct BindingDiffIssue {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub binding: Option<RepoBindingId>,
-    pub code: String,
+    pub code: super::ProjectErrorCode,
     pub message: String,
 }
 

@@ -7,6 +7,11 @@
 
 use super::*;
 
+/// Why the workflow cannot be finished yet: the board's reason and the
+/// refusal of a finish chosen anyway.
+const FINISH_UNAVAILABLE: &str =
+    "the workflow can be finished on its last step, or once every step has finished";
+
 fn failure_exit_detail(exit_code: i32) -> String {
     if exit_code == -1 {
         "exit status unavailable".into()
@@ -46,7 +51,7 @@ impl WorkflowEngine {
             }
             loop {
                 tokio::select! {
-                    _ = self.cancel.cancelled() => return Ok(IterationOutcome::Ended(self.cancel_run()?)),
+                    _ = self.cancel.cancelled() => return Ok(IterationOutcome::Ended(self.cancel_run().await?)),
                     Some(request) = Self::recv_engine(&mut self.engine_rx) => {
                         if let EngineRequest::OpenControlBoard { .. } = request {
                             break;
@@ -129,7 +134,7 @@ impl WorkflowEngine {
                 .then(|| "this is the first step".to_string()),
             continue_unavailable_reason: Some("the failed step's container has stopped".into()),
             finish_workflow_unavailable_reason: Some(
-                "a step failed; choose a recovery action or Ctrl-C to cancel".into(),
+                "a step failed; choose a recovery action or abort the workflow".into(),
             ),
             launch_next_label: next_step
                 .as_ref()
@@ -163,7 +168,7 @@ impl WorkflowEngine {
     ) -> Result<IterationOutcome, EngineError> {
         // No recovery of any kind once a cancel has been requested.
         if self.cancel_requested() {
-            return Ok(IterationOutcome::Ended(self.cancel_run()?));
+            return Ok(IterationOutcome::Ended(self.cancel_run().await?));
         }
         if self.frontend.supports_interactive_recovery() {
             self.handle_step_failure_interactive(step_name, exit_code)
@@ -291,7 +296,7 @@ impl WorkflowEngine {
         let countdown = self.run_failure_retry_countdown(step_name).await?;
         // The countdown breaks early on a cancel: never start the retry.
         if self.cancel_requested() {
-            return Ok(IterationOutcome::Ended(self.cancel_run()?));
+            return Ok(IterationOutcome::Ended(self.cancel_run().await?));
         }
         match countdown {
             YoloTickOutcome::Cancel => {
@@ -466,10 +471,7 @@ impl WorkflowEngine {
             }
             NextAction::FinishWorkflow => {
                 if !self.workflow_can_finish() {
-                    return Err(EngineError::InvalidAdvanceAction(
-                        "FinishWorkflow only valid on the last step or once every step is terminal"
-                            .into(),
-                    ));
+                    return Err(EngineError::InvalidAdvanceAction(FINISH_UNAVAILABLE.into()));
                 }
                 if already_finished.is_none() {
                     self.kill_current_container(cancel_handle);
@@ -557,9 +559,7 @@ impl WorkflowEngine {
 
     pub(super) fn handle_finish_workflow(&mut self) -> Result<WorkflowOutcome, EngineError> {
         if !self.workflow_can_finish() {
-            return Err(EngineError::InvalidAdvanceAction(
-                "FinishWorkflow only valid on the last step or once every step is terminal".into(),
-            ));
+            return Err(EngineError::InvalidAdvanceAction(FINISH_UNAVAILABLE.into()));
         }
         let skipped: Vec<String> = self
             .workflow
@@ -686,21 +686,24 @@ impl WorkflowEngine {
         // never carry a prompt across a read-only/writable boundary.
         if !self.settings_scope_matches_current(&next_step) {
             return Err(EngineError::InvalidAdvanceAction(
-                "settings profiles differ; use LaunchNext for a fresh private execution".into(),
+                "the current and next steps use different settings profiles; run the next \
+                 step in a new container instead"
+                    .into(),
             ));
         }
         if !self.access_matches_current(&next_step) {
             return Err(EngineError::InvalidAdvanceAction(
-                "ContinueInCurrentContainer requires the same workspace access \
-                 (read-only or writable) for the current and next steps; \
-                 use LaunchNext to start a fresh container"
+                "continuing in the current container needs the same workspace access \
+                 (read-only or writable) for the current and next steps; run the next \
+                 step in a new container instead"
                     .into(),
             ));
         }
         if !agent_ok || !model_ok {
             return Err(EngineError::InvalidAdvanceAction(
-                "ContinueInCurrentContainer requires the same agent and model \
-                 for the current and next steps"
+                "continuing in the current container needs the same agent and model \
+                 for the current and next steps; run the next step in a new container \
+                 instead"
                     .into(),
             ));
         }
@@ -713,8 +716,8 @@ impl WorkflowEngine {
                     Ok(())
                 }
                 None => Err(EngineError::InvalidAdvanceAction(
-                    "container backend does not support prompt injection; \
-                         use LaunchNext to start a fresh container"
+                    "this container runtime cannot send a prompt to a running container; \
+                     run the next step in a new container instead"
                         .into(),
                 )),
             },
@@ -768,10 +771,7 @@ impl WorkflowEngine {
             a.cancel_to_previous_unavailable_reason = Some("this is the first step".into());
         }
         if !a.can_finish_workflow {
-            a.finish_workflow_unavailable_reason = Some(
-                "FinishWorkflow is only valid on the last step or once every step is terminal"
-                    .into(),
-            );
+            a.finish_workflow_unavailable_reason = Some(FINISH_UNAVAILABLE.into());
         }
 
         // Workflow Control Board scoping for parallel groups (WI-0096 §10).
@@ -785,8 +785,10 @@ impl WorkflowEngine {
             // Restart still targets only the focused container; surface the
             // scoping note so frontends can explain it.
             a.can_restart_current_step = false;
+            // Frontends that can switch the focused container add their own
+            // hint (the TUI's Ctrl-S), keyed off `parallel_peers_running`.
             a.restart_unavailable_reason =
-                Some("Restart applies only to the focused container. Switch with Ctrl-S.".into());
+                Some("Restart applies only to the focused container.".into());
             a.can_cancel_to_previous_step = false;
             a.cancel_to_previous_unavailable_reason =
                 Some("Cannot go back while other agents in this group are still running.".into());

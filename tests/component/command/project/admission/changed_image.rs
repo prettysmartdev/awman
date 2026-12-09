@@ -15,6 +15,32 @@ pub(super) struct ChangedImage {
     pub changed: AtomicBool,
 }
 impl AgentRuntimeEngine for ChangedImage {
+    fn probe_agent_cli_version(
+        &self,
+        _: &str,
+        _: &awman::engine::agent::definition::CliMajorRequirement,
+    ) -> awman::engine::container::agent_version::CliVersionStatus {
+        awman::engine::container::agent_version::CliVersionStatus::Unknown {
+            reason: "test runtime".into(),
+        }
+    }
+    fn remove_agent_checked(
+        &self,
+        handle: &awman::data::session::AgentHandle,
+        execution: &str,
+    ) -> Result<(), awman::engine::error::EngineError> {
+        self.inner.remove_agent_checked(handle, execution)
+    }
+    fn import_image_in(
+        &self,
+        request: &awman::engine::agent_runtime::ImageImportRequest,
+        env: &awman::data::config::env::EnvSnapshot,
+        sink: &mut dyn awman::data::message::UserMessageSink,
+        cancel: &awman::engine::oci::CancelToken,
+    ) -> Result<awman::engine::agent_runtime::ImportedImage, awman::engine::error::EngineError>
+    {
+        self.inner.import_image_in(request, env, sink, cancel)
+    }
     fn runtime_name(&self) -> &'static str {
         self.inner.runtime_name()
     }

@@ -42,6 +42,9 @@ pub(super) struct Launch {
     pub mounts: Vec<(PathBuf, PathBuf, bool)>,
     pub working_dir: Option<PathBuf>,
     pub prompt: Option<String>,
+    pub mode_flags: Vec<String>,
+    pub additional_dirs: Vec<(String, PathBuf)>,
+    pub codex_settings_files: Vec<String>,
 }
 
 /// Records every image build and container launch; never runs anything.
@@ -76,6 +79,36 @@ impl Recorder {
 }
 
 impl AgentRuntimeEngine for Recorder {
+    fn probe_agent_cli_version(
+        &self,
+        _: &str,
+        _: &awman::engine::agent::definition::CliMajorRequirement,
+    ) -> awman::engine::container::agent_version::CliVersionStatus {
+        awman::engine::container::agent_version::CliVersionStatus::Unknown {
+            reason: "test runtime".into(),
+        }
+    }
+    fn remove_agent_checked(
+        &self,
+        handle: &awman::data::session::AgentHandle,
+        execution: &str,
+    ) -> Result<(), awman::engine::error::EngineError> {
+        let _ = (handle, execution);
+        Err(awman::engine::error::EngineError::NotImplemented(
+            "identity-checked agent removal",
+        ))
+    }
+    fn import_image_in(
+        &self,
+        request: &awman::engine::agent_runtime::ImageImportRequest,
+        env: &awman::data::config::env::EnvSnapshot,
+        sink: &mut dyn awman::data::message::UserMessageSink,
+        cancel: &awman::engine::oci::CancelToken,
+    ) -> Result<awman::engine::agent_runtime::ImportedImage, awman::engine::error::EngineError>
+    {
+        let _ = env;
+        self.import_image_cancellable(request, sink, cancel)
+    }
     fn ready_agent(
         &self,
         _: &str,
@@ -94,15 +127,26 @@ impl AgentRuntimeEngine for Recorder {
     }
     fn inspect_image(
         &self,
-        _: &str,
+        tag: &str,
     ) -> Result<Option<awman::engine::container::runtime::ImageMetadata>, EngineError> {
         self.image_probes
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        // As a real runtime does, an image carries the labels it was last
+        // built with.
+        let labels = self
+            .builds
+            .lock()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|build| build.reference == tag && !self.fail_builds)
+            .map(|build| build.labels.clone())
+            .unwrap_or_default();
         Ok(Some(awman::engine::container::runtime::ImageMetadata {
             id: format!("sha256:{}", "a".repeat(64)),
             manifest_digest: None,
             tags: vec![],
-            labels: Default::default(),
+            labels,
             size_bytes: 0,
         }))
     }
@@ -147,6 +191,19 @@ impl AgentRuntimeEngine for Recorder {
                 .collect(),
             working_dir: options.working_dir.clone(),
             prompt: options.seeded_prompt.clone(),
+            mode_flags: options.agent_mode_flags.clone(),
+            additional_dirs: options.agent_add_dirs.clone(),
+            codex_settings_files: options
+                .overlays
+                .iter()
+                .find(|m| m.container_path.ends_with(".codex"))
+                .map(|m| {
+                    std::fs::read_dir(&m.host_path)
+                        .unwrap()
+                        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                        .collect()
+                })
+                .unwrap_or_default(),
         });
         Err(EngineError::Other(
             "captured by the recording runtime".into(),
@@ -192,6 +249,12 @@ impl awman::engine::agent::AgentImageFrontend for Answers {
         &mut self,
     ) -> Box<dyn awman::engine::agent_runtime::frontend::AgentFrontend> {
         panic!("the recording runtime never starts a container")
+    }
+    fn audit_session(
+        &mut self,
+        _: awman::data::launch_metadata::LaunchFacts,
+    ) -> awman::engine::agent::AuditSession<'_> {
+        panic!("the recording runtime never starts an audit agent")
     }
 }
 impl InitFrontend for Answers {
@@ -474,13 +537,12 @@ fn scaffolding_preserves_existing_files_and_rollback_removes_only_new_ones() {
     let s = support::sandbox(
         "command::project::setup::scaffolding_preserves_existing_files_and_rollback_removes_only_new_ones",
     );
-    let env = support::env_snapshot(&s);
     let dir = s.root().join("existing-project");
     std::fs::create_dir_all(dir.join(".awman/agents")).unwrap();
     std::fs::write(dir.join("Dockerfile.dev"), "FROM custom:1\nRUN keep-me\n").unwrap();
     std::fs::write(dir.join(".awman/agents/mine.toml"), "user file\n").unwrap();
 
-    let report = scaffold_project_setup(&dir, &env).unwrap();
+    let report = scaffold_project_setup(&dir).unwrap();
     assert_eq!(
         std::fs::read_to_string(dir.join("Dockerfile.dev")).unwrap(),
         "FROM custom:1\nRUN keep-me\n",
@@ -501,7 +563,7 @@ fn scaffolding_preserves_existing_files_and_rollback_removes_only_new_ones() {
     // A fresh folder: everything is created, and rollback leaves it empty.
     let fresh = s.root().join("fresh-project");
     std::fs::create_dir_all(&fresh).unwrap();
-    let report = scaffold_project_setup(&fresh, &env).unwrap();
+    let report = scaffold_project_setup(&fresh).unwrap();
     assert!(report.created.contains(&fresh.join("Dockerfile.dev")));
     rollback_project_setup(&report);
     assert_eq!(std::fs::read_dir(&fresh).unwrap().count(), 0);
@@ -513,13 +575,12 @@ fn scaffolding_refuses_links_and_never_writes_through_them() {
     let s = support::sandbox(
         "command::project::setup::scaffolding_refuses_links_and_never_writes_through_them",
     );
-    let env = support::env_snapshot(&s);
     let outside = s.root().join("outside");
     std::fs::create_dir_all(&outside).unwrap();
     let dir = s.root().join("linked-project");
     std::fs::create_dir_all(&dir).unwrap();
     std::os::unix::fs::symlink(&outside, dir.join(".awman")).unwrap();
-    let error = scaffold_project_setup(&dir, &env).unwrap_err();
+    let error = scaffold_project_setup(&dir).unwrap_err();
     assert_eq!(error.code(), "project_setup_missing");
     assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0);
     assert!(
@@ -529,7 +590,7 @@ fn scaffolding_refuses_links_and_never_writes_through_them() {
 
     let linked_root = s.root().join("linked-root");
     std::os::unix::fs::symlink(&outside, &linked_root).unwrap();
-    assert!(scaffold_project_setup(&linked_root, &env).is_err());
+    assert!(scaffold_project_setup(&linked_root).is_err());
     assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0);
 }
 
@@ -651,13 +712,16 @@ async fn builds_use_the_project_folder_as_context_and_project_image_names() {
             w.project_dir(),
             "the project folder is the only context"
         );
-        assert!(build.dockerfile.starts_with(w.project_dir()));
         assert!(build
             .setup_root
             .as_ref()
             .is_some_and(SetupRoot::is_project_owned));
         assert!(!build.context.starts_with(&w.api) && !build.context.starts_with(&w.web));
-        build.validate_setup_context().unwrap();
+        // Every recipe is read once and built from a private copy of those
+        // bytes (an agent's pinned to the base image), staged outside the
+        // project folder and gone once the build finished.
+        assert!(!build.dockerfile.starts_with(w.project_dir()));
+        assert!(!build.dockerfile.exists());
     }
     assert_eq!(outcome.summary.image_build, StepStatus::Done);
 }

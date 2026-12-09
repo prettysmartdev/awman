@@ -267,6 +267,48 @@ impl WorkflowEngine {
         self.frontend.report_agent_status(step_name, status);
     }
 
+    /// Whether `status` only repeats the report whose countdown the user
+    /// dismissed on `step_name`. Any other report forgets the dismissal.
+    pub(super) fn repeats_dismissed_report(
+        &mut self,
+        step_name: &str,
+        status: Option<&EffectiveStatus>,
+    ) -> bool {
+        let Some(slot) = self
+            .active_steps
+            .iter_mut()
+            .find(|s| s.step_name == step_name)
+        else {
+            return false;
+        };
+        match (&slot.countdown_dismissed_for, status) {
+            (Some(dismissed), Some(status)) if dismissed.same_transition(status) => true,
+            _ => {
+                slot.countdown_dismissed_for = None;
+                false
+            }
+        }
+    }
+
+    /// The user dismissed `step_name`'s report countdown (Esc, or Ctrl-W to
+    /// the board): it stays gone until the agent reports something new. A
+    /// silence countdown has no report to wait for; renewed silence restarts
+    /// it as before.
+    pub(super) fn note_countdown_dismissed(&mut self, step_name: &str, kind: CountdownKind) {
+        if let Some(slot) = self
+            .active_steps
+            .iter_mut()
+            .find(|s| s.step_name == step_name)
+        {
+            slot.countdown_dismissed_for = match kind {
+                CountdownKind::StuckStep | CountdownKind::FailureRetry => None,
+                CountdownKind::AgentDone
+                | CountdownKind::AgentBlocked
+                | CountdownKind::AgentError => slot.last_report.clone(),
+            };
+        }
+    }
+
     /// Settle a step's final reported status as its container exits, before
     /// it is finalised. Reports still queued on `pending` (the exit and the
     /// report were ready together; the biased select took the exit) are
@@ -324,12 +366,12 @@ impl WorkflowEngine {
         match response {
             ReportedResponse::Resume => {}
             ReportedResponse::AwaitRepair => self.msg_warning(format!(
-                "Step '{step_name}': agent reported {what}; waiting for repair or an explicit control-board action (Ctrl-W)"
+                "Step '{step_name}': agent reported {what}; waiting for repair or an explicit control-board action"
             )),
             ReportedResponse::NeedsYou => {
                 let mut text = format!(
                     "Step '{step_name}' needs you: agent reported {what}. The workflow is paused \
-                     until you answer in the container or use the control board (Ctrl-W)"
+                     until you answer in the container or use the workflow control board"
                 );
                 if status.kind == Some(crate::data::program_status::BlockedKind::Permission) {
                     text.push_str("; yolo should have skipped permission prompts");
@@ -418,6 +460,7 @@ impl WorkflowEngine {
         let mut status = status;
         loop {
             self.note_reported_status(step_name, status.as_ref());
+            let repeat = self.repeats_dismissed_report(step_name, status.as_ref());
             let response = if self.is_final_review_step(step_name)
                 && status
                     .as_ref()
@@ -427,6 +470,11 @@ impl WorkflowEngine {
             } else {
                 self.reported_response(status.as_ref())
             };
+            // The user dismissed this report's countdown: a repeat of it
+            // changes nothing until the agent reports something new.
+            if repeat && matches!(response, ReportedResponse::Countdown(_)) {
+                return Ok(None);
+            }
             if let Some(s) = &status {
                 self.narrate_report(step_name, s, response);
             }
@@ -467,7 +515,10 @@ impl WorkflowEngine {
                                 .await
                                 .map(Some);
                         }
-                        AgentCountdownEnd::Cancelled => return Ok(None),
+                        AgentCountdownEnd::Cancelled => {
+                            self.note_countdown_dismissed(step_name, kind);
+                            return Ok(None);
+                        }
                         AgentCountdownEnd::Resumed => {
                             // Output cancels the countdown only: the error stays
                             // recorded until the agent reports a new status, so
@@ -479,6 +530,9 @@ impl WorkflowEngine {
                             return Ok(None);
                         }
                         AgentCountdownEnd::ShowControlBoard => {
+                            // Ctrl-W ends the countdown as Esc does; closing
+                            // the board does not bring it back.
+                            self.note_countdown_dismissed(step_name, kind);
                             let mid = self.handle_mid_step_control_board(
                                 step_name,
                                 cancel_handle,

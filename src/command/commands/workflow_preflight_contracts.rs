@@ -10,6 +10,27 @@ use std::sync::{atomic::Ordering, Arc, Mutex};
 fn local() -> Option<ImageSourceSpec> {
     Some(ImageSourceSpec::AppleStore { reference: None })
 }
+
+/// A workflow step's import through the production preparer path
+/// (`prepare_for_run` with `ImportOnly`), with the step's sink routing.
+async fn prepare_importing_step_with_recovery(
+    mut preparer: crate::engine::image_prep::AgentImagePreparer,
+    tag: &str,
+    agent: &str,
+    sink: &mut dyn UserMessageSink,
+    build_output: Option<&mut dyn BuildOutputTarget>,
+) -> Result<(), CommandError> {
+    let mut sink = StepImageSink { sink, build_output };
+    preparer
+        .prepare_for_run(
+            tag,
+            agent,
+            crate::engine::image_prep::BuildPolicy::ImportOnly,
+            &mut sink,
+        )
+        .await
+        .map_err(CommandError::from)
+}
 #[derive(Default)]
 struct Output {
     begins: Vec<String>,
@@ -103,7 +124,10 @@ async fn local_builder_preflight_refreshes_inputs_and_preserves_installed_image_
         crate::data::execution_event::StaleImageKind::Project
     );
     assert_eq!(sink.warnings[0].image, base);
-    assert_eq!(sink.warnings[0].expected_inputs, expected.as_str());
+    assert_eq!(
+        sink.warnings[0].expected_inputs.as_deref(),
+        Some(expected.as_str())
+    );
     assert_eq!(
         sink.warnings[0].installed_inputs.as_deref(),
         Some(installed_inputs.as_str())
@@ -174,6 +198,19 @@ async fn failed_build_keeps_diagnostics_and_never_imports_and_apple_recovery_sti
     assert!(error
         .to_string()
         .contains("builder stderr: invalid Dockerfile"));
+    // The failed stage reaches the caller typed, naming its agent and tag.
+    assert!(
+        matches!(
+            &error,
+            CommandError::Engine(EngineError::ImageStageFailed {
+                agent: Some(agent),
+                tag: failed,
+                stage: crate::engine::error::ImageStage::Build,
+                ..
+            }) if agent == "claude" && *failed == tag
+        ),
+        "{error:?}"
+    );
     assert!(output.finishes[0]
         .1
         .as_ref()
@@ -369,6 +406,13 @@ mod stale_images {
         ) -> Box<dyn crate::engine::agent_runtime::frontend::AgentFrontend> {
             Box::new(NullAgentFrontend)
         }
+        /// A preflight fake with no terminal: an audit's output is dropped.
+        fn audit_session(
+            &mut self,
+            _: crate::data::launch_metadata::LaunchFacts,
+        ) -> crate::engine::agent::AuditSession<'_> {
+            crate::engine::agent::AuditSession::detached(Box::new(NullAgentFrontend), self)
+        }
     }
 
     struct Repo {
@@ -456,6 +500,7 @@ mod stale_images {
                 .ensure_available_for_session(
                     &self.session,
                     &AgentName::new("claude").unwrap(),
+                    &Default::default(),
                     seen,
                 )
                 .await
@@ -564,30 +609,65 @@ mod stale_images {
         let first = {
             let (agents, session) = (repo.agents.clone(), repo.session.clone());
             let (runtime, env) = (repo.runtime.clone(), repo.env.clone());
-            let request = crate::engine::container::BuildRequest::runtime(
-                &repo.agent_tag(),
-                &recipe,
-                &s.work(),
-                false,
-            );
+            let (tag, parent_id) = (repo.agent_tag(), parent.clone());
+            let cancel = tokio_util::sync::CancellationToken::new();
             tokio::spawn(async move {
                 match held {
                     HeldBuild::Session => {
                         let agent = AgentName::new("claude").unwrap();
                         agents
-                            .ensure_available_for_session(&session, &agent, &mut Seen::default())
+                            .ensure_available_for_session(
+                                &session,
+                                &agent,
+                                &cancel,
+                                &mut Seen::default(),
+                            )
                             .await
                     }
+                    // `ready --build`: the setup pass's staged agent build.
                     HeldBuild::Ready => {
-                        crate::engine::image_prep::AgentImagePreparer::for_runtime(
-                            runtime,
-                            crate::data::fs::data_paths::data_home(&env).unwrap(),
+                        let preparer = crate::engine::image_prep::AgentImagePreparer::for_runtime(
+                            runtime.clone(),
+                            crate::data::fs::data_paths::data_home(&env)
+                                .unwrap()
+                                .to_path_buf(),
                             crate::engine::image_prep::ImageBuildContext::for_session(
                                 &session, "claude",
                             ),
-                        )
-                        .build_runtime_coordinated(request, &mut Sink::default())
-                        .await
+                        );
+                        let inputs = preparer.session_inputs();
+                        let (store, repo_key) = inputs.build_identity(runtime.as_ref());
+                        // As the setup pass does: the base tag stays fixed while
+                        // its id is hashed and the agent image is built on it.
+                        let _base_lease = preparer
+                            .build_lock(
+                                store.clone(),
+                                crate::engine::image_prep::AgentImagePreparer::normalize_build_reference(
+                                    &session.project_image_tag(),
+                                ),
+                                &mut Sink::default(),
+                            )
+                            .await
+                            .unwrap();
+                        let recipe = inputs.read_agent_recipe("claude").unwrap().unwrap();
+                        let expected = inputs.agent_inputs("claude", &recipe, &parent_id);
+                        let staged = inputs
+                            .stage_agent(
+                                "claude",
+                                &tag,
+                                &recipe,
+                                &session.project_image_tag(),
+                                expected,
+                                false,
+                            )
+                            .unwrap();
+                        preparer
+                            .build_if_needed(
+                                staged.spec(&store, &repo_key, true),
+                                &mut Sink::default(),
+                            )
+                            .await
+                            .map(|_| ())
                     }
                 }
             })
@@ -610,7 +690,12 @@ mod stale_images {
         let second = tokio::spawn(async move {
             let agent = AgentName::new("claude").unwrap();
             agents
-                .ensure_available_for_session(&session, &agent, &mut second_seen)
+                .ensure_available_for_session(
+                    &session,
+                    &agent,
+                    &tokio_util::sync::CancellationToken::new(),
+                    &mut second_seen,
+                )
                 .await
         });
         tokio::time::timeout(std::time::Duration::from_secs(5), waiting.notified())
@@ -760,7 +845,10 @@ mod stale_images {
         assert_eq!(warning.image, repo.project_tag());
         assert!(warning.build.contains(&repo.project_tag()));
         assert_eq!(warning.agent, None);
-        assert_eq!(warning.expected_inputs, repo.project_hash());
+        assert_eq!(
+            warning.expected_inputs.as_deref(),
+            Some(repo.project_hash().as_ref())
+        );
         assert_eq!(warning.installed_inputs, old_label);
         assert_eq!(
             warning.reason,
@@ -796,6 +884,67 @@ mod stale_images {
         s.finish();
     }
 
+    /// A cancelled run (an API cancel fires the run's token and waits for
+    /// the command) stops a workflow's image preparation promptly with
+    /// `Aborted`: a stale-image refresh mid-build, and a missing image's
+    /// build, which never starts.
+    #[tokio::test]
+    async fn a_cancelled_run_stops_workflow_image_preparation_with_aborted() {
+        let s = TestSandbox::for_test(TestCase::component("command::commands::workflow_preflight::image_contracts::stale_images::a_cancelled_run_stops_workflow_image_preparation_with_aborted"));
+        let repo = repo(&s);
+        repo.install_fresh();
+        std::fs::write(s.work().join("tool.sh"), "echo v2\n").unwrap();
+        repo.runtime.hold.store(true, Ordering::SeqCst);
+        let engines = repo.engines(&s);
+
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let (refresh_engines, session, token) =
+            (engines.clone(), repo.session.clone(), cancel.clone());
+        let refresh = tokio::spawn(async move {
+            refresh_stale_workflow_images(
+                &refresh_engines,
+                &session,
+                &["claude".to_string()],
+                &token,
+                &mut Seen::default(),
+                None,
+            )
+            .await
+        });
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            repo.runtime.build_entered.notified(),
+        )
+        .await
+        .unwrap();
+        cancel.cancel();
+        let result = tokio::time::timeout(std::time::Duration::from_secs(5), refresh)
+            .await
+            .expect("a cancel ends the refresh while its build is held")
+            .unwrap();
+        assert!(matches!(result, Err(CommandError::Aborted)), "{result:?}");
+        repo.runtime.release();
+
+        // A missing image is not built for a cancelled run.
+        repo.runtime
+            .images
+            .lock()
+            .unwrap()
+            .remove(&repo.agent_tag());
+        let builds = repo.runtime.built().len();
+        let result = ensure_agent_image(
+            &engines,
+            "claude",
+            &repo.session,
+            &cancel,
+            &mut Seen::default(),
+        )
+        .await;
+        assert!(matches!(result, Err(CommandError::Aborted)), "{result:?}");
+        assert_eq!(repo.runtime.built().len(), builds);
+        s.finish();
+    }
+
     #[tokio::test]
     async fn concurrent_preflights_with_a_changed_dockerfile_build_once() {
         let s = TestSandbox::for_test(TestCase::component("command::commands::workflow_preflight::image_contracts::stale_images::concurrent_preflights_with_a_changed_dockerfile_build_once"));
@@ -819,6 +968,7 @@ mod stale_images {
                 &first_engines,
                 &first_session,
                 &first_agents,
+                &Default::default(),
                 &mut first_seen,
                 None,
             )
@@ -843,6 +993,7 @@ mod stale_images {
                 &second_engines,
                 &second_session,
                 &agents,
+                &Default::default(),
                 &mut second_seen,
                 None,
             )
@@ -897,6 +1048,7 @@ mod stale_images {
             &engines,
             &repo.session,
             &["claude".into(), "claude".into()],
+            &Default::default(),
             &mut seen,
             Some(&mut output),
         )
@@ -1000,23 +1152,24 @@ async fn a_project_owned_step_imports_the_identity_its_launch_uses() {
     binder
         .pin_for_invocation(&mut session, &BindingAuthorizer::LocalOwner)
         .unwrap();
-    let definition = crate::engine::agent::AgentRegistry::resolve_for_session(
-        &session,
-        &AgentName::new("claude").unwrap(),
-    )
-    .unwrap();
     let store = Arc::new(Store::default());
-    import_agent_image_for_step(
+    // The one engine entry a workflow step uses.
+    let agents = crate::engine::agent::AgentEngine::new(
+        Arc::new(crate::engine::overlay::OverlayEngine::with_auth_resolver(
+            crate::data::fs::AuthPathResolver::at_home(s.home()),
+        )),
         store.clone(),
-        &record.dir,
-        "claude",
-        &session,
-        definition,
-        &mut Sink::default(),
-        None,
-    )
-    .await
-    .unwrap();
+    );
+    agents
+        .ensure_agent_image(
+            &session,
+            &AgentName::new("claude").unwrap(),
+            crate::engine::agent::ImageReadiness::WorkflowStep,
+            &Default::default(),
+            &mut Sink::default(),
+        )
+        .await
+        .unwrap();
     let wanted = session.agent_image_tag("claude");
     assert_ne!(wanted, agent_image_tag(&record.dir, "claude"));
     assert_eq!(*store.imports.lock().unwrap(), [wanted]);

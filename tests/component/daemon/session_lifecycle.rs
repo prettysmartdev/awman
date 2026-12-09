@@ -414,13 +414,13 @@ async fn known_repository_process_conflicts_and_bad_labels_allocate_no_setup() {
     .await
     .err()
     .expect("binding refused");
+    // Process-scoped keys are global-only: the repository file is refused,
+    // naming the key, before any session or setup is allocated.
     assert!(
         matches!(
             error,
-            awman::command::commands::api_server::admission::AdmissionError::SessionCreation(
-                awman::command::error::CommandError::ProcessScopedSetting { .. }
-            )
-        ),
+            awman::command::commands::api_server::admission::AdmissionError::SessionCreation(_)
+        ) && format!("{error:?}").contains("agents.auth.refresh.enabled"),
         "{error:?}"
     );
     let mut invalid = remote();

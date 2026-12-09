@@ -10,13 +10,10 @@
 //! tier's job (`tests/boundary/*`); none is claimed here.
 use crate::support;
 use awman::command::{
-    commands::{
-        api_server::event_bus::EventBus,
-        chat::{ChatCommand, ChatCommandFlags},
-        Command,
-    },
+    commands::{api_server::event_bus::EventBus, chat::ChatCommand, Command},
     dispatch::{Dispatch, Engines},
     error::CommandError,
+    launch::SessionLaunchFlags,
 };
 use awman::data::{
     fs::{ApiPaths, AuthPathResolver},
@@ -108,6 +105,36 @@ fn capabilities(container: bool) -> Capabilities {
 }
 
 impl AgentRuntimeEngine for Runtime {
+    fn probe_agent_cli_version(
+        &self,
+        _: &str,
+        _: &awman::engine::agent::definition::CliMajorRequirement,
+    ) -> awman::engine::container::agent_version::CliVersionStatus {
+        awman::engine::container::agent_version::CliVersionStatus::Unknown {
+            reason: "test runtime".into(),
+        }
+    }
+    fn remove_agent_checked(
+        &self,
+        handle: &awman::data::session::AgentHandle,
+        execution: &str,
+    ) -> Result<(), awman::engine::error::EngineError> {
+        let _ = (handle, execution);
+        Err(awman::engine::error::EngineError::NotImplemented(
+            "identity-checked agent removal",
+        ))
+    }
+    fn import_image_in(
+        &self,
+        request: &awman::engine::agent_runtime::ImageImportRequest,
+        env: &awman::data::config::env::EnvSnapshot,
+        sink: &mut dyn awman::data::message::UserMessageSink,
+        cancel: &awman::engine::oci::CancelToken,
+    ) -> Result<awman::engine::agent_runtime::ImportedImage, awman::engine::error::EngineError>
+    {
+        let _ = env;
+        self.import_image_cancellable(request, sink, cancel)
+    }
     fn ready_agent(
         &self,
         _: &str,
@@ -118,6 +145,18 @@ impl AgentRuntimeEngine for Runtime {
     }
     fn image_exists(&self, _: &str) -> Result<bool, EngineError> {
         Ok(true)
+    }
+    /// This runtime cannot read image metadata: a repository launch keeps
+    /// its installed images with a warning (a project-owned or pinned run
+    /// would fail closed as unverifiable).
+    fn inspect_image(
+        &self,
+        _: &str,
+    ) -> Result<Option<awman::engine::container::runtime::ImageMetadata>, EngineError> {
+        Err(EngineError::UnsupportedOnRuntime {
+            runtime: "docker",
+            operation: "image inspection",
+        })
     }
     fn image_home_dir(&self, _: &str) -> Result<Option<String>, EngineError> {
         Ok(Some("/home/awman".into()))
@@ -340,15 +379,13 @@ async fn dispatch(
     (result, drain(&mut log))
 }
 
-fn chat_flags(agent: &str, plan: bool) -> ChatCommandFlags {
-    ChatCommandFlags {
+fn chat_flags(agent: &str, plan: bool) -> SessionLaunchFlags {
+    SessionLaunchFlags {
         non_interactive: false,
         plan,
         allow_docker: false,
-        yolo: false,
-        yolo_authorized: false,
-        auto: false,
-        auto_explicit: false,
+        yolo: Default::default(),
+        auto: Default::default(),
         agent: Some(agent.into()),
         model: None,
         launch_mode: None,
@@ -356,19 +393,23 @@ fn chat_flags(agent: &str, plan: bool) -> ChatCommandFlags {
         agent_flags: None,
         session_worktree: None,
         automation: None,
+        ..Default::default()
     }
 }
 
 async fn chat(
     f: &Fixture,
-    flags: ChatCommandFlags,
+    flags: SessionLaunchFlags,
     access: WorkspaceAccess,
 ) -> (Result<(), CommandError>, Vec<Value>) {
     let bus = EventBus::new(1024);
     let mut log = bus.subscribe_log();
     let frontend = ApiDispatchFrontend::new("chat", &[], bus.sender());
+    let flags = SessionLaunchFlags {
+        workspace_access: access,
+        ..flags
+    };
     let result = ChatCommand::new(flags, f.engines.clone(), f.session.clone())
-        .with_workspace_access(access)
         .run_with_frontend(Box::new(frontend))
         .await
         .map(|_| ());

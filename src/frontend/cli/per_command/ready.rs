@@ -1,7 +1,7 @@
 //! `ReadyFrontend` impl for the CLI.
 //!
-//! Prompts on stdin for the Dockerfile creation decision when stdin is a TTY;
-//! otherwise returns the CLI profile's answers from
+//! Asks Layer 2's Dockerfile question (`command::prompts::create_dockerfile`)
+//! on a terminal; otherwise returns the CLI profile's answers from
 //! `src/command/headless.rs`.
 
 use crate::data::config::image_source_prompt::{ImageSourceAnswer, ImageSourcePrompt};
@@ -9,8 +9,6 @@ use crate::engine::error::EngineError;
 use crate::engine::ready::{ReadyFrontend, ReadyPhase, ReadySummary};
 
 use crate::frontend::cli::command_frontend::CliFrontend;
-
-use super::helpers::yes_no;
 
 impl ReadyFrontend for CliFrontend {
     fn ask_create_dockerfile(
@@ -20,36 +18,24 @@ impl ReadyFrontend for CliFrontend {
         if self.non_interactive {
             return Ok(self.headless.create_dockerfile());
         }
-        Ok(yes_no(
-            &format!(
-                "No Dockerfile found at {}. Create one from the default template?",
-                dockerfile_path.display()
-            ),
-            self.headless.create_dockerfile(),
-        )
-        .unwrap_or_else(|| self.headless.create_dockerfile()))
+        Ok(self.pick_from_prompt(&crate::command::prompts::create_dockerfile(dockerfile_path))?)
     }
 
-    fn ask_run_audit_on_template(&mut self) -> Result<bool, EngineError> {
+    /// The questions are `command::prompts`' and asked in Layer 2's order
+    /// (`source_questions::ask`), through the CLI's one keyed and text
+    /// renderers: a typo asks again, Esc or ended input leaves the source
+    /// unconfigured, and Ctrl-C stops `ready`.
+    fn ask_image_source(
+        &mut self,
+        prompt: &ImageSourcePrompt,
+    ) -> Result<ImageSourceAnswer, EngineError> {
         if self.non_interactive {
-            return Ok(self.headless.run_audit_on_template());
+            return Ok(ImageSourceAnswer::Unavailable);
         }
-        Ok(yes_no(
-            "Run the agent audit container to scan and customise the Dockerfile?",
-            self.headless.run_audit_on_template(),
-        )
-        .unwrap_or_else(|| self.headless.run_audit_on_template()))
-    }
-
-    fn ask_image_source(&mut self, prompt: &ImageSourcePrompt) -> ImageSourceAnswer {
-        if self.non_interactive {
-            return ImageSourceAnswer::Unavailable;
-        }
-        super::ready_source_prompt::ask(
+        Ok(crate::command::commands::ready::source_questions::ask(
             prompt,
-            &mut super::helpers::read_input_line,
-            &mut std::io::stderr(),
-        )
+            &mut CliSourceQuestions(self),
+        )?)
     }
 
     fn report_phase(&mut self, _phase: &ReadyPhase) {
@@ -75,6 +61,24 @@ impl ReadyFrontend for CliFrontend {
             crate::frontend::render_helpers::stderr_render_width(),
             &mut std::io::stderr(),
         );
+    }
+}
+
+/// The CLI's renderers for the image-source questions.
+struct CliSourceQuestions<'a>(&'a CliFrontend);
+
+impl crate::command::commands::ready::source_questions::SourceQuestions for CliSourceQuestions<'_> {
+    fn pick<D: Clone + PartialEq>(
+        &mut self,
+        prompt: &crate::data::prompt::Prompt<D>,
+    ) -> Result<D, crate::command::error::CommandError> {
+        self.0.pick_from_prompt(prompt)
+    }
+    fn text(
+        &mut self,
+        prompt: &crate::data::prompt::TextPrompt,
+    ) -> Result<Option<String>, crate::command::error::CommandError> {
+        self.0.ask_text_prompt(prompt)
     }
 }
 

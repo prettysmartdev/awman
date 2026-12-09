@@ -137,19 +137,34 @@ pub fn prepare_draft_edit(
 pub struct DraftRunOutcome {
     pub execution: Result<AgentExitInfo, EngineError>,
     pub sync: Result<FinalDraftSyncOutcome, DraftSyncError>,
+    /// The run was cancelled (and its agent stopped).
+    pub cancelled: bool,
+}
+
+impl DraftRunOutcome {
+    /// The session's exit code, by the rule every launch shares
+    /// ([`session_exit_code`](crate::engine::agent_runtime::session::session_exit_code)).
+    pub fn exit_code(&self) -> i32 {
+        crate::engine::agent_runtime::session::session_exit_code(&self.execution, self.cancelled)
+    }
 }
 
 /// Wait once, forward sync events, then settle sync on every execution outcome.
-/// The caller releases PTY state and replays queued messages after this returns.
+/// Cancellation stops and removes the runtime resource, as the shared session
+/// runner does. The caller drains the output and releases the agent session
+/// (`finish_agent_session`) after this returns.
 pub async fn wait_with_draft_sync(
+    label: &str,
     execution: &mut AgentExecution,
+    runtime: std::sync::Arc<dyn crate::engine::agent_runtime::AgentRuntimeEngine>,
     sync: RunningDraftSync,
     mut events: tokio::sync::mpsc::UnboundedReceiver<DraftSyncEvent>,
     cancel: &tokio_util::sync::CancellationToken,
     sink: &mut dyn UserMessageSink,
 ) -> DraftRunOutcome {
-    // wait moves the backend, so extract its standalone handle first.
+    // wait moves the backend, so extract its standalone handles first.
     let mut cancel_handle = execution.cancel_handle();
+    let agent = execution.handle().clone();
     let wait = execution.wait();
     tokio::pin!(wait);
     let mut cancelled = false;
@@ -163,17 +178,21 @@ pub async fn wait_with_draft_sync(
             },
             _ = cancel.cancelled(), if !cancelled => {
                 cancelled = true;
-                if let Some(handle) = cancel_handle.take() {
-                    // Cancellation is requested once. Keep the single wait
-                    // future alive until the backend has released its frontend.
-                    let result = tokio::task::spawn_blocking(move || handle.cancel()).await;
-                    if !matches!(result, Ok(Ok(()))) {
-                        sink.write_message(UserMessage { level: MessageLevel::Warning,
-                            text: match result {
-                                Ok(Err(error)) => format!("Agent cancellation failed: {error}"),
-                                _ => "Agent cancellation task failed".into(),
-                            } });
-                    }
+                // Cancellation is requested once. Keep the single wait future
+                // alive until the backend has released its frontend.
+                if let Err(error) = crate::engine::agent_runtime::session::stop_cancelled_agent(
+                    runtime.clone(),
+                    agent.clone(),
+                    cancel_handle.take(),
+                    None,
+                )
+                .await
+                {
+                    sink.write_message(
+                        crate::command::commands::agent_setup::stop_failed_message(
+                            label, &error,
+                        ),
+                    );
                 }
             }
         }
@@ -198,7 +217,11 @@ pub async fn wait_with_draft_sync(
             text: error.to_string(),
         });
     }
-    DraftRunOutcome { execution, sync }
+    DraftRunOutcome {
+        execution,
+        sync,
+        cancelled,
+    }
 }
 
 fn forward_event(event: DraftSyncEvent, sink: &mut dyn UserMessageSink) {

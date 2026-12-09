@@ -142,6 +142,7 @@ pub fn convert(
             .map(SettingsMount::Direct)
             .unwrap_or(SettingsMount::None),
         extra_settings_mounts: Vec::new(),
+        host_settings: None,
         session_storage_dirs: Vec::new(),
         read_only_workspace_redirects: Vec::new(),
         skills_mount: file.settings.as_ref().and_then(|s| s.skills_dir.clone()),

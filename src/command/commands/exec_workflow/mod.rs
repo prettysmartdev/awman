@@ -27,8 +27,7 @@ use crate::data::workflow_state::PhaseKind;
 use crate::engine::agent::AgentRunOptions;
 use crate::engine::agent_runtime::frontend::AgentFrontend;
 use crate::engine::auth::keychain::refreshable_spec_for;
-use crate::engine::container::options::{AutoMode, PlanMode, YoloMode};
-use crate::engine::credential_refresh::RefreshOutcome;
+use crate::engine::container::options::PlanMode;
 use crate::engine::error::EngineError;
 use crate::engine::workflow::actions::{
     AvailableActions, CountdownKind, NextAction, WorkflowOutcome,
@@ -56,12 +55,14 @@ pub struct ExecWorkflowCommandFlags {
     pub yolo: bool,
     pub yolo_authorized: bool,
     pub auto: bool,
+    /// `--auto` was supplied by the caller, not a frontend default.
+    pub auto_explicit: bool,
     pub agent: Option<String>,
     pub model: Option<String>,
     pub launch_mode: Option<crate::data::config::agents::LaunchMode>,
     pub overlay: Vec<String>,
     /// `--agent-flag` values for the workflow's default agent; `None` lets
-    /// config `agentFlags` apply.
+    /// config `agents.flags` apply.
     pub agent_flags: Option<Vec<String>>,
     pub max_concurrent: Option<usize>,
     /// When true, a leader agent designs and runs a workflow for the work item.
@@ -94,11 +95,10 @@ pub use crate::data::config::leader_spec::LeaderSpec;
 /// The shape rule is [`LeaderSpec::parse`]'s, in Layer 0 (WI 0114 F-51); this
 /// is the flag's error message and nothing else.
 pub(crate) fn parse_leader_flag(raw: &str) -> Result<LeaderSpec, CommandError> {
-    LeaderSpec::parse(raw).map_err(|_| {
-        CommandError::Other(format!(
-            "invalid --leader value {raw:?}; expected agent::model \
-             (e.g. claude::claude-opus-4-8)"
-        ))
+    LeaderSpec::parse(raw).map_err(|_| CommandError::InvalidFlagValue {
+        command: vec!["exec".into(), "workflow".into()],
+        flag: "leader".into(),
+        reason: format!("expected agent::model (e.g. claude::claude-opus-4-8), got {raw:?}"),
     })
 }
 
@@ -122,9 +122,8 @@ pub struct WorkflowSummary {
 /// Layer 2 trait that `ExecWorkflowCommand` calls during its lifecycle.
 #[async_trait]
 pub trait ExecWorkflowCommandFrontend:
-    UserMessageSink
+    crate::command::launch::LaunchReportFrontend
     + AgentFrontend
-    + crate::command::commands::agent_setup::AgentLaunchFrontend
     + WorkflowFrontend
     + WorktreeLifecycleFrontend
     + crate::command::commands::workflow_prerequisites::WorkflowPrerequisiteFrontend
@@ -144,28 +143,6 @@ pub trait ExecWorkflowCommandFrontend:
     fn report_workflow_summary(&mut self, summary: &WorkflowSummary);
 
     fn report_workflow_context_path(&mut self, _host_path: &std::path::Path) {}
-
-    /// A launch's workspace is mounted read-only (WI 0152). Called by the
-    /// command once per run with `step: None` when the command-level
-    /// `--read-only-workspace` is set. Each read-only step launch is reported
-    /// through the `Info` message `Step '<name>': workspace mounted
-    /// read-only; …` (the step factory talks to the shared frontend, which
-    /// reaches this method too, with `step: Some(name)`). Presentation only.
-    fn report_workspace_access(
-        &mut self,
-        _access: crate::data::workspace::WorkspaceAccess,
-        _step: Option<&str>,
-    ) {
-    }
-
-    /// The resolved native start mode, mount access and transport of one
-    /// agent step (WI 0070), with `step: Some(name)`. Presentation only.
-    fn report_agent_policy(
-        &mut self,
-        _policy: crate::data::agent_policy::ResolvedAgentPolicy,
-        _step: Option<&str>,
-    ) {
-    }
 
     /// Persist teardown inputs before starting work on a durable API command.
     fn record_cancel_cleanup(
@@ -365,9 +342,20 @@ pub enum WorkflowResumeDecision {
     Cancel,
 }
 
-/// Offered resume points, named: the step the previous run stopped on, the step
-/// before it, and the step after it. Empty when that run has nothing left to do
-/// — every step succeeded or was skipped.
+/// A workflow admitted by the caller that runs it ([`ExecWorkflowCommand::with_caller_admission`]).
+#[derive(Debug, Clone)]
+pub(crate) struct CallerAdmission {
+    /// The workflow as it was admitted: what the command runs. The
+    /// workflow path only names the run's worktree and state.
+    pub workflow: Workflow,
+    /// Its agents as admission admitted them.
+    pub agents: Vec<crate::command::commands::workflow_admission::WorkflowAgent>,
+    /// The caller made every agent image of this workflow ready (refreshing
+    /// stale images once and reporting builds against its own run), so the
+    /// prerequisite step only reports their readiness.
+    pub images_prepared: bool,
+}
+
 pub struct ExecWorkflowCommand {
     profile_owner: bool,
     publication_owner: bool,
@@ -393,6 +381,11 @@ pub struct ExecWorkflowCommand {
     /// the session root (the custom folder of a custom non-Git task). `None`
     /// derives images from the session root as before.
     image_root: Option<PathBuf>,
+    /// The workflow its caller already admitted (a squad run's generated
+    /// workflow, through [`Self::run_admission`]): the command runs it
+    /// without reading the workflow file or admitting it again. `None`
+    /// reads and admits the file as usual.
+    caller_admission: Option<Box<CallerAdmission>>,
     /// Which workflow prerequisites apply to this run's root (WI 0088).
     /// `Repository` for an ordinary `awman exec workflow`; a squad task
     /// bound to a plain directory supplies its captured scope so Git/PR-only
@@ -436,6 +429,7 @@ impl ExecWorkflowCommand {
             squad_identity: None,
             task_workspace: None,
             image_root: None,
+            caller_admission: None,
             prerequisite_scope: Default::default(),
             workflow_state_root: None,
             managed_session: None,
@@ -454,6 +448,16 @@ impl ExecWorkflowCommand {
     ) -> Self {
         self.workspace_access = access;
         self
+    }
+
+    /// The access every agent of this run is admitted and launched with: the
+    /// requested access, narrowed by a read-only lease engine. Computed here
+    /// once; a step's own field can only narrow it further.
+    pub(crate) fn access(&self) -> crate::data::workspace::WorkspaceAccess {
+        crate::command::commands::workspace_access::effective_access(
+            self.workspace_access,
+            &self.engines.agent_engine,
+        )
     }
 
     pub fn workspace_access(&self) -> crate::data::workspace::WorkspaceAccess {
@@ -504,6 +508,7 @@ impl ExecWorkflowCommand {
             yolo: ctx.flags.bool("yolo"),
             yolo_authorized: ctx.flags.explicit("yolo"),
             auto: ctx.flags.bool("auto"),
+            auto_explicit: ctx.flags.explicit("auto"),
             agent: ctx.flags.string("agent"),
             model: ctx.flags.string("model"),
             launch_mode: None, // `--set agents.launchMode=…` (WI 0139)
@@ -574,10 +579,29 @@ impl ExecWorkflowCommand {
         self
     }
 
+    /// Pin the images its caller prepared for this run (a squad directory
+    /// task's, WI 0105): every step launches exactly those.
+    pub(crate) fn with_lease_images(
+        mut self,
+        images: crate::data::worker::lease_images::LeaseImageBinding,
+    ) -> Self {
+        self.session.set_lease_images(images);
+        self
+    }
+
     /// The root this run's images were prepared from (WI 0105), used for
     /// the setup/teardown phase image. Squad directory tasks only.
     pub fn with_image_root(mut self, image_root: PathBuf) -> Self {
         self.image_root = Some(image_root);
+        self
+    }
+
+    /// Run `admission.workflow` as its caller admitted it (a squad run's
+    /// evaluator, inside its repair loop, through [`Self::run_admission`])
+    /// instead of reading the workflow file and admitting it a second time,
+    /// which would repeat every check and its warnings.
+    pub(crate) fn with_caller_admission(mut self, admission: CallerAdmission) -> Self {
+        self.caller_admission = Some(Box::new(admission));
         self
     }
 
@@ -681,7 +705,7 @@ pub(super) use prerequisites::*;
 pub(super) use project::*;
 // Named-project step launch selection (WI 0045 §12.1, WI 0119): one plan per
 // invocation, narrowed per entry; `repo` chooses the cwd, `repos` the mounts.
-pub use factory::{step_project_launch, step_project_view};
+pub use factory::step_project_view;
 pub use project::project_guest_path;
 
 // Q13: the preflight helpers live in `commands::workflow_preflight` so the

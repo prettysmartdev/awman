@@ -13,6 +13,87 @@ use awman::data::{
 use awman::engine::workflow::EngineRequest;
 
 #[test]
+fn refresh_uses_the_tab_terminal_on_local_and_daemon_tui_backends() {
+    use awman::command::dispatch::{
+        catalogue::{CommandCatalogue, FrontendKind},
+        parsed_input,
+    };
+    use awman::command::instance::frontend::{DialogChannels, InstanceCommandFrontend};
+    use awman::data::{
+        config::{runtime::RuntimeKind, LaunchMode},
+        launch_metadata::LaunchFacts,
+        session::AgentName,
+    };
+    use awman::engine::{
+        agent::AgentImageFrontend,
+        agent_runtime::frontend::{AgentIo, AgentStatus},
+    };
+    for kind in [FrontendKind::Tui, FrontendKind::RELAYED_TUI] {
+        for runtime in [
+            RuntimeKind::Docker,
+            RuntimeKind::AppleContainers,
+            RuntimeKind::BuiltinExperimental,
+        ] {
+            for command in ["ready --refresh", "init", "project setup --audit"] {
+                let feeds = TabCommandFeeds::new();
+                let events = feeds.container.events.clone();
+                let (requests, _requests_rx) = std::sync::mpsc::channel();
+                let (_responses, responses_rx) = std::sync::mpsc::channel();
+                let (stdout, mut output) = tokio::sync::mpsc::unbounded_channel();
+                let (stdin_tx, stdin_rx) = tokio::sync::mpsc::unbounded_channel();
+                let input = stdin_tx.clone();
+                let (resize, resize_rx) = tokio::sync::mpsc::unbounded_channel();
+                let mut frontend = InstanceCommandFrontend::new(
+                    parsed_input::parse(command, CommandCatalogue::get()).unwrap(),
+                    DialogChannels::new(requests, responses_rx),
+                    AgentIo {
+                        stdout: stdout.clone(),
+                        stderr: stdout,
+                        stdin_tx,
+                        stdin_rx,
+                        resize: Some(resize_rx),
+                        initial_size: Some((103, 37)),
+                    },
+                    feeds,
+                )
+                .with_kind(kind);
+                let facts = LaunchFacts::agent(AgentName::new("claude").unwrap(), None)
+                    .on_runtime(Some(runtime))
+                    .via(LaunchMode::Stdio);
+                let awman::engine::agent::AuditSession {
+                    io: mut agent,
+                    mut lifecycle,
+                } = frontend.audit_session(facts.clone());
+                let mut io = agent.take_io();
+                assert_eq!(
+                    io.initial_size,
+                    Some((103, 37)),
+                    "{kind:?} {runtime:?} {command}"
+                );
+                input.send(b"continue\r".to_vec()).unwrap();
+                assert_eq!(io.stdin_rx.try_recv().unwrap(), b"continue\r");
+                resize.send((120, 40)).unwrap();
+                assert_eq!(io.resize.as_mut().unwrap().try_recv().unwrap(), (120, 40));
+                io.stdout.send(b"audit output".to_vec()).unwrap();
+                assert_eq!(output.try_recv().unwrap(), b"audit output");
+                agent.report_status(AgentStatus::Running {
+                    container_name: "refresh".into(),
+                });
+                lifecycle.finished(7);
+                drop(lifecycle);
+                let events = events.lock().unwrap();
+                assert!(events.iter().any(|e| matches!(e, ContainerSlotEvent::LaunchDescribed { launch } if launch.facts == facts)));
+                assert!(events.iter().any(|e| matches!(e, ContainerSlotEvent::SequentialRunning { container_name, .. } if container_name == "refresh")));
+                assert!(events.iter().any(|e| matches!(
+                    e,
+                    ContainerSlotEvent::SequentialExited { exit_code: 7, .. }
+                )));
+            }
+        }
+    }
+}
+
+#[test]
 fn complete_phase_plans_reach_the_overview_and_api_before_steps_start() {
     use awman::command::dispatch::{catalogue::CommandCatalogue, parsed_input};
     use awman::command::instance::frontend::{DialogChannels, InstanceCommandFrontend};
@@ -277,6 +358,91 @@ async fn attaching_stuck_events_preserves_workflow_requests_and_parallel_backbon
         "parallel steps still own the visible slots"
     );
     drop(stuck);
+    drop(relay);
+    s.finish();
+}
+
+/// The daemon relay's half of Ctrl-W after a dynamic run's end board was
+/// dismissed. The leader's request channel is attached first; the generated
+/// workflow's engine attaches its own only after the leader's window closed.
+/// Ctrl-W must reach the engine, never the leader's unread channel, including
+/// once the last step's window has closed too.
+#[tokio::test]
+async fn workflow_requests_reach_an_engine_attached_after_its_launch_window_closed() {
+    use awman::data::launch_metadata::{LaunchFacts, LaunchId, LaunchMetadata};
+    use awman::engine::workflow::frontend::EngineHandles;
+    let s = crate::support::sandbox(
+        "command::relay::workflow_requests_reach_an_engine_attached_after_its_launch_window_closed",
+    );
+    let session = Session::open_at_directory_root(
+        s.work(),
+        SessionOpenOptions {
+            env: Some(crate::support::env_snapshot(&s)),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut feeds = TabCommandFeeds::new();
+    let mut relay = TabRelay::new(
+        TabId::new(),
+        &session,
+        TabKindWire::Normal,
+        feeds.clone(),
+        None,
+        (80, 24),
+    );
+    let launch = |feeds: &mut TabCommandFeeds, title: &str| {
+        let (_stdout, stdout_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (stdin_tx, _stdin) = tokio::sync::mpsc::unbounded_channel();
+        let (resize_tx, _resize) = tokio::sync::mpsc::unbounded_channel();
+        feeds.container.launch(
+            LaunchMetadata::new(LaunchId::new(), LaunchFacts::phase(title)),
+            ContainerSlotIo {
+                stdout_rx: stdout_rx.into(),
+                stdin_tx,
+                resize_tx,
+            },
+        );
+    };
+
+    // The dynamic leader: its own request channel, then its container.
+    let (leader_tx, mut leader_rx) = tokio::sync::mpsc::unbounded_channel();
+    feeds
+        .container
+        .attach_engine(EngineHandles::requests(leader_tx));
+    launch(&mut feeds, "leader");
+    relay.pump(Some(&session));
+    feeds.container.exited(0);
+    relay.pump(Some(&session));
+
+    // The generated workflow's engine attaches under the closed leader launch.
+    let (engine_tx, mut engine_rx) = tokio::sync::mpsc::unbounded_channel();
+    feeds
+        .container
+        .attach_engine(EngineHandles::requests(engine_tx));
+    relay.pump(Some(&session));
+
+    // The final step runs and exits; its end board is dismissed.
+    launch(&mut feeds, "final step");
+    relay.pump(Some(&session));
+    feeds.container.exited(0);
+    relay.pump(Some(&session));
+    assert!(
+        relay.snapshot().slots.is_empty(),
+        "no window is left to scope the request to"
+    );
+
+    relay.request_workflow(WorkflowRequestWire::OpenControlBoard {
+        step_name: "final step".into(),
+    });
+    assert!(matches!(
+        engine_rx.try_recv(),
+        Ok(EngineRequest::OpenControlBoard { step_name }) if step_name == "final step"
+    ));
+    assert!(
+        leader_rx.try_recv().is_err(),
+        "Ctrl-W went to the finished leader"
+    );
     drop(relay);
     s.finish();
 }

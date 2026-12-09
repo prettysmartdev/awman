@@ -36,11 +36,24 @@ pub(super) const PROJECT: CommandSpec = CommandSpec {
 pub(super) const PROJECT_SETUP: CommandSpec = CommandSpec {
     name: "setup",
     aliases: &[],
-    help: "Prepare the current project's own setup and images. Run it in a tab of a project that \
+    help:
+        "Prepare the current project's own setup and images. Run it in a session of a project that \
            uses project-owned setup.",
     long_help: None,
     arguments: &[],
     flags: &[
+        FlagSpec {
+            long: "headless",
+            short: None,
+            help:
+                "Use unattended setup answers and run an explicitly requested audit in print mode.",
+            kind: FlagKind::Bool,
+            default: FlagDefault::Bool(false),
+            frontends: FrontendVisibility::All,
+            conflicts_with: &[],
+            implies: &[],
+            optional: true,
+        },
         FlagSpec {
             long: "audit",
             short: None,

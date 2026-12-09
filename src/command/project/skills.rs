@@ -53,7 +53,9 @@ pub fn preflight(session: &Session, def: &AgentDefinition) -> Result<(), Command
                 .map(|binding| binding.host_root.as_path()),
             cwd.as_deref(),
         );
-        dirs.check_repository_discovery(
+        // Only the refusal matters here; the engine derives the masks again
+        // when it assembles the launch's mounts.
+        dirs.repository_discovery(
             &directories,
             def.repo_skill_discovery.as_deref(),
             std::path::Path::new(native),

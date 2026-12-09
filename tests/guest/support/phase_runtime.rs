@@ -62,6 +62,7 @@ fn launch(
                 workdir: work,
                 overlays: &[],
                 env: &env,
+                literal_env: &Default::default(),
                 command,
                 step_env: None,
             },

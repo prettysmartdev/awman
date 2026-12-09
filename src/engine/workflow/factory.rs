@@ -31,6 +31,7 @@ pub struct WorkflowRuntimeContext {
 
 /// Trait implemented by Layer 2: produce a fresh `AgentExecution` for a
 /// step, or inject a prompt into an already-running container.
+#[async_trait::async_trait]
 pub trait AgentExecutionFactory: Send + Sync {
     /// Command-owned settings scopes must agree before another workflow step
     /// can inherit an already-running execution.
@@ -39,15 +40,19 @@ pub trait AgentExecutionFactory: Send + Sync {
     }
 
     /// The runtime wait and its output readers have ended. The command layer
-    /// can now reconcile any private state owned by this execution.
+    /// can now reconcile any private state owned by this execution;
+    /// `successful_exit` is whether the agent exited 0.
     fn execution_finished(
         &self,
         _handle: AgentHandle,
+        _successful_exit: bool,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
         Box::pin(async {})
     }
 
-    fn execution_for_step(
+    /// Launch a step. Async so a factory can keep its blocking launch work
+    /// (image inspection, staging, the build) off the executor.
+    async fn execution_for_step(
         &self,
         step: &WorkflowStep,
         session: &Session,
@@ -56,13 +61,13 @@ pub trait AgentExecutionFactory: Send + Sync {
 
     /// Launch an already rendered prompt. Template-rendering factories must
     /// override this so diagnostic data is never interpreted as a template.
-    fn execution_for_rendered_step(
+    async fn execution_for_rendered_step(
         &self,
         step: &WorkflowStep,
         session: &Session,
         runtime: &WorkflowRuntimeContext,
     ) -> Result<AgentExecution, EngineError> {
-        self.execution_for_step(step, session, runtime)
+        self.execution_for_step(step, session, runtime).await
     }
 
     /// Inject an additional prompt into a running container rather than
@@ -78,8 +83,9 @@ pub trait AgentExecutionFactory: Send + Sync {
     /// Give the command layer a chance to recover a descriptor-recognised
     /// authentication failure. The default deliberately does nothing so the
     /// workflow engine remains agent-agnostic and existing factories retain
-    /// their current behaviour.
-    fn recover_auth_failure(
+    /// their current behaviour. Async: a recovery may wait on a bounded host
+    /// credential refresh, which must not block the executor.
+    async fn recover_auth_failure(
         &self,
         _agent: &AgentName,
         _output_tail: &str,
@@ -87,12 +93,24 @@ pub trait AgentExecutionFactory: Send + Sync {
         Ok(false)
     }
 
-    /// Stop and remove the agent behind `handle` through the runtime — the same
-    /// `AgentRuntimeEngine::stop` then `remove_agent` path `awman agents kill`
-    /// uses. A step's `CancelHandle` alone may only end the local client
-    /// process, so an external cancel calls this as well. Default: no-op, so
-    /// test factories and the squad path are unchanged.
-    fn stop_agent(&self, _handle: &AgentHandle) -> Result<(), EngineError> {
-        Ok(())
-    }
+    /// Stop an agent the engine is cancelling or ending: its `interrupt`
+    /// (the execution's `CancelHandle`, which may only end the local client),
+    /// then stop and remove its runtime resource, by the one sequence every
+    /// cancellation uses (`agent_runtime::session::stop_cancelled_agent`).
+    /// An error means the agent may still be running; the engine shows it to
+    /// the user. No default: a factory that silently did nothing would leave
+    /// the agent running.
+    async fn stop_agent(
+        &self,
+        handle: &AgentHandle,
+        interrupt: Option<crate::engine::agent_runtime::execution::CancelHandle>,
+    ) -> Result<(), EngineError>;
+}
+
+/// Whether an agent wait ended in a successful exit, for
+/// [`AgentExecutionFactory::execution_finished`].
+pub(crate) fn succeeded(
+    result: &Result<crate::engine::agent_runtime::AgentExitInfo, EngineError>,
+) -> bool {
+    matches!(result, Ok(exit) if exit.exit_code == 0)
 }

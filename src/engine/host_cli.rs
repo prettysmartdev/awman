@@ -72,7 +72,7 @@ impl which::sys::Sys for SnapshotSystem<'_> {
         Ok(self.0.cwd().to_path_buf())
     }
     fn home_dir(&self) -> Option<std::path::PathBuf> {
-        self.0.home_dir()
+        self.0.home_dir().map(Into::into)
     }
     fn env_split_paths(&self, paths: &std::ffi::OsStr) -> Vec<std::path::PathBuf> {
         std::env::split_paths(paths).collect()

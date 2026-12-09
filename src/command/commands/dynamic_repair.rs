@@ -18,6 +18,7 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::command::error::CommandError;
 use crate::data::dynamic_workflow_assets::build_repair_prompt;
 use crate::data::workflow_definition::Workflow;
 
@@ -28,9 +29,10 @@ pub enum RepairDecision {
     Accepted(Box<Workflow>),
     /// Validation failed and budget remains: relaunch with
     /// [`WorkflowRepairLoop::prompt`], which now carries the repair prompt.
-    Retry { attempt: usize, error: String },
-    /// The budget is spent. The string is the final user-facing error.
-    Exhausted(String),
+    Retry { attempt: usize, error: CommandError },
+    /// The budget is spent: [`CommandError::WorkflowRepairExhausted`],
+    /// carrying the last refusal with its type.
+    Exhausted(CommandError),
 }
 
 /// The attempt budget for one leader/repair sequence.
@@ -94,20 +96,20 @@ impl WorkflowRepairLoop {
     }
 
     /// Record one attempt's validation result and decide what happens next.
-    pub fn record(&mut self, validation: Result<Workflow, String>) -> RepairDecision {
+    /// The refusal stays typed; only the repair prompt renders it as text.
+    pub fn record(&mut self, validation: Result<Workflow, CommandError>) -> RepairDecision {
         match validation {
             Ok(workflow) => RepairDecision::Accepted(Box::new(workflow)),
             Err(error) => {
                 self.attempt += 1;
                 if self.attempt > Self::MAX_REPAIR_ATTEMPTS {
-                    return RepairDecision::Exhausted(format!(
-                        "leader agent failed to produce a valid workflow.toml after {} repair \
-                         attempts; last error: {error}; file is at {}",
-                        Self::MAX_REPAIR_ATTEMPTS,
-                        self.generated_path.display()
-                    ));
+                    return RepairDecision::Exhausted(CommandError::WorkflowRepairExhausted {
+                        attempts: Self::MAX_REPAIR_ATTEMPTS,
+                        path: self.generated_path.clone(),
+                        error: Box::new(error),
+                    });
                 }
-                self.current_prompt = build_repair_prompt(&error);
+                self.current_prompt = build_repair_prompt(&error.to_string());
                 RepairDecision::Retry {
                     attempt: self.attempt,
                     error,

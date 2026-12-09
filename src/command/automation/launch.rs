@@ -49,7 +49,7 @@ pub fn validate_request(
     if headless && command == ["chat"] {
         return Err(usage(
             command,
-            "chat --automation requires an interactive terminal; use exec prompt --headless --automation for a one-shot task",
+            "`awman chat --automation` requires an interactive terminal; use `awman exec prompt --headless --automation` for a one-shot task",
         ));
     }
     Ok(())
@@ -87,7 +87,11 @@ pub fn prepare_channel(
     }
     ChannelMount::create(&session.env().temp_dir(), profile.execution_id().clone())
         .map(Some)
-        .map_err(|e| CommandError::Other(format!("create the automation channel: {e}")))
+        .map_err(|e| {
+            CommandError::Data(crate::data::error::DataError::Other(format!(
+                "create the automation channel: {e}"
+            )))
+        })
 }
 
 /// Where an automation execution is hosted, as the launching frontend
@@ -215,8 +219,11 @@ impl ForegroundRecord {
                 CommandStatus::Error
             },
             exit_code,
-            result_json: serde_json::to_string(&result)
-                .map_err(|e| CommandError::Other(e.to_string()))?,
+            result_json: serde_json::to_string(&result).map_err(|e| {
+                CommandError::Data(crate::data::error::DataError::Other(format!(
+                    "serialize the foreground command result: {e}"
+                )))
+            })?,
             finished_at: chrono::Utc::now().to_rfc3339(),
         };
         if !self
@@ -239,14 +246,16 @@ impl ForegroundRecord {
     }
 }
 
-/// A started automation execution and its foreground record, if any.
+/// A started automation execution.
 pub struct AutomationRun {
     pub owned: OwnedExecution,
     pub osc_enabled: bool,
     channel: Option<ChannelMount>,
     /// The saved output-drain budget (agents.automation.outputDrainTimeout).
     drain: std::time::Duration,
-    foreground: Option<ForegroundRecord>,
+    /// Where [`finish`](Self::finish) leaves the provider's exit for the
+    /// foreground record's completion.
+    exit: ExitSlot,
 }
 
 /// Inputs to [`start`].
@@ -324,8 +333,11 @@ pub fn start(request: StartRequest<'_>) -> Result<AutomationRun, CommandError> {
             runtime: request.runtime,
             initial_task: request.initial_task,
         })
-        .map_err(CommandError::Other)?;
-    if let Err(error) = bind_profile_completion(request.profile, completion_host, foreground) {
+        .map_err(CommandError::Data)?;
+    let exit = ExitSlot::default();
+    if let Err(error) =
+        bind_profile_completion(request.profile, completion_host, foreground, exit.clone())
+    {
         owned.clone().abandon();
         return Err(error);
     }
@@ -334,7 +346,7 @@ pub fn start(request: StartRequest<'_>) -> Result<AutomationRun, CommandError> {
         osc_enabled,
         channel: request.channel,
         drain: timeouts.output_drain.to_duration(),
-        foreground: None,
+        exit,
     })
 }
 
@@ -354,33 +366,16 @@ impl AutomationRun {
             Ok(info) => (Some(info.exit_code), None),
             Err(e) => (None, Some(e.to_string())),
         };
+        self.exit.set(ProviderExit::of(exit_code));
         // The terminal's exit follows the stored command result: the daemon's
-        // queue worker publishes it (command_finalized); a foreground run
-        // stores its own record first.
-        let mut finished = self.owned.finish_deferred(ExitFacts {
+        // queue worker publishes it, and a foreground run's record is stored
+        // once settings-profile cleanup confirms (`bind_profile_completion`).
+        self.owned.finish_deferred(ExitFacts {
             exit_code,
             wait_error,
             output_status: output,
             cleanup_status: cleanup,
-        });
-        if let Some(record) = &self.foreground {
-            let code = if finished.failure.is_some() {
-                exit_code.filter(|c| *c != 0).unwrap_or(1)
-            } else {
-                exit_code.unwrap_or(0)
-            };
-            match record.finish(&finished, code) {
-                Ok(result) => self
-                    .owned
-                    .controller()
-                    .command_finalized(&record.command, &result),
-                Err(error) => {
-                    finished.storage_failed(&error.to_string());
-                    self.owned.clone().abandon();
-                }
-            }
-        }
-        finished
+        })
     }
 }
 
@@ -410,22 +405,83 @@ pub fn into_command_result(finished: &FinishedExecution) -> Result<(), CommandEr
     }
 }
 
+type Exit = Result<crate::engine::agent_runtime::AgentExitInfo, crate::engine::error::EngineError>;
+
+/// How an automation route's accepted stop ended.
+pub(crate) struct Stopped {
+    /// The provider's exit, or a failure when it did not exit by the deadline.
+    pub exit: Exit,
+    /// A failed interrupt-and-stop, for the caller to show.
+    pub stop_failed: Option<crate::engine::error::EngineError>,
+    /// The provider was not confirmed stopped by the deadline: the owned
+    /// cleanup obligation remains.
+    pub cleanup_pending: bool,
+}
+
+/// The one stop both automation routes use once a stop is accepted: the
+/// shared interrupt-then-stop (`session::stop_cancelled_agent`), then the
+/// provider's exit, both bounded by the one absolute `deadline` (the saved
+/// cancellation budget), so a hung runtime cannot hold it.
+pub(crate) async fn stop_by_deadline(
+    runtime: Arc<dyn crate::engine::agent_runtime::AgentRuntimeEngine>,
+    handle: crate::engine::agent_runtime::AgentHandle,
+    interrupt: Option<crate::engine::agent_runtime::execution::CancelHandle>,
+    wait: &mut tokio::sync::oneshot::Receiver<Exit>,
+    deadline: tokio::time::Instant,
+) -> Stopped {
+    let stop_failed = crate::engine::agent_runtime::session::stop_cancelled_agent(
+        runtime,
+        handle,
+        interrupt,
+        Some(deadline),
+    )
+    .await
+    .err();
+    let (exit, cleanup_pending) = match tokio::time::timeout_at(deadline, wait).await {
+        Ok(result) => (result.unwrap_or_else(|_| wait_dropped()), false),
+        Err(_) => (
+            Err(crate::engine::error::EngineError::Other(
+                "the agent did not stop before the cancellation deadline".into(),
+            )),
+            true,
+        ),
+    };
+    Stopped {
+        exit,
+        stop_failed,
+        cleanup_pending,
+    }
+}
+
+/// The exit of a wait task that ended without sending one.
+pub(crate) fn wait_dropped() -> Exit {
+    Err(crate::engine::error::EngineError::Other(
+        "agent wait task dropped unexpectedly".into(),
+    ))
+}
+
+/// How an interactive automation execution ended.
+pub(crate) struct InteractiveEnd {
+    pub exit: Exit,
+    pub finished: FinishedExecution,
+    /// A failed stop of a cancelled agent, for the caller to show.
+    pub stop_failed: Option<crate::engine::error::EngineError>,
+}
+
 /// Run an interactive automation execution to completion: wrap the PTY
 /// frontend, start the startup clock at the launch operation, race the
 /// provider's exit against command cancellation and controller stop
-/// requests, apply the one absolute cancellation budget (half graceful,
-/// then force-stop only the owned resource), and freeze the result.
-pub async fn run_interactive(
+/// requests, stop an accepted cancel with [`stop_by_deadline`] within the
+/// one absolute cancellation budget, and freeze the result.
+pub(crate) async fn run_interactive(
     run: AutomationRun,
     instance: Box<dyn crate::engine::agent_runtime::AgentInstance>,
     container_frontend: Box<dyn crate::engine::agent_runtime::AgentFrontend>,
     runtime: Arc<dyn crate::engine::agent_runtime::AgentRuntimeEngine>,
     cancel: tokio_util::sync::CancellationToken,
     cancel_timeout: std::time::Duration,
-) -> (
-    Result<crate::engine::agent_runtime::AgentExitInfo, crate::engine::error::EngineError>,
-    FinishedExecution,
-) {
+    on_started: impl FnOnce(&crate::engine::agent_runtime::AgentExecution),
+) -> InteractiveEnd {
     // The launch's shared redaction set (credentials and env grants the
     // runtime registered) protects the native channel and every durable
     // turn result, not only ordinary output.
@@ -467,9 +523,14 @@ pub async fn run_interactive(
             let exit = Err(e);
             let output = stop_reader(reader, run.drain).await;
             let finished = run.finish(&exit, CleanupStatus::Complete, output);
-            return (exit, finished);
+            return InteractiveEnd {
+                exit,
+                finished,
+                stop_failed: None,
+            };
         }
     };
+    on_started(&execution);
     let handle = execution.handle().clone();
     let mut cancel_handle = execution.cancel_handle();
     let stuck = execution.stuck_sender();
@@ -478,58 +539,33 @@ pub async fn run_interactive(
     tokio::spawn(async move {
         let _ = wait_tx.send(execution.wait().await);
     });
-    let dropped = || {
-        Err(crate::engine::error::EngineError::Other(
-            "automation wait task dropped unexpectedly".into(),
-        ))
-    };
     let stop = run.owned.stop_requested();
     let mut cleanup = CleanupStatus::Complete;
+    let mut stop_failed = None;
     // Set by an accepted cancel: every later wait, including the output
     // drain, ends by this one absolute deadline.
     let mut cancel_deadline: Option<tokio::time::Instant> = None;
     let exit = tokio::select! {
         biased;
-        result = &mut wait_rx => result.unwrap_or_else(|_| dropped()),
+        result = &mut wait_rx => result.unwrap_or_else(|_| wait_dropped()),
         _ = async { tokio::select! { _ = cancel.cancelled() => {}, _ = stop.cancelled() => {} } } => {
             if cancel.is_cancelled() {
                 run.owned.cancel();
             }
             // One absolute deadline from acceptance; repeated cancels do not
             // extend it.
-            let accepted = tokio::time::Instant::now();
-            let deadline = accepted + cancel_timeout;
+            let deadline = tokio::time::Instant::now() + cancel_timeout;
             cancel_deadline = Some(deadline);
-            // The runtime's graceful interrupt may block (a hung runtime
-            // CLI): it runs off the executor and never holds the deadline.
-            if let Some(ch) = cancel_handle.take() {
-                drop(tokio::task::spawn_blocking(move || ch.cancel()));
+            let stopped =
+                stop_by_deadline(runtime, handle, cancel_handle.take(), &mut wait_rx, deadline)
+                    .await;
+            if stopped.cleanup_pending {
+                // Publish by the deadline; the owned cleanup obligation
+                // remains (profile stays closing).
+                cleanup = CleanupStatus::Pending;
             }
-            let graceful = accepted + cancel_timeout / 2;
-            match tokio::time::timeout_at(graceful, &mut wait_rx).await {
-                Ok(result) => result.unwrap_or_else(|_| dropped()),
-                Err(_) => {
-                    let runtime = runtime.clone();
-                    let handle = handle.clone();
-                    drop(tokio::task::spawn_blocking(move || {
-                        crate::command::commands::agents::kill::stop_and_remove_agent(
-                            runtime.as_ref(),
-                            &handle,
-                        )
-                    }));
-                    match tokio::time::timeout_at(deadline, &mut wait_rx).await {
-                        Ok(result) => result.unwrap_or_else(|_| dropped()),
-                        Err(_) => {
-                            // Publish by the deadline; the owned cleanup
-                            // obligation remains (profile stays closing).
-                            cleanup = CleanupStatus::Pending;
-                            Err(crate::engine::error::EngineError::Other(
-                                "the agent did not stop before the cancellation deadline".into(),
-                            ))
-                        }
-                    }
-                }
-            }
+            stop_failed = stopped.stop_failed;
+            stopped.exit
         }
     };
     drop(stuck);
@@ -555,7 +591,11 @@ pub async fn run_interactive(
         OutputStatus::Incomplete
     };
     let finished = run.finish(&exit, cleanup, output);
-    (exit, finished)
+    InteractiveEnd {
+        exit,
+        finished,
+        stop_failed,
+    }
 }
 
 /// A headless automation one-shot (B1): one execution and exactly one turn,
@@ -569,7 +609,9 @@ pub struct HeadlessRun {
     host: AutomationHost,
     snapshot: AutomationSnapshot,
     turn: crate::data::automation_records::TurnRecord,
-    foreground: Option<ForegroundRecord>,
+    /// Where the finish leaves the provider's exit for the foreground
+    /// record's completion.
+    exit: ExitSlot,
     timeouts: crate::data::config::agents::AutomationTimeouts,
     /// The absolute startup deadline, set when the launch operation begins.
     startup_deadline: Option<tokio::time::Instant>,
@@ -622,7 +664,12 @@ impl HeadlessRun {
             &timeouts,
             task,
         )?;
-        bind_profile_completion(request.profile, completion_host, foreground)?;
+        bind_profile_completion(
+            request.profile,
+            completion_host,
+            foreground,
+            run.exit.clone(),
+        )?;
         Ok(run)
     }
 
@@ -640,11 +687,10 @@ impl HeadlessRun {
         use crate::data::automation_records::TurnRecord;
         use crate::data::automation_store::{operation_digest, Operation, Reservation};
         let execution_id = snapshot.execution_id.clone();
-        let other = |e: crate::data::error::DataError| CommandError::Other(e.to_string());
         if let Some(events) = &host.events {
             events.ensure_available()?;
         }
-        let lease = host.store.acquire_lease(&execution_id).map_err(other)?;
+        let lease = host.store.acquire_lease(&execution_id)?;
         super::controller::reserve_execution_record(
             &host,
             &execution_id,
@@ -653,14 +699,11 @@ impl HeadlessRun {
             runtime,
             requested_native,
             timeouts,
-        )
-        .map_err(CommandError::Other)?;
+        )?;
         let request_id = uuid::Uuid::new_v4();
-        let digest =
-            operation_digest(Operation::SubmitTurn, &execution_id, 0, task).map_err(other)?;
+        let digest = operation_digest(Operation::SubmitTurn, &execution_id, 0, task)?;
         // Every page: a long command history must not reuse an ordinal.
-        let ordinal = super::controller::next_turn_ordinal(&host.store, &host.command_id)
-            .map_err(CommandError::Other)?;
+        let ordinal = super::controller::next_turn_ordinal(&host.store, &host.command_id)?;
         let turn = TurnRecord {
             request_id,
             turn_id: crate::data::ids::TurnId::new(),
@@ -683,23 +726,21 @@ impl HeadlessRun {
         };
         snapshot.revision = 1;
         snapshot.active_turn_id = Some(turn.turn_id.clone());
-        host.store
-            .reserve_turn(
-                Reservation {
-                    turn: turn.clone(),
-                    owner_key: host.owner_key.clone(),
-                    digest,
-                    snapshot: snapshot.clone(),
-                    publication: None,
-                },
-                0,
-            )
-            .map_err(other)?;
+        host.store.reserve_turn(
+            Reservation {
+                turn: turn.clone(),
+                owner_key: host.owner_key.clone(),
+                digest,
+                snapshot: snapshot.clone(),
+                publication: None,
+            },
+            0,
+        )?;
         let run = Self {
             host,
             snapshot,
             turn,
-            foreground: None,
+            exit: ExitSlot::default(),
             timeouts: timeouts.clone(),
             startup_deadline: None,
             stop_failure: None,
@@ -887,6 +928,7 @@ impl HeadlessRun {
             Ok(())
         })();
         let exit_code = exit.as_ref().ok().copied();
+        self.exit.set(ProviderExit::of(exit_code));
         let (mut result, mut failure) = headless_result(observed, exit, StatusSupport::Full);
         if let Some(events) = &self.host.events {
             let redaction = events.redaction();
@@ -1009,25 +1051,69 @@ impl HeadlessRun {
         if let Some(sink) = &self.host.finished {
             sink(&finished.automation, finished.final_message.as_deref());
         }
-        if let Some(record) = &self.foreground {
-            let code = match exit_code {
-                Some(c) if finished.failure.is_some() && c != 0 => c,
-                Some(_) if finished.failure.is_some() => 1,
-                Some(c) => c,
-                None => 1,
-            };
-            if let Err(error) =
-                record.finish(&finished, if finished.cancelled { 130 } else { code })
-            {
-                finished.storage_failed(&error.to_string());
-            }
-            // The command result is stored: the execution is no longer live.
-            drop(self.lease.take());
-        } else {
-            // The daemon stores the result later; keep the lease until then.
-            super::controller::global().hold_lease(&self.host.command_id, self.lease.take());
-        }
+        // The command result is stored later (by the daemon, or by a
+        // foreground run's profile completion); keep the lease until then.
+        super::controller::global().hold_lease(&self.host.command_id, self.lease.take());
         finished
+    }
+}
+
+/// The provider's exit, as the stored command's exit code needs it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ProviderExit {
+    /// The provider exited with this code.
+    Code(i32),
+    /// Waiting for the provider's exit failed.
+    WaitFailed,
+    /// This process never saw the exit: crash recovery, or a run whose
+    /// profile cleanup ended before it finished.
+    Unknown,
+}
+
+impl ProviderExit {
+    /// A wait's result: the code, or `WaitFailed` without one.
+    fn of(exit_code: Option<i32>) -> Self {
+        exit_code.map_or(Self::WaitFailed, Self::Code)
+    }
+}
+
+/// The provider's exit, handed from a run's finish to the completion that
+/// stores a foreground command after settings-profile cleanup. Empty means
+/// [`ProviderExit::Unknown`].
+#[derive(Debug, Clone, Default)]
+struct ExitSlot(Arc<std::sync::Mutex<Option<ProviderExit>>>);
+
+impl ExitSlot {
+    fn set(&self, exit: ProviderExit) {
+        *self.0.lock().unwrap_or_else(|p| p.into_inner()) = Some(exit);
+    }
+
+    fn get(&self) -> ProviderExit {
+        self.0
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .unwrap_or(ProviderExit::Unknown)
+    }
+}
+
+/// The exit code a stored automation command reports — the one rule for a
+/// foreground run, its profile completion and the daemon's crash recovery.
+/// It is the session's exit rule ([`session_exit_code_of`]: a provider's
+/// nonzero exit first, then a cancellation, and a failed wait is 1), except
+/// that a failed automation never reports success. With the exit
+/// [`Unknown`](ProviderExit::Unknown) there is no provider code to report
+/// first, so the cancellation and the failure decide.
+///
+/// [`session_exit_code_of`]: crate::engine::agent_runtime::session::session_exit_code_of
+pub(crate) fn automation_exit_code(exit: ProviderExit, cancelled: bool, failed: bool) -> i32 {
+    let code = match exit {
+        ProviderExit::Code(code) => Some(code),
+        ProviderExit::WaitFailed => None,
+        ProviderExit::Unknown => Some(0),
+    };
+    match crate::engine::agent_runtime::session::session_exit_code_of(code, cancelled) {
+        0 if failed => 1,
+        code => code,
     }
 }
 
@@ -1095,6 +1181,7 @@ fn bind_profile_completion(
     profile: &ProfileSession,
     host: AutomationHost,
     foreground: Option<ForegroundRecord>,
+    exit: ExitSlot,
 ) -> Result<(), CommandError> {
     let id = profile.execution_id().clone();
     let cleanup_store = host.store.clone();
@@ -1108,13 +1195,19 @@ fn bind_profile_completion(
         if let Some(record) = foreground {
             let e = host.store.read_execution(&id)?;
             if let Some(automation) = e.final_assurance {
-                let row = record
-                    .db
-                    .get_command(&record.command_id)?
-                    .ok_or_else(|| CommandError::Other("missing foreground command".into()))?;
+                let row = record.db.get_command(&record.command_id)?.ok_or_else(|| {
+                    CommandError::Data(crate::data::error::DataError::Other(format!(
+                        "foreground command {} is missing from the data-home database",
+                        record.command_id
+                    )))
+                })?;
                 let committed: crate::data::fs::api_db::CommandResult =
-                    serde_json::from_str(row.result.as_deref().unwrap_or("{}"))
-                        .map_err(|e| CommandError::Other(e.to_string()))?;
+                    serde_json::from_str(row.result.as_deref().unwrap_or("{}")).map_err(|e| {
+                        CommandError::Data(crate::data::error::DataError::Other(format!(
+                            "read foreground command {}'s result: {e}",
+                            record.command_id
+                        )))
+                    })?;
                 let finished = FinishedExecution {
                     automation,
                     final_message: committed.final_message,
@@ -1124,13 +1217,11 @@ fn bind_profile_completion(
                         .is_some_and(|f| f.code == "cancelled"),
                     failure: e.end_failure,
                 };
-                let code = if finished.cancelled {
-                    130
-                } else if finished.failure.is_some() {
-                    1
-                } else {
-                    0
-                };
+                let code = automation_exit_code(
+                    exit.get(),
+                    finished.cancelled,
+                    finished.failure.is_some(),
+                );
                 let result = record.finish(&finished, code)?;
                 global().command_finalized(&record.command, &result);
             }
@@ -1139,4 +1230,59 @@ fn bind_profile_completion(
     });
     cleanup_store.begin_profile_cleanup(&cleanup_id)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod automation_exit_code_tests {
+    use super::{automation_exit_code, ExitSlot, ProviderExit};
+    use crate::data::command_status::CANCELLED_EXIT_CODE;
+    use ProviderExit::{Code, Unknown, WaitFailed};
+
+    /// One exit rule: a provider's nonzero exit is reported even for a
+    /// cancelled run; a clean, failed-wait or unknown exit of a cancelled
+    /// run is the cancellation code; a failed automation is never 0.
+    #[test]
+    fn every_stored_automation_command_uses_the_session_exit_rule() {
+        for (exit, cancelled, failed, expected) in [
+            (Code(0), false, false, 0),
+            (Code(3), false, false, 3),
+            (Code(0), false, true, 1),
+            (Code(4), false, true, 4),
+            (WaitFailed, false, false, 1),
+            (WaitFailed, false, true, 1),
+            (Code(0), true, false, CANCELLED_EXIT_CODE),
+            (Code(0), true, true, CANCELLED_EXIT_CODE),
+            (WaitFailed, true, true, CANCELLED_EXIT_CODE),
+            (Code(2), true, false, 2),
+            (Code(2), true, true, 2),
+            // Recovery, or a completion that never saw the exit: only the
+            // cancellation and the failure are known.
+            (Unknown, false, false, 0),
+            (Unknown, false, true, 1),
+            (Unknown, true, false, CANCELLED_EXIT_CODE),
+            (Unknown, true, true, CANCELLED_EXIT_CODE),
+        ] {
+            assert_eq!(
+                automation_exit_code(exit, cancelled, failed),
+                expected,
+                "exit {exit:?}, cancelled {cancelled}, failed {failed}"
+            );
+        }
+    }
+
+    /// The profile completion reads what the run's finish left: the
+    /// provider's own nonzero exit is not dropped, and nothing left is
+    /// "unknown", never a success for a failed run.
+    #[test]
+    fn the_profile_completion_reads_the_exit_the_run_left() {
+        let slot = ExitSlot::default();
+        let completion = slot.clone();
+        assert_eq!(completion.get(), Unknown);
+        assert_eq!(automation_exit_code(completion.get(), false, true), 1);
+        slot.set(ProviderExit::of(Some(7)));
+        assert_eq!(automation_exit_code(completion.get(), false, true), 7);
+        assert_eq!(automation_exit_code(completion.get(), true, false), 7);
+        slot.set(ProviderExit::of(None));
+        assert_eq!(automation_exit_code(completion.get(), false, false), 1);
+    }
 }

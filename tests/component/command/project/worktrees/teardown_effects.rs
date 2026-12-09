@@ -52,8 +52,16 @@ impl AgentExec for Shell {
     }
 }
 struct NoAgents;
+#[async_trait::async_trait]
 impl AgentExecutionFactory for NoAgents {
-    fn execution_for_step(
+    async fn stop_agent(
+        &self,
+        _: &awman::data::session::AgentHandle,
+        _: Option<awman::engine::agent_runtime::execution::CancelHandle>,
+    ) -> Result<(), EngineError> {
+        Ok(())
+    }
+    async fn execution_for_step(
         &self,
         _: &WorkflowStep,
         _: &Session,
@@ -117,13 +125,14 @@ fn commit_changes_stages_only_its_repository_and_preserves_agent_commits() {
     let s = Arc::new(crate::support::sandbox("command::project::worktrees::teardown_effects::commit_changes_stages_only_its_repository_and_preserves_agent_commits"));
     let f = fixture(&s, false, false);
     let git = Arc::new(GitEngine::with_env(f.env.clone()));
-    let mut set = ProjectWorktreeSet::plan(
+    let mut set = ProjectWorktreePlan::new(
         git.clone(),
         &f.pin,
         uuid::Uuid::new_v4(),
         &name(),
         WorkspaceAccess::ReadWrite,
     )
+    .and_then(ProjectWorktreePlan::lease)
     .unwrap();
     let mut sink = Sink::default();
     let checkouts = prepare_all(
@@ -205,13 +214,14 @@ fn phase_scripts_clone_and_branch_commands_stay_in_the_selected_checkout() {
     let s = Arc::new(crate::support::sandbox("command::project::worktrees::teardown_effects::phase_scripts_clone_and_branch_commands_stay_in_the_selected_checkout"));
     let f = fixture(&s, false, false);
     let git = Arc::new(GitEngine::with_env(f.env.clone()));
-    let mut set = ProjectWorktreeSet::plan(
+    let mut set = ProjectWorktreePlan::new(
         git.clone(),
         &f.pin,
         uuid::Uuid::new_v4(),
         &name(),
         WorkspaceAccess::ReadWrite,
     )
+    .and_then(ProjectWorktreePlan::lease)
     .unwrap();
     let mut sink = Sink::default();
     let c = prepare_all(
@@ -455,13 +465,14 @@ fn dirty_sources_stay_in_place_and_unchanged_secondaries_are_removed() {
     let s = crate::support::sandbox("command::project::worktrees::teardown_effects::dirty_sources_stay_in_place_and_unchanged_secondaries_are_removed");
     let f = fixture(&s, false, false);
     let git = Arc::new(GitEngine::with_env(f.env.clone()));
-    let mut set = ProjectWorktreeSet::plan(
+    let mut set = ProjectWorktreePlan::new(
         git.clone(),
         &f.pin,
         uuid::Uuid::new_v4(),
         &name(),
         WorkspaceAccess::ReadWrite,
     )
+    .and_then(ProjectWorktreePlan::lease)
     .unwrap();
     for binding in &f.pin.bindings {
         std::fs::write(binding.host_root.join("source-dirty.txt"), "not carried").unwrap();
@@ -499,13 +510,14 @@ fn a_live_run_owns_its_checkouts_and_only_a_later_resume_adopts_them() {
     let f = fixture(&s, false, false);
     let git = Arc::new(GitEngine::with_env(f.env.clone()));
     let plan = || {
-        ProjectWorktreeSet::plan(
+        ProjectWorktreePlan::new(
             git.clone(),
             &f.pin,
             uuid::Uuid::new_v4(),
             &name(),
             WorkspaceAccess::ReadWrite,
         )
+        .and_then(ProjectWorktreePlan::lease)
     };
     let mut first = plan().unwrap();
     let mut sink = Sink::default();
@@ -564,13 +576,14 @@ fn finalization_respects_worktree_locks_and_preexisting_secondary_branches() {
         .current_dir(web)
         .run()
         .assert_success();
-    let mut set = ProjectWorktreeSet::plan(
+    let mut set = ProjectWorktreePlan::new(
         git.clone(),
         &f.pin,
         uuid::Uuid::new_v4(),
         &name(),
         WorkspaceAccess::ReadWrite,
     )
+    .and_then(ProjectWorktreePlan::lease)
     .unwrap();
     let c = prepare_all(
         &mut set,
@@ -608,13 +621,14 @@ fn a_secondary_branch_created_after_planning_is_never_deleted() {
     let s = crate::support::sandbox("command::project::worktrees::teardown_effects::a_secondary_branch_created_after_planning_is_never_deleted");
     let f = fixture(&s, false, false);
     let git = Arc::new(GitEngine::with_env(f.env.clone()));
-    let mut set = ProjectWorktreeSet::plan(
+    let mut set = ProjectWorktreePlan::new(
         git.clone(),
         &f.pin,
         uuid::Uuid::new_v4(),
         &name(),
         WorkspaceAccess::ReadWrite,
     )
+    .and_then(ProjectWorktreePlan::lease)
     .unwrap();
     let web = &f.pin.bindings[1].host_root;
     let branch = "awman/workflow-demo";
@@ -648,13 +662,14 @@ fn automatic_publishing_targets_only_primary_and_fixed_identity_reaches_both_rep
     let s = Arc::new(crate::support::sandbox("command::project::worktrees::teardown_effects::automatic_publishing_targets_only_primary_and_fixed_identity_reaches_both_repositories"));
     let f = fixture(&s, false, false);
     let git = Arc::new(GitEngine::with_env(f.env.clone()));
-    let mut set = ProjectWorktreeSet::plan(
+    let mut set = ProjectWorktreePlan::new(
         git.clone(),
         &f.pin,
         uuid::Uuid::new_v4(),
         &name(),
         WorkspaceAccess::ReadWrite,
     )
+    .and_then(ProjectWorktreePlan::lease)
     .unwrap();
     let mut sink = Sink::default();
     let c = prepare_all(
@@ -785,13 +800,14 @@ fn resume_reports_clean_commits_from_the_previous_invocation() {
     let f = fixture(&s, false, false);
     let git = Arc::new(GitEngine::with_env(f.env.clone()));
     let plan = || {
-        ProjectWorktreeSet::plan(
+        ProjectWorktreePlan::new(
             git.clone(),
             &f.pin,
             uuid::Uuid::new_v4(),
             &name(),
             WorkspaceAccess::ReadWrite,
         )
+        .and_then(ProjectWorktreePlan::lease)
         .unwrap()
     };
     let mut first = plan();
@@ -881,13 +897,14 @@ fn a_commit_immediately_after_worktree_add_is_never_claimed_as_the_creation_base
         awman::data::config::env::EnvSnapshot::from_full_env(vars)
             .with_invocation(s.work(), vec!["awman".into()]),
     ));
-    let mut set = ProjectWorktreeSet::plan(
+    let mut set = ProjectWorktreePlan::new(
         git,
         &f.pin,
         uuid::Uuid::new_v4(),
         &name(),
         WorkspaceAccess::ReadWrite,
     )
+    .and_then(ProjectWorktreePlan::lease)
     .unwrap();
     let mut sink = Sink::default();
     let c = prepare_all(
@@ -914,13 +931,14 @@ fn recreating_the_primary_does_not_adopt_the_previous_runs_secondaries() {
     let f = fixture(&s, false, false);
     let git = Arc::new(GitEngine::with_env(f.env.clone()));
     let plan = || {
-        ProjectWorktreeSet::plan(
+        ProjectWorktreePlan::new(
             git.clone(),
             &f.pin,
             uuid::Uuid::new_v4(),
             &name(),
             WorkspaceAccess::ReadWrite,
         )
+        .and_then(ProjectWorktreePlan::lease)
         .unwrap()
     };
     let mut first = plan();
@@ -977,23 +995,24 @@ fn recreating_the_primary_does_not_adopt_the_previous_runs_secondaries() {
 }
 
 #[tokio::test]
-async fn recreate_is_refused_before_the_primary_is_touched_while_old_secondaries_exist() {
+async fn recreate_resets_every_repository_and_tracks_the_new_checkouts() {
     use awman::command::commands::{
         api_server::event_bus::EventBus,
         worktree_lifecycle::{ExistingWorktreeChoice, ExistingWorktreeDecision},
     };
     use awman::frontend::api::command_frontend::ApiDispatchFrontend;
-    let s = crate::support::sandbox("command::project::worktrees::teardown_effects::recreate_is_refused_before_the_primary_is_touched_while_old_secondaries_exist");
+    let s = crate::support::sandbox("command::project::worktrees::teardown_effects::recreate_resets_every_repository_and_tracks_the_new_checkouts");
     let f = fixture(&s, false, false);
     let git = Arc::new(GitEngine::with_env(f.env.clone()));
     let plan = || {
-        ProjectWorktreeSet::plan(
+        ProjectWorktreePlan::new(
             git.clone(),
             &f.pin,
             uuid::Uuid::new_v4(),
             &name(),
             WorkspaceAccess::ReadWrite,
         )
+        .and_then(ProjectWorktreePlan::lease)
         .unwrap()
     };
     let mut first = plan();
@@ -1005,46 +1024,61 @@ async fn recreate_is_refused_before_the_primary_is_touched_while_old_secondaries
         &mut sink,
     )
     .unwrap();
-    // The previous run committed work on the primary branch.
-    std::fs::write(c[0].run_checkout.join("work.txt"), "kept\n").unwrap();
-    for args in [
-        vec!["add", "-A"],
-        vec![
-            "-c",
-            "user.name=Agent",
-            "-c",
-            "user.email=agent@example.test",
-            "commit",
-            "-q",
-            "-m",
-            "primary work",
-        ],
-    ] {
-        s.command("git")
-            .args(args)
-            .current_dir(&c[0].run_checkout)
-            .run()
-            .assert_success();
+    // Both repositories contain previous run commits and uncommitted files.
+    for checkout in &c {
+        std::fs::write(checkout.run_checkout.join("work.txt"), "old run\n").unwrap();
+        for args in [
+            vec!["add", "-A"],
+            vec![
+                "-c",
+                "user.name=Agent",
+                "-c",
+                "user.email=agent@example.test",
+                "commit",
+                "-q",
+                "-m",
+                "primary work",
+            ],
+        ] {
+            s.command("git")
+                .args(args)
+                .current_dir(&checkout.run_checkout)
+                .run()
+                .assert_success();
+        }
+        std::fs::write(checkout.run_checkout.join("untracked.txt"), "old edits\n").unwrap();
     }
-    let head = git.head_sha(&c[0].run_checkout).unwrap();
     drop(first);
     let mut again = plan();
     let bus = EventBus::new(64);
     let mut frontend = ApiDispatchFrontend::new("exec workflow", &[], bus.sender());
-    let error = again
+    // The one path the static and dynamic commands take.
+    let (_, guard) = again
         .prepare(
             &mut frontend,
             ExistingWorktreeChoice::Explicit(ExistingWorktreeDecision::Recreate),
+            false,
         )
-        .await
-        .unwrap_err();
-    assert_eq!(error.code(), "project_worktree_recreate_blocked", "{error}");
-    assert!(error.to_string().contains("'web'"), "{error}");
-    // Nothing was deleted: the primary worktree, its branch and commit survive.
-    assert!(c[0].run_checkout.join("work.txt").is_file());
-    assert_eq!(git.head_sha(&c[0].run_checkout).unwrap(), head);
-    assert!(git.branch_exists(&c[0].original_root, &c[0].branch));
-    assert!(c[1].run_checkout.exists());
+        .unwrap()
+        .expect("a writable run isolates");
+    let fresh = again.checkouts().to_vec();
+    for (old, new) in c.iter().zip(&fresh) {
+        assert_eq!(old.binding, new.binding);
+        assert_eq!(old.run_checkout, new.run_checkout);
+        assert!(new.created_by_run);
+        assert!(!new.run_checkout.join("work.txt").exists());
+        assert!(!new.run_checkout.join("untracked.txt").exists());
+        assert_eq!(
+            git.head_sha(&new.run_checkout).unwrap(),
+            git.head_sha(&new.original_root).unwrap()
+        );
+    }
+    // A later prelaunch failure cleans up both new worktrees and branches.
+    guard.cleanup(&mut sink);
+    for checkout in &fresh {
+        assert!(!checkout.run_checkout.exists());
+        assert!(!git.branch_exists(&checkout.original_root, &checkout.branch));
+    }
 }
 
 #[test]
@@ -1125,13 +1159,14 @@ fn resume_refuses_a_secondary_on_another_branch_and_a_stale_branch_is_announced(
     let f = fixture(&s, false, false);
     let git = Arc::new(GitEngine::with_env(f.env.clone()));
     let plan = || {
-        ProjectWorktreeSet::plan(
+        ProjectWorktreePlan::new(
             git.clone(),
             &f.pin,
             uuid::Uuid::new_v4(),
             &name(),
             WorkspaceAccess::ReadWrite,
         )
+        .and_then(ProjectWorktreePlan::lease)
         .unwrap()
     };
     // A branch with the run's name already exists in web before the run.
@@ -1181,13 +1216,14 @@ fn commit_changes_cwd_follows_the_entry_selector_and_defaults_to_the_primary() {
     let s = Arc::new(crate::support::sandbox("command::project::worktrees::teardown_effects::commit_changes_cwd_follows_the_entry_selector_and_defaults_to_the_primary"));
     let f = fixture(&s, false, false);
     let git = Arc::new(GitEngine::with_env(f.env.clone()));
-    let mut set = ProjectWorktreeSet::plan(
+    let mut set = ProjectWorktreePlan::new(
         git.clone(),
         &f.pin,
         uuid::Uuid::new_v4(),
         &name(),
         WorkspaceAccess::ReadWrite,
     )
+    .and_then(ProjectWorktreePlan::lease)
     .unwrap();
     let mut sink = Sink::default();
     let checkouts = prepare_all(
@@ -1274,13 +1310,14 @@ fn a_removed_worktree_whose_branch_was_kept_is_reported_as_removed() {
     let s = crate::support::sandbox("command::project::worktrees::teardown_effects::a_removed_worktree_whose_branch_was_kept_is_reported_as_removed");
     let f = fixture(&s, false, false);
     let git = Arc::new(GitEngine::with_env(f.env.clone()));
-    let mut set = ProjectWorktreeSet::plan(
+    let mut set = ProjectWorktreePlan::new(
         git.clone(),
         &f.pin,
         uuid::Uuid::new_v4(),
         &name(),
         WorkspaceAccess::ReadWrite,
     )
+    .and_then(ProjectWorktreePlan::lease)
     .unwrap();
     let mut sink = Sink::default();
     let c = prepare_all(

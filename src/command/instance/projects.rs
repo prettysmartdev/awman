@@ -7,6 +7,7 @@
 //! vector indices. State belongs to one instance owner (a durable random
 //! UUID holding an exclusive lease), never to a global file shared by
 //! independent frontends.
+use crate::data::project::ProjectErrorCode;
 use std::collections::BTreeSet;
 use std::fs::File;
 use std::path::PathBuf;
@@ -306,7 +307,7 @@ impl InstanceProjects {
                     name: format!("Unavailable project {}", id.short()),
                     abbreviation: String::new(),
                     status: ProjectEntryStatus::Unavailable {
-                        code: "project_unavailable".into(),
+                        code: ProjectErrorCode::ProjectUnavailable,
                         message: unavailable_diagnostic(&self.discovery, authorizer),
                     },
                     tabs: tabs_of,
@@ -434,7 +435,7 @@ impl InstanceProjects {
         if current != requested || order.len() != self.state.open.len() {
             return Err(CommandError::Project(
                 crate::command::error::ProjectOpErrorData {
-                    code: "project_order_invalid",
+                    code: ProjectErrorCode::ProjectOrderInvalid,
                     message: "the new order must list exactly this instance's open projects".into(),
                 },
             ));

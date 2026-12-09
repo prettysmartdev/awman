@@ -82,6 +82,22 @@ pub enum DataError {
     #[error("workflow state error: {0}")]
     WorkflowState(String),
 
+    /// A workflow step names no agent and nothing supplies one.
+    #[error(
+        "workflow step '{step}' resolves to no agent: it sets no agent, the workflow sets no \
+         default agent, and none is configured. Add a workflow-level `agent` field. Available \
+         agents: {}",
+        if available.is_empty() { "(none)".to_string() } else { available.join(", ") }
+    )]
+    WorkflowStepWithoutAgent {
+        step: String,
+        available: Vec<String>,
+    },
+
+    /// Two workflow steps that may run at once share one settings profile.
+    #[error(transparent)]
+    ConcurrentSettingsProfile(Box<ConcurrentSettingsProfile>),
+
     #[error("Markdown workflow files are no longer supported. Convert to TOML (.toml) or YAML (.yaml/.yml). See docs/05-workflows.md for the current format. File: {}", path.display())]
     MarkdownNoLongerSupported { path: std::path::PathBuf },
 
@@ -90,6 +106,9 @@ pub enum DataError {
 
     #[error("invalid path {path}: {reason}")]
     InvalidPath { path: PathBuf, reason: String },
+
+    #[error(transparent)]
+    MountAuthority(#[from] crate::data::mount_authority::MountAuthorityError),
 
     /// The builtin runtime state directory or one of its locks is unusable
     /// (relative path, symlink, wrong owner or permissions).
@@ -138,4 +157,43 @@ impl DataError {
             source,
         }
     }
+
+    /// The stable code of a failure that refuses what the user wrote (a
+    /// workflow the user must fix before anything runs), reported as
+    /// `result.failure.code` with stage `preflight`; `None` for every other
+    /// Layer 0 failure, which is internal.
+    pub fn refusal_code(&self) -> Option<&'static str> {
+        match self {
+            DataError::WorkflowStepWithoutAgent { .. } => Some("workflow_step_without_agent"),
+            DataError::ConcurrentSettingsProfile(_) => Some("concurrent_settings_profile"),
+            _ => None,
+        }
+    }
+
+    /// The process exit code: 2 (invalid usage) for a refusal, 1 otherwise.
+    pub fn exit_code(&self) -> u8 {
+        if self.refusal_code().is_some() {
+            2
+        } else {
+            1
+        }
+    }
+}
+
+/// Two workflow steps that may run at once (neither depends on the other)
+/// use the same agent with the same settings profile, which serves one agent
+/// at a time. The message names both fixes, because a dynamic workflow's
+/// leader repairs from it.
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "steps '{first}' and '{second}' can run at the same time, but both use agent \
+     '{agent}' with settings profile '{profile}', which serves one agent at a time. Add \
+     depends_on = [\"{first}\"] to step '{second}' so they run in order, or give one of \
+     them a different agent or settings_profile."
+)]
+pub struct ConcurrentSettingsProfile {
+    pub first: String,
+    pub second: String,
+    pub agent: String,
+    pub profile: String,
 }

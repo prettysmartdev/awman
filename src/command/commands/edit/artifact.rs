@@ -1,10 +1,10 @@
 //! Shared runner for the three file-artifact kinds: workflow, skill and agent.
 //!
 //! Order of operations (design §8.2): resolve the typed target (no launch on
-//! failure, nothing is ever scaffolded) → forward notices → resolve the agent
-//! and its credentials once → stage global/library bundles into the repo
-//! context → render the edit prompt → run the agent → check in place or
-//! publish the stage → `conclude`.
+//! failure, nothing is ever scaffolded) → forward notices → resolve and admit
+//! the agent once → stage global/library bundles into the repo context →
+//! render the edit prompt → run the agent (image, credentials, build) → check
+//! in place or publish the stage → `conclude`.
 //!
 //! Trust: nothing here records an approval. A changed agent bundle only gets a
 //! re-approval notice; its new hash is checked by the normal trust gate the
@@ -12,18 +12,19 @@
 //! its options built, with their trust check) before the agent starts, so
 //! editing that same definition cannot change the running session.
 
+use crate::command::launch::LaunchReportFrontend;
 use std::path::PathBuf;
 
 use super::*;
 use crate::command::commands::launch_policy::agent_session::{
-    run_agent_session, AgentSessionError, AgentSessionRequest,
+    resolve_context, run_agent_session, AgentSessionError, AgentSessionRequest,
 };
 use crate::command::commands::launch_policy::LaunchPolicy;
 use crate::command::commands::prompt_templates::edit::{
     render_edit_prompt, EditLocation, EditPromptRequest, EditSubject,
 };
 use crate::command::project::authoring::{
-    authoring_setup_root, prepare_authoring, AuthoringRequest, PreparedAuthoring,
+    authoring_setup_root, prepare_authoring, PreparedAuthoring,
 };
 use crate::command::work_item::edit::{
     reject_explicit_read_only_repo_context, require_writable_repo_context,
@@ -35,6 +36,12 @@ use crate::data::fs::edit_target::{
 };
 use crate::data::WorkflowFormat;
 
+/// Why a staged edit could not be staged (step 4).
+enum StageFailure {
+    Context(crate::command::work_item::WorkItemError),
+    Copy(crate::data::error::DataError),
+}
+
 /// Run `edit workflow|skill|agent` for one resolved kind.
 ///
 /// `prepared` is the launch `new` admitted before writing its seed; `edit`
@@ -44,7 +51,7 @@ pub(crate) async fn run(
     kind: ArtifactKind,
     flags: EditArtifactFlags,
     prepared: Option<PreparedAuthoring>,
-    frontend: &mut dyn AgentLaunchFrontend,
+    frontend: &mut dyn LaunchReportFrontend,
 ) -> Result<EditOutcome, CommandError> {
     let edit_kind = edit_kind(kind);
     let creation_label = format!("new {}", edit_kind.as_str());
@@ -107,27 +114,16 @@ pub(crate) async fn run(
             error(frontend, label, &e.to_string());
             CommandError::WorkItem(e)
         })?;
-    } else if engines.agent_engine.read_only_workspace() {
-        let text = format!(
-            "a repository {} cannot be edited through a read-only repository mount",
-            kind.as_str()
-        );
-        error(frontend, label, &text);
-        return Err(CommandError::Edit(EditError::Target(text)));
     }
-    require_repository_mount(session, frontend, label, &format!("a {}", kind.as_str()))?;
 
     let mut collected = session
         .effective_config()
         .collected_overlays(cli_overlays, None, None)?;
-    let overlay_guest_paths: Vec<PathBuf> = collected
-        .directories
-        .iter()
-        .map(|d| PathBuf::from(&d.container))
-        .collect();
+    let overlay_guest_paths =
+        crate::command::commands::launch_policy::overlay_guest_paths(&collected);
 
-    // 3. Agent, project admission and credentials, once, before staging
-    //    (design §4.7; WI 0118: a named project is admitted here).
+    // 3. Agent and project admission, once, before staging (design §4.7;
+    //    WI 0118: a named project is admitted here).
     let prepared = match prepared {
         Some(prepared) => {
             if let Some(project) = &prepared.project {
@@ -135,16 +131,15 @@ pub(crate) async fn run(
             }
             prepared
         }
-        None => prepare_authoring(
-            engines,
-            session,
-            AuthoringRequest {
-                label,
-                agent: &common.agent,
-                other_guest_paths: overlay_guest_paths,
-            },
-            frontend,
-        )?,
+        None => {
+            prepare_authoring(
+                engines,
+                session,
+                common.authoring_request(label, overlay_guest_paths, target.edits_in_place()),
+                frontend,
+            )
+            .await?
+        }
     };
     if let (Some(project), true) = (&prepared.project, target.edits_in_place()) {
         project
@@ -175,26 +170,45 @@ pub(crate) async fn run(
         _ => None,
     };
 
-    // 4. Staged only: a private copy under the writable repo context.
+    // 4. Staged only: a private copy under the writable repo context. The
+    //    origin lookup runs `git` and staging copies the bundle, so both
+    //    run off the executor.
     let stage = if target.edits_in_place() {
         None
     } else {
-        let git_root = session.git_root().to_path_buf();
-        let origin_url = engines.git_engine.remote_effective_url(&git_root, "origin");
-        let ctx = require_writable_repo_context(session, origin_url.as_deref(), &mut collected)
-            .map_err(|e| {
+        let (session, git, stage_target) =
+            (session.clone(), engines.git_engine.clone(), target.clone());
+        let (staged, returned) = crate::command::launch::off_executor(move || {
+            let mut collected = collected;
+            let origin_url = git.remote_effective_url(session.git_root(), "origin");
+            let staged =
+                require_writable_repo_context(&session, origin_url.as_deref(), &mut collected)
+                    .map_err(StageFailure::Context)
+                    .and_then(|ctx| {
+                        EditStage::create(
+                            &stage_target,
+                            stage_paths(&ctx.host_dir, uuid::Uuid::new_v4()),
+                        )
+                        .map_err(StageFailure::Copy)
+                    });
+            Ok((staged, collected))
+        })
+        .await?;
+        collected = returned;
+        let stage = staged.map_err(|failure| match failure {
+            StageFailure::Context(e) => {
                 error(frontend, label, &e.to_string());
                 CommandError::WorkItem(e)
-            })?;
-        let stage = EditStage::create(&target, stage_paths(&ctx.host_dir, uuid::Uuid::new_v4()))
-            .map_err(|e| {
+            }
+            StageFailure::Copy(e) => {
                 error(
                     frontend,
                     label,
                     &format!("could not stage the {}: {e}", kind.as_str()),
                 );
                 CommandError::from(e)
-            })?;
+            }
+        })?;
         frontend.write_message(UserMessage {
             level: MessageLevel::Info,
             text: format!("{label}: draft at {}", stage.paths().host_dir.display()),
@@ -203,18 +217,15 @@ pub(crate) async fn run(
     };
 
     // 5. Context overlays, target, prompt and run options.
-    let policy = LaunchPolicy::for_session(session).with_git(&engines.git_engine);
-    let policy = match workspace_access {
-        Some(access) => policy.with_workspace_access(access),
-        None => policy,
-    };
-    let resolved = policy.resolve_context_overlays(
+    let resolved = resolve_context(
+        engines,
+        session,
         &collected.context_overlays,
         &agent,
-        None,
-        None,
+        workspace_access,
         &mut *frontend,
-    );
+    )
+    .await;
     let (context_overlays, system_prompt) = match resolved {
         Ok(v) => v,
         Err(e) => return Err(discard(stage, frontend, label, e)),
@@ -229,8 +240,8 @@ pub(crate) async fn run(
 
     let mut run_opts = run_options(common);
     prepared.apply(&mut run_opts);
+    let agent_policy = prepared.policy();
     let PreparedAuthoring {
-        credentials,
         project: _admission,
         ..
     } = prepared;
@@ -238,12 +249,7 @@ pub(crate) async fn run(
     run_opts.initial_prompt = Some(prompt);
     run_opts.context_overlays = context_overlays;
     run_opts.system_prompt = system_prompt;
-    run_opts.directory_overlays = collected.directories;
-    run_opts.ssh_directories = collected.ssh_directories;
-    run_opts.include_all_skills = collected.include_all_skills;
-    run_opts.named_skills = collected.named_skills;
-    run_opts.env_passthrough =
-        (!collected.env_passthrough.is_empty()).then_some(collected.env_passthrough);
+    crate::command::commands::launch_policy::apply_collected_overlays(collected, &mut run_opts);
 
     let execution = run_agent_session(
         engines,
@@ -252,7 +258,7 @@ pub(crate) async fn run(
             label,
             agent: &agent,
             run_opts,
-            credentials: Some(credentials),
+            policy: agent_policy,
         },
         command.cancel(),
         &mut *frontend,
@@ -260,9 +266,9 @@ pub(crate) async fn run(
     .await;
 
     // 6. Launch failure: nothing ran, originals untouched, draft removed.
-    let execution: Result<i32, String> = match execution {
+    let execution = match execution {
         Ok(info) => Ok(info.exit_code),
-        Err(AgentSessionError::Wait(e)) => Err(format!("failed to wait for the agent: {e}")),
+        Err(AgentSessionError::Wait(e)) => Err(e),
         Err(AgentSessionError::Launch(e)) => return Err(discard(stage, frontend, label, e)),
     };
 
@@ -516,7 +522,7 @@ fn check(target: &ArtifactTarget) -> Result<SaveSummary, SaveFailure> {
 /// The agent never ran: remove the unused draft and return `error`.
 fn discard(
     stage: Option<EditStage>,
-    frontend: &mut dyn AgentLaunchFrontend,
+    frontend: &mut dyn LaunchReportFrontend,
     label: &str,
     error: CommandError,
 ) -> CommandError {
@@ -544,14 +550,14 @@ fn bullet_list(items: &[String]) -> String {
     items.iter().map(|i| format!("\n  - {i}")).collect()
 }
 
-fn error(frontend: &mut dyn AgentLaunchFrontend, label: &str, text: &str) {
+fn error(frontend: &mut dyn LaunchReportFrontend, label: &str, text: &str) {
     frontend.write_message(UserMessage {
         level: MessageLevel::Error,
         text: format!("{label}: {text}"),
     });
 }
 
-fn warn(frontend: &mut dyn AgentLaunchFrontend, label: &str, text: &str) {
+fn warn(frontend: &mut dyn LaunchReportFrontend, label: &str, text: &str) {
     frontend.write_message(UserMessage {
         level: MessageLevel::Warning,
         text: format!("{label}: {text}"),
@@ -610,9 +616,8 @@ mod tests {
             prompt: Some("rename step {path}".into()),
             json: false,
             allow_docker: false,
-            yolo: false,
-            yolo_authorized: false,
-            auto: false,
+            yolo: Default::default(),
+            auto: Default::default(),
             agent: None,
             model: None,
             overlays: Vec::new(),

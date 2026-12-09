@@ -2,36 +2,24 @@
 //! These run inside the preflight's bounded probe workers. They never provision
 //! recipes, take build leases, acquire images or alter pending-build receipts.
 use super::*;
-use crate::data::image_inputs::{project_inputs_at, DirBuildContext, InputsHash};
 use crate::data::session::{AgentName, Session};
 use crate::engine::agent::{preview_agent_dockerfile, AgentRegistry};
 use crate::engine::agent_runtime::ImageAcquisition;
 use crate::engine::container::BuildControl;
 use crate::engine::oci::SourceImage;
-use std::path::Path;
 
-/// The same project hash used by review and refresh, including configured
-/// Dockerfile paths, copied inputs and Dockerfile-specific ignore files.
+/// A repository's project inputs hash, read through the one recipe reader
+/// review, refresh and builds use (tests compare installed labels with it).
+#[cfg(test)]
 pub(crate) fn project_inputs_from_disk(
-    root: &Path,
-    dockerfile: &Path,
-) -> Result<Option<InputsHash>, EngineError> {
-    let bytes = match std::fs::read(dockerfile) {
-        Ok(bytes) => bytes,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(EngineError::io(dockerfile, e)),
-    };
-    Ok(Some(
-        project_inputs_at(
-            Some(&bytes),
-            &DirBuildContext::new(root),
-            &dockerfile
-                .strip_prefix(root)
-                .unwrap_or(dockerfile)
-                .to_string_lossy(),
-        )
-        .hash,
-    ))
+    root: &std::path::Path,
+    dockerfile: &std::path::Path,
+) -> Result<Option<crate::data::image_inputs::InputsHash>, EngineError> {
+    Ok(
+        crate::engine::agent::image_freshness::RecipeReader::repository(root)
+            .read_project(dockerfile)?
+            .map(|(_, inputs)| inputs.hash),
+    )
 }
 
 /// `None` means no preparation is needed; `Some` explains the pending work.
@@ -58,7 +46,7 @@ pub(crate) fn workflow_image_preparation(
     let setup = super::image_setup_root(session);
     let context =
         ImageBuildContext::for_setup_root(&setup, &config, session.configured_agent().as_str());
-    let home = crate::data::fs::data_paths::data_home(session.env())?;
+    let home = crate::data::fs::data_paths::data_home(session.env())?.into_path_buf();
     let definition = AgentRegistry::resolve_for_session(session, &AgentName::new(agent)?)?;
     let mut preparer = if runtime.capabilities().image_acquisition == ImageAcquisition::Import {
         AgentImagePreparer::new(config.builtin_settings()?, runtime, home, context)
@@ -92,7 +80,6 @@ impl AgentImagePreparer {
         tag: &str,
         agent: &str,
     ) -> Result<Option<String>, EngineError> {
-        let root = self.context.git_root.clone();
         let project_tag = self.project_tag();
         if self.runtime.capabilities().image_acquisition == ImageAcquisition::Build {
             let project = self.runtime.inspect_image(&project_tag)?;
@@ -101,9 +88,7 @@ impl AgentImagePreparer {
                     "project image {project_tag} is missing; run awman ready"
                 )));
             };
-            if let Some(expected) =
-                project_inputs_from_disk(&root, &self.context.project_dockerfile)?
-            {
+            if let Some(expected) = self.session_inputs().project_inputs()? {
                 if let Some(reason) = ImageFreshness::from_image(Some(project.clone()), &expected)
                     .preparation_reason(&project_tag)
                 {
@@ -112,15 +97,12 @@ impl AgentImagePreparer {
                     )));
                 }
             }
-            let Some(bytes) = self.preview_recipe(agent, &project_tag)? else {
+            let Some(recipe) = self.preview_recipe(agent, &project_tag)? else {
                 return Ok(Some(format!("image {tag} requires its agent Dockerfile to be downloaded before freshness can be checked")));
             };
-            let expected = crate::data::image_inputs::agent_inputs_hash_in(
-                &self.context.git_root,
-                agent,
-                &bytes,
-                &project.id,
-            );
+            let expected = self
+                .session_inputs()
+                .agent_inputs(agent, &recipe, &project.id);
             return Ok(self.freshness(tag, &expected)?.preparation_reason(tag));
         }
 
@@ -149,20 +131,11 @@ impl AgentImagePreparer {
             let builder = self.builder();
             let control = BuildControl::source_build(self.cancel.clone());
             // Source builds use the default project recipe when none exists.
-            let expected = project_inputs_from_disk(&root, &self.context.project_dockerfile)?
-                .unwrap_or_else(|| {
-                    project_inputs_at(
-                        None,
-                        &DirBuildContext::new(&root),
-                        &self
-                            .context
-                            .project_dockerfile
-                            .strip_prefix(&root)
-                            .unwrap_or(&self.context.project_dockerfile)
-                            .to_string_lossy(),
-                    )
-                    .hash
-                });
+            let inputs = self.session_inputs();
+            let expected = match inputs.project_inputs()? {
+                Some(expected) => expected,
+                None => inputs.default_project_inputs()?,
+            };
             let parent = ImageFreshness::from_image(
                 builder.inspect_metadata(&target, &project_tag, &control)?,
                 &expected,
@@ -175,15 +148,12 @@ impl AgentImagePreparer {
             let ImageFreshness::Fresh(parent) = parent else {
                 unreachable!()
             };
-            let Some(bytes) = self.preview_recipe(agent, &project_tag)? else {
+            let Some(recipe) = self.preview_recipe(agent, &project_tag)? else {
                 return Ok(Some(format!("image {tag} requires its agent Dockerfile before source freshness can be checked")));
             };
-            let expected = crate::data::image_inputs::agent_inputs_hash_in(
-                &self.context.git_root,
-                agent,
-                &bytes,
-                &parent.id,
-            );
+            let expected = self
+                .session_inputs()
+                .agent_inputs(agent, &recipe, &parent.id);
             let image = ImageFreshness::from_image(
                 builder.inspect_metadata(&target, &source.reference, &control)?,
                 &expected,
@@ -215,14 +185,24 @@ impl AgentImagePreparer {
             .then(|| format!("image {tag} must be imported from the configured source")))
     }
 
+    /// The agent recipe a build would use (the one on disk, or the one
+    /// provisioning would write) with its ignore policies, read through the
+    /// root's recipe reader.
     fn preview_recipe(
         &mut self,
         agent: &str,
         project_tag: &str,
-    ) -> Result<Option<Vec<u8>>, EngineError> {
+    ) -> Result<Option<crate::engine::agent::image_freshness::Recipe>, EngineError> {
         let definition = self.definition(agent)?;
-        let paths = crate::data::RepoDockerfilePaths::new(&self.context.git_root);
-        preview_agent_dockerfile(&definition, &paths, project_tag)?
-            .effective_bytes(&paths.agent_dockerfile(agent))
+        let inputs = self.session_inputs();
+        let recipes = inputs.recipes();
+        let Some(bytes) =
+            preview_agent_dockerfile(&definition, &recipes, project_tag)?.effective_bytes()
+        else {
+            return Ok(None);
+        };
+        recipes
+            .with_ignores(&inputs.agent_dockerfile(agent), bytes)
+            .map(Some)
     }
 }

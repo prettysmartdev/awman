@@ -57,6 +57,27 @@ static CAPS: Capabilities = Capabilities {
     reports_resource_stats: false,
 };
 impl AgentRuntimeEngine for Runtime {
+    fn remove_agent_checked(
+        &self,
+        handle: &crate::data::session::AgentHandle,
+        execution: &str,
+    ) -> Result<(), crate::engine::error::EngineError> {
+        let _ = (handle, execution);
+        Err(crate::engine::error::EngineError::NotImplemented(
+            "identity-checked agent removal",
+        ))
+    }
+    fn import_image_in(
+        &self,
+        request: &crate::engine::agent_runtime::ImageImportRequest,
+        env: &crate::data::config::env::EnvSnapshot,
+        sink: &mut dyn crate::data::message::UserMessageSink,
+        cancel: &crate::engine::oci::CancelToken,
+    ) -> Result<crate::engine::agent_runtime::ImportedImage, crate::engine::error::EngineError>
+    {
+        let _ = env;
+        self.import_image_cancellable(request, sink, cancel)
+    }
     fn runtime_name(&self) -> &'static str {
         "fake"
     }
@@ -77,8 +98,29 @@ impl AgentRuntimeEngine for Runtime {
     ) -> Result<(), EngineError> {
         Ok(())
     }
+    fn probe_agent_cli_version(
+        &self,
+        _tag: &str,
+        _pin: &crate::engine::agent::definition::CliMajorRequirement,
+    ) -> crate::engine::container::agent_version::CliVersionStatus {
+        crate::engine::container::agent_version::CliVersionStatus::Unknown {
+            reason: format!("{} cannot probe images", self.runtime_name()),
+        }
+    }
     fn image_exists(&self, _: &str) -> Result<bool, EngineError> {
         Ok(true)
+    }
+    /// This runtime cannot read image metadata: a repository launch keeps
+    /// its installed images with a warning (a project-owned or pinned run
+    /// would fail closed as unverifiable).
+    fn inspect_image(
+        &self,
+        _: &str,
+    ) -> Result<Option<crate::engine::container::runtime::ImageMetadata>, EngineError> {
+        Err(EngineError::UnsupportedOnRuntime {
+            runtime: "docker",
+            operation: "image inspection",
+        })
     }
     fn image_home_dir(&self, _: &str) -> Result<Option<String>, EngineError> {
         Ok(Some("/home/awman".into()))

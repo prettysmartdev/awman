@@ -6,8 +6,7 @@
 //!
 //! - `show`: one row per key in table order (map entries under their map's
 //!   header), with the global, repo and effective value, the layer the
-//!   effective value comes from, and the type; sensitive values masked. Then
-//!   a read-only `state` section naming the per-repo `state.json`.
+//!   effective value comes from, and the type; sensitive values masked.
 //! - `get`: the same row for one key.
 //! - `set` / `unset`: write one file — chosen by the key's scope unless
 //!   `--global`, `--repo` or `--task <name>` names one — print the file
@@ -16,6 +15,7 @@
 mod live;
 pub mod work_server_unlink;
 
+use crate::data::project::ProjectErrorCode;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -25,11 +25,11 @@ use serde::Serialize;
 use crate::command::commands::Command;
 use crate::command::dispatch::BuildContext;
 use crate::command::error::CommandError;
+use crate::command::project::actions::shell_quote;
 use crate::data::config::config_json::{config_field_value, remove_config_field, set_config_field};
 use crate::data::config::effective::{mask, Layer};
 use crate::data::config::fields::{self, ConfigKey, KeyError, KeyScope, ValueKind, CONFIG_KEYS};
 use crate::data::config::file::{global_config_path, repo_config_path, ConfigFile, FileKind};
-use crate::data::config::state::RepoState;
 use crate::data::message::{MessageLevel, UserMessage, UserMessageSink};
 use crate::data::session::Session;
 
@@ -118,16 +118,6 @@ pub enum ConfigSubcommand {
     Unset(ConfigUnsetFlags),
 }
 
-/// The per-repo state `config show` prints under its own heading. It is
-/// state, not config: nothing here can be set with `config set`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct ConfigStateSection {
-    /// The `state.json` file the values come from.
-    pub path: String,
-    #[serde(rename = "autoAgentAuthAccepted")]
-    pub auto_agent_auth_accepted: Option<bool>,
-}
-
 /// `runtime.kind` maturity, stated by `config show` (never in the value).
 pub const RUNTIME_MATURITY_NOTE: &str =
     "runtime.kind: docker and apple are stable; builtin and sbx are experimental.";
@@ -138,8 +128,6 @@ pub struct ConfigShowOutcome {
     pub setup_source: Option<crate::data::project::SetupSource>,
     pub project_file: Option<String>,
     pub rows: Vec<ConfigFieldRow>,
-    /// `None` outside a Git repository (state is per repository).
-    pub state: Option<ConfigStateSection>,
     /// The selected TUI backend, described with the hand-off's shared wording.
     pub resolved_backend: String,
     pub notes: Vec<String>,
@@ -457,21 +445,6 @@ fn session_rows(session: &Session) -> Vec<ConfigFieldRow> {
     rows
 }
 
-/// The `state` section: the per-repo `state.json` and what it holds.
-fn state_section(session: &Session) -> Option<ConfigStateSection> {
-    if !session.is_git_repo() {
-        return None;
-    }
-    let data = crate::data::fs::DataPaths::from_env(session.env()).ok()?;
-    let git_root = session.git_root();
-    Some(ConfigStateSection {
-        path: RepoState::path(&data, git_root).display().to_string(),
-        auto_agent_auth_accepted: RepoState::load(&data, git_root)
-            .unwrap_or_default()
-            .auto_agent_auth_accepted,
-    })
-}
-
 /// A key (or a whole named map entry, for `unset`) resolved to the row whose
 /// scope decides the file.
 fn resolve_for_edit(path: &str, allow_map_entry: bool) -> Result<&'static ConfigKey, CommandError> {
@@ -530,11 +503,11 @@ fn target_file(
         {
             let name = session
                 .project()
-                .map(|p| p.name.to_string())
+                .map(|p| shell_quote(p.name.as_str()))
                 .unwrap_or_default();
             return Err(CommandError::Other(format!(
-                "this tab uses project-owned setup, so repository settings are ignored; \
-                 save with --project {name:?} (or --global)"
+                "this session uses project-owned setup, so repository settings are ignored; \
+                 save with --project {name} (or --global)"
             )));
         }
         ConfigTarget::Auto => FileKind::Repo,
@@ -697,10 +670,11 @@ fn project_view(session: &Session, name: &str) -> Result<Session, CommandError> 
 
 // ─── WI 0118: the project editor's config section ───────────────────────────
 
-/// Every ordinary configuration key for an approved project record: the
-/// project file's value, the effective value a session in this project
-/// resolves, and the layer that supplies it. `project.*` metadata is never
-/// listed. Reads only the approved record's bindings.
+/// Every ordinary configuration key a project file may hold, for an approved
+/// project record: the project file's value, the effective value a session
+/// in this project resolves, and the layer that supplies it. `project.*`
+/// metadata and keys the project layer does not admit are never listed.
+/// Reads only the approved record's bindings.
 pub fn project_config_entries(
     env: &crate::data::config::env::EnvSnapshot,
     record: &crate::data::project::ProjectRecord,
@@ -746,9 +720,18 @@ pub fn project_config_entries(
         effective: &effective,
         source: &source_of,
     });
+    // Scope comes from the shared catalogue, not a second key allowlist.
+    let project_key = |key: &str| {
+        crate::data::config::fields::resolve(key).is_ok_and(|resolved| {
+            use crate::data::config::fields::{FileKind, KeyScope};
+            resolved.key.scope != KeyScope::ProjectMeta
+                && FileKind::Project.admits(resolved.key.scope)
+        })
+    };
     Ok(rows
         .into_iter()
         .filter(|row| !matches!(row.shape, ConfigRowKind::MapHeader { .. }))
+        .filter(|row| project_key(&row.field))
         .map(|row| ProjectConfigEntry {
             key: row.field,
             project_value: row.project_value.map(serde_json::Value::String),
@@ -761,22 +744,24 @@ pub fn project_config_entries(
 
 /// Apply ordinary project-config changes to a project document. Returns
 /// one `(key, code, message)` per refused change; `project.*` metadata and
-/// keys the project layer may not hold are refused. The caller validates
-/// the whole resulting document afterwards.
+/// keys the project layer may not hold are refused. `project` names the
+/// project in suggested commands. The caller validates the whole resulting
+/// document afterwards.
 pub fn apply_project_config_changes(
+    project: &crate::data::project::ProjectName,
     doc: &mut serde_json::Value,
     changes: &[crate::data::project::CandidateConfigChange],
-) -> Vec<(String, &'static str, String)> {
+) -> Vec<(String, ProjectErrorCode, String)> {
     use crate::data::project::CandidateConfigChange;
+    let quoted = shell_quote(project.as_str());
     let mut refused = vec![];
     for change in changes {
         let path = change.key();
         if path == "project" || path.starts_with("project.") {
             refused.push((
                 path.to_string(),
-                "project_config_metadata",
-                "project metadata is changed through the project details, not configuration"
-                    .to_string(),
+                ProjectErrorCode::ProjectConfigMetadata,
+                format!("project metadata cannot be changed as a setting; run `awman project edit {quoted}` to change the name, repositories, primary or setup source"),
             ));
             continue;
         }
@@ -786,18 +771,30 @@ pub fn apply_project_config_changes(
                 Err(e) => {
                     refused.push((
                         path.to_string(),
-                        "project_config_key_invalid",
-                        e.to_string(),
+                        ProjectErrorCode::ProjectConfigKeyInvalid,
+                        format!(
+                        "{e}; run `awman config show --project {quoted}` to see the supported keys"
+                    ),
                     ));
                     continue;
                 }
             };
-        if !FileKind::Project.admits(key.scope) || key.kind == ValueKind::Object {
+        if key.kind == ValueKind::Object {
             refused.push((
                 path.to_string(),
-                "project_config_scope",
+                ProjectErrorCode::ProjectConfigScope,
                 format!(
-                    "{path} cannot be set for a project (allowed in: {})",
+                    "{path} is a group of settings; choose an individual setting within this group"
+                ),
+            ));
+            continue;
+        }
+        if !FileKind::Project.admits(key.scope) {
+            refused.push((
+                path.to_string(),
+                ProjectErrorCode::ProjectConfigScope,
+                format!(
+                    "{path} cannot be set for a project; remove it from this draft and set it in an allowed configuration layer instead (allowed in: {})",
                     key.scope.allowed_files()
                 ),
             ));
@@ -815,8 +812,8 @@ pub fn apply_project_config_changes(
                     Ok(value) => set_config_field(doc, path, value),
                     Err(e) => refused.push((
                         path.to_string(),
-                        "project_config_value_invalid",
-                        e.to_string(),
+                        ProjectErrorCode::ProjectConfigValueInvalid,
+                        format!("{e}; correct the value for {path}, or remove this project override to inherit its value"),
                     )),
                 }
             }
@@ -886,7 +883,6 @@ impl Command for ConfigCommand {
                                     .as_ref()
                                     .map(|p| p.path.display().to_string()),
                                 rows,
-                                state: state_section(&session),
                                 resolved_backend: resolved_backend(&session).await,
                                 notes: {
                                     let mut notes = vec![RUNTIME_MATURITY_NOTE.to_string()];

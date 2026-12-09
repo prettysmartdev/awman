@@ -1,6 +1,5 @@
 //! Complete ready commands against an importing store and real presentation
 //! adapters. Only the host-ping capability and runtime installation are faked.
-use std::collections::VecDeque;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
@@ -31,6 +30,54 @@ use crate::engine::ready::{LocalAgentPingResult, ReadyFrontend, ReadyHostPing, R
 use crate::frontend::api::command_frontend::ApiDispatchFrontend;
 use crate::frontend::cli::CliFrontend;
 use crate::frontend::tui::command_frontend::TuiPresentation;
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cli_refresh_and_project_setup_headless_launch_headless_agents() {
+    for (path, args) in [
+        (vec!["ready"], vec!["ready", "--refresh"]),
+        (
+            vec!["project", "setup"],
+            vec!["project", "setup", "--audit"],
+        ),
+    ] {
+        let mut argv = vec!["awman"];
+        argv.extend(args);
+        argv.extend(["--headless", "--agent", "codex"]);
+        let matches = crate::command::dispatch::catalogue::CommandCatalogue::get()
+            .build_clap_command()
+            .try_get_matches_from(argv)
+            .unwrap();
+        crate::command::project::setup::orchestration_tests::assert_headless_refresh(
+            "frontend::ready_journey_contracts::cli_refresh_and_project_setup_headless_launch_headless_agents",
+            CliFrontend::new(matches),
+            &path,
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn json_refresh_keeps_agent_output_off_result_stdout() {
+    let matches = crate::command::dispatch::catalogue::CommandCatalogue::get()
+        .build_clap_command()
+        .try_get_matches_from(["awman", "ready", "--refresh", "--json"])
+        .unwrap();
+    let mut frontend = CliFrontend::new(matches);
+    let crate::engine::agent::AuditSession {
+        io: mut agent,
+        mut lifecycle,
+    } = frontend.audit_session(Default::default());
+    let io = agent.take_io();
+    assert!(
+        io.stdout.same_channel(&io.stderr),
+        "audit diagnostics must use stderr in JSON mode"
+    );
+    assert!(io.initial_size.is_none());
+    drop(io);
+    drop(agent);
+    lifecycle.drain_output().await;
+    lifecycle.finished(1);
+}
 
 struct Ping;
 #[async_trait::async_trait]
@@ -87,47 +134,43 @@ impl AgentImageFrontend for Recording {
     ) -> Box<dyn crate::engine::agent_runtime::frontend::AgentFrontend> {
         panic!("ready must not execute an agent container");
     }
+    fn audit_session(
+        &mut self,
+        _: crate::data::launch_metadata::LaunchFacts,
+    ) -> crate::engine::agent::AuditSession<'_> {
+        panic!("ready must not run an audit")
+    }
 }
 impl crate::command::commands::agent_trust::AgentTrustFrontend for Recording {}
 impl ReadyFrontend for Recording {
     fn ask_create_dockerfile(&mut self, _: &Path) -> Result<bool, EngineError> {
         panic!("the fixture already has a Dockerfile");
     }
-    fn ask_run_audit_on_template(&mut self) -> Result<bool, EngineError> {
-        panic!("the fixture must not request an audit");
-    }
-    fn ask_image_source(&mut self, prompt: &ImageSourcePrompt) -> ImageSourceAnswer {
+    fn ask_image_source(
+        &mut self,
+        prompt: &ImageSourcePrompt,
+    ) -> Result<ImageSourceAnswer, EngineError> {
         self.trace.lock().unwrap().prompts += 1;
         if let Some(archive) = &self.cli_archive {
-            // Use the actual CLI prompt parser/preview writer with owned input.
-            let mut lines: VecDeque<String> = match prompt {
+            // The production CLI renderers, with the person's keys scripted.
+            use crate::frontend::cli::per_command::helpers::script::{line, ScriptedKeys};
+            let typed: Vec<_> = match prompt {
                 ImageSourcePrompt::Choose(request) => {
                     let choice = request
                         .choices
                         .iter()
                         .position(|c| c.kind == ImageSourceKind::Archive)
                         .unwrap();
-                    [
-                        format!("{}\n", choice + 1),
-                        format!("{archive}\n"),
-                        format!("{}\n", request.scopes.iter().position(|s| s.scope == crate::data::config::image_source_prompt::ImageSourceScope::Repo).unwrap() + 1),
-                    ]
-                    .into()
+                    [(choice + 1).to_string(), archive.clone(), "r".into()]
+                        .iter()
+                        .flat_map(|typed| line(typed))
+                        .collect()
                 }
-                ImageSourcePrompt::Confirm(_) => ["y\n".into()].into(),
+                ImageSourcePrompt::Confirm(_) => line("s"),
             };
-            let mut stderr = Vec::new();
-            let answer = crate::frontend::cli::per_command::ready_source_prompt::ask(
-                prompt,
-                &mut |out| {
-                    let line = lines.pop_front().expect("unexpected CLI read");
-                    out.push_str(&line);
-                    Ok(line.len())
-                },
-                &mut stderr,
-            );
-            self.trace.lock().unwrap().cli_stderr.extend(stderr);
-            answer
+            let _keys = ScriptedKeys::install(typed);
+            let mut cli = crate::frontend::cli::per_command::prompt_contracts::interactive_cli();
+            ReadyFrontend::ask_image_source(&mut cli, prompt)
         } else {
             ReadyFrontend::ask_image_source(self.inner.as_mut(), prompt)
         }
@@ -223,11 +266,13 @@ async fn run(
     let (responses, dialog_rx) = std::sync::mpsc::channel();
     let archive = s.work().join("source.tar").to_string_lossy().into_owned();
     if choose && matches!(mode, Mode::Tui) {
-        let archive_index = if cfg!(target_os = "macos") { 3 } else { 2 };
+        // The archive's key among the offered kinds, the path, the repo
+        // scope, then save the preview.
+        let archive_key = if cfg!(target_os = "macos") { '3' } else { '2' };
         for answer in [
-            DialogResponse::Index(archive_index),
+            DialogResponse::Char(archive_key),
             DialogResponse::Text(archive.clone()),
-            DialogResponse::Index(1),
+            DialogResponse::Char('r'),
             DialogResponse::Char('s'),
         ] {
             responses.send(answer).unwrap();

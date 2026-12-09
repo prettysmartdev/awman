@@ -152,16 +152,21 @@ fn opencode_v1_argv_is_pinned() {
         ),
         s(&["opencode", "acp"])
     );
-    // --yolo stays the historical silent no-op (strict_modes is false).
+    // OpenCode 1.x has no --yolo: an explicit one is refused, a default one
+    // launches without it (the launch notices warn).
+    let yolo = Shape {
+        yolo: true,
+        seed: true,
+        ..Default::default()
+    };
+    assert!(matches!(
+        refusal(a, yolo),
+        EngineError::AgentModeUnsupported { mode: "yolo", .. }
+    ));
+    let mut defaulted = run(yolo);
+    defaulted.yolo_authorized = false;
     assert_eq!(
-        argv(
-            a,
-            Shape {
-                yolo: true,
-                seed: true,
-                ..Default::default()
-            }
-        ),
+        launch(a, &defaulted).unwrap().0,
         s(&["opencode", "--prompt", SEED])
     );
     // WI 0070: the built-in Plan agent on both routes.
@@ -479,7 +484,7 @@ fn opencode_v2_standalone_precedes_every_subcommand_and_user_flags() {
 #[test]
 fn cursor_argv_rows() {
     let a = "cursor";
-    let base = ["cursor-agent"];
+    let base = ["cursor-agent", "--trust"];
     assert_eq!(argv(a, Shape::default()), s(&base));
     assert_eq!(
         argv(
@@ -490,7 +495,7 @@ fn cursor_argv_rows() {
                 ..Default::default()
             }
         ),
-        s(&["cursor-agent", "--model", "gpt-5", SEED])
+        s(&["cursor-agent", "--trust", "--model", "gpt-5", SEED])
     );
     assert_eq!(
         argv(
@@ -501,7 +506,7 @@ fn cursor_argv_rows() {
                 ..Default::default()
             }
         ),
-        s(&["cursor-agent", "--force", SEED])
+        s(&["cursor-agent", "--trust", "--force", SEED])
     );
     let (text, resolved) = launch(
         a,
@@ -938,4 +943,51 @@ fn env_grant_values_are_frozen_with_their_redaction_before_launch() {
         "***"
     );
     assert!(!format!("{options:?}").contains("synthetic-selected-value"));
+}
+
+#[test]
+fn claude_seed_is_separate_from_variadic_directory_options() {
+    for prompt in [
+        "You are a workflow architect. Produce executable steps.",
+        "--looks-like-a-flag",
+    ] {
+        let def = first_party("claude").unwrap();
+        let run = AgentRunOptions {
+            initial_prompt: Some(prompt.into()),
+            ..Default::default()
+        };
+        let mut resolved =
+            ResolvedContainerOptions::resolve(launch_argv_options(&def, &run).unwrap()).unwrap();
+        resolved.agent_add_dirs = vec![
+            ("--add-dir".into(), "/workspace/repos/web".into()),
+            ("--add-dir".into(), "/workspace/repos/docs".into()),
+        ];
+        let expected = s(&[
+            "--add-dir",
+            "/workspace/repos/web",
+            "--add-dir",
+            "/workspace/repos/docs",
+            "--",
+            prompt,
+        ]);
+        assert_eq!(
+            AgentArgv::from_options(&resolved)
+                .unwrap()
+                .append_to(vec![]),
+            expected
+        );
+        assert_eq!(
+            AgentArgv::from_options_strict(&resolved)
+                .unwrap()
+                .append_to(vec![]),
+            expected
+        );
+        resolved.interactive = false;
+        assert_eq!(
+            AgentArgv::from_options(&resolved)
+                .unwrap()
+                .append_to(vec![]),
+            expected[..4]
+        );
+    }
 }

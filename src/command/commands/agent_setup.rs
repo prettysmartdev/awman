@@ -1,30 +1,10 @@
-//! `AgentSetupFrontend` — Layer 2 lifecycle decision: download / build the
-//! requested agent, fall back to default, or abort.
+//! The frontend surface every agent launch shares: the agent terminal's
+//! lifecycle, its image-preparation adapter and the cancellation messages.
 
 use crate::command::error::CommandError;
 use crate::data::message::{UserMessage, UserMessageSink};
-use crate::data::session::AgentName;
 use crate::data::step_status::StepStatus;
 use crate::engine::agent_runtime::frontend::AgentFrontend;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AgentSetupDecision {
-    Setup,
-    FallbackToDefault,
-    Abort,
-}
-
-pub trait AgentSetupFrontend: UserMessageSink + Send + Sync {
-    fn ask_agent_setup(
-        &mut self,
-        requested: &AgentName,
-        default: &AgentName,
-        default_available: bool,
-        image_only: bool,
-    ) -> Result<AgentSetupDecision, CommandError>;
-
-    fn record_fallback(&mut self, requested: &AgentName, fallback: &AgentName);
-}
 
 /// Marker trait implemented by every per-command frontend that needs to
 /// hand a `AgentFrontend` down to Layer-1 engines. Lets the
@@ -43,19 +23,9 @@ pub trait HasAgentFrontend: UserMessageSink + Send {
     /// Build/pull/probe paths keep using `container_frontend` so the io stays
     /// reserved for the actual interactive launch.
     ///
-    /// Default impl falls back to `container_frontend` — appropriate for CLI
-    /// frontends that already inherit a real host terminal.
-    fn container_frontend_for_pty(&mut self) -> Box<dyn AgentFrontend> {
-        self.container_frontend()
-    }
-
-    /// The launch about to start, as the command resolved it (WI 0113): the
-    /// agent under its configured name (or a setup/teardown step's title),
-    /// the runtime backend it is about to run on, its transport and its
-    /// workflow step. Called once per launch, in Layer 2, before the agent
-    /// instance is built. A frontend with agent windows pairs the facts with
-    /// the launch's I/O; frontends without windows keep the no-op default.
-    fn report_launch(&mut self, _facts: crate::data::launch_metadata::LaunchFacts) {}
+    /// **Required, with no default**: each frontend says which I/O path an
+    /// agent session takes, in its own impl.
+    fn container_frontend_for_pty(&mut self) -> Box<dyn AgentFrontend>;
 }
 
 /// Adapter that wraps any per-command frontend implementing
@@ -112,18 +82,25 @@ impl<F: ?Sized + HasAgentFrontend> crate::engine::agent::AgentImageFrontend
     fn container_frontend(&mut self) -> Box<dyn AgentFrontend> {
         self.inner.container_frontend()
     }
+
+    /// This adapter prepares a launch's image and never runs an audit; it
+    /// holds no terminal, so one would stream like build output.
+    fn audit_session(
+        &mut self,
+        _: crate::data::launch_metadata::LaunchFacts,
+    ) -> crate::engine::agent::AuditSession<'_> {
+        crate::engine::agent::AuditSession::detached(self.inner.container_frontend(), self)
+    }
 }
 
 /// The surface every command that launches an agent needs from its frontend.
 ///
 /// `chat`, `exec prompt`, `exec workflow` and `new spec` each declared the same
-/// mount-scope / agent-setup / agent-auth / container-frontend bounds plus
+/// mount-scope / trust / container-frontend bounds plus
 /// their own copy of `set_pty_active` and `set_stuck_sender`. This trait is
 /// that shared surface, declared once (F-35).
 pub trait AgentLaunchFrontend:
     crate::command::commands::mount_scope::MountScopeFrontend
-    + AgentSetupFrontend
-    + crate::command::commands::agent_auth::AgentAuthFrontend
     + HasAgentFrontend
     + crate::command::commands::agent_trust::AgentTrustFrontend
 {
@@ -132,7 +109,7 @@ pub trait AgentLaunchFrontend:
     ///
     /// **Required, with no default.** The two frontends that previously took
     /// the no-op default — `NewSpecFrontend` and
-    /// `ExecPromptCommandFrontend` — were the CLI and API, and both already
+    /// the `exec prompt` frontend — were the CLI and API, and both already
     /// had a real implementation through their `chat` / `exec workflow` impls;
     /// the default only ever hid the fact that the same type answered the same
     /// question two different ways depending on which command was running. A
@@ -140,17 +117,32 @@ pub trait AgentLaunchFrontend:
     /// says so there, which is visible in review; a silent default is not.
     fn set_pty_active(&mut self, active: bool);
 
+    /// Hand this launch's agent I/O to a single agent: the terminal for an
+    /// interactive session, the frontend's headless pipes otherwise. Each
+    /// frontend decides which inside `container_frontend_for_pty`, from the
+    /// interaction it was built for; callers never choose a different I/O
+    /// path. Refresh audits and prompted sessions use the same path.
+    fn begin_agent_session(&mut self) -> Box<dyn AgentFrontend> {
+        self.set_pty_active(true);
+        self.container_frontend_for_pty()
+    }
+
+    /// Called after output has drained, including on launch or wait failure.
+    fn finish_agent_session(&mut self, _exit_code: i32) {
+        self.set_pty_active(false);
+        self.replay_queued();
+    }
+
     /// Where an automation execution launched through this frontend is
-    /// hosted (WI 0070). Frontends that run commands in the invoking
-    /// process keep the default, an intentional foreground run that records
-    /// itself in the shared data-home store. A daemon-hosted frontend
-    /// returns its command's shared host, or an error when that host cannot
-    /// be bound; a storage failure is never reported as `Foreground`.
+    /// hosted (WI 0070). **Required, with no default.** A frontend that runs
+    /// commands in the invoking process answers `Foreground`, an intentional
+    /// foreground run that records itself in the shared data-home store. A
+    /// daemon-hosted frontend returns its command's shared host, or an error
+    /// when that host cannot be bound; a storage failure is never reported
+    /// as `Foreground`.
     fn automation_host(
         &self,
-    ) -> Result<crate::command::automation::launch::AutomationHosting, CommandError> {
-        Ok(crate::command::automation::launch::AutomationHosting::Foreground)
-    }
+    ) -> Result<crate::command::automation::launch::AutomationHosting, CommandError>;
 
     /// Wait for a relayed command's stdout and stderr readers before releasing
     /// the status text queued while the agent owned the terminal.
@@ -174,18 +166,91 @@ pub trait AgentLaunchFrontend:
     }
 }
 
-/// An agent frontend that binds no I/O and reports nothing.
-///
-/// For frontends that satisfy [`AgentLaunchFrontend`] only to be dispatchable
-/// and never actually launch a container — the `new`/`edit` test fakes, for
-/// instance. Anything that really runs an agent must hand back a real sink.
-pub struct NullAgentFrontend;
+/// The one warning every cancellation path shows as it stops the agent.
+pub(crate) fn cancelled_message(label: &str) -> UserMessage {
+    UserMessage {
+        level: crate::data::message::MessageLevel::Warning,
+        text: format!("{label}: cancelled; stopping the agent"),
+    }
+}
 
+/// The one warning every cancellation path shows when stopping failed.
+pub(crate) fn stop_failed_message(
+    label: &str,
+    error: &crate::engine::error::EngineError,
+) -> UserMessage {
+    UserMessage {
+        level: crate::data::message::MessageLevel::Warning,
+        text: format!("{label}: stopping the cancelled agent failed: {error}"),
+    }
+}
+
+/// Adapt the command frontend to the engine's shared stdio lifecycle. The
+/// start hook lets commands retain worktrees only after an actual launch.
+pub(crate) struct LaunchSessionFrontend<'a, F: ?Sized, Started> {
+    pub frontend: &'a mut F,
+    pub label: &'a str,
+    pub on_started: Started,
+}
+
+impl<F, Started> crate::engine::agent_runtime::session::SessionFrontend
+    for LaunchSessionFrontend<'_, F, Started>
+where
+    F: AgentLaunchFrontend + ?Sized,
+    Started: FnMut() + Send,
+{
+    fn started(&mut self, execution: &crate::engine::agent_runtime::AgentExecution) {
+        (self.on_started)();
+        self.frontend.set_stuck_sender(execution.stuck_sender());
+    }
+
+    fn cancelled(&mut self) {
+        self.frontend.write_message(cancelled_message(self.label));
+    }
+
+    fn stop_failed(&mut self, error: &crate::engine::error::EngineError) {
+        self.frontend
+            .write_message(stop_failed_message(self.label, error));
+    }
+
+    fn drain_output(
+        &mut self,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
+        self.frontend.wait_output_drained()
+    }
+
+    fn finished(&mut self, exit_code: i32) {
+        self.frontend.finish_agent_session(exit_code);
+    }
+}
+
+/// An audit that takes the frontend's agent terminal like every stdio launch,
+/// through the same session lifecycle.
+pub(crate) fn terminal_audit_session<F: AgentLaunchFrontend + Send>(
+    frontend: &mut F,
+) -> crate::engine::agent::AuditSession<'_> {
+    crate::engine::agent::AuditSession {
+        io: frontend.begin_agent_session(),
+        lifecycle: Box::new(LaunchSessionFrontend {
+            frontend,
+            label: "audit",
+            on_started: || {},
+        }),
+    }
+}
+
+/// A test agent frontend that binds no I/O and reports nothing, for fakes
+/// that never run an agent (the workflow preflight image tests).
+#[cfg(test)]
+pub(crate) struct NullAgentFrontend;
+
+#[cfg(test)]
 impl UserMessageSink for NullAgentFrontend {
     fn write_message(&mut self, _msg: UserMessage) {}
     fn replay_queued(&mut self) {}
 }
 
+#[cfg(test)]
 #[async_trait::async_trait]
 impl AgentFrontend for NullAgentFrontend {
     fn report_status(&mut self, _status: crate::engine::agent_runtime::frontend::AgentStatus) {}

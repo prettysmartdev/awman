@@ -103,6 +103,9 @@ pub(super) struct ContainerCli {
     pub start_delay: Duration,
     /// Ran after a piped child exits. See [`PostWaitHook`].
     pub post_wait: PostWaitHook,
+    /// Environment set on every `build`, over the inherited environment.
+    /// See [`Self::build_command`].
+    pub build_env: &'static [(&'static str, &'static str)],
 }
 
 impl std::fmt::Debug for ContainerCli {
@@ -129,12 +132,25 @@ impl ContainerCli {
     pub(super) fn command(&self) -> Command {
         crate::engine::host_cli::command(&self.snapshot(), self.bin)
     }
+    /// The command an image build runs. Docker always builds with BuildKit
+    /// (`DOCKER_BUILDKIT=1`, whatever the user's environment says): awman
+    /// stages each recipe's ignore policy as `<staged>.dockerignore`, which
+    /// only BuildKit reads; the classic builder would apply the live
+    /// context-root `.dockerignore` instead. A CLI that cannot use BuildKit
+    /// then refuses the build rather than falling back. Apple's `container
+    /// build` always builds with BuildKit and needs nothing set.
+    pub(super) fn build_command(&self) -> Command {
+        let mut command = self.command();
+        command.envs(self.build_env.iter().copied());
+        command
+    }
     pub(super) const DOCKER: ContainerCli = ContainerCli {
         env: None,
         bin: "docker",
         label: "awman=true",
         start_delay: Duration::ZERO,
         post_wait: super::docker::clear_stdio_nonblocking,
+        build_env: &[("DOCKER_BUILDKIT", "1")],
     };
 
     pub(super) const APPLE: ContainerCli = ContainerCli {
@@ -143,6 +159,7 @@ impl ContainerCli {
         label: "awman=true",
         start_delay: crate::engine::container::timing::APPLE_CONTAINER_START_DELAY,
         post_wait: no_post_wait,
+        build_env: &[],
     };
 }
 

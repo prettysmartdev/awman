@@ -54,6 +54,36 @@ const PARENT_IDENTITY: &str = "Parent Checkout Identity";
 /// A runtime the prerequisite checkpoints must never launch on.
 struct InertRuntime;
 impl AgentRuntimeEngine for InertRuntime {
+    fn probe_agent_cli_version(
+        &self,
+        _: &str,
+        _: &awman::engine::agent::definition::CliMajorRequirement,
+    ) -> awman::engine::container::agent_version::CliVersionStatus {
+        awman::engine::container::agent_version::CliVersionStatus::Unknown {
+            reason: "test runtime".into(),
+        }
+    }
+    fn remove_agent_checked(
+        &self,
+        handle: &awman::data::session::AgentHandle,
+        execution: &str,
+    ) -> Result<(), awman::engine::error::EngineError> {
+        let _ = (handle, execution);
+        Err(awman::engine::error::EngineError::NotImplemented(
+            "identity-checked agent removal",
+        ))
+    }
+    fn import_image_in(
+        &self,
+        request: &awman::engine::agent_runtime::ImageImportRequest,
+        env: &awman::data::config::env::EnvSnapshot,
+        sink: &mut dyn awman::data::message::UserMessageSink,
+        cancel: &awman::engine::oci::CancelToken,
+    ) -> Result<awman::engine::agent_runtime::ImportedImage, awman::engine::error::EngineError>
+    {
+        let _ = env;
+        self.import_image_cancellable(request, sink, cancel)
+    }
     fn ready_agent(
         &self,
         _: &str,
@@ -64,6 +94,14 @@ impl AgentRuntimeEngine for InertRuntime {
     }
     fn image_exists(&self, _: &str) -> Result<bool, EngineError> {
         Ok(true)
+    }
+    /// A building runtime reports image metadata; this journey never
+    /// reads it.
+    fn inspect_image(
+        &self,
+        _: &str,
+    ) -> Result<Option<awman::engine::container::runtime::ImageMetadata>, EngineError> {
+        panic!("no image inspection in this journey")
     }
     fn image_home_dir(&self, _: &str) -> Result<Option<String>, EngineError> {
         Ok(None)
@@ -1227,8 +1265,6 @@ abort_on_failure = false
             task_dir: root.clone(),
             run_log_dir: run_dir.clone(),
             guidance: None,
-            agents_to_models: None,
-            default_leader: None,
             progress: Arc::new(NoRunProgress),
         };
         if index == 3 {
@@ -1238,8 +1274,12 @@ abort_on_failure = false
             interaction: Interaction::Headless,
             pty_size: None,
         };
+        // The hand-over a run makes: the task's workflow command, run
+        // against its workflow frontend.
+        let command =
+            evaluator.workflow_command(&request, session.clone(), &workflow_path, interaction);
         let outcome = evaluator
-            .execute_generated_workflow(&request, session, &workflow_path, interaction)
+            .run_workflow_command(&request, &session, command, interaction)
             .await;
         let mut output = String::new();
         while let Ok(event) = events.try_recv() {

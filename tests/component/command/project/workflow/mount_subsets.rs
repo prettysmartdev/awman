@@ -10,10 +10,7 @@ use awman::{
     command::{
         commands::{
             api_server::event_bus::EventBus,
-            exec_workflow::{
-                step_project_launch, step_project_view, ExecWorkflowCommand,
-                ExecWorkflowCommandFlags,
-            },
+            exec_workflow::{step_project_view, ExecWorkflowCommand, ExecWorkflowCommandFlags},
             launch_policy::LaunchPolicy,
             Command,
         },
@@ -264,11 +261,6 @@ fn omitted_repos_field_mounts_everything_and_keeps_the_state_hash() {
     let (web, cwd) = view(&p, Some("web"), None, WorkspaceAccess::ReadWrite);
     assert_eq!(web.as_ref().unwrap().repos(), p.repos());
     assert_eq!(cwd.as_deref(), Some(Path::new("/workspace/repos/web")));
-    // The legacy entry point is the same selection without `repos`.
-    assert_eq!(
-        step_project_launch(Some(&p), Some("web"), WorkspaceAccess::ReadWrite).unwrap(),
-        (web, cwd)
-    );
     let options = launch(&f, Some(p.clone()), None, vec![]).unwrap();
     for repo in p.repos() {
         assert!(hosts(&options).contains(&repo.host_path));
@@ -776,7 +768,8 @@ fn dynamic_leader_has_the_full_set_and_generated_subsets_are_validated() {
     let f = three(&s);
     let p = plan(&f, WorkspaceAccess::ReadWrite);
     // The leader launches without an entry scope: every repository.
-    let (leader, cwd) = step_project_launch(Some(&p), None, WorkspaceAccess::ReadWrite).unwrap();
+    let (leader, cwd) =
+        step_project_view(Some(&p), None, None, WorkspaceAccess::ReadWrite).unwrap();
     assert_eq!(leader.unwrap().repos(), p.repos());
     assert!(cwd.is_none());
     // A generated workflow is checked by the same validator.
@@ -879,6 +872,7 @@ pub(super) fn flags(workflow: &Path, worktree: bool) -> ExecWorkflowCommandFlags
         yolo: false,
         yolo_authorized: false,
         auto: false,
+        auto_explicit: false,
         agent: Some("codex".into()),
         model: None,
         launch_mode: None,

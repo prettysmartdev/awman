@@ -48,6 +48,10 @@ pub use options::{
 pub use phase_step::PhaseStepContainerSpec;
 pub use runtime::ContainerRuntime;
 
+/// The root user's home: where an agent runs when its image declares no
+/// other home, and the one fallback wherever no image home is known.
+pub const DEFAULT_CONTAINER_HOME: &str = "/root";
+
 /// Cancellation and deadline for one host build step. Part of the
 /// `image_prep::builder::LocalImageBuilder` seam, so it is public; it carries
 /// no way to run anything.

@@ -36,6 +36,9 @@ pub enum MountAuthoritySource {
     VerifiedWorktree,
     /// Exactly one selected project setup directory.
     ProjectSetup,
+    /// A directory inside another authority's root, chosen at the
+    /// mount-scope prompt ("current directory only").
+    ScopedDirectory,
 }
 
 impl MountAuthoritySource {
@@ -47,6 +50,7 @@ impl MountAuthoritySource {
             Self::RemoteClone => "remote_clone",
             Self::VerifiedWorktree => "verified_worktree",
             Self::ProjectSetup => "project_setup",
+            Self::ScopedDirectory => "scoped_directory",
         }
     }
 
@@ -102,6 +106,21 @@ pub fn canonical(path: &Path) -> Result<PathBuf, MountAuthorityError> {
         path: path.to_path_buf(),
         reason: e.to_string(),
     })
+}
+
+/// The spelling a session uses for a directory admission `resolved` from
+/// `lexical`. On Unix it is the resolved path, so descriptor-relative
+/// no-follow config access never meets a system alias (macOS `/var`) in
+/// another spelling. Windows keeps the lexical path, as `TrustedBase` does:
+/// its canonical form is a verbatim `\\?\` path, which Git for Windows cannot
+/// read its configuration through, and its portable readers resolve for
+/// themselves.
+pub fn session_spelling(resolved: &Path, lexical: &Path) -> PathBuf {
+    if cfg!(unix) {
+        resolved.to_path_buf()
+    } else {
+        lexical.to_path_buf()
+    }
 }
 
 /// Canonical form when the path exists, otherwise the path as given.
@@ -213,8 +232,33 @@ impl MountAuthority {
         }
     }
 
+    /// Narrow this authority to `dir`, a directory inside its root. The
+    /// narrowed launch may mount exactly `dir` and no Git directory: the
+    /// repository's metadata lies outside it. It never widens the source.
+    pub fn narrowed_to(&self, dir: &Path) -> Result<Self, MountAuthorityError> {
+        let dir = canonical(dir)?;
+        if !dir.starts_with(&self.root) {
+            return Err(MountAuthorityError::Outside {
+                path: dir,
+                root: self.root.clone(),
+            });
+        }
+        Ok(Self {
+            root: dir,
+            git_dirs: Vec::new(),
+            source: MountAuthoritySource::ScopedDirectory,
+            policy_granted: self.policy_granted,
+        })
+    }
+
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    /// The root a session opened on this authority reads and reports, given
+    /// the `lexical` spelling it was opened with ([`session_spelling`]).
+    pub fn session_root(&self, lexical: &Path) -> PathBuf {
+        session_spelling(&self.root, lexical)
     }
 
     pub fn git_dirs(&self) -> &[PathBuf] {

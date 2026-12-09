@@ -665,6 +665,20 @@ impl ResolvedProjectWorkspace {
         }
         next
     }
+
+    /// An audit writes only the selected setup source. With primary setup
+    /// that repository must remain writable; every other repository is read-only.
+    pub fn for_setup_audit(&self) -> Self {
+        let mut next = self.with_read_only_repos();
+        if next.setup_source() == SetupSource::PrimaryRepo {
+            for repo in &mut next.repos {
+                if repo.binding == next.pin.primary {
+                    repo.access = self.access;
+                }
+            }
+        }
+        next
+    }
     pub fn restricted_to(&self, access: WorkspaceAccess) -> Self {
         let mut next = self.clone();
         if access == WorkspaceAccess::ReadOnly {

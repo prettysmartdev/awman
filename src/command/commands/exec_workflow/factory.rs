@@ -19,13 +19,11 @@ fn workflow_step_stuck_timeout() -> std::time::Duration {
 // Passed to `AgentInstance::run_with_frontend`. Unlike the deleted
 // `WorkflowProxy`, this is not a pure forwarder and the blanket
 // `AgentFrontend for Arc<Mutex<Box<_>>>` impl cannot replace it: it owns
-// per-container state (the I/O pairing below and the ACP PTY suppression in
-// `take_io`). Everything that *is* pure forwarding goes through the blanket
+// per-container state (the I/O pairing below). Everything that *is* pure forwarding goes through the blanket
 // impl on `self.frontend`.
 
 pub(crate) struct AgentFrontendProxy {
     frontend: SharedWorkflowFrontend,
-    acp: bool,
     /// Each workflow container must receive the I/O sink paired with its own
     /// `Running { container_name }` callback. Keeping the taken I/O on this
     /// per-container proxy prevents parallel workflow steps from consuming a
@@ -45,10 +43,9 @@ pub(crate) struct AgentFrontendProxy {
 }
 
 impl AgentFrontendProxy {
-    pub(crate) fn new(frontend: SharedWorkflowFrontend, acp: bool) -> Self {
+    pub(crate) fn new(frontend: SharedWorkflowFrontend) -> Self {
         Self {
             frontend,
-            acp,
             io: None,
             io_taken: false,
             output_format: Default::default(),
@@ -131,18 +128,13 @@ impl AgentFrontend for AgentFrontendProxy {
     }
 
     fn take_io(&mut self) -> crate::engine::agent_runtime::frontend::AgentIo {
-        let mut io = self.io.take().unwrap_or_else(|| {
+        let io = self.io.take().unwrap_or_else(|| {
             self.with_attributed(|frontend| {
                 frontend.set_agent_output_format(self.output_format);
                 frontend.take_io()
             })
         });
         self.io_taken = true;
-        if self.acp {
-            // ACP framing is line-delimited JSON, never a PTY stream.
-            io.initial_size = None;
-            io.resize = None;
-        }
         io
     }
 
@@ -215,17 +207,15 @@ pub(crate) struct CommandLayerFactory {
     /// The squad task's durable workspace, overriding the `context(workflow)`
     /// host directory for every step. `None` for an ordinary `exec workflow`.
     pub(crate) task_workspace: Option<PathBuf>,
-    /// Fixed by workflow pre-flight before any step can launch.
-    pub(crate) launch_modes: Arc<HashMap<String, crate::data::config::agents::LaunchMode>>,
-    /// Resolves each step's `agentFlags`; see [`workflow_agent_flags`].
+    /// Resolves each step's `agents.flags`; see [`workflow_agent_flags`].
     pub(crate) agent_flags: EffectiveConfig,
     /// Mounted read-write at `/awman/output` into every step container
     /// (WI 0137 §3). `None` outside the API.
     pub(crate) output_dir: Option<PathBuf>,
-    /// The command-level `--read-only-workspace` (WI 0152). A step is
-    /// read-only when this, its own `read_only_workspace` or a read-only
-    /// lease engine says so.
-    pub(crate) workspace_access: crate::data::workspace::WorkspaceAccess,
+    /// The access workflow admission admitted every agent with (WI 0152): a
+    /// step is read-only when the command, its own `read_only_workspace`, a
+    /// read-only lease engine or a named `--plan` says so.
+    pub(crate) access: crate::command::commands::workflow_admission::WorkflowAccess,
     /// `GIT_AUTHOR_*`/`GIT_COMMITTER_*` for the run's fixed identity, set on
     /// every agent container this factory launches. Empty without one.
     pub(crate) grant_env: Vec<(String, String)>,
@@ -238,23 +228,13 @@ pub(crate) struct CommandLayerFactory {
     pub(crate) project_contexts: Option<crate::data::context::RepoContextIdentities>,
     /// Set once a container of this run owns the checkouts.
     pub(crate) launched: crate::command::project::worktree_guard::LaunchMarker,
-}
-
-/// The plan and working directory one workflow agent launches with, mounting
-/// every bound repository. Equivalent to [`step_project_view`] without `repos`;
-/// kept for callers that have no entry scope (the dynamic leader).
-pub fn step_project_launch(
-    plan: Option<&Arc<crate::data::project::ResolvedProjectWorkspace>>,
-    repo: Option<&str>,
-    access: crate::data::workspace::WorkspaceAccess,
-) -> Result<
-    (
-        Option<Arc<crate::data::project::ResolvedProjectWorkspace>>,
-        Option<PathBuf>,
-    ),
-    EngineError,
-> {
-    step_project_view(plan, repo, None, access)
+    /// A Default run's linked worktree points at its repository's common Git
+    /// directory; every agent step mounts it, as chat and phases do.
+    pub(crate) worktree_git_mount: Option<crate::engine::overlay::DirectorySpec>,
+    /// Roots an authentication-recovery ping never resolves its executable
+    /// from: the run's checkouts and every root the plan mounts
+    /// ([`ping_excluded_roots`](crate::command::launch::credentials::ping_excluded_roots)).
+    pub(crate) ping_excluded_roots: Vec<PathBuf>,
 }
 
 /// The one per-entry selection: the plan and working directory a workflow
@@ -305,7 +285,32 @@ pub fn step_project_view(
     Ok((Some(Arc::new(view)), cwd))
 }
 
-/// The `agentFlags` resolver for every agent a workflow run launches.
+/// The image a workflow agent (a step, remediation or the dynamic leader)
+/// launches, for both the image option and the `image_home_dir` inspection
+/// that places its overlays. Images pinned on the session (a worker lease, or
+/// a squad directory task's prepared run, WI 0105) are what the engine
+/// launches. Otherwise a named project's pinned setup root names the image
+/// family (D13), and a Default run's original repository root does, so a
+/// worktree-based run resolves its project's image.
+pub(crate) fn workflow_agent_image_tag(
+    session: &Session,
+    image_git_root: &Path,
+    agent: &str,
+) -> String {
+    if let Some(tag) = session
+        .lease_images()
+        .and_then(|images| images.agents.get(agent))
+    {
+        return tag.clone();
+    }
+    if session.project().is_some() {
+        session.agent_image_tag(agent)
+    } else {
+        crate::data::image_tags::agent_image_tag(image_git_root, agent)
+    }
+}
+
+/// The `agents.flags` resolver for every agent a workflow run launches.
 ///
 /// Built from the *invoking* session, never the re-rooted worktree session:
 /// that one re-reads `.awman/config.json` from the worktree checkout (which
@@ -327,84 +332,16 @@ pub(crate) fn workflow_agent_flags(
         })
 }
 
-/// A workflow launch must never wait indefinitely for a host credential
-/// refresh. The monitor applies this timeout internally; this helper also
-/// keeps the synchronous `AgentExecutionFactory` boundary free of runtime
-/// assumptions by driving the wait on a short-lived current-thread runtime.
-pub(crate) const CREDENTIAL_REFRESH_WAIT: Duration = Duration::from_secs(30);
-
-pub(crate) fn refresh_credential_blocking(
-    monitor: Arc<crate::engine::credential_refresh::CredentialRefreshMonitor>,
-    agent: crate::data::session::AgentName,
-    checkout_roots: Vec<PathBuf>,
-) -> RefreshOutcome {
-    monitor.add_checkout_roots(checkout_roots);
-    std::thread::scope(|scope| {
-        scope
-            .spawn(move || {
-                let runtime = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                    .map_err(|_| ())?;
-                Ok::<_, ()>(runtime.block_on(monitor.refresh_now(&agent, CREDENTIAL_REFRESH_WAIT)))
-            })
-            .join()
-            .ok()
-            .and_then(Result::ok)
-            .unwrap_or_else(|| RefreshOutcome::Stale {
-                remediation: "credential refresh worker stopped unexpectedly".to_string(),
-            })
-    })
-}
-
-pub(crate) fn refresh_warning(outcome: &RefreshOutcome) -> Option<String> {
-    match outcome {
-        RefreshOutcome::Stale { remediation } => {
-            Some(format!("credential refresh did not advance; {remediation}"))
-        }
-        RefreshOutcome::Unavailable { reason } => {
-            Some(format!("credential refresh unavailable: {reason}"))
-        }
-        RefreshOutcome::NotNeeded { .. } | RefreshOutcome::Refreshed { .. } => None,
-    }
-}
-
 impl CommandLayerFactory {
-    /// Roots the host-agent credential ping must never resolve an executable
-    /// in: `base` plus, in a named project, every pinned binding root, the
-    /// setup folder and every checkout and Git directory the invocation's
-    /// plan mounts (security review M2).
-    fn ping_excluded_roots(
-        &self,
-        session: Option<&Session>,
-        mut base: Vec<PathBuf>,
-    ) -> Vec<PathBuf> {
-        if let Some(pin) = session.and_then(Session::project) {
-            base.extend(pin.host_roots());
-        }
-        if let Some(plan) = &self.project_plan {
-            base.extend(plan.host_roots());
-        }
-        base
-    }
-
-    fn execution_with_prompt(
+    async fn execution_with_prompt(
         &self,
         step: &WorkflowStep,
         session: &Session,
         runtime: &WorkflowRuntimeContext,
         substitution: crate::data::workflow_prompt_template::Substitution,
     ) -> Result<crate::engine::agent_runtime::execution::AgentExecution, EngineError> {
-        // Read-only workspace (WI 0152): the step's own field, the command
-        // flag and a read-only lease engine combine; read-only always wins.
-        let mut workspace_access = crate::command::commands::workspace_access::effective_access(
-            step.workspace_access(self.workspace_access),
-            &self.engines.agent_engine,
-        );
-        // Named `--plan` narrows every project mount to read-only (§22.6).
-        if self.project_plan.is_some() && self.flags.plan {
-            workspace_access = crate::data::workspace::WorkspaceAccess::ReadOnly;
-        }
+        // The access workflow admission admitted this step with.
+        let workspace_access = self.access.step(step);
         let (step_plan, step_cwd) = step_project_view(
             self.project_plan.as_ref(),
             step.repo.as_deref(),
@@ -416,14 +353,11 @@ impl CommandLayerFactory {
             &self.engines.agent_engine,
         );
         // Compute per-step overlays by merging config/env/CLI with step-level overlays.
-        let collected = session
-            .effective_config()
-            .collected_overlays(
-                self.cli_typed_overlays.clone(),
-                self.workflow_overlays.as_deref(),
-                step.overlays.as_deref(),
-            )
-            .map_err(|e| EngineError::Other(format!("overlay collection failed: {e}")))?;
+        let collected = session.effective_config().collected_overlays(
+            self.cli_typed_overlays.clone(),
+            self.workflow_overlays.as_deref(),
+            step.overlays.as_deref(),
+        )?;
 
         // Resolve context overlays.
         let (mut context_overlays, system_prompt) = {
@@ -440,19 +374,13 @@ impl CommandLayerFactory {
                 Some(identities) => policy.with_context_identities(identities.clone()),
                 None => policy,
             };
-            policy
-                .resolve_context_overlays(
-                    &collected.context_overlays,
-                    &runtime.step_agent,
-                    Some(runtime.workflow_invocation_id),
-                    runtime.workflow_step_info.as_ref(),
-                    guard.as_mut(),
-                )
-                .map_err(|e| match e {
-                    // Keep the stable project codes (e.g. `project_context_scope`).
-                    CommandError::ProjectContextScope => EngineError::Config(e.to_string()),
-                    e => EngineError::Other(format!("context overlay resolution failed: {e}")),
-                })?
+            policy.resolve_context_overlays(
+                &collected.context_overlays,
+                &runtime.step_agent,
+                Some(runtime.workflow_invocation_id),
+                runtime.workflow_step_info.as_ref(),
+                guard.as_mut(),
+            )?
         };
 
         // For a squad run, the workflow-scope context directory *is* the task's
@@ -488,32 +416,22 @@ impl CommandLayerFactory {
                 .report_workflow_context_path(&overlay.host_path);
         }
 
-        // Use the original repo root for image tag derivation so worktree-
-        // based runs resolve the correct image for both the Image option AND
-        // for image_home_dir inspection (which determines overlay mount paths).
-        // Images pinned on the session (a worker lease, or a squad directory
-        // task's prepared run, WI 0105) are what the engine launches, so
-        // inspect that tag rather than one derived from the root.
-        let correct_tag = session
-            .lease_images()
-            .and_then(|images| images.agents.get(runtime.step_agent.as_str()))
-            .cloned()
-            .unwrap_or_else(|| {
-                if session.project().is_some() {
-                    // The pinned setup root names the image family (D13).
-                    session.agent_image_tag(runtime.step_agent.as_str())
-                } else {
-                    crate::data::image_tags::agent_image_tag(
-                        &self.image_git_root,
-                        runtime.step_agent.as_str(),
-                    )
-                }
-            });
+        let correct_tag =
+            workflow_agent_image_tag(session, &self.image_git_root, runtime.step_agent.as_str());
         // Every step shares the command's one outputs directory (WI 0137 §3).
         let directory_overlays = collected.directories;
         let mut command_mounts = Vec::new();
         if let Some(TypedOverlay::Directory(directory)) = &self.work_item_overlay {
             command_mounts.push(directory.clone());
+        }
+        if let Some(mount) = &self.worktree_git_mount {
+            // Part of the workspace: a read-only step must not commit there.
+            let mut mount = mount.clone();
+            crate::command::commands::workspace_access::restrict_to_access(
+                &mut mount,
+                workspace_access,
+            );
+            command_mounts.push(mount);
         }
         let outputs_dir = self
             .output_dir
@@ -536,6 +454,30 @@ impl CommandLayerFactory {
             outputs_dir.is_some(),
             &context_overlays,
         );
+        // The step agent's definition, resolved once on the blocking pool:
+        // its policy and its settings profile are both decided from it.
+        let def = launch_engine
+            .resolve_definition_off_executor(session, &runtime.step_agent)
+            .await?;
+        // The step's native start mode, permission modes and mount access, by
+        // the resolver workflow admission already ran for this agent.
+        let outcome = crate::command::commands::workflow_admission::workflow_agent_policy(
+            &def,
+            &self.flags,
+            &self.engines,
+            &runtime.step_agent,
+            workspace_access,
+            runtime.step_model.is_some(),
+        )?;
+        {
+            let mut frontend = self.shared.lock().unwrap();
+            for note in &outcome.notices {
+                frontend.write_message(UserMessage {
+                    level: note.level,
+                    text: format!("workflow step '{}': {}", step.name, note.text),
+                });
+            }
+        }
         let mut run_opts = AgentRunOptions {
             workspace_plan: step_plan,
             working_dir_override: step_cwd,
@@ -543,24 +485,13 @@ impl CommandLayerFactory {
             profile_state: None,
             automation_channel: None,
             command_secrets: self.engines.command_secrets(),
-            // --plan conflicts with an explicit --yolo/--auto in the catalogue and
-            // suppresses an inherited one (WI 0070).
-            yolo: (self.flags.yolo && !self.flags.plan).then_some(YoloMode::Enabled),
+            // Set from the policy outcome below.
+            yolo: None,
             yolo_authorized: self.flags.yolo_authorized,
-            auto: (self.flags.auto && !self.flags.plan).then_some(AutoMode::Enabled),
+            auto: None,
             plan: self.flags.plan.then_some(PlanMode::Enabled),
-            // Squad agents are always PTY-backed so a later attach reaches
-            // the real agent UI. ACP is inherently a piped JSON-RPC transport
-            // and therefore cannot satisfy that contract; ordinary `exec
-            // workflow` continues to honour its per-step ACP configuration.
-            launch_mode: if self.squad_identity.is_some() {
-                crate::data::config::agents::LaunchMode::Stdio
-            } else {
-                self.launch_modes
-                    .get(&step.name)
-                    .copied()
-                    .unwrap_or_default()
-            },
+            // Workflow agents run over stdio (workflow admission).
+            launch_mode: crate::data::config::agents::LaunchMode::Stdio,
             allowed_tools: vec![],
             disallowed_tools: vec![],
             initial_prompt: Some(substitution.rendered),
@@ -586,6 +517,8 @@ impl CommandLayerFactory {
             context_overlays,
             grant_env: self.grant_env.clone(),
         };
+        outcome.apply_modes(&mut run_opts);
+        let policy = outcome.policy;
         let request = crate::command::commands::launch_policy::settings_profile::ProfileRequest {
             name: step
                 .settings_profile
@@ -593,197 +526,96 @@ impl CommandLayerFactory {
                 .or_else(|| self.settings_profile.clone()),
             agent_session: None,
         };
-        let def = launch_engine.resolve_definition(session, &runtime.step_agent)?;
-        let mut profile = crate::command::commands::launch_policy::settings_profile::enter_sync(
-            session,
-            &runtime.step_agent,
-            &request,
-            &run_opts,
-            &def,
-            self.engines.runtime.clone(),
-        )
-        .map_err(|e| EngineError::Other(e.to_string()))?;
-        run_opts.profile_state = profile.as_ref().map(|p| p.run_state());
-        // Resolve keychain credentials so the agent can reach its backend.
-        // Mirrors the same step in `chat` and `exec_prompt`. The centralized
-        // builder folds them into the paradigm-appropriate option (container
-        // env vars, or — under sbx — `sbx secret set` registration).
-        let resolved_credentials = self
-            .engines
-            .auth_engine
-            .resolve_agent_auth(session, &runtime.step_agent)
-            .unwrap_or_default();
-        // A file-delivered credential is deliberately refreshed before the
-        // container options are built when it is on the edge of expiry. The
-        // refresh is bounded and advisory: a stale host credential must not
-        // make an otherwise runnable workflow step fail to launch.
-        if !self.engines.runtime.capabilities().kit_declarative
-            && matches!(
-                resolved_credentials.delivery,
-                crate::engine::auth::CredentialDelivery::File(_)
-            )
-        {
-            let settings = session.effective_config().auth_refresh();
-            let near_expiry = self
-                .engines
-                .auth_engine
-                .list_agent_credentials(&runtime.step_agent)
-                .ok()
-                .and_then(|status| status.expires_at)
-                .map(
-                    |expires_at| match expires_at.duration_since(std::time::SystemTime::now()) {
-                        Ok(remaining) => remaining < settings.threshold,
-                        Err(_) => true,
-                    },
+        // Entering the settings profile blocks, so it runs on the blocking
+        // pool. Credentials mirror the same step in `chat` and `exec_prompt`
+        // (resolved off the executor, refreshed near expiry); the build step
+        // folds them into the paradigm-appropriate option (container env
+        // vars, or — under sbx — `sbx secret set` registration).
+        let mut profile = {
+            let runtime_handle = self.engines.runtime.clone();
+            let session = session.clone();
+            let agent = runtime.step_agent.clone();
+            let run_opts = run_opts.clone();
+            tokio::task::spawn_blocking(move || {
+                Ok::<_, EngineError>(
+                    crate::command::commands::launch_policy::settings_profile::ProfileGuard::new(
+                        crate::command::commands::launch_policy::settings_profile::enter_sync(
+                            &session,
+                            &agent,
+                            &request,
+                            &run_opts,
+                            &def,
+                            runtime_handle.clone(),
+                        )?,
+                        runtime_handle,
+                    ),
                 )
-                .unwrap_or(false);
-            if near_expiry {
-                if let Some(monitor) = self.engines.credential_monitor.clone() {
-                    let outcome = refresh_credential_blocking(
-                        monitor,
-                        runtime.step_agent.clone(),
-                        self.ping_excluded_roots(
-                            Some(session),
-                            vec![
-                                session.working_dir().to_path_buf(),
-                                session.git_root().to_path_buf(),
-                                session.definition_root().to_path_buf(),
-                            ],
-                        ),
-                    );
-                    if let Some(warning) = refresh_warning(&outcome) {
-                        self.shared.lock().unwrap().write_message(UserMessage {
-                            level: MessageLevel::Warning,
-                            text: format!("workflow step '{}': {warning}", step.name),
-                        });
-                    }
-                }
-            }
-        }
-        let credentials = if self.engines.runtime.capabilities().kit_declarative
-            && matches!(
-                resolved_credentials.delivery,
-                crate::engine::auth::CredentialDelivery::File(_)
-            ) {
-            self.engines
-                .auth_engine
-                .agent_env_credentials(&runtime.step_agent)
-                .unwrap_or_default()
-        } else {
-            resolved_credentials
+            })
+            .await
+            .map_err(|e| EngineError::Other(format!("preparing workflow step failed: {e}")))??
         };
-
-        let resolved = launch_engine.resolve_agent_options(
+        // `security.md` trigger (c): the workflow pre-step guard.
+        let credentials = crate::command::launch::credentials::workflow_step_guard(
+            &self.engines,
+            &launch_engine,
             session,
+            self.project_plan.as_ref(),
             &runtime.step_agent,
-            &run_opts,
-            &credentials,
-        )?;
-        {
-            let mut frontend = self.shared.lock().unwrap();
-            for note in crate::command::commands::launch_policy::LaunchPolicy::launch_notices(
-                &runtime.step_agent,
-                &run_opts,
-            ) {
-                frontend.write_message(UserMessage {
-                    level: note.level,
-                    text: format!("workflow step '{}': {}", step.name, note.text),
-                });
-            }
-        }
-        // For a squad-generated workflow, stamp the task's squad name +
-        // labels so this step's container is discoverable by prefix, exactly as
-        // the evaluation leader is. A non-squad run leaves `resolved` untouched.
-        let resolved = match &self.squad_identity {
-            Some(identity) => identity.stamp(resolved)?,
-            None => resolved,
-        };
-        // The step's native start mode and mount access, resolved by the same
-        // pure rule as chat and exec prompt (WI 0070). The workflow preflight
-        // already proved every step can deliver a requested --plan.
-        let plan_kind = if self.flags.plan {
-            crate::engine::agent::AgentRegistry::resolve_for_session(session, &runtime.step_agent)?
-                .native_plan
-                .as_ref()
-                .map(|spec| spec.kind)
-        } else {
-            None
-        };
-        let policy = crate::command::commands::launch_policy::resolve_agent_policy_pure(
-            &crate::command::commands::launch_policy::PureRequest {
-                agent: runtime.step_agent.as_str(),
-                plan: self.flags.plan,
-                yolo: Default::default(),
-                auto: Default::default(),
-                requested_access: workspace_access,
-                engine_read_only: self.engines.agent_engine.read_only_workspace(),
-                runtime_supports_read_only: self
-                    .engines
-                    .runtime
-                    .capabilities()
-                    .read_only_workspace(),
-                runtime_name: self.engines.runtime.display_name(),
-                allow_docker: self.flags.allow_docker,
-                plan_kind,
-                launch: if run_opts.launch_mode == crate::data::config::agents::LaunchMode::Acp {
-                    crate::command::commands::launch_policy::LaunchModeDecision::Acp
-                } else {
-                    crate::command::commands::launch_policy::LaunchModeDecision::Stdio
-                },
-            },
         )
-        .map_err(|e| EngineError::Other(e.to_string()))?
-        .policy;
-        {
-            let mut frontend = self.shared.lock().unwrap();
-            if let Some(message) =
-                LaunchPolicy::native_mode_message(&runtime.step_agent, &policy, Some(&step.name))
-            {
-                frontend.write_message(message);
-            }
-            frontend.report_agent_policy(policy, Some(&step.name));
-            // The launch's facts, as resolved for it: the step's agent (a
-            // custom agent under its own name), the runtime it is built on
-            // and its transport. A main step names its workflow step; an
-            // `on_failure`/merge-fix agent has none (its source carries no
-            // step), so it never keys a parallel slot.
-            let facts = crate::data::launch_metadata::LaunchFacts::agent(
-                runtime.step_agent.clone(),
-                runtime.step_model.clone(),
-            )
-            .on_runtime(self.engines.runtime.runtime_kind())
-            .via(run_opts.launch_mode);
-            frontend.report_launch(match runtime.source.step_name.clone() {
-                Some(step_name) => facts.for_step(step_name),
-                None => facts,
+        .await?;
+        run_opts.profile_state = profile.get().map(|p| p.run_state());
+        if let Some(warning) = &credentials.warning {
+            self.shared.lock().unwrap().write_message(UserMessage {
+                level: MessageLevel::Warning,
+                text: format!("workflow step '{}': {warning}", step.name),
             });
         }
-        let instance = self.engines.runtime.build(resolved)?;
-        if workspace_access.is_read_only() {
-            let mut frontend = self.shared.lock().unwrap();
-            frontend.write_message(
-                crate::command::commands::workspace_access::read_only_message(Some(&step.name)),
-            );
-            frontend.report_workspace_access(workspace_access, Some(&step.name));
-        }
-        let proxy = AgentFrontendProxy::new(
-            self.shared.clone(),
-            run_opts.launch_mode == crate::data::config::agents::LaunchMode::Acp,
+        let credentials = credentials.credentials;
+        // A main step names its workflow step; an `on_failure`/merge-fix
+        // agent has none (its source carries no step), so it never keys a
+        // parallel slot.
+        let facts = crate::data::launch_metadata::LaunchFacts::agent(
+            runtime.step_agent.clone(),
+            runtime.step_model.clone(),
         )
-        .with_source(runtime.source.clone());
-        if let Some(profile) = profile.as_mut() {
+        .on_runtime(self.engines.runtime.runtime_kind())
+        .via(run_opts.launch_mode);
+        let facts = match runtime.source.step_name.clone() {
+            Some(step_name) => facts.for_step(step_name),
+            None => facts,
+        };
+        // Buffered, then replayed under one lock, so parallel steps' output
+        // is never blocked behind this step's build.
+        let mut reports = crate::command::launch::BufferedLaunchReports::default();
+        let instance = crate::command::launch::build_agent(
+            &self.engines,
+            crate::command::launch::BuildRequest {
+                agent: runtime.step_agent.clone(),
+                run_opts,
+                session: session.clone(),
+                launch_engine,
+                credentials,
+                policy,
+                step: Some(step.name.clone()),
+                facts,
+                squad: self.squad_identity.clone(),
+            },
+            &mut reports,
+        )
+        .await;
+        self.shared.with(|frontend| reports.replay(frontend));
+        let instance = instance?;
+        let proxy =
+            AgentFrontendProxy::new(self.shared.clone()).with_source(runtime.source.clone());
+        if let Some(profile) = profile.get_mut() {
             let redaction = instance.output_redaction();
             redaction.absorb(&proxy.output_redaction());
-            profile
-                .bind_redaction(redaction)
-                .map_err(|e| EngineError::Other(e.to_string()))?;
-            profile
-                .bind_resource(&instance.handle_preview().name)
-                .map_err(|e| EngineError::Other(e.to_string()))?;
+            profile.bind_redaction(redaction)?;
+            profile.bind_resource(&instance.handle_preview().name)?;
         }
         let execution = instance.run_with_frontend(Box::new(proxy))?;
         self.launched.mark();
-        if let Some(profile) = profile {
+        if let Some(profile) = profile.take() {
             self.profiles
                 .lock()
                 .unwrap()
@@ -793,6 +625,7 @@ impl CommandLayerFactory {
     }
 }
 
+#[async_trait::async_trait]
 impl AgentExecutionFactory for CommandLayerFactory {
     fn settings_scope_matches(&self, current: &WorkflowStep, next: &WorkflowStep) -> bool {
         current
@@ -808,24 +641,29 @@ impl AgentExecutionFactory for CommandLayerFactory {
     fn execution_finished(
         &self,
         handle: crate::data::session::AgentHandle,
+        successful_exit: bool,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
         let profile = self.profiles.lock().unwrap().remove(&handle.id);
         Box::pin(async move {
             if let Some(profile) = profile {
-                if let Err(error) = profile
-                    .leave(
-                        self.engines.runtime.clone(),
-                        crate::data::fs::agent_profiles::TurnStateAtExit::Unknown,
-                    )
-                    .await
-                {
-                    tracing::warn!(%error,"workflow profile remains closing");
+                // The pipeline's one turn-state rule; workflow steps do not
+                // observe a native completion stream.
+                let turn = crate::command::launch::RunEnd {
+                    successful_exit,
+                    native: crate::command::launch::NativeTurn::Unobserved,
+                }
+                .turn_state();
+                if let Err(error) = profile.leave(self.engines.runtime.clone(), turn).await {
+                    self.shared.lock().unwrap().write_message(UserMessage {
+                        level: MessageLevel::Warning,
+                        text: format!("settings profile remains closing: {error}"),
+                    });
                 }
             }
         })
     }
 
-    fn execution_for_step(
+    async fn execution_for_step(
         &self,
         step: &WorkflowStep,
         session: &Session,
@@ -837,9 +675,10 @@ impl AgentExecutionFactory for CommandLayerFactory {
             runtime,
             substitute_prompt(&step.prompt_template, self.work_item_context.as_ref()),
         )
+        .await
     }
 
-    fn execution_for_rendered_step(
+    async fn execution_for_rendered_step(
         &self,
         step: &WorkflowStep,
         session: &Session,
@@ -854,6 +693,7 @@ impl AgentExecutionFactory for CommandLayerFactory {
                 warnings: vec![],
             },
         )
+        .await
     }
 
     fn inject_prompt(
@@ -876,7 +716,7 @@ impl AgentExecutionFactory for CommandLayerFactory {
         }
     }
 
-    fn recover_auth_failure(
+    async fn recover_auth_failure(
         &self,
         agent: &crate::data::session::AgentName,
         output_tail: &str,
@@ -890,12 +730,14 @@ impl AgentExecutionFactory for CommandLayerFactory {
         let Some(monitor) = self.engines.credential_monitor.clone() else {
             return Ok(false);
         };
-        let outcome = refresh_credential_blocking(
-            monitor,
-            agent.clone(),
-            self.ping_excluded_roots(None, vec![self.image_git_root.clone()]),
-        );
-        if let Some(warning) = refresh_warning(&outcome) {
+        monitor.add_checkout_roots(self.ping_excluded_roots.clone());
+        let outcome = monitor
+            .refresh_now(
+                agent,
+                crate::command::launch::credentials::CREDENTIAL_REFRESH_WAIT,
+            )
+            .await;
+        if let Some(warning) = crate::command::launch::credentials::refresh_warning(&outcome) {
             self.shared.lock().unwrap().write_message(UserMessage {
                 level: MessageLevel::Warning,
                 text: format!("workflow authentication recovery: {warning}"),
@@ -907,12 +749,18 @@ impl AgentExecutionFactory for CommandLayerFactory {
         Ok(true)
     }
 
-    fn stop_agent(&self, handle: &crate::data::session::AgentHandle) -> Result<(), EngineError> {
-        crate::command::commands::agents::kill::stop_and_remove_agent(
-            self.engines.runtime.as_ref(),
-            handle,
+    async fn stop_agent(
+        &self,
+        handle: &crate::data::session::AgentHandle,
+        interrupt: Option<crate::engine::agent_runtime::execution::CancelHandle>,
+    ) -> Result<(), EngineError> {
+        crate::engine::agent_runtime::session::stop_cancelled_agent(
+            Arc::clone(&self.engines.runtime),
+            handle.clone(),
+            interrupt,
+            None,
         )
-        .map(|_removed| ())
+        .await
     }
 }
 

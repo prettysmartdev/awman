@@ -10,13 +10,14 @@ use crate::support;
 use awman::command::{
     commands::{
         api_server::event_bus::EventBus,
-        chat::{ChatCommand, ChatCommandFlags},
+        chat::ChatCommand,
         exec_prompt::{ExecPromptCommand, ExecPromptCommandFlags},
         exec_workflow::{ExecWorkflowCommand, ExecWorkflowCommandFlags},
         Command,
     },
     dispatch::{catalogue::CommandCatalogue, Engines},
     error::CommandError,
+    launch::SessionLaunchFlags,
 };
 use awman::data::{
     config::flags::PrerequisiteFlags,
@@ -96,6 +97,36 @@ fn capabilities(arbitrary_host_mounts: bool) -> Capabilities {
 }
 
 impl AgentRuntimeEngine for Runtime {
+    fn probe_agent_cli_version(
+        &self,
+        _: &str,
+        _: &awman::engine::agent::definition::CliMajorRequirement,
+    ) -> awman::engine::container::agent_version::CliVersionStatus {
+        awman::engine::container::agent_version::CliVersionStatus::Unknown {
+            reason: "test runtime".into(),
+        }
+    }
+    fn remove_agent_checked(
+        &self,
+        handle: &awman::data::session::AgentHandle,
+        execution: &str,
+    ) -> Result<(), awman::engine::error::EngineError> {
+        let _ = (handle, execution);
+        Err(awman::engine::error::EngineError::NotImplemented(
+            "identity-checked agent removal",
+        ))
+    }
+    fn import_image_in(
+        &self,
+        request: &awman::engine::agent_runtime::ImageImportRequest,
+        env: &awman::data::config::env::EnvSnapshot,
+        sink: &mut dyn awman::data::message::UserMessageSink,
+        cancel: &awman::engine::oci::CancelToken,
+    ) -> Result<awman::engine::agent_runtime::ImportedImage, awman::engine::error::EngineError>
+    {
+        let _ = env;
+        self.import_image_cancellable(request, sink, cancel)
+    }
     fn ready_agent(
         &self,
         _: &str,
@@ -106,6 +137,18 @@ impl AgentRuntimeEngine for Runtime {
     }
     fn image_exists(&self, _: &str) -> Result<bool, EngineError> {
         Ok(true)
+    }
+    /// This runtime cannot read image metadata: a repository launch keeps
+    /// its installed images with a warning (a project-owned or pinned run
+    /// would fail closed as unverifiable).
+    fn inspect_image(
+        &self,
+        _: &str,
+    ) -> Result<Option<awman::engine::container::runtime::ImageMetadata>, EngineError> {
+        Err(EngineError::UnsupportedOnRuntime {
+            runtime: "docker",
+            operation: "image inspection",
+        })
     }
     fn image_home_dir(&self, _: &str) -> Result<Option<String>, EngineError> {
         Ok(Some("/home/awman".into()))
@@ -272,20 +315,22 @@ fn prompt_flags(allow_docker: bool) -> ExecPromptCommandFlags {
     ExecPromptCommandFlags {
         prompt: Some("review the repository".into()),
         work_item: None,
-        non_interactive: true,
-        plan: false,
-        allow_docker,
-        yolo: false,
-        yolo_authorized: false,
-        auto: false,
-        auto_explicit: false,
-        agent: Some("claude".into()),
-        model: None,
-        launch_mode: None,
-        overlay: vec![],
-        agent_flags: None,
-        session_worktree: None,
-        automation: None,
+        session: awman::command::launch::SessionLaunchFlags {
+            non_interactive: true,
+            plan: false,
+            allow_docker,
+            yolo: Default::default(),
+            auto: Default::default(),
+            agent: Some("claude".into()),
+            model: None,
+            launch_mode: None,
+            overlay: vec![],
+            agent_flags: None,
+            session_worktree: None,
+            automation: None,
+            ..Default::default()
+        },
+        ..Default::default()
     }
 }
 
@@ -300,6 +345,7 @@ fn workflow_flags(allow_docker: bool, dynamic: bool) -> ExecWorkflowCommandFlags
         yolo: false,
         yolo_authorized: false,
         auto: true,
+        auto_explicit: false,
         agent: Some("claude".into()),
         model: None,
         launch_mode: None,
@@ -327,16 +373,13 @@ async fn run_prompt(
     let bus = EventBus::new(1024);
     let mut log = bus.subscribe_log();
     let frontend = ApiDispatchFrontend::new("exec prompt", &[], bus.sender());
-    let result = ExecPromptCommand::new(
-        prompt_flags(allow_docker),
-        f.engines.clone(),
-        f.session.clone(),
-    )
-    .with_workspace_access(access)
-    .with_output_dir(output_dir)
-    .run_with_frontend(Box::new(frontend))
-    .await
-    .map(|_| ());
+    let mut flags = prompt_flags(allow_docker);
+    flags.session.workspace_access = access;
+    flags.output_dir = output_dir;
+    let result = ExecPromptCommand::new(flags, f.engines.clone(), f.session.clone())
+        .run_with_frontend(Box::new(frontend))
+        .await
+        .map(|_| ());
     (result, drain(&mut log))
 }
 
@@ -621,15 +664,13 @@ fn catalogue_projection_accepts_the_option_on_every_exec_path_and_refuses_allow_
         .is_err());
 }
 
-fn chat_flags(allow_docker: bool) -> ChatCommandFlags {
-    ChatCommandFlags {
+fn chat_flags(allow_docker: bool) -> SessionLaunchFlags {
+    SessionLaunchFlags {
         non_interactive: false,
         plan: false,
         allow_docker,
-        yolo: false,
-        yolo_authorized: false,
-        auto: false,
-        auto_explicit: false,
+        yolo: Default::default(),
+        auto: Default::default(),
         agent: Some("claude".into()),
         model: None,
         launch_mode: None,
@@ -637,6 +678,7 @@ fn chat_flags(allow_docker: bool) -> ChatCommandFlags {
         agent_flags: None,
         session_worktree: None,
         automation: None,
+        ..Default::default()
     }
 }
 
@@ -648,15 +690,14 @@ async fn run_chat(
     let bus = EventBus::new(1024);
     let mut log = bus.subscribe_log();
     let frontend = ApiDispatchFrontend::new("chat", &[], bus.sender());
-    let result = ChatCommand::new(
-        chat_flags(allow_docker),
-        f.engines.clone(),
-        f.session.clone(),
-    )
-    .with_workspace_access(access)
-    .run_with_frontend(Box::new(frontend))
-    .await
-    .map(|_| ());
+    let flags = SessionLaunchFlags {
+        workspace_access: access,
+        ..chat_flags(allow_docker)
+    };
+    let result = ChatCommand::new(flags, f.engines.clone(), f.session.clone())
+        .run_with_frontend(Box::new(frontend))
+        .await
+        .map(|_| ());
     (result, drain(&mut log))
 }
 

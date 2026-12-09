@@ -10,6 +10,7 @@ use super::merge_fix_prompt::{render_merge_fix_prompt, MergeFixPromptVars, MERGE
 use super::*;
 use crate::command::commands::worktree_lifecycle::{FinalizeOutcome, MergeFailure};
 use crate::data::config::effective::EffectiveConfig;
+use crate::data::project::ProjectErrorCode;
 use crate::data::session::AgentName;
 use crate::engine::workflow::{PhaseStepRef, RemediationAgentSpec};
 
@@ -254,6 +255,9 @@ pub(crate) struct PreparedRun {
     pub(crate) work_item_context: Option<WorkItemContext>,
     pub(crate) work_item_overlay: Option<TypedOverlay>,
     pub(crate) cli_typed: Vec<TypedOverlay>,
+    /// The access admission admitted every agent with; the step factory
+    /// launches each with the same.
+    pub(crate) access: crate::command::commands::workflow_admission::WorkflowAccess,
     pub(crate) mount_path: PathBuf,
     pub(crate) worktree_path: Option<PathBuf>,
     pub(crate) worktree_lifecycle: Option<WorktreeLifecycle>,
@@ -263,7 +267,6 @@ pub(crate) struct PreparedRun {
     /// The pre-worktree session. `execute_prepared` re-roots it at the worktree
     /// when `worktree_path` is set.
     pub(crate) original_session: Session,
-    pub(crate) launch_modes: HashMap<String, crate::data::config::agents::LaunchMode>,
     /// Skip the persisted-state resume prompt below. Set only by the dynamic
     /// resume path, which has already asked the user a strictly better version
     /// of the same question (WI-0115 §2).
@@ -299,6 +302,49 @@ pub(crate) struct ProjectRun {
 }
 
 impl ProjectRun {
+    /// Open a named project's run: one immutable plan, resolved from the
+    /// session pin and the prepared checkouts (worktrees substitute their
+    /// binding's source at the same stable slug path) and preflighted for
+    /// every agent the run launches, then the project's use (and writable
+    /// setup) leases, held until the run ends so the project cannot be
+    /// deleted or its settings edited under a live container (M3/F06).
+    /// `None` for a Default session.
+    pub(crate) fn open(
+        engines: &Engines,
+        session: &Session,
+        access: crate::data::workspace::WorkspaceAccess,
+        agents: &[crate::data::session::AgentName],
+        worktrees: Option<crate::command::commands::worktree_lifecycle::ProjectWorktreeSet>,
+        prelaunch: Option<crate::command::project::worktree_guard::PrelaunchWorktreeGuard>,
+    ) -> Result<Option<Self>, CommandError> {
+        let checkouts = worktrees.as_ref().map_or(&[][..], |set| set.checkouts());
+        let Some(plan) =
+            super::project::resolve_workflow_plan(engines, session, access, checkouts, agents)?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(Self {
+            _leases: crate::command::project::agent_launch::leases(
+                session,
+                Some(&plan),
+                engines.runtime.as_ref(),
+            )?,
+            contexts: Self::context_identities(session, engines)?,
+            git_sources: super::publication::capture_sources(&plan, &engines.git_engine)?,
+            plan,
+            worktrees,
+            prelaunch,
+        }))
+    }
+
+    /// Set once a container of this run owns the checkouts.
+    pub(crate) fn launch_marker(&self) -> crate::command::project::worktree_guard::LaunchMarker {
+        self.prelaunch
+            .as_ref()
+            .map(crate::command::project::worktree_guard::PrelaunchWorktreeGuard::launch_marker)
+            .unwrap_or_default()
+    }
+
     /// Resolve the invocation's frozen repository-context identities.
     pub(crate) fn context_identities(
         session: &Session,
@@ -314,734 +360,725 @@ impl ProjectRun {
 /// into every step container (WI 0137 §3). The directory is created when
 /// missing and never cleared: a resumed workflow keeps the files of the steps
 /// it keeps, and a rerun step overwrites its own.
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn execute_prepared_with_outputs(
-    flags: &ExecWorkflowCommandFlags,
-    engines: &Engines,
-    prepared: PreparedRun,
-    mut frontend: SharedWorkflowFrontend,
-    squad_identity: Option<&crate::engine::squad::launcher::SquadContainerIdentity>,
-    task_workspace: Option<&Path>,
-    image_root: Option<&Path>,
-    workflow_state_root: Option<&Path>,
-    managed_session: Option<&Arc<tokio::sync::RwLock<Session>>>,
-    cancel: &tokio_util::sync::CancellationToken,
-    output_dir: Option<&Path>,
-    workspace_access: crate::data::workspace::WorkspaceAccess,
-    settings_profile: Option<&crate::data::settings_profile::SettingsProfileName>,
-    profile_owner: bool,
-    publication_owner: bool,
-) -> Result<ExecWorkflowOutcome, CommandError> {
-    if !profile_owner
-        && (settings_profile.is_some()
-            || prepared
-                .workflow
-                .steps
-                .iter()
-                .any(|s| s.settings_profile.is_some()))
-    {
-        return Err(CommandError::ProfileOwnerRequired);
-    }
-    if engines.agent_engine.is_lease_workspace() {
-        crate::command::worker::policy::validate_workflow(&prepared.workflow)
-            .map_err(CommandError::Other)?;
-        // Freshly generated and saved/resumed definitions both enter here,
-        // before any generated step or factory can resolve its overlays.
-        let review = engines.lease_workflow_review.as_ref().ok_or_else(|| {
-            CommandError::Other("lease workflow overlay review is unavailable".into())
-        })?;
-        review
-            .review(&prepared.workflow, prepared.original_session.env())
-            .map_err(CommandError::Other)?;
-    }
-    // Read-only workspace (WI 0152): the last check before outputs, setup or
-    // any step. The plain path already ran it after loading the file; this is
-    // the only check a generated (dynamic) workflow's read-only steps get.
-    let workspace_access = crate::command::commands::workspace_access::effective_access(
-        workspace_access,
-        &engines.agent_engine,
-    );
-    if let Err(e) = crate::command::commands::workspace_access::preflight_workflow_access(
-        &prepared.workflow,
-        workspace_access,
-        flags.allow_docker,
-        engines.runtime.as_ref(),
-    ) {
-        frontend.write_message(UserMessage {
-            level: MessageLevel::Error,
-            text: format!("exec workflow: {e}"),
-        });
-        return Err(e);
-    }
-    if let Some(dir) = output_dir {
-        crate::data::fs::command_outputs::prepare_output_dir(dir, false).map_err(|e| {
-            CommandError::Other(format!(
-                "exec workflow: failed to prepare the outputs directory {}: {e}",
-                dir.display()
-            ))
-        })?;
-    }
-    let PreparedRun {
-        invocation_id,
-        mut workflow,
-        workflow_path,
-        work_item_context,
-        work_item_overlay,
-        cli_typed,
-        mount_path,
-        worktree_path,
-        worktree_lifecycle,
-        worktree_git_mount,
-        git_root_for_scope,
-        cwd,
-        original_session,
-        launch_modes,
-        skip_state_resume_prompt,
-        agent_authored,
-        prerequisites,
-        project,
-    } = prepared;
-    let project_plan = project.as_ref().map(|p| Arc::clone(&p.plan));
-    // A named project's workflow state lives in private storage keyed by
-    // the project and the run root, never in a bound repository (F04).
-    let project_state_root = match (workflow_state_root, &project_plan) {
-        (None, Some(plan)) => Some(
-            crate::data::workflow_state_store::project_state_root(
+impl ExecWorkflowCommand {
+    pub(crate) async fn execute_prepared(
+        &self,
+        flags: &ExecWorkflowCommandFlags,
+        prepared: PreparedRun,
+        mut frontend: SharedWorkflowFrontend,
+    ) -> Result<ExecWorkflowOutcome, CommandError> {
+        let engines = &self.engines;
+        let squad_identity = self.squad_identity.as_ref();
+        let task_workspace = self.task_workspace.as_deref();
+        let image_root = self.image_root.as_deref();
+        let workflow_state_root = self.workflow_state_root.as_deref();
+        let managed_session = self.managed_session.as_ref();
+        let cancel = &self.cancel;
+        let output_dir = self.output_dir.as_deref();
+        let settings_profile = self.settings_profile.as_ref();
+        let profile_owner = self.profile_owner;
+        let publication_owner = self.publication_owner;
+        // Every workflow reaching here was admitted (`WorkflowAdmission::check`:
+        // static, resumed and generated alike, a lease's workflow policy
+        // included) under this access.
+        let workspace_access = prepared.access.command();
+        let uses_profiles = prepared.workflow.uses_settings_profiles(settings_profile);
+        if let Some(dir) = output_dir {
+            crate::data::fs::command_outputs::prepare_output_dir(dir, false).map_err(|source| {
+                crate::data::error::DataError::Io {
+                    path: dir.to_path_buf(),
+                    source,
+                }
+            })?;
+        }
+        let PreparedRun {
+            invocation_id,
+            mut workflow,
+            workflow_path,
+            work_item_context,
+            work_item_overlay,
+            cli_typed,
+            access,
+            mount_path,
+            worktree_path,
+            worktree_lifecycle,
+            worktree_git_mount,
+            git_root_for_scope,
+            cwd,
+            original_session,
+            skip_state_resume_prompt,
+            agent_authored,
+            prerequisites,
+            project,
+        } = prepared;
+        let project_plan = project.as_ref().map(|p| Arc::clone(&p.plan));
+        // A named project's workflow state lives in private storage keyed by
+        // the project and the run root, never in a bound repository (F04).
+        let project_state_root = match (workflow_state_root, &project_plan) {
+            (None, Some(plan)) => Some(
+                crate::data::workflow_state_store::project_state_root(
+                    original_session.env(),
+                    plan.pin(),
+                    worktree_path.as_deref().unwrap_or(&cwd),
+                )
+                .map_err(CommandError::from)?,
+            ),
+            _ => None,
+        };
+        // A run paused under an earlier project revision is never resumed
+        // (F03); say so once and discard its saved progress.
+        if let (Some(_), Some(plan)) = (&project_state_root, &project_plan) {
+            let superseded = crate::data::workflow_state_store::discard_superseded_project_states(
                 original_session.env(),
                 plan.pin(),
                 worktree_path.as_deref().unwrap_or(&cwd),
             )
-            .map_err(CommandError::from)?,
-        ),
-        _ => None,
-    };
-    // A run paused under an earlier project revision is never resumed
-    // (F03); say so once and discard its saved progress.
-    if let (Some(_), Some(plan)) = (&project_state_root, &project_plan) {
-        let superseded = crate::data::workflow_state_store::discard_superseded_project_states(
-            original_session.env(),
-            plan.pin(),
-            worktree_path.as_deref().unwrap_or(&cwd),
-        )
-        .map_err(CommandError::from)?;
-        if superseded {
-            frontend.with(|frontend| {
+            .map_err(CommandError::from)?;
+            if superseded {
+                frontend.with(|frontend| {
                 frontend.write_message(UserMessage {
                     level: MessageLevel::Warning,
                     text: "a paused run of this workflow was not resumed because the project's settings or repositories changed since it started; starting from the beginning".into(),
                 });
             });
-        }
-    }
-    let workflow_state_root = workflow_state_root.or(project_state_root.as_deref());
-    // Keep the project leases until this run returns (M3/F06).
-    let (project_worktrees, _project_leases, project_contexts, publication_sources, prelaunch) =
-        match project {
-            Some(p) => (
-                p.worktrees,
-                p._leases,
-                Some(p.contexts),
-                p.git_sources,
-                p.prelaunch,
-            ),
-            None => (None, Vec::new(), None, Default::default(), None),
-        };
-    // Every container this run starts sets this; until then an early return
-    // cleans up through `prelaunch`.
-    let launched = prelaunch
-        .as_ref()
-        .map(crate::command::project::worktree_guard::PrelaunchWorktreeGuard::launch_marker)
-        .unwrap_or_default();
-    // The project plan mounts every repository's Git metadata itself; the
-    // single-repo identity Git mount would duplicate the primary's.
-    let worktree_git_mount = if project_plan.is_some() {
-        None
-    } else {
-        worktree_git_mount
-    };
-    // Each entry's `repo`/`repos` scope, for its container and its view.
-    let setup_scopes = super::phase_container::PhaseRepoScope::setup(&workflow);
-    let teardown_scopes = super::phase_container::PhaseRepoScope::teardown(&workflow);
-    let phase_cli_typed = cli_typed.clone();
-    let phase_command_mounts: Vec<_> = work_item_overlay
-        .as_ref()
-        .and_then(|overlay| match overlay {
-            TypedOverlay::Directory(directory) => Some(directory.clone()),
-            _ => None,
-        })
-        .into_iter()
-        .collect();
-    let mut prerequisites = prerequisites;
-    // The pre-teardown re-check probes the checkout the steps really mount.
-    prerequisites.flow.set_worktree(worktree_path.clone());
-
-    // Resolved from the invoking session: the worktree session's config is
-    // whatever was committed on the branch, not what the user has now.
-    let finalize_policy = finalize_policy(flags, &original_session);
-
-    // When the run is inside an isolated worktree (--worktree, or implied by
-    // --yolo/--dynamic), any `checkout_create_branch` setup step is redundant:
-    // the worktree already put the run on its own branch. Skip-and-warn, not
-    // a failure.
-    if worktree_path.is_some() {
-        frontend.with(|frontend| skip_checkout_branch_steps_in_worktree(&mut workflow, frontend));
-    }
-
-    // 5b. Detect a persisted workflow-state file and ask the user where to
-    //     pick it up (WI-0115 §2). The check uses the session_root the engine
-    //     will pick up below — the worktree path when --worktree is active,
-    //     otherwise cwd. A caller that supplied `workflow_state_root` keeps
-    //     its state file out of the session root entirely, so the resume check
-    //     must look where the engine will actually read and write it.
-    //
-    //     `skip_state_resume_prompt` is set by the paths that already asked
-    //     this question before anything was created on disk — the plain path
-    //     ahead of `WorktreeLifecycle::prepare`, and the dynamic resume path
-    //     ahead of the leader phase. This is the fallback site for the runs
-    //     that reach the engine without either.
-    if !skip_state_resume_prompt {
-        let session_root_for_state = worktree_path.as_deref().unwrap_or(&cwd).to_path_buf();
-        let git_root_for_state = match workflow_state_root {
-            Some(root) => root.to_path_buf(),
-            None => session_root_for_state,
-        };
-        let store =
-            crate::data::workflow_state_store::WorkflowStateStore::at_git_root(git_root_for_state);
-        let workflow_name = crate::engine::workflow::workflow_name_for(&workflow);
-        let decision = frontend.with(|frontend| {
-            offer_state_resume(
-                &store,
-                &workflow,
-                &workflow_name,
-                work_item_context.as_ref(),
-                worktree_path.as_deref(),
-                frontend,
-            )
-        })?;
-        if decision == StateResumeOutcome::Cancelled {
-            frontend.with(|frontend| {
-                frontend.write_message(UserMessage {
-                    level: MessageLevel::Info,
-                    text: "exec workflow: cancelled; the saved run is unchanged.".to_string(),
-                })
-            });
-            return Ok(ExecWorkflowOutcome {
-                prerequisites: None,
-                workflow: workflow_name,
-                exit_code: None,
-                worktree_used: worktree_path.is_some(),
-            });
-        }
-    }
-
-    // A recreated checkout is not the one recorded by a saved run, even if
-    // the filesystem immediately reuses its inode. Check creation ownership
-    // after the resume decision (Fresh deletes state), before any runtime work.
-    if invocation_id.is_none()
-        && project_plan.is_some()
-        && prelaunch.as_ref().is_some_and(|guard| guard.has_created())
-    {
-        let root = workflow_state_root.ok_or(CommandError::ProjectPlanMissing)?;
-        let store = crate::data::workflow_state_store::WorkflowStateStore::at_git_root(root);
-        if store
-            .load_for_key(
-                work_item_context.as_ref().map(|item| item.key.as_str()),
-                &crate::engine::workflow::workflow_name_for(&workflow),
-            )?
-            .is_some()
-        {
-            return Err(CommandError::Other(
-                "project checkout map changed: a worktree was recreated; refusing to resume; start a fresh workflow run after reviewing the current prerequisites".into(),
-            ));
-        }
-    }
-
-    // 6. Set PTY active — queues user messages during the engine run.
-    frontend.set_pty_active(true);
-    let shared = frontend.clone();
-
-    let flags_arc = Arc::new(flags.clone());
-
-    // `agentFlags` come from the invoking session, captured before it is
-    // swapped for the worktree session below. `--agent-flag` targets the
-    // workflow's default agent: the workflow `agent` field, else `--agent`,
-    // else config — the agent a step runs when it names none.
-    let workflow_agent_flags = super::factory::workflow_agent_flags(
-        &original_session,
-        workflow.agent.clone().or_else(|| flags.agent.clone()),
-        flags.agent_flags.clone(),
-    );
-
-    // A merge-fix agent (after a failed merge-back) mounts the parent
-    // checkout, not the worktree, so keep the invoking session to re-root it
-    // there; it is moved into the worktree session below.
-    let merge_fix_invoker = worktree_lifecycle
-        .as_ref()
-        .map(|_| original_session.clone());
-    let merge_fix_work_item = work_item_context.clone();
-
-    // 8. Build the session for the engine.
-    // When a worktree is active, re-root the session at the worktree so
-    // that `build_options` mounts the worktree checkout, not the main repo.
-    let mut session = if let Some(ref wt) = worktree_path {
-        let git_root_for_session = wt.clone();
-        // The invoker's builtin block, default agent, env and global config
-        // carry over: the worktree checkout lacks uncommitted edits.
-        match Session::open_worktree_for(wt.clone(), git_root_for_session, &original_session) {
-            Ok(s) => s,
-            Err(e) => {
-                let err = CommandError::Other(format!("opening worktree session: {e}"));
-                shared.lock().unwrap().write_message(UserMessage {
-                    level: MessageLevel::Error,
-                    text: format!("exec workflow: failed to open worktree session: {e}"),
-                });
-                return Err(err);
             }
         }
-    } else {
-        original_session
-    };
-    session.set_flags(workflow_flag_config(flags));
-    session.add_overrides(workflow_flag_overrides(flags))?;
+        let workflow_state_root = workflow_state_root.or(project_state_root.as_deref());
+        // Keep the project leases until this run returns (M3/F06).
+        let (project_worktrees, _project_leases, project_contexts, publication_sources, prelaunch) =
+            match project {
+                Some(p) => (
+                    p.worktrees,
+                    p._leases,
+                    Some(p.contexts),
+                    p.git_sources,
+                    p.prelaunch,
+                ),
+                None => (None, Vec::new(), None, Default::default(), None),
+            };
+        // Every container this run starts sets this; until then an early return
+        // cleans up through `prelaunch`.
+        let launched = prelaunch
+            .as_ref()
+            .map(crate::command::project::worktree_guard::PrelaunchWorktreeGuard::launch_marker)
+            .unwrap_or_default();
+        // The project plan mounts every repository's Git metadata itself; the
+        // single-repo identity Git mount would duplicate the primary's.
+        let worktree_git_mount = if project_plan.is_some() {
+            None
+        } else {
+            worktree_git_mount
+        };
+        // Each entry's `repo`/`repos` scope, for its container and its view.
+        let setup_scopes = super::phase_container::PhaseRepoScope::setup(&workflow);
+        let teardown_scopes = super::phase_container::PhaseRepoScope::teardown(&workflow);
+        let phase_cli_typed = cli_typed.clone();
+        let phase_command_mounts: Vec<_> = work_item_overlay
+            .as_ref()
+            .and_then(|overlay| match overlay {
+                TypedOverlay::Directory(directory) => Some(directory.clone()),
+                _ => None,
+            })
+            .into_iter()
+            .collect();
+        let mut prerequisites = prerequisites;
+        // The pre-teardown re-check probes the checkout the steps really mount.
+        prerequisites.flow.set_worktree(worktree_path.clone());
 
-    // 9. Run the engine with three-phase coordination.
-    let yolo = flags.yolo;
-    let setup_steps: Vec<crate::data::workflow_definition::SetupStep> =
-        workflow.setup.iter().map(|e| e.step.clone()).collect();
-    let teardown_steps: Vec<crate::data::workflow_definition::TeardownStep> =
-        workflow.teardown.iter().map(|e| e.step.clone()).collect();
-    let setup_entry_overlays: Vec<Option<Vec<String>>> =
-        workflow.setup.iter().map(|e| e.overlays.clone()).collect();
-    let setup_abort_flags: Vec<bool> = workflow.setup.iter().map(|e| e.abort_on_failure).collect();
-    let setup_on_failure_configs: Vec<Option<crate::data::workflow_definition::RemediationConfig>> =
-        workflow
+        // Resolved from the invoking session: the worktree session's config is
+        // whatever was committed on the branch, not what the user has now.
+        let finalize_policy = finalize_policy(flags, &original_session);
+
+        // When the run is inside an isolated worktree (--worktree, or implied by
+        // --yolo/--dynamic), any `checkout_create_branch` setup step is redundant:
+        // the worktree already put the run on its own branch. Skip-and-warn, not
+        // a failure.
+        if worktree_path.is_some() {
+            frontend
+                .with(|frontend| skip_checkout_branch_steps_in_worktree(&mut workflow, frontend));
+        }
+
+        // 5b. Detect a persisted workflow-state file and ask the user where to
+        //     pick it up (WI-0115 §2). The check uses the session_root the engine
+        //     will pick up below — the worktree path when --worktree is active,
+        //     otherwise cwd. A caller that supplied `workflow_state_root` keeps
+        //     its state file out of the session root entirely, so the resume check
+        //     must look where the engine will actually read and write it.
+        //
+        //     `skip_state_resume_prompt` is set by the paths that already asked
+        //     this question before anything was created on disk — the plain path
+        //     ahead of `WorktreeLifecycle::prepare`, and the dynamic resume path
+        //     ahead of the leader phase. This is the fallback site for the runs
+        //     that reach the engine without either.
+        if !skip_state_resume_prompt {
+            let session_root_for_state = worktree_path.as_deref().unwrap_or(&cwd).to_path_buf();
+            let git_root_for_state = match workflow_state_root {
+                Some(root) => root.to_path_buf(),
+                None => session_root_for_state,
+            };
+            let store = crate::data::workflow_state_store::WorkflowStateStore::at_git_root(
+                git_root_for_state,
+            );
+            let workflow_name = crate::engine::workflow::workflow_name_for(&workflow);
+            let decision = frontend.with(|frontend| {
+                offer_state_resume(
+                    &store,
+                    &workflow,
+                    &workflow_name,
+                    work_item_context.as_ref(),
+                    worktree_path.as_deref(),
+                    frontend,
+                )
+            })?;
+            if decision == StateResumeOutcome::Cancelled {
+                frontend.with(|frontend| {
+                    frontend.write_message(UserMessage {
+                        level: MessageLevel::Info,
+                        text: "exec workflow: cancelled; the saved run is unchanged.".to_string(),
+                    })
+                });
+                return Ok(ExecWorkflowOutcome {
+                    prerequisites: None,
+                    workflow: workflow_name,
+                    exit_code: None,
+                    worktree_used: worktree_path.is_some(),
+                });
+            }
+        }
+
+        // A recreated checkout is not the one recorded by a saved run, even if
+        // the filesystem immediately reuses its inode. Check creation ownership
+        // after the resume decision (Fresh deletes state), before any runtime work.
+        if invocation_id.is_none()
+            && project_plan.is_some()
+            && prelaunch.as_ref().is_some_and(|guard| guard.has_created())
+        {
+            let root = workflow_state_root.ok_or(CommandError::ProjectPlanMissing)?;
+            let store = crate::data::workflow_state_store::WorkflowStateStore::at_git_root(root);
+            if store
+                .load_for_key(
+                    work_item_context.as_ref().map(|item| item.key.as_str()),
+                    &crate::engine::workflow::workflow_name_for(&workflow),
+                )?
+                .is_some()
+            {
+                return Err(CommandError::Other(
+                "project checkout map changed: a worktree was recreated; refusing to resume; start a fresh workflow run after reviewing the current prerequisites".into(),
+            ));
+            }
+        }
+
+        // 6. Set PTY active — queues user messages during the engine run.
+        frontend.set_pty_active(true);
+        let shared = frontend.clone();
+
+        let flags_arc = Arc::new(flags.clone());
+
+        // `agents.flags` come from the invoking session, captured before it is
+        // swapped for the worktree session below. `--agent-flag` targets the
+        // workflow's default agent: the workflow `agent` field, else `--agent`,
+        // else config — the agent a step runs when it names none.
+        let workflow_agent_flags = super::factory::workflow_agent_flags(
+            &original_session,
+            workflow.agent.clone().or_else(|| flags.agent.clone()),
+            flags.agent_flags.clone(),
+        );
+
+        // A merge-fix agent (after a failed merge-back) mounts the parent
+        // checkout, not the worktree, so keep the invoking session to re-root it
+        // there; it is moved into the worktree session below.
+        let merge_fix_invoker = worktree_lifecycle
+            .as_ref()
+            .map(|_| original_session.clone());
+        let merge_fix_work_item = work_item_context.clone();
+
+        // 8. Build the session for the engine.
+        // When a worktree is active, re-root the session at the worktree so
+        // that `build_options` mounts the worktree checkout, not the main repo.
+        let mut session = if let Some(ref wt) = worktree_path {
+            let git_root_for_session = wt.clone();
+            // The invoker's builtin block, default agent, env and global config
+            // carry over: the worktree checkout lacks uncommitted edits.
+            match Session::open_worktree_for(wt.clone(), git_root_for_session, &original_session) {
+                Ok(s) => s,
+                Err(e) => {
+                    shared.lock().unwrap().write_message(UserMessage {
+                        level: MessageLevel::Error,
+                        text: format!("exec workflow: failed to open worktree session: {e}"),
+                    });
+                    return Err(e.into());
+                }
+            }
+        } else {
+            original_session
+        };
+        session.set_flags(workflow_flag_config(flags));
+        session.add_overrides(workflow_flag_overrides(flags))?;
+
+        // 9. Run the engine with three-phase coordination.
+        let yolo = flags.yolo;
+        let setup_steps: Vec<crate::data::workflow_definition::SetupStep> =
+            workflow.setup.iter().map(|e| e.step.clone()).collect();
+        let teardown_steps: Vec<crate::data::workflow_definition::TeardownStep> =
+            workflow.teardown.iter().map(|e| e.step.clone()).collect();
+        let setup_entry_overlays: Vec<Option<Vec<String>>> =
+            workflow.setup.iter().map(|e| e.overlays.clone()).collect();
+        let setup_abort_flags: Vec<bool> =
+            workflow.setup.iter().map(|e| e.abort_on_failure).collect();
+        let setup_on_failure_configs: Vec<
+            Option<crate::data::workflow_definition::RemediationConfig>,
+        > = workflow
             .setup
             .iter()
             .map(|e| e.on_failure.clone())
             .collect();
-    let teardown_entry_overlays: Vec<Option<Vec<String>>> = workflow
-        .teardown
-        .iter()
-        .map(|e| e.overlays.clone())
-        .collect();
-    let teardown_on_failure_configs: Vec<
-        Option<crate::data::workflow_definition::RemediationConfig>,
-    > = workflow
-        .teardown
-        .iter()
-        .map(|e| e.on_failure.clone())
-        .collect();
-    let teardown_abort_flags: Vec<bool> = workflow
-        .teardown
-        .iter()
-        .map(|e| e.abort_on_failure)
-        .collect();
-    let teardown_on_failure = workflow.teardown_on_failure;
-    let engine_work_item_context = work_item_context.clone();
-    let workflow_overlays_for_factory = workflow.overlays.clone();
-    let active_workflow_context_permission = session
-        .effective_config()
-        .collected_overlays(
-            cli_typed.clone(),
-            workflow_overlays_for_factory.as_deref(),
-            None,
-        )
-        .ok()
-        .and_then(|collected| {
-            collected
-                .context_overlays
-                .into_iter()
-                .find(|c| c.scope == crate::engine::overlay::ContextScope::Workflow)
-                .map(|c| c.permission)
-        });
-    // The engine outlives this block: a merge-fix agent after the worktree
-    // finalize runs through its agent launch path.
-    let (engine_result, step_counts, mut engine) = {
-        let project_identity = match (&project_plan, &project_contexts) {
-            (Some(plan), Some(contexts)) => Some(super::resume_project::project_run_identity(
-                plan,
-                contexts,
-                &prerequisites,
-                engines,
-                plan.pin().setup_root.path(),
-                resolve_phase_image(
-                    &session,
+        let teardown_entry_overlays: Vec<Option<Vec<String>>> = workflow
+            .teardown
+            .iter()
+            .map(|e| e.overlays.clone())
+            .collect();
+        let teardown_on_failure_configs: Vec<
+            Option<crate::data::workflow_definition::RemediationConfig>,
+        > = workflow
+            .teardown
+            .iter()
+            .map(|e| e.on_failure.clone())
+            .collect();
+        let teardown_abort_flags: Vec<bool> = workflow
+            .teardown
+            .iter()
+            .map(|e| e.abort_on_failure)
+            .collect();
+        let teardown_on_failure = workflow.teardown_on_failure;
+        let engine_work_item_context = work_item_context.clone();
+        let workflow_overlays_for_factory = workflow.overlays.clone();
+        let active_workflow_context_permission = session
+            .effective_config()
+            .collected_overlays(
+                cli_typed.clone(),
+                workflow_overlays_for_factory.as_deref(),
+                None,
+            )
+            .ok()
+            .and_then(|collected| {
+                collected
+                    .context_overlays
+                    .into_iter()
+                    .find(|c| c.scope == crate::engine::overlay::ContextScope::Workflow)
+                    .map(|c| c.permission)
+            });
+        // The engine outlives this block: a merge-fix agent after the worktree
+        // finalize runs through its agent launch path.
+        let (engine_result, step_counts, mut engine) = {
+            let project_identity = match (&project_plan, &project_contexts) {
+                (Some(plan), Some(contexts)) => Some(super::resume_project::project_run_identity(
+                    plan,
+                    contexts,
+                    &prerequisites,
+                    engines,
                     plan.pin().setup_root.path(),
-                    engines.runtime.capabilities().image_acquisition,
+                    resolve_phase_image(
+                        &session,
+                        plan.pin().setup_root.path(),
+                        engines.runtime.capabilities().image_acquisition,
+                    ),
+                    &workflow,
+                )?),
+                _ => None,
+            };
+            let proxy = shared.clone();
+            let factory = CommandLayerFactory {
+                settings_profile: settings_profile.cloned(),
+                profiles: Default::default(),
+                shared: shared.clone(),
+                engines: engines.clone(),
+                flags: Arc::clone(&flags_arc),
+                cli_typed_overlays: cli_typed.clone(),
+                work_item_context,
+                work_item_overlay,
+                image_git_root: git_root_for_scope.clone(),
+                workflow_overlays: workflow_overlays_for_factory,
+                squad_identity: squad_identity.cloned(),
+                task_workspace: task_workspace.map(Path::to_path_buf),
+                agent_flags: workflow_agent_flags,
+                output_dir: output_dir.map(Path::to_path_buf),
+                access,
+                grant_env: crate::engine::overlay::prerequisite_grants::agent_container_env(
+                    &prerequisites.grants,
                 ),
-                &workflow,
-            )?),
-            _ => None,
-        };
-        let proxy = shared.clone();
-        let factory = CommandLayerFactory {
-            settings_profile: settings_profile.cloned(),
-            profiles: Default::default(),
-            shared: shared.clone(),
-            engines: engines.clone(),
-            flags: Arc::clone(&flags_arc),
-            cli_typed_overlays: cli_typed.clone(),
-            work_item_context,
-            work_item_overlay,
-            image_git_root: git_root_for_scope.clone(),
-            workflow_overlays: workflow_overlays_for_factory,
-            squad_identity: squad_identity.cloned(),
-            task_workspace: task_workspace.map(Path::to_path_buf),
-            launch_modes: Arc::new(launch_modes),
-            agent_flags: workflow_agent_flags,
-            output_dir: output_dir.map(Path::to_path_buf),
-            workspace_access,
-            grant_env: crate::engine::overlay::prerequisite_grants::agent_container_env(
-                &prerequisites.grants,
-            ),
-            project_plan: project_plan.clone(),
-            project_contexts,
-            launched: launched.clone(),
-        };
-        let publication_grants = match &project_plan {
-            Some(plan) => super::publication::prepare_requests(
-                &workflow,
-                plan,
-                publication_owner,
-                agent_authored,
-                &mut **shared.lock().unwrap(),
-            )?,
-            None => Vec::new(),
-        };
-        let cleanup_workflow = workflow.clone();
-        let cleanup_work_item_context = engine_work_item_context.clone();
-        let spec = crate::engine::workflow::WorkflowSpec::new(workflow)
-            .with_project_run(project_identity)
-            .with_invocation_id(invocation_id)
-            .with_work_item_context(engine_work_item_context)
-            .with_state_root(workflow_state_root.map(Path::to_path_buf))
-            // poll_ci runs on the host with the granted token, never the
-            // ambient GITHUB_TOKEN.
-            .with_ci_token(
-                prerequisites
-                    .remote("origin")
-                    .and_then(|remote| prerequisites.grants.token_for_remote(&remote)),
-            );
-        let deps = crate::engine::workflow::WorkflowEngineDeps {
-            frontend: proxy.into_workflow_frontend(),
-            agent_factory: Box::new(factory),
-        };
-        // A new leader has already committed this command to a fresh run.
-        // Never adopt stale state (and its scratch) after planning completes.
-        let initialized = if invocation_id.is_some() {
-            WorkflowEngine::new(&session, spec, deps)
-        } else {
-            WorkflowEngine::resume(&session, spec, deps).await
-        };
-        let mut engine = match initialized {
-            Ok(eng) => eng,
-            Err(e) => {
-                let err = CommandError::from(e);
-                shared.lock().unwrap().write_message(UserMessage {
-                    level: MessageLevel::Error,
-                    text: format!("exec workflow: failed to initialize workflow engine: {err}"),
-                });
-                return Err(err);
-            }
-        };
-        if let Some(plan) = &project_plan {
-            engine.retain_secondary_checkouts(
-                &plan
-                    .repos()
-                    .iter()
-                    .filter(|r| !r.is_primary)
-                    .map(
-                        |r| crate::data::project::publication::RepoPublicationOutcome {
+                project_plan: project_plan.clone(),
+                project_contexts,
+                launched: launched.clone(),
+                worktree_git_mount: worktree_git_mount
+                    .as_ref()
+                    .and_then(crate::command::commands::worktree_overlay::agent_git_mount),
+                ping_excluded_roots: {
+                    let mut roots = crate::command::launch::credentials::ping_excluded_roots(
+                        &session,
+                        project_plan.as_deref(),
+                    );
+                    roots.push(git_root_for_scope.clone());
+                    roots
+                },
+            };
+            let publication_grants = match &project_plan {
+                Some(plan) => super::publication::prepare_requests(
+                    &workflow,
+                    plan,
+                    publication_owner,
+                    agent_authored,
+                    &mut **shared.lock().unwrap(),
+                )?,
+                None => Vec::new(),
+            };
+            let cleanup_workflow = workflow.clone();
+            let cleanup_work_item_context = engine_work_item_context.clone();
+            let spec = crate::engine::workflow::WorkflowSpec::new(workflow)
+                .with_project_run(project_identity)
+                .with_invocation_id(invocation_id)
+                .with_work_item_context(engine_work_item_context)
+                .with_state_root(workflow_state_root.map(Path::to_path_buf))
+                // poll_ci runs on the host with the granted token, never the
+                // ambient GITHUB_TOKEN.
+                .with_ci_token(
+                    prerequisites
+                        .remote("origin")
+                        .and_then(|remote| prerequisites.grants.token_for_remote(&remote)),
+                );
+            let deps = crate::engine::workflow::WorkflowEngineDeps {
+                frontend: proxy.into_workflow_frontend(),
+                agent_factory: Box::new(factory),
+            };
+            // A new leader has already committed this command to a fresh run.
+            // Never adopt stale state (and its scratch) after planning completes.
+            let initialized = if invocation_id.is_some() {
+                WorkflowEngine::new(&session, spec, deps)
+            } else {
+                WorkflowEngine::resume(&session, spec, deps).await
+            };
+            let mut engine = match initialized {
+                Ok(eng) => eng,
+                Err(e) => {
+                    let err = CommandError::from(e);
+                    shared.lock().unwrap().write_message(UserMessage {
+                        level: MessageLevel::Error,
+                        text: format!("exec workflow: failed to initialize workflow engine: {err}"),
+                    });
+                    return Err(err);
+                }
+            };
+            if let Some(plan) = &project_plan {
+                engine.retain_secondary_checkouts(
+                    &plan
+                        .repos()
+                        .iter()
+                        .filter(|r| !r.is_primary)
+                        .map(
+                            |r| {
+                                crate::data::project::publication::RepoPublicationOutcome {
                             binding: r.binding,
                             slug: r.slug.to_string(),
                             status:
                                 crate::data::project::publication::PublicationStatus::NotRequested,
                             retained_checkout: Some(r.host_path.display().to_string()),
                             last_published: None,
-                        },
-                    )
-                    .collect::<Vec<_>>(),
-            )?;
-            engine.bind_publications(&super::publication::targets(&cleanup_workflow, plan))?;
-        }
-        // Decision Q3: a frontend viewing this session sees the run's
-        // progress through `SessionState`, mirrored by the engine after every
-        // persist (WI 0114 F-22).
-        if let Some(session) = managed_session {
-            engine = engine.mirror_into_session(Arc::clone(session));
-        }
-        engine.set_yolo(yolo);
-        engine.set_non_interactive(flags.non_interactive);
-        engine.set_ci_destination(prerequisites.remote("origin").map(|r| r.redacted));
-        engine.set_ci_host_binaries(prerequisites.flow.options().custom_agent_binaries.clone());
-        engine.set_cancellation(cancel.clone());
-        engine.set_parallel_group_prompts(crate::command::prompts::parallel_group_prompts());
-        engine.set_workflow_context_permission(active_workflow_context_permission);
-        if let Err(e) = engine.declare_phase_steps(&setup_steps, &teardown_steps) {
-            shared.lock().unwrap().write_message(UserMessage {
-                level: MessageLevel::Error,
-                text: format!("exec workflow: failed to declare phase steps: {e}"),
-            });
-            return Err(CommandError::from(e));
-        }
-
-        // The commit_changes identity is a workflow prerequisite (WI 0149): it
-        // was checked against what the container sees, and granted, before
-        // the run started. The run's one redaction set covers every granted
-        // token in step output and failure files.
-        engine.set_redaction(prerequisites.redaction.clone());
-        let mut step_command_options: Vec<(
-            (PhaseKind, usize),
-            crate::engine::workflow::step_commands::StepCommandOptions,
-        )> = Vec::new();
-
-        // When a person is at the frontend (the CLI on a TTY, the TUI), each
-        // setup/teardown shell step runs as a foreground, PTY-attached
-        // container they can watch and type into, like an agent step.
-        // Everything else — the API server, the squad daemon, a
-        // `--headless` CLI — keeps the headless background container.
-        // A squad-generated workflow is always headless, whichever frontend
-        // is driving it.
-        let interactive_phase_steps = prerequisites.redaction.is_empty()
-            && squad_identity.is_none()
-            && shared.lock().unwrap().supports_interactive_recovery();
-
-        shared.lock().unwrap().record_cancel_cleanup(
-            &crate::data::workflow_cleanup::WorkflowCleanup {
-                workflow: cleanup_workflow.clone(),
-                work_item: None,
-                work_item_context: cleanup_work_item_context,
-                workdir: session.working_dir().to_path_buf(),
-                mount_path: mount_path.clone(),
-                state_root: workflow_state_root.map(Path::to_path_buf),
-                image: resolve_phase_image(
-                    &session,
-                    image_root.unwrap_or(&git_root_for_scope),
-                    engines.runtime.capabilities().image_acquisition,
-                ),
-                cli_overlays: phase_cli_typed.clone(),
-                worktree_git_mount: worktree_git_mount
-                    .as_ref()
-                    .map(|m| (m.host_path.clone(), m.container_path.clone(), m.permission)),
-                project_plan: project_plan.as_ref().map(|plan| plan.to_persisted()),
-            },
-        )?;
-
-        // === SETUP PHASE ===
-        //
-        // Each setup entry runs in its own container built from THAT
-        // entry's overlays only (WI-0082): per-step isolation matters
-        // because, e.g. an entry asking for `env(GITHUB_TOKEN)` must not
-        // leak that token into a sibling entry that only asked for
-        // `ssh()`. Container start/stop cost is amortized acceptably by
-        // the small number of setup steps in real workflows.
-        let mut setup_failed = false;
-        if !setup_steps.is_empty() && !engine.state().setup_completed {
-            let base_image = resolve_phase_image(
-                &session,
-                image_root.unwrap_or(&git_root_for_scope),
-                engines.runtime.capabilities().image_acquisition,
-            );
-            let mut resolved = resolve_phase_overlays(
-                engines,
-                &session,
-                &phase_cli_typed,
-                &phase_command_mounts,
-                &setup_entry_overlays,
-                worktree_git_mount.as_ref(),
-                &base_image,
-            );
-            // Grant overlays go after the user's and the step's own, and only
-            // to the step kinds that receive grants (pull_branch, clone_repo).
-            // `_setup_grants` keeps their scratch files alive for the phase.
-            let (_setup_grants, setup_options) = apply_grant_overlays(
-                engines,
-                &prerequisites,
-                PhaseKind::Setup,
-                &setup_grant_kinds(&setup_steps),
-                &mut resolved,
-                &base_image,
-                &mut **shared.lock().unwrap(),
-            );
-            step_command_options.extend(setup_options);
-            engine.set_phase_step_command_options(step_command_options.clone());
-
-            // A bad overlay on ANY entry aborts the whole phase before
-            // any container starts — otherwise earlier steps would have
-            // already mutated the workspace.
-            if let Some(e) = resolved.iter().find_map(|r| r.as_ref().err()) {
+                        }
+                            },
+                        )
+                        .collect::<Vec<_>>(),
+                )?;
+                engine.bind_publications(&super::publication::targets(&cleanup_workflow, plan))?;
+            }
+            // Decision Q3: a frontend viewing this session sees the run's
+            // progress through `SessionState`, mirrored by the engine after every
+            // persist (WI 0114 F-22).
+            if let Some(session) = managed_session {
+                engine = engine.mirror_into_session(Arc::clone(session));
+            }
+            engine.set_yolo(yolo);
+            engine.set_non_interactive(flags.non_interactive);
+            engine.set_ci_destination(prerequisites.remote("origin").map(|r| r.redacted));
+            engine.set_ci_host_binaries(prerequisites.flow.options().custom_agent_binaries.clone());
+            engine.set_cancellation(cancel.clone());
+            engine.set_parallel_group_prompts(crate::command::prompts::parallel_group_prompts());
+            engine.set_workflow_context_permission(active_workflow_context_permission);
+            if let Err(e) = engine.declare_phase_steps(&setup_steps, &teardown_steps) {
                 shared.lock().unwrap().write_message(UserMessage {
                     level: MessageLevel::Error,
-                    text: format!("exec workflow: {e}"),
+                    text: format!("exec workflow: failed to declare phase steps: {e}"),
                 });
-                setup_failed = true;
+                return Err(CommandError::from(e));
             }
 
-            if !setup_failed {
-                let runtime = Arc::clone(
-                    engines
-                        .require_container_runtime()
-                        .map_err(CommandError::from)?,
-                );
-                let mount = mount_path.clone();
-                let base = base_image.clone();
-                let shared_for_factory = shared.clone();
-                let setup_result = tokio::task::block_in_place(|| {
-                    let factory = |step: &PhaseStepRef| -> Result<
-                        Box<dyn crate::engine::agent_runtime::background::AgentExec>,
-                        EngineError,
-                    > {
-                        let idx = step.index;
-                        let (overlays, env) = resolved
-                            .get(idx)
-                            .ok_or_else(|| {
-                                EngineError::Other(format!(
-                                    "internal: missing pre-resolved overlays for setup step {idx}",
-                                ))
-                            })?
-                            .as_ref()
-                            .map_err(|e| EngineError::Other(e.to_string()))?;
-                        let factory = super::phase_container::PhaseContainerFactory {
-                            name_prefix: engines.runtime.container_name_prefix(),
-                            runtime: &runtime,
-                            frontend: &shared_for_factory,
-                            agent_engine: &engines.agent_engine,
-                            session: &session,
-                            image: &base,
-                            workdir: &mount,
-                            interactive: interactive_phase_steps,
-                            secret_env: _setup_grants
-                                .iter()
-                                .find(|(i, _)| *i == idx)
-                                .map_or(&[], |(_, g)| g.secret_env.as_slice()),
-                            transport: _setup_grants
-                                .iter()
-                                .find(|(i, _)| *i == idx)
-                                .and_then(|(_, g)| g.transport.as_ref()),
-                            git_cache_seed: _setup_grants
-                                .iter()
-                                .find(|(i, _)| *i == idx)
-                                .and_then(|(_, g)| g.git_cache_seed.as_ref()),
-                            project: project_plan.as_ref().map(|plan| {
-                                super::phase_container::PhaseProject {
-                                    plan,
-                                    scopes: match step.kind {
-                                        PhaseKind::Setup => &setup_scopes,
-                                        PhaseKind::Teardown => &teardown_scopes,
-                                    },
-                                    read_only: workspace_access.is_read_only() || flags.plan,
-                                }
-                            }),
-                            launched: &launched,
-                        };
-                        factory.build(step, env, overlays)
-                    };
-                    let r = engine.run_phase(
-                        PhaseKind::Setup,
-                        &setup_steps,
-                        &setup_abort_flags,
-                        &setup_on_failure_configs,
-                        factory,
-                    );
-                    match &r {
-                        Err(e) => shared_for_factory
-                            .lock()
-                            .unwrap()
-                            .write_message(UserMessage {
-                                level: MessageLevel::Error,
-                                text: format!("exec workflow: setup phase failed: {e}"),
-                            }),
-                        // An `abort_on_failure` setup step no longer comes
-                        // back as an `Err` — the phase runner reports it in
-                        // the outcome (F-34) — so say the same thing here.
-                        Ok(outcome) if outcome.aborted => shared_for_factory
-                            .lock()
-                            .unwrap()
-                            .write_message(UserMessage {
-                                level: MessageLevel::Error,
-                                text: "exec workflow: setup phase failed (abort_on_failure)"
-                                    .to_string(),
-                            }),
-                        Ok(_) => {}
-                    }
-                    r
-                });
-                if setup_result.map(|o| o.aborted).unwrap_or(true) {
-                    setup_failed = true;
-                }
-            }
-        }
+            // The commit_changes identity is a workflow prerequisite (WI 0149): it
+            // was checked against what the container sees, and granted, before
+            // the run started. The run's one redaction set covers every granted
+            // token in step output and failure files.
+            engine.set_redaction(prerequisites.redaction.clone());
+            let mut step_command_options: Vec<(
+                (PhaseKind, usize),
+                crate::engine::workflow::step_commands::StepCommandOptions,
+            )> = Vec::new();
 
-        // === MAIN PHASE ===
-        //
-        // A cancel during setup stops the phase before its next step; the
-        // main phase then never starts and the run ends cancelled. The cancel
-        // takes precedence over a setup failure it caused or raced.
-        let result = if engine.cancel_requested() {
-            engine.cancel_run()
-        } else if setup_failed {
-            Err(crate::engine::error::EngineError::Container(
-                "setup phase failed; main workflow not started".into(),
-            ))
-        } else {
-            engine.run_to_completion().await
-        };
-        if profile_owner {
-            if let Err(error) =
+            // When a person is at the frontend (the CLI on a TTY, the TUI), each
+            // setup/teardown shell step runs as a foreground, PTY-attached
+            // container they can watch and type into, like an agent step.
+            // Everything else — the API server, the squad daemon, a
+            // `--headless` CLI — keeps the headless background container.
+            // A squad-generated workflow is always headless, whichever frontend
+            // is driving it.
+            let interactive_phase_steps = prerequisites.redaction.is_empty()
+                && squad_identity.is_none()
+                && shared.lock().unwrap().supports_interactive_recovery();
+
+            shared.lock().unwrap().record_cancel_cleanup(
+                &crate::data::workflow_cleanup::WorkflowCleanup {
+                    workflow: cleanup_workflow.clone(),
+                    work_item: None,
+                    work_item_context: cleanup_work_item_context,
+                    workdir: session.working_dir().to_path_buf(),
+                    mount_path: mount_path.clone(),
+                    state_root: workflow_state_root.map(Path::to_path_buf),
+                    image: resolve_phase_image(
+                        &session,
+                        image_root.unwrap_or(&git_root_for_scope),
+                        engines.runtime.capabilities().image_acquisition,
+                    ),
+                    cli_overlays: phase_cli_typed.clone(),
+                    worktree_git_mount: worktree_git_mount
+                        .as_ref()
+                        .map(|m| (m.host_path.clone(), m.container_path.clone(), m.permission)),
+                    project_plan: project_plan.as_ref().map(|plan| plan.to_persisted()),
+                },
+            )?;
+
+            // Recover profiles a crashed earlier run left claimed before any step
+            // enters one, exactly as chat and exec prompt do on entry.
+            if profile_owner && uses_profiles {
                 crate::command::commands::launch_policy::settings_profile::reconcile_repository(
                     &session,
                     engines.runtime.clone(),
                 )
-                .await
-            {
-                tracing::warn!(%error,"workflow profile cleanup remains pending");
+                .await?;
             }
-        }
-        // A runtime wait error may race the token too. Reconcile before
-        // deciding which teardown policy to apply, rather than after cleanup.
-        let result =
-            if engine.cancel_requested() && !matches!(result, Ok(WorkflowOutcome::Cancelled)) {
-                engine.cancel_run()
-            } else {
-                result
-            };
-        let cancelled = matches!(result, Ok(WorkflowOutcome::Cancelled));
 
-        let workflow_succeeded = matches!(
-            result,
-            Ok(WorkflowOutcome::Completed) | Ok(WorkflowOutcome::CompletedTeardownFailed)
-        );
-
-        // === TEARDOWN PHASE ===
-        //
-        // Same per-entry container pattern as setup: overlays are
-        // pre-resolved via `resolve_phase_overlays` and the factory
-        // indexes into the results. Unlike setup, no upfront abort
-        // gate — per-entry overlay errors flow through the factory and
-        // `run_teardown` handles them as per-step failures (best-effort).
-        //
-        // If the setup or main phase triggered abort_on_failure,
-        // teardown is skipped regardless of teardown_on_failure.
-        //
-        // A cancelled run always tears down, in cancelled mode: push, pull
-        // request and CI-poll steps are skipped, cleanup steps still run
-        // (without `on_failure` remediation).
-        let mut teardown_outcome = crate::engine::workflow::PhaseOutcome::default();
-        if !teardown_steps.is_empty() && !engine.abort_on_failure_triggered() {
-            let should_run = cancelled || teardown_on_failure || workflow_succeeded;
-            if should_run {
+            // === SETUP PHASE ===
+            //
+            // Each setup entry runs in its own container built from THAT
+            // entry's overlays only (WI-0082): per-step isolation matters
+            // because, e.g. an entry asking for `env(GITHUB_TOKEN)` must not
+            // leak that token into a sibling entry that only asked for
+            // `ssh()`. Container start/stop cost is amortized acceptably by
+            // the small number of setup steps in real workflows.
+            let mut setup_failed = false;
+            if !setup_steps.is_empty() && !engine.state().setup_completed {
                 let base_image = resolve_phase_image(
                     &session,
                     image_root.unwrap_or(&git_root_for_scope),
                     engines.runtime.capabilities().image_acquisition,
                 );
-                // Re-check the prerequisites without prompting (WI 0149 §3):
-                // a granted env var may have gone, and a `refresh:
-                // "beforeTeardown"` token command runs again. Gaps become one
-                // warning here rather than N step failures. A cancelled
-                // teardown skips push, PR and poll_ci, so it skips this too.
-                if !cancelled {
-                    let crate::command::commands::workflow_prerequisites::PreparedPrerequisites {
+                let mut resolved = resolve_phase_overlays(
+                    engines,
+                    &session,
+                    &phase_cli_typed,
+                    &phase_command_mounts,
+                    &setup_entry_overlays,
+                    worktree_git_mount.as_ref(),
+                    &base_image,
+                );
+                // Grant overlays go after the user's and the step's own, and only
+                // to the step kinds that receive grants (pull_branch, clone_repo).
+                // `_setup_grants` keeps their scratch files alive for the phase.
+                let (_setup_grants, setup_options) = apply_grant_overlays(
+                    engines,
+                    &prerequisites,
+                    PhaseKind::Setup,
+                    &setup_grant_kinds(&setup_steps),
+                    &mut resolved,
+                    &base_image,
+                    &mut **shared.lock().unwrap(),
+                );
+                step_command_options.extend(setup_options);
+                engine.set_phase_step_command_options(step_command_options.clone());
+
+                // A bad overlay on ANY entry aborts the whole phase before
+                // any container starts — otherwise earlier steps would have
+                // already mutated the workspace.
+                if let Some(e) = resolved.iter().find_map(|r| r.as_ref().err()) {
+                    shared.lock().unwrap().write_message(UserMessage {
+                        level: MessageLevel::Error,
+                        text: format!("exec workflow: {e}"),
+                    });
+                    setup_failed = true;
+                }
+
+                if !setup_failed {
+                    let runtime = Arc::clone(
+                        engines
+                            .require_container_runtime()
+                            .map_err(CommandError::from)?,
+                    );
+                    let mount = mount_path.clone();
+                    let base = base_image.clone();
+                    let shared_for_factory = shared.clone();
+                    let setup_result = tokio::task::block_in_place(|| {
+                        let factory = |step: &PhaseStepRef| -> Result<
+                            Box<dyn crate::engine::agent_runtime::background::AgentExec>,
+                            EngineError,
+                        > {
+                            let idx = step.index;
+                            let (overlays, env) = resolved
+                                .get(idx)
+                                .ok_or_else(|| {
+                                    EngineError::Other(format!(
+                                    "internal: missing pre-resolved overlays for setup step {idx}",
+                                ))
+                                })?
+                                .as_ref()
+                                .map_err(|e| EngineError::Other(e.to_string()))?;
+                            let factory = super::phase_container::PhaseContainerFactory {
+                                name_prefix: engines.runtime.container_name_prefix(),
+                                runtime: &runtime,
+                                frontend: &shared_for_factory,
+                                agent_engine: &engines.agent_engine,
+                                session: &session,
+                                image: &base,
+                                workdir: &mount,
+                                interactive: interactive_phase_steps,
+                                secret_env: _setup_grants
+                                    .iter()
+                                    .find(|(i, _)| *i == idx)
+                                    .map_or(&[], |(_, g)| g.secret_env.as_slice()),
+                                transport: _setup_grants
+                                    .iter()
+                                    .find(|(i, _)| *i == idx)
+                                    .and_then(|(_, g)| g.transport.as_ref()),
+                                git_cache_seed: _setup_grants
+                                    .iter()
+                                    .find(|(i, _)| *i == idx)
+                                    .and_then(|(_, g)| g.git_cache_seed.as_ref()),
+                                project: project_plan.as_ref().map(|plan| {
+                                    super::phase_container::PhaseProject {
+                                        plan,
+                                        scopes: match step.kind {
+                                            PhaseKind::Setup => &setup_scopes,
+                                            PhaseKind::Teardown => &teardown_scopes,
+                                        },
+                                        read_only: workspace_access.is_read_only() || flags.plan,
+                                    }
+                                }),
+                                launched: &launched,
+                            };
+                            factory.build(step, env, overlays)
+                        };
+                        let r = engine.run_phase(
+                            PhaseKind::Setup,
+                            &setup_steps,
+                            &setup_abort_flags,
+                            &setup_on_failure_configs,
+                            factory,
+                        );
+                        match &r {
+                            Err(e) => {
+                                shared_for_factory
+                                    .lock()
+                                    .unwrap()
+                                    .write_message(UserMessage {
+                                        level: MessageLevel::Error,
+                                        text: format!("exec workflow: setup phase failed: {e}"),
+                                    })
+                            }
+                            // An `abort_on_failure` setup step no longer comes
+                            // back as an `Err` — the phase runner reports it in
+                            // the outcome (F-34) — so say the same thing here.
+                            Ok(outcome) if outcome.aborted => shared_for_factory
+                                .lock()
+                                .unwrap()
+                                .write_message(UserMessage {
+                                    level: MessageLevel::Error,
+                                    text: "exec workflow: setup phase failed (abort_on_failure)"
+                                        .to_string(),
+                                }),
+                            Ok(_) => {}
+                        }
+                        r
+                    });
+                    if setup_result.map(|o| o.aborted).unwrap_or(true) {
+                        setup_failed = true;
+                    }
+                }
+            }
+
+            // === MAIN PHASE ===
+            //
+            // A cancel during setup stops the phase before its next step; the
+            // main phase then never starts and the run ends cancelled. The cancel
+            // takes precedence over a setup failure it caused or raced.
+            let result = if engine.cancel_requested() {
+                engine.cancel_run().await
+            } else if setup_failed {
+                Err(crate::engine::error::EngineError::Container(
+                    "setup phase failed; main workflow not started".into(),
+                ))
+            } else {
+                engine.run_to_completion().await
+            };
+            if profile_owner {
+                if let Err(error) =
+                    crate::command::commands::launch_policy::settings_profile::reconcile_repository(
+                        &session,
+                        engines.runtime.clone(),
+                    )
+                    .await
+                {
+                    tracing::warn!(%error,"workflow profile cleanup remains pending");
+                }
+            }
+            // A runtime wait error may race the token too. Reconcile before
+            // deciding which teardown policy to apply, rather than after cleanup.
+            let result =
+                if engine.cancel_requested() && !matches!(result, Ok(WorkflowOutcome::Cancelled)) {
+                    engine.cancel_run().await
+                } else {
+                    result
+                };
+            let cancelled = matches!(result, Ok(WorkflowOutcome::Cancelled));
+
+            let workflow_succeeded = matches!(
+                result,
+                Ok(WorkflowOutcome::Completed) | Ok(WorkflowOutcome::CompletedTeardownFailed)
+            );
+
+            // === TEARDOWN PHASE ===
+            //
+            // Same per-entry container pattern as setup: overlays are
+            // pre-resolved via `resolve_phase_overlays` and the factory
+            // indexes into the results. Unlike setup, no upfront abort
+            // gate — per-entry overlay errors flow through the factory and
+            // `run_teardown` handles them as per-step failures (best-effort).
+            //
+            // If the setup or main phase triggered abort_on_failure,
+            // teardown is skipped regardless of teardown_on_failure.
+            //
+            // A cancelled run always tears down, in cancelled mode: push, pull
+            // request and CI-poll steps are skipped, cleanup steps still run
+            // (without `on_failure` remediation).
+            let mut teardown_outcome = crate::engine::workflow::PhaseOutcome::default();
+            if !teardown_steps.is_empty() && !engine.abort_on_failure_triggered() {
+                let should_run = cancelled || teardown_on_failure || workflow_succeeded;
+                if should_run {
+                    let base_image = resolve_phase_image(
+                        &session,
+                        image_root.unwrap_or(&git_root_for_scope),
+                        engines.runtime.capabilities().image_acquisition,
+                    );
+                    // Re-check the prerequisites without prompting (WI 0149 §3):
+                    // a granted env var may have gone, and a `refresh:
+                    // "beforeTeardown"` token command runs again. Gaps become one
+                    // warning here rather than N step failures. A cancelled
+                    // teardown skips push, PR and poll_ci, so it skips this too.
+                    if !cancelled {
+                        let crate::command::commands::workflow_prerequisites::PreparedPrerequisites {
                         flow,
                         needs,
                         grants,
@@ -1049,80 +1086,80 @@ pub(crate) async fn execute_prepared_with_outputs(
                         remotes,
                         ..
                     } = &mut *prerequisites;
-                    let report = flow.recheck_before_teardown(
-                        needs,
-                        grants,
-                        redaction,
-                        &mut **shared.lock().unwrap(),
-                    );
-                    if let Some(session) = managed_session {
-                        session
-                            .write()
-                            .await
-                            .state_mut()
-                            .record_workflow_prerequisites(report);
-                    }
-                    engine.set_ci_token(
-                        remotes
-                            .get("origin")
-                            .and_then(|remote| grants.token_for_remote(remote)),
-                    );
-                }
-                if cancelled {
-                    // Credentials go; the run's fixed identity is not one, and
-                    // cleanup containers commit as every other container did.
-                    prerequisites.grants =
-                        crate::engine::workflow::prerequisite_grants::PrerequisiteGrants {
-                            run_identity: prerequisites.grants.run_identity.take(),
-                            ..Default::default()
-                        };
-                    engine.set_ci_token(None);
-                }
-                let mut resolved = resolve_phase_overlays(
-                    engines,
-                    &session,
-                    &phase_cli_typed,
-                    &phase_command_mounts,
-                    &teardown_entry_overlays,
-                    worktree_git_mount.as_ref(),
-                    &base_image,
-                );
-                // `_teardown_grants` keeps the grant scratch files (the
-                // writable known_hosts copy) alive until the phase ends.
-                let mut primary_grant_kinds = teardown_grant_kinds(&teardown_steps);
-                if let Some(plan) = &project_plan {
-                    for (index, _) in super::publication::targets(&cleanup_workflow, plan) {
-                        primary_grant_kinds[index] = (
-                            crate::data::workflow_prerequisites::PrerequisiteStepKind::RunShell,
-                            None,
+                        let report = flow.recheck_before_teardown(
+                            needs,
+                            grants,
+                            redaction,
+                            &mut **shared.lock().unwrap(),
+                        );
+                        if let Some(session) = managed_session {
+                            session
+                                .write()
+                                .await
+                                .state_mut()
+                                .record_workflow_prerequisites(report);
+                        }
+                        engine.set_ci_token(
+                            remotes
+                                .get("origin")
+                                .and_then(|remote| grants.token_for_remote(remote)),
                         );
                     }
-                }
-                let (_teardown_grants, teardown_options) = apply_grant_overlays(
-                    engines,
-                    &prerequisites,
-                    PhaseKind::Teardown,
-                    &primary_grant_kinds,
-                    &mut resolved,
-                    &base_image,
-                    &mut **shared.lock().unwrap(),
-                );
-                step_command_options.extend(teardown_options);
-                engine.set_phase_step_command_options(step_command_options.clone());
-                let runtime = Arc::clone(
-                    engines
-                        .require_container_runtime()
-                        .map_err(CommandError::from)?,
-                );
-                let mount = mount_path.clone();
-                let engine_publication_bindings = engine.state().publication_bindings.clone();
-                teardown_outcome = tokio::task::block_in_place(|| {
-                    let factory = |step: &PhaseStepRef| -> Result<
-                        Box<dyn crate::engine::agent_runtime::background::AgentExec>,
-                        EngineError,
-                    > {
-                        let idx = step.index;
-                        let (overlays, env) = resolved
+                    if cancelled {
+                        // Credentials go; the run's fixed identity is not one, and
+                        // cleanup containers commit as every other container did.
+                        prerequisites.grants =
+                            crate::engine::workflow::prerequisite_grants::PrerequisiteGrants {
+                                run_identity: prerequisites.grants.run_identity.take(),
+                                ..Default::default()
+                            };
+                        engine.set_ci_token(None);
+                    }
+                    let mut resolved = resolve_phase_overlays(
+                        engines,
+                        &session,
+                        &phase_cli_typed,
+                        &phase_command_mounts,
+                        &teardown_entry_overlays,
+                        worktree_git_mount.as_ref(),
+                        &base_image,
+                    );
+                    // `_teardown_grants` keeps the grant scratch files (the
+                    // writable known_hosts copy) alive until the phase ends.
+                    let mut primary_grant_kinds = teardown_grant_kinds(&teardown_steps);
+                    if let Some(plan) = &project_plan {
+                        for (index, _) in super::publication::targets(&cleanup_workflow, plan) {
+                            primary_grant_kinds[index] = (
+                                crate::data::workflow_prerequisites::PrerequisiteStepKind::RunShell,
+                                None,
+                            );
+                        }
+                    }
+                    let (_teardown_grants, teardown_options) = apply_grant_overlays(
+                        engines,
+                        &prerequisites,
+                        PhaseKind::Teardown,
+                        &primary_grant_kinds,
+                        &mut resolved,
+                        &base_image,
+                        &mut **shared.lock().unwrap(),
+                    );
+                    step_command_options.extend(teardown_options);
+                    engine.set_phase_step_command_options(step_command_options.clone());
+                    let runtime = Arc::clone(
+                        engines
+                            .require_container_runtime()
+                            .map_err(CommandError::from)?,
+                    );
+                    let mount = mount_path.clone();
+                    let engine_publication_bindings = engine.state().publication_bindings.clone();
+                    teardown_outcome = tokio::task::block_in_place(|| {
+                        let factory = |step: &PhaseStepRef| -> Result<
+                            Box<dyn crate::engine::agent_runtime::background::AgentExec>,
+                            EngineError,
+                        > {
+                            let idx = step.index;
+                            let (overlays, env) = resolved
                             .get(idx)
                             .ok_or_else(|| {
                                 EngineError::Other(format!(
@@ -1131,246 +1168,254 @@ pub(crate) async fn execute_prepared_with_outputs(
                             })?
                             .as_ref()
                             .map_err(|e| EngineError::Other(e.to_string()))?;
-                        let factory = super::phase_container::PhaseContainerFactory {
-                            name_prefix: engines.runtime.container_name_prefix(),
-                            runtime: &runtime,
-                            frontend: &shared,
-                            agent_engine: &engines.agent_engine,
-                            session: &session,
-                            image: &base_image,
-                            workdir: &mount,
-                            interactive: interactive_phase_steps,
-                            secret_env: _teardown_grants
-                                .iter()
-                                .find(|(i, _)| *i == idx)
-                                .map_or(&[], |(_, g)| g.secret_env.as_slice()),
-                            transport: _teardown_grants
-                                .iter()
-                                .find(|(i, _)| *i == idx)
-                                .and_then(|(_, g)| g.transport.as_ref()),
-                            git_cache_seed: _teardown_grants
-                                .iter()
-                                .find(|(i, _)| *i == idx)
-                                .and_then(|(_, g)| g.git_cache_seed.as_ref()),
-                            project: project_plan.as_ref().map(|plan| {
-                                super::phase_container::PhaseProject {
-                                    plan,
-                                    scopes: match step.kind {
-                                        PhaseKind::Setup => &setup_scopes,
-                                        PhaseKind::Teardown => &teardown_scopes,
-                                    },
-                                    read_only: workspace_access.is_read_only() || flags.plan,
+                            let factory = super::phase_container::PhaseContainerFactory {
+                                name_prefix: engines.runtime.container_name_prefix(),
+                                runtime: &runtime,
+                                frontend: &shared,
+                                agent_engine: &engines.agent_engine,
+                                session: &session,
+                                image: &base_image,
+                                workdir: &mount,
+                                interactive: interactive_phase_steps,
+                                secret_env: _teardown_grants
+                                    .iter()
+                                    .find(|(i, _)| *i == idx)
+                                    .map_or(&[], |(_, g)| g.secret_env.as_slice()),
+                                transport: _teardown_grants
+                                    .iter()
+                                    .find(|(i, _)| *i == idx)
+                                    .and_then(|(_, g)| g.transport.as_ref()),
+                                git_cache_seed: _teardown_grants
+                                    .iter()
+                                    .find(|(i, _)| *i == idx)
+                                    .and_then(|(_, g)| g.git_cache_seed.as_ref()),
+                                project: project_plan.as_ref().map(|plan| {
+                                    super::phase_container::PhaseProject {
+                                        plan,
+                                        scopes: match step.kind {
+                                            PhaseKind::Setup => &setup_scopes,
+                                            PhaseKind::Teardown => &teardown_scopes,
+                                        },
+                                        read_only: workspace_access.is_read_only() || flags.plan,
+                                    }
+                                }),
+                                launched: &launched,
+                            };
+                            if let Some(plan) = &project_plan {
+                                if engine_publication_bindings.contains_key(&idx) {
+                                    return super::publication::build(
+                                        engines,
+                                        &session,
+                                        &prerequisites,
+                                        publication_owner,
+                                        plan,
+                                        &publication_sources,
+                                        &publication_grants,
+                                        &cleanup_workflow.teardown[idx],
+                                        &factory,
+                                        step,
+                                    );
                                 }
-                            }),
-                            launched: &launched,
-                        };
-                        if let Some(plan) = &project_plan {
-                            if engine_publication_bindings.contains_key(&idx) {
-                                return super::publication::build(
-                                    engines,
-                                    &session,
-                                    &prerequisites,
-                                    publication_owner,
-                                    plan,
-                                    &publication_sources,
-                                    &publication_grants,
-                                    &cleanup_workflow.teardown[idx],
-                                    &factory,
-                                    step,
-                                );
                             }
+                            factory.build(step, env, overlays)
+                        };
+                        if cancelled {
+                            engine
+                                .run_teardown_cancelled(
+                                    &teardown_steps,
+                                    &teardown_abort_flags,
+                                    factory,
+                                )
+                                .unwrap_or_default()
+                        } else {
+                            engine
+                                .run_phase(
+                                    PhaseKind::Teardown,
+                                    &teardown_steps,
+                                    &teardown_abort_flags,
+                                    &teardown_on_failure_configs,
+                                    factory,
+                                )
+                                .unwrap_or_default()
                         }
-                        factory.build(step, env, overlays)
-                    };
-                    if cancelled {
-                        engine
-                            .run_teardown_cancelled(&teardown_steps, &teardown_abort_flags, factory)
-                            .unwrap_or_default()
-                    } else {
-                        engine
-                            .run_phase(
-                                PhaseKind::Teardown,
-                                &teardown_steps,
-                                &teardown_abort_flags,
-                                &teardown_on_failure_configs,
-                                factory,
-                            )
-                            .unwrap_or_default()
-                    }
+                    });
+                }
+            }
+
+            // A cancel that arrived during a normal teardown (its publishing steps
+            // were then skipped) cancels the run: the command had not finished.
+            // So does one that arrived after the main phase with no teardown to
+            // run; only a command that finished first keeps its result.
+            let cancelled_late = !cancelled
+                && (teardown_outcome.cancelled || engine.cancel_requested())
+                && !engine.abort_on_failure_triggered();
+            // If any teardown step failed, promote the result to
+            // CompletedTeardownFailed so post-workflow flows know.
+            let result = if cancelled_late {
+                engine.cancel_run().await
+            } else if (teardown_outcome.aborted || teardown_outcome.any_failed)
+                && workflow_succeeded
+            {
+                shared.lock().unwrap().write_message(UserMessage {
+                    level: MessageLevel::Warning,
+                    text: "Workflow completed but one or more teardown steps failed".into(),
+                });
+                Ok(WorkflowOutcome::CompletedTeardownFailed)
+            } else {
+                result
+            };
+            // Secondary publication outcomes are per repository: they are reported
+            // in the repository summary and never change the primary's result.
+            if teardown_outcome.secondary_publication_failed && !cancelled_late {
+                shared.lock().unwrap().write_message(UserMessage {
+                    level: MessageLevel::Warning,
+                    text: "one or more secondary repositories were not published; \
+                       see the repository summary"
+                        .into(),
                 });
             }
-        }
 
-        // A cancel that arrived during a normal teardown (its publishing steps
-        // were then skipped) cancels the run: the command had not finished.
-        // So does one that arrived after the main phase with no teardown to
-        // run; only a command that finished first keeps its result.
-        let cancelled_late = !cancelled
-            && (teardown_outcome.cancelled || engine.cancel_requested())
-            && !engine.abort_on_failure_triggered();
-        // If any teardown step failed, promote the result to
-        // CompletedTeardownFailed so post-workflow flows know.
-        let result = if cancelled_late {
-            engine.cancel_run()
-        } else if (teardown_outcome.aborted || teardown_outcome.any_failed) && workflow_succeeded {
-            shared.lock().unwrap().write_message(UserMessage {
-                level: MessageLevel::Warning,
-                text: "Workflow completed but one or more teardown steps failed".into(),
-            });
-            Ok(WorkflowOutcome::CompletedTeardownFailed)
-        } else {
-            result
+            // If teardown didn't run (no teardown steps, or skipped on failure)
+            // the engine's current_phase still reads Main — promote it to Done
+            // so persisted state reflects completion.
+            if !matches!(
+                engine.state().current_phase,
+                crate::data::workflow_state::WorkflowPhase::Done
+            ) {
+                let _ = engine.mark_done();
+            }
+
+            let mut completed = 0usize;
+            let mut failed = 0usize;
+            for state in engine.state().step_states.values() {
+                match state {
+                    crate::data::workflow_state::StepState::Succeeded
+                    | crate::data::workflow_state::StepState::Skipped => completed += 1,
+                    crate::data::workflow_state::StepState::Failed { .. } => failed += 1,
+                    _ => {}
+                }
+            }
+            (result, (completed, failed), engine)
         };
-        // Secondary publication outcomes are per repository: they are reported
-        // in the repository summary and never change the primary's result.
-        if teardown_outcome.secondary_publication_failed && !cancelled_late {
-            shared.lock().unwrap().write_message(UserMessage {
-                level: MessageLevel::Warning,
-                text: "one or more secondary repositories were not published; \
-                       see the repository summary"
-                    .into(),
-            });
-        }
 
-        // If teardown didn't run (no teardown steps, or skipped on failure)
-        // the engine's current_phase still reads Main — promote it to Done
-        // so persisted state reflects completion.
-        if !matches!(
-            engine.state().current_phase,
-            crate::data::workflow_state::WorkflowPhase::Done
-        ) {
-            let _ = engine.mark_done();
-        }
+        // 9. PTY inactive — flush queued messages.
+        frontend.set_pty_active(false);
+        frontend.replay_queued();
 
-        let mut completed = 0usize;
-        let mut failed = 0usize;
-        for state in engine.state().step_states.values() {
-            match state {
-                crate::data::workflow_state::StepState::Succeeded
-                | crate::data::workflow_state::StepState::Skipped => completed += 1,
-                crate::data::workflow_state::StepState::Failed { .. } => failed += 1,
-                _ => {}
+        // 10. Determine whether the workflow ended with an error.
+        // A Pause reached from the step-failure control board leaves a step in
+        // `Failed`, so the step tally counts too — otherwise the worktree prompt
+        // would greet a broken run with "completed successfully" (WI-0115 §1).
+        // Every recovery action clears the failed status, so a run that recovered
+        // and finished is not caught by this.
+        let had_error = step_counts.1 > 0
+            || matches!(
+                engine_result,
+                Err(_)
+                    | Ok(WorkflowOutcome::Failed { .. })
+                    | Ok(WorkflowOutcome::Aborted)
+                    | Ok(WorkflowOutcome::Cancelled)
+                    | Ok(WorkflowOutcome::CompletedTeardownFailed)
+            );
+
+        // 11. Report summary.
+        //
+        // `exit_code` is the unambiguous overall outcome:
+        //   Some(0) — workflow completed successfully
+        //   Some(N) — a step failed (Failed → failing step's exit code;
+        //             Aborted → 1, since the user/engine bailed after a failure)
+        //   None    — workflow paused; no terminal status yet
+        //
+        // Callers (CLI, TUI, API queue worker) inspect this to determine the
+        // final success/failure of the run.
+        let exit_code = match &engine_result {
+            Ok(WorkflowOutcome::Completed) => Some(0),
+            Ok(WorkflowOutcome::CompletedTeardownFailed) => Some(1),
+            Ok(WorkflowOutcome::Failed { exit_code, .. }) => Some(*exit_code),
+            Ok(WorkflowOutcome::Aborted) => Some(1),
+            // SIGINT convention, as `CommandError::Aborted` maps to.
+            Ok(WorkflowOutcome::Cancelled) => {
+                Some(crate::data::command_status::CANCELLED_EXIT_CODE)
+            }
+            Ok(WorkflowOutcome::Paused) => None,
+            Err(_) => Some(1),
+        };
+        frontend.with(|frontend| {
+            frontend.report_workflow_summary(&WorkflowSummary {
+                steps_completed: step_counts.0,
+                steps_failed: step_counts.1.max(if had_error { 1 } else { 0 }),
+            })
+        });
+
+        // A named project whose run failed or was cancelled before any container
+        // owned the checkouts: remove only what this attempt added and left
+        // unused. There is then nothing to merge or publish. A paused run keeps
+        // its checkouts for the resume.
+        let mut cleaned_up = false;
+        if let Some(prelaunch) = prelaunch {
+            let paused = matches!(engine_result, Ok(WorkflowOutcome::Paused));
+            if had_error && !paused && !prelaunch.is_launched() && prelaunch.has_created() {
+                let report = frontend.with(|frontend| prelaunch.cleanup(frontend));
+                engine.publication_checkouts_retained(
+                    &report
+                        .retained()
+                        .map(|entry| entry.path.display().to_string())
+                        .collect::<Vec<_>>(),
+                )?;
+                cleaned_up = true;
+            } else {
+                prelaunch.transfer();
             }
         }
-        (result, (completed, failed), engine)
-    };
 
-    // 9. PTY inactive — flush queued messages.
-    frontend.set_pty_active(false);
-    frontend.replay_queued();
-
-    // 10. Determine whether the workflow ended with an error.
-    // A Pause reached from the step-failure control board leaves a step in
-    // `Failed`, so the step tally counts too — otherwise the worktree prompt
-    // would greet a broken run with "completed successfully" (WI-0115 §1).
-    // Every recovery action clears the failed status, so a run that recovered
-    // and finished is not caught by this.
-    let had_error = step_counts.1 > 0
-        || matches!(
-            engine_result,
-            Err(_)
-                | Ok(WorkflowOutcome::Failed { .. })
-                | Ok(WorkflowOutcome::Aborted)
-                | Ok(WorkflowOutcome::Cancelled)
-                | Ok(WorkflowOutcome::CompletedTeardownFailed)
-        );
-
-    // 11. Report summary.
-    //
-    // `exit_code` is the unambiguous overall outcome:
-    //   Some(0) — workflow completed successfully
-    //   Some(N) — a step failed (Failed → failing step's exit code;
-    //             Aborted → 1, since the user/engine bailed after a failure)
-    //   None    — workflow paused; no terminal status yet
-    //
-    // Callers (CLI, TUI, API queue worker) inspect this to determine the
-    // final success/failure of the run.
-    let exit_code = match &engine_result {
-        Ok(WorkflowOutcome::Completed) => Some(0),
-        Ok(WorkflowOutcome::CompletedTeardownFailed) => Some(1),
-        Ok(WorkflowOutcome::Failed { exit_code, .. }) => Some(*exit_code),
-        Ok(WorkflowOutcome::Aborted) => Some(1),
-        // SIGINT convention, as `CommandError::Aborted` maps to.
-        Ok(WorkflowOutcome::Cancelled) => Some(crate::data::command_status::CANCELLED_EXIT_CODE),
-        Ok(WorkflowOutcome::Paused) => None,
-        Err(_) => Some(1),
-    };
-    frontend.with(|frontend| {
-        frontend.report_workflow_summary(&WorkflowSummary {
-            steps_completed: step_counts.0,
-            steps_failed: step_counts.1.max(if had_error { 1 } else { 0 }),
-        })
-    });
-
-    // A named project whose run failed or was cancelled before any container
-    // owned the checkouts: remove only what this attempt added and left
-    // unused. There is then nothing to merge or publish. A paused run keeps
-    // its checkouts for the resume.
-    let mut cleaned_up = false;
-    if let Some(prelaunch) = prelaunch {
+        // 12. Worktree finalize. Automatic merge/push/PR is the primary
+        // repository's only. Explicit publication keeps the checkout for retry.
+        let mut repository_finalization =
+            crate::command::commands::worktree_lifecycle::ProjectFinalizeOutcome::default();
         let paused = matches!(engine_result, Ok(WorkflowOutcome::Paused));
-        if had_error && !paused && !prelaunch.is_launched() && prelaunch.has_created() {
-            let report = frontend.with(|frontend| prelaunch.cleanup(frontend));
+        if let Some(set) = project_worktrees
+            .as_ref()
+            .filter(|_| !cleaned_up && !paused)
+        {
+            let retained = frontend.with(|frontend| {
+                set.finalize_secondaries_retaining(
+                    &engine
+                        .state()
+                        .publication_bindings
+                        .values()
+                        .copied()
+                        .collect::<Vec<_>>(),
+                    frontend,
+                )
+            });
             engine.publication_checkouts_retained(
-                &report
-                    .retained()
-                    .map(|entry| entry.path.display().to_string())
+                &retained
+                    .retained
+                    .iter()
+                    .map(|c| c.path.display().to_string())
                     .collect::<Vec<_>>(),
             )?;
-            cleaned_up = true;
-        } else {
-            prelaunch.transfer();
+            repository_finalization = retained;
         }
-    }
-
-    // 12. Worktree finalize. Automatic merge/push/PR is the primary
-    // repository's only. Explicit publication keeps the checkout for retry.
-    let mut repository_finalization =
-        crate::command::commands::worktree_lifecycle::ProjectFinalizeOutcome::default();
-    let paused = matches!(engine_result, Ok(WorkflowOutcome::Paused));
-    if let Some(set) = project_worktrees
-        .as_ref()
-        .filter(|_| !cleaned_up && !paused)
-    {
-        let retained = frontend.with(|frontend| {
-            set.finalize_secondaries_retaining(
-                &engine
-                    .state()
-                    .publication_bindings
-                    .values()
-                    .copied()
-                    .collect::<Vec<_>>(),
-                frontend,
-            )
-        });
-        engine.publication_checkouts_retained(
-            &retained
-                .retained
-                .iter()
-                .map(|c| c.path.display().to_string())
-                .collect::<Vec<_>>(),
-        )?;
-        repository_finalization = retained;
-    }
-    if let Some(lifecycle) = worktree_lifecycle
-        .as_ref()
-        .filter(|_| !cleaned_up && !paused)
-    {
-        let result = match frontend
-            .finalize_worktree(lifecycle, had_error, finalize_policy)
-            .await
+        if let Some(lifecycle) = worktree_lifecycle
+            .as_ref()
+            .filter(|_| !cleaned_up && !paused)
         {
-            Ok(FinalizeOutcome::Done) => Ok(()),
-            Ok(FinalizeOutcome::MergeFixRequested(failure)) => {
-                // The frontend lock is released here: the agent reports
-                // through the same frontend (see `finalize_worktree`).
-                // A named project's plan mounts the run worktrees, not the
-                // parent checkout holding the merge, so no merge-fix agent is
-                // launched there: the worktree is kept for the user.
-                // Say so instead of silently ignoring the accepted repair
-                // (behaviour review F18).
-                if project_plan.is_some() {
-                    frontend.with(|frontend| {
+            let result = match frontend
+                .finalize_worktree(lifecycle, had_error, finalize_policy)
+                .await
+            {
+                Ok(FinalizeOutcome::Done) => Ok(()),
+                Ok(FinalizeOutcome::MergeFixRequested(failure)) => {
+                    // The frontend lock is released here: the agent reports
+                    // through the same frontend (see `finalize_worktree`).
+                    // A named project's plan mounts the run worktrees, not the
+                    // parent checkout holding the merge, so no merge-fix agent is
+                    // launched there: the worktree is kept for the user.
+                    // Say so instead of silently ignoring the accepted repair
+                    // (behaviour review F18).
+                    if project_plan.is_some() {
+                        frontend.with(|frontend| {
                         frontend.write_message(UserMessage {
                             level: MessageLevel::Warning,
                             text: format!(
@@ -1379,115 +1424,116 @@ pub(crate) async fn execute_prepared_with_outputs(
                             ),
                         });
                     });
+                    }
+                    let agent_ran = project_plan.is_none()
+                        && run_merge_fix_agent(
+                            &mut engine,
+                            flags,
+                            merge_fix_invoker.as_ref(),
+                            &failure,
+                            merge_fix_work_item.as_ref(),
+                            &frontend,
+                        )
+                        .await;
+                    frontend
+                        .complete_merge_after_fix(lifecycle, &failure, agent_ran)
+                        .await
                 }
-                let agent_ran = project_plan.is_none()
-                    && run_merge_fix_agent(
-                        &mut engine,
-                        flags,
-                        merge_fix_invoker.as_ref(),
-                        &failure,
-                        merge_fix_work_item.as_ref(),
-                        &frontend,
-                    )
-                    .await;
-                frontend
-                    .complete_merge_after_fix(lifecycle, &failure, agent_ran)
-                    .await
+                Err(e) => Err(e),
+            };
+            if let Err(e) = result {
+                frontend.with(|frontend| {
+                    frontend.write_message(UserMessage {
+                        level: MessageLevel::Error,
+                        text: format!("exec workflow: worktree finalize failed: {e}"),
+                    })
+                });
+                return Err(e);
             }
-            Err(e) => Err(e),
-        };
-        if let Err(e) = result {
+            frontend.replay_queued();
+        }
+
+        if let Some(plan) = &project_plan {
+            // Observe the primary after its own lifecycle, including a kept merge
+            // conflict. Each secondary's result remains independent.
+            if let Some(set) = &project_worktrees {
+                repository_finalization
+                    .retained
+                    .extend(frontend.with(|f| set.retained_checkouts(paused || cleaned_up, f)));
+            }
+            let bindings: Vec<_> = plan
+                .pin()
+                .bindings
+                .iter()
+                .map(|b| (b.id, b.slug.to_string(), b.id == plan.pin().primary))
+                .collect();
+            let kept = repository_finalization
+                .retained
+                .iter()
+                .filter(|c| c.slug != plan.pin().primary_binding().slug.as_str())
+                .count();
+            for mut line in crate::command::project::publication::repository_summary(
+                &bindings,
+                &engine.state().publications,
+                &repository_finalization.retained,
+                &repository_finalization.removed,
+            ) {
+                if line.is_primary {
+                    if let Some(result) = worktree_lifecycle
+                        .as_ref()
+                        .and_then(|l| l.finalization_summary())
+                    {
+                        let location = worktree_path
+                            .as_ref()
+                            .filter(|p| p.exists())
+                            .map(|p| format!("; retained at {}", p.display()))
+                            .unwrap_or_default();
+                        line.text = format!("Repository {}: {result}{location}", line.slug);
+                    }
+                }
+                frontend.write_message(UserMessage {
+                    level: line.level,
+                    text: line.text,
+                });
+            }
+            let origin = engine
+                .state()
+                .work_item_source_id
+                .as_ref()
+                .map(|id| format!("; work item {id}"))
+                .unwrap_or_default();
+            frontend.write_message(UserMessage {
+                level: MessageLevel::Info,
+                text: format!(
+                    "exec workflow: {}; kept {kept} secondary checkout(s){origin}",
+                    match exit_code {
+                        None => "paused",
+                        Some(0) => "completed",
+                        _ => "failed",
+                    }
+                ),
+            });
+        }
+
+        // 13. Surface engine errors after lifecycle cleanup.
+        if let Err(e) = engine_result {
+            let err = CommandError::from(e);
             frontend.with(|frontend| {
                 frontend.write_message(UserMessage {
                     level: MessageLevel::Error,
-                    text: format!("exec workflow: worktree finalize failed: {e}"),
+                    text: format!("exec workflow: workflow engine error: {err}"),
                 })
             });
-            return Err(e);
+            return Err(err);
         }
-        frontend.replay_queued();
-    }
 
-    if let Some(plan) = &project_plan {
-        // Observe the primary after its own lifecycle, including a kept merge
-        // conflict. Each secondary's result remains independent.
-        if let Some(set) = &project_worktrees {
-            repository_finalization
-                .retained
-                .extend(frontend.with(|f| set.retained_checkouts(paused || cleaned_up, f)));
-        }
-        let bindings: Vec<_> = plan
-            .pin()
-            .bindings
-            .iter()
-            .map(|b| (b.id, b.slug.to_string(), b.id == plan.pin().primary))
-            .collect();
-        let kept = repository_finalization
-            .retained
-            .iter()
-            .filter(|c| c.slug != plan.pin().primary_binding().slug.as_str())
-            .count();
-        for mut line in crate::command::project::publication::repository_summary(
-            &bindings,
-            &engine.state().publications,
-            &repository_finalization.retained,
-            &repository_finalization.removed,
-        ) {
-            if line.is_primary {
-                if let Some(result) = worktree_lifecycle
-                    .as_ref()
-                    .and_then(|l| l.finalization_summary())
-                {
-                    let location = worktree_path
-                        .as_ref()
-                        .filter(|p| p.exists())
-                        .map(|p| format!("; retained at {}", p.display()))
-                        .unwrap_or_default();
-                    line.text = format!("Repository {}: {result}{location}", line.slug);
-                }
-            }
-            frontend.write_message(UserMessage {
-                level: line.level,
-                text: line.text,
-            });
-        }
-        let origin = engine
-            .state()
-            .work_item_source_id
-            .as_ref()
-            .map(|id| format!("; work item {id}"))
-            .unwrap_or_default();
-        frontend.write_message(UserMessage {
-            level: MessageLevel::Info,
-            text: format!(
-                "exec workflow: {}; kept {kept} secondary checkout(s){origin}",
-                match exit_code {
-                    None => "paused",
-                    Some(0) => "completed",
-                    _ => "failed",
-                }
-            ),
-        });
+        Ok(ExecWorkflowOutcome {
+            prerequisites: None,
+            workflow: workflow_path.display().to_string(),
+            exit_code,
+            worktree_used: worktree_path.is_some(),
+        })
     }
-
-    // 13. Surface engine errors after lifecycle cleanup.
-    if let Err(e) = engine_result {
-        let err = CommandError::from(e);
-        frontend.with(|frontend| {
-            frontend.write_message(UserMessage {
-                level: MessageLevel::Error,
-                text: format!("exec workflow: workflow engine error: {err}"),
-            })
-        });
-        return Err(err);
-    }
-
-    Ok(ExecWorkflowOutcome {
-        prerequisites: None,
-        workflow: workflow_path.display().to_string(),
-        exit_code,
-        worktree_used: worktree_path.is_some(),
-    })
 }
 
 /// The merge-fix agent's rendered prompt for `failure`.
@@ -1724,10 +1770,7 @@ pub(crate) fn workflow_flag_config(
     }
 }
 
-/// Resolve launch mode for every main workflow step before the engine is
-/// constructed.  Returning a complete map makes the result immutable command
-/// policy: a later step cannot discover an unsupported ACP agent after an
-/// earlier step has already launched.
+/// Warn when `agent` is a deprecated vendor name; returns whether it warned.
 pub(crate) fn emit_deprecation_warning(agent: &str, sink: &mut dyn UserMessageSink) -> bool {
     let Ok(agent) = crate::data::session::AgentName::new(agent) else {
         return false;
@@ -1826,31 +1869,6 @@ pub(crate) fn finalize_policy(
     }
 }
 
-/// Every agent the workflow will actually launch, under the same precedence
-/// the workflow engine uses (`step.agent` > `workflow.agent` > session
-/// default), in first-seen order.
-///
-/// Was a one-agent hard-coded question (F-32). The caller now asks the per-agent table
-/// whether each one carries a deprecation note.
-pub(crate) fn workflow_agents(workflow: &Workflow, session: &Session) -> Vec<String> {
-    let workflow_default = workflow.agent.as_deref();
-    let session_default = session.default_agent().map(|a| a.as_str().to_string());
-    let mut seen: Vec<String> = Vec::new();
-    for step in &workflow.steps {
-        let resolved = step
-            .agent
-            .as_deref()
-            .or(workflow_default)
-            .or(session_default.as_deref());
-        if let Some(agent) = resolved {
-            if !seen.iter().any(|a| a == agent) {
-                seen.push(agent.to_string());
-            }
-        }
-    }
-    seen
-}
-
 /// Resolve the base image tag for setup/teardown containers.
 /// Checks effective config, falls back to the project image tag convention.
 pub(crate) fn resolve_base_image(session: &Session, git_root: &std::path::Path) -> String {
@@ -1897,8 +1915,15 @@ pub(crate) fn resolve_phase_image(
 /// not the union of all phase entries' overlays.
 #[derive(Default)]
 pub(crate) struct PhaseEnvironment {
+    /// `env()` overlay values (and the run's fixed identity), passed by name.
     pub(super) env: std::collections::HashMap<String, String>,
     pub(super) secret_env: Vec<(String, crate::data::secret::SecretString)>,
+    /// awman's own non-secret prerequisite-grant settings (`GIT_CONFIG_*`,
+    /// `GIT_DIR`, `GH_REPO`, ...). They reach the container as `KEY=VALUE`
+    /// literals: passing them by name would set them in the runtime CLI's
+    /// own environment, which the caller-env deny-list refuses for
+    /// `GIT_CONFIG_*`. Set only through [`Self::add_grant_literals`].
+    pub(super) literal_env: std::collections::HashMap<String, String>,
 }
 
 impl std::ops::Deref for PhaseEnvironment {
@@ -1914,6 +1939,39 @@ impl std::ops::DerefMut for PhaseEnvironment {
 }
 
 impl PhaseEnvironment {
+    /// Add a step's prerequisite grant env (its secrets travel separately,
+    /// by name, through the container factory).
+    ///
+    /// - The run's fixed identity is passed by name, like an agent
+    ///   container's `grant_env`, so its values are registered for output
+    ///   redaction.
+    /// - awman's own Git/gh settings are container literals, never
+    ///   name-passed overrides (security.md, "Workflow prerequisite grants").
+    pub(super) fn add_grant(
+        &mut self,
+        grant: &crate::engine::overlay::prerequisite_grants::GrantOverlays,
+    ) {
+        for (name, value) in &grant.identity_env {
+            self.env.insert(name.clone(), value.clone());
+        }
+        self.add_grant_literals(&grant.env_literals);
+    }
+
+    /// Add a grant's non-secret settings as container literals. They win
+    /// over an `env()` value or command secret of the same name, so nothing
+    /// a user or workflow supplies replaces the settings that isolate a
+    /// step's Git transport.
+    pub(super) fn add_grant_literals<'a>(
+        &mut self,
+        literals: impl IntoIterator<Item = &'a (String, String)>,
+    ) {
+        for (name, value) in literals {
+            self.env.remove(name);
+            self.secret_env.retain(|(secret, _)| secret != name);
+            self.literal_env.insert(name.clone(), value.clone());
+        }
+    }
+
     fn resolve(
         names: &[String],
         secrets: Option<&crate::data::secret::CommandSecrets>,
@@ -1955,44 +2013,18 @@ pub(crate) fn collect_single_entry_overlays(
     // diverge when the Dockerfile was changed but the image hasn't been
     // rebuilt yet, in which case mounting at the Dockerfile-derived path
     // silently breaks credential passthrough.
-    let dockerfile_path = session
-        .effective_config()
-        .dockerfile_path(session.git_root());
-    // detect_home_from_dockerfile silently returns None when the file is
-    // missing — surface that as a warning so a misconfigured `dockerfile`
-    // key doesn't cause overlays to fall back to a default container home
-    // without any signal to the user.
-    if !dockerfile_path.exists() && image_tag.is_none() {
-        tracing::warn!(
-            "configured Dockerfile {} not found; container home cannot be \
-             inferred from it (falling back to overlay engine defaults)",
-            dockerfile_path.display()
-        );
-    }
-    let container_home = image_tag
-        .and_then(|tag| {
-            engines
-                .container_runtime
-                .as_ref()
-                .and_then(|rt| rt.image_home_dir(tag))
-        })
-        .or_else(|| crate::engine::overlay::detect_home_from_dockerfile(&dockerfile_path));
-    let request = crate::engine::overlay::OverlayRequest {
+    let container_home = match (image_tag, engines.container_runtime.as_ref()) {
+        (Some(tag), Some(rt)) => rt.image_home_dir(tag)?,
+        _ => None,
+    };
+    let request = crate::engine::overlay::PhaseOverlayRequest {
         directories: collected.directories,
         ssh_directories: collected.ssh_directories,
-        include_all_skills: false,
-        named_skills: Vec::new(),
-        agent: None,
-        yolo: false,
         container_home,
-        context_overlays: Vec::new(),
-        materialize_credentials: false,
-        definition: None,
     };
     let overlay_specs = engines
         .overlay_engine
-        .build_scoped_overlays(session, &request, None, command_mounts)
-        .map(|(overlays, _)| overlays)
+        .build_scoped_overlays(session, request, None, command_mounts)
         .map_err(|e| {
             CommandError::Other(format!(
                 "failed to resolve overlays for setup/teardown container: {e}",
@@ -2105,7 +2137,7 @@ pub(crate) async fn finish_cancelled_cleanup(
             let plan = crate::data::project::ResolvedProjectWorkspace::from_persisted(persisted)
                 .map_err(|e| CommandError::ProjectUnavailable {
                     name: "workflow cleanup".into(),
-                    code: "project_workspace_invalid",
+                    code: ProjectErrorCode::ProjectWorkspaceInvalid,
                     reason: e.to_string(),
                 })?;
             if original_session.project() != Some(plan.pin()) {
@@ -2190,7 +2222,7 @@ pub(crate) async fn finish_cancelled_cleanup(
         },
     )
     .await?;
-    engine.cancel_run()?;
+    engine.cancel_run().await?;
     if !engine.state().teardown_completed && !steps.is_empty() {
         let mount = cleanup
             .worktree_git_mount
@@ -2290,8 +2322,9 @@ fn report_cancelled_checkouts(
 }
 
 struct CleanupOnlyFactory;
+#[async_trait::async_trait]
 impl crate::engine::workflow::factory::AgentExecutionFactory for CleanupOnlyFactory {
-    fn execution_for_step(
+    async fn execution_for_step(
         &self,
         _: &WorkflowStep,
         _: &Session,
@@ -2307,6 +2340,14 @@ impl crate::engine::workflow::factory::AgentExecutionFactory for CleanupOnlyFact
         _: &str,
     ) -> Result<Option<()>, EngineError> {
         Ok(None)
+    }
+    async fn stop_agent(
+        &self,
+        _: &crate::data::session::AgentHandle,
+        _: Option<crate::engine::agent_runtime::execution::CancelHandle>,
+    ) -> Result<(), EngineError> {
+        // It launches nothing, so it has nothing to stop.
+        Ok(())
     }
 }
 
@@ -2336,5 +2377,86 @@ mod command_secrets_tests {
         assert!(!env.env.contains_key("TOKEN"));
         assert!(!env.env.contains_key("PRIVATE"));
         assert_eq!(env.env["HOST_ONLY"], "host-value");
+    }
+
+    /// A teardown `push_branch` with a token grant: awman's Git settings
+    /// reach the step container as literals, so its options pass the
+    /// caller-env deny-list that refused them when they were name-passed.
+    #[test]
+    fn push_grant_settings_are_container_literals_and_the_token_stays_name_passed() {
+        use crate::engine::container::{
+            options::ResolvedContainerOptions, phase_step::PhaseStepContainerSpec,
+        };
+        let mut grant = crate::engine::overlay::prerequisite_grants::GrantOverlays::none();
+        grant.identity_env = vec![("GIT_AUTHOR_NAME".into(), "Run".into())];
+        grant.env_literals = [
+            ("GIT_CONFIG_NOSYSTEM", "1"),
+            ("GIT_CONFIG_GLOBAL", "/dev/null"),
+            ("GIT_CONFIG_SYSTEM", "/dev/null"),
+            ("GIT_CONFIG_COUNT", "1"),
+            ("GIT_CONFIG_KEY_0", "credential.helper"),
+            ("GIT_CONFIG_VALUE_0", ""),
+            ("GIT_TERMINAL_PROMPT", "0"),
+            ("GIT_DIR", "/meta/isolated"),
+            ("GIT_WORK_TREE", "/work"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+        let token = crate::engine::auth::credential::SecretString::new("test-secret-grant");
+        grant.secret_env = vec![("AWMAN_GIT_TOKEN".into(), token.clone())];
+
+        let mut env = PhaseEnvironment::default();
+        // A user `env()` value or command secret of a grant name is replaced.
+        env.env.insert("GIT_DIR".into(), "/user/value".into());
+        env.secret_env
+            .push(("GIT_WORK_TREE".into(), SecretString::new("test-secret-x")));
+        env.add_grant(&grant);
+        assert!(
+            env.env.keys().all(|k| k == "GIT_AUTHOR_NAME"),
+            "{:?}",
+            env.env
+        );
+        assert!(env.secret_env.is_empty());
+        assert_eq!(env.literal_env["GIT_CONFIG_GLOBAL"], "/dev/null");
+        assert_eq!(env.literal_env["GIT_DIR"], "/meta/isolated");
+
+        // The workflow file's own step env cannot replace them.
+        let step_env = std::collections::HashMap::from([(
+            "GIT_CONFIG_GLOBAL".to_string(),
+            "/workflow/value".to_string(),
+        )]);
+        let spec = PhaseStepContainerSpec {
+            builtin_launch: None,
+            image: "fixture",
+            workdir: std::path::Path::new("/work"),
+            overlays: &[],
+            env: &env.env,
+            literal_env: &env.literal_env,
+            command: "true",
+            step_env: Some(&step_env),
+        };
+        let mut resolved = ResolvedContainerOptions::resolve(spec.options()).unwrap();
+        // As `ContainerRuntime::start_project_background` adds grant secrets.
+        resolved
+            .env_overrides
+            .extend(grant.secret_env.iter().cloned());
+        resolved.validate_caller_env().unwrap();
+        let literals: Vec<_> = resolved
+            .env_literal
+            .iter()
+            .filter(|l| l.key == "GIT_CONFIG_GLOBAL")
+            .map(|l| l.value.as_str())
+            .collect();
+        assert_eq!(literals, ["/dev/null"]);
+        assert_eq!(resolved.env_literal.len(), grant.env_literals.len());
+        let mut names: Vec<_> = resolved
+            .env_overrides
+            .iter()
+            .map(|(k, _)| k.as_str())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["AWMAN_GIT_TOKEN", "GIT_AUTHOR_NAME"]);
+        assert!(!format!("{:?}", spec.options()).contains("test-secret-grant"));
     }
 }

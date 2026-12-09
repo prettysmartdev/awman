@@ -143,6 +143,13 @@ impl DockerBackend {
 }
 
 impl ContainerBackend for DockerBackend {
+    super::host_cli_backend::host_cli_build_backend_ops!();
+    fn inspect(
+        &self,
+        handle: &AgentHandle,
+    ) -> Result<crate::engine::agent_runtime::execution::AgentDetail, EngineError> {
+        super::backend::inspect_from_listing(self, handle)
+    }
     fn project_resources_present(
         &self,
         project_id: crate::data::project::ProjectId,
@@ -457,8 +464,21 @@ impl ContainerBackend for DockerBackend {
         on_line: &mut dyn FnMut(&str),
     ) -> Result<(), EngineError> {
         request.require_runtime_build()?;
-
-        host_cli_backend::cli_build_image(self.cli(), request, on_line)
+        // The build runs with BuildKit forced on, so a CLI without it
+        // refuses rather than falling back to the classic builder; say why.
+        match host_cli_backend::cli_build_image(self.cli(), request, on_line) {
+            Err(EngineError::ImageBuildExitNonzero { .. })
+                if host_cli_backend::cli_buildx_available(&self.cli(), request.cancel.clone())
+                    == Some(false) =>
+            {
+                Err(EngineError::ImageBuilder(
+                    crate::engine::error::BuilderFailure::BuildKitUnavailable {
+                        builder: "Docker".into(),
+                    },
+                ))
+            }
+            other => other,
+        }
     }
 
     fn import_image(
@@ -519,41 +539,40 @@ impl ContainerBackend for DockerBackend {
     }
 
     fn image_home_dir(&self, tag: &str) -> Result<Option<String>, EngineError> {
-        Ok(docker_image_home_dir(self.cli(), tag))
+        docker_image_home_dir(self.cli(), tag)
     }
 }
 
-/// Read `HOME` from `tag`'s image config via `docker image inspect`. `None` when
-/// the image is missing, the CLI is unreachable, or no `HOME` is declared.
-fn docker_image_home_dir(cli: ContainerCli, tag: &str) -> Option<String> {
-    // Print one env entry per line so we can scan for `HOME=…` without
-    // parsing JSON. `docker image inspect` exits 0 even when User/Env are
-    // empty; the format expansion just produces nothing then.
-    let output = cli
-        .command()
-        .args([
-            "image",
-            "inspect",
-            "--format",
-            "{{range .Config.Env}}{{println .}}{{end}}",
-            tag,
-        ])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    for line in String::from_utf8_lossy(&output.stdout).lines() {
-        if let Some(rest) = line.strip_prefix("HOME=") {
-            let v = rest.trim();
-            if !v.is_empty() {
-                return Some(v.to_string());
-            }
+/// The image config line that carries its user, after its env lines.
+const IMAGE_USER_MARKER: &str = "awman-image-user:";
+
+/// `tag`'s effective home from `docker image inspect`
+/// ([`super::backend::effective_image_home`]). `None` when the image is
+/// missing; a CLI that cannot be run or fails is an error.
+fn docker_image_home_dir(cli: ContainerCli, tag: &str) -> Result<Option<String>, EngineError> {
+    // One env entry per line, then the user on a marked line, so neither
+    // needs JSON parsing. An unset User prints an empty marker line.
+    let format = format!(
+        "{{{{range .Config.Env}}}}{{{{println .}}}}{{{{end}}}}{IMAGE_USER_MARKER}{{{{.Config.User}}}}"
+    );
+    let Some(stdout) = super::image_metadata::inspect_stdout(
+        cli,
+        &["image", "inspect", "--format", &format, tag],
+    )?
+    else {
+        return Ok(None);
+    };
+    let stdout = String::from_utf8_lossy(&stdout);
+    let mut home = None;
+    let mut user = None;
+    for line in stdout.lines() {
+        if let Some(rest) = line.strip_prefix(IMAGE_USER_MARKER) {
+            user = Some(rest.trim().to_string());
+        } else if let Some(rest) = line.strip_prefix("HOME=") {
+            home = Some(rest.trim().to_string());
         }
     }
-    None
+    super::backend::effective_image_home(tag, home.as_deref(), user.as_deref()).map(Some)
 }
 
 // ─── Attach (re-attach into a foreign, already-running container) ───────────
@@ -1136,8 +1155,13 @@ pub(super) fn build_run_argv(
         });
     }
 
-    // Overlays / volume mounts.
-    for overlay in &options.overlays {
+    // Overlays / volume mounts, parents before children: a skill mounted
+    // inside the agent's settings directory must not be hidden by that
+    // directory's later mount. Docker sorts by destination itself; the Apple
+    // runtime mounts in argv order.
+    let mut overlays: Vec<_> = options.overlays.iter().collect();
+    overlays.sort_by(|a, b| a.container_path.cmp(&b.container_path));
+    for overlay in overlays {
         args.push("-v".into());
         let suffix = match overlay.permission {
             crate::engine::container::options::OverlayPermission::ReadOnly => ":ro",
@@ -1267,7 +1291,7 @@ pub(super) fn build_run_argv(
     // The agent's own argv tail, shared with Apple (same builder) and builtin.
     // ACP launches are complete at the entrypoint (`cline --acp`): everything an
     // ACP agent needs travels over the JSON-RPC channel, so the tail carries
-    // only the user's own `agentFlags`.
+    // only the user's own `agents.flags`.
     // A tool list the agent has no flag for refuses the launch (fail closed).
     Ok(AgentArgv::from_options(options)?.append_to(args))
 }
@@ -1493,6 +1517,48 @@ mod command_secrets_tests {
                 "test-secret-caller-provider".into()
             )]
         );
+    }
+}
+
+#[cfg(test)]
+mod mount_order_tests {
+    use super::*;
+    use crate::engine::container::options::{OverlayPermission, OverlaySpec};
+
+    /// A skill nested in the agent's settings directory is mounted after it
+    /// (the Apple runtime applies mounts in argv order), whatever the host
+    /// paths sort as: a skill under `/Users` precedes a settings copy under
+    /// `/private/var` by host path.
+    #[test]
+    fn nested_mounts_follow_their_parent_whatever_the_host_order() {
+        let mount = |host: &str, guest: &str, permission| OverlaySpec {
+            host_path: host.into(),
+            container_path: guest.into(),
+            permission,
+        };
+        let options = ResolvedContainerOptions {
+            overlays: vec![
+                mount(
+                    "/Users/me/.awman/skills/.library/kpsh/skills/alpha",
+                    "/root/.claude/skills/alpha",
+                    OverlayPermission::ReadOnly,
+                ),
+                mount(
+                    "/private/var/tmp/awman-agent-settings",
+                    "/root/.claude",
+                    OverlayPermission::ReadWrite,
+                ),
+            ],
+            ..Default::default()
+        };
+        let argv = build_run_argv(
+            &ContainerName::new("test"),
+            &ImageRef("test-image".into()),
+            &options,
+        )
+        .unwrap();
+        let position = |needle: &str| argv.iter().position(|a| a.ends_with(needle)).unwrap();
+        assert!(position(":/root/.claude") < position(":/root/.claude/skills/alpha:ro"));
     }
 }
 

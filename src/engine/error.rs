@@ -26,6 +26,21 @@ pub struct MergeFailedDetail {
     pub output: String,
 }
 
+/// The stage of an image preparation that [`EngineError::ImageStageFailed`]
+/// names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImageStage {
+    /// Building the image into its source store.
+    Build,
+    /// Acquiring the image from its source and installing it.
+    Import,
+    /// The image cannot be imported as configured (a single-image default
+    /// source asked for another agent's image, say).
+    Refused,
+    /// Preparation finished, but the runtime has no image under the tag.
+    Missing,
+}
+
 /// Retry classification assigned by an image source before diagnostics are formatted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ImageRetryClass {
@@ -283,6 +298,27 @@ pub enum EngineError {
     #[error("invalid configuration: {0}")]
     Config(String),
 
+    #[error(transparent)]
+    SkillMaskRefused(#[from] crate::engine::container::options::SkillMaskRefusal),
+
+    /// An agent's host settings could not be delivered.
+    #[error("{agent} host settings (~/{relative}): {source}")]
+    HostSettings {
+        agent: String,
+        relative: String,
+        source: Box<EngineError>,
+    },
+
+    /// A host entry the copy's security contract refuses (security.md "Host
+    /// settings delivery"), named with the reason and the fix.
+    #[cfg(unix)]
+    #[error("{} {reason}", path.display())]
+    HostEntryRefused {
+        path: std::path::PathBuf,
+        #[source]
+        reason: crate::data::fs::safe_tree::StableReadError,
+    },
+
     #[error(
         "container runtime '{binary}' not found on PATH; {}",
         container_runtime_install_hint(binary)
@@ -305,6 +341,127 @@ pub enum EngineError {
         exit_code: i32,
         output: String,
     },
+
+    /// A custom definition's image failed: the cause, then the definition's
+    /// `[image]` install steps to check.
+    #[error(
+        "{source}\nCheck [image] in {}: smoke binary '{binary}' must be on PATH. Install steps:\n{}",
+        definition.display(),
+        install.iter().map(|step| format!("  {step}")).collect::<Vec<_>>().join("\n")
+    )]
+    CustomAgentImageFailed {
+        source: Box<EngineError>,
+        definition: PathBuf,
+        binary: String,
+        install: Vec<String>,
+    },
+
+    /// A setup root's project base image did not build.
+    #[error("the project base image {tag} could not be built: {source}")]
+    BaseImageBuildFailed {
+        tag: String,
+        source: Box<EngineError>,
+    },
+
+    /// A session image that was not installed could not be built, so there
+    /// is no image to fall back to. `agent` is `None` for the project base.
+    /// The text is one bounded line naming why (the last build output line).
+    #[error(
+        "failed to build {}: {}",
+        match agent {
+            Some(agent) => format!("agent image {tag} for '{agent}'"),
+            None => format!("project image {tag}"),
+        },
+        crate::engine::agent::image_freshness::failure_reason(source)
+    )]
+    ImageBuildFailed {
+        tag: String,
+        agent: Option<String>,
+        source: Box<EngineError>,
+    },
+
+    /// Preparing a run could not establish what is installed under `tag`:
+    /// an unreadable image is neither fresh nor safely reusable, so the run
+    /// fails closed rather than treating it as absent or current.
+    #[error(
+        "could not verify image {tag} for this run ({source}); check that the container runtime \
+         is reachable and try again"
+    )]
+    ImageUnverifiable {
+        tag: String,
+        source: Box<EngineError>,
+    },
+
+    /// A stage of preparing `agent`'s image (`tag`; the base image of the
+    /// family when `agent` is `None`) failed or was refused. `reason` is
+    /// that stage's one-line diagnostic, as its progress row showed it.
+    #[error(
+        "{} {}: {reason}",
+        match stage {
+            ImageStage::Build => "failed to build",
+            ImageStage::Import => "failed to import",
+            ImageStage::Refused => "cannot import",
+            ImageStage::Missing => "cannot use",
+        },
+        match agent {
+            Some(agent) => format!("image for agent '{agent}' ({tag})"),
+            None => format!("base image {tag}"),
+        }
+    )]
+    ImageStageFailed {
+        agent: Option<String>,
+        tag: String,
+        stage: ImageStage,
+        reason: String,
+    },
+
+    /// `agent`'s image (`tag`) has no usable source in configuration. The
+    /// text names the configuration keys and files that give it one.
+    #[error("{guidance}")]
+    ImageSourceMissing {
+        agent: String,
+        tag: String,
+        guidance: String,
+    },
+
+    /// Building a session's images needs its project Dockerfile.
+    #[error("no project Dockerfile at {}; cannot build {tag}", path.display())]
+    ProjectDockerfileMissing { path: PathBuf, tag: String },
+
+    /// A Dockerfile-backed agent has no recipe to build its image from.
+    #[error(
+        "agent '{agent}' has no Dockerfile (expected {}); run `awman ready --agent {agent}` to \
+         generate it",
+        path.display()
+    )]
+    AgentDockerfileMissing { agent: String, path: PathBuf },
+
+    /// A build recipe or its ignore file could not be read, or its content
+    /// cannot be staged: agent-writable setup is read bounded, as a regular
+    /// file, never through a link or a reparse point in any component.
+    #[error("build recipe {} cannot be used: {source}", path.display())]
+    ImageRecipeUnusable {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+
+    /// A generated agent recipe could not be written below its root.
+    #[error("cannot write agent recipe {}: {source}", path.display())]
+    AgentRecipeUnwritable {
+        path: PathBuf,
+        #[source]
+        source: crate::data::fs::repo_tree::RepoTreeError,
+    },
+
+    /// A write or read below a setup root refused or failed.
+    #[error(transparent)]
+    RepoTree(#[from] crate::data::fs::repo_tree::RepoTreeError),
+
+    /// A final local Docker source condition (stopped, unreadable or invalid
+    /// socket), out of the generic I/O carrier it is detected in.
+    #[error(transparent)]
+    LocalDockerUnavailable(#[from] crate::engine::oci::docker_engine::LocalDockerUnavailable),
 
     // ── squad daemon lifecycle (WI 0113 F-02) ─────────────────────────────
     //
@@ -347,6 +504,15 @@ pub enum EngineError {
         operation: &'static str,
     },
 
+    /// The image's user has no home awman can know (a non-root user without
+    /// an absolute `HOME`; on builtin, also none in `/etc/passwd`), so awman
+    /// cannot know where the agent reads its settings and credentials.
+    #[error(
+        "image {image} has no absolute effective HOME for its user: set \
+         `ENV HOME=/path` in its Dockerfile and rebuild it"
+    )]
+    ImageHomeUnknown { image: String },
+
     // ── Remote HTTP transport (WI 0114 F-28) ──────────────────────────────
     // The strings match `CommandError`'s twins exactly: Layer 2 maps these
     // onto them in `From<EngineError> for CommandError`, so a transport
@@ -358,7 +524,7 @@ pub enum EngineError {
     #[error("remote connection refused: {0}")]
     RemoteConnectionRefused(String),
 
-    #[error("remote returned status {status}: {body}")]
+    #[error("remote returned HTTP {status}: {body}")]
     RemoteHttpStatus { status: u16, body: String },
 
     #[error("malformed SSE event from remote: {0}")]
@@ -387,20 +553,6 @@ pub enum EngineError {
          replace awman's embedded runtime. Unset {variable} and retry."
     )]
     AmbientRuntimeOverride { variable: String },
-
-    /// A session's repo `builtin.stateDir` names a different directory than
-    /// the one this process's builtin runtime uses. The state directory is
-    /// process-wide, so that session's launch is refused rather than silently
-    /// run under the process's directory.
-    #[error(
-        "invalid configuration: this repository's builtin.stateDir resolves to {}, but this \
-         awman process uses the builtin state directory {}; the state directory is \
-         process-wide. Remove the repository's builtin.stateDir or set it to {}.",
-        session.display(),
-        process.display(),
-        process.display()
-    )]
-    BuiltinStateDirMismatch { process: PathBuf, session: PathBuf },
 
     /// A final workspace or Git mount does not fit the session's authorized
     /// mount boundary. Refused before any container or VM exists.
@@ -667,6 +819,12 @@ pub enum EngineError {
         "custom agent '{name}' runs only on container runtimes (runtime.kind docker, apple or builtin); '{runtime}' is not supported for custom agents yet"
     )]
     CustomAgentRuntimeUnsupported { name: String, runtime: String },
+    /// A command-layer error met inside the engine (the workflow step
+    /// factory, a launch audit, a setup hook), kept with its type: Layer 1
+    /// cannot name the caller's error type. `From<CommandError>` builds it,
+    /// and `CommandError::from` hands the command error back unchanged.
+    #[error(transparent)]
+    Caller(Box<dyn std::error::Error + Send + Sync + 'static>),
     #[error("{0}")]
     Other(String),
 }
@@ -751,6 +909,13 @@ pub enum BuilderFailure {
          store images in that Engine; awman builds only with the `docker` driver"
     )]
     UnsupportedBuildxDriver { endpoint: String, driver: String },
+
+    #[error(
+        "{builder} cannot build with BuildKit: `docker buildx` is missing or broken. awman builds \
+         images only with BuildKit, never the classic builder; install the Docker Buildx plugin \
+         (part of Docker Desktop; the `docker-buildx-plugin` package on Linux) and retry"
+    )]
+    BuildKitUnavailable { builder: String },
 
     #[error("`docker buildx inspect default` failed for {endpoint} (exit {exit_code}): {output}")]
     BuildxInspectFailed {
@@ -849,7 +1014,8 @@ impl EngineError {
     /// `aspec/uxui/cli.md`: 3 only when a Docker or Apple Containers CLI
     /// backend is missing or failing, 2 for input/runtime refusals, 4 for missing
     /// agents, and 1 for other engine failures. It
-    /// lives beside `Display` so every frontend reads the same mapping.
+    /// lives beside `Display` so every frontend reads the same mapping, and
+    /// is exhaustive on purpose: a new variant must pick its class here.
     pub fn exit_code(&self) -> u8 {
         match self {
             // A referenced agent that does not exist is "resource missing",
@@ -868,18 +1034,166 @@ impl EngineError {
             | EngineError::SbxSandboxBusy { .. }
             | EngineError::AgentDefinitionUntrusted { .. }
             | EngineError::CustomAgentRuntimeUnsupported { .. }
-            // A contradictory mode selector is invalid usage (WI 0070).
-            | EngineError::AgentModeConflict { .. } => 2,
-            // A refused or failed in-place catalog upgrade is an ordinary
-            // engine failure, never "Docker is missing" (3).
-            EngineError::BuiltinCatalogMismatch { .. }
+            // A contradictory or unsupported mode selection is invalid usage
+            // (WI 0070), refused before anything is prepared.
+            | EngineError::AgentModeConflict { .. }
+            | EngineError::AgentModeUnsupported { .. } => 2,
+            // A workflow definition the user must fix is invalid usage; any
+            // other Layer 0 failure is an engine failure.
+            EngineError::Data(e) => e.exit_code(),
+            // Every other engine failure, including a refused or failed
+            // in-place catalog upgrade (never "Docker is missing", 3) and a
+            // failed sandbox policy apply.
+            EngineError::ProjectPlanMissing
+            | EngineError::ProjectPromptUndeliverable { .. }
+            | EngineError::ProjectAgentDirsUnsupported { .. }
+            | EngineError::ProjectWorkspace(..)
+            | EngineError::NativeResumeUnsupported { .. }
+            | EngineError::ExecutionStreamFailed { .. }
+            | EngineError::Io { .. }
+            | EngineError::Git(..)
+            | EngineError::GitLocalTimeout
+            | EngineError::GitAuth { .. }
+            | EngineError::GitTransport { .. }
+            | EngineError::GitRejected { .. }
+            | EngineError::MergeFailed(..)
+            | EngineError::MergeRefConflict { .. }
+            | EngineError::AgentTerminalStarting { .. }
+            | EngineError::Sandbox(..)
+            | EngineError::AcpUnsupported { .. }
+            | EngineError::Acp(..)
+            | EngineError::AcpOverflow { .. }
+            | EngineError::OptionVariantMismatch { .. }
+            | EngineError::ContainerImageNotFound { .. }
+            | EngineError::ConflictingOptions(..)
+            | EngineError::MissingRequiredOption(..)
+            | EngineError::OptionNotSupportedByBackend { .. }
+            | EngineError::BackendUnsupportedOnPlatform { .. }
+            | EngineError::SbxPolicyApplyFailed { .. }
+            | EngineError::InvalidAdvanceAction(..)
+            | EngineError::UnsupportedWorkflowSchemaVersion { .. }
+            | EngineError::WorkflowResumeIncompatible(..)
+            | EngineError::PlanModeUnsupported { .. }
+            | EngineError::NativePlanRouteUnsupported { .. }
+            | EngineError::AgentRequiresProjectImage { .. }
+            | EngineError::Network(..)
+            | EngineError::ImageSourceFailure { .. }
+            | EngineError::Auth(..)
+            | EngineError::Config(..)
+            | EngineError::SkillMaskRefused(..)
+            | EngineError::HostSettings { .. }
+            | EngineError::AgentDockerfileDownloadFailed { .. }
+            | EngineError::AgentImageBuildFailed { .. }
+            | EngineError::ImageBuildExitNonzero { .. }
+            | EngineError::CustomAgentImageFailed { .. }
+            | EngineError::BaseImageBuildFailed { .. }
+            | EngineError::RepoTree(..)
+            | EngineError::LocalDockerUnavailable(..)
+            | EngineError::SquadRuntimeUnsupported { .. }
+            | EngineError::SquadDaemonConflict(..)
+            | EngineError::SquadDaemonStartup(..)
+            | EngineError::SquadDaemonUnreachable(..)
+            | EngineError::NotImplemented(..)
+            | EngineError::UnsupportedOnRuntime { .. }
+            | EngineError::ImageHomeUnknown { .. }
+            | EngineError::RemoteTimeout
+            | EngineError::RemoteConnectionRefused(..)
+            | EngineError::RemoteHttpStatus { .. }
+            | EngineError::MalformedSseEvent(..)
+            | EngineError::RemoteTransport(..)
+            | EngineError::RemoteProtocol(..)
+            | EngineError::BuiltinRuntimeUnavailable { .. }
+            | EngineError::AmbientRuntimeOverride { .. }
+            | EngineError::MountOutsideAuthority { .. }
+            | EngineError::MountAuthorityRevalidationRequired { .. }
+            | EngineError::ToolRestrictionFlagMissing { .. }
+            | EngineError::YoloDisallowedToolsUnsupported { .. }
+            | EngineError::UnsupportedImageSource { .. }
+            | EngineError::ImageSourceBlocked { .. }
+            | EngineError::ImageSourceUnconfigured { .. }
+            | EngineError::ImageDigestMismatch { .. }
+            | EngineError::ImagePlatformMismatch { .. }
+            | EngineError::ImageArchiveRejected { .. }
+            | EngineError::InsufficientDiskSpace { .. }
+            | EngineError::UnsupportedResourceRequest { .. }
+            | EngineError::SocketPathTooLong { .. }
+            | EngineError::WorkerProtocolMismatch { .. }
+            | EngineError::BuiltinCatalogMismatch { .. }
             | EngineError::BuiltinCatalogUpgradeBlocked { .. }
             | EngineError::BuiltinCatalogBackupExists { .. }
-            | EngineError::MergeRefConflict { .. } => 1,
-            // A failed policy apply is an engine failure of this launch.
-            EngineError::SbxPolicyApplyFailed { .. } => 1,
-            _ => 1,
+            | EngineError::BuiltinAgentReplaced { .. }
+            | EngineError::BuiltinTargetUnreleased { .. }
+            | EngineError::BuiltinAttachUnavailable { .. }
+            | EngineError::BuiltinImageNotImported { .. }
+            | EngineError::BuiltinImageNeedsPreparation { .. }
+            | EngineError::BuiltinBlockingContextUnsupported
+            | EngineError::BuiltinSandboxExists { .. }
+            | EngineError::ImageNotCached { .. }
+            | EngineError::SourceImageNotFound { .. }
+            | EngineError::AppleImageStoreFailed { .. }
+            | EngineError::AppleImageContentMissing { .. }
+            | EngineError::ImageAcquisitionCancelled
+            | EngineError::ImageBuildTimedOut
+            | EngineError::BuilderUnavailable { .. }
+            | EngineError::ImageBuilder(..)
+            | EngineError::AgentDefinitionInvalid { .. }
+            | EngineError::Caller(..)
+            | EngineError::Other(..) => 1,
+            #[cfg(unix)]
+            EngineError::HostEntryRefused { .. } => 1,
+            // An image that did not become ready is an ordinary engine
+            // failure: the runtime answered (a missing or failing runtime CLI
+            // is `Container`/`ContainerRuntimeUnavailable`, 3).
+            EngineError::ImageBuildFailed { .. }
+            | EngineError::ImageUnverifiable { .. }
+            | EngineError::ImageStageFailed { .. }
+            | EngineError::ImageSourceMissing { .. }
+            | EngineError::ProjectDockerfileMissing { .. }
+            | EngineError::AgentDockerfileMissing { .. }
+            | EngineError::ImageRecipeUnusable { .. }
+            | EngineError::AgentRecipeUnwritable { .. } => 1,
         }
+    }
+
+    /// Whether this error, returned while making an agent image ready, is a
+    /// failure to provide the image (its recipe, base, build, source,
+    /// import or verification), as opposed to a cancellation, a definition
+    /// or trust refusal, or a runtime outage.
+    pub fn is_image_failure(&self) -> bool {
+        matches!(
+            self,
+            EngineError::AgentRequiresProjectImage { .. }
+                | EngineError::ContainerImageNotFound { .. }
+                | EngineError::ImageSourceFailure { .. }
+                | EngineError::AgentDockerfileDownloadFailed { .. }
+                | EngineError::AgentImageBuildFailed { .. }
+                | EngineError::ImageBuildExitNonzero { .. }
+                | EngineError::CustomAgentImageFailed { .. }
+                | EngineError::BaseImageBuildFailed { .. }
+                | EngineError::ImageBuildFailed { .. }
+                | EngineError::ImageUnverifiable { .. }
+                | EngineError::ImageStageFailed { .. }
+                | EngineError::ImageSourceMissing { .. }
+                | EngineError::ProjectDockerfileMissing { .. }
+                | EngineError::AgentDockerfileMissing { .. }
+                | EngineError::ImageRecipeUnusable { .. }
+                | EngineError::AgentRecipeUnwritable { .. }
+                | EngineError::UnsupportedImageSource { .. }
+                | EngineError::ImageSourceBlocked { .. }
+                | EngineError::ImageSourceUnconfigured { .. }
+                | EngineError::ImageDigestMismatch { .. }
+                | EngineError::ImagePlatformMismatch { .. }
+                | EngineError::ImageArchiveRejected { .. }
+                | EngineError::BuiltinImageNotImported { .. }
+                | EngineError::BuiltinImageNeedsPreparation { .. }
+                | EngineError::ImageNotCached { .. }
+                | EngineError::SourceImageNotFound { .. }
+                | EngineError::AppleImageStoreFailed { .. }
+                | EngineError::AppleImageContentMissing { .. }
+                | EngineError::ImageBuildTimedOut
+                | EngineError::BuilderUnavailable { .. }
+                | EngineError::ImageBuilder(_)
+        )
     }
 
     /// A requested native plan mode this agent or route cannot deliver (WI

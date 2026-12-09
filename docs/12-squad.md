@@ -276,17 +276,57 @@ awman squad add --name issue-triage --description "…" \
 
 Answering "no more" to everything writes no file at all.
 
-Keys the task file omits are inherited from the repo and global files, so a task can
-narrow its agent pool while keeping the standing `guidance` every task gets; see
+A key the task file sets wins for that task. The agents, models and leader
+it omits come from the `.awman/config.json` of the repository or directory the
+task runs in, then the global file. `workflows.dynamic.guidance` is read from
+the global file and the task file only (the task's entries add to the global
+ones), so a task can narrow its agent pool while keeping the standing
+`guidance` every task gets; see
 [Configuration: Per-task squad settings](07-configuration.md#per-task-squad-settings).
+To change a setting for one task, write it to the task's file, which always
+wins for that task:
 
-Every agent in the task's effective pool is prepared before the leader launches,
-so it can choose one for a workflow step without pausing later for image setup.
+```sh
+awman config set workflows.dynamic.defaultLeader claude::claude-opus-4-8 --task issue-triage
+```
+
+The leader is the task's own agent, else the effective
+`workflows.dynamic.defaultLeader`, else your default agent (`agents.default`).
+Its model is the task's own, else the default leader's, else the first model
+the pool lists for that agent (again regardless of case). A `defaultLeader`
+that is not `agent::model` fails the run naming the file (or environment
+variable) it came from and the command that fixes it for the task,
+`awman config set workflows.dynamic.defaultLeader <agent::model> --task <task>`;
+a task with no leader at all fails naming `awman squad edit <task>` and the
+two `awman config set … --task <task>` commands that would supply one (use
+`--global` instead to set it for every task). When the leader that
+`defaultLeader` chose cannot run (its definition is refused, or its agent
+cannot be admitted), the error says the leader is set by that key and file,
+and names the `--task` and `squad edit` commands that choose another. If an image build fails while a run prepares its images, the run
+fails with the build's own error and the path of its build log.
+
+The leader is offered exactly the agents in the task's effective pool, or,
+when there is no pool, every agent with a Dockerfile in the task's repository
+or image context. In a repository task every agent in a pool from the task or
+repository file needs its `.awman/Dockerfile.<agent>` (`awman init --agent
+<agent>` creates it); an agent in the global pool with no Dockerfile in the
+repository is skipped with a warning, and when the global pool lists none the
+leader is offered every agent with a Dockerfile, as a dynamic workflow
+does. A
+directory task writes its own recipes, so its pool only needs agents awman
+knows: the first run with a pool prepares every pool agent, and a recipe in
+the task context that the pool does not list is neither offered nor built.
+Every offered agent is prepared before the leader launches, so it can choose
+one for a workflow step without pausing later for image setup. The generated
+workflow's images are made ready once per run, so a failed rebuild is
+attempted and reported once.
 On Docker and Apple Containers, fresh images are reused; stale or unlabelled
 images are rebuilt, and missing images are built. If a refresh of an existing
 image fails, the run keeps that image and records a stale-image warning. The
 warning is marked in run history and explained in the run detail. On importing
-runtimes, images are acquired from the configured source instead.
+runtimes, images are acquired from the configured source. With builtin's
+builder enabled and a local `apple-local` or `docker-local` source, squad
+builds missing or stale images in that store before importing them.
 
 ### Task workspaces
 
@@ -346,6 +386,11 @@ Directory-task images use task-specific tags, such as
 `awman-squad-<name>:latest` and `awman-squad-<name>-<agent>:latest`. A custom
 workspace that is a Git repository continues to use that repository's image
 context and tags.
+
+Older agent recipes that still name `awman-workspace:latest` as their base
+use the current task's base image when built, including with builtin's local
+builder. Your saved Dockerfiles are preserved; no registry copy of that old
+base image is required.
 
 Whether the task uses the default workspace or a custom path, the durable
 task workspace is also available to its containers through the
@@ -992,7 +1037,7 @@ guardrails to every run rather than leaving them optional:
   clear error naming the configured runtime. Use `docker`, `apple` or `builtin`
   (below) instead. Terminal viewers (`attach` and `squad attach`) connect to an
   already-running daemon and do not probe the viewer's local runtime.
-- **The experimental builtin runtime (`runtime.kind` `builtin`; Apple Silicon, or Linux x86_64 with KVM) works with squad, with limits.** Squad runs its agents there and serves their terminals through the daemon, as on other runtimes. Its tasks need imported images. Squad evaluates images by importing them from the configured source; it does not build on its own. Prepare them first with `awman ready` (with `runtime.builtin.builder.enabled` and a local `docker-local` or `apple-local` source, `ready` builds then imports; `awman ready --build` forces a refresh). Registry, archive and remote Docker sources are import-only. Like Apple Containers, a builtin session can be reattached only while the awman process that launched it (the squad daemon, for squad tasks) is still running; if the daemon exits, the agent VMs it launched stop with it. On macOS the squad daemon runs in the background under launchd, so macOS may ask for folder access again after every awman upgrade if a task's workspace is under `~/Desktop`, `~/Documents` or another protected folder; see [The macOS binary, Gatekeeper and permissions](11-runtimes.md#the-macos-binary-gatekeeper-and-permissions). See [Runtimes: Builtin microVM](11-runtimes.md#builtin-microvm-experimental).
+- **The experimental builtin runtime (`runtime.kind` `builtin`; Apple Silicon, or Linux x86_64 with KVM) works with squad, with limits.** Squad runs its agents there and serves their terminals through the daemon, as on other runtimes. Its tasks need imported images. Squad imports images from the configured source. With `runtime.builtin.builder.enabled` and a local `docker-local` or `apple-local` source, it builds missing or stale task images before importing them. With the builder disabled, prepare the source images before running the task. Registry, archive and remote Docker sources are import-only. Like Apple Containers, a builtin session can be reattached only while the awman process that launched it (the squad daemon, for squad tasks) is still running; if the daemon exits, the agent VMs it launched stop with it. On macOS the squad daemon runs in the background under launchd, so macOS may ask for folder access again after every awman upgrade if a task's workspace is under `~/Desktop`, `~/Documents` or another protected folder; see [The macOS binary, Gatekeeper and permissions](11-runtimes.md#the-macos-binary-gatekeeper-and-permissions). See [Runtimes: Builtin microVM](11-runtimes.md#builtin-microvm-experimental).
 
 ---
 

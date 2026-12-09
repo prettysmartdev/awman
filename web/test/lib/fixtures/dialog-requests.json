@@ -5,11 +5,6 @@
     "body": "Push wi-0159 to origin?"
   },
   {
-    "kind": "yes_no_cancel",
-    "title": "Save changes?",
-    "body": "Keep the worktree?"
-  },
-  {
     "kind": "text_input",
     "title": "Branch name",
     "prompt": "New branch:",
@@ -58,63 +53,52 @@
   },
   {
     "kind": "workflow_control_board",
+    "title": "Workflow Control",
     "step_name": "implement",
-    "can_launch_next": true,
-    "can_continue_current": false,
-    "can_restart": true,
-    "can_go_back": false,
-    "can_finish": true,
-    "continue_unavailable_reason": "next step uses a different agent",
-    "cancel_to_previous_unavailable_reason": null,
-    "finish_workflow_unavailable_reason": null,
-    "restart_unavailable_reason": null,
+    "failed": false,
+    "choices": [
+      { "choice": "launch_next", "label": "Next: new container", "available": true },
+      { "choice": "continue_current", "label": "Next: same container", "available": false, "unavailable_reason": "next step uses a different agent" },
+      { "choice": "restart_current", "label": "Restart current step", "available": true },
+      { "choice": "cancel_to_previous", "label": "Cancel to previous step", "available": false },
+      { "choice": "finish_workflow", "label": "Finish workflow", "available": true },
+      { "choice": "pause", "label": "Pause", "available": true },
+      { "choice": "abort", "label": "Abort", "available": true }
+    ],
     "can_dismiss": true,
-    "launch_next_label": null,
+    "dismiss_label": "Dismiss",
     "focused_step_name": "implement",
     "parallel_peer_count": 0,
     "parallel_peers_running": 0,
     "failure_lines": [],
-    "retry_failed_step": null,
     "in_parallel_group": false
-  },
-  {
-    "kind": "workflow_yolo_countdown",
-    "step_name": "implement",
-    "remaining_secs": 42,
-    "countdown_kind": "stuck_step"
   },
   {
     "kind": "workflow_step_confirm",
     "completed_step": "plan",
-    "next_step": "implement"
-  },
-  {
-    "kind": "agent_setup",
-    "agent_name": "codex",
-    "image_only": false,
-    "has_fallback": true,
-    "fallback_name": "claude"
+    "next_step": "implement",
+    "title": "Step Complete",
+    "question": "Step 'plan' done. Advance to 'implement'?",
+    "choices": [
+      { "choice": "launch_next", "label": "Advance to 'implement'", "available": true },
+      { "choice": "open_control_board", "label": "Workflow control board", "available": true }
+    ],
+    "dismiss_label": "Pause"
   },
   {
     "kind": "mount_scope",
     "git_root": "/Users/me/src/awman",
-    "cwd": "/Users/me/src/awman/web"
-  },
-  {
-    "kind": "agent_auth",
-    "agent_name": "claude",
-    "env_vars": [
-      "ANTHROPIC_API_KEY"
-    ]
-  },
-  {
-    "kind": "quit_confirm"
-  },
-  {
-    "kind": "close_tab_confirm"
-  },
-  {
-    "kind": "workflow_cancel_confirm"
+    "cwd": "/Users/me/src/awman/web",
+    "prompt": {
+      "title": "Mount scope",
+      "body": "The working directory /Users/me/src/awman/web is below the Git root /Users/me/src/awman. Which should the container mount?",
+      "choices": [
+        { "key": "r", "label": "Mount the Git root", "value": "mount_git_root" },
+        { "key": "c", "label": "Mount the current directory only", "value": "mount_current_dir_only" },
+        { "key": "a", "label": "Abort", "value": "abort" }
+      ],
+      "default_on_dismiss": "abort"
+    }
   },
   {
     "kind": "config_show",
@@ -127,6 +111,8 @@
         "read_only": false,
         "global_writable": true,
         "repo_writable": true,
+        "project": "",
+        "project_writable": false,
         "value_hint": null,
         "shape": "scalar"
       },
@@ -138,6 +124,8 @@
         "read_only": false,
         "global_writable": true,
         "repo_writable": true,
+        "project": "",
+        "project_writable": false,
         "value_hint": null,
         "shape": {
           "map_header": {
@@ -153,6 +141,8 @@
         "read_only": false,
         "global_writable": true,
         "repo_writable": true,
+        "project": "",
+        "project_writable": false,
         "value_hint": "text",
         "shape": "map_entry"
       }
@@ -164,10 +154,6 @@
       "global": true,
       "reason": "unknown agent"
     }
-  },
-  {
-    "kind": "loading",
-    "title": "Building image…"
   },
   {
     "kind": "custom",
@@ -186,7 +172,8 @@
         "k",
         "Keep"
       ]
-    ]
+    ],
+    "dismiss_label": "Keep"
   },
   {
     "kind": "review",
@@ -209,6 +196,7 @@
     "gated_keys": [
       "a"
     ],
+    "candidates": false,
     "dismiss_label": "Decline"
   },
   {
@@ -226,7 +214,8 @@
       ]
     ],
     "gated_keys": [],
-    "dismiss_label": null
+    "candidates": false,
+    "dismiss_label": "Cancel"
   },
   {
     "kind": "review",
@@ -320,13 +309,7 @@
       ]
     ],
     "gated_keys": [],
+    "candidates": false,
     "dismiss_label": "Continue"
-  },
-  {
-    "kind": "key_setup_notice",
-    "title": "Squad key",
-    "body": "Save this key now.",
-    "copy_key": "sk_example",
-    "copy_zshrc_snippet": "export AWMAN_SQUAD_KEY=sk_example"
   }
 ]

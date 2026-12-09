@@ -189,7 +189,7 @@ fn claude_trust_and_prompt_carriers_use_the_actual_plan_without_changing_host_se
         let trust = resolved
             .overlays
             .iter()
-            .find(|m| m.container_path == Path::new("/home/awman/.claude.json"))
+            .find(|m| m.container_path == Path::new("/home/awman/.claude"))
             .unwrap();
         assert_eq!(
             trust.permission,
@@ -197,7 +197,8 @@ fn claude_trust_and_prompt_carriers_use_the_actual_plan_without_changing_host_se
         );
         assert_ne!(trust.host_path, s.home().join(".claude.json"));
         let value: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(&trust.host_path).unwrap()).unwrap();
+            serde_json::from_slice(&std::fs::read(trust.host_path.join(".claude.json")).unwrap())
+                .unwrap();
         for path in [
             "/workspace/repos/api",
             "/workspace/repos/web",
@@ -212,5 +213,131 @@ fn claude_trust_and_prompt_carriers_use_the_actual_plan_without_changing_host_se
         assert!(prompt.contains("/workspace/repos/web"));
         assert!(!prompt.contains(s.root().to_str().unwrap()));
         assert_eq!(resolved.read_only_workspace, access.is_read_only());
+    }
+}
+
+#[cfg(unix)] // secure session config copying (host settings) is Unix-only
+#[test]
+fn native_trust_covers_every_repository_and_config_supports_atomic_replacement() {
+    use awman::engine::container::options::{OverlayPermission, YoloMode};
+    let s = crate::support::sandbox("command::project::prompt::native_trust_covers_every_repository_and_config_supports_atomic_replacement");
+    let f = fixture(&s, true, true);
+    let p = plan(&f, WorkspaceAccess::ReadWrite);
+    let engine = AgentEngine::new(
+        Arc::new(OverlayEngine::new(&f.session).unwrap()),
+        Arc::new(Runtime::new(true)),
+    );
+    for (agent, source, runtime_file, content) in [
+        (
+            "codex",
+            ".codex/config.toml",
+            ".codex/config.toml",
+            "approval_policy = 'on-request'\n[projects.'/']\ntrust_level = 'trusted'\n",
+        ),
+        (
+            "claude",
+            ".claude.json",
+            ".claude/.claude.json",
+            r#"{"theme":"dark","projects":{"/":{"hasTrustDialogAccepted":true}}}"#,
+        ),
+        (
+            "copilot",
+            ".copilot/config.json",
+            ".copilot/config.json",
+            r#"{"theme":"dark","trustedFolders":["/"]}"#,
+        ),
+        (
+            "antigravity",
+            ".gemini/antigravity-cli/settings.json",
+            ".gemini/antigravity-cli/settings.json",
+            r#"{"theme":"dark","trustedWorkspaces":["/"]}"#,
+        ),
+    ] {
+        let host = s.home().join(source);
+        std::fs::create_dir_all(host.parent().unwrap()).unwrap();
+        std::fs::write(&host, content).unwrap();
+        for yolo in [YoloMode::Disabled, YoloMode::Enabled] {
+            let options = engine
+                .build_options(
+                    &f.session,
+                    &AgentName::new(agent).unwrap(),
+                    &AgentRunOptions {
+                        workspace_plan: Some(p.clone()),
+                        yolo: Some(yolo),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            let mut resolved = ResolvedContainerOptions::resolve_in(options, &f.env).unwrap();
+            let guest = Path::new("/home/awman").join(runtime_file);
+            assert!(!resolved.overlays.iter().any(|m| m.container_path == guest));
+            let mount = resolved
+                .overlays
+                .iter()
+                .find(|m| guest.starts_with(&m.container_path))
+                .unwrap();
+            assert_eq!(mount.permission, OverlayPermission::ReadWrite);
+            assert!(mount.host_path.is_dir());
+            let config = mount
+                .host_path
+                .join(guest.strip_prefix(&mount.container_path).unwrap());
+            let text = std::fs::read_to_string(&config).unwrap();
+            let expected: Vec<_> = std::iter::once(p.primary_cwd().to_path_buf())
+                .chain(p.repos().iter().map(|repo| repo.guest_path.clone()))
+                .chain([Path::new("/awman/project").to_path_buf()])
+                .collect();
+            if agent == "codex" {
+                let value: toml::Value = toml::from_str(&text).unwrap();
+                assert_eq!(value["approval_policy"].as_str(), Some("on-request"));
+                assert!(value["projects"].get("/").is_none());
+                for path in &expected {
+                    assert_eq!(
+                        value["projects"][path.to_str().unwrap()]["trust_level"].as_str(),
+                        Some("trusted")
+                    );
+                }
+            } else {
+                let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+                assert_eq!(value["theme"], "dark");
+                if agent == "claude" {
+                    assert!(resolved
+                        .env_literal
+                        .iter()
+                        .any(|env| env.key == "CLAUDE_CONFIG_DIR"
+                            && env.value == "/home/awman/.claude"));
+                    assert!(value["projects"].get("/").is_none());
+                    for path in &expected {
+                        assert_eq!(
+                            value["projects"][path.to_str().unwrap()]["hasTrustDialogAccepted"],
+                            true
+                        );
+                    }
+                } else {
+                    let key = if agent == "copilot" {
+                        "trustedFolders"
+                    } else {
+                        "trustedWorkspaces"
+                    };
+                    let trusted = value[key].as_array().unwrap();
+                    assert!(!trusted.contains(&serde_json::json!("/")));
+                    for path in &expected {
+                        assert!(trusted.contains(&serde_json::json!(path)));
+                    }
+                }
+            }
+            let replacement = config.with_extension("replacement");
+            std::fs::write(&replacement, "updated by agent").unwrap();
+            std::fs::rename(&replacement, &config).unwrap();
+            assert_eq!(
+                std::fs::read_to_string(&config).unwrap(),
+                "updated by agent"
+            );
+            assert_eq!(std::fs::read_to_string(&host).unwrap(), content);
+            // Ordinary overlaps must still fail, even with the same paths.
+            let view = resolved.project_workspace.clone().unwrap();
+            assert!(resolved.validate_project_workspace(&view).is_ok());
+            resolved.settings_skill_mounts.clear();
+            assert!(resolved.validate_project_workspace(&view).is_err());
+        }
     }
 }

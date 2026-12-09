@@ -12,6 +12,7 @@ use crate::data::{
     templates,
 };
 use crate::engine::init::frontend::DockerfileSetupDecision;
+use crate::engine::overlay::OverlayEngine;
 use awman_test_support::{TestCase, TestSandbox};
 
 /// Answers exactly as `HeadlessDefaults::api()` does (Layer 2 pins that
@@ -21,6 +22,8 @@ use awman_test_support::{TestCase, TestSandbox};
 struct Headless {
     messages: Vec<UserMessage>,
     dockerfile_questions: Vec<String>,
+    /// The Dockerfile decision to give; `CreateNew` (the profile's) if unset.
+    dockerfile_answer: Option<DockerfileSetupDecision>,
 }
 impl UserMessageSink for Headless {
     fn write_message(&mut self, message: UserMessage) {
@@ -29,11 +32,17 @@ impl UserMessageSink for Headless {
     fn replay_queued(&mut self) {}
 }
 impl crate::engine::agent::AgentImageFrontend for Headless {
-    fn report_step_status(&mut self, _: &SetupStep, _: StepStatus) {}
+    fn report_step_status(&mut self, _: &crate::data::setup_step::SetupStep, _: StepStatus) {}
     fn container_frontend(
         &mut self,
     ) -> Box<dyn crate::engine::agent_runtime::frontend::AgentFrontend> {
         panic!("headless init must not launch a container")
+    }
+    fn audit_session(
+        &mut self,
+        _: crate::data::launch_metadata::LaunchFacts,
+    ) -> crate::engine::agent::AuditSession<'_> {
+        panic!("headless init must not run an audit")
     }
 }
 impl InitFrontend for Headless {
@@ -53,7 +62,10 @@ impl InitFrontend for Headless {
         dockerfile_path: &str,
     ) -> Result<DockerfileSetupDecision, EngineError> {
         self.dockerfile_questions.push(dockerfile_path.to_string());
-        Ok(DockerfileSetupDecision::CreateNew)
+        Ok(self
+            .dockerfile_answer
+            .clone()
+            .unwrap_or(DockerfileSetupDecision::CreateNew))
     }
     fn report_phase(&mut self, _: &InitPhase) {}
     fn report_summary(&mut self, _: &InitSummary) {}
@@ -77,6 +89,16 @@ async fn run_init_with(
     sandbox: &TestSandbox,
     agent: &str,
     aspec_archive: Option<Vec<u8>>,
+) -> (Result<InitSummary, EngineError>, Headless) {
+    run_init_as(sandbox, agent, aspec_archive, Headless::default()).await
+}
+
+/// `init` against `frontend`.
+async fn run_init_as(
+    sandbox: &TestSandbox,
+    agent: &str,
+    aspec_archive: Option<Vec<u8>>,
+    mut frontend: Headless,
 ) -> (Result<InitSummary, EngineError>, Headless) {
     let env = EnvSnapshot::from_full_env(
         sandbox
@@ -110,7 +132,6 @@ async fn run_init_with(
     let mut engine = InitEngine::new(
         session,
         Arc::new(GitEngine::with_env(env)),
-        overlay,
         runtime,
         agent_engine,
         InitEngineOptions::for_repo(
@@ -123,13 +144,13 @@ async fn run_init_with(
                 choices: Vec::new(),
                 default_on_dismiss: None,
             },
+            Arc::new(NoAudits),
         ),
     );
     if let Some(archive) = aspec_archive {
         engine = engine
             .with_aspec_downloader(crate::engine::aspec::AspecDownloader::from_archive(archive));
     }
-    let mut frontend = Headless::default();
     let result = engine.run_to_completion(&mut frontend).await;
     (result, frontend)
 }
@@ -189,6 +210,22 @@ async fn uninitialised_repo_gets_the_template_dockerfile_config_and_agent_docker
     // the Dockerfile.dev created first.
     let agent = std::fs::read_to_string(root.join(".awman/Dockerfile.claude")).unwrap();
     assert!(agent.contains(&crate::data::image_tags::project_image_tag(&root)));
+}
+
+/// A dismissed Dockerfile question decides `Skip` (`prompts::dockerfile_setup`),
+/// and `Skip` writes no Dockerfile: init finishes with the step skipped.
+#[tokio::test]
+async fn a_skipped_dockerfile_question_writes_no_dockerfile() {
+    let sandbox = sandbox("a_skipped_dockerfile_question_writes_no_dockerfile");
+    let frontend = Headless {
+        dockerfile_answer: Some(DockerfileSetupDecision::Skip),
+        ..Headless::default()
+    };
+    let (summary, frontend) = run_init_as(&sandbox, "claude", None, frontend).await;
+    let summary = summary.unwrap();
+    assert_eq!(frontend.dockerfile_questions, ["Dockerfile.dev"]);
+    assert!(!sandbox.work().join("Dockerfile.dev").exists());
+    assert_eq!(summary.dockerfile, StepStatus::Skipped);
 }
 
 #[tokio::test]
@@ -304,11 +341,13 @@ async fn custom_agent_whose_dockerfile_cannot_render_fails_init() {
     // A directory where the agent Dockerfile goes cannot be read or replaced.
     std::fs::create_dir_all(sandbox.work().join(".awman/Dockerfile.localonly")).unwrap();
     let (result, _) = run_init(&sandbox, "localonly").await;
-    let error = result.unwrap_err().to_string();
+    // The typed error names the Dockerfile it could not read.
+    let error = result.unwrap_err();
     assert!(
-        error.contains("agent Dockerfile render failed"),
+        matches!(error, EngineError::ImageRecipeUnusable { ref path, .. } if path.ends_with(".awman/Dockerfile.localonly")),
         "unexpected error: {error}"
     );
+    assert!(error.to_string().contains("regular file"), "{error}");
 }
 
 #[tokio::test]
@@ -452,4 +491,19 @@ async fn an_unusable_existing_dockerfile_is_skipped_not_kept() {
         &summary.unwrap().project_dockerfile().unwrap().status,
         InitFileStatus::Skipped { reason } if reason.contains("directory")
     ));
+}
+
+/// These contracts never reach an audit; a launch here is a test failure.
+struct NoAudits;
+#[async_trait::async_trait]
+impl crate::engine::agent::audit::AuditLauncher for NoAudits {
+    async fn build(
+        &self,
+        _: &crate::data::session::Session,
+        agent: &crate::data::session::AgentName,
+        _: &crate::engine::agent::AgentRunOptions,
+        _: &mut dyn crate::engine::agent::AgentImageFrontend,
+    ) -> Result<crate::engine::agent::audit::BuiltAudit, crate::engine::error::EngineError> {
+        panic!("audit for {agent} must not launch in this contract")
+    }
 }

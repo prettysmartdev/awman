@@ -1,34 +1,27 @@
 //! `WorktreeLifecycleFrontend` impl for the CLI.
 //!
-//! The CLI prompts on stdin (when it is a TTY) for each decision; when stdin
-//! is piped it returns the CLI profile's answers from
-//! `src/command/headless.rs`.
+//! Every question is a Layer 2 prompt (`command::prompts`) read through
+//! `pick_from_prompt`, so a key means the same answer here as in the TUI and
+//! a relayed CLI. A run that cannot ask returns the CLI profile's answers
+//! from `src/command/headless.rs`.
 
 use std::path::Path;
 
 use crate::command::commands::worktree_lifecycle::{
-    dirty_merge_target_body, dirty_target_commit_message, existing_worktree_prompt_line,
-    DirtyMergeTargetDecision, ExistingWorktreeDecision, MergeFailure, PostWorkflowWorktreeAction,
-    PostWorkflowWorktreePrompt, PreWorktreeDecision, WorktreeLifecycleFrontend, WorktreeMergeMode,
-    DIRTY_COMMIT_PROMPT, DIRTY_COMMIT_TITLE, DIRTY_MERGE_TARGET_KEYS, DIRTY_MERGE_TARGET_TITLE,
-    MERGE_FIX_PROMPT_OUTPUT_LINES,
+    DirtyMergeTargetChoice, DirtyMergeTargetDecision, ExistingWorktreeDecision, MergeFailure,
+    PostWorkflowWorktreeAction, PostWorkflowWorktreePrompt, PreWorktreeChoice, PreWorktreeDecision,
+    WorktreeLifecycleFrontend, WorktreeMergeMode,
 };
 use crate::command::error::CommandError;
+use crate::command::prompts;
 use crate::data::message::UserMessageSink;
 
 use crate::frontend::cli::command_frontend::CliFrontend;
 
-fn read_line_or_default(default_letter: char) -> char {
-    let mut buf = String::new();
-    if std::io::stdin().read_line(&mut buf).is_err() {
-        return default_letter;
-    }
-    buf.trim().chars().next().unwrap_or(default_letter)
-}
-
 impl WorktreeLifecycleFrontend for CliFrontend {
     fn ask_pre_worktree_uncommitted_files(
         &mut self,
+        repository: &std::path::Path,
         files: &[String],
         suggested_message: &str,
     ) -> Result<PreWorktreeDecision, CommandError> {
@@ -37,33 +30,15 @@ impl WorktreeLifecycleFrontend for CliFrontend {
                 .headless
                 .pre_worktree_uncommitted_files(suggested_message));
         }
-        eprintln!(
-            "awman: {} uncommitted file(s) in working tree:",
-            files.len()
-        );
-        for f in files.iter().take(10) {
-            eprintln!("  {f}");
-        }
-        if files.len() > 10 {
-            eprintln!("  ... and {} more", files.len() - 10);
-        }
-        eprintln!("  [c]ommit / [u]se last commit / [a]bort");
-        match read_line_or_default('u') {
-            'c' | 'C' => {
-                eprintln!("awman: commit message (default \"{suggested_message}\"):");
-                let mut buf = String::new();
-                let _ = std::io::stdin().read_line(&mut buf);
-                let trimmed = buf.trim();
-                let message = if trimmed.is_empty() {
-                    suggested_message.to_string()
-                } else {
-                    trimmed.to_string()
-                };
-                Ok(PreWorktreeDecision::Commit { message })
+        let choice =
+            self.pick_from_prompt(&prompts::pre_worktree_uncommitted(repository, files))?;
+        let message = match choice {
+            PreWorktreeChoice::Commit => {
+                self.ask_text_prompt(&prompts::commit_message(suggested_message))?
             }
-            'u' | 'U' => Ok(PreWorktreeDecision::UseLastCommit),
-            _ => Ok(PreWorktreeDecision::Abort),
-        }
+            _ => None,
+        };
+        Ok(choice.decide(message))
     }
 
     fn ask_existing_worktree(
@@ -74,13 +49,7 @@ impl WorktreeLifecycleFrontend for CliFrontend {
         if self.non_interactive {
             return Ok(self.headless.existing_worktree());
         }
-        eprintln!("{}", existing_worktree_prompt_line(path, branch));
-        let ch = read_line_or_default('r');
-        Ok(if ch == 'R' {
-            ExistingWorktreeDecision::Recreate
-        } else {
-            ExistingWorktreeDecision::Resume
-        })
+        self.pick_from_prompt(&prompts::existing_worktree(path, branch))
     }
 
     fn existing_worktree_after_resume(
@@ -111,18 +80,10 @@ impl WorktreeLifecycleFrontend for CliFrontend {
         if self.non_interactive {
             return Ok(self.headless.post_workflow_action(prompt));
         }
-        eprintln!("awman: {}", prompt.body.replace('\n', " "));
-        eprintln!(
-            "  [m] {} / [d] {} / [k] {}",
-            prompt.merge_label, prompt.discard_label, prompt.keep_label,
-        );
-        match read_line_or_default('k') {
-            'm' | 'M' => Ok(PostWorkflowWorktreeAction::Merge),
-            'd' | 'D' => Ok(PostWorkflowWorktreeAction::Discard),
-            _ => Ok(PostWorkflowWorktreeAction::Keep),
-        }
+        self.pick_from_prompt(&prompts::post_workflow_action(prompt))
     }
 
+    /// A dismissed message (Esc, or the end of input) commits nothing.
     fn ask_worktree_commit_before_merge(
         &mut self,
         branch: &str,
@@ -134,40 +95,17 @@ impl WorktreeLifecycleFrontend for CliFrontend {
                 .headless
                 .worktree_commit_before_merge(suggested_message));
         }
-        eprintln!(
-            "awman: {} uncommitted file(s) in worktree {branch}:",
-            files.len()
-        );
-        for f in files.iter().take(10) {
-            eprintln!("  {f}");
-        }
-        if files.len() > 10 {
-            eprintln!("  ... and {} more", files.len() - 10);
-        }
-        eprintln!("awman: commit message (default \"{suggested_message}\", empty to skip):");
-        let mut buf = String::new();
-        if std::io::stdin().read_line(&mut buf).is_err() {
+        if !self.pick_from_prompt(&prompts::worktree_commit_before_merge(branch, files))? {
             return Ok(None);
         }
-        let trimmed = buf.trim();
-        Ok(if trimmed.is_empty() {
-            Some(suggested_message.to_string())
-        } else {
-            Some(trimmed.to_string())
-        })
+        self.ask_text_prompt(&prompts::commit_message(suggested_message))
     }
 
     fn ask_merge_mode(&mut self, branch: &str) -> Result<WorktreeMergeMode, CommandError> {
         if self.non_interactive {
             return Ok(self.headless.merge_mode());
         }
-        eprintln!("awman: merge {branch} into HEAD?");
-        eprintln!("  [m] merge (no squash) / [s] squash / [l] leave branch alone");
-        Ok(match read_line_or_default('l') {
-            'm' | 'M' => WorktreeMergeMode::Merge,
-            's' | 'S' => WorktreeMergeMode::Squash,
-            _ => WorktreeMergeMode::LeaveBranch,
-        })
+        self.pick_from_prompt(&prompts::merge_mode(branch))
     }
 
     fn ask_dirty_merge_target(
@@ -179,34 +117,21 @@ impl WorktreeLifecycleFrontend for CliFrontend {
         if self.non_interactive {
             return Ok(self.headless.dirty_merge_target());
         }
-        eprintln!("awman: {DIRTY_MERGE_TARGET_TITLE}");
-        eprintln!("{}", dirty_merge_target_body(target_branch, files));
-        for (key, label) in DIRTY_MERGE_TARGET_KEYS {
-            eprintln!("  [{key}] {label}");
-        }
-        match read_line_or_default('a') {
-            'c' | 'C' => {
-                eprintln!(
-                    "awman: {DIRTY_COMMIT_TITLE}: {DIRTY_COMMIT_PROMPT} [{suggested_message}]"
-                );
-                Ok(read_dirty_commit_message(
-                    &mut std::io::stdin().lock(),
-                    suggested_message,
-                ))
+        let choice = self.pick_from_prompt(&prompts::dirty_merge_target(target_branch, files))?;
+        let message = match choice {
+            DirtyMergeTargetChoice::Commit => {
+                self.ask_text_prompt(&prompts::commit_message(suggested_message))?
             }
-            's' | 'S' => Ok(DirtyMergeTargetDecision::Stash),
-            _ => Ok(DirtyMergeTargetDecision::Abort),
-        }
+            _ => None,
+        };
+        Ok(choice.decide(message))
     }
 
     fn ask_launch_merge_fix_agent(&mut self, failure: &MergeFailure) -> Result<bool, CommandError> {
         if self.non_interactive {
             return Ok(self.headless.launch_merge_fix_agent());
         }
-        eprintln!("{}", failure.prompt_body(MERGE_FIX_PROMPT_OUTPUT_LINES));
-        eprintln!("awman: {}", failure.prompt_title());
-        let ch = read_line_or_default('n');
-        Ok(matches!(ch, 'y' | 'Y'))
+        self.pick_from_prompt(&prompts::merge_fix_launch(failure))
     }
 
     fn confirm_worktree_cleanup(
@@ -217,12 +142,7 @@ impl WorktreeLifecycleFrontend for CliFrontend {
         if self.non_interactive {
             return Ok(self.headless.confirm_worktree_cleanup());
         }
-        eprintln!(
-            "awman: delete worktree {} (branch {branch})? [y/n]",
-            path.display()
-        );
-        let ch = read_line_or_default('n');
-        Ok(matches!(ch, 'y' | 'Y'))
+        self.pick_from_prompt(&prompts::worktree_cleanup(branch, path))
     }
 
     fn report_merge_conflict(&mut self, branch: &str, worktree_path: &Path, git_root: &Path) {
@@ -251,16 +171,5 @@ impl WorktreeLifecycleFrontend for CliFrontend {
                 level: crate::data::message::MessageLevel::Info,
                 text: format!("worktree for {branch} kept at {}", path.display()),
             });
-    }
-}
-
-fn read_dirty_commit_message(
-    reader: &mut dyn std::io::BufRead,
-    suggested: &str,
-) -> DirtyMergeTargetDecision {
-    let mut text = String::new();
-    match reader.read_line(&mut text) {
-        Ok(n) if n > 0 => dirty_target_commit_message(Some(&text), suggested),
-        _ => dirty_target_commit_message(None, suggested),
     }
 }

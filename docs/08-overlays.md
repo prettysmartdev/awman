@@ -123,7 +123,7 @@ Mounts all hand-authored global awman skills into the agent container. Pulled li
 skill(*)
 ```
 
-This makes every hand-authored skill in `~/.awman/skills/` available as a slash command inside the container. Pulled libraries live below `.library/` and are opt-in.
+This makes every hand-authored skill in `~/.awman/skills/` (each directory with a `SKILL.md`) available inside the container. Each skill is mounted on its own into the agent's skills directory; other files in `~/.awman/skills/` are not. Pulled libraries live below `.library/` and are opt-in. You can combine them with the wildcard, for example `skill(*), skill(superpowers)`.
 
 ### `skill(name)`
 
@@ -151,7 +151,13 @@ Multiple skills:
 skill(lint), skill(review)
 ```
 
-`skill(superpowers)` mounts the whole pulled library. `skill(superpowers/brainstorming)` mounts only the `brainstorming` skill from that library. A hand-authored skill takes precedence when it has the same name as a pulled library, so `~/.awman/skills/superpowers/` wins over `~/.awman/skills/.library/superpowers/`.
+`skill(superpowers)` mounts every skill in the pulled library. `skill(superpowers/brainstorming)` mounts only the `brainstorming` skill from that library. Each skill appears in the agent's skills directory under its own name. For example, Claude sees `~/.claude/skills/brainstorming/SKILL.md`, not `~/.claude/skills/superpowers/brainstorming/`, because agents only discover skills at that depth. A hand-authored skill takes precedence when it has the same name as a pulled library, so `~/.awman/skills/superpowers/` wins over `~/.awman/skills/.library/superpowers/`.
+
+An agent can see only one skill per name. If two of the skills you request share a name, for example a hand-authored `review` and `skill(team)` where the `team` library also has a `review`, the launch is refused with `skill name collision` and names both. Request only one of them. In a named project, a skill from the project's own setup still replaces a global skill with the same name.
+
+A skill directory that is a link to somewhere outside `~/.awman/skills/` (or, for a library skill, outside that library) is refused rather than followed.
+
+The agent must have a skills directory. Every builtin agent does. A [custom agent](15-custom-agents.md) needs `skills_dir`. Without one, a launch that requests skills is refused with `skill_delivery_unsupported`. The exception is `skill(*)` when you have no hand-authored skills, because then there is nothing to deliver.
 
 Pulled libraries and their skills are read from `~/.awman/skills/.library/<library>/`, using the subdirectory selected when the library was pulled. A named skill that cannot be found is reported before the container launches. Names can contain at most one `/`; `skill(a/b/c)` is rejected with `skill(name) supports at most one '/' (library/skill); got 'a/b/c'`. Each part of the name must be a plain directory name: empty, `.` and `..` parts (as in `skill(superpowers/..)`) are rejected with `skill(name) segments must not be empty, '.' or '..'`.
 
@@ -279,7 +285,7 @@ Different host paths mapped to the **same container path** are both passed to th
 Skills use **union/additive** semantics:
 - If *any* source specifies `skill(*)`, all hand-authored global skills are mounted; pulled libraries still require an explicit library or library/skill reference.
 - Named skills from all sources are accumulated. If global config specifies `skill(foo)` and a per-step overlay specifies `skill(bar)`, both `foo` and `bar` are mounted.
-- When `skill(*)` is active from any source, the accumulated named skills list is ignored (all skills are already mounted).
+- When `skill(*)` is active from any source, named hand-authored skills are already included; named pulled libraries and library skills are still mounted alongside them.
 
 If a session needs a pulled library, use its explicit `skill(library)` or `skill(library/skill)` reference instead of relying on `skill(*)`.
 

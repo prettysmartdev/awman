@@ -1,9 +1,19 @@
 use super::*;
+use crate::engine::image_prep::setup_images::{
+    prepare_setup_images, status_text, AgentImageOutcome, SetupImageScope, SetupImageStatus,
+    SetupImageSteps, SetupImages,
+};
+use crate::engine::image_prep::BuildPolicy;
 
 impl ReadyEngine {
     /// Whether the runtime imports prepared images instead of building them.
     fn imports_images(&self) -> bool {
         self.runtime.capabilities().image_acquisition == ImageAcquisition::Import
+    }
+
+    /// The invocation's cancel, as an error once it fired.
+    fn check_cancelled(&self) -> Result<(), EngineError> {
+        self.preparer.cancel_token().check()
     }
 
     /// The phase after the Dockerfile checks: build or import.
@@ -121,7 +131,7 @@ impl ReadyEngine {
             (agent_name, status, ping, skipped)
         });
         let results = futures_util::future::join_all(checks).await;
-        self.cancel.check()?;
+        self.check_cancelled()?;
         for (agent_name, status, ping, skipped) in results {
             use crate::data::message::{MessageLevel, UserMessage};
             if let Some(ping) = ping {
@@ -194,27 +204,16 @@ impl ReadyEngine {
         use crate::data::repo_dockerfile_paths::RepoDockerfilePaths;
         use crate::data::templates;
 
-        self.cancel.check()?;
-        if !self.options.preparation.checks_authentication() && self.options.refresh {
-            // `--refresh` runs an agent audit; it cannot join a preparation
-            // that promises no agent runs.
-            return Err(EngineError::Other(
-                "--prepare-only cannot be combined with --refresh (an agent audit)".into(),
-            ));
-        }
+        self.check_cancelled()?;
+        // `ready` refuses `--prepare-only --refresh` as invalid usage before
+        // an engine exists; an image-only preparation never reaches the
+        // host-agent or audit phases whatever its options say.
         frontend.report_phase(&self.phase);
         // Dockerfiles, tags and build contexts come from the session's image
         // setup root: its git root, or its project-owned folder (named after
         // the pinned project identity, never another bound repository).
         let setup = crate::engine::image_prep::image_setup_root(&self.session);
         let git_root = setup.path().to_path_buf();
-        let project_image_tag =
-            |_: &std::path::Path| crate::data::image_tags::setup_project_image_tag(&setup);
-        let agent_image_tag = |_: &std::path::Path, agent: &str| {
-            crate::data::image_tags::setup_agent_image_tag(&setup, agent)
-        };
-        let _ = &self.git_engine;
-        let _ = &self.overlay_engine;
 
         // Resolve the agent once, before any phase (the kit branch included)
         // reads it. An unknown agent fails here, before anything is built or
@@ -297,11 +296,17 @@ impl ReadyEngine {
         if self.runtime.capabilities().kit_declarative
             && !matches!(self.phase, ReadyPhase::Complete)
         {
+            if self.options.refresh.is_some() {
+                return Err(EngineError::UnsupportedOnRuntime {
+                    runtime: self.runtime.display_name(),
+                    operation: "Dockerfile refresh (this runtime uses agent kits)",
+                });
+            }
             let result = self.runtime.ready_agent(
                 self.options.agent.as_str(),
                 ReadyAgentOptions {
-                    no_cache: self.options.no_cache,
-                    build: self.options.build,
+                    no_cache: self.options.image_policy.no_cache(),
+                    build: self.options.image_policy.forces_build(),
                 },
                 frontend,
             );
@@ -328,40 +333,19 @@ impl ReadyEngine {
             return Ok(self.phase.clone());
         }
 
-        if self.phase == ReadyPhase::BuildingBaseImage
-            && self.image_policy == crate::engine::image_prep::BuildPolicy::SessionSetup
-            && self.runtime.capabilities().image_acquisition == ImageAcquisition::Build
-            && self.session.lease_images().is_none()
-        {
-            let paths = RepoDockerfilePaths::new(&git_root);
-            crate::engine::agent::provision_agent_dockerfile(
-                self.definition.as_ref().unwrap(),
-                &paths,
-                &project_image_tag(&git_root),
-            )
-            .await?;
-            let inputs = crate::engine::agent::image_freshness::SessionImageInputs::for_setup_root(
-                &setup,
-                &self.session.effective_config(),
-            )?;
-            crate::engine::agent::image_freshness::refresh_stale_images(
-                self.runtime.clone(),
-                &inputs,
-                &[self.options.agent.to_string()],
-                frontend,
-            )
-            .await?;
-        }
-
         let next = match &self.phase {
             ReadyPhase::Preflight => {
                 // Issue 23: Check aspec folder and work-items config presence.
                 // Project-owned setup has neither aspec/ nor .awman/config.json:
                 // its settings file is the project folder's config.json.
-                let aspec_dir = git_root.join("aspec");
+                // Presence checks never follow a link (a linked entry is
+                // present, not followed) and never stat on the executor.
+                let present = |path: std::path::PathBuf| async move {
+                    tokio::fs::symlink_metadata(path).await.is_ok()
+                };
                 if setup.is_project_owned() {
                     self.summary.aspec_folder = StepStatus::Skipped;
-                } else if aspec_dir.exists() {
+                } else if present(git_root.join("aspec")).await {
                     self.summary.aspec_folder = StepStatus::Done;
                 } else {
                     self.summary.aspec_folder = StepStatus::Warn("aspec/ folder not found".into());
@@ -372,8 +356,7 @@ impl ReadyEngine {
                     });
                 }
                 // Repo config: .awman/config.json
-                let repo_config = setup.config_path();
-                if repo_config.exists() {
+                if present(setup.config_path()).await {
                     self.summary.work_items_config = StepStatus::Done;
                 } else {
                     self.summary.work_items_config =
@@ -386,7 +369,8 @@ impl ReadyEngine {
                 }
 
                 let dockerfile_path = self.preparer.project_dockerfile().to_path_buf();
-                if dockerfile_path.exists() {
+                // The recipe reader decides whether a link may be used.
+                if present(dockerfile_path.clone()).await {
                     self.summary.dockerfile = StepStatus::Done;
                     frontend.report_step_status(
                         &ReadyStep::CheckDockerfile(dockerfile_path.clone()).into(),
@@ -417,8 +401,7 @@ impl ReadyEngine {
                 // The same Layer 0 write `init` uses: never outside the git
                 // root, never through a linked ancestor, never over a file
                 // that appeared since `Preflight` looked.
-                let tree =
-                    RepoTree::open(&git_root).map_err(|e| EngineError::Other(e.to_string()))?;
+                let tree = RepoTree::open(&git_root)?;
                 let refused = match ProjectDockerfileTarget::classify(&tree, &dockerfile_path) {
                     ProjectDockerfileTarget::OutsideRepo(path) => {
                         Some(ProjectDockerfileTarget::outside_reason(&path))
@@ -427,9 +410,7 @@ impl ReadyEngine {
                         &tree,
                         &rel,
                         templates::project_dockerfile_dev().as_bytes(),
-                    )
-                    .map_err(|e| EngineError::Other(e.to_string()))?
-                    {
+                    )? {
                         InitFileStatus::Skipped { reason } => Some(reason),
                         _ => None,
                     },
@@ -448,230 +429,21 @@ impl ReadyEngine {
                 );
                 self.image_phase()
             }
-            ReadyPhase::BuildingBaseImage => {
-                // Issue 22: Docker daemon pre-check — soft failure allows
-                // run_to_completion to surface a summary rather than aborting.
-                if !self.runtime.is_available() {
-                    let runtime = self.runtime.display_name();
-                    let msg = format!(
-                        "{runtime} is not available. Ensure {runtime} is running and retry."
-                    );
-                    self.summary.base_image = StepStatus::Failed(msg.clone());
-                    frontend.report_step_status(
-                        &ReadyStep::BuildBaseImage.into(),
-                        StepStatus::Failed(msg),
-                    );
-                    // Bypass the `self.phase = next` assignment below to short-
-                    // circuit straight to the next phase, but DO advance self.phase
-                    // first — otherwise `run_to_completion` re-enters this branch
-                    // forever (the docker-unavailable case is otherwise infinite).
-                    self.phase = ReadyPhase::BuildingAgentImage;
-                    return Ok(self.phase.clone());
-                }
-
-                let tag = project_image_tag(&git_root);
-                // Rebuild when --build was passed or when the base image is
-                // missing. Otherwise skip (`awman ready` is idempotent).
-                let needs_build =
-                    self.options.build || !self.runtime.image_exists(&tag).unwrap_or(false);
-                if !needs_build {
-                    self.summary.base_image = StepStatus::Done;
-                    ReadyPhase::BuildingAgentImage
+            // One shared pass prepares the base and the selected agent's
+            // image (and with `--build` every other trusted agent's), built
+            // or imported by the runtime; the agent phase then checks the
+            // CLI that runs inside the selected image.
+            ReadyPhase::BuildingBaseImage | ReadyPhase::ImportingBaseImage => {
+                self.prepare_images(&setup, frontend).await;
+                if self.imports_images() {
+                    ReadyPhase::ImportingAgentImage
                 } else {
-                    frontend
-                        .report_step_status(&ReadyStep::BuildBaseImage.into(), StepStatus::Running);
-                    let dockerfile_path = self.preparer.project_dockerfile().to_path_buf();
-                    let result = self
-                        .coordinated_build(
-                            setup_build_request(
-                                &setup,
-                                &tag,
-                                &dockerfile_path,
-                                &git_root,
-                                self.options.no_cache,
-                            ),
-                            frontend,
-                        )
-                        .await;
-                    match result {
-                        Ok(()) => {
-                            self.summary.base_image = StepStatus::Done;
-                            frontend.report_step_status(
-                                &ReadyStep::BuildBaseImage.into(),
-                                StepStatus::Done,
-                            );
-                        }
-                        Err(e) => {
-                            let msg = e.to_string();
-                            self.summary.base_image = StepStatus::Failed(msg.clone());
-                            frontend.report_step_status(
-                                &ReadyStep::BuildBaseImage.into(),
-                                StepStatus::Failed(msg),
-                            );
-                        }
-                    }
                     ReadyPhase::BuildingAgentImage
                 }
             }
-            ReadyPhase::BuildingAgentImage => {
-                // Issue 22 (extended for WI 0078): if Docker isn't available
-                // there's no point attempting to download an agent Dockerfile
-                // from the network — the build would fail anyway. Mark as
-                // failed and continue, so the setup task exits promptly in
-                // sandboxed test environments.
-                if !self.runtime.is_available() {
-                    let msg = format!("{} is not available.", self.runtime.display_name());
-                    self.summary.agent_image = StepStatus::Failed(msg.clone());
-                    frontend.report_step_status(
-                        &ReadyStep::BuildAgentImage.into(),
-                        StepStatus::Failed(msg),
-                    );
-                    return Ok({
-                        self.phase = ReadyPhase::CheckingNonDefaultAgents;
-                        self.phase.clone()
-                    });
-                }
-                let paths = RepoDockerfilePaths::new(&git_root);
-                let agent_dockerfile = paths.agent_dockerfile(self.options.agent.as_str());
-                let tag = agent_image_tag(&git_root, self.options.agent.as_str());
-                let sync = crate::engine::agent::provision_agent_dockerfile(
-                    self.definition.as_ref().unwrap(),
-                    &paths,
-                    &project_image_tag(&git_root),
-                )
-                .await?;
-                for warning in &sync.warnings {
-                    frontend.write_message(crate::data::message::UserMessage {
-                        level: crate::data::message::MessageLevel::Warning,
-                        text: warning.clone(),
-                    });
-                }
-                let needs_build = self.options.build
-                    || (self.definition.as_ref().unwrap().is_custom()
-                        && sync == crate::engine::agent::DockerfileSync::Written)
-                    || !self.runtime.image_exists(&tag).unwrap_or(false);
-                if !needs_build {
-                    self.summary.agent_image = StepStatus::Done;
-                    self.verify_agent_cli(frontend, &tag);
-                    return Ok({
-                        self.phase = ReadyPhase::CheckingNonDefaultAgents;
-                        self.phase.clone()
-                    });
-                }
-                frontend
-                    .report_step_status(&ReadyStep::BuildAgentImage.into(), StepStatus::Running);
-                let result = self
-                    .coordinated_build(
-                        setup_build_request(
-                            &setup,
-                            &tag,
-                            &agent_dockerfile,
-                            &git_root,
-                            self.options.no_cache,
-                        ),
-                        frontend,
-                    )
-                    .await;
-                match result {
-                    Ok(()) => {
-                        self.summary.agent_image = StepStatus::Done;
-                        frontend.report_step_status(
-                            &ReadyStep::BuildAgentImage.into(),
-                            StepStatus::Done,
-                        );
-                        self.verify_agent_cli(frontend, &tag);
-                    }
-                    Err(e) => {
-                        let message = crate::engine::agent::custom_build_failure(
-                            self.definition.as_ref().unwrap(),
-                            &e,
-                        );
-                        self.summary.agent_image = StepStatus::Failed(message.clone());
-                        frontend.report_step_status(
-                            &ReadyStep::BuildAgentImage.into(),
-                            StepStatus::Failed(message),
-                        );
-                    }
-                }
-
-                // ENG-1: When --build is set, also build all other agent images.
-                if self.options.build {
-                    let all_agents = paths.discover_agent_dockerfiles();
-                    let default_agent = self.options.agent.as_str().to_string();
-                    for (agent_name, agent_path) in &all_agents {
-                        if *agent_name == default_agent {
-                            continue;
-                        }
-                        let provision = async {
-                            let name = AgentName::new(agent_name)?;
-                            let def = self.agent_engine.resolve_definition(&self.session, &name)?;
-                            let sync = crate::engine::agent::provision_agent_dockerfile(
-                                &def,
-                                &paths,
-                                &project_image_tag(&git_root),
-                            )
-                            .await?;
-                            Ok::<_, EngineError>((def, sync))
-                        }
-                        .await;
-                        let (definition, sync) = match provision {
-                            Ok(result) => result,
-                            Err(error) => {
-                                frontend.report_step_status(
-                                    &ReadyStep::BuildAgentImageFor(agent_name.clone()).into(),
-                                    StepStatus::Failed(error.to_string()),
-                                );
-                                self.record_requested_image_failure(
-                                    &git_root,
-                                    agent_name,
-                                    error.to_string(),
-                                );
-                                continue;
-                            }
-                        };
-                        for warning in sync.warnings {
-                            frontend.write_message(crate::data::message::UserMessage {
-                                level: crate::data::message::MessageLevel::Warning,
-                                text: warning,
-                            });
-                        }
-                        let other_tag = agent_image_tag(&git_root, agent_name);
-                        frontend.report_step_status(
-                            &ReadyStep::BuildAgentImageFor(agent_name.to_string()).into(),
-                            StepStatus::Running,
-                        );
-                        let agent_result = self
-                            .coordinated_build(
-                                setup_build_request(
-                                    &setup,
-                                    &other_tag,
-                                    agent_path,
-                                    &git_root,
-                                    self.options.no_cache,
-                                ),
-                                frontend,
-                            )
-                            .await;
-                        match agent_result {
-                            Ok(()) => {
-                                frontend.report_step_status(
-                                    &ReadyStep::BuildAgentImageFor(agent_name.to_string()).into(),
-                                    StepStatus::Done,
-                                );
-                            }
-                            Err(e) => {
-                                let message =
-                                    crate::engine::agent::custom_build_failure(&definition, e);
-                                frontend.report_step_status(
-                                    &ReadyStep::BuildAgentImageFor(agent_name.to_string()).into(),
-                                    StepStatus::Failed(message.clone()),
-                                );
-                                self.record_requested_image_failure(&git_root, agent_name, message);
-                            }
-                        }
-                    }
-                }
-
+            ReadyPhase::BuildingAgentImage | ReadyPhase::ImportingAgentImage => {
+                let tag = self.preparer.agent_tag(self.options.agent.as_str());
+                self.verify_agent_cli(frontend, &tag).await;
                 ReadyPhase::CheckingNonDefaultAgents
             }
             ReadyPhase::CheckingNonDefaultAgents => {
@@ -679,7 +451,7 @@ impl ReadyEngine {
                 let all_agents = paths.discover_agent_dockerfiles();
                 let default_agent = self.options.agent.as_str().to_string();
 
-                let mut missing_agents: Vec<(String, String)> = Vec::new();
+                let mut missing_agents: Vec<String> = Vec::new();
                 let mut missing_images = Vec::new();
                 let imports = self.imports_images();
                 let mut all_ok = true;
@@ -689,26 +461,7 @@ impl ReadyEngine {
                         continue;
                     }
                     count += 1;
-                    let name = AgentName::new(agent_name)?;
-                    if let Err(error) = self.agent_engine.resolve_definition(&self.session, &name) {
-                        let status = StepStatus::Failed(error.to_string());
-                        frontend.report_step_status(
-                            &ReadyStep::BuildAgentImageFor(agent_name.clone()).into(),
-                            status.clone(),
-                        );
-                        self.summary
-                            .non_default_agent_images
-                            .push((agent_name.clone(), status));
-                        if self.options.build {
-                            self.record_requested_image_failure(
-                                &git_root,
-                                agent_name,
-                                error.to_string(),
-                            );
-                        }
-                        continue;
-                    }
-                    let other_tag = agent_image_tag(&git_root, agent_name);
+                    let other_tag = self.preparer.agent_tag(agent_name);
                     // An image whose build or import failed in this run is
                     // not "done" just because an older one is installed.
                     let failed_now = self
@@ -717,13 +470,44 @@ impl ReadyEngine {
                         .iter()
                         .any(|r| r.tag == other_tag && r.has_failure());
                     let missing = if failed_now {
-                        missing_agents.push((format!("{agent_name} (failed)"), other_tag.clone()));
+                        missing_agents.push(format!("{agent_name} (failed)"));
                         true
-                    } else if !self.runtime.image_exists(&other_tag).unwrap_or(false) {
-                        missing_agents.push((agent_name.clone(), other_tag.clone()));
-                        true
-                    } else {
+                    } else if self.settled.contains(agent_name) {
+                        // The image pass prepared it, or reported why not.
                         false
+                    } else if let Err(error) = AgentName::new(agent_name)
+                        .map_err(EngineError::from)
+                        .and_then(|name| self.agent_engine.resolve_definition(&self.session, &name))
+                    {
+                        let status = StepStatus::Failed(error.to_string());
+                        frontend
+                            .report_step_status(&(self.agent_step())(agent_name), status.clone());
+                        self.summary
+                            .non_default_agent_images
+                            .push((agent_name.clone(), status));
+                        continue;
+                    } else {
+                        match self.preparer.installed(&other_tag).await {
+                            Ok(true) => false,
+                            Ok(false) => {
+                                missing_agents.push(agent_name.clone());
+                                true
+                            }
+                            // An image the runtime could not confirm is
+                            // reported as this agent's failure, never as
+                            // missing (which would advise a build) or ready.
+                            Err(error) => {
+                                let status = StepStatus::Failed(error.to_string());
+                                frontend.report_step_status(
+                                    &(self.agent_step())(agent_name),
+                                    status.clone(),
+                                );
+                                self.summary
+                                    .non_default_agent_images
+                                    .push((agent_name.clone(), status));
+                                continue;
+                            }
+                        }
                     };
                     if missing {
                         all_ok = false;
@@ -742,7 +526,7 @@ impl ReadyEngine {
                     }
                 }
 
-                if self.options.build {
+                if self.options.image_policy.forces_build() {
                     // `--build` requested every discovered image, so a
                     // failed or unfinished one is a required failure.
                     for result in &mut self.summary.image_results {
@@ -764,11 +548,7 @@ impl ReadyEngine {
                         // One consolidated "Missing images" row listing the
                         // affected agents — easier to scan than one row per
                         // agent in CLI/TUI/API output.
-                        let names_csv = missing_agents
-                            .iter()
-                            .map(|(n, _)| n.as_str())
-                            .collect::<Vec<_>>()
-                            .join(", ");
+                        let names_csv = missing_agents.join(", ");
                         let status = StepStatus::Warn(names_csv.clone());
                         frontend
                             .report_step_status(&ReadyStep::MissingImages.into(), status.clone());
@@ -811,8 +591,6 @@ impl ReadyEngine {
                 frontend
                     .report_step_status(&ReadyStep::CheckLocalAgent.into(), StepStatus::Running);
                 self.check_local_agents(frontend).await?;
-                let dockerfile_path = self.preparer.project_dockerfile().to_path_buf();
-                self.pre_audit_dockerfile_hash = dockerfile_hash(&dockerfile_path);
                 ReadyPhase::RunningAudit
             }
             ReadyPhase::RunningAudit => {
@@ -821,298 +599,93 @@ impl ReadyEngine {
                     self.phase = ReadyPhase::RebuildingAfterAudit;
                     return Ok(self.phase.clone());
                 }
-                // A named project's refresh audit must see every bound repository
-                // and the project setup mount; that is `project setup --audit`,
-                // never this single-repository audit.
-                if self.options.refresh && self.session.project_membership().is_some() {
-                    let reason = "ready --refresh does not audit a named project; run \
-                                  `awman project setup --audit` in the project"
-                        .to_string();
-                    frontend.write_message(crate::data::message::UserMessage {
-                        level: crate::data::message::MessageLevel::Warning,
-                        text: reason.clone(),
-                    });
-                    self.summary.audit = StepStatus::Failed(reason);
+                // Issue 7: When --refresh is not set, skip the audit entirely.
+                let Some(refresh) = self.options.refresh.clone() else {
+                    self.summary.audit = StepStatus::Skipped;
                     self.phase = ReadyPhase::RebuildingAfterAudit;
                     return Ok(self.phase.clone());
-                }
-                // Issue 7: When --refresh is not set, skip the audit entirely.
-                if !self.options.refresh {
-                    self.summary.audit = StepStatus::Skipped;
+                };
+                // The audit agent's image failed (the base, the agent image
+                // or its CLI): report that typed failure, as init does.
+                if let Some(error) = self.image_error.clone() {
+                    self.summary.audit = crate::engine::agent::audit::report_launch_failure(
+                        frontend,
+                        &AuditRunFailure::Launch(error),
+                    );
                     self.phase = ReadyPhase::RebuildingAfterAudit;
                     return Ok(self.phase.clone());
                 }
                 let dockerfile_path = self.preparer.project_dockerfile().to_path_buf();
-                if dockerfile_path.exists() {
-                    let content = std::fs::read_to_string(&dockerfile_path).unwrap_or_default();
-                    if !templates::dockerfile_matches_template(&content) {
+                // The configured project Dockerfile (`runtime.dockerfile`),
+                // read on the blocking pool through the recipe reader builds
+                // use (bounded, never through a link out of the root, never
+                // opening a FIFO). Only a missing file is not a
+                // customisation; an unusable one is not the template.
+                let recipes = self.preparer.session_inputs().recipes();
+                let read = dockerfile_path.clone();
+                let customised = match self.preparer.blocking(move || recipes.read(&read)).await? {
+                    Ok(Some(bytes)) => {
+                        !templates::dockerfile_matches_template(&String::from_utf8_lossy(&bytes))
+                    }
+                    Ok(None) => false,
+                    Err(error) => {
                         frontend.write_message(crate::data::message::UserMessage {
                             level: crate::data::message::MessageLevel::Warning,
-                            text:
-                                "Dockerfile.dev has been customised; audit may overwrite changes."
-                                    .into(),
+                            text: error.to_string(),
                         });
+                        true
                     }
+                };
+                if customised {
+                    frontend.write_message(crate::data::message::UserMessage {
+                        level: crate::data::message::MessageLevel::Warning,
+                        text: format!(
+                            "{} has been customised; audit may overwrite changes.",
+                            dockerfile_path.display()
+                        ),
+                    });
                 }
-                if frontend.ask_run_audit_on_template()? {
-                    use crate::data::templates::ready_audit_prompt;
-                    use crate::engine::agent::AgentRunOptions;
-
-                    let run_opts = AgentRunOptions {
-                        yolo: None,
-                        auto: None,
-                        plan: None,
-                        allowed_tools: vec![],
-                        disallowed_tools: vec![],
-                        initial_prompt: Some(ready_audit_prompt().to_string()),
-                        allow_docker: self.options.allow_docker,
-                        non_interactive: self.options.non_interactive,
-                        model: None,
-                        env_passthrough: self.options.env_passthrough.clone(),
-                        directory_overlays: vec![],
-                        include_all_skills: false,
-                        named_skills: vec![],
-                        image_tag_override: None,
-                        ..Default::default()
-                    };
-                    match self.agent_engine.build_options(
-                        &self.session,
-                        &self.options.agent,
-                        &run_opts,
-                    ) {
-                        Err(e) => {
-                            self.summary.audit = StepStatus::Failed(e.to_string());
-                        }
-                        Ok(options) => match ResolvedAgentOptions::container(options)
-                            .and_then(|o| self.runtime.build(o))
-                        {
-                            Err(e) => {
-                                self.summary.audit = StepStatus::Failed(e.to_string());
-                            }
-                            Ok(instance) => {
-                                let container_fe = frontend.container_frontend();
-                                match instance.run_with_frontend(container_fe) {
-                                    Err(e) => {
-                                        self.summary.audit = StepStatus::Failed(e.to_string());
-                                    }
-                                    Ok(mut exec) => match exec.wait().await {
-                                        Err(e) => {
-                                            self.summary.audit = StepStatus::Failed(e.to_string());
-                                        }
-                                        Ok(exit) => {
-                                            if exit.exit_code == 0 {
-                                                self.summary.audit = StepStatus::Done;
-                                            } else {
-                                                self.summary.audit = StepStatus::Failed(format!(
-                                                    "audit exited with code {}",
-                                                    exit.exit_code
-                                                ));
-                                            }
-                                        }
-                                    },
-                                }
-                            }
-                        },
+                // --refresh is the explicit request to run the audit. A
+                // launch failure (an unscoped Dockerfile included) is
+                // reported as init reports it.
+                let result = match crate::engine::init::AuditScope::request(
+                    refresh.scope.as_ref(),
+                    &dockerfile_path,
+                    self.session.setup_root().path(),
+                ) {
+                    Err(error) => Err(AuditRunFailure::Launch(Arc::new(error))),
+                    Ok((prompt, workspace_plan)) => {
+                        let run_opts = crate::engine::agent::AgentRunOptions {
+                            initial_prompt: Some(prompt),
+                            workspace_plan,
+                            allow_docker: refresh.allow_docker,
+                            non_interactive: refresh.non_interactive,
+                            ..Default::default()
+                        };
+                        crate::engine::agent::audit::run(
+                            refresh.launcher.as_ref(),
+                            &self.runtime,
+                            &self.session,
+                            &self.options.agent,
+                            &run_opts,
+                            &self.options.cancel,
+                            frontend,
+                        )
+                        .await
                     }
-                } else {
-                    self.summary.audit = StepStatus::Skipped;
-                }
+                };
+                self.summary.audit = crate::engine::agent::audit::audit_status(frontend, &result);
                 ReadyPhase::RebuildingAfterAudit
             }
+            // A successful audit may have edited any setup file: every
+            // trusted image is prepared again.
             ReadyPhase::RebuildingAfterAudit => {
                 if matches!(self.summary.audit, StepStatus::Done) {
-                    let dockerfile_path = self.preparer.project_dockerfile().to_path_buf();
-                    let post_hash = dockerfile_hash(&dockerfile_path);
-                    let changed = match (self.pre_audit_dockerfile_hash, post_hash) {
-                        (Some(pre), Some(post)) => pre != post,
-                        // If we can't compute either hash, conservatively assume changed.
-                        _ => true,
-                    };
-                    if changed && self.imports_images() && self.preparer.can_rebuild_default() {
-                        frontend.report_step_status(
-                            &ReadyStep::RebuildingAfterAudit.into(),
-                            StepStatus::Running,
-                        );
-                        let old_build = self.options.build;
-                        self.options.build = true;
-                        let old_policy = self.image_policy;
-                        self.image_policy = old_policy.audit_rebuild();
-                        self.preparer.reset_bases();
-                        self.preparer.prevalidate_build_targets(self.image_policy);
-                        let prior = self.summary.image_results.len();
-                        self.import_default_agent_image(frontend, &git_root).await;
-                        self.import_other_agent_images(frontend, &git_root).await;
-                        self.options.build = old_build;
-                        self.image_policy = old_policy;
-                        let failure = self.summary.image_results[prior..]
-                            .iter()
-                            .find(|r| r.has_failure())
-                            .map(|r| format!("audit rebuild of {} failed", r.tag))
-                            .or_else(|| match &self.summary.agent_image {
-                                StepStatus::Failed(message) => {
-                                    Some(format!("audit rebuild failed: {message}"))
-                                }
-                                _ => None,
-                            });
-                        self.summary.image_rebuild = match failure {
-                            Some(message) => StepStatus::Failed(message),
-                            None => StepStatus::Done,
-                        };
-                        frontend.report_step_status(
-                            &ReadyStep::RebuildingAfterAudit.into(),
-                            self.summary.image_rebuild.clone(),
-                        );
-                    } else if changed && self.imports_images() {
-                        self.summary.image_rebuild = StepStatus::Warn(
-                            crate::data::ready_image::ReadyImageWarning::AuditRebuildUnavailable {
-                                source_configured: self.preparer.default_image_has_source(),
-                            }
-                            .to_string(),
-                        );
-                    } else if changed {
-                        frontend.report_step_status(
-                            &ReadyStep::RebuildingAfterAudit.into(),
-                            StepStatus::Running,
-                        );
-                        let tag = project_image_tag(&git_root);
-                        let dockerfile_path_clone = dockerfile_path.clone();
-                        let mut sink = |line: &str| {
-                            frontend
-                                .report_step_status(&SetupStep::output(line), StepStatus::Running);
-                        };
-                        let result = self.runtime.build_image(
-                            &setup_build_request(
-                                &setup,
-                                &tag,
-                                &dockerfile_path_clone,
-                                &git_root,
-                                self.options.no_cache,
-                            ),
-                            &mut sink,
-                        );
-                        match result {
-                            Ok(()) => {
-                                self.summary.base_image = StepStatus::Done;
-                                self.summary.image_rebuild = StepStatus::Done;
-                                frontend.report_step_status(
-                                    &ReadyStep::RebuildingAfterAudit.into(),
-                                    StepStatus::Done,
-                                );
-                            }
-                            Err(e) => {
-                                let msg = e.to_string();
-                                self.summary.base_image = StepStatus::Failed(msg.clone());
-                                self.summary.image_rebuild = StepStatus::Failed(msg.clone());
-                                frontend.report_step_status(
-                                    &ReadyStep::RebuildingAfterAudit.into(),
-                                    StepStatus::Failed(msg),
-                                );
-                            }
-                        }
-
-                        // Issue 9: Also rebuild agent images that layer FROM the project base.
-                        let awman_dir = git_root.join(".awman");
-                        if awman_dir.exists() {
-                            if let Ok(entries) = std::fs::read_dir(&awman_dir) {
-                                for entry in entries.flatten() {
-                                    let name = entry.file_name();
-                                    let name_str = name.to_string_lossy().to_string();
-                                    if name_str.starts_with("Dockerfile.") {
-                                        let agent =
-                                            name_str.strip_prefix("Dockerfile.").unwrap_or("");
-                                        if !agent.is_empty() {
-                                            let prepared = async {
-                                                let name = AgentName::new(agent)?;
-                                                let def = if agent == self.options.agent.as_str() {
-                                                    self.definition.clone().expect("ready resolved the selected definition")
-                                                } else {
-                                                    self.agent_engine.resolve_definition(&self.session, &name)?
-                                                };
-                                                let sync = crate::engine::agent::provision_agent_dockerfile(
-                                                    &def, &crate::data::RepoDockerfilePaths::new(&git_root), &tag,
-                                                ).await?;
-                                                Ok::<_, EngineError>((def, sync))
-                                            }.await;
-                                            let (definition, sync) = match prepared {
-                                                Ok(prepared) => prepared,
-                                                Err(error) => {
-                                                    frontend.report_step_status(
-                                                        &ReadyStep::BuildAgentImageFor(
-                                                            agent.into(),
-                                                        )
-                                                        .into(),
-                                                        StepStatus::Failed(error.to_string()),
-                                                    );
-                                                    continue;
-                                                }
-                                            };
-                                            for warning in sync.warnings {
-                                                frontend.write_message(crate::data::message::UserMessage {
-                                                    level: crate::data::message::MessageLevel::Warning, text: warning,
-                                                });
-                                            }
-                                            let agent_tag = agent_image_tag(&git_root, agent);
-                                            let mut agent_sink = |line: &str| {
-                                                frontend.report_step_status(
-                                                    &SetupStep::output(line),
-                                                    StepStatus::Running,
-                                                );
-                                            };
-                                            let result = self.runtime.build_image(
-                                                &setup_build_request(
-                                                    &setup,
-                                                    &agent_tag,
-                                                    &entry.path(),
-                                                    &git_root,
-                                                    self.options.no_cache,
-                                                ),
-                                                &mut agent_sink,
-                                            );
-                                            if let Err(error) = result {
-                                                frontend.report_step_status(
-                                                    &ReadyStep::BuildAgentImageFor(agent.into())
-                                                        .into(),
-                                                    StepStatus::Failed(
-                                                        crate::engine::agent::custom_build_failure(
-                                                            &definition,
-                                                            error,
-                                                        ),
-                                                    ),
-                                                );
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    } else {
-                        self.summary.image_rebuild = StepStatus::Skipped;
-                    }
+                    self.rebuild_after_audit(&setup, frontend).await;
                 } else {
                     self.summary.image_rebuild = StepStatus::Skipped;
                 }
                 ReadyPhase::Complete
-            }
-            // Import-acquisition phases (`ImageAcquisition::Import`). The
-            // opted-in local builder prepares images in their source stores;
-            // execution remains in the importing runtime.
-            //
-            // The project image (`Dockerfile.dev`) is only a build input for
-            // the agent images; an importing runtime runs agent images alone,
-            // so there is nothing to import for it.
-            ReadyPhase::ImportingBaseImage => {
-                self.summary.base_image = StepStatus::Skipped;
-                ReadyPhase::ImportingAgentImage
-            }
-            ReadyPhase::ImportingAgentImage => {
-                self.preparer.prevalidate_build_targets(self.image_policy);
-                self.import_default_agent_image(frontend, &git_root).await;
-                // The import counterpart of ENG-1: `--build` also acquires
-                // every other agent's image.
-                if self.options.build && self.runtime.availability().is_ok() {
-                    self.import_other_agent_images(frontend, &git_root).await;
-                }
-                ReadyPhase::CheckingNonDefaultAgents
             }
             ReadyPhase::Complete | ReadyPhase::Failed(_) => self.phase.clone(),
         };
@@ -1124,11 +697,11 @@ impl ReadyEngine {
     }
 
     /// WI 0157: once the default agent's image is built or imported, execute
-    /// its major-specific CLI **inside the image** and report the version that runs.
-    /// A wrong major (or no binary) fails ready; a probe that could not run is
-    /// a warning, never `Done`. Agents without a major requirement
-    /// keep the plain `Done`.
-    pub(super) fn verify_agent_cli(&mut self, frontend: &mut dyn ReadyFrontend, tag: &str) {
+    /// its major-specific CLI **inside the image** (on the blocking pool) and
+    /// report the version that runs. A wrong major (or no binary) fails
+    /// ready; a probe that could not run is a warning, never `Done`. Agents
+    /// without a major requirement keep the plain `Done`.
+    pub(super) async fn verify_agent_cli(&mut self, frontend: &mut dyn ReadyFrontend, tag: &str) {
         use crate::data::message::{MessageLevel, UserMessage};
         use crate::engine::container::agent_version::{mismatch_message, CliVersionStatus};
         if self.summary.agent_image != StepStatus::Done {
@@ -1142,7 +715,16 @@ impl ReadyEngine {
         };
         let display = def.display_name.clone();
         let agent = def.name.clone();
-        let status = match self.runtime.probe_agent_cli_version(tag, &requirement) {
+        let (runtime, probe_tag, pin) =
+            (self.runtime.clone(), tag.to_string(), requirement.clone());
+        let probed = self
+            .preparer
+            .blocking(move || runtime.probe_agent_cli_version(&probe_tag, &pin))
+            .await
+            .unwrap_or_else(|error| CliVersionStatus::Unknown {
+                reason: error.to_string(),
+            });
+        let status = match probed {
             CliVersionStatus::Compatible { version } => {
                 frontend.write_message(UserMessage {
                     level: MessageLevel::Info,
@@ -1151,7 +733,9 @@ impl ReadyEngine {
                 StepStatus::Done
             }
             CliVersionStatus::Mismatch { found, expected } => {
-                StepStatus::Failed(mismatch_message(&display, &agent, tag, &found, &expected))
+                let message = mismatch_message(&display, &agent, tag, &found, &expected);
+                self.image_error = Some(Arc::new(EngineError::Config(message.clone())));
+                StepStatus::Failed(message)
             }
             CliVersionStatus::Unknown { reason } => StepStatus::Warn(format!(
                 "could not verify the {} version inside {tag}: {reason}",
@@ -1168,144 +752,167 @@ impl ReadyEngine {
         frontend.report_step_status(&ReadyStep::BuildAgentImage.into(), status);
     }
 
-    /// `ImportingAgentImage`: import the default agent's image and record the
-    /// outcome in the summary.
-    pub(super) async fn import_default_agent_image(
+    /// The image phase: the base and the selected agent's image, and with
+    /// `--build` every other trusted agent Dockerfile's, through the shared
+    /// setup-image pass. `--build` requested every one, so an untrusted or
+    /// failed other agent is a required image failure (on the pass's row).
+    pub(super) async fn prepare_images(
         &mut self,
+        setup: &crate::data::project::SetupRoot,
         frontend: &mut dyn ReadyFrontend,
-        git_root: &std::path::Path,
     ) {
-        let agent = self.options.agent.as_str().to_string();
-        match self.prepare_agent_image(frontend, git_root, &agent).await {
-            Ok(_) => {
-                self.summary.agent_image = StepStatus::Done;
-                self.summary.image_source = Some(StepStatus::Done);
-                let tag = self.preparer.agent_tag(&agent);
-                self.verify_agent_cli(frontend, &tag);
+        let policy = self.options.image_policy;
+        let scope = if policy.forces_build() {
+            SetupImageScope::All
+        } else {
+            SetupImageScope::Selected
+        };
+        let status = self
+            .setup_pass(setup, scope, policy, ReadyStep::BuildBaseImage, frontend)
+            .await;
+        self.settled = status
+            .agents
+            .iter()
+            .map(|(agent, _)| agent.clone())
+            .collect();
+        if !policy.forces_build() {
+            return;
+        }
+        for (agent, outcome) in status.agents {
+            if agent == self.options.agent.as_str() {
+                continue;
             }
-            Err(msg) => self.record_import_failure(msg),
+            let failure = match outcome {
+                AgentImageOutcome::Prepared(_) => continue,
+                AgentImageOutcome::Failed(error) => status_text(&error),
+                AgentImageOutcome::Untrusted(skip) => {
+                    let failure = skip.to_string();
+                    frontend.report_step_status(
+                        &(self.agent_step())(&agent),
+                        StepStatus::Failed(failure.clone()),
+                    );
+                    failure
+                }
+            };
+            self.record_requested_image_failure(&agent, failure);
         }
     }
 
-    pub(super) async fn prepare_agent_image(
+    /// A successful audit: prepare the base and every trusted agent image
+    /// again, each definition resolved again, unless this session cannot
+    /// rebuild them (then it warns).
+    async fn rebuild_after_audit(
         &mut self,
+        setup: &crate::data::project::SetupRoot,
         frontend: &mut dyn ReadyFrontend,
-        // Tags come from the preparer's setup root; kept for call-site symmetry.
-        _image_root: &std::path::Path,
-        agent: &str,
-    ) -> Result<StepStatus, String> {
-        let tag = self.preparer.agent_tag(agent);
-        // Decided from configuration alone, before the source is contacted:
-        // only an image with no usable source gets the missing-source text.
-        let missing = self.missing_source_message(&tag, agent);
-        let prepared = self
-            .preparer
-            .prepare(
-                &crate::engine::image_prep::AgentImageRequest {
-                    tag: &tag,
-                    agent,
-                    policy: self.image_policy,
-                },
+    ) {
+        if let Some(warning) = self.preparer.audit_rebuild_unavailable() {
+            self.summary.image_rebuild = StepStatus::Warn(warning.to_string());
+            return;
+        }
+        let imports = self.imports_images();
+        if imports {
+            frontend
+                .report_step_status(&ReadyStep::RebuildingAfterAudit.into(), StepStatus::Running);
+        }
+        let policy = self.options.image_policy.audit_rebuild();
+        let status = self
+            .setup_pass(
+                setup,
+                SetupImageScope::All,
+                policy,
+                ReadyStep::RebuildingAfterAudit,
                 frontend,
             )
             .await;
-        let mut result = match (prepared, &missing) {
-            (Ok(result), _) => result,
-            (Err(EngineError::ImageSourceUnconfigured { .. }), Some(message)) => {
-                return Err(message.clone())
-            }
-            (Err(e), _) => return Err(crate::engine::oci::docker_engine::failure_message(&e)),
+        self.summary.image_rebuild = match status.failure() {
+            Some(failure) => StepStatus::Failed(failure),
+            None => StepStatus::Done,
         };
-        if let Some(message) = &missing {
-            // Keep the status variant (a kept installed image stays `Done`,
-            // a pinned-default warning stays `Warn`); only a failure's text
-            // becomes the one-line, config-naming explanation.
-            for status in [&mut result.build, &mut result.import] {
-                if let StepStatus::Failed(text) = status {
-                    *text = message.clone();
-                }
-            }
+        let tag = self.preparer.agent_tag(self.options.agent.as_str());
+        self.verify_agent_cli(frontend, &tag).await;
+        if imports {
+            frontend.report_step_status(
+                &ReadyStep::RebuildingAfterAudit.into(),
+                self.summary.image_rebuild.clone(),
+            );
         }
+    }
+
+    /// An agent's row in a setup-image pass on this runtime.
+    fn agent_step(&self) -> fn(&str) -> crate::data::setup_step::SetupStep {
+        if self.imports_images() {
+            |agent| ReadyStep::ImportAgentImageFor(agent.to_string()).into()
+        } else {
+            |agent| ReadyStep::BuildAgentImageFor(agent.to_string()).into()
+        }
+    }
+
+    /// Run a setup-image pass with the base reported under `base`, and
+    /// record it: its preparation results, the base (a building runtime's;
+    /// an importing runtime runs agent images alone) and the selected
+    /// agent's image.
+    async fn setup_pass(
+        &mut self,
+        setup: &crate::data::project::SetupRoot,
+        scope: SetupImageScope,
+        policy: BuildPolicy,
+        base: ReadyStep,
+        frontend: &mut dyn ReadyFrontend,
+    ) -> SetupImageStatus {
+        let imports = self.imports_images();
+        let selected = if imports {
+            ReadyStep::ImportAgentImage
+        } else {
+            ReadyStep::BuildAgentImage
+        };
+        let images = SetupImages {
+            session: &self.session,
+            setup,
+            selected: self.options.agent.as_str(),
+            scope,
+            policy,
+            steps: SetupImageSteps {
+                base: base.into(),
+                selected: selected.into(),
+                other: self.agent_step(),
+            },
+        };
+        let status = prepare_setup_images(&mut self.preparer, &images, frontend).await;
+        self.summary
+            .image_results
+            .extend(status.results.iter().cloned());
         self.summary
             .base_image_results
-            .extend(self.preparer.take_base_results());
-        let error = [&result.build, &result.import]
-            .into_iter()
-            .find_map(|status| match status {
-                StepStatus::Failed(text) => Some(text.clone()),
-                _ => None,
-            });
-        let status = result.import.clone();
-        if !matches!(status, StepStatus::Warn(_)) && result.source_kind.is_some()
-            || result.has_failure()
-        {
-            self.summary.image_results.push(result);
-        }
-        match error {
-            Some(error) => Err(error),
-            None => Ok(status),
-        }
-    }
-    /// The one-line missing-source explanation for `tag`, when the runtime
-    /// imports images and configuration gives `tag` no usable source. It
-    /// names the tag, the config keys and files that fix it, and the
-    /// accepted values; `None` for a configured source, however it fails.
-    fn missing_source_message(&self, tag: &str, agent: &str) -> Option<String> {
-        if !self.imports_images() {
-            return None;
-        }
-        crate::data::config::image_source_setup::missing_image_source_guidance(
-            &self.session,
-            tag,
-            agent,
-            agent == self.session.configured_agent().as_str(),
-        )
-    }
-
-    /// `ready --build` on an importing runtime: acquire every non-default
-    /// agent's image too, one row per agent. The agents are the ones with a
-    /// `.awman/Dockerfile.<agent>` — the same set `CheckingNonDefaultAgents`
-    /// reports as missing — so the tip it prints leads here.
-    async fn import_other_agent_images(
-        &mut self,
-        frontend: &mut dyn ReadyFrontend,
-        git_root: &std::path::Path,
-    ) {
-        use crate::data::repo_dockerfile_paths::RepoDockerfilePaths;
-
-        let default_agent = self.options.agent.as_str().to_string();
-        let others = RepoDockerfilePaths::new(git_root).discover_agent_dockerfiles();
-        for (agent, _) in &others {
-            if *agent == default_agent {
-                continue;
+            .extend(status.base_results.iter().cloned());
+        self.summary.base_image = if imports {
+            StepStatus::Skipped
+        } else {
+            status.base_status()
+        };
+        let image = match status.selected(self.options.agent.as_str()) {
+            Some(Ok(_)) => {
+                self.image_error = None;
+                StepStatus::Done
             }
-            if self.cancel.check().is_err() {
-                return;
+            Some(Err(error)) => {
+                let failed = StepStatus::Failed(status_text(&error));
+                self.image_error = Some(error);
+                failed
             }
-            let status = match self.prepare_agent_image(frontend, git_root, agent).await {
-                Ok(status) => status,
-                Err(msg) => StepStatus::Failed(msg),
-            };
-            // The preparer owns progress. Keep early refusals visible without
-            // wrapping successful preparation in a second import row.
-            if matches!(status, StepStatus::Failed(_) | StepStatus::Warn(_)) {
-                frontend.report_step_status(
-                    &ReadyStep::ImportAgentImageFor(agent.clone()).into(),
-                    status,
-                );
-            }
+            None => return status,
+        };
+        if imports {
+            self.summary.image_source = Some(image.clone());
         }
+        self.summary.agent_image = image;
+        status
     }
 
     /// `--build` asked for this discovered agent's image, so its refusal or
     /// build failure is a required image failure, not an optional warning.
     /// Idempotent per tag.
-    fn record_requested_image_failure(
-        &mut self,
-        _image_root: &std::path::Path,
-        agent: &str,
-        message: String,
-    ) {
+    fn record_requested_image_failure(&mut self, agent: &str, message: String) {
         let tag = self.preparer.agent_tag(agent);
         if self
             .summary
@@ -1320,11 +927,6 @@ impl ReadyEngine {
         result.import = StepStatus::Skipped;
         self.summary.image_results.retain(|r| r.tag != tag);
         self.summary.image_results.push(result);
-    }
-
-    fn record_import_failure(&mut self, msg: String) {
-        self.summary.agent_image = StepStatus::Failed(msg.clone());
-        self.summary.image_source = Some(StepStatus::Failed(msg));
     }
 
     /// `ImagesOnly`: record that the host-agent check and the audit did not
@@ -1350,39 +952,11 @@ impl ReadyEngine {
     ) -> Result<ReadySummary, EngineError> {
         loop {
             let next = self.step(frontend).await?;
-            self.cancel.check()?;
+            self.check_cancelled()?;
             if matches!(next, ReadyPhase::Complete | ReadyPhase::Failed(_)) {
                 break;
             }
         }
         Ok(self.summary.clone())
     }
-}
-
-/// Compute a simple hash of a file's contents for change detection.
-/// Returns `None` when the file cannot be read.
-fn dockerfile_hash(path: &std::path::Path) -> Option<u64> {
-    use std::hash::{Hash, Hasher};
-    let contents = std::fs::read(path).ok()?;
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    contents.hash(&mut hasher);
-    Some(hasher.finish())
-}
-
-/// A runtime build request for `setup`'s image family. A project-owned root
-/// carries its typed identity, so tags/labels follow the pinned project and
-/// the backend asserts the context is exactly the project folder.
-fn setup_build_request(
-    setup: &crate::data::project::SetupRoot,
-    tag: &str,
-    dockerfile: &std::path::Path,
-    context: &std::path::Path,
-    no_cache: bool,
-) -> crate::engine::container::BuildRequest {
-    let mut request =
-        crate::engine::container::BuildRequest::runtime(tag, dockerfile, context, no_cache);
-    if setup.is_project_owned() {
-        request.setup_root = Some(setup.clone());
-    }
-    request
 }

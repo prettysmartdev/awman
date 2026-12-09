@@ -1,4 +1,5 @@
 //! Command-owned admission of an immutable, fully authorized project layout.
+use crate::data::project::ProjectErrorCode;
 use crate::{
     command::error::CommandError,
     data::{
@@ -21,7 +22,7 @@ pub struct LaunchPlanRequest<'a> {
 fn invalid(e: impl std::fmt::Display) -> CommandError {
     CommandError::ProjectUnavailable {
         name: "workspace".into(),
-        code: "project_workspace_invalid",
+        code: ProjectErrorCode::ProjectWorkspaceInvalid,
         reason: e.to_string(),
     }
 }
@@ -174,4 +175,22 @@ pub fn preflight_project_agent(
     .map_err(invalid)?;
     AgentEngine::preflight_project_definition(&view, &def, launch_mode)?;
     Ok(())
+}
+
+/// [`resolve_launch_plan`], then [`preflight_project_agent`] for the
+/// request's agent: the plan a launch on `engine` admits, or `None` outside a
+/// named project.
+pub fn admit_launch_plan(
+    session: &Session,
+    engine: &AgentEngine,
+    git: &GitEngine,
+    request: LaunchPlanRequest<'_>,
+    launch_mode: LaunchMode,
+) -> Result<Option<Arc<ResolvedProjectWorkspace>>, CommandError> {
+    let agent = request.agent;
+    let plan = resolve_launch_plan(session, engine.runtime().as_ref(), git, request)?;
+    if let (Some(plan), Some(agent)) = (&plan, agent) {
+        preflight_project_agent(plan, engine, session, agent, launch_mode)?;
+    }
+    Ok(plan)
 }

@@ -48,6 +48,8 @@ pub(super) fn render_status_bar(app: &App, area: Rect, frame: &mut Frame, sideba
                     .map(|line| line.text.clone())
             });
         if let Some(message) = message {
+            // The engine's words; the key that detaches is the TUI's.
+            let message = format!("{} — Ctrl-\\ detaches", message.trim_end_matches('.'));
             frame.render_widget(
                 Paragraph::new(message).style(Style::default().fg(Color::Yellow).bg(Color::Black)),
                 area,

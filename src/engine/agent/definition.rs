@@ -75,21 +75,20 @@ pub enum SystemPromptMode {
 
 /// How awman passes an agent's host settings directory into a container.
 ///
-/// Most agents take the plain `Direct` strategy: mount `$HOME/<path>` at
-/// `<container_home>/<path>` when the host directory exists. Claude and
-/// antigravity stage a sanitized or keychain-seeded copy instead, and those
-/// two strategies stay explicit in `OverlayEngine`. A custom definition can
+/// Every strategy stages a private settings copy. Claude and Antigravity
+/// additionally sanitize or materialize credentials in that copy.
+/// A custom definition can
 /// only ever produce `None` or `Direct`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SettingsMount {
-    /// No host settings overlay for this agent (copilot).
+    /// No host settings overlay for this agent.
     None,
-    /// Mount `$HOME/<path>` read-write at `<container_home>/<path>` when the
-    /// host directory exists.
+    /// Seed a private directory from `$HOME/<path>` and mount the copy
+    /// read-write at `<container_home>/<path>`.
     Direct(String),
     /// Claude's strategy: a sanitized `~/.claude.json` (synthesized when
-    /// absent) plus a sanitized `~/.claude` settings dir that also carries
-    /// the refreshable credential file.
+    /// absent) inside a sanitized `~/.claude` directory, selected through
+    /// CLAUDE_CONFIG_DIR, that also carries the refreshable credential file.
     Claude,
     /// Antigravity's strategy: a staged `~/.gemini` seeded with the OAuth
     /// token read from the host keychain, synthesized when the host dir is
@@ -142,9 +141,30 @@ pub struct InteractiveModelFallback {
 /// verbatim as [`EngineError::AgentModeUnsupported`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModeRefusal {
-    /// `"yolo"` or `"auto"`.
-    pub mode: &'static str,
+    pub mode: PermissionMode,
     pub reason: String,
+}
+
+/// One of awman's permission-mode flags (`--yolo`, `--auto`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PermissionMode {
+    Yolo,
+    Auto,
+}
+
+impl PermissionMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Yolo => "yolo",
+            Self::Auto => "auto",
+        }
+    }
+}
+
+impl std::fmt::Display for PermissionMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
 }
 
 /// State an agent would otherwise write under the workspace, redirected to
@@ -420,6 +440,9 @@ pub struct AgentDefinition {
     /// How the host agent's settings/credential directory is passed into a
     /// container. Consumed by `OverlayEngine::agent_settings_overlays_*`.
     pub settings_mount: SettingsMount,
+    /// Positive selection of host configuration. `None` means a custom
+    /// definition's explicitly approved directory is copied in full.
+    pub host_settings: Option<super::host_settings::HostSettingsSpec>,
     /// Additional host directories mounted at the same relative location in
     /// the guest (for agents that split configuration and credentials).
     pub extra_settings_mounts: Vec<String>,
@@ -663,7 +686,9 @@ impl AgentDefinition {
             if run.agent_flags.as_ref().is_some_and(|f| !f.is_empty())
                 && route.agent_flags == SbxDelivery::Refused
             {
-                return Err(self.sbx_option_refusal("agentFlags"));
+                return Err(
+                    self.sbx_option_refusal("agent flags (`--agent-flag` or `agents.flags`)")
+                );
             }
             for (requested, option) in [
                 (matches!(run.yolo, Some(YoloMode::Enabled)), "--yolo"),
@@ -706,12 +731,16 @@ impl AgentDefinition {
         // launching with weaker (or stronger) permissions than requested.
         // When both yolo and auto are requested yolo wins, as documented, so
         // auto is only checked on its own.
+        // An explicit --yolo is never silently dropped, on any launch path.
+        if yolo && run.yolo_authorized && self.yolo_flags.is_empty() {
+            return Err(self.mode_refusal(PermissionMode::Yolo));
+        }
         if self.strict_modes {
             if yolo && self.yolo_flags.is_empty() {
-                return Err(self.mode_refusal("yolo"));
+                return Err(self.mode_refusal(PermissionMode::Yolo));
             }
             if !yolo && auto && self.auto_flags.is_empty() {
-                return Err(self.mode_refusal("auto"));
+                return Err(self.mode_refusal(PermissionMode::Auto));
             }
         }
         if !run.non_interactive && !matches!(run.launch_mode, LaunchMode::Acp) {
@@ -883,7 +912,7 @@ impl AgentDefinition {
                     r.is_supported() && r.mode == super::sbx_contract::SbxDelivery::ManagedFile
                 }) {
                     return Err(refuse(
-                        "the published workload owns its launch arguments and the agent has no awman-managed settings file; select a container runtime or launch without --plan",
+                        "the published workload owns its launch arguments and the agent has no awman-managed settings file; select a container runtime with `awman config set runtime.kind docker` (or `apple`), or launch without --plan",
                     ));
                 }
                 NativePlanDelivery {
@@ -1012,7 +1041,18 @@ impl AgentDefinition {
         Ok(kept)
     }
 
-    fn mode_refusal(&self, mode: &'static str) -> EngineError {
+    /// For a non-strict agent with no flags for `mode`, why it cannot be
+    /// delivered; `None` when it can, or when the agent is strict (strict
+    /// agents refuse in [`Self::validate_run`] instead).
+    pub fn mode_gap(&self, mode: PermissionMode) -> Option<String> {
+        let flags = match mode {
+            PermissionMode::Yolo => &self.yolo_flags,
+            PermissionMode::Auto => &self.auto_flags,
+        };
+        (!self.strict_modes && flags.is_empty()).then(|| self.mode_refusal(mode).to_string())
+    }
+
+    fn mode_refusal(&self, mode: PermissionMode) -> EngineError {
         let reason = self
             .mode_refusals
             .iter()
@@ -1026,7 +1066,7 @@ impl AgentDefinition {
             });
         EngineError::AgentModeUnsupported {
             agent: self.name.clone(),
-            mode,
+            mode: mode.as_str(),
             reason,
         }
     }
@@ -1183,7 +1223,12 @@ impl AgentDefinition {
     }
 
     pub(crate) fn sbx_option_refusal(&self, option: &str) -> EngineError {
-        EngineError::Config(format!("{option} cannot be delivered to '{}' on Docker Sandboxes through its reviewed workload and policy route; select a container runtime or launch without it", self.name))
+        EngineError::Config(format!(
+            "{option} cannot be delivered to '{}' on Docker Sandboxes through its reviewed \
+             workload and policy route; select a container runtime with \
+             `awman config set runtime.kind docker` (or `apple`), or launch without it",
+            self.name
+        ))
     }
 
     /// The sanctioned host ping's `(binary, argv)` for this agent, with the
@@ -1199,7 +1244,7 @@ impl AgentDefinition {
 
     /// The flags [`Self::entrypoint_for`] itself adds for this launch shape,
     /// beyond the bare entrypoint and the headless form. A user
-    /// `agentFlags` entry naming one of them is dropped from that launch
+    /// `agents.flags` entry naming one of them is dropped from that launch
     /// rather than passed twice.
     pub fn entrypoint_managed_flags(&self, non_interactive: bool) -> &[String] {
         if non_interactive {
@@ -1486,6 +1531,38 @@ mod native_plan_tests {
                     .is_empty());
             }
         }
+    }
+
+    #[test]
+    fn a_mode_without_flags_is_a_gap_only_for_non_strict_agents() {
+        assert!(def("copilot")
+            .mode_gap(PermissionMode::Auto)
+            .unwrap()
+            .contains("--yolo to approve"));
+        assert!(def("opencode")
+            .mode_gap(PermissionMode::Yolo)
+            .unwrap()
+            .contains("Use --auto"));
+        assert!(def("copilot").mode_gap(PermissionMode::Yolo).is_none());
+        assert!(def("opencode").mode_gap(PermissionMode::Auto).is_none());
+        // Strict agents refuse in validate_run instead.
+        assert!(def("cursor").mode_gap(PermissionMode::Auto).is_none());
+    }
+
+    #[test]
+    fn an_explicit_yolo_without_flags_is_refused_and_a_default_one_is_not() {
+        let mut run = AgentRunOptions {
+            yolo: Some(YoloMode::Enabled),
+            ..Default::default()
+        };
+        def("opencode")
+            .validate_run(&run, RunParadigm::Container)
+            .unwrap();
+        run.yolo_authorized = true;
+        assert!(matches!(
+            def("opencode").validate_run(&run, RunParadigm::Container),
+            Err(EngineError::AgentModeUnsupported { mode: "yolo", .. })
+        ));
     }
 
     #[test]
@@ -2219,8 +2296,8 @@ mod sbx_tests {
     fn published_workload_tails_preserve_entrypoints_and_deliver_headless_prompts() {
         let model = ModelFlagForm::Argument("chosen".into());
         for (agent, interactive, expected) in [
-            ("claude", true, vec!["hello"]),
-            ("claude", false, vec!["--print", "hello"]),
+            ("claude", true, vec!["--", "hello"]),
+            ("claude", false, vec!["--print", "--", "hello"]),
             ("codex", true, vec!["--model", "chosen", "hello"]),
             ("codex", false, vec!["exec", "--model", "chosen", "hello"]),
             ("copilot", true, vec!["-i", "hello"]),

@@ -346,7 +346,7 @@ Press **Ctrl-S** to move focus to the next running container. The newly-focused 
 
 Ctrl-S only cycles focus when more than one container is currently running. With a single container, Ctrl-S has no special effect and is passed through to the container's PTY as usual (some programs use it for flow control).
 
-**With a yolo countdown modal open:** Ctrl-S still rotates focus, exactly as it does otherwise — a modal on one container never blocks you from checking on its siblings. The modal closes when you rotate away; if the container you rotate back to is still counting down, its modal reopens automatically (the countdown itself is never paused or restarted by rotating focus, since each container's timer runs independently in the background — see [Stuck and yolo behavior, per container](05-workflows.md#stuck-and-yolo-behavior-per-container)).
+**With a yolo countdown modal open:** the modal takes every keystroke, so the agent beneath receives no input; Esc cancels that agent's countdown only. Ctrl-S still rotates focus, exactly as it does otherwise — a modal on one container never blocks you from checking on its siblings. The modal closes when you rotate away; if the container you rotate back to is still counting down, its modal reopens automatically (the countdown itself is never paused or restarted by rotating focus, since each container's timer runs independently in the background — see [Stuck and yolo behavior, per container](05-workflows.md#stuck-and-yolo-behavior-per-container)).
 
 ### Ctrl-M with multiple containers
 
@@ -738,6 +738,13 @@ overview without selecting that project. Choose **Project details**,
 Changes in these sections stay in one draft; awman writes nothing until you
 review and save the whole draft.
 
+**Project details** shows a list of fields and bound repositories, with **PRIMARY**
+and **NEW** badges. The adjacent panel explains the selected item and shows its full
+location; on narrower terminals it appears below the list. Press **Enter** to edit
+a field or open repository actions in that panel. **PgUp/PgDn** move five entries,
+and **Home/End** jump to the first or last entry. Changes are marked as unsaved
+until you return to **Review and save**.
+
 | Section | Keys |
 |---|---|
 | Project details | **Enter** edits the name, adds a repository, toggles setup source, or opens repository settings. In repository settings, choose an action with **Up/Down** and **Enter**: make primary, change mount scope, or remove from the project. **m** changes mount scope; **p** makes primary; **r** or **Delete** removes a repository. **Esc** returns to overview. |
@@ -746,6 +753,13 @@ review and save the whole draft.
 | Approval review | A project needing approval shows changes since approval, or explains that previous binding details are unavailable and lists all current repositories. Press **a** to approve. |
 | Unsaved changes | **Esc** from the overview asks what to do. **d** discards and closes; **Esc**, **k**, or **Enter** keeps editing. |
 | Delete confirmation | **Ctrl-D** opens a confirmation naming the project folder that will be removed and noting that repositories remain. **Cancel** is selected by default; use **Left/Right** or **Tab**, then **Enter**, or press **y** to delete. **Esc** or **n** cancels. |
+
+You can edit a draft while a chat, workflow or setup refresh has the project
+setup mounted for writing, but awman refuses to save it while that session is
+running (`project_in_use`). Your draft is kept: when the session finishes, use
+**v** in **Review and save** to check again, then save. An idle tab does not prevent recovery of a stale setup marker.
+Builtin checks its sandbox catalog for previous project VMs. If cleanup cannot be
+verified, the review shows the recovery reason rather than assuming a chat is active.
 
 On a stale revision or validation problem, the editor keeps the entire draft,
 shows the issues, and refreshes the displayed baseline, including when another
@@ -761,9 +775,9 @@ editable mode. **PgUp/PgDn** scroll long sections and dialogs.
 
 The tab bar shows only the selected project's tabs, and **Ctrl+A** / **Ctrl+D** cycle within it. Switching back to a project returns you to the tab you last used there. Tabs in other projects keep running, and their questions wait for you until you switch to them.
 
-**Ctrl+T** in a named project asks where the tab should start: choose the primary repository with **Up** / **Down**, optionally type a subdirectory relative to it, and press **Enter**. The tab gets every repository in the project whichever one you choose. A tab stays in its project; it cannot be moved. In Default, **Ctrl+T** asks for a working directory as usual.
+**Ctrl+T** in a named project opens a new tab straight away, with no dialog. Every tab gets all of the project's repositories and starts in its primary repository. A tab stays in its project; it cannot be moved. In Default, **Ctrl+T** asks for a working directory as usual.
 
-Selecting a project with no tabs opens a tab in its primary repository. Closing a project's last tab keeps the project; selecting it again opens a new tab. An unavailable project stays visible with its reason; press **x** in its empty view to close it from this TUI instance.
+Closing a project's last tab keeps the project in an empty state, which lists the keys you can use there. Switching away and back leaves it empty; awman never opens a tab for you. Press **Enter** or **Ctrl+T** to open one. An unavailable project stays visible with its reason; press **x** in its empty view to close it from this TUI instance.
 
 awman remembers the selected project for the next time you start it in the same place, but it does not reopen tabs.
 
@@ -797,7 +811,7 @@ For workflow tabs, awman goes further: the [workflow control board](05-workflows
 
 | Key | Action |
 |-----|--------|
-| **Ctrl+T** | Open a new tab (prompts for working directory; in a [named project](#tabs-in-a-project), for the primary repository and subdirectory) |
+| **Ctrl+T** | Open a new tab (prompts for a working directory in Default; opens immediately in a [named project](#tabs-in-a-project)) |
 | **Ctrl+A** | Switch to the previous tab (within the selected project) |
 | **Ctrl+D** | Switch to the next tab (within the selected project) |
 | **Ctrl+P** | [Projects](#projects): create the first named project, or select a project in the strip |
@@ -811,7 +825,7 @@ For workflow tabs, awman goes further: the [workflow control board](05-workflows
 | **Ctrl+S** | Switch focus to the next running container (only when [multiple parallel containers](#parallel-containers) are running; otherwise passed to the container's PTY) |
 | **Ctrl+W** | Open workflow control board (during steps, between steps, or at final review after agents exit) |
 | **Ctrl+,** | Open the configuration dialog |
-| **Ctrl+C** | Open the quit or close-tab confirmation, or the workflow-cancel confirmation while a workflow runs (forwarded to the agent while a container is maximized) |
+| **Ctrl+C** | Open the quit or close-tab confirmation, or the workflow-cancel confirmation while a workflow runs (forwarded to the agent while a container is maximized). While a command is asking you a question, Ctrl+C stops that command instead; it never answers the question. Press **Esc** to dismiss a question. |
 
 While the current tab is running a workflow with a [`context()` overlay](08-overlays.md), the bottom row shows that context's host directory after the CWD/worktree and the squad indicator, space permitting. **Ctrl+Shift+C** copies the full path even when the widget is shortened or hidden for lack of space.
 
@@ -909,8 +923,9 @@ An action that isn't available is greyed out with the reason, and its arrow does
 | Close-tab dialog | **Esc** | Cancel |
 | Cancel-workflow confirmation | **y** | Kill the running container and stop the workflow (resumable) |
 | Cancel-workflow confirmation | **n** or **Esc** | Keep running |
-| Yolo countdown | **Esc** | Cancel the auto-advance |
-| Yolo countdown | **Ctrl+W** | Open the full control board |
+| Yolo countdown | **Esc** | Cancel the on-screen agent's countdown (it stays cancelled until that agent reports `done` again) |
+| Yolo countdown | **Ctrl+W** | Cancel the on-screen agent's countdown and open the full control board |
+| Yolo countdown | **Ctrl+S** | Switch to the next parallel agent; the dialog follows its countdown |
 | Lightweight step-confirm | **Enter** | Advance to next step |
 | Lightweight step-confirm | **Esc** | Pause workflow |
 | Lightweight step-confirm | **Ctrl+W** | Open full control board |

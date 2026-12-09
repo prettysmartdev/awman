@@ -8,6 +8,7 @@
 //! is removed only when *both* owner absence and runtime absence are proven;
 //! every uncertainty keeps it and keeps deletion blocked.
 use super::ProjectUseRecord;
+use crate::data::project::ProjectErrorCode;
 use serde::{Deserialize, Serialize};
 
 /// What is known about the process that wrote a marker.
@@ -50,13 +51,13 @@ pub enum ReconcileBlocked {
     MarkerChanged,
 }
 impl ReconcileBlocked {
-    pub fn code(self) -> &'static str {
+    pub fn code(self) -> ProjectErrorCode {
         match self {
-            Self::OwnerLive => "project_use_owner_live",
-            Self::OwnerAmbiguous => "project_use_owner_ambiguous",
-            Self::RuntimeLive => "project_use_runtime_live",
-            Self::RuntimeUnqueryable => "project_use_runtime_unqueryable",
-            Self::MarkerChanged => "project_use_marker_changed",
+            Self::OwnerLive => ProjectErrorCode::ProjectUseOwnerLive,
+            Self::OwnerAmbiguous => ProjectErrorCode::ProjectUseOwnerAmbiguous,
+            Self::RuntimeLive => ProjectErrorCode::ProjectUseRuntimeLive,
+            Self::RuntimeUnqueryable => ProjectErrorCode::ProjectUseRuntimeUnqueryable,
+            Self::MarkerChanged => ProjectErrorCode::ProjectUseMarkerChanged,
         }
     }
 }

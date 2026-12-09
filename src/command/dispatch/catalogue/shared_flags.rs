@@ -264,7 +264,7 @@ pub(super) const AGENT_RUN_FLAGS_NO_WORKTREE: [FlagSpec; 9] = [
     FlagSpec {
         long: "agent-flag",
         short: None,
-        help: "Repeatable extra argument for the agent command, replacing its agentFlags \
+        help: "Repeatable extra argument for the agent command, replacing its agents.flags \
                entry (pass as --agent-flag=--verbose).",
         kind: FlagKind::AgentArg,
         default: FlagDefault::EmptyVec,
@@ -363,7 +363,7 @@ pub(super) const READ_ONLY_WORKSPACE_FLAG: [FlagSpec; 1] = [FlagSpec {
 pub(super) const PROJECT_SELECTOR_FLAG_SPEC: [FlagSpec; 1] = [FlagSpec {
     long: crate::command::project::selector::PROJECT_SELECTOR_FLAG,
     short: None,
-    help: "Run in this named project (name or ID), as a project tab would. Local owner only; \
+    help: "Run in this named project (name or ID), as a session opened in that project would. Local owner only; \
            an unknown or unapproved project is an error.",
     kind: FlagKind::String,
     default: FlagDefault::None,

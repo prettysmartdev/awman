@@ -400,10 +400,12 @@ fn render_task_card(task: &Task, is_selected: bool, area: Rect, frame: &mut Fram
             "Description",
             Style::default().fg(Color::DarkGray),
         )),
-        Line::from(Span::raw(truncate_to_width(
-            &first_line(&task.description),
-            inner.width as usize,
-        ))),
+        Line::from(Span::raw(
+            crate::frontend::render_helpers::truncate_display(
+                &first_line(&task.description),
+                inner.width as usize,
+            ),
+        )),
         labelled_card_line("Last run", &last_run, inner.width),
         labelled_card_line("Outcome", last_run_outcome(task), inner.width),
         labelled_card_line("Next", &next, inner.width),
@@ -439,7 +441,10 @@ fn labelled_card_line<'a>(label: &str, value: &str, width: u16) -> Line<'a> {
         (width as usize).saturating_sub(unicode_width::UnicodeWidthStr::width(label.as_str()));
     Line::from(vec![
         Span::styled(label, Style::default().fg(Color::DarkGray)),
-        Span::raw(truncate_to_width(value, value_width)),
+        Span::raw(crate::frontend::render_helpers::truncate_display(
+            value,
+            value_width,
+        )),
     ])
 }
 
@@ -474,34 +479,6 @@ pub(crate) fn run_status_label(status: RunStatus, phase: Option<RunPhase>) -> &'
 /// card's short summary.
 fn first_line(description: &str) -> String {
     description.lines().next().unwrap_or("").to_string()
-}
-
-/// Truncate `text` to at most `width` display cells, ending in an ellipsis
-/// when anything was cut. Width-aware so wide characters never overflow the
-/// card border.
-fn truncate_to_width(text: &str, width: usize) -> String {
-    use unicode_width::UnicodeWidthChar;
-    use unicode_width::UnicodeWidthStr;
-
-    if width == 0 {
-        return String::new();
-    }
-    if UnicodeWidthStr::width(text) <= width {
-        return text.to_string();
-    }
-    let budget = width.saturating_sub(1); // reserve one cell for the ellipsis
-    let mut out = String::new();
-    let mut used = 0usize;
-    for ch in text.chars() {
-        let w = UnicodeWidthChar::width(ch).unwrap_or(0);
-        if used + w > budget {
-            break;
-        }
-        out.push(ch);
-        used += w;
-    }
-    out.push('\u{2026}');
-    out
 }
 
 /// Format a timestamp for the card fields.

@@ -3,7 +3,8 @@
 use async_trait::async_trait;
 use serde::Serialize;
 
-use crate::command::commands::launch_policy::{ensure_agent_trusted, LaunchPolicy};
+use crate::command::commands::agent_trust::ensure_agent_trusted;
+use crate::command::commands::launch_policy::LaunchPolicy;
 use crate::command::commands::Command;
 use crate::command::dispatch::{BuildContext, BuiltCommand, Engines};
 use crate::command::error::CommandError;
@@ -13,13 +14,16 @@ use crate::data::preparation::{AuthenticationCheck, PreparationPolicy};
 use crate::data::ready_image::{ReadyBaseImageResult, ReadyImageResult};
 use crate::data::ready_summary::AgentCredentialHealth;
 use crate::data::step_status::StepStatus;
-use crate::engine::ready::{ReadyEngine, ReadyEngineOptions, ReadyFrontend, ReadySummary};
+use crate::engine::ready::{
+    ReadyEngine, ReadyEngineOptions, ReadyFrontend, ReadySummary, RefreshAudit,
+};
 
+pub(crate) mod source_questions;
 mod source_setup;
 #[cfg(test)]
 mod source_setup_contracts;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct ReadyCommandFlags {
     pub refresh: bool,
     pub build: bool,
@@ -32,6 +36,24 @@ pub struct ReadyCommandFlags {
     pub prepare_only: bool,
     /// `--agent`; `None` readies the configured agent.
     pub agent: Option<String>,
+}
+
+impl ReadyCommandFlags {
+    /// Refuse flags that contradict each other, as invalid usage (exit 2):
+    /// `--refresh` runs an agent audit, and preparation-only runs no agent.
+    /// The catalogue declares the conflict; this keeps every route that
+    /// builds the command directly honest too.
+    fn check_conflicts(&self) -> Result<(), CommandError> {
+        if self.prepare_only && self.refresh {
+            return Err(CommandError::InvalidFlagValue {
+                command: vec!["ready".into()],
+                flag: "prepare-only".into(),
+                reason: "--prepare-only runs no agent audit and cannot be combined with --refresh"
+                    .into(),
+            });
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -148,10 +170,9 @@ impl ReadyOutcome {
         let aspec_folder = StepStatus::Skipped;
         let work_items_config = StepStatus::Skipped;
 
-        // `refresh` is derived from the flag — Done if user asked for it,
-        // Skipped otherwise.
+        // Report what ran, not just what was requested.
         let refresh = if self.refresh_requested {
-            StepStatus::Done
+            self.audit.clone()
         } else {
             StepStatus::Skipped
         };
@@ -231,6 +252,9 @@ pub struct ReadyCommand {
     /// asked to choose an image source. `false` unless `from_input` saw a
     /// local frontend (fail closed).
     local_user: bool,
+    /// The invocation's cancel (a closed tab or an API cancel request); it
+    /// stops the audit agent, as Ctrl-C does.
+    cancel: tokio_util::sync::CancellationToken,
     #[cfg(test)]
     host_ping: Option<std::sync::Arc<dyn crate::engine::ready::ReadyHostPing>>,
 }
@@ -261,7 +285,8 @@ impl ReadyCommand {
                 },
                 ctx.engines.clone(),
                 ctx.session.clone(),
-            );
+            )
+            .with_cancellation(ctx.cancel.clone());
             return Ok(BuiltCommand::ProjectSetup(
                 if command.flags.non_interactive {
                     setup.with_headless(HeadlessDefaults::cli())
@@ -283,6 +308,7 @@ impl ReadyCommand {
             session,
             headless: None,
             local_user: false,
+            cancel: tokio_util::sync::CancellationToken::new(),
             #[cfg(test)]
             host_ping: None,
         }
@@ -327,17 +353,7 @@ impl ReadyCommand {
             prepare_only: ctx.flags.bool("prepare-only"),
             agent: ctx.flags.string("agent"),
         };
-        // `--refresh` runs an agent audit; preparation-only runs no agent.
-        // The catalogue declares the conflict; this keeps every route that
-        // builds the command directly honest too.
-        if flags.prepare_only && flags.refresh {
-            return Err(CommandError::InvalidFlagValue {
-                command: vec!["ready".into()],
-                flag: "prepare-only".into(),
-                reason: "--prepare-only runs no agent audit and cannot be combined with --refresh"
-                    .into(),
-            });
-        }
+        flags.check_conflicts()?;
         if flags.refresh && Self::headless_for(ctx.caller.frontend()).is_some() {
             return Err(CommandError::InvalidFlagValue {
                 command: vec!["ready".into()],
@@ -348,6 +364,7 @@ impl ReadyCommand {
         let mut command = Self::new(flags, ctx.engines.clone(), ctx.session.clone());
         command.headless = Self::headless_for(ctx.caller.frontend());
         command.local_user = ctx.caller.frontend().is_local_user();
+        command.cancel = ctx.cancel.clone();
         Ok(command)
     }
 
@@ -381,6 +398,9 @@ impl Command for ReadyCommand {
         self,
         mut frontend: Self::Frontend,
     ) -> Result<Self::Outcome, CommandError> {
+        // A hand-built command (an API or test route) is refused here as the
+        // catalogue refuses the flags, before any work.
+        self.flags.check_conflicts()?;
         frontend.write_message(UserMessage {
             level: MessageLevel::Info,
             text: "ready: checking environment…".into(),
@@ -417,17 +437,6 @@ impl Command for ReadyCommand {
             return Err(e);
         }
 
-        let options = ReadyEngineOptions {
-            agent: agent.clone(),
-            refresh: self.flags.refresh,
-            build: self.flags.build,
-            no_cache: self.flags.no_cache,
-            allow_docker: self.flags.allow_docker,
-            non_interactive: self.flags.non_interactive,
-            env_passthrough: None,
-            preparation: PreparationPolicy::from_prepare_only(self.flags.prepare_only),
-        };
-
         frontend.write_message(UserMessage {
             level: MessageLevel::Info,
             text: format!(
@@ -462,12 +471,39 @@ impl Command for ReadyCommand {
             },
             frontend.as_mut(),
         )?;
+        let (audit_scope, _audit_leases) =
+            if self.flags.refresh && session.project_membership().is_some() {
+                let (scope, leases) = crate::command::project::setup::admit_refresh_audit(
+                    &session,
+                    &self.engines,
+                    &agent,
+                )?;
+                (Some(scope), leases)
+            } else {
+                (None, Vec::new())
+            };
+        let options = ReadyEngineOptions {
+            agent: agent.clone(),
+            refresh: self.flags.refresh.then(|| RefreshAudit {
+                launcher: crate::command::launch::audit::CommandAuditLauncher::shared(
+                    self.engines.clone(),
+                ),
+                scope: audit_scope,
+                allow_docker: self.flags.allow_docker,
+                non_interactive: self.flags.non_interactive,
+            }),
+            image_policy: crate::engine::image_prep::BuildPolicy::Ready {
+                build: self.flags.build,
+                no_cache: self.flags.no_cache,
+                refresh: self.flags.refresh,
+            },
+            preparation: PreparationPolicy::from_prepare_only(self.flags.prepare_only),
+            cancel: self.cancel.clone(),
+        };
         let mut engine = ReadyEngine::new(
             resolved_builtin,
-            crate::data::fs::data_paths::data_home(session.effective_config().env())?,
+            crate::data::fs::data_paths::data_home(session.effective_config().env())?.into(),
             std::sync::Arc::new(session),
-            self.engines.git_engine.clone(),
-            self.engines.overlay_engine.clone(),
             runtime,
             self.engines.agent_engine.clone(),
             options,
@@ -480,22 +516,13 @@ impl Command for ReadyCommand {
         if !self.flags.prepare_only {
             engine.set_agent_credentials(credential_health(&self.engines.auth_engine, &agent));
         }
-        let cancel = engine.cancel_token();
         let mut answering = HeadlessReadyFrontend {
             inner: frontend.as_mut(),
             defaults: self.headless.clone(),
         };
-        let result = {
-            let run = engine.run_to_completion(&mut answering);
-            tokio::pin!(run);
-            tokio::select! {
-                result = &mut run => result,
-                _ = tokio::signal::ctrl_c() => {
-                    cancel.cancel();
-                    run.await
-                }
-            }
-        };
+        // A cancel (Ctrl-C in the CLI) stops the run, which still stops and
+        // removes its audit agent before it returns.
+        let result = engine.run_to_completion(&mut answering).await;
         let summary = match result {
             Ok(s) => s,
             Err(e) => {
@@ -572,9 +599,18 @@ impl crate::data::message::UserMessageSink for HeadlessReadyFrontend<'_> {
     fn replay_queued(&mut self) {
         self.inner.replay_queued();
     }
+    fn report_image_stale(&mut self, warning: &crate::data::execution_event::ImageStaleWarning) {
+        self.inner.report_image_stale(warning);
+    }
 }
 
 impl crate::engine::agent::AgentImageFrontend for HeadlessReadyFrontend<'_> {
+    fn audit_session(
+        &mut self,
+        facts: crate::data::launch_metadata::LaunchFacts,
+    ) -> crate::engine::agent::AuditSession<'_> {
+        self.inner.audit_session(facts)
+    }
     fn report_step_status(
         &mut self,
         step: &crate::data::setup_step::SetupStep,
@@ -606,12 +642,6 @@ impl ReadyFrontend for HeadlessReadyFrontend<'_> {
             None => self.inner.ask_create_dockerfile(path),
         }
     }
-    fn ask_run_audit_on_template(&mut self) -> Result<bool, crate::engine::error::EngineError> {
-        match &self.defaults {
-            Some(defaults) => Ok(defaults.run_audit_on_template()),
-            None => self.inner.ask_run_audit_on_template(),
-        }
-    }
     fn report_phase(&mut self, phase: &crate::data::ready_phase::ReadyPhase) {
         self.inner.report_phase(phase);
     }
@@ -629,14 +659,17 @@ fn credential_health(
     auth_engine: &crate::engine::auth::AuthEngine,
     agent: &crate::data::session::AgentName,
 ) -> Vec<AgentCredentialHealth> {
-    let Ok(status) = auth_engine.list_agent_credentials(agent) else {
-        return vec![AgentCredentialHealth {
-            agent: agent.as_str().to_string(),
-            refreshable: false,
-            expires_in_secs: None,
-            expired: false,
-            read_error: Some("credential status could not be read".to_string()),
-        }];
+    let status = match auth_engine.list_agent_credentials(agent) {
+        Ok(status) => status,
+        Err(error) => {
+            return vec![AgentCredentialHealth {
+                agent: agent.as_str().to_string(),
+                refreshable: false,
+                expires_in_secs: None,
+                expired: false,
+                read_error: Some(format!("credential status could not be read: {error}")),
+            }]
+        }
     };
     if !status.refreshable {
         return Vec::new();
@@ -663,14 +696,10 @@ fn credential_health(
     }]
 }
 
-/// Consume typed local-source finality before formatting the generic Io carrier.
-/// Remote transient errors retain their type and acquisition's bounded retries.
-/// There is no command-level retry, source-setup recovery or store fallback.
+/// Take typed local-source finality out of the generic Io carrier, keeping
+/// its type. Remote transient errors retain their type and acquisition's
+/// bounded retries. There is no command-level retry, source-setup recovery
+/// or store fallback.
 fn finish_ready_error(error: crate::engine::error::EngineError) -> CommandError {
-    if crate::engine::oci::docker_engine::local_unavailability(&error).is_some() {
-        return CommandError::Engine(crate::engine::error::EngineError::Other(
-            crate::engine::oci::docker_engine::failure_message(&error),
-        ));
-    }
-    error.into()
+    crate::engine::oci::docker_engine::surface_local_unavailability(error).into()
 }

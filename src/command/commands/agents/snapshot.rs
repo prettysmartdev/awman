@@ -317,6 +317,9 @@ pub struct AgentsOverview {
     pub collected_at: DateTime<Utc>,
     /// Chosen once per run, so a watch footer does not flicker between tips.
     pub tip: String,
+    /// The seed `tip` was drawn with, for frontends that add their own tips.
+    #[serde(default)]
+    pub tip_seed: u64,
 }
 
 impl AgentsOverview {
@@ -446,6 +449,7 @@ impl AgentsOverview {
             totals: AgentTotals::default(),
             collected_at: Utc::now(),
             tip: tip.to_string(),
+            tip_seed: 0,
         }
     }
 }
@@ -468,6 +472,7 @@ pub(super) fn collect_available(
         totals: AgentTotals::default(),
         collected_at: now,
         tip: tip.to_string(),
+        tip_seed: 0,
     };
 
     let fetch_stats = opts.with_stats && runtime.capabilities().reports_resource_stats;

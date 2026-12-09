@@ -210,10 +210,10 @@ pub(crate) fn build(
         token_destinations: [remote.redacted.clone()].into_iter().collect(),
         ..Default::default()
     };
-    let container_home = engines
-        .container_runtime
-        .as_ref()
-        .and_then(|rt| rt.image_home_dir(factory.image));
+    let container_home = match engines.container_runtime.as_ref() {
+        Some(rt) => rt.image_home_dir(factory.image)?,
+        None => None,
+    };
     let overlays = engines.overlay_engine.prerequisite_grant_overlays(
         &crate::engine::overlay::prerequisite_grants::GrantTarget {
             repo: Some(&repo.host_path),
@@ -231,12 +231,17 @@ pub(crate) fn build(
         push_auth: overlays.push_auth.clone(),
     };
     let mut env = super::prepare::PhaseEnvironment::default();
-    env.env.extend(overlays.env_literals.clone());
     // Git metadata lives on the host; the checked-out files are at the
     // binding's guest path. Never use its host path as the container cwd.
-    env.env.insert(
-        "GIT_WORK_TREE".into(),
+    let work_tree = (
+        "GIT_WORK_TREE".to_string(),
         repo.guest_path.display().to_string(),
+    );
+    env.add_grant_literals(
+        overlays
+            .env_literals
+            .iter()
+            .chain(std::iter::once(&work_tree)),
     );
     env.secret_env.clone_from(&overlays.secret_env);
     let isolated_factory = super::phase_container::PhaseContainerFactory {

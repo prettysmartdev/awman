@@ -4,9 +4,10 @@
 //! Split out of `commands/exec_workflow.rs` by WI 0114 F-51. A child module
 //! of `exec_workflow`, so it reaches that module's private items unchanged.
 
+use super::execute::RunWorktrees;
 use super::*;
-use crate::command::commands::worktree_lifecycle::PrimaryWorktree;
-use crate::command::project::worktree_guard::{LaunchMarker, PrelaunchWorktreeGuard};
+use crate::command::commands::worktree_lifecycle::ProjectWorktreePlan;
+use crate::command::project::worktree_guard::LaunchMarker;
 use crate::data::program_status::EffectiveStatus;
 use crate::engine::workflow::program_status::{
     countdown_duration, describe_status, reported_failure_reason, respond_to_report,
@@ -146,10 +147,46 @@ pub(crate) enum DynamicResumeOutcome {
     /// Resume the previous run from the chosen step; no leader runs.
     /// Boxed because the plan is far larger than the other two variants.
     Resume(Box<DynamicResumePlan>),
-    /// Design a new workflow with a fresh leader pass.
-    Fresh,
+    /// Design a new workflow with a fresh leader pass. `abandoned` is a
+    /// previous run the user chose not to resume; the caller discards it once
+    /// the run is admitted and owns its checkout.
+    Fresh {
+        abandoned: Option<AbandonedDynamicRun>,
+    },
     /// The user cancelled the command; nothing was created or deleted.
     Cancelled,
+}
+
+impl DynamicResumeOutcome {
+    fn fresh() -> Self {
+        Self::Fresh { abandoned: None }
+    }
+}
+
+/// A saved dynamic run the user answered "start fresh" for. Discarding it is a
+/// side effect, so it waits until the fresh run is admitted.
+pub(crate) struct AbandonedDynamicRun {
+    state_root: PathBuf,
+    key: String,
+    workflow_name: String,
+    workflow_path: PathBuf,
+}
+
+impl AbandonedDynamicRun {
+    /// Clear both halves so neither this run's state check nor the next
+    /// invocation trips over the abandoned run. A state file that cannot be
+    /// deleted is a warning, not a failure.
+    pub(crate) fn discard(self, frontend: &mut dyn ExecWorkflowCommandFrontend) {
+        let store =
+            crate::data::workflow_state_store::WorkflowStateStore::at_git_root(self.state_root);
+        if let Err(e) = store.delete_for_key(Some(&self.key), &self.workflow_name) {
+            frontend.write_message(UserMessage {
+                level: MessageLevel::Warning,
+                text: format!("exec workflow: failed to delete stale workflow state: {e}"),
+            });
+        }
+        let _ = std::fs::remove_file(&self.workflow_path);
+    }
 }
 
 /// A resume the user confirmed: which saved workflow to run, and from where.
@@ -169,7 +206,6 @@ pub(crate) struct DynamicResumePlan {
 /// dynamic paths — leader-designed and resumed — fill one in.
 pub(crate) struct DynamicExecution {
     invocation_id: Option<uuid::Uuid>,
-    effective_flags: ExecWorkflowCommandFlags,
     workflow: Workflow,
     workflow_path: PathBuf,
     work_item_context: WorkItemContext,
@@ -251,9 +287,14 @@ pub(crate) fn clear_dynamic_resume_artifacts(
 
 /// Outcome of driving a single leader/repair agent attempt through the stuck →
 /// yolo countdown → auto-advance pipeline.
+#[derive(Debug, PartialEq)]
 pub(crate) enum LeaderDriveOutcome {
-    /// The leader container completed or was advanced; proceed to validation.
+    /// awman stopped the leader (a countdown, the control board, or its
+    /// startup grace); proceed to validation.
     Advanced,
+    /// The leader container exited on its own with this code; proceed to
+    /// validation unless it failed before producing the workflow.
+    Exited(i32),
     /// The user aborted the dynamic invocation.
     Aborted,
     /// The user paused at the leader step — stop cleanly (no error) and leave
@@ -271,24 +312,162 @@ pub(crate) enum LeaderDriveOutcome {
     Failed(String),
 }
 
-/// Outcome of the Workflow Control Board while it is driven from the dynamic
-/// leader phase (there is no `WorkflowEngine` yet, so the leader loop maps the
-/// returned [`NextAction`] onto these leader-scoped choices).
-pub(crate) enum LeaderControlOutcome {
-    /// Right arrow — kill the leader and start the generated workflow.
-    StartWorkflow,
-    /// Up arrow — restart the leader agent from scratch.
-    Restart,
-    /// Ctrl-C / `[a]` — abort the dynamic invocation with an error.
-    Abort,
-    /// `[p]` — kill the leader and stop cleanly; resumable by re-running.
-    Pause,
-    /// Esc, or any action that is not meaningful before a workflow exists —
-    /// close the board and keep waiting on the leader.
-    Dismiss,
+/// The leader a fresh dynamic run launches, and what it is shown.
+struct LeaderSelection {
+    dynamic: crate::data::config::ResolvedDynamicWorkflows,
+    /// Where the leader was configured: the leader's own refusals and
+    /// failures name it.
+    origin: crate::command::commands::workflow_preflight::LeaderOrigin,
+    /// The leader as admission admits it: what its launch's policy is
+    /// resolved for.
+    admitted: crate::command::commands::workflow_admission::WorkflowAgent,
+    model: Option<String>,
+    agents_section: String,
+}
+
+struct DynamicPreflight {
+    plan: crate::command::commands::workflow_prerequisites::WorkflowPreflightPlan,
+    leader: LeaderSelection,
+    /// Every agent offered to the leader (the leader excluded), admitted
+    /// with it once the run is known to start fresh (not resume), whatever
+    /// form the work item reference took.
+    offered: Vec<crate::command::commands::workflow_admission::WorkflowAgent>,
+}
+
+/// What every leader attempt of one dynamic run launches with. Only the
+/// prompt and the role label (`leader`, `repair N`) change between attempts.
+/// A run's leader launch, prepared once ([`ExecWorkflowCommand::prepare_leader`]).
+pub(crate) struct PreparedLeader {
+    /// Run options without the attempt's prompt.
+    options: AgentRunOptions,
+    policy: crate::data::agent_policy::ResolvedAgentPolicy,
+}
+
+pub(crate) struct LeaderLaunch<'a> {
+    /// The run's admission; the leader's policy is resolved against it.
+    admission: &'a crate::command::commands::workflow_admission::WorkflowAdmission<'a>,
+    /// The worktree session the leader runs in.
+    session: &'a Session,
+    /// The leader as admission admitted it.
+    admitted: &'a crate::command::commands::workflow_admission::WorkflowAgent,
+    agent: &'a crate::data::session::AgentName,
+    model: Option<&'a str>,
+    /// The original repository root, which names a Default run's image.
+    image_git_root: &'a Path,
+    context_overlays: Vec<crate::engine::overlay::ContextOverlay>,
+    system_prompt: Option<String>,
+    work_item_overlay: Option<&'a TypedOverlay>,
+    /// The run's fixed commit identity, as every step gets it.
+    grant_env: Vec<(String, String)>,
+    project_plan: Option<&'a Arc<crate::data::project::ResolvedProjectWorkspace>>,
+    worktree_git_mount: Option<&'a crate::engine::container::options::OverlaySpec>,
+    launched: &'a LaunchMarker,
 }
 
 impl ExecWorkflowCommand {
+    async fn fresh_dynamic_preflight(
+        &self,
+        flags: &ExecWorkflowCommandFlags,
+        access: crate::data::workspace::WorkspaceAccess,
+        frontend: &mut SharedWorkflowFrontend,
+    ) -> Result<DynamicPreflight, CommandError> {
+        let paths = crate::data::RepoDockerfilePaths::new(
+            crate::engine::image_prep::image_setup_root(&self.session).path(),
+        );
+        let dynamic = resolve_dynamic_workflows(&self.session, flags)?;
+        let choice = resolve_leader_model(flags, &self.session, &dynamic)?;
+        // Check project setup before the unified review can prepare images
+        // or acquire credentials. Diagnostic mode only reports prerequisites.
+        if !flags.prerequisites.check_only {
+            validate_dynamic_agent_dockerfiles(&self.session, &dynamic, &choice)?;
+        }
+        let leader_agent = choice.agent.clone();
+        frontend
+            .with(|f| {
+                crate::command::commands::agent_trust::ensure_agent_trusted(
+                    &self.session,
+                    &leader_agent,
+                    f,
+                )
+            })
+            .map_err(|e| choice.origin.attribute(e))?;
+        // Discovery reads the recipe folder and every definition: on the
+        // blocking pool.
+        let (available, warnings) = {
+            let (engine, session) = (Arc::clone(&self.engines.agent_engine), self.session.clone());
+            crate::command::launch::off_executor(move || {
+                Ok(engine.filter_available_agents(&session, paths.discover_agent_dockerfiles()))
+            })
+            .await?
+        };
+        for text in warnings {
+            frontend.write_message(UserMessage {
+                level: MessageLevel::Warning,
+                text,
+            });
+        }
+        let crate::command::commands::workflow_preflight::OfferedAgents {
+            section: agents_section,
+            agents,
+            warnings,
+        } = agents_section_for_leader(&dynamic, &available)?;
+        for text in warnings {
+            frontend.write_message(UserMessage {
+                level: MessageLevel::Warning,
+                text,
+            });
+        }
+        // The leader and every agent it may choose, for the admission a fresh
+        // run makes before the leader runs (`run_dynamic`). The generated
+        // workflow is admitted again inside the repair loop.
+        let leader = crate::command::commands::workflow_admission::WorkflowAgent::named(
+            "leader",
+            leader_agent.clone(),
+            access,
+            choice.model.is_some(),
+            None,
+        );
+        let mut offered = Vec::new();
+        // The leader may give any offered agent a model.
+        for name in agents.iter().filter(|a| *a != leader_agent.as_str()) {
+            offered.push(
+                crate::command::commands::workflow_admission::WorkflowAgent::named(
+                    format!("agent '{name}' offered to the leader"),
+                    crate::data::session::AgentName::new(name)?,
+                    access,
+                    true,
+                    self.settings_profile.clone(),
+                ),
+            );
+        }
+        let preflight =
+            crate::command::commands::workflow_prerequisites::WorkflowPreflightPlan::dynamic(
+                agents,
+                Some(&choice),
+                &self.session,
+                flags,
+            )?;
+        let names = preflight.image_agents()?;
+        frontend.with(|f| {
+            crate::command::commands::agent_trust::ensure_workflow_agents_trusted(
+                &self.session,
+                &names,
+                f,
+            )
+        })?;
+        Ok(DynamicPreflight {
+            plan: preflight,
+            leader: LeaderSelection {
+                dynamic,
+                origin: choice.origin,
+                admitted: leader,
+                model: choice.model,
+                agents_section,
+            },
+            offered,
+        })
+    }
+
     /// Dynamic mode (WI-0092): a leader agent designs a `workflow.toml` for the
     /// requested work item, then awman validates and executes it. Performs all
     /// shared setup (worktree, context, work item) exactly once, then falls
@@ -297,7 +476,7 @@ impl ExecWorkflowCommand {
     pub(crate) async fn run_dynamic(
         self,
         frontend: Box<dyn ExecWorkflowCommandFrontend>,
-        work_item: Option<crate::command::work_item::FrozenWorkItem>,
+        discovery: crate::command::work_item::WorkItemDiscovery,
     ) -> Result<ExecWorkflowOutcome, CommandError> {
         let mut frontend = SharedWorkflowFrontend::new(frontend);
 
@@ -307,14 +486,38 @@ impl ExecWorkflowCommand {
         let mut effective_flags = self.flags.clone();
         apply_dynamic_implied_flags(&mut effective_flags);
 
+        let base_session = self.session.clone();
+        // The command's access (a read-only lease engine narrows it) and the
+        // one admission every workflow of this run is admitted against: the
+        // leader and its offered agents, a resumed workflow, and each
+        // generated workflow inside the repair loop.
+        let admission = self.admission(&effective_flags, self.access())?;
+        // The leader and the agents offered to it have no access field.
+        let access = admission.access().agent();
+        let git_root_for_scope = base_session.git_root().to_path_buf();
+        // An ambiguous item needs a complete summary before its choice.
+        // A unique item can inspect saved state first and use the resume scope.
+        let (fresh, (work_item, reviewed)) = if matches!(
+            discovery,
+            crate::command::work_item::WorkItemDiscovery::Ambiguous { .. }
+        ) {
+            let fresh = self
+                .fresh_dynamic_preflight(&effective_flags, access, &mut frontend)
+                .await?;
+            let review = frontend.with(|f| self.review_work_item(&fresh.plan, discovery, f))?;
+            (Some(fresh), review)
+        } else {
+            let frozen = frontend.with(|f| self.freeze_work_item(discovery, f))?;
+            (None, (frozen, None))
+        };
         let frozen = work_item.ok_or(crate::command::work_item::WorkItemError::MissingInput)?;
         let item = &frozen.item;
-        let base_session = self.session.clone();
-        let git_root_for_scope = base_session.git_root().to_path_buf();
         let cwd = base_session.working_dir().to_path_buf();
-        let prepared_input =
-            crate::command::work_item::prepare_frozen_work_item_input(&frozen, &base_session)?;
-        let work_item_context = prepared_input.context.clone();
+        // What the resume question and the saved state are keyed on. The
+        // input itself is staged only once the run is admitted (and never
+        // under `--check-prerequisites`), as a static run stages it.
+        let work_item_context =
+            crate::command::work_item::frozen_work_item_context(&frozen, &base_session)?;
         let wi_key = item.key.clone();
 
         frontend.with(|frontend| LaunchPolicy::for_session(&self.session).warn_config(frontend));
@@ -324,80 +527,53 @@ impl ExecWorkflowCommand {
         // Named projects (WI 0045 §12.2): every writable Git binding gets its
         // own worktree; a plain-directory binding is refused before any is
         // created. `--dynamic` implies a writable `--worktree` run.
-        let named_project = base_session.project_membership().is_some();
-        if named_project && remote_clone {
-            return Err(CommandError::ProjectRemoteMissing {
-                reason: "named-project workflows run on the daemon that owns the project bindings"
-                    .into(),
-            });
-        }
-        let plan_access = project_plan_access(
-            crate::command::commands::workspace_access::effective_access(
-                self.workspace_access,
-                &self.engines.agent_engine,
-            ),
-            effective_flags.plan,
-        );
-        let mut project_worktrees = if named_project && !self.flags.prerequisites.check_only {
-            let pin = base_session
-                .project()
-                .ok_or(CommandError::ProjectPlanMissing)?;
-            Some(
-                crate::command::commands::worktree_lifecycle::ProjectWorktreeSet::plan(
-                    Arc::clone(&self.engines.git_engine),
-                    pin,
-                    uuid::Uuid::new_v4(),
-                    &WorktreeLifecycle::name_for(Some(item), Path::new("dynamic"))
-                        .in_project(&pin.dir_name),
-                    plan_access,
-                )?,
-            )
-        } else {
-            None
-        };
-        let lifecycle = if self.flags.prerequisites.check_only {
-            None
-        } else if remote_clone {
+        let plan_access = admission.access().plan();
+        // Decided, not owned: planning names every checkout (and refuses a
+        // writable plain-directory binding) without side effects. The run
+        // lease is taken only after admission, below.
+        let worktree_name = WorktreeLifecycle::name_for(Some(item), Path::new("dynamic"));
+        let project_worktree_plan =
+            self.plan_project_worktrees(!remote_clone, &worktree_name, plan_access)?;
+        if remote_clone && !self.flags.prerequisites.check_only {
             frontend.write_message(UserMessage {
                 level: MessageLevel::Info,
                 text: "Skipping worktree creation for remote session — repo is already isolated."
                     .into(),
             });
-            None
-        } else if let Some(set) = &project_worktrees {
-            set.primary_lifecycle()
-        } else {
-            let git_root = base_session.git_root().to_path_buf();
-            Some(WorktreeLifecycle::open(
-                Arc::clone(&self.engines.git_engine),
-                git_root,
-                &WorktreeLifecycle::name_for(Some(item), Path::new("dynamic")),
-            )?)
-        };
+        }
+        let default_lifecycle = self.default_lifecycle(!remote_clone, &worktree_name)?;
+        let primary = project_worktree_plan
+            .as_ref()
+            .and_then(ProjectWorktreePlan::primary)
+            .or(default_lifecycle.as_ref());
 
         // ── Resumable previous run? (WI-0115 §2) ────────────────────────────
+        //
+        // Decided from the saved state before admission, because a resume
+        // admits the saved workflow and a fresh run its leader. Nothing is
+        // created, locked or deleted here: an abandoned run is discarded only
+        // once the run is admitted and owns its checkout.
         //
         // A dynamic run stashes its generated workflow.toml beside the engine's
         // state file inside its own worktree or remote clone. Both survive a
         // Ctrl-C abort and both die with that checkout.
-        let resume_root = lifecycle
-            .as_ref()
+        let resume_root = primary
             .map(|lifecycle| lifecycle.worktree_path())
             .unwrap_or(&git_root_for_scope);
-        let offer_resume = match lifecycle.as_ref() {
+        let offer_resume = match primary {
             Some(lifecycle) => frontend.with(|frontend| {
                 lifecycle.should_offer_resume(frontend, self.flags.on_existing_worktree)
             })?,
             None => !self.flags.prerequisites.check_only,
         };
-        let resume_plan = if !offer_resume {
-            None
+        let (resume_plan, abandoned) = if !offer_resume {
+            (None, None)
         } else {
             match frontend.with(|frontend| {
                 self.offer_dynamic_resume(resume_root, &work_item_context, frontend)
             })? {
-                DynamicResumeOutcome::Resume(plan) => Some(plan),
-                DynamicResumeOutcome::Fresh => None,
+                DynamicResumeOutcome::Resume(plan) => (Some(plan), None),
+                DynamicResumeOutcome::Fresh { abandoned } => (None, abandoned),
                 DynamicResumeOutcome::Cancelled => {
                     frontend.write_message(UserMessage {
                         level: MessageLevel::Info,
@@ -420,106 +596,81 @@ impl ExecWorkflowCommand {
         // a fresh dynamic run includes the leader and every agent offered to it.
         // Agent Dockerfiles come from the selected setup source (the primary
         // repository, or the project folder in project-owned mode).
-        let paths = match base_session.project() {
-            Some(pin) => crate::data::RepoDockerfilePaths::new(pin.setup_root.path()),
-            None => crate::data::RepoDockerfilePaths::new(&git_root_for_scope),
-        };
-        let offered_agents: Vec<String>;
-        let (preflight, leader_plan) = if let Some(plan) = &resume_plan {
-            preflight_project_workflow(
-                &plan.workflow,
-                &base_session,
-                &parse_cli_overlays(&base_session, &effective_flags.overlay)?,
-            )?;
-            offered_agents = workflow_launch_agents(
-                &plan.workflow,
-                &base_session,
-                &effective_flags,
-                &HashMap::new(),
-            )
-            .into_iter()
-            .map(|(agent, _)| agent)
-            .collect();
-            validate_workflow_agent_dockerfiles(&plan.workflow, &base_session, &paths)
-                .map_err(CommandError::Other)?;
-            frontend.with(|f| {
-                ensure_workflow_agents_approved(&plan.workflow, &base_session, &effective_flags, f)
-            })?;
-            (crate::command::commands::workflow_prerequisites::WorkflowPreflightPlan::for_workflow(
-                &plan.workflow, &base_session, &effective_flags)?, None)
-        } else {
-            let dynamic = resolve_dynamic_workflows(&base_session, &effective_flags)?;
-            // Check project setup before the unified review can prepare images
-            // or acquire credentials. Diagnostic mode only reports prerequisites.
-            if !effective_flags.prerequisites.check_only {
-                validate_dynamic_agent_dockerfiles(&base_session, &effective_flags, &dynamic)?;
-            }
-            let (leader_agent, leader_model) =
-                resolve_leader_model(&effective_flags, &base_session, &dynamic)?;
-            frontend
-                .with(|f| {
-                    crate::command::commands::agent_trust::ensure_agent_trusted(
-                        &base_session,
-                        &leader_agent,
-                        f,
-                    )
-                })
-                .map_err(|e| attribute_leader_error(&dynamic, e))?;
-            let (available, warnings) = self
-                .engines
-                .agent_engine
-                .filter_available_agents(&base_session, paths.discover_agent_dockerfiles());
-            for text in warnings {
-                frontend.write_message(UserMessage {
-                    level: MessageLevel::Warning,
-                    text,
-                });
-            }
-            let (agents_section, mut agents, warnings) =
-                agents_section_for_leader(&dynamic, &available)?;
-            for text in warnings {
-                frontend.write_message(UserMessage {
-                    level: MessageLevel::Warning,
-                    text,
-                });
-            }
-            agents.push(leader_agent.as_str().to_owned());
-            offered_agents = agents.clone();
+
+        let paths = crate::data::RepoDockerfilePaths::new(
+            crate::engine::image_prep::image_setup_root(&base_session).path(),
+        );
+        // Every agent this run may launch, deduplicated: the project plan
+        // covers each of them.
+        let (preflight, leader_plan, project_launch_agents) = if let Some(plan) = &resume_plan {
+            let launched = admission.launched(&plan.workflow)?;
+            validate_workflow_agent_dockerfiles(&launched, &paths)?;
             let preflight =
-                crate::command::commands::workflow_prerequisites::WorkflowPreflightPlan::dynamic(
-                    agents,
+                crate::command::commands::workflow_prerequisites::WorkflowPreflightPlan::for_workflow(
+                    &plan.workflow,
+                    &launched,
                     &base_session,
-                    &effective_flags,
-                )?;
-            let names = preflight
-                .needs
-                .needs
-                .iter()
-                .filter_map(|need| match &need.prerequisite {
-                    crate::data::workflow_prerequisites::WorkflowPrerequisite::AgentImage {
-                        agent,
-                        ..
-                    } => Some(crate::data::session::AgentName::new(agent)),
-                    _ => None,
-                })
-                .collect::<Result<Vec<_>, _>>()?;
+                    admission.default_agent(),
+                );
+            let image_agents = preflight.image_agents()?;
             frontend.with(|f| {
                 crate::command::commands::agent_trust::ensure_workflow_agents_trusted(
                     &base_session,
-                    &names,
+                    &image_agents,
                     f,
                 )
             })?;
-            (
-                preflight,
-                Some((dynamic, leader_agent, leader_model, agents_section)),
-            )
+            // A resumed workflow skips the repair loop; it is admitted the
+            // same way a freshly generated one is.
+            let mut definitions = admission.launched_definitions(&launched).await?;
+            let admitted = frontend
+                .with(|f| admission.check(&plan.workflow, &launched, &mut definitions, f))?;
+            (preflight, None, workflow_launch_agents(&admitted))
+        } else {
+            let fresh = match fresh {
+                Some(fresh) => fresh,
+                None => {
+                    self.fresh_dynamic_preflight(&effective_flags, access, &mut frontend)
+                        .await?
+                }
+            };
+            // A fresh run: admit the leader and every agent it may choose
+            // before the worktree, images or leader exist.
+            let mut definitions = admission
+                .definitions(
+                    std::iter::once(&fresh.leader.admitted)
+                        .chain(&fresh.offered)
+                        .map(|agent| agent.agent.clone()),
+                )
+                .await?;
+            frontend.with(|f| {
+                admission.check_dynamic(
+                    &fresh.leader.admitted,
+                    &fresh.offered,
+                    &fresh.leader.origin,
+                    &mut definitions,
+                    f,
+                )
+            })?;
+            let mut admitted = vec![fresh.leader.admitted.clone()];
+            admitted.extend(fresh.offered.iter().cloned());
+            let agents = workflow_launch_agents(&admitted);
+            (fresh.plan, Some(fresh.leader), agents)
         };
+        // Admitted: own the run, then clear a run the user chose not to resume.
+        let project_worktrees = project_worktree_plan
+            .map(ProjectWorktreePlan::lease)
+            .transpose()?;
+        if let Some(abandoned) = abandoned {
+            frontend.with(|frontend| abandoned.discard(frontend));
+        }
         let mut prerequisites = match self
             .start_prerequisites(
                 &preflight,
                 Some(&frozen),
+                reviewed,
                 format!("dynamic-{wi_key}"),
+                false,
                 &frontend,
             )
             .await?
@@ -527,120 +678,39 @@ impl ExecWorkflowCommand {
             PrerequisiteStart::Run(prepared) => prepared,
             PrerequisiteStart::CheckOnly(outcome) => return Ok(outcome),
         };
+        // Admitted and running: stage the frozen work item, kept alive
+        // through the leader, every step, teardown and cancellation.
+        let prepared_input =
+            crate::command::work_item::prepare_frozen_work_item_input(&frozen, &base_session)?;
 
-        let project_launch_agents: Vec<_> = offered_agents
-            .iter()
-            .map(|agent| {
-                (
-                    agent.clone(),
-                    crate::data::config::agents::LaunchMode::Stdio,
-                )
-            })
-            .collect();
-        // Refused before a named project allocates any worktree.
-        if project_worktrees.is_some() {
-            preflight_before_worktrees(
-                &self.engines,
-                &base_session,
+        // The worktrees, and one immutable plan for the leader, its repairs,
+        // every generated step, retry and remediation agent (§12.1). The
+        // clone of a remote session has a real .git directory and no parent
+        // checkout to merge into: no worktree, Git mount or finalization.
+        let run = self
+            .prepare_run_worktrees(
+                &mut frontend,
+                default_lifecycle,
+                project_worktrees,
+                resume_plan.is_some(),
                 plan_access,
                 &project_launch_agents,
-                &effective_flags.overlay,
-            )?;
-        }
-        // Until a container starts, this owns what the attempt created: any
-        // failure, cancellation or early return removes only the clean, unused
-        // worktrees it added and names the rest.
-        let mut prelaunch = None;
-        let (lifecycle, run_root, worktree_path, worktree_git_mount) = match lifecycle {
-            Some(lifecycle) => {
-                // A confirmed resume answers the existing-worktree question
-                // unless `--on-existing-worktree` says otherwise.
-                let choice = super::execute::existing_worktree_choice(
-                    self.flags.on_existing_worktree,
-                    resume_plan.is_some(),
-                );
-                let primary_existed = lifecycle.worktree_path().exists();
-                let (lifecycle, worktree_path) =
-                    frontend.prepare_worktree(lifecycle, choice).await?;
-                if let Some(set) = project_worktrees.as_mut() {
-                    let primary = PrimaryWorktree {
-                        path: worktree_path.clone(),
-                        reused: primary_existed,
-                        branch: Some(lifecycle.branch().to_string()),
-                        created: lifecycle.created_worktree().cloned(),
-                        resumed: resume_plan.is_some(),
-                    };
-                    let (_, mut guard) =
-                        frontend.with(|frontend| set.after_primary_guarded(primary, frontend))?;
-                    guard.report_to(frontend.prelaunch_reporter());
-                    prelaunch = Some(guard);
-                }
-                let worktree_git_mount = if named_project {
-                    None
-                } else {
-                    worktree_git_overlay(
-                        &self.engines.git_engine,
-                        lifecycle.git_root(),
-                        &worktree_path,
-                    )?
-                };
-                (
-                    Some(lifecycle),
-                    worktree_path.clone(),
-                    Some(worktree_path),
-                    worktree_git_mount,
-                )
-            }
-            None => {
-                // The clone has a real .git directory and no parent checkout
-                // to merge into. No git overlay or finalization is needed.
-                (None, git_root_for_scope.clone(), None, None)
-            }
-        };
-        // One immutable plan for the leader, its repairs, every generated step,
-        // retry and remediation agent (§12.1).
-        // Held for the whole run (M3/F06); see the static runner.
-        let (project_plan, project_leases) = resolve_workflow_plan(
-            &self.engines,
-            &base_session,
-            plan_access,
-            project_worktrees
-                .as_ref()
-                .map_or(&[][..], |set| set.checkouts()),
-            &project_launch_agents,
-        )
-        .and_then(|plan| {
-            let leases = crate::command::commands::chat::project_launch::leases(
-                &base_session,
-                plan.as_deref(),
-                self.engines.runtime.as_ref(),
-            )?;
-            let contexts = match &plan {
-                Some(_) => ProjectRun::context_identities(&base_session, &self.engines)?,
-                None => Default::default(),
-            };
-            Ok((plan, (leases, contexts)))
-        })?;
-        let launched = prelaunch
+            )
+            .await?;
+        let RunWorktrees {
+            lifecycle,
+            path: worktree_path,
+            git_mount: worktree_git_mount,
+            project: project_run,
+        } = run;
+        let run_root = worktree_path
+            .clone()
+            .unwrap_or_else(|| git_root_for_scope.clone());
+        let launched = project_run
             .as_ref()
-            .map(PrelaunchWorktreeGuard::launch_marker)
+            .map(ProjectRun::launch_marker)
             .unwrap_or_default();
-        let project_run = project_plan
-            .as_ref()
-            .map(|plan| -> Result<_, CommandError> {
-                Ok(ProjectRun {
-                    git_sources: super::publication::capture_sources(
-                        plan,
-                        &self.engines.git_engine,
-                    )?,
-                    plan: Arc::clone(plan),
-                    worktrees: project_worktrees.take(),
-                    _leases: project_leases.0,
-                    contexts: project_leases.1,
-                    prelaunch: prelaunch.take(),
-                })
-            })
-            .transpose()?;
+        let project_plan = project_run.as_ref().map(|run| Arc::clone(&run.plan));
         // Pin the linked-worktree metadata before the leader can edit `.git`.
         prerequisites.flow.set_worktree(worktree_path.clone());
         let mount_path = run_root.clone();
@@ -652,8 +722,7 @@ impl ExecWorkflowCommand {
             // Re-root at the worktree, carrying over the invoking session's
             // builtin block, default agent, env and global config.
             let leader_git_root = run_root.clone();
-            Session::open_worktree_for(run_root.clone(), leader_git_root, &self.session)
-                .map_err(|e| CommandError::Other(format!("opening worktree session: {e}")))?
+            Session::open_worktree_for(run_root.clone(), leader_git_root, &self.session)?
         };
 
         // ── Resume path: no leader, no context seeding, no image build for a
@@ -690,27 +759,29 @@ impl ExecWorkflowCommand {
             });
             let workflow_name = crate::engine::workflow::workflow_name_for(&workflow);
             let outcome = self
-                .execute_generated_workflow(DynamicExecution {
-                    invocation_id: None,
-                    effective_flags,
-                    workflow,
-                    workflow_path,
-                    work_item_context,
-                    work_item_overlay: prepared_input.overlay.clone(),
-                    git_root_for_scope,
-                    cwd,
-                    base_session,
-                    mount_path,
-                    worktree_path,
-                    lifecycle,
-                    worktree_git_mount,
-                    // The resume prompt already asked; execute_prepared must
-                    // not ask the same question in different words.
-                    skip_state_resume_prompt: true,
-                    prerequisites,
-                    frontend,
-                    project: project_run,
-                })
+                .execute_generated_workflow(
+                    &admission,
+                    DynamicExecution {
+                        invocation_id: None,
+                        workflow,
+                        workflow_path,
+                        work_item_context,
+                        work_item_overlay: prepared_input.overlay.clone(),
+                        git_root_for_scope,
+                        cwd,
+                        base_session,
+                        mount_path,
+                        worktree_path,
+                        lifecycle,
+                        worktree_git_mount,
+                        // The resume prompt already asked; execute_prepared must
+                        // not ask the same question in different words.
+                        skip_state_resume_prompt: true,
+                        prerequisites,
+                        frontend,
+                        project: project_run,
+                    },
+                )
                 .await?;
             // A resumed run that finishes clean is as done as a fresh one.
             if outcome.exit_code == Some(0) {
@@ -723,8 +794,14 @@ impl ExecWorkflowCommand {
             return Ok(outcome);
         }
 
-        let (dynamic, leader_agent, leader_model, agents_section) =
-            leader_plan.expect("fresh dynamic run has a prepared leader");
+        let LeaderSelection {
+            dynamic,
+            origin: _,
+            admitted: leader_admitted,
+            model: leader_model,
+            agents_section,
+        } = leader_plan.expect("fresh dynamic run has a prepared leader");
+        let leader_agent = leader_admitted.agent.clone();
 
         let leader_work_item_path = &prepared_input.container_path;
 
@@ -798,13 +875,7 @@ impl ExecWorkflowCommand {
         )
         .map_err(|e| CommandError::Other(format!("writing workflow-usage.md: {e}")))?;
 
-        let session_max_concurrent_steps =
-            crate::command::commands::exec_workflow::workflow_effective_config(
-                &self.session,
-                &self.flags,
-            )
-            .map_err(CommandError::from)?
-            .max_concurrent_steps();
+        let session_max_concurrent_steps = admission.max_concurrent_steps();
         let guidance = dynamic.guidance_texts();
         let leader_prompt = crate::data::dynamic_workflow_assets::build_leader_prompt(
             &work_item_context.display_label(),
@@ -845,8 +916,33 @@ impl ExecWorkflowCommand {
         // leader container (stuck → yolo countdown → control board) is specific
         // to this interactive caller.
         // The leader commits as every step will: the run's fixed identity.
-        let leader_grant_env =
-            crate::engine::overlay::prerequisite_grants::agent_container_env(&prerequisites.grants);
+        let leader = LeaderLaunch {
+            admission: &admission,
+            session: &leader_session,
+            admitted: &leader_admitted,
+            agent: &leader_agent,
+            model: leader_model.as_deref(),
+            image_git_root: &git_root_for_scope,
+            context_overlays: leader_context_overlays,
+            system_prompt: leader_system_prompt,
+            work_item_overlay: prepared_input.overlay.as_ref(),
+            grant_env: crate::engine::overlay::prerequisite_grants::agent_container_env(
+                &prerequisites.grants,
+            ),
+            project_plan: project_plan.as_ref(),
+            worktree_git_mount: worktree_git_mount.as_ref(),
+            launched: &launched,
+        };
+        // The generated workflow is admitted inside the repair loop, so the
+        // leader gets every refusal back to correct.
+        // The leader's definition for its worktree session, resolved on the
+        // blocking pool: its policy is decided from it.
+        let leader_definition = self
+            .engines
+            .agent_engine
+            .resolve_definition_off_executor(leader.session, leader.agent)
+            .await?;
+        let prepared_leader = self.prepare_leader(&leader, &leader_definition, &shared)?;
         let mut repair = WorkflowRepairLoop::new(generated_path.clone(), leader_prompt.clone());
         let validated_workflow = loop {
             if self.cancel.is_cancelled() {
@@ -854,26 +950,31 @@ impl ExecWorkflowCommand {
             }
             let label = repair.label();
             let current_prompt = repair.prompt().to_string();
+            // What this attempt starts from: nothing on the first, the
+            // previous attempt's file on a repair.
+            let before = std::fs::read(&generated_path).ok();
             let drive = self
                 .drive_leader_agent(
+                    &leader,
+                    &prepared_leader,
                     shared.clone(),
-                    &leader_session,
-                    &leader_agent,
-                    leader_model.as_deref(),
                     &current_prompt,
-                    &git_root_for_scope,
-                    leader_context_overlays.clone(),
-                    leader_system_prompt.clone(),
-                    prepared_input.overlay.as_ref(),
                     &label,
                     &mut engine_rx,
-                    leader_grant_env.clone(),
-                    project_plan.as_ref(),
-                    &launched,
                 )
                 .await?;
             match drive {
-                LeaderDriveOutcome::Advanced => {}
+                LeaderDriveOutcome::Advanced | LeaderDriveOutcome::Exited(0) => {}
+                // A leader that failed without writing the workflow (bad
+                // auth, a refused flag) is a leader failure, not a repair
+                // attempt: re-validating the previous attempt's file would
+                // only spend the repair budget.
+                LeaderDriveOutcome::Exited(code)
+                    if std::fs::read(&generated_path).ok() == before =>
+                {
+                    return Err(CommandError::DynamicLeaderExited { code });
+                }
+                LeaderDriveOutcome::Exited(_) => {}
                 LeaderDriveOutcome::Cancelled => {
                     return Ok(self.cancelled_during_leader(
                         &shared,
@@ -882,14 +983,10 @@ impl ExecWorkflowCommand {
                     ));
                 }
                 LeaderDriveOutcome::Aborted => {
-                    return Err(CommandError::Other(
-                        "dynamic workflow aborted during the leader step".into(),
-                    ));
+                    return Err(CommandError::DynamicLeaderAborted);
                 }
                 LeaderDriveOutcome::Failed(reason) => {
-                    return Err(CommandError::Other(format!(
-                        "dynamic workflow leader failed: {reason}"
-                    )));
+                    return Err(CommandError::DynamicLeaderFailed { reason });
                 }
                 LeaderDriveOutcome::Paused => {
                     // Clean stop at the leader step — no error, worktree left in
@@ -943,14 +1040,18 @@ impl ExecWorkflowCommand {
                 )));
             }
 
-            // Validate: file present → parse → agent validation.
-            let result = validate_generated_workflow(&generated_path, &leader_session, &paths);
+            // Validate: file present → parse → agent validation. The file
+            // and definitions are read off the executor, then admitted.
+            let result = match load_generated_workflow(&generated_path, &admission).await {
+                Ok(generated) => frontend
+                    .with(|f| admit_generated_workflow(generated, &admission, f))
+                    .map(|(workflow, _)| workflow),
+                Err(error) => Err(error),
+            };
 
             match repair.record(result) {
                 RepairDecision::Accepted(wf) => break *wf,
-                RepairDecision::Exhausted(message) => {
-                    return Err(CommandError::Other(message));
-                }
+                RepairDecision::Exhausted(error) => return Err(error),
                 RepairDecision::Retry { attempt, error } => {
                     shared.lock().unwrap().write_message(UserMessage {
                         level: MessageLevel::Warning,
@@ -966,8 +1067,7 @@ impl ExecWorkflowCommand {
         // Project setup failures are terminal, outside the leader's repair
         // budget. An unprepared agent cannot create its project Dockerfile under
         // the mutation guard or expand the reviewed prerequisite scope.
-        resolve_and_validate_workflow_agents(&validated_workflow, &leader_session, &paths)
-            .map_err(CommandError::Other)?;
+        validate_workflow_agent_dockerfiles(&admission.launched(&validated_workflow)?, &paths)?;
 
         // Stash the generated workflow inside the checkout so a failed run can
         // be resumed without a second leader-design pass (WI-0115 §2).
@@ -978,26 +1078,28 @@ impl ExecWorkflowCommand {
         let dynamic_workflow_name = crate::engine::workflow::workflow_name_for(&validated_workflow);
 
         let outcome = self
-            .execute_generated_workflow(DynamicExecution {
-                invocation_id: Some(invocation_id),
-                effective_flags: effective_flags.clone(),
-                workflow: validated_workflow,
-                workflow_path: generated_path,
-                work_item_context,
-                work_item_overlay: prepared_input.overlay.clone(),
-                git_root_for_scope,
-                cwd,
-                base_session,
-                mount_path,
-                worktree_path,
-                lifecycle,
-                worktree_git_mount,
-                // Fresh versus resume was settled before launching the leader.
-                skip_state_resume_prompt: true,
-                prerequisites,
-                frontend: shared,
-                project: project_run,
-            })
+            .execute_generated_workflow(
+                &admission,
+                DynamicExecution {
+                    invocation_id: Some(invocation_id),
+                    workflow: validated_workflow,
+                    workflow_path: generated_path,
+                    work_item_context,
+                    work_item_overlay: prepared_input.overlay.clone(),
+                    git_root_for_scope,
+                    cwd,
+                    base_session,
+                    mount_path,
+                    worktree_path,
+                    lifecycle,
+                    worktree_git_mount,
+                    // Fresh versus resume was settled before launching the leader.
+                    skip_state_resume_prompt: true,
+                    prerequisites,
+                    frontend: shared,
+                    project: project_run,
+                },
+            )
             .await?;
 
         // A clean finish means there is nothing left to resume; drop *both*
@@ -1015,10 +1117,11 @@ impl ExecWorkflowCommand {
     /// Look for — and offer to resume — a previous `--dynamic` run on this work
     /// item (WI-0115 §2).
     ///
-    /// Called before the worktree is prepared and before the leader launches,
-    /// so every answer is still free: `Resume` skips the leader entirely,
-    /// `Fresh` clears the previous run and designs a new workflow, and `Cancel`
-    /// backs out of the command with the previous run untouched.
+    /// Called before admission, the worktree and the leader, so every answer
+    /// is still free and nothing is changed here: `Resume` skips the leader
+    /// entirely, `Fresh` hands back the previous run for the caller to clear
+    /// after admission and designs a new workflow, and `Cancel` backs out of
+    /// the command with the previous run untouched.
     ///
     /// `Fresh` is also the answer when there is no checkout to look inside;
     /// when the checkout is there but the run cannot be reconstructed the user
@@ -1030,19 +1133,19 @@ impl ExecWorkflowCommand {
         frontend: &mut dyn ExecWorkflowCommandFrontend,
     ) -> Result<DynamicResumeOutcome, CommandError> {
         if !run_root.exists() {
-            return Ok(DynamicResumeOutcome::Fresh);
+            return Ok(DynamicResumeOutcome::fresh());
         }
         let state_root = self.workflow_state_root_for(run_root);
 
         let previous = match discover_previous_dynamic_run(&state_root, work_item) {
             Ok(p) => p,
-            Err(DynamicDiscoveryMiss::NothingToResume) => return Ok(DynamicResumeOutcome::Fresh),
+            Err(DynamicDiscoveryMiss::NothingToResume) => return Ok(DynamicResumeOutcome::fresh()),
             Err(DynamicDiscoveryMiss::IdentityMismatch(reason)) => {
                 return Err(CommandError::Other(reason));
             }
             Err(DynamicDiscoveryMiss::Unusable(reason)) => {
                 notify_dynamic_unavailable(work_item, &reason, frontend)?;
-                return Ok(DynamicResumeOutcome::Fresh);
+                return Ok(DynamicResumeOutcome::fresh());
             }
         };
 
@@ -1054,7 +1157,7 @@ impl ExecWorkflowCommand {
                     &format!("the saved workflow's step graph is no longer valid: {e}"),
                     frontend,
                 )?;
-                return Ok(DynamicResumeOutcome::Fresh);
+                return Ok(DynamicResumeOutcome::fresh());
             }
         };
 
@@ -1071,7 +1174,7 @@ impl ExecWorkflowCommand {
                 })));
             }
             notify_dynamic_unavailable(work_item, "the previous dynamic workflow ran every step to completion; there is nothing to resume", frontend)?;
-            return Ok(DynamicResumeOutcome::Fresh);
+            return Ok(DynamicResumeOutcome::fresh());
         }
 
         let prompt = WorkflowResumePrompt::new(
@@ -1098,24 +1201,18 @@ impl ExecWorkflowCommand {
                 })))
             }
             WorkflowResumeDecision::Fresh => {
-                // Do not discard saved project files until a fresh leader's
-                // Dockerfile prerequisites have passed their read-only check.
-                let dynamic = resolve_dynamic_workflows(&self.session, &self.flags)?;
-                validate_dynamic_agent_dockerfiles(&self.session, &self.flags, &dynamic)?;
-                // Clear both halves so neither this run's state check nor the
-                // next invocation trips over the abandoned run.
-                let store = crate::data::workflow_state_store::WorkflowStateStore::at_git_root(
-                    state_root.clone(),
-                );
-                let name = crate::engine::workflow::workflow_name_for(&previous.workflow);
-                if let Err(e) = store.delete_for_key(Some(&work_item.key), &name) {
-                    frontend.write_message(UserMessage {
-                        level: MessageLevel::Warning,
-                        text: format!("exec workflow: failed to delete stale workflow state: {e}"),
-                    });
-                }
-                let _ = std::fs::remove_file(&previous.workflow_path);
-                Ok(DynamicResumeOutcome::Fresh)
+                // The saved run is discarded only after the fresh run's
+                // preflight and admission (`AbandonedDynamicRun::discard`).
+                Ok(DynamicResumeOutcome::Fresh {
+                    abandoned: Some(AbandonedDynamicRun {
+                        state_root,
+                        key: work_item.key.clone(),
+                        workflow_name: crate::engine::workflow::workflow_name_for(
+                            &previous.workflow,
+                        ),
+                        workflow_path: previous.workflow_path,
+                    }),
+                })
             }
             // Nothing has been created and nothing is deleted: the same
             // resume is on offer next time the command runs.
@@ -1151,17 +1248,16 @@ impl ExecWorkflowCommand {
         session_root.to_path_buf()
     }
 
-    /// Shared tail of both dynamic paths: narrow the prepared scope, run
-    /// the whole-workflow ACP pre-flight, then hand the run to
+    /// Shared tail of both dynamic paths: narrow the prepared scope, then hand the run to
     /// [`execute_prepared`]. The leader path reaches it with a freshly designed
     /// workflow; the resume path with the one recovered from disk.
     pub(crate) async fn execute_generated_workflow(
         &self,
+        admission: &crate::command::commands::workflow_admission::WorkflowAdmission<'_>,
         exec: DynamicExecution,
     ) -> Result<ExecWorkflowOutcome, CommandError> {
         let DynamicExecution {
             invocation_id,
-            effective_flags,
             workflow,
             workflow_path,
             work_item_context,
@@ -1178,49 +1274,15 @@ impl ExecWorkflowCommand {
             frontend,
             project,
         } = exec;
-        // Generated steps may only select bound repositories; context scopes
-        // of every generated overlay list are checked before step one.
-        preflight_project_workflow(
-            &workflow,
-            &base_session,
-            &parse_cli_overlays(&base_session, &effective_flags.overlay)?,
-        )?;
-
         // Generation may only narrow the reviewed startup scope.
         let mut prerequisites = prerequisites;
         prerequisites.flow.set_worktree(worktree_path.clone());
+        let launched = admission.launched(&workflow)?;
         frontend.with(|frontend| {
-            prerequisites.narrow_to(&workflow, &base_session, &effective_flags, frontend)
+            prerequisites.narrow_to(&workflow, &launched, &base_session, frontend)
         })?;
+        drop(launched);
         self.record_prerequisite_report(&prerequisites.report).await;
-
-        // The dynamically generated workflow is not known until after the
-        // leader phase, so this is its first possible whole-workflow ACP
-        // pre-flight. It still runs before any generated workflow step.
-        let launch_modes = frontend
-            .with(|frontend| {
-                validate_workflow_acp_preflight(
-                    &workflow,
-                    &base_session,
-                    &effective_flags,
-                    frontend,
-                )
-            })
-            .map_err(CommandError::from)?;
-
-        // Build the CLI overlay list (includes the implied context(workflow)).
-        let mut cli_typed = Vec::new();
-        for s in &effective_flags.overlay {
-            match parse_overlay_list_with_env(s, self.session.env()) {
-                Ok(parsed) => cli_typed.extend(parsed),
-                Err(reason) => {
-                    return Err(CommandError::InvalidOverlaySpec {
-                        spec: s.clone(),
-                        reason,
-                    });
-                }
-            }
-        }
 
         let prepared = PreparedRun {
             invocation_id,
@@ -1228,7 +1290,9 @@ impl ExecWorkflowCommand {
             workflow_path,
             work_item_context: Some(work_item_context),
             work_item_overlay,
-            cli_typed,
+            // The CLI overlay list (includes the implied context(workflow)).
+            cli_typed: admission.overlays().to_vec(),
+            access: admission.access(),
             mount_path,
             worktree_path,
             worktree_lifecycle: lifecycle,
@@ -1236,30 +1300,13 @@ impl ExecWorkflowCommand {
             git_root_for_scope,
             cwd,
             original_session: base_session,
-            launch_modes,
             skip_state_resume_prompt,
             agent_authored: true,
             prerequisites,
             project,
         };
-        execute_prepared_with_outputs(
-            &effective_flags,
-            &self.engines,
-            prepared,
-            frontend,
-            self.squad_identity.as_ref(),
-            self.task_workspace.as_deref(),
-            self.image_root.as_deref(),
-            self.workflow_state_root.as_deref(),
-            self.managed_session.as_ref(),
-            &self.cancel,
-            self.output_dir.as_deref(),
-            self.workspace_access,
-            self.settings_profile.as_ref(),
-            self.profile_owner,
-            self.publication_owner,
-        )
-        .await
+        self.execute_prepared(admission.flags(), prepared, frontend)
+            .await
     }
 
     /// The dynamic run was cancelled before its generated workflow started:
@@ -1286,34 +1333,44 @@ impl ExecWorkflowCommand {
         }
     }
 
-    /// Launch a single leader/repair agent container and drive it through the
-    /// same stuck → yolo countdown → auto-advance pipeline a workflow step
-    /// uses. The container is killed when the countdown advances (WI-0092 §8).
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) async fn drive_leader_agent(
+    /// What every leader attempt of one run launches with, decided once:
+    /// mounts, overlays, the outputs directory and the policy step (whose
+    /// notices are shown once). Each attempt adds only its prompt.
+    fn prepare_leader(
         &self,
-        shared: SharedWorkflowFrontend,
-        session: &Session,
-        agent: &crate::data::session::AgentName,
-        model: Option<&str>,
-        prompt: &str,
-        image_git_root: &std::path::Path,
-        context_overlays: Vec<crate::engine::overlay::ContextOverlay>,
-        system_prompt: Option<String>,
-        work_item_overlay: Option<&TypedOverlay>,
-        label: &str,
-        engine_rx: &mut tokio::sync::mpsc::UnboundedReceiver<EngineRequest>,
-        grant_env: Vec<(String, String)>,
-        project_plan: Option<&Arc<crate::data::project::ResolvedProjectWorkspace>>,
-        launched: &LaunchMarker,
-    ) -> Result<LeaderDriveOutcome, CommandError> {
-        use crate::engine::agent_runtime::execution::{StuckEvent, KILLED_EXIT_CODE};
-
+        leader: &LeaderLaunch<'_>,
+        definition: &crate::engine::agent::ResolvedAgent,
+        shared: &SharedWorkflowFrontend,
+    ) -> Result<PreparedLeader, CommandError> {
+        let LeaderLaunch {
+            admission,
+            session,
+            admitted,
+            agent,
+            model,
+            image_git_root,
+            work_item_overlay,
+            project_plan,
+            worktree_git_mount,
+            ..
+        } = *leader;
         // The leader shares the command's outputs directory with the steps it
         // designs (WI 0137 §3); it is created here, never cleared.
         let mut command_mounts = Vec::new();
         if let Some(TypedOverlay::Directory(directory)) = work_item_overlay {
             command_mounts.push(directory.clone());
+        }
+        // A Default run's linked worktree needs its repository's Git
+        // directory, as every step gets. The leader only designs the
+        // workflow, so it may read history but never commit.
+        if let Some(mut mount) =
+            worktree_git_mount.and_then(crate::command::commands::worktree_overlay::agent_git_mount)
+        {
+            crate::command::commands::workspace_access::restrict_to_access(
+                &mut mount,
+                crate::data::workspace::WorkspaceAccess::ReadOnly,
+            );
+            command_mounts.push(mount);
         }
         let system_prompt = match self
             .output_dir
@@ -1321,57 +1378,55 @@ impl ExecWorkflowCommand {
             .filter(|_| self.engines.runtime.capabilities().arbitrary_host_mounts)
         {
             Some(dir) => {
-                crate::data::fs::command_outputs::prepare_output_dir(dir, false).map_err(|e| {
-                    CommandError::Other(format!(
-                        "exec workflow: failed to prepare the outputs directory {}: {e}",
-                        dir.display()
-                    ))
-                })?;
+                crate::data::fs::command_outputs::prepare_output_dir(dir, false).map_err(
+                    |source| crate::data::error::DataError::Io {
+                        path: dir.clone(),
+                        source,
+                    },
+                )?;
                 command_mounts.push(crate::data::fs::command_outputs::output_dir_overlay(dir));
                 Some(crate::engine::context_prompt::with_outputs_section(
-                    system_prompt,
+                    leader.system_prompt.clone(),
                     crate::engine::context_prompt::OutputsPromptRole::Leader,
                 ))
             }
-            None => system_prompt,
+            None => leader.system_prompt.clone(),
         };
 
-        let mut cli_overlays = Vec::new();
-        for overlay in &self.flags.overlay {
-            cli_overlays.extend(
-                parse_overlay_list_with_env(overlay, self.session.env()).map_err(|reason| {
-                    CommandError::InvalidOverlaySpec {
-                        spec: overlay.clone(),
-                        reason,
-                    }
-                })?,
-            );
+        let collected = admission.collected_overlays()?.clone();
+        // The leader sees the same configured directories and skills as the
+        // steps it designs. SSH directories are left out: it only writes
+        // `workflow.toml` and never needs push credentials.
+        // The leader's modes by the policy step workflow admission already ran
+        // for it (`--dynamic` implies yolo; only an explicit one authorizes a
+        // strict agent, and an undeliverable default is not in effect).
+        let outcome = admission.policy(definition, admitted)?;
+        for note in &outcome.notices {
+            shared.lock().unwrap().write_message(note.clone());
         }
-        let collected =
-            self.session
-                .effective_config()
-                .collected_overlays(cli_overlays, None, None)?;
-        let run_opts = AgentRunOptions {
+        let mut run_opts = AgentRunOptions {
             command_secrets: self.engines.command_secrets(),
-            env_passthrough: Some(collected.env_passthrough),
-            yolo: Some(YoloMode::Enabled),
+            directory_overlays: collected.directories,
+            include_all_skills: collected.include_all_skills,
+            named_skills: collected.named_skills,
+            env_passthrough: (!collected.env_passthrough.is_empty())
+                .then_some(collected.env_passthrough),
             yolo_authorized: self.flags.yolo_authorized,
-            initial_prompt: Some(prompt.to_string()),
             model: model.map(|m| m.to_string()),
             allow_docker: self.flags.allow_docker,
             non_interactive: self.flags.non_interactive,
             structured_output: self.output_dir.is_some(),
-            image_tag_override: Some(if session.project().is_some() {
-                session.agent_image_tag(agent.as_str())
-            } else {
-                crate::data::image_tags::agent_image_tag(image_git_root, agent.as_str())
-            }),
+            image_tag_override: Some(super::factory::workflow_agent_image_tag(
+                session,
+                image_git_root,
+                agent.as_str(),
+            )),
             // The leader mounts the same plan, at the primary cwd, as every
             // generated step; its project prompt section is built from it.
             workspace_plan: project_plan.cloned(),
             command_mounts,
             system_prompt,
-            context_overlays,
+            context_overlays: leader.context_overlays.clone(),
             // From the invoking session, not the worktree `session` (see
             // `workflow_agent_flags`). `--agent-flag` reaches the leader only
             // when it is the selected agent (`--agent`, else config).
@@ -1383,55 +1438,75 @@ impl ExecWorkflowCommand {
                 )
                 .agent_flags(agent.as_str()),
             ),
-            grant_env,
+            grant_env: leader.grant_env.clone(),
             ..Default::default()
         };
-        let resolved_credentials = self
-            .engines
-            .auth_engine
-            .resolve_agent_auth(session, agent)
-            .unwrap_or_default();
-        let credentials = if self.engines.runtime.capabilities().kit_declarative
-            && matches!(
-                resolved_credentials.delivery,
-                crate::engine::auth::CredentialDelivery::File(_)
-            ) {
-            self.engines
-                .auth_engine
-                .agent_env_credentials(agent)
-                .unwrap_or_default()
-        } else {
-            resolved_credentials
-        };
-        let resolved = self.engines.agent_engine.resolve_agent_options(
+        outcome.apply_modes(&mut run_opts);
+        Ok(PreparedLeader {
+            options: run_opts,
+            policy: outcome.policy,
+        })
+    }
+
+    /// Launch a single leader/repair agent container and drive it through the
+    /// same stuck → yolo countdown → auto-advance pipeline a workflow step
+    /// uses. The container is killed when the countdown advances (WI-0092 §8).
+    pub(crate) async fn drive_leader_agent(
+        &self,
+        leader: &LeaderLaunch<'_>,
+        prepared: &PreparedLeader,
+        shared: SharedWorkflowFrontend,
+        prompt: &str,
+        label: &str,
+        engine_rx: &mut tokio::sync::mpsc::UnboundedReceiver<EngineRequest>,
+    ) -> Result<LeaderDriveOutcome, CommandError> {
+        use crate::engine::agent_runtime::execution::{StuckEvent, KILLED_EXIT_CODE};
+        let LeaderLaunch {
             session,
             agent,
-            &run_opts,
-            &credentials,
-        )?;
-        for note in
-            crate::command::commands::launch_policy::LaunchPolicy::launch_notices(agent, &run_opts)
-        {
-            shared.lock().unwrap().write_message(note);
-        }
-        // Stamp the squad identity on the dynamic leader too, when this is an
-        // squad-generated workflow, so its container carries the task's
-        // discoverable name and labels.
-        let resolved = match &self.squad_identity {
-            Some(identity) => identity.stamp(resolved)?,
-            None => resolved,
-        };
-        // The leader (or repair) launch as `resolve_leader_model` selected it
-        // (`--leader`, configured `defaultLeader`, else the agent), on the
-        // runtime it is about to be built on. `label` names the role.
-        shared.lock().unwrap().report_launch(leader_launch_facts(
-            agent,
             model,
-            self.engines.runtime.runtime_kind(),
-            run_opts.launch_mode,
-            label,
-        ));
-        let instance = self.engines.runtime.build(resolved)?;
+            launched,
+            ..
+        } = *leader;
+
+        let mut run_opts = prepared.options.clone();
+        run_opts.initial_prompt = Some(prompt.to_string());
+        // The credentials step every launch shares (never a host refresh:
+        // only a workflow step runs the pre-step guard).
+        let credentials = crate::command::launch::credentials::resolve(
+            &self.engines,
+            &self.engines.agent_engine,
+            session,
+            agent,
+        )
+        .await?;
+        // The leader's modes come from the policy step above, which the
+        // build step reports. `label` names the role.
+        let mut reports = crate::command::launch::BufferedLaunchReports::default();
+        let instance = crate::command::launch::build_agent(
+            &self.engines,
+            crate::command::launch::BuildRequest {
+                agent: agent.clone(),
+                facts: leader_launch_facts(
+                    agent,
+                    model,
+                    self.engines.runtime.runtime_kind(),
+                    run_opts.launch_mode,
+                    label,
+                ),
+                run_opts,
+                session: session.clone(),
+                launch_engine: self.engines.agent_engine.clone(),
+                credentials,
+                policy: prepared.policy,
+                step: None,
+                squad: self.squad_identity.clone(),
+            },
+            &mut reports,
+        )
+        .await;
+        shared.with(|frontend| reports.replay(frontend));
+        let instance = instance?;
 
         shared.lock().unwrap().write_message(UserMessage {
             level: MessageLevel::Info,
@@ -1442,7 +1517,7 @@ impl ExecWorkflowCommand {
         });
         shared.lock().unwrap().set_pty_active(true);
 
-        let proxy = AgentFrontendProxy::new(shared.clone(), false).with_source(
+        let proxy = AgentFrontendProxy::new(shared.clone()).with_source(
             crate::data::execution_event::EventSource::phase(
                 crate::data::execution_event::EventSourcePhase::Leader,
             ),
@@ -1461,50 +1536,59 @@ impl ExecWorkflowCommand {
         let cancel = execution.cancel_handle();
         let mut stuck_rx = execution.subscribe_stuck();
         let handle = execution.handle().clone();
-        let (wait_tx, mut wait_rx) = tokio::sync::oneshot::channel::<i32>();
-        tokio::spawn(async move {
-            let code = execution
+        let (wait_tx, mut wait_rx) = tokio::sync::oneshot::channel::<LeaderExit>();
+        let wait_task = tokio::spawn(async move {
+            let exit = execution
                 .wait()
                 .await
                 .map(|info| info.exit_code)
-                .unwrap_or(-1);
-            let _ = wait_tx.send(code);
+                .map_err(|e| e.to_string());
+            let _ = wait_tx.send(exit);
         });
 
-        // Every `break` below corresponds to the leader container actually
-        // being dead (self-exit, engine kill, or grace-expiry kill), so each
-        // reports the exit to the frontend before leaving the loop. The
-        // container window must NOT close on mere stuck states or while the
-        // yolo countdown is still running — those paths `continue` instead.
-        // Stopped the way `agents kill` does.
-        let stop_leader = || {
-            if let Some(c) = &cancel {
-                let _ = c.cancel();
-            }
-            if let Err(e) = crate::command::commands::agents::kill::stop_and_remove_agent(
-                self.engines.runtime.as_ref(),
-                &handle,
-            ) {
-                tracing::warn!(error = %e, "cancel: stopping the leader container failed");
-            }
+        // Each `break` ends the leader one of two ways: it exited on its own
+        // (`Ran`, its exit already reported), or awman stops it (`Stop`)
+        // through the stop step every cancellation shares, below. The
+        // container window never closes on a stuck state or while a countdown
+        // is still running: those paths `continue`.
+        // A board that could not be read (Ctrl-C answers `Aborted`) stops
+        // the leader too: the error ends the drive once the leader is reaped.
+        enum LeaderEnd {
+            Ran(LeaderDriveOutcome),
+            Stop(Result<LeaderDriveOutcome, CommandError>),
+        }
+        let exited = |exit: LeaderExit, problem: &Option<EffectiveStatus>| {
             shared
                 .lock()
                 .unwrap()
-                .report_container_exited(KILLED_EXIT_CODE);
+                .report_container_exited(*exit.as_ref().unwrap_or(&-1));
+            // A problem the leader reported outranks its exit code, and a
+            // wait that failed is a failed leader, never an exit code.
+            LeaderEnd::Ran(match (problem, exit) {
+                (Some(p), _) => LeaderDriveOutcome::Failed(reported_failure_reason(p)),
+                (None, Ok(code)) => LeaderDriveOutcome::Exited(code),
+                (None, Err(reason)) => {
+                    LeaderDriveOutcome::Failed(format!("waiting for the leader failed: {reason}"))
+                }
+            })
         };
-        let stop_for_cancel = || {
-            stop_leader();
-            LeaderDriveOutcome::Cancelled
+        let control_board = || {
+            show_leader_control_board(&shared, label)
+                .transpose()
+                .map(LeaderEnd::Stop)
         };
         // WI 0141: the leader's last reported problem (`blocked`/`error`),
         // and a report a countdown handed back for a fresh decision.
         let mut reported_problem: Option<EffectiveStatus> = None;
         let mut pending_report: Option<Option<EffectiveStatus>> = None;
-        let outcome = loop {
-            // The leader reports its own status: the same table a workflow
-            // step gets (`engine::workflow::program_status`). The leader
-            // always runs under yolo, so there is no board to open.
-            if let Some(status) = pending_report.take() {
+        let end = loop {
+            // Every countdown starts from one of two causes: a report that
+            // calls for one, or silence. One rule (`after_leader_countdown`)
+            // decides what its result does to the leader.
+            let cause = if let Some(status) = pending_report.take() {
+                // The leader reports its own status: the same table a workflow
+                // step gets (`engine::workflow::program_status`). The leader
+                // always runs under yolo, so there is no board to open.
                 shared
                     .lock()
                     .unwrap()
@@ -1518,165 +1602,109 @@ impl ExecWorkflowCommand {
                 let ReportedResponse::Countdown(kind) = response else {
                     continue;
                 };
-                let countdown = run_leader_yolo_countdown(
-                    &shared,
-                    &mut wait_rx,
-                    &mut stuck_rx,
-                    engine_rx,
-                    &self.cancel,
-                    label,
-                    kind,
-                )
-                .await;
-                if self.cancel.is_cancelled() {
-                    break stop_for_cancel();
-                }
-                match countdown {
-                    LeaderCountdownOutcome::Advance => {
-                        stop_leader();
-                        match &reported_problem {
-                            Some(p) => {
-                                break LeaderDriveOutcome::Failed(reported_failure_reason(p))
+                LeaderCountdownCause::Report(kind)
+            } else {
+                tokio::select! {
+                    biased;
+                    exit = &mut wait_rx => break exited(leader_exit(exit), &reported_problem),
+                    // After `wait_rx` (the loop is biased): a leader that
+                    // already exited is reported first.
+                    _ = self.cancel.cancelled() => break LeaderEnd::Stop(Ok(LeaderDriveOutcome::Cancelled)),
+                    ev = stuck_rx.recv() => {
+                        match ev {
+                            Ok(StuckEvent::Stuck) => LeaderCountdownCause::Silence,
+                            Ok(StuckEvent::Reported(status)) => {
+                                pending_report = Some(status);
+                                continue;
                             }
-                            None => break LeaderDriveOutcome::Advanced,
+                            Ok(StuckEvent::Unstuck) => continue,
+                            Ok(StuckEvent::StartupGraceExpired) => {
+                                // The io bridge already killed the container.
+                                shared
+                                    .lock()
+                                    .unwrap()
+                                    .report_container_exited(KILLED_EXIT_CODE);
+                                break LeaderEnd::Ran(LeaderDriveOutcome::Advanced);
+                            }
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                                let exit = leader_exit((&mut wait_rx).await);
+                                break exited(exit, &reported_problem);
+                            }
                         }
                     }
-                    LeaderCountdownOutcome::Completed(code) => {
-                        shared.lock().unwrap().report_container_exited(code);
-                        match &reported_problem {
-                            Some(p) => {
-                                break LeaderDriveOutcome::Failed(reported_failure_reason(p))
+                    // Ctrl-W while the leader is actively running (not stuck):
+                    // open the Workflow Control Board on request.
+                    Some(req) = engine_rx.recv() => {
+                        if let EngineRequest::OpenControlBoard { .. } = req {
+                            if let Some(end) = control_board() {
+                                break end;
                             }
-                            None => break LeaderDriveOutcome::Advanced,
-                        }
-                    }
-                    LeaderCountdownOutcome::Recovered => {
-                        if kind == CountdownKind::AgentError {
-                            reported_problem = None;
                         }
                         continue;
                     }
-                    LeaderCountdownOutcome::Superseded(next) => {
-                        pending_report = Some(next);
-                        continue;
-                    }
-                    LeaderCountdownOutcome::Dismissed => continue,
-                    LeaderCountdownOutcome::Cancelled => break stop_for_cancel(),
-                    LeaderCountdownOutcome::ShowControlBoard => {
-                        let choice = show_leader_control_board(&shared, label);
-                        match apply_leader_control_outcome(choice, &cancel, &shared) {
-                            Some(o) => break o,
-                            None => continue,
-                        }
-                    }
                 }
+            };
+            let countdown = run_leader_yolo_countdown(
+                &shared,
+                &mut wait_rx,
+                &mut stuck_rx,
+                engine_rx,
+                &self.cancel,
+                label,
+                cause.kind(),
+            )
+            .await;
+            match after_leader_countdown(
+                cause,
+                countdown,
+                self.cancel.is_cancelled(),
+                &mut reported_problem,
+            ) {
+                AfterLeaderCountdown::Stop(outcome) => break LeaderEnd::Stop(Ok(outcome)),
+                AfterLeaderCountdown::Exited(exit) => break exited(exit, &reported_problem),
+                AfterLeaderCountdown::Continue => continue,
+                AfterLeaderCountdown::Report(next) => {
+                    pending_report = Some(next);
+                    continue;
+                }
+                AfterLeaderCountdown::ControlBoard => match control_board() {
+                    Some(end) => break end,
+                    None => continue,
+                },
             }
-            tokio::select! {
-                biased;
-                code = &mut wait_rx => {
-                    shared
-                        .lock()
-                        .unwrap()
-                        .report_container_exited(code.unwrap_or(-1));
-                    // A problem the leader reported outranks its exit code.
-                    match &reported_problem {
-                        Some(p) => break LeaderDriveOutcome::Failed(reported_failure_reason(p)),
-                        None => break LeaderDriveOutcome::Advanced,
-                    }
+        };
+        let outcome = match end {
+            LeaderEnd::Ran(outcome) => Ok(outcome),
+            LeaderEnd::Stop(outcome) => {
+                if let Err(e) = crate::engine::agent_runtime::session::stop_cancelled_agent(
+                    Arc::clone(&self.engines.runtime),
+                    handle,
+                    cancel,
+                    None,
+                )
+                .await
+                {
+                    shared.lock().unwrap().write_message(
+                        crate::command::commands::agent_setup::stop_failed_message("leader", &e),
+                    );
                 }
-                // After `wait_rx` (the loop is biased): a leader that already
-                // exited is reported first.
-                _ = self.cancel.cancelled() => break stop_for_cancel(),
-                ev = stuck_rx.recv() => {
-                    match ev {
-                        Ok(StuckEvent::Stuck) => {
-                            let countdown = run_leader_yolo_countdown(
-                                &shared,
-                                &mut wait_rx,
-                                &mut stuck_rx,
-                                engine_rx,
-                                &self.cancel,
-                                label,
-                                CountdownKind::StuckStep,
-                            )
-                            .await;
-                            // A cancel during the countdown (or one racing its
-                            // end) stops the leader through the runtime; it is
-                            // never treated as an ordinary leader exit.
-                            if self.cancel.is_cancelled() {
-                                break stop_for_cancel();
-                            }
-                            match countdown {
-                                LeaderCountdownOutcome::Advance => {
-                                    stop_leader();
-                                    break LeaderDriveOutcome::Advanced;
-                                }
-                                LeaderCountdownOutcome::Completed(code) => {
-                                    shared.lock().unwrap().report_container_exited(code);
-                                    break LeaderDriveOutcome::Advanced;
-                                }
-                                LeaderCountdownOutcome::Recovered
-                                | LeaderCountdownOutcome::Dismissed => continue,
-                                // The leader started reporting mid-countdown:
-                                // its report decides from here on.
-                                LeaderCountdownOutcome::Superseded(next) => {
-                                    pending_report = Some(next);
-                                    continue;
-                                }
-                                LeaderCountdownOutcome::Cancelled => break stop_for_cancel(),
-                                // Ctrl-W during the countdown: cancel the
-                                // countdown and open the WCB in its place.
-                                LeaderCountdownOutcome::ShowControlBoard => {
-                                    let choice = show_leader_control_board(&shared, label);
-                                    match apply_leader_control_outcome(choice, &cancel, &shared) {
-                                        Some(o) => break o,
-                                        None => continue,
-                                    }
-                                }
-                            }
-                        }
-                        Ok(StuckEvent::Reported(status)) => {
-                            pending_report = Some(status);
-                            continue;
-                        }
-                        Ok(StuckEvent::Unstuck) => continue,
-                        Ok(StuckEvent::StartupGraceExpired) => {
-                            // The io bridge already killed the container.
-                            shared
-                                .lock()
-                                .unwrap()
-                                .report_container_exited(KILLED_EXIT_CODE);
-                            break LeaderDriveOutcome::Advanced;
-                        }
-                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                        Err(tokio::sync::broadcast::error::RecvError::Closed) => {
-                            let code = (&mut wait_rx).await.unwrap_or(-1);
-                            shared.lock().unwrap().report_container_exited(code);
-                            match &reported_problem {
-                                Some(p) => break LeaderDriveOutcome::Failed(reported_failure_reason(p)),
-                                None => break LeaderDriveOutcome::Advanced,
-                            }
-                        }
-                    }
-                }
-                // Ctrl-W while the leader is actively running (not stuck): open
-                // the Workflow Control Board on request.
-                Some(req) = engine_rx.recv() => {
-                    if let EngineRequest::OpenControlBoard { .. } = req {
-                        let choice = show_leader_control_board(&shared, label);
-                        match apply_leader_control_outcome(choice, &cancel, &shared) {
-                            Some(o) => break o,
-                            None => continue,
-                        }
-                    }
-                }
+                shared
+                    .lock()
+                    .unwrap()
+                    .report_container_exited(KILLED_EXIT_CODE);
+                outcome
             }
         };
 
+        // A stop request is not proof that the process has exited. Reap the
+        // leader before a repair/restart or workflow can reuse its workspace.
+        let waited = wait_task.await;
         let mut g = shared.lock().unwrap();
         g.set_pty_active(false);
         g.replay_queued();
-        Ok(outcome)
+        waited.map_err(|error| CommandError::Other(format!("leader wait task failed: {error}")))?;
+        outcome
     }
 }
 
@@ -1697,15 +1725,18 @@ pub(crate) fn leader_launch_facts(
         .for_step(label)
 }
 
-/// Build a leader-scoped Workflow Control Board, present it, and map the user's
-/// choice onto a [`LeaderControlOutcome`]. Because the leader phase has no
+/// Build a leader-scoped Workflow Control Board, present it, and return the
+/// drive outcome the user's choice ends the leader with; `None` (Esc) keeps
+/// the leader running, and the frontend rebinds its PTY. Every terminal
+/// choice — and a board that could not be read, Ctrl-C included — stops the
+/// leader through the shared stop step. Because the leader phase has no
 /// `WorkflowEngine`/`WorkflowState`, a synthetic single-step state is
 /// constructed so the shared `show_workflow_control_board` renderer has a
 /// running step to name.
 pub(crate) fn show_leader_control_board(
     shared: &SharedWorkflowFrontend,
     label: &str,
-) -> LeaderControlOutcome {
+) -> Result<Option<LeaderDriveOutcome>, CommandError> {
     use crate::data::workflow_state::{StepState, WorkflowState};
 
     let mut state = WorkflowState::new(label.to_string(), &[], String::new(), None);
@@ -1729,53 +1760,49 @@ pub(crate) fn show_leader_control_board(
         .lock()
         .unwrap()
         .show_workflow_control_board(&state, &available);
-
-    match action {
-        Ok(NextAction::LaunchNext) => LeaderControlOutcome::StartWorkflow,
-        Ok(NextAction::RestartCurrentStep) => LeaderControlOutcome::Restart,
-        Ok(NextAction::Abort) => LeaderControlOutcome::Abort,
-        Ok(NextAction::Pause) => LeaderControlOutcome::Pause,
-        // Dismiss, or any action not valid before a workflow exists
-        // (Continue/CancelToPrevious/Finish), just closes the board.
-        Ok(_) | Err(_) => LeaderControlOutcome::Dismiss,
-    }
+    leader_board_outcome(action)
 }
 
-/// Apply a leader-phase WCB choice: for every terminal choice, kill the leader
-/// container (reporting the exit) and return the drive outcome to break the
-/// leader loop with; `None` means Dismiss — keep the leader running.
-pub(crate) fn apply_leader_control_outcome(
-    outcome: LeaderControlOutcome,
-    cancel: &Option<crate::engine::agent_runtime::execution::CancelHandle>,
-    shared: &SharedWorkflowFrontend,
-) -> Option<LeaderDriveOutcome> {
-    use crate::engine::agent_runtime::execution::KILLED_EXIT_CODE;
+/// What the leader board's answer does to the leader. Ctrl-C at the board
+/// (the CLI answers `Aborted`) and any other failed read are errors: the
+/// caller stops the leader and ends the run with them (Ctrl-C exits 130), as
+/// the static engine's board does.
+fn leader_board_outcome(
+    action: Result<NextAction, crate::engine::error::EngineError>,
+) -> Result<Option<LeaderDriveOutcome>, CommandError> {
+    Ok(match action.map_err(CommandError::from)? {
+        // Right arrow: stop the leader and start the generated workflow.
+        NextAction::LaunchNext => Some(LeaderDriveOutcome::Advanced),
+        // Up arrow: restart the leader agent from scratch.
+        NextAction::RestartCurrentStep => Some(LeaderDriveOutcome::Restart),
+        // `[a]`: abort the dynamic invocation with an error.
+        NextAction::Abort => Some(LeaderDriveOutcome::Aborted),
+        // `[p]`: stop cleanly; resumable by re-running.
+        NextAction::Pause => Some(LeaderDriveOutcome::Paused),
+        // Dismiss, or any action not valid before a workflow exists
+        // (Continue/CancelToPrevious/Finish), just closes the board.
+        _ => None,
+    })
+}
 
-    let drive = match outcome {
-        LeaderControlOutcome::StartWorkflow => LeaderDriveOutcome::Advanced,
-        LeaderControlOutcome::Restart => LeaderDriveOutcome::Restart,
-        LeaderControlOutcome::Abort => LeaderDriveOutcome::Aborted,
-        LeaderControlOutcome::Pause => LeaderDriveOutcome::Paused,
-        LeaderControlOutcome::Dismiss => return None,
-    };
-    if let Some(c) = cancel {
-        let _ = c.cancel();
-    }
-    shared
-        .lock()
-        .unwrap()
-        .report_container_exited(KILLED_EXIT_CODE);
-    Some(drive)
+/// How the leader's wait ended: its exit code, or why waiting failed.
+pub(crate) type LeaderExit = Result<i32, String>;
+
+/// The leader's exit from its wait task's channel; a dropped channel is a
+/// failed wait.
+fn leader_exit(received: Result<LeaderExit, tokio::sync::oneshot::error::RecvError>) -> LeaderExit {
+    received.unwrap_or_else(|_| Err("the leader's wait task ended without a result".into()))
 }
 
 /// Result of the leader yolo countdown.
+#[derive(Clone)]
 pub(crate) enum LeaderCountdownOutcome {
     /// Countdown expired or user advanced — kill the container and proceed
     /// (or, for an `AgentBlocked`/`AgentError` countdown, fail the leader).
     Advance,
-    /// The leader container exited on its own (with this exit code) during
-    /// the countdown.
-    Completed(i32),
+    /// The leader container exited on its own (with this exit) during the
+    /// countdown.
+    Completed(LeaderExit),
     /// The leader resumed output (`Unstuck`) — cancel the countdown. Only a
     /// silence or `AgentError` countdown recovers on output.
     Recovered,
@@ -1788,6 +1815,84 @@ pub(crate) enum LeaderCountdownOutcome {
     ShowControlBoard,
     /// The command was cancelled during the countdown.
     Cancelled,
+}
+
+/// Why a leader countdown runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LeaderCountdownCause {
+    /// The leader reported a status that calls for this countdown.
+    Report(CountdownKind),
+    /// The leader went silent (`StuckEvent::Stuck`).
+    Silence,
+}
+
+impl LeaderCountdownCause {
+    fn kind(self) -> CountdownKind {
+        match self {
+            Self::Report(kind) => kind,
+            Self::Silence => CountdownKind::StuckStep,
+        }
+    }
+}
+
+/// What the leader loop does once a countdown ends.
+#[derive(Debug, PartialEq)]
+pub(crate) enum AfterLeaderCountdown {
+    /// awman stops the leader with this outcome.
+    Stop(LeaderDriveOutcome),
+    /// The leader exited on its own with this exit.
+    Exited(LeaderExit),
+    /// Keep the leader running.
+    Continue,
+    /// A new report decides from here on.
+    Report(Option<EffectiveStatus>),
+    /// Open the Workflow Control Board in the countdown's place.
+    ControlBoard,
+}
+
+/// The one rule for a finished leader countdown, whatever started it.
+///
+/// - A cancel during the countdown (or one racing its end) stops the leader
+///   through the runtime; it is never treated as an ordinary leader exit.
+/// - An advance after a report fails the leader with the problem it reported
+///   (a `done` report has none, so it advances); an advance after silence
+///   always advances.
+/// - Output during an `AgentError` countdown is the agent recovering, so the
+///   reported error no longer stands.
+fn after_leader_countdown(
+    cause: LeaderCountdownCause,
+    countdown: LeaderCountdownOutcome,
+    cancelled: bool,
+    reported_problem: &mut Option<EffectiveStatus>,
+) -> AfterLeaderCountdown {
+    if cancelled {
+        return AfterLeaderCountdown::Stop(LeaderDriveOutcome::Cancelled);
+    }
+    match countdown {
+        LeaderCountdownOutcome::Advance => {
+            AfterLeaderCountdown::Stop(match (cause, reported_problem) {
+                (LeaderCountdownCause::Report(_), Some(p)) => {
+                    LeaderDriveOutcome::Failed(reported_failure_reason(p))
+                }
+                _ => LeaderDriveOutcome::Advanced,
+            })
+        }
+        LeaderCountdownOutcome::Completed(exit) => AfterLeaderCountdown::Exited(exit),
+        LeaderCountdownOutcome::Recovered => {
+            if cause == LeaderCountdownCause::Report(CountdownKind::AgentError) {
+                *reported_problem = None;
+            }
+            AfterLeaderCountdown::Continue
+        }
+        // The leader started reporting mid-countdown: its report decides.
+        LeaderCountdownOutcome::Superseded(next) => AfterLeaderCountdown::Report(next),
+        LeaderCountdownOutcome::Dismissed => AfterLeaderCountdown::Continue,
+        LeaderCountdownOutcome::Cancelled => {
+            AfterLeaderCountdown::Stop(LeaderDriveOutcome::Cancelled)
+        }
+        // Ctrl-W during the countdown: cancel it and open the WCB instead.
+        LeaderCountdownOutcome::ShowControlBoard => AfterLeaderCountdown::ControlBoard,
+    }
 }
 
 /// Narrate a leader report the way the workflow engine narrates a step's.
@@ -1817,13 +1922,13 @@ fn narrate_leader_report(
             MessageLevel::Warning,
             format!(
                 "Leader '{label}' needs you: agent reported {what}. Answer in the container \
-                 or use the control board (Ctrl-W)"
+                 or use the workflow control board"
             ),
         ),
         ReportedResponse::AwaitRepair => (
             MessageLevel::Warning,
             format!(
-                "Leader '{label}': agent reported {what}; waiting for repair or a control-board action (Ctrl-W)"
+                "Leader '{label}': agent reported {what}; waiting for repair or a control-board action"
             ),
         ),
         ReportedResponse::Resume
@@ -1844,7 +1949,7 @@ fn narrate_leader_report(
 /// [`AvailableActions::launch_next_label`].
 pub(crate) async fn run_leader_yolo_countdown(
     shared: &SharedWorkflowFrontend,
-    wait_rx: &mut tokio::sync::oneshot::Receiver<i32>,
+    wait_rx: &mut tokio::sync::oneshot::Receiver<LeaderExit>,
     stuck_rx: &mut tokio::sync::broadcast::Receiver<
         crate::engine::agent_runtime::execution::StuckEvent,
     >,
@@ -1881,8 +1986,8 @@ pub(crate) async fn run_leader_yolo_countdown(
 
         tokio::select! {
             biased;
-            code = &mut *wait_rx => {
-                break LeaderCountdownOutcome::Completed(code.unwrap_or(-1));
+            exit = &mut *wait_rx => {
+                break LeaderCountdownOutcome::Completed(leader_exit(exit));
             }
             _ = cancel.cancelled() => break LeaderCountdownOutcome::Cancelled,
             ev = stuck_rx.recv() => {
@@ -2050,5 +2155,185 @@ mod resolver_tests {
         report_work_item_drift(&changed, &legacy, &mut messages);
         assert!(messages.0[1].text.contains("unavailable"));
         s.finish();
+    }
+}
+
+#[cfg(test)]
+mod leader_countdown_tests {
+    use super::*;
+    use crate::data::program_status::ProgramState;
+
+    fn problem(state: ProgramState) -> Option<EffectiveStatus> {
+        Some(EffectiveStatus {
+            state,
+            kind: None,
+            progress: None,
+            msg: None,
+            app: None,
+            id: None,
+        })
+    }
+
+    const BLOCKED: LeaderCountdownCause = LeaderCountdownCause::Report(CountdownKind::AgentBlocked);
+    const ERROR: LeaderCountdownCause = LeaderCountdownCause::Report(CountdownKind::AgentError);
+    const DONE: LeaderCountdownCause = LeaderCountdownCause::Report(CountdownKind::AgentDone);
+    const SILENCE: LeaderCountdownCause = LeaderCountdownCause::Silence;
+
+    #[test]
+    fn an_advance_fails_a_reported_problem_but_never_a_silence() {
+        let reason = reported_failure_reason(problem(ProgramState::Blocked).as_ref().unwrap());
+        let mut reported = problem(ProgramState::Blocked);
+        assert_eq!(
+            after_leader_countdown(
+                BLOCKED,
+                LeaderCountdownOutcome::Advance,
+                false,
+                &mut reported
+            ),
+            AfterLeaderCountdown::Stop(LeaderDriveOutcome::Failed(reason))
+        );
+        // A problem reported earlier does not turn a silence advance into a failure.
+        assert_eq!(
+            after_leader_countdown(
+                SILENCE,
+                LeaderCountdownOutcome::Advance,
+                false,
+                &mut reported
+            ),
+            AfterLeaderCountdown::Stop(LeaderDriveOutcome::Advanced)
+        );
+        let mut none = None;
+        assert_eq!(
+            after_leader_countdown(DONE, LeaderCountdownOutcome::Advance, false, &mut none),
+            AfterLeaderCountdown::Stop(LeaderDriveOutcome::Advanced)
+        );
+    }
+
+    #[test]
+    fn a_cancel_racing_the_countdown_stops_the_leader_whatever_the_countdown_said() {
+        for countdown in [
+            LeaderCountdownOutcome::Advance,
+            LeaderCountdownOutcome::Completed(Ok(0)),
+            LeaderCountdownOutcome::Recovered,
+            LeaderCountdownOutcome::Dismissed,
+            LeaderCountdownOutcome::Superseded(None),
+            LeaderCountdownOutcome::ShowControlBoard,
+        ] {
+            for cause in [ERROR, SILENCE] {
+                let mut reported = problem(ProgramState::Error);
+                assert_eq!(
+                    after_leader_countdown(cause, countdown.clone(), true, &mut reported),
+                    AfterLeaderCountdown::Stop(LeaderDriveOutcome::Cancelled)
+                );
+                assert!(
+                    reported.is_some(),
+                    "a cancel never clears the reported problem"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn only_recovering_from_a_reported_error_clears_it() {
+        let mut reported = problem(ProgramState::Error);
+        assert_eq!(
+            after_leader_countdown(
+                ERROR,
+                LeaderCountdownOutcome::Recovered,
+                false,
+                &mut reported
+            ),
+            AfterLeaderCountdown::Continue
+        );
+        assert_eq!(reported, None);
+
+        for cause in [BLOCKED, SILENCE] {
+            let mut reported = problem(ProgramState::Blocked);
+            assert_eq!(
+                after_leader_countdown(
+                    cause,
+                    LeaderCountdownOutcome::Recovered,
+                    false,
+                    &mut reported
+                ),
+                AfterLeaderCountdown::Continue
+            );
+            assert!(reported.is_some());
+        }
+    }
+
+    #[test]
+    fn the_other_outcomes_mean_the_same_for_either_cause() {
+        for cause in [BLOCKED, SILENCE] {
+            let mut reported = None;
+            let mut after =
+                |countdown| after_leader_countdown(cause, countdown, false, &mut reported);
+            assert_eq!(
+                after(LeaderCountdownOutcome::Completed(Ok(3))),
+                AfterLeaderCountdown::Exited(Ok(3))
+            );
+            assert_eq!(
+                after(LeaderCountdownOutcome::Dismissed),
+                AfterLeaderCountdown::Continue
+            );
+            assert_eq!(
+                after(LeaderCountdownOutcome::Cancelled),
+                AfterLeaderCountdown::Stop(LeaderDriveOutcome::Cancelled)
+            );
+            assert_eq!(
+                after(LeaderCountdownOutcome::ShowControlBoard),
+                AfterLeaderCountdown::ControlBoard
+            );
+            assert_eq!(
+                after(LeaderCountdownOutcome::Superseded(problem(
+                    ProgramState::Done
+                ))),
+                AfterLeaderCountdown::Report(problem(ProgramState::Done))
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod leader_board_tests {
+    use super::*;
+    use crate::engine::error::EngineError;
+
+    #[test]
+    fn ctrl_c_at_the_leader_board_aborts_the_run_with_exit_130() {
+        // The CLI board answers Ctrl-C with `Aborted`, which crosses the
+        // engine as a caller error.
+        let error = leader_board_outcome(Err(EngineError::from(CommandError::Aborted)))
+            .expect_err("Ctrl-C must not read as Esc");
+        assert!(matches!(error, CommandError::Aborted), "{error:?}");
+        assert_eq!(error.exit_code(), 130);
+    }
+
+    #[test]
+    fn a_failed_board_read_propagates_instead_of_keeping_the_leader() {
+        let error = leader_board_outcome(Err(EngineError::from(CommandError::Other(
+            "stdin closed".into(),
+        ))))
+        .expect_err("a failed read is not a dismissal");
+        assert!(error.to_string().contains("stdin closed"), "{error}");
+    }
+
+    #[test]
+    fn the_board_choices_keep_their_meaning() {
+        let outcome = |action| leader_board_outcome(Ok(action)).unwrap();
+        assert_eq!(outcome(NextAction::Dismiss), None);
+        assert_eq!(
+            outcome(NextAction::LaunchNext),
+            Some(LeaderDriveOutcome::Advanced)
+        );
+        assert_eq!(
+            outcome(NextAction::RestartCurrentStep),
+            Some(LeaderDriveOutcome::Restart)
+        );
+        assert_eq!(outcome(NextAction::Pause), Some(LeaderDriveOutcome::Paused));
+        assert_eq!(
+            outcome(NextAction::Abort),
+            Some(LeaderDriveOutcome::Aborted)
+        );
     }
 }

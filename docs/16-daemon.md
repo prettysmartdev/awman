@@ -99,7 +99,7 @@ pulling afterwards. The actions map to
 
 ## Start, stop, status, and logs
 
-Start in the foreground (Ctrl-C stops it):
+Start in the foreground. Ctrl-C stops it gracefully, letting running work drain; a second Ctrl-C cancels running work, releases pull leases and still removes the daemon's endpoint before it exits; a third exits at once:
 
 ```sh
 awman daemon start

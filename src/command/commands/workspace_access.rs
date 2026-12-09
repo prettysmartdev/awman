@@ -57,6 +57,46 @@ pub fn preflight_workspace_access(
     )
 }
 
+/// The one mount-access step: the access a launch really gets
+/// ([`effective_access`]: read-only when the engine already is), refused
+/// when the runtime or `--allow-docker` cannot honour it
+/// ([`preflight_workspace_access`]). Every launch runs it before its trust
+/// question, and its result is the `AgentPolicyRequest::workspace_access`
+/// the policy step reports; nothing else decides a launch's access.
+pub fn admit_workspace_access(
+    requested: WorkspaceAccess,
+    allow_docker: bool,
+    engine: &AgentEngine,
+) -> Result<WorkspaceAccess, CommandError> {
+    let access = effective_access(requested, engine);
+    preflight_workspace_access(access, allow_docker, engine.runtime().as_ref())?;
+    Ok(access)
+}
+
+/// The runtime can host the launch's workspace: a named project's, and a
+/// Default session's linked worktree, whose repository Git directory is
+/// mounted too. `chat`, `exec prompt` and `exec workflow` refuse with this
+/// one rule before any trust question or side effect.
+pub fn require_runtime_hosts(
+    session: &crate::data::session::Session,
+    worktree: bool,
+    runtime: &dyn AgentRuntimeEngine,
+) -> Result<(), CommandError> {
+    let caps = runtime.capabilities();
+    let project = session.project_membership().is_some();
+    if project && !caps.project_workspace() {
+        return Err(CommandError::ProjectRuntimeUnsupported {
+            runtime: runtime.display_name().into(),
+        });
+    }
+    if worktree && !project && !caps.arbitrary_host_mounts {
+        return Err(CommandError::WorktreeGitMountUnsupported {
+            runtime: runtime.display_name().into(),
+        });
+    }
+    Ok(())
+}
+
 /// [`preflight_workspace_access`] on plain values, so the rule is testable
 /// without a runtime.
 pub(crate) fn check_workspace_access(
@@ -83,35 +123,14 @@ pub(crate) fn check_workspace_access(
     Ok(())
 }
 
-/// The workflow-wide preflight of `exec workflow`, run once the workflow
-/// file is known and before setup, any worktree or any container.
-///
-/// `command` is the command-level flag. The strictest access any agent step
-/// of the run can have is checked against the runtime, so a workflow with a
-/// single read-only step fails before step 1 on a runtime that cannot honour
-/// it, not midway. With the command-level flag, a workflow that declares
-/// setup or teardown entries is refused: those run with a writable workspace.
-pub fn preflight_workflow_access(
-    workflow: &Workflow,
-    command: WorkspaceAccess,
-    allow_docker: bool,
-    runtime: &dyn AgentRuntimeEngine,
-) -> Result<(), CommandError> {
-    check_workflow_access(
-        workflow,
-        command,
-        allow_docker,
-        runtime.capabilities().read_only_workspace(),
-        runtime.display_name(),
-    )
-}
-
+/// The one workflow-wide access rule: with the command-level
+/// `--read-only-workspace`, a workflow that declares setup or teardown
+/// entries is refused, because those run with a writable workspace. Each
+/// agent's own access (a step's `read_only_workspace` included) is checked
+/// against the runtime by its policy step in workflow admission.
 pub(crate) fn check_workflow_access(
     workflow: &Workflow,
     command: WorkspaceAccess,
-    allow_docker: bool,
-    runtime_supports_read_only: bool,
-    runtime_name: &str,
 ) -> Result<(), CommandError> {
     if command.is_read_only() && (!workflow.setup.is_empty() || !workflow.teardown.is_empty()) {
         return Err(CommandError::InvalidFlagValue {
@@ -119,67 +138,6 @@ pub(crate) fn check_workflow_access(
             flag: READ_ONLY_WORKSPACE_FLAG.to_string(),
             reason: SETUP_TEARDOWN_REFUSAL.to_string(),
         });
-    }
-    let strictest = workflow
-        .steps
-        .iter()
-        .fold(command, |access, step| step.workspace_access(access));
-    check_workspace_access(
-        strictest,
-        allow_docker,
-        runtime_supports_read_only,
-        runtime_name,
-    )
-}
-
-/// One agent step's route, as the `--plan` workflow preflight sees it.
-#[derive(Debug, Clone)]
-pub struct NativeModeStep {
-    pub step: String,
-    pub agent: crate::data::session::AgentName,
-    pub launch_mode: crate::data::config::agents::LaunchMode,
-    pub non_interactive: bool,
-    pub model_requested: bool,
-}
-
-/// The workflow-wide native mode preflight of `exec workflow --plan` (WI
-/// 0070): every agent step's agent must be able to deliver `--plan` on its
-/// own route. Fails before setup, any worktree or any container. A no-op
-/// when `plan` is false. Independent of the mount preflight above.
-pub fn preflight_workflow_native_mode(
-    steps: &[NativeModeStep],
-    plan: bool,
-    session: &crate::data::session::Session,
-    paradigm: crate::engine::agent::definition::RunParadigm,
-) -> Result<(), CommandError> {
-    if !plan {
-        return Ok(());
-    }
-    for step in steps {
-        let def = crate::engine::agent::AgentRegistry::resolve_for_session(session, &step.agent)?;
-        let probe = crate::engine::agent::AgentRunOptions {
-            plan: Some(crate::engine::container::options::PlanMode::Enabled),
-            non_interactive: step.non_interactive,
-            model: step.model_requested.then(String::new),
-            launch_mode: step.launch_mode,
-            ..Default::default()
-        };
-        // The typed refusal is kept (its code is the client's to act on);
-        // a route refusal also names the step.
-        def.native_plan_delivery(&probe, paradigm)
-            .map_err(|e| match e {
-                crate::engine::error::EngineError::NativePlanRouteUnsupported {
-                    agent,
-                    route,
-                    reason,
-                } => crate::engine::error::EngineError::NativePlanRouteUnsupported {
-                    agent,
-                    route,
-                    reason: format!("workflow step '{}': {reason}", step.step),
-                },
-                other => other,
-            })
-            .map_err(CommandError::from)?;
     }
     Ok(())
 }
@@ -365,33 +323,15 @@ mod tests {
     }
 
     #[test]
-    fn one_read_only_step_makes_the_whole_workflow_preflight_strict() {
-        let wf = workflow(
-            "[[step]]\nname = \"a\"\nprompt = \"x\"\n\n\
-             [[step]]\nname = \"b\"\nprompt = \"y\"\nread_only_workspace = true\n",
-        );
-        let err =
-            check_workflow_access(&wf, ReadWrite, false, false, "Docker Sandboxes").unwrap_err();
-        assert!(matches!(
-            err,
-            CommandError::ReadOnlyWorkspaceUnsupported { .. }
-        ));
-        check_workflow_access(&wf, ReadWrite, false, true, "Docker").unwrap();
-        // No read-only step and no flag: nothing to check on any runtime.
-        let plain = workflow("[[step]]\nname = \"a\"\nprompt = \"x\"\n");
-        check_workflow_access(&plain, ReadWrite, true, false, "Docker Sandboxes").unwrap();
-    }
-
-    #[test]
     fn command_flag_refuses_setup_and_teardown_but_the_step_field_does_not() {
         let wf = workflow(
             "[[step]]\nname = \"a\"\nprompt = \"x\"\nread_only_workspace = true\n\n\
              [[setup]]\ntype = \"checkout_create_branch\"\nbranch = \"x\"\n",
         );
         assert_eq!(wf.setup.len(), 1);
-        let err = check_workflow_access(&wf, ReadOnly, false, true, "Docker").unwrap_err();
+        let err = check_workflow_access(&wf, ReadOnly).unwrap_err();
         assert!(err.to_string().contains(SETUP_TEARDOWN_REFUSAL), "{err}");
-        check_workflow_access(&wf, ReadWrite, false, true, "Docker").unwrap();
+        check_workflow_access(&wf, ReadWrite).unwrap();
     }
 
     #[test]

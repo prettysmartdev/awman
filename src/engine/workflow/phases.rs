@@ -6,6 +6,7 @@
 //! code did before the move; methods it defines are `pub(super)` so the
 //! other halves of the engine can still call them.
 
+use super::factory::succeeded;
 use super::*;
 
 impl WorkflowEngine {
@@ -100,6 +101,19 @@ impl WorkflowEngine {
     /// behaviour is now the common behaviour, so a failing **setup** step with
     /// an `on_failure` agent now gets the same captured-output failure file
     /// teardown steps have always had.
+    ///
+    /// Synchronous by design: phase steps are shell commands in a container
+    /// (`AgentExec` is blocking), `poll_ci` waits between polls, and a
+    /// publication retry sleeps. Callers on the async runtime run the whole
+    /// phase inside `tokio::task::block_in_place`, which hands this worker's
+    /// other tasks to the rest of the multi-threaded runtime first. Within
+    /// it, blocking the thread stalls no other task, and the `on_failure`
+    /// agent (async, like every agent launch) is driven with
+    /// `Handle::block_on`, which `block_in_place` permits. A current-thread
+    /// runtime cannot do this: `block_in_place` panics there, so the
+    /// command layer and every test of this path use the multi-threaded
+    /// runtime. Making the phase async end to end would mean async shell
+    /// execution in every runtime backend.
     pub fn run_phase<S, F>(
         &mut self,
         kind: PhaseKind,
@@ -591,6 +605,8 @@ impl WorkflowEngine {
                             "GitHub has not indexed the pushed commits yet; retrying pull request creation in {}s...",
                             delay.as_secs()
                         ));
+                        // Blocking is safe here: the phase runs inside the
+                        // command layer's `block_in_place` (see `run_phase`).
                         std::thread::sleep(delay);
                         result = self.run_shell_phase_step(&*c, &command, env.as_ref(), kind, idx);
                     }
@@ -797,11 +813,12 @@ impl WorkflowEngine {
     ) {
         // Owned so it does not hold a borrow on `self.workflow` across the
         // `&mut self` call to `prepare_phase_failure_file` below.
-        let agent_name_str = config
-            .agent
-            .as_deref()
-            .or(self.workflow.agent.as_deref())
-            .unwrap_or("claude")
+        // The documented precedence: its own, the workflow's, then the
+        // invocation's configured agent (claude when nothing names one).
+        let default = self.effective_config.agent();
+        let agent_name_str = self
+            .workflow
+            .remediation_agent(config, default.as_deref())
             .to_string();
         let model = config
             .model
@@ -873,6 +890,8 @@ impl WorkflowEngine {
             repos,
         };
         let session = self.session.clone();
+        // Safe only because the phase runs inside the command layer's
+        // `block_in_place` on the multi-threaded runtime (see `run_phase`).
         let handle = tokio::runtime::Handle::current();
         match handle.block_on(self.run_remediation_agent(&session, spec)) {
             Ok(exit_code) => {
@@ -897,7 +916,7 @@ impl WorkflowEngine {
     ///
     /// Async on purpose: the command layer awaits it directly. The sync
     /// `launch_on_failure_agent` wrapper `block_on`s it, which is only legal
-    /// inside `run_phase`'s `block_in_place`.
+    /// inside the `block_in_place` that wraps every `run_phase` caller.
     pub async fn run_remediation_agent(
         &mut self,
         session: &Session,
@@ -954,6 +973,7 @@ impl WorkflowEngine {
         let execution = self
             .agent_factory
             .execution_for_rendered_step(&synthetic_step, session, &runtime)
+            .await
             .map_err(RemediationAgentError::Launch)?;
 
         self.wait_on_failure_agent(execution, &spec.label)
@@ -992,7 +1012,7 @@ impl WorkflowEngine {
     ) -> Result<i32, EngineError> {
         use crate::engine::agent_runtime::execution::KILLED_EXIT_CODE;
 
-        let cancel_handle = exec.cancel_handle();
+        let mut cancel_handle = exec.cancel_handle();
         let handle = exec.handle().clone();
         let cancel = self.cancel.clone();
         // Stuck detection only matters under yolo; without it the receiver
@@ -1014,7 +1034,9 @@ impl WorkflowEngine {
         let factory = self.agent_factory.clone();
         tokio::spawn(async move {
             let result = exec.wait().await;
-            factory.execution_finished(exec.handle().clone()).await;
+            factory
+                .execution_finished(exec.handle().clone(), succeeded(&result))
+                .await;
             let _ = wait_tx.send(result);
         });
 
@@ -1028,11 +1050,11 @@ impl WorkflowEngine {
                 }
                 _ = cancel.cancelled() => {
                     self.msg_warning(format!("Cancel requested; stopping '{label}'"));
-                    if let Some(ch) = &cancel_handle {
-                        let _ = ch.cancel();
-                    }
-                    if let Err(e) = self.agent_factory.stop_agent(&handle) {
-                        tracing::warn!(error = %e, "cancel: stopping the on_failure agent failed");
+                    if let Err(e) = self.agent_factory.stop_agent(&handle, cancel_handle.take()).await {
+                        let error = self.redaction.redact(&e.to_string());
+                        self.msg_warning(format!(
+                            "cancel: stopping '{label}' failed; it may still be running: {error}"
+                        ));
                     }
                     self.frontend.report_container_exited(KILLED_EXIT_CODE);
                     return Ok(KILLED_EXIT_CODE);

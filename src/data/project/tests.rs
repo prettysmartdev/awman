@@ -356,17 +356,11 @@ fn mounted_policy_ceiling_intersection_and_state_dir_are_enforced() {
         EffectiveConfig::resolve(bad, FlagConfig::default(), EnvSnapshot::empty()),
         Err(crate::data::error::DataError::IncompatibleRepoPolicy { .. })
     ));
-    let mut bad = layers;
-    let (awman_home, other_state) = if cfg!(windows) {
-        (r"C:\awman-project-test", r"C:\other-state")
-    } else {
-        ("/private/awman", "/other/state")
-    };
-    bad.mounted_repos[1].file = settings(json!({"runtime":{"builtin":{"stateDir":other_state}}}));
-    assert!(EffectiveConfig::resolve(
-        bad,
-        FlagConfig::default(),
-        EnvSnapshot::with_overrides([("AWMAN_HOME", awman_home)])
+    // The builtin state directory is process-wide and global-only: no bound
+    // repository file can name one.
+    assert!(ConfigFile::from_value(
+        json!({"runtime":{"builtin":{"stateDir":"/other/state"}}}),
+        FileKind::Repo
     )
     .is_err());
 }
@@ -584,6 +578,29 @@ fn crashed_use_markers_block_mutation_and_delete_until_reconciled() {
         crate::data::project::lease::CrashedUseAttempt::Removed
     );
     assert!(store.acquire_delete(project).is_ok());
+    s.finish();
+}
+
+#[cfg(unix)]
+#[test]
+fn an_authorization_check_reports_a_folder_swapped_for_a_link() {
+    let s = sandbox("data::project::authorization_link_swap");
+    let store = ProjectStore::from_env(&env(&s)).unwrap();
+    let created = store.create(draft(&s, "Shop")).unwrap();
+    let access =
+        AuthorizedProjectAccess::checked(&created, "local-owner".into(), ProjectAction::Approve)
+            .unwrap();
+    assert!(matches!(
+        access.require(ProjectId::new(), ProjectAction::Approve),
+        Err(ApprovalCheckError::Mismatch)
+    ));
+    let moved = created.dir.with_extension("moved");
+    std::fs::rename(&created.dir, &moved).unwrap();
+    std::os::unix::fs::symlink(&moved, &created.dir).unwrap();
+    assert!(matches!(
+        access.verify_record(&created),
+        Err(ApprovalCheckError::NotADirectory(path)) if path == created.dir
+    ));
     s.finish();
 }
 

@@ -379,7 +379,16 @@ Exit codes are classes of outcome, not per-command codes:
 | 130 | Aborted by the user (Esc in the TUI, Ctrl-C on the CLI). |
 
 A command that introduces a new failure mode maps it to the class it
-belongs to rather than inventing a new code.
+belongs to rather than inventing a new code. Every error type's exit-code
+mapping is an exhaustive match, so a new variant must pick its class.
+A workflow the user must fix before anything runs (a step that resolves to no
+agent, two concurrent steps sharing a settings profile) is class 2.
+
+The CLI prints an error as `awman: ` followed by the error's own text, which
+names every fix as an `awman` command, and then any CLI-only next step it keys
+by the error's stable code (for an unknown command, where `awman --help` is).
+A command relayed to the daemon prints the same: the CLI applies the same
+code-keyed table to the relayed code and message.
 
 ## Prompt and dialog conventions
 
@@ -401,6 +410,61 @@ belongs to rather than inventing a new code.
   review only dismisses the board; it does not pause or end the command.
   Ctrl-W reopens it until the user chooses Finish, Pause, or Abort. Builtin
   and daemon backends share this behavior.
+- The Workflow Control Board and the step-complete question are answered
+  with a typed workflow choice (`launch_next`, `continue_current`,
+  `restart_current`, `cancel_to_previous`, `finish_workflow`,
+  `retry_failed_step`, `pause`, `abort`, and `open_control_board` from the
+  step-complete question), never a frontend's character. Layer 2 owns which
+  choices a board shows, their labels, which are available and why the
+  others are not, the board's title and what Esc is called, and the key a
+  keyed frontend types for each (`>`, `v`, `^`, `<`, `f`, `r`, `p`, `a`,
+  `W`). The request carries that whole table (`choices`: choice, label,
+  availability, reason), so every frontend renders the same words and
+  derives no availability of its own; the engine refuses a choice the board
+  did not offer. Esc dismisses a running step's board and pauses otherwise.
+  The TUI keeps its arrows, Enter and Ctrl-C for the same choices; the web
+  keeps its buttons and glyphs; the CLI prints the keys and labels.
+- The mount-scope question is raised as a typed dialog carrying its Layer 2
+  `Prompt<D>` and is answered with the prompt's own decision
+  (`mount_git_root` / `mount_current_dir_only` / `abort`), never a
+  character; its keys come from the prompt in every frontend (the web holds
+  none of its own). Esc answers the prompt's dismissal default (abort). A
+  headless CLI answers from its profile without asking.
+- Every other keyed question (worktree, merge-back, resume, capacity, init
+  and ready questions, queue checkout) is a Layer 2 `Prompt<D>` sent as a
+  `custom` dialog (or a scrolling `review`), and decoded through the same
+  prompt, so a key means the same answer in the TUI, the web, a relayed CLI
+  and a local CLI. Layer 2 always names Esc: `dismiss_label` is the label of
+  the prompt's dismissal answer, or `prompts::ABORT_LABEL` ("Cancel") when
+  dismissing aborts; every frontend shows that label and none has a
+  fallback of its own. A `'
+'` choice is answered with Enter in every
+  frontend (a gated one only once the review's body has been read); a
+  single-key `custom` question also takes Enter as its one choice, and any
+  other multi-key question requires its key. The CLI reads a typed key or
+  its number; an empty answer is the `'
+'` choice when the prompt has
+  one, otherwise the dismissal when it answers one of the choices, and
+  anything else (including an empty answer to a question whose dismissal
+  aborts) is asked again. Ctrl-C aborts the command (exit 130) and is never
+  an answer — in the TUI too, where Ctrl-C at any command dialog interrupts
+  the command and Esc is the dismissal. A commit message dismissed with Esc
+  commits nothing. A text question prints its title once, its body, the
+  default an empty line takes, and the CLI's own dismissal key; Layer 2 text
+  names no key.
+- Init's Dockerfile question, `new spec`'s kind, the squad interview's
+  workspace, mount-scope and yes/no steps, `squad remove`'s directory
+  question, `clean`'s confirmation, browser-link approval and `ready`'s
+  image-source questions are all such keyed prompts. Dismissing init's
+  Dockerfile question (or the path after "use an existing one") skips the
+  step and writes no file; a headless run still answers `CreateNew`.
+  Dismissing any image-source question leaves the source unconfigured and
+  writes nothing. Browser-link approval grants only on its approve key; any
+  dismissal or ended input denies, a stdin that is not a terminal is refused,
+  and Ctrl-C aborts without sending a decision.
+- A relayed list of data rows (`ListPicker`, the queue's work-item picker)
+  is numbered with no default: an empty line or Esc dismisses and a typo is
+  asked again.
   Workflow-control routing belongs to the command lifetime: replacing a
   container must neither invalidate its sender nor discard queued Ctrl-W
   requests. Container-specific status feeds remain scoped to their launch.
@@ -547,6 +611,13 @@ accepts the pull-worker interaction setting, but no pull worker runs currently.
 
 ## Projects
 
+Project diagnostics state the cause and a concrete recovery step wherever one is known.
+Validation points to the affected field or repository; permission errors direct callers to
+an authorized owner without revealing hidden paths. Refusals distinguish active use from
+unverified crash recovery. A kept draft or a created project remains clearly identified when
+later preparation fails. The TUI must make complete errors and recovery steps readable,
+including in narrow terminals; stable error codes remain unchanged.
+
 **Revised after adversarial review.** Named-project `--plan` makes all repository, auxiliary Git,
 project setup and project/repo context mounts read-only; Default keeps its existing native-plan
 behavior. Worktree selectors in named projects isolate all writable Git bindings, with the requested
@@ -554,6 +625,40 @@ branch/PR applying to the primary. Writable plain directories cannot participate
 Metadata/settings changes while a live writable setup mount exists report `project_in_use` without
 discarding input; agent edits remain live and apply to future validated invocations. Deletion is also
 refused while sessions, admitted jobs or runs hold project lifecycle leases.
+
+`ready --refresh` uses the tab’s interactive terminal on both local and daemon
+backends, including input, resize, cancellation and launch/exit metadata, through
+the same stdio session lifecycle as `exec prompt`. Init
+and ready resolve audit credentials through the normal agent auth path. The
+effective `runtime.dockerfile` identifies the same target for setup, prompting
+and rebuilding. Setup settings are saved and the authorized session refreshed
+before freezing the launch plan and acquiring the writable setup lease. A
+project-owned audit mounts every repository read-only and the project setup
+writable. A primary-repository project audit mounts the primary writable and
+other repositories read-only; a Default audit sees only its repository. Failed
+launches, agents and rebuilds are distinct, visible failures, never successful
+skips. Docker and Apple build directly; builtin uses its source/builder policy
+and reports unavailable rebuilding explicitly. SBX refuses Dockerfile refresh
+because its runtime uses agent kits.
+
+Setup audits (`init`, `ready --refresh`, and `project setup --audit`) select
+the agent definition's auto/edit mode when it declares one. For Codex this is
+`workspace-write`, so additional project directories are accepted and the
+target Dockerfile can be edited. Agents without auto support retain their
+normal approval behavior; audits never substitute yolo. Every launched project
+audit receives all bound repositories and their paths in its prompt. Missing
+directory or prompt delivery capabilities refuse the launch before building,
+rather than silently limiting the audit to the primary repository. Runtime
+mount permissions still enforce the audit's repository and setup access.
+
+On the CLI, refresh owns the terminal interactively until the agent exits;
+explicit `--headless` or unavailable stdin selects headless agent arguments
+and piped I/O together, including `project setup --audit`. Final agent output
+is drained before restoring terminal mode and reporting rebuild progress.
+Where `ready --refresh --json` is supported, audit output goes to stderr;
+stdout contains only the final JSON result, on local and relayed CLI routes.
+Cancellation during a ready audit reaches the running execution, not only
+the image preparer.
 
 Creation commits before the optional refresh audit. Cancelling/failing the audit retains the created
 project and reports preparation status; cancelling the uncommitted wizard leaves no partial project.
@@ -623,7 +728,8 @@ unsupported-attachment error; named sessions are never relabeled Default.
 - **Background work is never interrupted.** Tabs of other projects keep
   running and reporting; a project's square shows pending attention and
   leads back to it without switching automatically. An empty project is
-  kept; in the TUI, selecting it again opens a tab if it is available. An
+  kept; in the TUI, selecting it again shows its empty state and never opens
+  a tab by itself (Enter or Ctrl-T opens one). An
   unavailable empty project can be closed from the TUI without deleting its files.
 - **Broken projects are shown, not hidden.** A malformed, unsupported,
   unapproved or missing project is listed as unavailable with its reason,
@@ -655,6 +761,12 @@ unsupported-attachment error; named sessions are never relabeled Default.
   primary, setup source) and ordinary project configuration (effective value and provenance). A
   section opens its own detail/edit screen; returning keeps its changes in one draft.
   Repository rows open a focused action menu for primary selection, mount scope and removal.
+  Project details uses a stable-height list with primary/new badges and a separate inspector
+  for the selected field or repository. Long paths never change list row heights; the inspector
+  wraps the full location. The viewport stays put until focus moves outside it. PageUp/PageDown
+  move by five entries; Home/End select the first/last entry. Repository actions and text inputs
+  appear in the inspector without displacing the list. Narrow terminals stack the panels, with
+  a compact fallback on very small screens. Contextual key hints and draft status remain visible.
   Project settings reuse the TUI config-show table and schema parser, limited to project-level
   keys, with format help, a marked draft column and explicitly labelled saved effective values.
   Invalid input stays in the editor for correction; global-only keys are omitted. A final
@@ -674,6 +786,15 @@ unsupported-attachment error; named sessions are never relabeled Default.
   guidance from the action projection and exposes no control or request for them.
 - **Read-only observers** see project state and cannot create, edit,
   approve, delete or select projects or open tabs.
+
+### Workflow prerequisite selection layout
+
+Work-item disambiguation shows each verified candidate as a separate scrollable
+entry with its title, source, location and exact scoped reference. Number keys
+select an entry; pagination and cancellation controls stay below the scrolling
+body. Source failures are shown once above the candidates. Before an isolated
+project workflow creates worktrees, every bound repository receives its own Git
+status decision, with the repository path shown in the prompt.
 
 ### Workflows in a named project
 
@@ -726,9 +847,10 @@ project"; this is its user-visible surface.
   kept, including when an interrupted cancellation is finished later.
 - **One invocation per run.** A second invocation for a run whose worktrees
   are in use fails with `workflow_run_in_progress` before preparing anything.
-  Recreate is refused (`project_worktree_recreate_blocked`) while the earlier
-  run's other worktrees exist; resume refuses a worktree on another branch
-  (`project_worktree_branch_mismatch`).
+  Recreate discards the run's existing worktrees and branches in every bound
+  repository. All are checked before deletion; a locked or unverifiable checkout or
+  unexpected branch refuses recreation (`project_worktree_recreate_blocked`).
+  Resume refuses a worktree on another branch (`project_worktree_branch_mismatch`).
 
 ### Overlays and context scopes
 
@@ -776,12 +898,12 @@ silently mapped to Docker. Configuration uses the nested `runtime` object:
 }
 ```
 
-`runtime.kind` and `runtime.builtin.stateDir` are process-scoped. The process
-resolves them at startup; a command-local override that differs from the
+`runtime.kind`, `runtime.builtin.stateDir` and `agents.auth.refresh.*` are
+process-scoped and global-only: a repository or project config file that sets
+one is a configuration error. Every process resolves them at startup; a command-local override that differs from the
 running process is refused and requires restarting with the requested value.
 `runtime.builtin.stateDir` resolves from `AWMAN_RUNTIME_BUILTIN_STATE_DIR`,
-then global config, then `<data home>/builtin`; a repository value may repeat
-that path but cannot change it. Other builtin settings, including `network`,
+then global config, then `<data home>/builtin`. Other builtin settings, including `network`,
 `vcpus`, `memory`, `rootDisk`, `mountQuota`, image sources, images,
 registries and `builder.enabled`, are session-scoped and resolve from each
 session's effective config. Repository values override global values by key;
@@ -902,7 +1024,9 @@ overrides instead of loading an installed runtime.
   delivery, an ACP agent that cannot select a mode, a sandbox kit that cannot
   carry it) is refused with `native_capability_unavailable` before image setup;
   a contradictory provider selector in `--agent-flag`, `agents.flags` or mounted
-  configuration is `agent_mode_conflict` (usage error).
+  configuration is `agent_mode_conflict` (usage error), and a mode the agent
+  cannot honour at all (OpenCode 1.x `--yolo`) is `agent_mode_unsupported`
+  (usage error, exit 2, stage `preflight`).
 - **`ready --prepare-only`** selects image-only preparation: runtime and
   definition-trust checks, image inspect/build/import and registry auth remain;
   the host agent ping, credential-health read, refresh and audit never run, so

@@ -1,22 +1,15 @@
 //! `CleanCommandFrontend` impl for the TUI.
 //!
-//! Presents the itemized cleanup summary in a yes/no confirmation dialog and
-//! proceeds only when the user confirms.
+//! Presents the itemized cleanup summary in Layer 2's confirmation
+//! (`command::prompts::clean_confirm`) and proceeds only when the user
+//! confirms; a dismissal deletes nothing.
 
 use crate::command::commands::clean::{CleanCommandFrontend, CleanSummary};
 use crate::command::error::CommandError;
 use crate::command::instance::frontend::InstanceCommandFrontend;
-use crate::data::dialog::{DialogRequest, DialogResponse};
 
 impl CleanCommandFrontend for InstanceCommandFrontend {
     fn confirm_deletion(&mut self, summary: &CleanSummary) -> Result<bool, CommandError> {
-        let response = self.ask_dialog(DialogRequest::YesNo {
-            title: "Confirm clean".to_string(),
-            body: summary.render(),
-        })?;
-        Ok(matches!(
-            response,
-            DialogResponse::Yes | DialogResponse::Char('y')
-        ))
+        self.pick_from_keyed_prompt(&crate::command::prompts::clean_confirm(summary))
     }
 }

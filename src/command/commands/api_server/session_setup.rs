@@ -172,10 +172,6 @@ impl ReadyFrontend for SetupReadyFrontend {
         Ok(crate::command::headless::HeadlessDefaults::api().create_dockerfile())
     }
 
-    fn ask_run_audit_on_template(&mut self) -> Result<bool, EngineError> {
-        Ok(crate::command::headless::HeadlessDefaults::api().run_audit_on_template())
-    }
-
     fn report_phase(&mut self, phase: &ReadyPhase) {
         let message = self.bus.transition(|s| s.apply_ready_phase(phase));
         self.log.line(&format!("phase: {phase:?} — {message}"));
@@ -219,6 +215,15 @@ impl crate::engine::agent::AgentImageFrontend for SetupReadyFrontend {
             event_bus: self.event_bus.clone(),
             log: self.log.clone(),
         })
+    }
+
+    /// API session setup has no terminal: an audit's output becomes setup
+    /// events like build output, and there is no terminal to give back.
+    fn audit_session(
+        &mut self,
+        _: crate::data::launch_metadata::LaunchFacts,
+    ) -> crate::engine::agent::AuditSession<'_> {
+        crate::engine::agent::AuditSession::detached(self.container_frontend(), self)
     }
 }
 
@@ -515,7 +520,7 @@ mod source_choice_contracts {
             },
         );
         assert_eq!(
-            ReadyFrontend::ask_image_source(&mut frontend, &prompt),
+            ReadyFrontend::ask_image_source(&mut frontend, &prompt).unwrap(),
             ImageSourceAnswer::Unavailable
         );
     }

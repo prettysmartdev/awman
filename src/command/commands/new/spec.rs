@@ -17,24 +17,18 @@ pub(super) async fn run(
         level: MessageLevel::Info,
         text: "new spec: starting work item creation".into(),
     });
-    let new_outcome = match crate::command::work_item::spec_service::create_new_spec(
+    // Each failure is reported once, where it happens: the shared authoring
+    // steps (runtime, mount, admission, launch, draft sync) label their own
+    // refusals, and the returned error reaches the frontend as the result.
+    let new_outcome = crate::command::work_item::spec_service::create_new_spec(
         &command.engines,
         command.session.clone(),
         f,
+        command.modes,
         &command.cancel,
         frontend,
     )
-    .await
-    {
-        Ok(o) => o,
-        Err(e) => {
-            frontend.write_message(UserMessage {
-                level: MessageLevel::Error,
-                text: format!("new spec: failed to create spec: {e}"),
-            });
-            return Err(e);
-        }
-    };
+    .await?;
     Ok(NewOutcome::Spec(NewSpecOutcome {
         path: new_outcome.created_path,
         url: new_outcome.created_url,

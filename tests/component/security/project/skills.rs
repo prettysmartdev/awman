@@ -69,4 +69,62 @@ mod unix {
         symlink(&metadata, library.join(".awman.json")).unwrap();
         assert!(dirs.resolve(false, &["library/guide".into()]).is_err());
     }
+
+    /// The global skill library is host-owned: reads open files directly, so
+    /// nothing is created beside or inside it, and concurrent readers never
+    /// see one another's pins as hard links.
+    #[test]
+    fn host_owned_skill_library_reads_create_nothing_and_run_concurrently() {
+        let s = crate::support::sandbox("security::project::skills::unix::host_owned_skill_library_reads_create_nothing_and_run_concurrently");
+        let dirs = SkillDirs::from_env(&crate::support::env_snapshot(&s), None).unwrap();
+        let global = dirs.global_dir();
+        fs::create_dir_all(global.join("guide")).unwrap();
+        fs::write(global.join("guide/SKILL.md"), "guide").unwrap();
+        let library = dirs.library_dir("library");
+        fs::create_dir_all(library.join("skills/review")).unwrap();
+        fs::write(library.join("skills/review/SKILL.md"), "review").unwrap();
+        fs::write(
+            library.join(".awman.json"),
+            r#"{"source":"fixture","owner":"fixture","repo":"library","subdir":"skills"}"#,
+        )
+        .unwrap();
+        let tree = |root: &std::path::Path| {
+            let mut names: Vec<_> = walkdir(root);
+            names.sort();
+            names
+        };
+        let data_home = global.parent().unwrap().to_path_buf();
+        let before = tree(&data_home);
+        std::thread::scope(|scope| {
+            let readers: Vec<_> = (0..4)
+                .map(|_| {
+                    scope.spawn(|| {
+                        for _ in 0..25 {
+                            let resolved = dirs.resolve(true, &[]).unwrap();
+                            assert_eq!(resolved.names().len(), 2, "{:?}", resolved.names());
+                        }
+                    })
+                })
+                .collect();
+            for reader in readers {
+                reader.join().unwrap();
+            }
+        });
+        assert_eq!(tree(&data_home), before);
+    }
+
+    fn walkdir(root: &std::path::Path) -> Vec<std::path::PathBuf> {
+        let mut out = Vec::new();
+        let mut pending = vec![root.to_path_buf()];
+        while let Some(dir) = pending.pop() {
+            for entry in fs::read_dir(&dir).unwrap() {
+                let path = entry.unwrap().path();
+                if fs::symlink_metadata(&path).unwrap().is_dir() {
+                    pending.push(path.clone());
+                }
+                out.push(path);
+            }
+        }
+        out
+    }
 }

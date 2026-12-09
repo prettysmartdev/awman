@@ -16,7 +16,6 @@ export type KeyContext = 'global' | 'composer' | 'execution' | 'dialog' | 'termi
 /** Which dialog is focused; dialog-specific keys apply only to their scope. */
 export type DialogScope =
   | 'yes_no'
-  | 'yes_no_cancel'
   | 'text'
   | 'multiline'
   | 'list'
@@ -28,7 +27,6 @@ export type DialogScope =
   | 'yolo'
   | 'quit_confirm'
   | 'close_tab_confirm'
-  | 'key_setup_notice'
   | 'other';
 
 export type WebAction =
@@ -44,9 +42,9 @@ export type WebAction =
   // generic navigation (lists, config, squad grid)
   | 'nav.up' | 'nav.down' | 'nav.left' | 'nav.right' | 'nav.pageUp' | 'nav.pageDown'
   // dialogs
-  | 'dialog.submit' | 'dialog.dismiss' | 'dialog.yes' | 'dialog.no' | 'dialog.cancel'
-  | 'dialog.quit' | 'dialog.closeTab' | 'newTab.squad' | 'mountScope.gitRoot' | 'mountScope.cwd'
-  | 'config.newEntry' | 'keySetup.copyCommand' | 'keySetup.copyAlternate'
+  | 'dialog.submit' | 'dialog.dismiss' | 'dialog.yes' | 'dialog.no'
+  | 'dialog.quit' | 'dialog.closeTab' | 'newTab.squad'
+  | 'config.newEntry'
   // workflow control board
   | 'wfc.nextNewContainer' | 'wfc.nextSameContainer' | 'wfc.restart' | 'wfc.back' | 'wfc.finish'
   | 'wfc.retryFailedPeer' | 'wfc.pause' | 'wfc.abort'
@@ -122,16 +120,11 @@ const notInText = (o: MapOptions) => !o.textInput;
 // Tier 1 = dialog-scope bindings, tier 2 = context bindings, tier 3 = global.
 const DIALOG_BINDINGS: readonly Binding[] = [
   { action: 'newTab.squad', label: 'Open the squad tab', keys: ['Ctrl+S'], contexts: ['dialog'], dialogScopes: ['new_tab'], matrix: ['repo.new_tab_squad'], group: 'Dialogs' },
-  { action: 'mountScope.gitRoot', label: 'Mount the Git root', keys: ['g'], contexts: ['dialog'], dialogScopes: ['mount_scope'], matrix: ['repo.mount_scope', 'dialog.mount_scope'], group: 'Dialogs' },
-  { action: 'mountScope.cwd', label: 'Mount the current directory', keys: ['c'], contexts: ['dialog'], dialogScopes: ['mount_scope'], matrix: ['repo.mount_scope', 'dialog.mount_scope'], group: 'Dialogs' },
-  { action: 'dialog.yes', label: 'Yes', keys: ['y'], contexts: ['dialog'], dialogScopes: ['yes_no', 'yes_no_cancel'], matrix: ['dialog.yes_no', 'dialog.yes_no_cancel', 'dialog.workflow_cancel_confirm'], group: 'Dialogs' },
-  { action: 'dialog.no', label: 'No', keys: ['n'], contexts: ['dialog'], dialogScopes: ['yes_no', 'yes_no_cancel'], matrix: ['dialog.yes_no', 'dialog.yes_no_cancel', 'dialog.workflow_cancel_confirm'], group: 'Dialogs' },
-  { action: 'dialog.cancel', label: 'Cancel', keys: ['c'], contexts: ['dialog'], dialogScopes: ['yes_no_cancel'], matrix: ['dialog.yes_no_cancel'], group: 'Dialogs' },
+  { action: 'dialog.yes', label: 'Yes', keys: ['y'], contexts: ['dialog'], dialogScopes: ['yes_no'], matrix: ['dialog.yes_no', 'dialog.workflow_cancel_confirm'], group: 'Dialogs' },
+  { action: 'dialog.no', label: 'No', keys: ['n'], contexts: ['dialog'], dialogScopes: ['yes_no'], matrix: ['dialog.yes_no', 'dialog.workflow_cancel_confirm'], group: 'Dialogs' },
   { action: 'dialog.submit', label: 'Submit (multi-line)', keys: ['Ctrl+Enter', 'Shift+Enter'], alternates: ['Ctrl+S'], contexts: ['dialog'], dialogScopes: ['multiline'], matrix: ['dialog.multiline_input'], group: 'Dialogs' },
   { action: 'dialog.quit', label: 'Quit awman', keys: ['Ctrl+C'], contexts: ['dialog'], dialogScopes: ['quit_confirm', 'close_tab_confirm'], matrix: ['quit.quit', 'dialog.quit_confirm', 'dialog.close_tab_confirm'], group: 'Dialogs' },
   { action: 'dialog.closeTab', label: 'Close this tab', keys: ['Ctrl+T'], alternates: ['Alt+T'], reserved: ['Ctrl+T'], contexts: ['dialog'], dialogScopes: ['close_tab_confirm'], matrix: ['tabs.close', 'dialog.close_tab_confirm'], group: 'Dialogs' },
-  { action: 'keySetup.copyCommand', label: 'Copy the setup command', keys: ['c'], contexts: ['dialog'], dialogScopes: ['key_setup_notice'], matrix: ['dialog.key_setup_notice'], group: 'Dialogs' },
-  { action: 'keySetup.copyAlternate', label: 'Copy the alternate command', keys: ['z'], contexts: ['dialog'], dialogScopes: ['key_setup_notice'], matrix: ['dialog.key_setup_notice'], group: 'Dialogs' },
   { action: 'config.newEntry', label: 'New map entry', keys: ['Ctrl+N'], alternates: ['Alt+N'], reserved: ['Ctrl+N'], contexts: ['dialog'], dialogScopes: ['config'], matrix: ['config.new_entry'], group: 'Dialogs' },
   // Workflow control board (wfc.*)
   { action: 'wfc.nextNewContainer', label: 'Next step, new container', keys: ['→'], contexts: ['dialog'], dialogScopes: ['control_board'], matrix: ['wfc.next_new_container'], group: 'Workflow' },
@@ -156,13 +149,13 @@ const DIALOG_BINDINGS: readonly Binding[] = [
   { action: 'nav.right', label: 'Move right', keys: ['→'], contexts: ['dialog'], dialogScopes: ['config'], when: notInText, matrix: ['config.navigate'], group: 'Dialogs' },
   {
     action: 'dialog.submit', label: 'Confirm / submit', keys: ['Enter'], contexts: ['dialog'],
-    dialogScopes: ['text', 'list', 'new_tab', 'config', 'step_confirm', 'key_setup_notice', 'other'],
-    matrix: ['repo.new_tab_submit', 'dialog.text_input', 'dialog.secret_input', 'dialog.list_picker', 'dialog.kind_select', 'config.edit_begin', 'config.edit_save', 'appr.step_confirm_advance', 'dialog.workflow_step_confirm', 'dialog.key_setup_notice'],
+    dialogScopes: ['text', 'list', 'new_tab', 'config', 'step_confirm', 'other'],
+    matrix: ['repo.new_tab_submit', 'dialog.text_input', 'dialog.secret_input', 'dialog.list_picker', 'dialog.kind_select', 'config.edit_begin', 'config.edit_save', 'appr.step_confirm_advance', 'dialog.workflow_step_confirm'],
     group: 'Dialogs',
   },
   {
     action: 'dialog.dismiss', label: 'Dismiss / cancel', keys: ['Esc'], contexts: ['dialog'],
-    matrix: ['repo.new_tab_cancel', 'repo.new_tab_failure', 'repo.mount_scope', 'dialog.mount_scope', 'dialog.yes_no', 'dialog.yes_no_cancel', 'dialog.text_input', 'dialog.secret_input', 'dialog.multiline_input', 'dialog.list_picker', 'dialog.kind_select', 'dialog.workflow_cancel_confirm', 'dialog.quit_confirm', 'dialog.close_tab_confirm', 'dialog.workflow_step_confirm', 'dialog.workflow_yolo_countdown', 'dialog.key_setup_notice', 'config.edit_cancel', 'config.close', 'wfc.dismiss', 'appr.step_confirm_pause', 'appr.yolo_countdown_cancel', 'dialog.custom', 'dialog.review'],
+    matrix: ['repo.new_tab_cancel', 'repo.new_tab_failure', 'repo.mount_scope', 'dialog.mount_scope', 'dialog.yes_no', 'dialog.text_input', 'dialog.secret_input', 'dialog.multiline_input', 'dialog.list_picker', 'dialog.kind_select', 'dialog.workflow_cancel_confirm', 'dialog.quit_confirm', 'dialog.close_tab_confirm', 'dialog.workflow_step_confirm', 'config.edit_cancel', 'config.close', 'wfc.dismiss', 'appr.step_confirm_pause', 'appr.yolo_countdown_cancel', 'dialog.custom', 'dialog.review'],
     group: 'Dialogs',
   },
 ];
@@ -222,7 +215,7 @@ const GLOBAL_BINDINGS: readonly Binding[] = [
   { action: 'workflow.overview', label: 'Toggle the workflow overview', keys: ['Ctrl+O'], contexts: NON_DIALOG, matrix: ['wf.overview_toggle'], group: 'Global' },
   {
     action: 'workflow.control', label: 'Workflow control board', keys: ['Ctrl+W'], alternates: ['Alt+W'], reserved: ['Ctrl+W'], contexts: ALL,
-    matrix: ['wfc.open', 'appr.step_confirm_board', 'appr.yolo_countdown_board', 'dialog.workflow_yolo_countdown', 'dialog.workflow_step_confirm'], group: 'Global',
+    matrix: ['wfc.open', 'appr.step_confirm_board', 'appr.yolo_countdown_board', 'dialog.workflow_step_confirm'], group: 'Global',
   },
   { action: 'git.toggle', label: 'Toggle the Git sidebar', keys: ['Ctrl+G'], contexts: ALL, matrix: ['git.toggle'], group: 'Global' },
   { action: 'containers.detach', label: 'Detach from containers (they keep running)', keys: ['Ctrl+\\'], contexts: ALL, matrix: ['ctr.detach', 'squad.detach'], group: 'Global' },
@@ -371,9 +364,17 @@ export interface ShortcutSheetEntry {
 }
 
 /** Data for the in-app shortcut list (matrix keys.shortcut_list / keys.reserved). */
-export function shortcutSheet(): ShortcutSheetEntry[] {
+/** One of an engine question's own keys (a Layer 2 prompt's choice). */
+export interface PromptKey { key: string; label: string }
+
+/**
+ * The shortcut sheet. `promptKeys` are the open question's own keys: they
+ * come from the request (its prompt's choices), never from this map, and are
+ * listed first.
+ */
+export function shortcutSheet(promptKeys: readonly PromptKey[] = []): ShortcutSheetEntry[] {
   const seen = new Set<string>();
-  const out: ShortcutSheetEntry[] = [];
+  const out: ShortcutSheetEntry[] = promptKeys.map(k => ({ group: 'Dialogs', label: k.label, keys: [k.key], alternates: [], reserved: [], buttonOnly: false }));
   for (const binding of [...GLOBAL_BINDINGS, ...CONTEXT_BINDINGS, ...DIALOG_BINDINGS]) {
     const id = `${binding.group}|${binding.label}|${binding.keys.join(',')}`;
     if (seen.has(id)) continue;

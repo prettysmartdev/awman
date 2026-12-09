@@ -1,4 +1,6 @@
-use awman::command::commands::mount_scope::{MountScope, MountScopeDecision, MountScopeFrontend};
+use awman::command::commands::mount_scope::{
+    MountRoot, MountScope, MountScopeDecision, MountScopeFrontend,
+};
 use awman::command::error::CommandError;
 use awman::command::session_create::{SessionCreatePolicy, SessionCreateRequest};
 use awman::data::message::{UserMessage, UserMessageSink};
@@ -45,8 +47,12 @@ fn widening_to_the_parent_git_root_requires_a_decision_and_dismissal_aborts() {
         let result = MountScope::resolve(&cwd, &root, &mut f);
         assert_eq!(f.asked, [(root.clone(), cwd.clone())]);
         match decision {
-            MountScopeDecision::MountCurrentDirOnly => assert_eq!(result.unwrap(), cwd),
-            MountScopeDecision::MountGitRoot => assert_eq!(result.unwrap(), root),
+            MountScopeDecision::MountCurrentDirOnly => {
+                assert_eq!(result.unwrap(), MountRoot::CurrentDir(cwd.clone()))
+            }
+            MountScopeDecision::MountGitRoot => {
+                assert_eq!(result.unwrap(), MountRoot::GitRoot(root.clone()))
+            }
             MountScopeDecision::Abort => assert!(matches!(result, Err(CommandError::Aborted))),
         }
     }
@@ -56,7 +62,7 @@ fn widening_to_the_parent_git_root_requires_a_decision_and_dismissal_aborts() {
     };
     assert_eq!(
         MountScope::resolve(&root.join("nested/.."), &root, &mut f).unwrap(),
-        root
+        MountRoot::GitRoot(root)
     );
     assert!(f.asked.is_empty());
     s.finish();
@@ -232,6 +238,36 @@ mod authority {
     }
 
     impl AgentRuntimeEngine for Recorder {
+        fn probe_agent_cli_version(
+            &self,
+            _: &str,
+            _: &awman::engine::agent::definition::CliMajorRequirement,
+        ) -> awman::engine::container::agent_version::CliVersionStatus {
+            awman::engine::container::agent_version::CliVersionStatus::Unknown {
+                reason: "test runtime".into(),
+            }
+        }
+        fn remove_agent_checked(
+            &self,
+            handle: &awman::data::session::AgentHandle,
+            execution: &str,
+        ) -> Result<(), awman::engine::error::EngineError> {
+            let _ = (handle, execution);
+            Err(awman::engine::error::EngineError::NotImplemented(
+                "identity-checked agent removal",
+            ))
+        }
+        fn import_image_in(
+            &self,
+            request: &awman::engine::agent_runtime::ImageImportRequest,
+            env: &awman::data::config::env::EnvSnapshot,
+            sink: &mut dyn awman::data::message::UserMessageSink,
+            cancel: &awman::engine::oci::CancelToken,
+        ) -> Result<awman::engine::agent_runtime::ImportedImage, awman::engine::error::EngineError>
+        {
+            let _ = env;
+            self.import_image_cancellable(request, sink, cancel)
+        }
         fn ready_agent(
             &self,
             _: &str,
@@ -242,6 +278,18 @@ mod authority {
         }
         fn image_exists(&self, _: &str) -> Result<bool, EngineError> {
             Ok(true)
+        }
+        /// This runtime cannot read image metadata: a repository launch keeps
+        /// its installed images with a warning (a project-owned or pinned run
+        /// would fail closed as unverifiable).
+        fn inspect_image(
+            &self,
+            _: &str,
+        ) -> Result<Option<awman::engine::container::runtime::ImageMetadata>, EngineError> {
+            Err(EngineError::UnsupportedOnRuntime {
+                runtime: "docker",
+                operation: "image inspection",
+            })
         }
         fn image_home_dir(&self, _: &str) -> Result<Option<String>, EngineError> {
             if let Some(change) = self.during_preparation.lock().unwrap().take() {
@@ -451,20 +499,22 @@ mod authority {
         ExecPromptCommandFlags {
             prompt: Some("review the repository".into()),
             work_item: None,
-            non_interactive: true,
-            plan: false,
-            allow_docker: false,
-            yolo: false,
-            yolo_authorized: false,
-            auto: false,
-            auto_explicit: false,
-            agent: Some("claude".into()),
-            model: None,
-            launch_mode: None,
-            overlay,
-            agent_flags: None,
-            session_worktree: None,
-            automation: None,
+            session: awman::command::launch::SessionLaunchFlags {
+                non_interactive: true,
+                plan: false,
+                allow_docker: false,
+                yolo: Default::default(),
+                auto: Default::default(),
+                agent: Some("claude".into()),
+                model: None,
+                launch_mode: None,
+                overlay,
+                agent_flags: None,
+                session_worktree: None,
+                automation: None,
+                ..Default::default()
+            },
+            ..Default::default()
         }
     }
 

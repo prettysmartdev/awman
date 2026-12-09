@@ -18,17 +18,17 @@ impl AgentImagePreparer {
         Ok(def)
     }
 
+    /// Synchronize `agent`'s generated Dockerfile in this preparer's root,
+    /// read through the same reader its hash and staged build use.
     pub(super) async fn provision_agent_dockerfile(
         &mut self,
         frontend: &mut (impl ImagePreparationSink + ?Sized),
-        git_root: &std::path::Path,
         agent: &str,
-        _agent_dockerfile: &std::path::Path,
     ) -> Result<crate::engine::agent::DockerfilePreview, EngineError> {
         let def = self.definition(agent)?;
         let sync = crate::engine::agent::provision_agent_dockerfile(
             &def,
-            &crate::data::RepoDockerfilePaths::new(git_root),
+            &self.session_inputs().recipes(),
             &self.project_tag(),
         )
         .await?;

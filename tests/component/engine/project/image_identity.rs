@@ -188,6 +188,36 @@ struct Builder {
 }
 
 impl AgentRuntimeEngine for Builder {
+    fn probe_agent_cli_version(
+        &self,
+        _: &str,
+        _: &awman::engine::agent::definition::CliMajorRequirement,
+    ) -> awman::engine::container::agent_version::CliVersionStatus {
+        awman::engine::container::agent_version::CliVersionStatus::Unknown {
+            reason: "test runtime".into(),
+        }
+    }
+    fn remove_agent_checked(
+        &self,
+        handle: &awman::data::session::AgentHandle,
+        execution: &str,
+    ) -> Result<(), awman::engine::error::EngineError> {
+        let _ = (handle, execution);
+        Err(awman::engine::error::EngineError::NotImplemented(
+            "identity-checked agent removal",
+        ))
+    }
+    fn import_image_in(
+        &self,
+        request: &awman::engine::agent_runtime::ImageImportRequest,
+        env: &awman::data::config::env::EnvSnapshot,
+        sink: &mut dyn awman::data::message::UserMessageSink,
+        cancel: &awman::engine::oci::CancelToken,
+    ) -> Result<awman::engine::agent_runtime::ImportedImage, awman::engine::error::EngineError>
+    {
+        let _ = env;
+        self.import_image_cancellable(request, sink, cancel)
+    }
     fn runtime_name(&self) -> &'static str {
         "docker"
     }
@@ -400,9 +430,11 @@ async fn a_staged_agent_recipe_keeps_its_ignore_rules_beside_it() {
     let builds = runtime.builds.lock().unwrap().clone();
     assert_eq!(builds.len(), 2, "{builds:?}");
     assert_eq!(builds[1].1, root.path());
+    // Every staged build carries its effective policy (empty for a base
+    // without one), so the builder never reads a live ignore file.
     assert_eq!(
         *runtime.ignores.lock().unwrap(),
-        [None, Some("private-notes\n".to_string())]
+        [Some(String::new()), Some("private-notes\n".to_string())]
     );
 }
 

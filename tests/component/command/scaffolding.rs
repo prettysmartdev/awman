@@ -1,16 +1,11 @@
 use awman::command::commands::new::{NewCommand, NewOutcome, NewSkillFlags, NewSubcommand};
 use awman::command::commands::Command;
-use awman::command::commands::{
-    agent_auth::*, agent_setup::*, agent_trust::AgentTrustFrontend, mount_scope::*,
-};
+use awman::command::commands::{agent_setup::*, agent_trust::AgentTrustFrontend, mount_scope::*};
 use awman::command::dispatch::Engines;
 use awman::command::error::CommandError;
 use awman::command::work_item::spec_service::NewSpecFrontend;
+use awman::data::message::{UserMessage, UserMessageSink};
 use awman::data::session::{Session, SessionOpenOptions};
-use awman::data::{
-    message::{UserMessage, UserMessageSink},
-    session::AgentName,
-};
 
 struct Scaffolder;
 impl UserMessageSink for Scaffolder {
@@ -26,31 +21,13 @@ impl MountScopeFrontend for Scaffolder {
         panic!("scaffolding must not mount a runtime")
     }
 }
-impl AgentSetupFrontend for Scaffolder {
-    fn ask_agent_setup(
-        &mut self,
-        _: &AgentName,
-        _: &AgentName,
-        _: bool,
-        _: bool,
-    ) -> Result<AgentSetupDecision, CommandError> {
-        panic!("scaffolding must not set up an agent")
-    }
-    fn record_fallback(&mut self, _: &AgentName, _: &AgentName) {
-        panic!("scaffolding must not resolve an agent fallback")
-    }
-}
-impl AgentAuthFrontend for Scaffolder {
-    fn ask_agent_auth_consent(
-        &mut self,
-        _: &AgentName,
-        _: &[&str],
-    ) -> Result<AgentAuthDecision, CommandError> {
-        panic!("scaffolding must not request credentials")
-    }
-}
 impl HasAgentFrontend for Scaffolder {
     fn container_frontend(
+        &mut self,
+    ) -> Box<dyn awman::engine::agent_runtime::frontend::AgentFrontend> {
+        panic!("scaffolding must not launch an agent")
+    }
+    fn container_frontend_for_pty(
         &mut self,
     ) -> Box<dyn awman::engine::agent_runtime::frontend::AgentFrontend> {
         panic!("scaffolding must not launch an agent")
@@ -61,7 +38,16 @@ impl AgentLaunchFrontend for Scaffolder {
     fn set_pty_active(&mut self, _: bool) {
         panic!("scaffolding must not acquire terminal IO")
     }
+    fn automation_host(
+        &self,
+    ) -> Result<
+        awman::command::automation::launch::AutomationHosting,
+        awman::command::error::CommandError,
+    > {
+        Ok(awman::command::automation::launch::AutomationHosting::Foreground)
+    }
 }
+impl awman::command::launch::LaunchReports for Scaffolder {}
 impl NewSpecFrontend for Scaffolder {}
 impl awman::command::commands::new::NewCommandFrontend for Scaffolder {}
 
@@ -87,6 +73,7 @@ async fn empty_library_refresh_uses_session_home_without_launching_an_agent() {
             pull_all: true,
             ..Default::default()
         }),
+        Default::default(),
         engines,
         session,
     );

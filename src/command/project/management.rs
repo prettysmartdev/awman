@@ -20,6 +20,7 @@ use crate::data::config::env::EnvSnapshot;
 use crate::data::frontend_protocol::{
     ProjectListWire, ProjectViewWire, RepoDraftSourceWire, RepoDraftWire,
 };
+use crate::data::project::ProjectErrorCode;
 use crate::data::project::{
     BindingMountScope, CandidateConfigChange, CandidatePrimary, CandidateRepo, ProjectBatchSave,
     ProjectBindingDiff, ProjectEditorIssue, ProjectEditorPreview, ProjectRecord, ProjectStore,
@@ -142,7 +143,7 @@ pub struct ProjectManageOutcome {
     pub view: Option<ProjectManageView>,
 }
 
-fn invalid(code: &'static str, message: impl Into<String>) -> CommandError {
+fn invalid(code: ProjectErrorCode, message: impl Into<String>) -> CommandError {
     CommandError::Project(ProjectOpErrorData {
         code,
         message: message.into(),
@@ -174,7 +175,7 @@ fn setup_source(raw: &str) -> Result<SetupSource, CommandError> {
         "primary-repo" | "primaryRepo" | "primary_repo" | "repo" => Ok(SetupSource::PrimaryRepo),
         "project" => Ok(SetupSource::Project),
         other => Err(invalid(
-            "project_setup_source_invalid",
+            ProjectErrorCode::ProjectSetupSourceInvalid,
             format!("unknown setup source {other:?}; use primary-repo or project"),
         )),
     }
@@ -185,7 +186,7 @@ fn mount_scope(raw: &str) -> Result<BindingMountScope, CommandError> {
         "git-root" | "gitRoot" | "git_root" => Ok(BindingMountScope::GitRoot),
         "directory" => Ok(BindingMountScope::Directory),
         other => Err(invalid(
-            "project_mount_scope_invalid",
+            ProjectErrorCode::ProjectMountScopeInvalid,
             format!("unknown mount scope {other:?}; use git-root or directory"),
         )),
     }
@@ -256,7 +257,7 @@ impl ProjectManageRequest {
                     .map(|raw| {
                         let (repo, scope) = raw.split_once('=').ok_or_else(|| {
                             invalid(
-                                "project_mount_scope_invalid",
+                                ProjectErrorCode::ProjectMountScopeInvalid,
                                 format!("--mount-scope takes REPO=git-root|directory, got {raw:?}"),
                             )
                         })?;
@@ -270,7 +271,7 @@ impl ProjectManageRequest {
                     .map(|raw| {
                         let (key, value) = raw.split_once('=').ok_or_else(|| {
                             invalid(
-                                "project_config_value_invalid",
+                                ProjectErrorCode::ProjectConfigValueInvalid,
                                 format!("--config-set takes KEY=VALUE, got {raw:?}"),
                             )
                         })?;
@@ -299,8 +300,8 @@ impl ProjectManageRequest {
             },
             other => {
                 return Err(invalid(
-                    "project_operation_unavailable",
-                    format!("`project {other}` is not a project command"),
+                    ProjectErrorCode::ProjectOperationUnavailable,
+                    format!("`project {other}` is not a project command; use create, list, show, edit, approve or delete; run `awman project --help` for usage"),
                 ))
             }
         })
@@ -367,8 +368,8 @@ impl ProjectManageCommand {
     pub fn run(&self) -> Result<ProjectManageView, CommandError> {
         if !self.local_owner {
             return Err(invalid(
-                "project_binding_unauthorized",
-                "`awman project` management commands are for the local owner (a shell or the TUI on this machine)",
+                ProjectErrorCode::ProjectBindingUnauthorized,
+                "`awman project` management commands are for the local owner, on the machine that owns the project",
             ));
         }
         let store = ProjectStore::from_env(&self.env)?;
@@ -424,7 +425,7 @@ impl ProjectManageCommand {
                         })
                         .ok_or_else(|| {
                             invalid(
-                                "project_primary_required",
+                                ProjectErrorCode::ProjectPrimaryRequired,
                                 format!(
                                     "--primary {p:?} names none of the --repo/--directory values"
                                 ),
@@ -487,7 +488,7 @@ impl ProjectManageCommand {
                 let review = ApprovalReview::new(&ops).review_record(&record)?;
                 if record.status == crate::data::project::ProjectStatus::Ready {
                     return Err(invalid(
-                        "project_already_approved",
+                        ProjectErrorCode::ProjectAlreadyApproved,
                         format!("project {} is already approved", record.metadata.name),
                     ));
                 }
@@ -588,10 +589,11 @@ impl ProjectManageCommand {
                 .map(|r| r.id)
                 .ok_or_else(|| {
                     invalid(
-                        "project_binding_unavailable",
+                        ProjectErrorCode::ProjectBindingUnavailable,
                         format!(
-                            "project {} has no repository {selector:?}",
-                            record.metadata.name
+                            "project {} has no repository {selector:?}; run `awman project show {}` and use one of its listed repository slugs or IDs",
+                            record.metadata.name,
+                            super::actions::shell_quote(record.metadata.name.as_str())
                         ),
                     )
                 })
@@ -664,43 +666,12 @@ fn with_issues(e: ProjectOpError) -> CommandError {
 fn issues_error(issues: &[ProjectEditorIssue]) -> CommandError {
     let code = issues
         .first()
-        .map(|i| super::ops::static_code(&i.code))
-        .map(|c| {
-            if c == "project_invalid" {
-                known_code(issues)
-            } else {
-                c
-            }
-        })
-        .unwrap_or("project_invalid");
+        .map_or(ProjectErrorCode::ProjectInvalid, |issue| issue.code);
     let lines: Vec<String> = issues
         .iter()
         .map(|i| format!("  - {}", i.message))
         .collect();
     invalid(code, format!("nothing was saved:\n{}", lines.join("\n")))
-}
-
-/// Map the first editor issue code onto a stable static code.
-fn known_code(issues: &[ProjectEditorIssue]) -> &'static str {
-    const CODES: &[&str] = &[
-        "project_revision_conflict",
-        "project_in_use",
-        "project_needs_approval",
-        "project_owner_only",
-        "project_observer_forbidden",
-        "project_config_metadata",
-        "project_config_key_invalid",
-        "project_config_scope",
-        "project_config_value_invalid",
-        "project_config_invalid",
-        "project_mount_scope_invalid",
-        "project_binding_duplicate",
-    ];
-    issues
-        .first()
-        .and_then(|i| CODES.iter().find(|c| **c == i.code))
-        .copied()
-        .unwrap_or("project_invalid")
 }
 
 #[cfg(test)]
@@ -720,14 +691,14 @@ mod tests {
     #[test]
     fn editor_issue_codes_stay_stable() {
         let issues = vec![ProjectEditorIssue {
-            code: "project_revision_conflict".into(),
+            code: ProjectErrorCode::ProjectRevisionConflict,
             field: crate::data::project::ProjectEditorField::Revision,
             message: "changed".into(),
         }];
         let CommandError::Project(data) = issues_error(&issues) else {
             panic!("a project error");
         };
-        assert_eq!(data.code, "project_revision_conflict");
+        assert_eq!(data.code, ProjectErrorCode::ProjectRevisionConflict);
         assert!(data.message.contains("nothing was saved"));
     }
 }

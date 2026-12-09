@@ -37,7 +37,7 @@ pub struct ReadySummary {
     pub agent_credentials: Vec<AgentCredentialHealth>,
     pub non_default_agent_images: Vec<(String, StepStatus)>,
     /// The non-default agent images behind a "Missing images" row, each with
-    /// what `ready --build` would do for it. Drives [`Self::hint`].
+    /// what `awman ready --build` would do for it. Drives [`Self::hint`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub missing_images: Vec<MissingAgentImage>,
     /// Where the agent image came from, for runtimes that import images
@@ -52,7 +52,7 @@ pub struct ReadySummary {
     /// Project base images built into source stores, one per store.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub base_image_results: Vec<ReadyBaseImageResult>,
-    /// How `ready --build` prepares agent images here; selects the hint's
+    /// How `awman ready --build` prepares agent images here; selects the hint's
     /// wording.
     #[serde(default)]
     pub image_action: ReadyImageAction,
@@ -234,16 +234,26 @@ impl ReadySummary {
 
     /// Whether a required step failed: a top-level step `awman ready` owns,
     /// a non-default agent image, a base-image build, or either stage of any
-    /// per-image result. Warnings and the audit are not failures. This is
-    /// the broad reading the legacy `ready --json` `ready` field reports;
+    /// per-image result, or a requested audit. Warnings are not failures. This
+    /// is the broad reading the legacy `ready --json` `ready` field reports;
     /// the exit status and outcome line use [`Self::is_ready`].
     pub fn has_failures(&self) -> bool {
-        let failed = |s: &StepStatus| matches!(s, StepStatus::Failed(_));
-        [&self.dockerfile, &self.local_agent, &self.image_rebuild]
-            .into_iter()
-            .any(failed)
-            || self.agent_definition.as_ref().is_some_and(failed)
-            || self.non_default_agent_images.iter().any(|(_, s)| failed(s))
+        [
+            &self.dockerfile,
+            &self.local_agent,
+            &self.image_rebuild,
+            &self.audit,
+        ]
+        .into_iter()
+        .any(StepStatus::is_failed)
+            || self
+                .agent_definition
+                .as_ref()
+                .is_some_and(StepStatus::is_failed)
+            || self
+                .non_default_agent_images
+                .iter()
+                .any(|(_, s)| s.is_failed())
             || self.has_image_failures()
     }
 
@@ -253,14 +263,16 @@ impl ReadySummary {
     /// Dockerfile prompt) and optional non-default images are not image
     /// stages and keep their pre-existing, non-fatal reading.
     fn has_image_failures(&self) -> bool {
-        let failed = |s: &StepStatus| matches!(s, StepStatus::Failed(_));
-        failed(&self.base_image)
-            || failed(&self.agent_image)
-            || self.image_source.as_ref().is_some_and(failed)
+        self.base_image.is_failed()
+            || self.agent_image.is_failed()
+            || self
+                .image_source
+                .as_ref()
+                .is_some_and(StepStatus::is_failed)
             || self
                 .base_image_results
                 .iter()
-                .any(|b| !b.optional && failed(&b.build))
+                .any(|b| !b.optional && b.build.is_failed())
             || self
                 .image_results
                 .iter()
@@ -274,6 +286,8 @@ impl ReadySummary {
     /// session setup.
     pub fn is_ready(&self) -> bool {
         !self.has_image_failures()
+            && !self.audit.is_failed()
+            && !self.image_rebuild.is_failed()
             && self
                 .agent_definition
                 .as_ref()
@@ -298,6 +312,11 @@ impl ReadySummary {
     pub fn not_ready_reason(&self) -> Option<String> {
         if self.is_ready() {
             return None;
+        }
+        for (label, status) in [("Audit", &self.audit), ("Rebuild", &self.image_rebuild)] {
+            if let StepStatus::Failed(reason) = status {
+                return Some(format!("{label}: {reason}"));
+            }
         }
         let mut stages: Vec<(String, &StepStatus)> = vec![
             ("Base image".into(), &self.base_image),
@@ -345,12 +364,17 @@ impl ReadySummary {
     ///
     /// Derived per image. A failed required image result names its own
     /// next step (configure a source, retry the import, rebuild); missing
-    /// non-default images are grouped by what `ready --build` would do for
-    /// each ([`ReadyImagePlan`]). Only a failure no per-image result
+    /// non-default images are grouped by what `awman ready --build` would do
+    /// for each ([`ReadyImagePlan`]). Only a failure no per-image result
     /// explains (a build runtime's base or agent image row) gets the
     /// generic retry line, and only a summary without per-image data falls
     /// back to the summary-wide [`ReadyImageAction`] verb.
     pub fn hint(&self) -> Option<String> {
+        if self.audit.is_failed() {
+            return Some(
+                "resolve the refresh agent error, then run `awman ready --refresh` again.".into(),
+            );
+        }
         if !self.is_ready() {
             let failed = self
                 .image_results
@@ -360,7 +384,7 @@ impl ReadySummary {
             return Some(match failed {
                 Some(image) => Self::failed_image_hint(image),
                 None => {
-                    "complete the required image steps, then run \"awman ready\" again.".to_string()
+                    "complete the required image steps, then run `awman ready` again.".to_string()
                 }
             });
         }
@@ -373,7 +397,7 @@ impl ReadySummary {
         }
         if self.missing_images.is_empty() {
             return Some(format!(
-                "run \"ready --build\" to {} all available agent images.",
+                "run `awman ready --build` to {} all available agent images.",
                 self.image_action.verb()
             ));
         }
@@ -393,18 +417,18 @@ impl ReadySummary {
             (ReadyImagePlan::BuildAndImport, "build and import"),
         ] {
             if let Some(names) = agents(plan) {
-                steps.push(format!("run \"ready --build\" to {verb} {names}."));
+                steps.push(format!("run `awman ready --build` to {verb} {names}."));
             }
         }
         if let Some(names) = agents(ReadyImagePlan::ConfigureSource) {
             steps.push(format!(
                 "configure an image source for {names} (`runtime.builtin.imageSource` or a \
-                 `runtime.builtin.images` entry), then run \"ready --build\"."
+                 `runtime.builtin.images` entry), then run `awman ready --build`."
             ));
         }
         if let Some(names) = agents(ReadyImagePlan::ConfigureBuildOutput) {
             steps.push(format!(
-                "configure a writable, distinct image source reference for {names} (`runtime.builtin.images`), then run \"ready --build\"."
+                "configure a writable, distinct image source reference for {names} (`runtime.builtin.images`), then run `awman ready --build`."
             ));
         }
         Some(steps.join(" "))
@@ -416,22 +440,22 @@ impl ReadySummary {
         if image.source_kind.is_none() {
             format!(
                 "configure an image source for {agent} (`runtime.builtin.imageSource` or a \
-                 `runtime.builtin.images` entry), then run \"awman ready\" again."
+                 `runtime.builtin.images` entry), then run `awman ready` again."
             )
         } else if matches!(image.build, StepStatus::Failed(_)) {
-            format!("fix the {agent} image build, then run \"awman ready --build\" again.")
+            format!("fix the {agent} image build, then run `awman ready --build` again.")
         } else if image.build == StepStatus::Done {
             format!(
-                "the {agent} image was built but not imported; run \"awman ready\" again to \
+                "the {agent} image was built but not imported; run `awman ready` again to \
                  retry the import."
             )
         } else {
-            format!("fix the {agent} image source, then run \"awman ready\" again.")
+            format!("fix the {agent} image source, then run `awman ready` again.")
         }
     }
 }
 
-/// How `ready --build` prepares agent images on the summary's runtime, set
+/// How `awman ready --build` prepares agent images on the summary's runtime, set
 /// by the ready engine from the runtime's image-acquisition capability and
 /// whether the builtin builder is enabled.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -541,5 +565,13 @@ mod preparation_tests {
             assert!(!summary.images_ready(), "{policy:?}");
             assert_eq!(summary.outcome_line(), "awman is not ready.");
         }
+    }
+
+    #[test]
+    fn the_hint_names_full_awman_commands() {
+        let mut summary = images_ready_summary(PreparationPolicy::Full);
+        summary.audit = StepStatus::Failed("agent exited".into());
+        let hint = summary.hint().unwrap();
+        assert!(hint.contains("run `awman ready --refresh` again"), "{hint}");
     }
 }

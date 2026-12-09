@@ -126,21 +126,31 @@ fn is_apple_running(row: &serde_json::Value) -> bool {
     }
 }
 
-fn validate_apple_listing(stdout: &str) -> Result<(), EngineError> {
-    if let Ok(rows) = serde_json::from_str::<Vec<serde_json::Value>>(stdout) {
-        if rows.iter().all(serde_json::Value::is_object) {
-            return Ok(());
-        }
-    } else if !stdout.trim().is_empty()
-        && stdout.lines().all(|line| {
-            serde_json::from_str::<serde_json::Value>(line).is_ok_and(|row| row.is_object())
-        })
-    {
-        return Ok(());
-    }
-    Err(EngineError::Container(
-        "container list returned invalid state; shutdown is unconfirmed".into(),
-    ))
+/// Rows of `container list --format json` output: an array, or one object
+/// per line. Anything else is not a listing.
+fn parse_apple_listing(stdout: &str) -> Option<Vec<serde_json::Value>> {
+    let rows = match serde_json::from_str::<Vec<serde_json::Value>>(stdout) {
+        Ok(rows) => rows,
+        Err(_) if stdout.trim().is_empty() => return None,
+        Err(_) => stdout
+            .lines()
+            .map(serde_json::from_str)
+            .collect::<Result<_, _>>()
+            .ok()?,
+    };
+    rows.iter()
+        .all(serde_json::Value::is_object)
+        .then_some(rows)
+}
+
+/// [`parse_apple_listing`] for lifecycle decisions: output that is not a
+/// listing leaves shutdown unconfirmed.
+fn apple_listing_rows(stdout: &str) -> Result<Vec<serde_json::Value>, EngineError> {
+    parse_apple_listing(stdout).ok_or_else(|| {
+        EngineError::Container(
+            "container list returned invalid state; shutdown is unconfirmed".into(),
+        )
+    })
 }
 
 /// Check whether the row's name matches awman container patterns.
@@ -148,28 +158,15 @@ fn is_awman_container(name: &str) -> bool {
     name.starts_with("awman-")
 }
 
-/// Parse the JSON output of `container list --format json` into container
-/// handles, filtering for running awman containers. When `name_prefix` is
-/// `Some`, additionally require the container name to start with it — Apple
-/// has no server-side name filter, so name-prefix discovery is done here,
-/// client-side.
-fn parse_apple_list_output(stdout: &str, name_prefix: Option<&str>) -> Vec<AgentHandle> {
-    parse_apple_list_state(stdout, name_prefix, false)
-}
-
-fn parse_apple_list_state(
-    stdout: &str,
+/// The awman containers among listing `rows`: running ones, or with
+/// `stopped` the terminal ones. When `name_prefix` is `Some`, additionally
+/// require the container name to start with it — Apple has no server-side
+/// name filter, so name-prefix discovery is done here, client-side.
+fn apple_handles(
+    rows: Vec<serde_json::Value>,
     name_prefix: Option<&str>,
     stopped: bool,
 ) -> Vec<AgentHandle> {
-    let arr: Result<Vec<serde_json::Value>, _> = serde_json::from_str(stdout);
-    let rows: Vec<serde_json::Value> = match arr {
-        Ok(v) => v,
-        Err(_) => stdout
-            .lines()
-            .filter_map(|l| serde_json::from_str(l).ok())
-            .collect(),
-    };
     let mut handles = Vec::new();
     for row in rows {
         let terminal = matches!(
@@ -224,9 +221,100 @@ impl AppleBackend {
             None => cli,
         }
     }
+
+    /// Every container, running or stopped, from a validated listing:
+    /// lifecycle and project decisions rely on it.
+    fn list_all_rows(&self) -> Result<Vec<serde_json::Value>, EngineError> {
+        let output = crate::engine::host_cli::checked_output(
+            self.cli()
+                .command()
+                .args(["list", "--all", "--format", "json"]),
+            "container",
+        )?;
+        if !output.status.success() {
+            return Err(EngineError::Container("container list --all failed".into()));
+        }
+        apple_listing_rows(&String::from_utf8_lossy(&output.stdout))
+    }
+
+    /// The running containers, best effort: a row that does not parse is
+    /// skipped.
+    fn list_running_rows(&self) -> Result<Vec<serde_json::Value>, EngineError> {
+        let output = crate::engine::host_cli::checked_output(
+            self.cli()
+                .command()
+                .args(["list", "--format", "json"])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null()),
+            "container",
+        )?;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        Ok(parse_apple_listing(&stdout).unwrap_or_else(|| {
+            stdout
+                .lines()
+                .filter_map(|line| serde_json::from_str(line).ok())
+                .collect()
+        }))
+    }
+}
+
+/// Whether any listed container (running or stopped) carries `awman.project`.
+fn apple_listing_has_project(rows: &[serde_json::Value], project: &str) -> bool {
+    rows.iter().any(|row| {
+        row.pointer("/configuration/labels/awman.project")
+            .and_then(serde_json::Value::as_str)
+            == Some(project)
+    })
+}
+
+/// The `appRoot` row of `container system status`: one store per user,
+/// distinct for another install or app root.
+fn apple_app_root(status: &str) -> Option<String> {
+    status.lines().find_map(|line| {
+        let (field, value) = line.trim().split_once(char::is_whitespace)?;
+        (field == "appRoot")
+            .then(|| value.trim().to_owned())
+            .filter(|value| !value.is_empty())
+    })
 }
 
 impl ContainerBackend for AppleBackend {
+    fn project_resources_present(
+        &self,
+        project_id: crate::data::project::ProjectId,
+    ) -> Result<bool, EngineError> {
+        let rows = self.list_all_rows()?;
+        Ok(apple_listing_has_project(&rows, &project_id.to_string()))
+    }
+    /// The container store's app root: crash recovery accepts runtime
+    /// absence only from the same store that recorded the launch.
+    fn project_runtime_endpoint(&self) -> Result<String, EngineError> {
+        let output = crate::engine::host_cli::checked_output(
+            self.cli().command().args(["system", "status"]),
+            "container",
+        )?;
+        if !output.status.success() {
+            return Err(EngineError::Container(
+                "container system status failed".into(),
+            ));
+        }
+        apple_app_root(&String::from_utf8_lossy(&output.stdout))
+            .map(|root| format!("apple:{root}"))
+            .ok_or_else(|| EngineError::Container("container system status has no appRoot".into()))
+    }
+    host_cli_backend::host_cli_build_backend_ops!();
+    /// Apple container IDs are names: there is no atomic identity boundary
+    /// between checking the owner label and removing, so removal by observed
+    /// generation is refused rather than performed by name.
+    fn remove_agent_checked(
+        &self,
+        _handle: &AgentHandle,
+        _execution: &str,
+    ) -> Result<(), EngineError> {
+        Err(EngineError::NotImplemented(
+            "identity-checked agent removal",
+        ))
+    }
     fn inspect_image(
         &self,
         tag: &str,
@@ -282,33 +370,11 @@ impl ContainerBackend for AppleBackend {
     }
 
     fn list_running(&self, _session: &Session) -> Result<Vec<AgentHandle>, EngineError> {
-        let output = crate::engine::host_cli::checked_output(
-            self.cli()
-                .command()
-                .args(["list", "--format", "json"])
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null()),
-            "container",
-        )?;
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        Ok(parse_apple_list_output(&stdout, None))
+        Ok(apple_handles(self.list_running_rows()?, None, false))
     }
 
     fn list_running_all(&self) -> Result<Vec<AgentHandle>, EngineError> {
-        let output = crate::engine::host_cli::checked_output(
-            self.cli()
-                .command()
-                .args(["list", "--all", "--format", "json"])
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null()),
-            "container",
-        )?;
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        if !output.status.success() {
-            return Err(EngineError::Container("container list --all failed".into()));
-        }
-        validate_apple_listing(&stdout)?;
-        Ok(parse_apple_list_output(&stdout, None))
+        Ok(apple_handles(self.list_all_rows()?, None, false))
     }
 
     fn stats(&self, handle: &AgentHandle) -> Result<AgentStats, EngineError> {
@@ -440,18 +506,11 @@ impl ContainerBackend for AppleBackend {
     }
 
     fn list_running_with_name_prefix(&self, prefix: &str) -> Result<Vec<AgentHandle>, EngineError> {
-        // Apple has no server-side name filter; list everything and filter by
-        // the prefix client-side.
-        let output = crate::engine::host_cli::checked_output(
-            self.cli()
-                .command()
-                .args(["list", "--format", "json"])
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null()),
-            "container",
-        )?;
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        Ok(parse_apple_list_output(&stdout, Some(prefix)))
+        Ok(apple_handles(
+            self.list_running_rows()?,
+            Some(prefix),
+            false,
+        ))
     }
 
     fn kind(&self) -> crate::data::config::runtime::RuntimeKind {
@@ -511,21 +570,7 @@ impl ContainerBackend for AppleBackend {
     }
 
     fn list_stopped(&self) -> Result<Vec<AgentHandle>, EngineError> {
-        let output = crate::engine::host_cli::checked_output(
-            self.cli()
-                .command()
-                .args(["list", "--all", "--format", "json"]),
-            "container",
-        )?;
-        if !output.status.success() {
-            return Err(EngineError::Container("container list --all failed".into()));
-        }
-        validate_apple_listing(&String::from_utf8_lossy(&output.stdout))?;
-        Ok(parse_apple_list_state(
-            &String::from_utf8_lossy(&output.stdout),
-            None,
-            true,
-        ))
+        Ok(apple_handles(self.list_all_rows()?, None, true))
     }
 
     fn list_dangling_images(&self) -> Result<Vec<ContainerImageInfo>, EngineError> {
@@ -617,47 +662,46 @@ impl ContainerBackend for AppleBackend {
     }
 
     fn image_home_dir(&self, tag: &str) -> Result<Option<String>, EngineError> {
-        Ok(apple_image_home_dir(self.cli(), tag))
+        apple_image_home_dir(self.cli(), tag)
     }
 }
 
-/// Read `HOME` from `tag`'s image config via `container image inspect`. `None`
-/// when the image is missing, the CLI is unreachable, or no `HOME` is declared.
-fn apple_image_home_dir(cli: ContainerCli, tag: &str) -> Option<String> {
-    // `container image inspect` emits a JSON array of variants; the env
-    // list lives at `[0].variants[*].config.config.Env`. We pick the
-    // first variant whose env contains a non-empty `HOME=…` entry, which
-    // matches the runtime selection for single-platform images.
-    let output = cli
-        .command()
-        .args(["image", "inspect", tag])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let arr: serde_json::Value = serde_json::from_str(&stdout).ok()?;
-    let variants = arr.get(0)?.get("variants")?.as_array()?;
-    for variant in variants {
-        let env = variant
-            .get("config")
-            .and_then(|c| c.get("config"))
-            .and_then(|c| c.get("Env"))
-            .and_then(|v| v.as_array());
-        let Some(env) = env else { continue };
-        for entry in env {
-            if let Some(rest) = entry.as_str().and_then(|s| s.strip_prefix("HOME=")) {
-                let v = rest.trim();
-                if !v.is_empty() {
-                    return Some(v.to_string());
-                }
-            }
-        }
-    }
-    None
+/// `tag`'s effective home from `container image inspect`
+/// ([`super::backend::effective_image_home`]). `None` when the image is
+/// missing; a CLI that cannot be run, fails or prints no image config is an
+/// error.
+fn apple_image_home_dir(cli: ContainerCli, tag: &str) -> Result<Option<String>, EngineError> {
+    // `container image inspect` emits a JSON array of variants; the config
+    // lives at `[0].variants[*].config.config`. The first variant with a
+    // config matches the runtime selection for single-platform images.
+    let Some(stdout) = super::image_metadata::inspect_stdout(cli, &["image", "inspect", tag])?
+    else {
+        return Ok(None);
+    };
+    let unreadable =
+        |reason: String| EngineError::Container(format!("container image inspect {tag}: {reason}"));
+    let arr = serde_json::from_slice::<serde_json::Value>(&stdout)
+        .map_err(|e| unreadable(e.to_string()))?;
+    let config = arr
+        .get(0)
+        .and_then(|image| image.get("variants"))
+        .and_then(|v| v.as_array())
+        .and_then(|variants| {
+            variants
+                .iter()
+                .find_map(|v| v.get("config").and_then(|c| c.get("config")))
+        })
+        .ok_or_else(|| unreadable("no image config".into()))?;
+    // The last `HOME=` wins, as the runtime applies the environment.
+    let home = config
+        .get("Env")
+        .and_then(|v| v.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| entry.as_str()?.strip_prefix("HOME="))
+        .next_back();
+    let user = config.get("User").and_then(|v| v.as_str());
+    super::backend::effective_image_home(tag, home, user).map(Some)
 }
 
 /// Resize the PTY behind an attach client's resize request, guaranteeing the
@@ -837,5 +881,25 @@ mod missing_timestamp_tests {
             super::extract_apple_started_at(&row),
             super::extract_apple_started_at(&row)
         );
+    }
+}
+
+#[cfg(test)]
+mod project_inspection_tests {
+    #[test]
+    fn project_presence_and_store_identity_come_from_the_listing_and_status() {
+        let rows = super::apple_listing_rows(
+            r#"[{"configuration":{"labels":{"awman.project":"p1"}}},{"configuration":{}}]"#,
+        )
+        .unwrap();
+        assert!(super::apple_listing_has_project(&rows, "p1"));
+        assert!(!super::apple_listing_has_project(&rows, "p2"));
+        let status = "FIELD   VALUE\nstatus  running\nappRoot /Users/u/Library/Application Support/com.apple.container/\n";
+        assert_eq!(
+            super::apple_app_root(status).as_deref(),
+            Some("/Users/u/Library/Application Support/com.apple.container/")
+        );
+        assert_eq!(super::apple_app_root("status running\n"), None);
+        assert!(super::apple_listing_rows("not json").is_err());
     }
 }

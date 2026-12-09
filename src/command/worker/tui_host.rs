@@ -1927,7 +1927,7 @@ impl ProxyRun {
             {
                 view.offers.insert(
                     lease.id.clone(),
-                    super::queue_source::checkout_prompt(&picked.title),
+                    crate::command::prompts::queue_checkout(&picked.title),
                 );
             }
         }

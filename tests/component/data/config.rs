@@ -9,6 +9,49 @@ use awman::data::config::overrides::ConfigOverrides;
 use awman::data::fs::data_paths::{config_home, data_home, AWMAN_HOME};
 use serde_json::{json, Value};
 
+#[cfg(unix)]
+#[test]
+fn sessions_resolve_admitted_root_aliases_before_reading_configuration() {
+    use awman::data::session::{Session, SessionOpenOptions};
+    use awman_test_support::fixtures::RepoBuilder;
+    let s = crate::support::sandbox(
+        "data::config::sessions_resolve_admitted_root_aliases_before_reading_configuration",
+    );
+    let repo = RepoBuilder::new(&s, "repo")
+        .file(".awman/config.json", r#"{"agents":{"default":"codex"}}"#)
+        .init();
+    let alias = s.work().join("repo-alias");
+    std::os::unix::fs::symlink(repo.path(), &alias).unwrap();
+    let open = || {
+        Session::open_at_git_root(
+            alias.clone(),
+            alias.clone(),
+            SessionOpenOptions {
+                env: Some(crate::support::env_snapshot(&s)),
+                ..Default::default()
+            },
+        )
+    };
+    let session = open().unwrap();
+    assert_eq!(
+        session.git_root(),
+        std::fs::canonicalize(repo.path()).unwrap()
+    );
+    assert_eq!(session.effective_config().agent().as_deref(), Some("codex"));
+    assert_eq!(
+        session.granted_mount_authority().unwrap().root(),
+        session.git_root()
+    );
+    // Only the admitted root is resolved. Repository-controlled config links
+    // still refuse instead of redirecting a read to unrelated host files.
+    let config = repo.path().join(".awman/config.json");
+    std::fs::remove_file(&config).unwrap();
+    let outside = s.home().join("outside.json");
+    std::fs::write(&outside, r#"{"agents":{"default":"claude"}}"#).unwrap();
+    std::os::unix::fs::symlink(&outside, &config).unwrap();
+    assert!(open().unwrap_err().to_string().contains("symlink"));
+}
+
 #[test]
 fn every_key_default_is_valid_and_round_trips_through_file_validation() {
     assert!(!CONFIG_KEYS.is_empty());
@@ -245,8 +288,8 @@ fn explicit_home_and_xdg_roots_resolve_independently_without_process_environment
         std::path::PathBuf::from("/memory/xdg-config/awman")
     );
     assert_eq!(
-        data_home(&split).unwrap(),
-        std::path::PathBuf::from("/memory/xdg-data/awman")
+        data_home(&split).unwrap().as_path(),
+        std::path::Path::new("/memory/xdg-data/awman")
     );
 
     let unified = EnvSnapshot::with_overrides([
@@ -259,8 +302,8 @@ fn explicit_home_and_xdg_roots_resolve_independently_without_process_environment
         std::path::PathBuf::from("/memory/awman")
     );
     assert_eq!(
-        data_home(&unified).unwrap(),
-        std::path::PathBuf::from("/memory/awman")
+        data_home(&unified).unwrap().as_path(),
+        std::path::Path::new("/memory/awman")
     );
 }
 

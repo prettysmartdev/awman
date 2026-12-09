@@ -36,11 +36,11 @@ impl DockerfileSetupChoice {
     /// collected for `UseExisting` and the prompt it came from.
     ///
     /// Both frontends run the same two steps — show the choices, then ask for
-    /// a path if the answer was "use an existing one" — and both used to end
-    /// with their own `_ => CreateNew` arm, a default chosen in Layer 3 and
-    /// asserted by Layer 3 tests (WI 0114 F-19). Naming no file is not an
-    /// answer to "which existing Dockerfile?", so it means what `prompt` says
-    /// a non-answer means, and neither frontend decides that.
+    /// a path if the answer was "use an existing one". Naming no file (an
+    /// empty or dismissed path) is not an answer to "which existing
+    /// Dockerfile?", so it means what `prompt` says a dismissal means — `Skip`
+    /// for `command::prompts::dockerfile_setup`, so no file is written — and
+    /// neither frontend decides that (WI 0114 F-19).
     pub fn decide(
         self,
         prompt: &Prompt<DockerfileSetupChoice>,
@@ -80,11 +80,10 @@ pub trait InitFrontend: AgentImageFrontend {
     /// Returns the user's choice of how to proceed.
     ///
     /// `prompt` carries the wording, the hotkeys and — crucially — the answer
-    /// a dismissal means. Both frontends used to answer `CreateNew` on a
-    /// dismissal out of their own bodies, and their tests asserted it, which
-    /// is a default decided and pinned in Layer 3 (WI 0114 F-19). Layer 2
+    /// a dismissal means (`Skip`: walking away writes no file). Layer 2
     /// builds it (`command::prompts::dockerfile_setup`) and hands it down
-    /// through `InitEngineOptions`.
+    /// through `InitEngineOptions`; a frontend that cannot ask answers from
+    /// its headless profile instead (`CreateNew`).
     ///
     /// `dockerfile_path` is the path the engine looked at, already resolved
     /// from the repo config, so the frontend can show it without loading the

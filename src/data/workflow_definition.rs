@@ -23,6 +23,43 @@ pub struct RemediationConfig {
     pub max_attempts: u32,
 }
 
+/// One agent a workflow launches ([`Workflow::launched_agents`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AgentSource<'a> {
+    /// A main-phase step.
+    Step(&'a WorkflowStep),
+    /// A setup or teardown entry's `on_failure` agent.
+    Remediation(&'a RemediationConfig),
+}
+
+/// An agent a workflow launches, with what names it in a refusal
+/// (`workflow step 'x'`) and where it was declared.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LaunchedAgent<'a> {
+    pub label: String,
+    pub agent: &'a str,
+    pub source: AgentSource<'a>,
+}
+
+impl LaunchedAgent<'_> {
+    /// The model the agent's own declaration asks for.
+    pub fn model(&self) -> Option<&str> {
+        match self.source {
+            AgentSource::Step(step) => step.model.as_deref(),
+            AgentSource::Remediation(remediation) => remediation.model.as_deref(),
+        }
+    }
+}
+
+/// A `repo`/`repos` selector refused by [`Workflow::validate_repo_selectors`]:
+/// where it was declared (`workflow step 'x'`, `setup step 0`) and why.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{location}: {reason}")]
+pub struct RepoScopeError {
+    pub location: String,
+    pub reason: String,
+}
+
 /// Supported workflow file formats, detected by file extension.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WorkflowFormat {
@@ -425,6 +462,153 @@ impl Workflow {
         steps.chain(setup).chain(teardown).collect()
     }
 
+    /// The agent a step or `on_failure` remediation runs: its `own` agent,
+    /// else the workflow's, else `default` (the invocation's configured
+    /// agent: `--agent`, then repo, then global). Every caller that names a
+    /// workflow agent uses this one precedence.
+    pub fn agent_for<'a>(
+        &'a self,
+        own: Option<&'a str>,
+        default: Option<&'a str>,
+    ) -> Option<&'a str> {
+        own.or(self.agent.as_deref()).or(default)
+    }
+
+    /// The agent an `on_failure` remediation runs: [`Self::agent_for`], else
+    /// the fallback agent, so a remediation always has one.
+    pub fn remediation_agent<'a>(
+        &'a self,
+        remediation: &'a RemediationConfig,
+        default: Option<&'a str>,
+    ) -> &'a str {
+        self.agent_for(remediation.agent.as_deref(), default)
+            .unwrap_or(crate::data::session::FALLBACK_AGENT)
+    }
+
+    /// Every agent the workflow launches, labelled for a refusal: each step
+    /// (`workflow step 'x'`) by [`Self::agent_for`], then each `on_failure`
+    /// remediation (`setup step 0 on_failure agent`) by
+    /// [`Self::remediation_agent`]. A step that resolves to no agent is
+    /// refused, naming the agents `paths` has Dockerfiles for. Admission,
+    /// the prerequisite plan and the Dockerfile check all read this one list.
+    pub fn launched_agents<'a>(
+        &'a self,
+        default: Option<&'a str>,
+        paths: &crate::data::RepoDockerfilePaths,
+    ) -> Result<Vec<LaunchedAgent<'a>>, DataError> {
+        let mut agents = Vec::new();
+        for step in &self.steps {
+            let agent = self
+                .agent_for(step.agent.as_deref(), default)
+                .ok_or_else(|| DataError::WorkflowStepWithoutAgent {
+                    step: step.name.clone(),
+                    available: paths
+                        .discover_agent_dockerfiles()
+                        .into_iter()
+                        .map(|(name, _)| name)
+                        .collect(),
+                })?;
+            agents.push(LaunchedAgent {
+                label: format!("workflow step '{}'", step.name),
+                agent,
+                source: AgentSource::Step(step),
+            });
+        }
+        for (label, remediation) in self.remediations() {
+            agents.push(LaunchedAgent {
+                label: format!("{label} on_failure agent"),
+                agent: self.remediation_agent(remediation, default),
+                source: AgentSource::Remediation(remediation),
+            });
+        }
+        Ok(agents)
+    }
+
+    /// Whether any agent of the run uses a settings profile: the command's
+    /// `default`, or a step's own.
+    pub fn uses_settings_profiles(
+        &self,
+        default: Option<&crate::data::settings_profile::SettingsProfileName>,
+    ) -> bool {
+        default.is_some() || self.steps.iter().any(|s| s.settings_profile.is_some())
+    }
+
+    /// Every `on_failure` remediation of a setup or teardown entry, with the
+    /// entry it belongs to (`setup step 0`).
+    pub fn remediations(&self) -> impl Iterator<Item = (String, &RemediationConfig)> {
+        let setup = self.setup.iter().enumerate().filter_map(|(i, e)| {
+            e.on_failure
+                .as_ref()
+                .map(|r| (format!("setup step {i}"), r))
+        });
+        let teardown = self.teardown.iter().enumerate().filter_map(|(i, e)| {
+            e.on_failure
+                .as_ref()
+                .map(|r| (format!("teardown step {i}"), r))
+        });
+        setup.chain(teardown)
+    }
+
+    /// A settings profile serves one agent container at a time, so two steps
+    /// that may run at once (neither depends on the other, directly or
+    /// transitively) must not use the same agent with the same profile.
+    /// `default_agent` and `default_profile` are what a step without its own
+    /// `agent`/`settings_profile` uses; `max_concurrent` of 1 runs every step
+    /// alone. The error names both steps and the two ways to fix it, because
+    /// a dynamic workflow's leader repairs from it.
+    pub fn validate_concurrent_profiles(
+        &self,
+        default_agent: Option<&str>,
+        default_profile: Option<&crate::data::settings_profile::SettingsProfileName>,
+        max_concurrent: Option<usize>,
+    ) -> Result<(), DataError> {
+        if max_concurrent.is_some_and(|n| n <= 1) {
+            return Ok(());
+        }
+        let deps: HashMap<&str, &[String]> = self
+            .steps
+            .iter()
+            .map(|s| (s.name.as_str(), s.depends_on.as_slice()))
+            .collect();
+        let ancestors = |name: &str| {
+            let mut seen = std::collections::HashSet::new();
+            let mut stack = vec![name];
+            while let Some(current) = stack.pop() {
+                for dep in deps.get(current).copied().unwrap_or_default() {
+                    if seen.insert(dep.as_str()) {
+                        stack.push(dep.as_str());
+                    }
+                }
+            }
+            seen
+        };
+        let scoped: Vec<_> = self
+            .steps
+            .iter()
+            .filter_map(|step| {
+                let profile = step.settings_profile.as_ref().or(default_profile)?;
+                let agent = self.agent_for(step.agent.as_deref(), default_agent)?;
+                Some((step, agent, profile, ancestors(&step.name)))
+            })
+            .collect();
+        for (i, (a, agent, profile, a_up)) in scoped.iter().enumerate() {
+            for (b, b_agent, b_profile, b_up) in &scoped[i + 1..] {
+                let ordered = a_up.contains(b.name.as_str()) || b_up.contains(a.name.as_str());
+                if agent == b_agent && profile == b_profile && !ordered {
+                    return Err(DataError::ConcurrentSettingsProfile(Box::new(
+                        crate::data::error::ConcurrentSettingsProfile {
+                            first: a.name.clone(),
+                            second: b.name.clone(),
+                            agent: agent.to_string(),
+                            profile: profile.to_string(),
+                        },
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Validate `repo` and `repos` selectors against the invocation's bound
     /// slugs. Callers run it before prerequisites, worktrees or any container.
     ///
@@ -439,20 +623,23 @@ impl Workflow {
         &self,
         slugs: Option<&[String]>,
         primary: Option<&str>,
-    ) -> Result<(), DataError> {
-        let fail = |message: String| Err(DataError::WorkflowState(message));
+    ) -> Result<(), RepoScopeError> {
+        let fail = |location: &str, reason: String| {
+            Err(RepoScopeError {
+                location: location.to_string(),
+                reason,
+            })
+        };
         let Some(slugs) = slugs else {
             for scope in self.repo_scopes() {
                 let location = &scope.location;
                 if let Some(repo) = scope.repo {
-                    return fail(format!(
-                        "{location}: `repo = \"{repo}\"` is only valid in a named project; this session has no bound repositories"
+                    return fail(location, format!(
+                        "`repo = \"{repo}\"` is only valid in a named project; this session has no bound repositories"
                     ));
                 }
                 if scope.repos.is_some() {
-                    return fail(format!(
-                        "{location}: `repos` is only valid in a named project; this session has no bound repositories"
-                    ));
+                    return fail(location, "`repos` is only valid in a named project; this session has no bound repositories".to_string());
                 }
             }
             return Ok(());
@@ -462,30 +649,39 @@ impl Workflow {
             let location = &scope.location;
             if let Some(repos) = scope.repos {
                 if repos.is_empty() {
-                    return fail(format!(
-                        "{location}: `repos` must name at least one project repository; omit it to mount all"
-                    ));
+                    return fail(
+                        location,
+                        "`repos` must name at least one project repository; omit it to mount all"
+                            .to_string(),
+                    );
                 }
                 for (i, slug) in repos.iter().enumerate() {
                     if repos[..i].iter().any(|s| s.eq_ignore_ascii_case(slug)) {
-                        return fail(format!(
-                            "{location}: `repos` lists repository `{slug}` more than once"
-                        ));
+                        return fail(
+                            location,
+                            format!("`repos` lists repository `{slug}` more than once"),
+                        );
                     }
                 }
                 if let Some(slug) = repos.iter().find(|slug| !bound(slug)) {
-                    return fail(format!(
-                        "{location}: unknown project repository `{slug}` in `repos` (bound: {})",
-                        slugs.join(", ")
-                    ));
+                    return fail(
+                        location,
+                        format!(
+                            "unknown project repository `{slug}` in `repos` (bound: {})",
+                            slugs.join(", ")
+                        ),
+                    );
                 }
             }
             if let Some(repo) = scope.repo {
                 if !bound(repo) {
-                    return fail(format!(
-                        "{location}: unknown project repository `{repo}` (bound: {})",
-                        slugs.join(", ")
-                    ));
+                    return fail(
+                        location,
+                        format!(
+                            "unknown project repository `{repo}` (bound: {})",
+                            slugs.join(", ")
+                        ),
+                    );
                 }
             }
             let Some(repos) = scope.repos else {
@@ -495,20 +691,21 @@ impl Workflow {
             let list = repos.join(", ");
             match (scope.repo, primary) {
                 (Some(repo), _) if !listed(repo) => {
-                    return fail(format!(
-                        "{location}: `repo = \"{repo}\"` is not in `repos` ({list}); the working-directory repository must be mounted"
+                    return fail(location, format!(
+                        "`repo = \"{repo}\"` is not in `repos` ({list}); the working-directory repository must be mounted"
                     ));
                 }
                 (None, Some(primary)) if !listed(primary) => {
-                    return fail(format!(
-                        "{location}: `repos` ({list}) omits the primary repository `{primary}`, which is the working directory when `repo` is absent; add `repo` or include it"
+                    return fail(location, format!(
+                        "`repos` ({list}) omits the primary repository `{primary}`, which is the working directory when `repo` is absent; add `repo` or include it"
                     ));
                 }
                 (None, None) => {
                     // Refuse rather than guess the working directory.
-                    return fail(format!(
-                        "{location}: `repos` needs `repo` because no primary repository is known"
-                    ));
+                    return fail(
+                        location,
+                        "`repos` needs `repo` because no primary repository is known".to_string(),
+                    );
                 }
                 _ => {}
             }
@@ -524,16 +721,16 @@ impl Workflow {
                     SetupStep::PullBranch { .. } | SetupStep::PollCi { .. }
                 )
             {
-                return fail(format!(
-                    "setup step {i}: Git fetch/CI steps cannot select secondary repository `{}`; workflow credential grants cover only the primary repository",
+                return fail(&format!("setup step {i}"), format!(
+                    "Git fetch/CI steps cannot select secondary repository `{}`; workflow credential grants cover only the primary repository",
                     entry.repo.as_deref().unwrap_or_default()
                 ));
             }
         }
         for (i, entry) in self.teardown.iter().enumerate() {
             if secondary(&entry.repo) && matches!(entry.step, TeardownStep::PollCi { .. }) {
-                return fail(format!(
-                    "teardown step {i}: publishing steps cannot select secondary repository `{}`; workflow credential grants cover only the primary repository",
+                return fail(&format!("teardown step {i}"), format!(
+                    "publishing steps cannot select secondary repository `{}`; workflow credential grants cover only the primary repository",
                     entry.repo.as_deref().unwrap_or_default()
                 ));
             }
@@ -551,21 +748,22 @@ impl Workflow {
             // refuse them before prerequisites or worktrees, not at teardown.
             if let Some(request) = &entry.publication {
                 if !secondary(&entry.repo) {
-                    return fail(format!(
-                        "teardown step {i}: a [teardown.publication] block must select a secondary repository; the primary publishes through the workflow's own credential grants"
-                    ));
+                    return fail(&format!("teardown step {i}"), "a [teardown.publication] block must select a secondary repository; the primary publishes through the workflow's own credential grants".to_string());
                 }
                 if !crate::data::project::publication::is_publication_token_env(&request.token_env)
                 {
-                    return fail(format!(
-                        "teardown step {i}: publication token_env must be named *{}",
-                        crate::data::project::publication::PUBLICATION_TOKEN_ENV_SUFFIX
-                    ));
+                    return fail(
+                        &format!("teardown step {i}"),
+                        format!(
+                            "publication token_env must be named *{}",
+                            crate::data::project::publication::PUBLICATION_TOKEN_ENV_SUFFIX
+                        ),
+                    );
                 }
             }
             if secondary(&entry.repo) && entry.publication.is_none() {
-                return fail(format!(
-                    "teardown step {i}: {action} for secondary repository `{}` needs a [teardown.publication] block; `repo` alone never publishes",
+                return fail(&format!("teardown step {i}"), format!(
+                    "{action} for secondary repository `{}` needs a [teardown.publication] block; `repo` alone never publishes",
                     entry.repo.as_deref().unwrap_or_default()
                 ));
             }
@@ -795,5 +993,116 @@ steps:
         assert!(build
             .workspace_access(WorkspaceAccess::ReadOnly)
             .is_read_only());
+    }
+}
+
+#[cfg(test)]
+mod concurrent_profile_tests {
+    use super::*;
+    use crate::data::settings_profile::SettingsProfileName;
+
+    fn workflow(steps: &str) -> Workflow {
+        Workflow::parse(steps, WorkflowFormat::Toml).unwrap()
+    }
+
+    fn profile() -> SettingsProfileName {
+        SettingsProfileName::parse("work").unwrap()
+    }
+
+    const PARALLEL: &str = r#"
+[[step]]
+name = "parser"
+prompt = "p"
+
+[[step]]
+name = "writer"
+prompt = "w"
+"#;
+
+    #[test]
+    fn parallel_steps_sharing_an_agent_and_profile_name_both_steps_and_the_fix() {
+        let error = workflow(PARALLEL)
+            .validate_concurrent_profiles(Some("claude"), Some(&profile()), None)
+            .unwrap_err()
+            .to_string();
+        for part in [
+            "'parser' and 'writer'",
+            "agent 'claude'",
+            "settings profile 'work'",
+            "depends_on = [\"parser\"]",
+            "different agent or settings_profile",
+        ] {
+            assert!(error.contains(part), "{part}: {error}");
+        }
+    }
+
+    #[test]
+    fn ordered_steps_different_agents_or_no_profile_are_accepted() {
+        let chained = workflow(
+            r#"
+[[step]]
+name = "a"
+prompt = "a"
+
+[[step]]
+name = "b"
+prompt = "b"
+depends_on = ["a"]
+
+[[step]]
+name = "c"
+prompt = "c"
+depends_on = ["b"]
+"#,
+        );
+        let p = profile();
+        // Transitively ordered: a → b → c never overlap.
+        chained
+            .validate_concurrent_profiles(Some("claude"), Some(&p), None)
+            .unwrap();
+        let parallel = workflow(PARALLEL);
+        // No profile in effect.
+        parallel
+            .validate_concurrent_profiles(Some("claude"), None, None)
+            .unwrap();
+        // One step at a time.
+        parallel
+            .validate_concurrent_profiles(Some("claude"), Some(&p), Some(1))
+            .unwrap();
+        // Different agents hold different profile copies.
+        workflow(
+            r#"
+[[step]]
+name = "parser"
+prompt = "p"
+agent = "codex"
+
+[[step]]
+name = "writer"
+prompt = "w"
+"#,
+        )
+        .validate_concurrent_profiles(Some("claude"), Some(&p), None)
+        .unwrap();
+    }
+
+    #[test]
+    fn a_step_level_profile_conflicts_only_with_the_same_profile() {
+        let steps = r#"
+[[step]]
+name = "parser"
+prompt = "p"
+settings_profile = "work"
+
+[[step]]
+name = "writer"
+prompt = "w"
+"#;
+        workflow(steps)
+            .validate_concurrent_profiles(Some("claude"), None, None)
+            .unwrap();
+        assert!(workflow(steps)
+            .validate_concurrent_profiles(Some("claude"), Some(&profile()), None)
+            .is_err());
     }
 }

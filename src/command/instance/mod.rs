@@ -26,7 +26,7 @@
 
 pub mod admission;
 pub mod backend;
-mod capacity;
+pub(crate) mod capacity;
 pub mod feeds;
 pub mod frontend;
 pub mod host;
@@ -39,6 +39,7 @@ mod queue;
 pub mod relay;
 pub mod remote;
 
+use crate::data::project::ProjectErrorCode;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -808,6 +809,7 @@ impl EngineInstance {
         .with_pty_size(tab_pty_size)
         .with_squad_attach(squad_attach);
 
+        let mut messages = frontend.messages.clone();
         let command_name = parsed.path.join(" ");
         let path_owned: Vec<String> = parsed.path.clone();
         let session_for_state = Arc::clone(&session);
@@ -905,6 +907,15 @@ impl EngineInstance {
                         // workflow. Keep their state on the heap rather than
                         // copying it through the blocking worker's stack.
                         let result = Box::pin(dispatch.run_command(&path_refs)).await;
+                        // Project setup states its result, and any retry
+                        // command, after the steps it streamed.
+                        if let Ok(outcome @ CommandOutcome::ProjectSetup(setup)) = &result {
+                            use crate::data::message::UserMessageSink;
+                            match outcome.exit_code() {
+                                0 => messages.info(setup.summary_line()),
+                                _ => messages.error_msg(setup.summary_line()),
+                            }
+                        }
                         command_bytes.wait_drained().await;
                         result
                     }));
@@ -1151,7 +1162,9 @@ impl EngineInstance {
         let env = (self.env)();
         let store = match ProjectStore::from_env(&env) {
             Ok(store) => store,
-            Err(e) => return ProjectResult::error("project_unavailable", e.to_string()),
+            Err(e) => {
+                return ProjectResult::error(ProjectErrorCode::ProjectUnavailable, e.to_string())
+            }
         };
         let roots = self.project_launch_roots();
         let authorizer = match &roots {
@@ -1175,7 +1188,7 @@ impl EngineInstance {
         let revision = crate::command::project::ops::revision_from_wire;
         let live = self.live_sessions();
         let ok = |response| ProjectResult::Ok { response };
-        let command_error = |e: CommandError| ProjectOpError::from(e).to_result();
+        let command_error = |e: CommandError| ProjectResult::failed(e.code(), e.to_string());
         let result = match request {
             ProjectRequest::List => ok(ProjectResponse::List {
                 projects: ops.list().to_wire(&view_authorizer),

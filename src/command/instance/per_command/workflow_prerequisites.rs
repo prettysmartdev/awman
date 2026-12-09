@@ -29,13 +29,26 @@ use crate::engine::auth::host_secret_command::{
 };
 
 impl InstanceCommandFrontend {
-    /// Ask one of the command's questions; Esc and Ctrl-C answer its
-    /// `default_on_dismiss`.
+    /// Ask one of the command's questions; Esc answers its
+    /// `default_on_dismiss` and an interrupt aborts (`ask_dialog`).
     fn ask_prerequisite_prompt<D: Clone + PartialEq>(
         &self,
         prompt: &Prompt<D>,
     ) -> Result<D, CommandError> {
-        let state = ReviewRequest::question(prompt, ReviewBody::Prose(prompt.body.clone()));
+        let state = crate::command::prompts::review_request(
+            prompt,
+            ReviewBody::Prose(prompt.body.clone()),
+            Vec::new(),
+        );
+        self.ask_prerequisite_review(prompt, state)
+    }
+
+    /// Ask `prompt` as `state`; Esc answers its `default_on_dismiss`.
+    fn ask_prerequisite_review<D: Clone + PartialEq>(
+        &self,
+        prompt: &Prompt<D>,
+        state: ReviewRequest,
+    ) -> Result<D, CommandError> {
         let answer = match self.ask_dialog(DialogRequest::Review(state))? {
             DialogResponse::Char(key) => prompt.answer_for_key(key),
             _ => None,
@@ -67,13 +80,13 @@ impl WorkflowPrerequisiteFrontend for InstanceCommandFrontend {
             return Ok(());
         }
         let prompt = crate::command::prompts::prerequisite_report(report, next);
-        let mut state = ReviewRequest::question(&prompt, ReviewBody::Prerequisites(report.clone()))
-            .with_note(prompt.body.clone());
-        if matches!(next, PrerequisiteReportNext::Questions { .. }) {
-            state.dismiss_label = Some("Cancel".into());
-        }
+        let state = crate::command::prompts::review_request(
+            &prompt,
+            ReviewBody::Prerequisites(report.clone()),
+            Vec::new(),
+        )
+        .with_note(prompt.body.clone());
         match self.ask_dialog(DialogRequest::Review(state))? {
-            DialogResponse::Interrupted => Err(CommandError::Aborted),
             DialogResponse::Dismissed
                 if matches!(next, PrerequisiteReportNext::Questions { .. }) =>
             {
@@ -166,7 +179,15 @@ impl WorkflowPrerequisiteFrontend for InstanceCommandFrontend {
         &mut self,
         prompt: &crate::data::prompt::Prompt<usize>,
     ) -> Result<usize, CommandError> {
-        self.ask_prerequisite_prompt(prompt)
+        let state = ReviewRequest {
+            candidates: true,
+            ..crate::command::prompts::review_request(
+                prompt,
+                ReviewBody::Prose(prompt.body.clone()),
+                Vec::new(),
+            )
+        };
+        self.ask_prerequisite_review(prompt, state)
     }
 
     fn ask_prerequisite_gap(
@@ -188,16 +209,13 @@ impl WorkflowPrerequisiteFrontend for InstanceCommandFrontend {
             .filter(|choice| choice.value == TrustDecision::Approve)
             .map(|choice| choice.key)
             .collect();
-        let response = self.ask_dialog(DialogRequest::Review(ReviewRequest::new(
-            prompt.title.clone(),
-            prompt.body.clone(),
-            prompt
-                .choices
-                .iter()
-                .map(|choice| (choice.key, choice.label.clone()))
-                .collect(),
-            gated_keys,
-        )))?;
+        let response = self.ask_dialog(DialogRequest::Review(
+            crate::command::prompts::review_request(
+                prompt,
+                ReviewBody::Exact(prompt.body.clone()),
+                gated_keys,
+            ),
+        ))?;
         let answer = match response {
             DialogResponse::Char(key) => prompt.answer_for_key(key),
             _ => None,

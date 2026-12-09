@@ -107,7 +107,7 @@ pub(super) fn cli_build_image(
     on_line: &mut dyn FnMut(&str),
 ) -> Result<(), EngineError> {
     let cli_bin = cli.bin;
-    let mut command = cli.command();
+    let mut command = cli.build_command();
     let argv = BuildArgv {
         labels: &request.labels,
         ..BuildArgv::new(
@@ -145,6 +145,22 @@ pub(super) fn cli_build_image(
         });
     }
     Ok(())
+}
+
+/// Whether `docker buildx` answers: the BuildKit client a Docker CLI needs
+/// to build with `DOCKER_BUILDKIT=1`. `None` when the probe itself could not
+/// run (cancelled, or the CLI is missing).
+pub(super) fn cli_buildx_available(cli: &ContainerCli, cancel: CancelToken) -> Option<bool> {
+    let mut command = cli.command();
+    command.args(["buildx", "version"]);
+    ProcessHostCommandRunner
+        .run(
+            command,
+            &BuildControl::new(cancel, PROBE_TIMEOUT),
+            &mut |_| {},
+        )
+        .ok()
+        .map(|status| status.success())
 }
 
 /// A cancellation token and optional wall-clock bound for host CLI calls.
@@ -463,3 +479,50 @@ pub(super) fn cli_stop_checked(cli: ContainerCli, id: &str) -> Result<(), Engine
     }
     Ok(())
 }
+
+/// The image-store operations every host-CLI build backend (Docker, Apple)
+/// performs identically, stated once inside each `impl ContainerBackend`: a
+/// build backend keeps no notices, records no content identity, never
+/// matches an import source, and imports synchronously after one
+/// cancellation check (the environment changes nothing for a host CLI).
+macro_rules! host_cli_build_backend_ops {
+    () => {
+        fn take_notices(&self) -> Vec<String> {
+            Vec::new()
+        }
+        fn image_identity(
+            &self,
+            _tag: &str,
+        ) -> Result<Option<$crate::data::oci_identity::ImageIdentity>, $crate::engine::error::EngineError>
+        {
+            Ok(None)
+        }
+        fn image_matches_source(
+            &self,
+            _request: &$crate::engine::agent_runtime::ImageImportRequest,
+        ) -> Result<bool, $crate::engine::error::EngineError> {
+            Ok(false)
+        }
+        fn import_image_cancellable(
+            &self,
+            request: &$crate::engine::agent_runtime::ImageImportRequest,
+            sink: &mut dyn $crate::data::message::UserMessageSink,
+            cancel: &$crate::engine::oci::CancelToken,
+        ) -> Result<$crate::engine::agent_runtime::ImportedImage, $crate::engine::error::EngineError>
+        {
+            cancel.check()?;
+            self.import_image(request, sink)
+        }
+        fn import_image_cancellable_in(
+            &self,
+            request: &$crate::engine::agent_runtime::ImageImportRequest,
+            _env: &$crate::data::config::env::EnvSnapshot,
+            sink: &mut dyn $crate::data::message::UserMessageSink,
+            cancel: &$crate::engine::oci::CancelToken,
+        ) -> Result<$crate::engine::agent_runtime::ImportedImage, $crate::engine::error::EngineError>
+        {
+            self.import_image_cancellable(request, sink, cancel)
+        }
+    };
+}
+pub(super) use host_cli_build_backend_ops;

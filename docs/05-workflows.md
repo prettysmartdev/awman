@@ -249,6 +249,8 @@ Workflows can include optional `setup` and `teardown` sections to prepare the en
 
 All setup and teardown steps execute inside the project's **base container image** — the same isolated Docker container used for agent steps. Workflow commands run in fresh containers; host prerequisite operations include Git metadata probes, an explicitly requested local identity write, fixed `gh auth` commands, and token acquisition. Repository acquisition commands require exact-executable approval; globally configured acquisition commands use the operator's existing authorization and are listed in every report. Each step container is built with only that step's overlays and is removed as soon as the step finishes. In the TUI and an interactive CLI session, steps use an attached terminal, including Git operations that use a granted SSH key. Runs holding token grants use filtered, streamed output instead — see [Container execution model](#container-execution-model).
 
+Docker Sandboxes (`sbx`) cannot run setup or teardown containers. A workflow with a `setup` or `teardown` section is refused on that runtime before any worktree, image, credential or step is prepared.
+
 ### Workflow prerequisite checks
 
 Before starting a workflow, awman checks its agent images, credentials, Git requirements and container tools together. Static workflows check their specific steps; dynamic workflows check all possible workflow requirements and all agents available to the leader. This single pass finishes before the leader or any workflow step starts. In an interactive run, awman shows a report and asks before using host credentials. In headless runs, it uses only credentials already available through the selected policy or explicit flags; `--yes` does not grant credentials. If requirements remain unresolved, a headless static workflow fails before launch by default; interactive, dynamic and squad runs warn by default. Set `--prerequisite-unresolved warn` to continue with a warning, or `fail` to stop when a requirement remains missing or needs consent.
@@ -453,7 +455,7 @@ setup:
 | Field | Type | Required | Default | Description |
 |-------|------|----------|---------|-------------|
 | `prompt` | string | yes | — | The prompt sent to the remediation agent. Should include context about the failure and guidance for fixing it. |
-| `agent` | string | no | Inherited from workflow | The agent to use for remediation. If omitted, uses the workflow's default agent or the `--agent` flag value. |
+| `agent` | string | no | Inherited from workflow | The agent to use for remediation. If omitted, uses the workflow's `agent`, then the `--agent` flag or configured default agent, then `claude`. |
 | `model` | string | no | Inherited from workflow | The model to use for remediation. If omitted, uses the workflow's default model or the `--model` flag value. |
 | `max_attempts` | integer | yes | — | Maximum number of remediation and retry cycles before the step fails permanently. Must be ≥ 1. |
 
@@ -695,6 +697,8 @@ In both modes:
 
 All environment variables configured for the project (via overlays, config, or per-step `env` fields) are inherited by both setup and teardown containers, just as they are for main workflow steps.
 
+A step that holds a credential grant (for example `push_branch` or `create_pull_request` with a token or SSH key) also gets awman's own Git and `gh` settings: `GIT_CONFIG_GLOBAL`, `GIT_CONFIG_SYSTEM`, `GIT_CONFIG_NOSYSTEM`, the `GIT_CONFIG_COUNT`/`GIT_CONFIG_KEY_n`/`GIT_CONFIG_VALUE_n` credential helper, `GIT_DIR`, `GIT_WORK_TREE`, `GIT_TERMINAL_PROMPT`, `GH_PROMPT_DISABLED`, `GH_REPO` and `GH_HOST`. They keep the step's Git transport isolated from the checkout's own configuration, so an overlay `env()` value or a step `env` entry with one of these names is ignored for that step.
+
 ### Remote sessions and setup/teardown
 
 For `type: remote` API sessions, the repository is already cloned and the branch is checked out by awman at session creation time — the session's working directory points to a fresh clone before any setup steps begin. A `clone_repo` setup step is therefore redundant for provisioning the primary repo and should not be used for that purpose. It remains valid for cloning *additional* repositories needed by the workflow into subdirectories.
@@ -709,6 +713,11 @@ If a workflow is interrupted mid-setup or mid-teardown and then resumed, the ful
 - For custom scripts, make them idempotent by checking preconditions
 
 ### Base image and `gh` CLI
+
+Install tools used by shell steps in the selected setup's `Dockerfile.dev`
+and put them on its `ENV PATH`. Enabling the builtin image builder rebuilds
+that recipe; it does not infer packages from shell commands. A second bound
+repository does not supply its own toolchain to the shared phase image.
 
 If your teardown includes a `create_pull_request` step, the base container image **must have the GitHub CLI (`gh`) installed**. awman checks this before the workflow starts and reports how to add the missing tool to your base image. By default, the base image is the project's `Dockerfile.dev`.
 
@@ -907,11 +916,24 @@ a yolo or auto level that only came from defaults is dropped for `--plan` steps,
 notice. `--plan` is not allowed to mix with a step's own provider selector in
 `agents.flags`/`--agent-flag` that picks a different mode (`agent_mode_conflict`).
 
+Every agent a workflow can launch — each step and each `on_failure` agent — is
+checked against these rules before any setup, worktree or step runs, the same way
+`chat` checks one agent. That includes the permission modes: `cursor` and
+`opencode-v2` steps need an explicit `--yolo` (a defaulted one never authorizes them),
+and an `--auto` or `--yolo` you pass yourself is refused when a step's agent has no
+equivalent (see [Permission modes](03-agent-sessions.md#permission-modes)). A step
+whose agent cannot honour a *defaulted* mode runs without it, with a warning.
+
 `--settings-profile NAME` applies to every step, scoped separately per provider, so a
 Claude step and a Codex step each get their own profile named `NAME`. A step's
-`settings_profile` overrides it. Two steps of the same provider that run in parallel
-need different profile names; otherwise the second is refused with
-`settings_profile_busy`. A step's continuation container is never shared across
+`settings_profile` overrides it. A profile serves one container at a time, so two steps
+that can run at the same time (neither depends on the other, directly or through
+other steps) must not use the same agent with the same profile. awman refuses such a
+workflow before anything starts, naming both steps; add `depends_on` so they run in
+order, or give one a different agent or `settings_profile`. With
+`workflows.maxConcurrentSteps` set to 1 steps never overlap and the check does not
+apply. In a dynamic workflow the leader receives the same error and repairs its
+`workflow.toml`. A step's continuation container is never shared across
 different profile scopes.
 
 ### Retired and custom agents in workflows
@@ -1032,19 +1054,22 @@ When a step completes, a confirmation dialog appears. Press **Enter** or **y** t
 awman exec workflow aspec/workflows/implement-hard.toml --work-item 0027
 ```
 
-Between steps, awman prints the control board as a menu on stderr and reads your choice. Only the actions that apply are listed:
+Between steps, awman prints the same Workflow Control Board the TUI shows, with the same labels, as a menu on stderr. Each choice has its own key (`>` next step in a new container, `v` next step in the same container, `^` restart, `<` back, `f` finish, `r` retry a failed parallel peer, `p` pause, `a` abort); a choice that cannot be taken now is listed with the reason instead of a key:
 
 ```
-awman: workflow paused — choose next action:
-  [n] Launch next step (new container)
-  [c] Continue in current container
-  [r] Restart current step
-  [b] Back to previous step
-  [p] Pause workflow
-  [a] Abort workflow
+awman: Workflow Control: implement
+  (Next: same container unavailable: next step uses a different agent)
+  (Finish workflow unavailable: steps remain)
+  [>] Next: new container
+  [^] Restart current step
+  [<] Cancel to previous step
+  [p] Pause
+  [a] Abort
+  [Esc] Pause
+choice [>/^/</p/a]:
 ```
 
-A failed step prints `awman: step '<name>' failed.` with its exit code and run time, then the same menu headed `choose how to recover:` (see [When a step fails](#when-a-step-fails)). Anything awman can't read as a choice pauses the workflow.
+Type a key, or its number in the list. Enter or Esc gives the board's dismissal: it keeps a still-running step running (`Dismiss`) and pauses otherwise. Anything else is asked again. Ctrl-C stops the command (exit 130) instead of choosing. When the next step is the only one left, awman first asks the short step-complete question (`[>] Advance to '<step>'`, `[W] Workflow control board`). A failed step's board is titled `Workflow Control — step failed` and lists the exit code and run time above the choices (see [When a step fails](#when-a-step-fails)).
 
 ### Flags
 
@@ -1095,6 +1120,10 @@ choose what happens with `--on-existing-worktree`:
 | `recreate` | Delete the worktree, delete its branch **and every commit on that branch**, then start fresh from `HEAD`. |
 | `fail` | Stop with an error naming the worktree path and branch. Nothing is changed. |
 
+The question is the same in the TUI, the web and the CLI: `r` resumes and `n`
+recreates; Esc (or an empty answer in the CLI) resumes, and Ctrl-C in the CLI
+stops the command (exit 130).
+
 When the flag is absent, the TUI and an interactive CLI ask, unless you have
 accepted a workflow or dynamic-workflow resume, in which case the existing
 worktree is reused without a second question. A piped or `--headless` CLI
@@ -1107,6 +1136,8 @@ committed on it. If Git cannot delete the branch (for example, it is checked out
 in another worktree), the run stops with Git's error and the branch is left
 intact, together with the original checkout and its uncommitted files. Recreate also refuses a target that has been switched to a different branch.
 
+Every agent step in a `--worktree` run also gets the repository's shared Git directory mounted, because a linked worktree keeps its history there, so Git works inside the step. A step with a read-only workspace (`read_only_workspace = true` or `--read-only-workspace`) gets that Git directory read-only too. A runtime that cannot mount it, Docker Sandboxes, refuses `--worktree` outside a named project before the worktree is created or any step runs.
+
 Host-side Git operations disable repository hooks, fsmonitor, signing, automatic maintenance and configured external content drivers (filters, diff and merge drivers). Git commands run by agents inside their containers retain their usual repository configuration.
 
 ### Worktree merge-back
@@ -1118,7 +1149,8 @@ unstaged, and untracked changes before merging the worktree branch back. Choose
 what to do with a dirty target using `--on-dirty-merge-target` or
 `worktree.onDirtyMergeTarget`:
 
-- `ask` prompts you; a headless host uses its own default (API: `fail`).
+- `ask` prompts you (`c` commit first, `s` stash, `a` or Esc abort); a headless
+  host uses its own default (API: `fail`).
 - `commit` commits all target changes before the merge.
 - `stash` stashes tracked and untracked changes, then merges. awman reports the
   created `stash@{0}`; it does not automatically pop the stash.
@@ -1149,6 +1181,22 @@ API's existing headless preparation policy automatically commits a checkout
 that is already dirty, even with `--on-dirty-merge-target fail`. Changes made
 during the run are subject to the final dirty-target policy. Start with a clean
 server checkout if you need to avoid the initial automatic commit.
+
+Every merge-back question has the same keys in the TUI, the web and the CLI,
+and Esc (or an empty answer in the CLI) gives the answer that changes the
+least:
+
+| Question | Keys | Esc |
+|---|---|---|
+| What to do with the worktree | `m` merge, `d` discard, `k` keep | keep |
+| Merge mode | `m` merge, `s` squash, `l` leave the branch | leave the branch |
+| Uncommitted files in the worktree | `y` commit them first, `n` merge without them | merge without them |
+| Commit message | the message; an empty answer keeps the suggestion | commit nothing |
+| Launch a merge-fix agent | `y` launch, `n` keep the worktree | keep the worktree |
+| Clean up the worktree | `y` delete the worktree and branch, `n` keep them | keep them |
+
+In the CLI, Ctrl-C at any question stops the command (exit 130); it never
+answers with the default.
 
 Repair uses the last successfully launched step's agent and model, with
 `--agent` and `--model` taking precedence. For a parallel group, the last member
@@ -1200,8 +1248,11 @@ GitHub repository. Scoped paths start at the named repository root; unscoped
 relative paths start at the invoking directory. Scopes are case-insensitive.
 
 Before a workflow allocates a worktree or starts an agent, prerequisite review
-resolves ambiguous inputs. It shows candidate titles, sources and exact
-`--work-item` references; long lists have more pages. If some sources could not
+lists an ambiguous work item alongside Git identity, SSH, token and image requirements.
+Press Enter in the summary to resolve unmet prerequisites: choose the work item,
+then continue through the credential questions in the same flow. The choice shows candidate titles, sources and exact
+`--work-item` references in separate, scrollable entries. Number keys select an item;
+page controls and Cancel remain visible below the list. Long lists have more pages. If some sources could not
 be checked, it shows those failures and asks before using a verified match.
 A provider's “not found” may also mean “no access”, so it cannot silently make
 another match the winner. Esc or Ctrl-C cancels without starting the run.
@@ -1398,12 +1449,13 @@ awman checks every `repo` and `repos` value, every [`context()` overlay](08-over
 With `--worktree` (or the worktree implied by `--yolo`, `--auto` or `--dynamic`), **every** repository gets its own worktree, mounted at the usual slug path:
 
 - A writable run is refused, before anything is created, if the project includes a plain directory.
+- Before creating worktrees, awman checks every bound repository, including the primary. For each repository with tracked or untracked changes, choose **Commit first**, **Use last commit**, or **Abort**. Each prompt names the repository. Use last commit leaves its changes in the source checkout; abort stops before worktree creation. Existing resumed worktrees keep their own contents.
 - The primary repository's worktree behaves as described under [Worktrees](#worktrees), including the questions and [merge-back](#worktree-merge-back).
-- Worktree branches and directories of a project workflow include the project's folder name, so two projects that share a repository never use the same worktree. A branch that already existed before the run is never deleted, even when its unused worktree is removed.
+- Worktree branches and directories of a project workflow include the project's folder name, so two projects that share a repository never use the same worktree. Automatic cleanup never deletes a branch that already existed before the run, even when its unused worktree is removed.
 - Every bound repository gets its own worktree for the run, even when a step's `repos` list omits that repository. Each worktree starts from that repository's last commit, so uncommitted files in the original checkout are not copied into it. Repository-specific teardown actions operate on the selected repository's worktree; ordinary automatic final merge and publication still apply only to the primary. Awman removes an unused, unchanged secondary worktree, and keeps one that has changes, commits, or a safety reason that prevents removal. A kept checkout is reported for manual review with its repository, path, branch and whether it has uncommitted changes or new commits; the final status also calls out retained secondary checkouts. Use the [explicit secondary publication](#explicitly-publishing-a-secondary-repository) request when the workflow should push or open a pull request for one. A published checkout is also retained and its location is reported.
 - Resuming reuses the worktrees, provided each is still on the run's branch; a worktree switched to another branch stops the resume (`project_worktree_branch_mismatch`). A fresh run stops if another repository still has a worktree of that name; resume the earlier run, or remove it with `git worktree remove`. If a repository already has a branch with the run's name, awman warns that its worktree starts from that branch instead of `HEAD`.
 - Only one invocation at a time can use a run's worktrees. A second `exec workflow` for the same run while the first is still running stops before preparing anything (`workflow_run_in_progress`). The claim ends with the process, so a crashed run never blocks a later resume.
-- Recreating (`--on-existing-worktree recreate` or the Recreate answer) is refused while the earlier run's worktrees of other repositories still exist (`project_worktree_recreate_blocked`), before anything is deleted; resume the run, or review and remove those worktrees first.
+- Recreating (`--on-existing-worktree recreate` or the Recreate answer) discards the run's existing worktrees and branches in **every bound repository**, including their uncommitted changes and branch commits, then starts fresh from each source repository's `HEAD`. awman checks all existing worktrees before deleting any; a locked worktree, one that no longer belongs to its repository, or one that has switched branches blocks the operation (`project_worktree_recreate_blocked`). Missing secondary worktrees are created normally; if their branch was kept, it is reused with the warning described above. Explicit `--on-existing-worktree recreate` also handles remaining secondary worktrees when the primary was already removed.
 - If a merge fails, no merge-fix agent runs in a project, even if you or `--on-merge-failure agent` ask for one; awman says so and keeps the worktree for you to resolve.
 
 Cancellation never publishes any repository. Awman lists the checkouts it kept
@@ -1523,28 +1575,27 @@ In command mode, the "same container" prompt is skipped entirely and the explana
 
 ### Manual vs. automatic opening
 
-Ctrl+W works at any time when a workflow is active in the current tab — there are no other preconditions. It works mid-step, between steps, during a yolo countdown, or while another dialog is open (the existing dialog is dismissed first).
+Ctrl+W works at any time when a workflow is active in the current tab — there are no other preconditions. It works mid-step, between steps, during a yolo countdown, or while another dialog is open (the existing dialog is dismissed first). It also reopens the end-of-workflow board after you dismiss it to review the last agent's output, for static and `--dynamic` workflows alike, and whether the tab runs the workflow itself or on the awman daemon.
 
 ### When a step fails
 
 If an agent step's container exits unexpectedly, awman does **not** end the workflow. It opens the control board with the failure attached, so you can recover in place:
 
 ```
-╭──── Workflow Control — step failed ────╮
-│ Failed step: implement                 │
-│   Exit code: 1                         │
-│   Ran for 214s                         │
-│                                        │
-│    ↑ Restart failed step               │
-│                                        │
-│ ← Cancel to prev  → Skip to 'review'   │
-│                                        │
-│    ↓ Next: same container              │
-│      the failed step's container has   │
-│      exited                            │
-│                                        │
-│ [^C] Cancel workflow   [Esc] Pause     │
-╰────────────────────────────────────────╯
+╭───────── Workflow Control — step failed ─────────╮
+│ Failed step: implement                           │
+│   Exit code: 1                                   │
+│   Ran for 214s                                   │
+│                                                  │
+│    ↑ Restart failed step                         │
+│                                                  │
+│ ← Cancel to previous step   → Skip to 'review'   │
+│                                                  │
+│    ↓ Next: same container                        │
+│      the failed step's container has stopped     │
+│                                                  │
+│ [^C] Cancel workflow   [Esc] Pause               │
+╰──────────────────────────────────────────────────╯
 ```
 
 | Key | Effect |
@@ -1661,7 +1712,10 @@ This lets you monitor all tabs' countdown state without leaving your current wor
 
 - **Switching to a tab that is counting down** opens the yolo dialog immediately at the remaining time — the timer is never restarted from 60 seconds.
 - **Switching away** with **Ctrl+A** / **Ctrl+D** while the dialog is open closes the dialog and lets the countdown continue in the background. You are never forced to resolve it first.
-- **Esc** dismisses the active-tab dialog manually. If the container goes silent again, a fresh 60-second countdown begins — there is no backoff.
+- **The dialog is modal**: while it is up, the agent beneath it receives no keystrokes. Other keys are ignored and leave the dialog open.
+- **Esc** cancels the countdown of the agent on screen and closes the dialog; other agents' countdowns keep running. A countdown started by the agent's `done` report stays cancelled until the agent reports `done` again after working — a repeat of the same report does not restart it. If a silent container goes silent again, a fresh 60-second countdown begins — there is no backoff.
+- **Ctrl+W** cancels the on-screen agent's countdown the same way and opens the Workflow Control Board for that agent. Choosing an action there, or closing the board with Esc, leaves the countdown cancelled.
+- **Ctrl+S** switches to the next parallel agent whether or not the dialog is up. The dialog then shows the newly focused agent's own countdown, if it has one.
 - **Output resuming mid-countdown** clears the stuck state, cancels the countdown, and returns the tab to its normal colour.
 
 **When the countdown expires:**
@@ -1731,8 +1785,9 @@ If a saved state file exists when you run `exec workflow`, awman offers to resum
 │  [2] Resume from 'design' (the step before it)             │
 │  [3] Resume from 'review' (the step after it)              │
 │  [f] Discard the saved state and start over                │
+│  [q] Cancel — leave the saved run alone and do nothing     │
 │                                                            │
-│  [Esc] cancel                                              │
+│  [Esc] Cancel — leave the saved run alone and do nothing   │
 ╰────────────────────────────────────────────────────────────╯
 ```
 
@@ -1740,7 +1795,7 @@ This is the same prompt, with the same three start points, that [`--dynamic`](06
 
 The first start point is named after what actually stopped the run: *the step that failed*, *the step that was cancelled*, or *the step the run stopped on* when the run was interrupted rather than failed.
 
-**`f` is the only way to discard the saved run**, and it is not undoable — the state file goes, and in `--dynamic` mode the generated workflow goes with it. **Esc cancels the command instead**: nothing runs, nothing is created, nothing is deleted, and the same prompt is waiting the next time you run it. In command mode the same applies, with `[q]` alongside Esc; anything awman cannot read as an answer (a blank line, EOF, a typo) cancels rather than discards.
+**`f` is the only way to discard the saved run**, and it is not undoable — the state file goes, and in `--dynamic` mode the generated workflow goes with it. **Esc (or `q`) cancels the command instead**: nothing runs, nothing is created, nothing is deleted, and the same prompt is waiting the next time you run it. In command mode a blank line or the end of input cancels too, a typo is asked again, and Ctrl-C stops the command (exit 130); none of them discards.
 
 The question is asked before the worktree is prepared, so cancelling really does leave the disk untouched.
 
@@ -1866,7 +1921,7 @@ When an action is unavailable, the reason is shown alongside it rather than just
 
 In a final group, dismissing the review board leaves every agent running. Use Ctrl-S to switch among their containers, then Ctrl-W to reopen the board and finish. If you prompt an agent and it reports `working` again, Finish becomes unavailable and the board does not open automatically until every remaining agent returns to `done` or `idle`. Earlier groups keep their usual per-step controls.
 
-**Retrying a failed step mid-group.** If a step in the group fails while its peers are still running, opening the control board (Ctrl-W) adds a red `(r)etry failed step <name>` line below the arrow options. Press **r** to relaunch that step immediately, alongside the peers that are still running. If more than one step has failed, the board offers the earliest failure first. Any failure you don't retry this way still gets its usual recovery board after the whole group finishes.
+**Retrying a failed step mid-group.** If a step in the group fails while its peers are still running, opening the control board (Ctrl-W) adds a red `[r] Retry failed step '<name>'` line below the arrow options (the web shows a **Retry failed step** button). Press **r** to relaunch that step immediately, alongside the peers that are still running. If more than one step has failed, the board offers the earliest failure first. Any failure you don't retry this way still gets its usual recovery board after the whole group finishes.
 
 ---
 

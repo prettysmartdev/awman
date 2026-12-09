@@ -140,19 +140,23 @@ fn repair_trace(actions: &[u8], id: &'static str) {
             0 => {
                 let error = format!("validation-{index}");
                 failures += 1;
-                match sut.record(Err(error.clone())) {
+                match sut.record(Err(awman::command::error::CommandError::Other(
+                    error.clone(),
+                ))) {
                     RepairDecision::Retry {
                         attempt,
                         error: observed,
                     } => {
                         assert!(failures <= 3);
                         assert_eq!(attempt, failures);
-                        assert_eq!(observed, error);
+                        assert_eq!(observed.to_string(), error);
                         assert!(sut.prompt().contains(&error));
                     }
-                    RepairDecision::Exhausted(message) => {
+                    RepairDecision::Exhausted(exhausted) => {
                         assert!(failures > 3);
-                        assert!(message.contains(&error));
+                        // The last refusal keeps its type, class and code.
+                        assert_eq!(exhausted.exit_code(), 1);
+                        assert!(exhausted.to_string().contains(&error));
                     }
                     RepairDecision::Accepted(_) => panic!("invalid workflow was accepted"),
                 }

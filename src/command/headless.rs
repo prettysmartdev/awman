@@ -23,7 +23,6 @@
 //! |---|---|---|---|
 //! | [`mount_scope`](HeadlessDefaults::mount_scope) | `MountGitRoot` | *the task's captured scope* | `MountGitRoot` |
 //! | [`agent_setup`](HeadlessDefaults::agent_setup) | `d ? Setup : Abort` | `Setup` | `Setup` |
-//! | [`agent_auth_consent`](HeadlessDefaults::agent_auth_consent) | `Accept` | `Accept` | `DeclineOnce` |
 //! | [`confirm_resume`](HeadlessDefaults::confirm_resume) | `true` | `false` | `false` |
 //! | [`workflow_next_action`](HeadlessDefaults::workflow_next_action) | `can_launch_next ? LaunchNext : can_finish_workflow ? FinishWorkflow : Abort` | `LaunchNext` | `LaunchNext` |
 //! | [`yolo_tick`](HeadlessDefaults::yolo_tick) | `Continue` | `Continue` | `Continue` |
@@ -42,10 +41,10 @@
 //! | [`work_items_setup`](HeadlessDefaults::work_items_setup) | `None` | *(unused)* | `None` |
 //! | [`dockerfile_setup`](HeadlessDefaults::dockerfile_setup) | `CreateNew` | *(unused)* | `CreateNew` |
 //! | [`create_dockerfile`](HeadlessDefaults::create_dockerfile) | `true` | *(unused)* | `true` |
-//! | [`run_audit_on_template`](HeadlessDefaults::run_audit_on_template) | `false` | *(unused)* | `false` |
 //! | [`confirm_deletion`](HeadlessDefaults::confirm_deletion) | `false` | *(unused)* | *(not delegated — see below)* |
 //! | [`delete_task_dir`](HeadlessDefaults::delete_task_dir) | `false` | `false` | `false` |
 //! | [`spec_kind`](HeadlessDefaults::spec_kind) | `Task` | `Task` | `Task` |
+//! | [`queue_checkout`](HeadlessDefaults::queue_checkout) | `FreshClone` | `FreshClone` | `FreshClone` |
 //! | [`prerequisite_credential_use`](HeadlessDefaults::prerequisite_credential_use) | `Deny` | `Deny` | `Deny` |
 //! | [`prerequisite_unresolved`](HeadlessDefaults::prerequisite_unresolved) | `static ? Fail : Warn` | `static ? Fail : Warn` | `static ? Fail : Warn` |
 //! | [`prerequisite_tool`](HeadlessDefaults::prerequisite_tool) | `Continue` | `Continue` | `Continue` |
@@ -69,14 +68,11 @@
 //!
 //! ## Where the profiles genuinely differ
 //!
-//! Ten rows are not uniform, and each is a per-host policy worth stating:
+//! Nine rows are not uniform, and each is a per-host policy worth stating:
 //!
 //! - **`agent_setup`.** Only the API refuses to proceed when the default agent
 //!   is unavailable. An HTTP caller named an agent and gets an error rather
 //!   than a surprise substitution; squad and the CLI set the agent up.
-//! - **`agent_auth_consent`.** The CLI is the only host with a *human user's*
-//!   host credentials at stake and no way to ask, so it declines. The API and
-//!   squad daemon run with credentials provisioned for exactly that purpose.
 //! - **`confirm_resume`, `workflow_resume`.** The API preserves a saved run
 //!   (an HTTP retry should not silently re-run completed steps). Squad starts
 //!   fresh, because each scheduled evaluation is its own run and picking up a
@@ -106,9 +102,9 @@
 //!
 //! Decision Q5 named two (`api` and `squad`). Tabulating the CLI's non-TTY
 //! answers first — as `00-plan.md` requires before adding one — shows it
-//! matches neither: it agrees with `squad` everywhere except `mount_scope`,
-//! `agent_auth_consent` and `workflow_resume`. Folding it into `squad` would
-//! silently change CLI behaviour on all three, so it is a third profile. See
+//! matches neither: it agrees with `squad` everywhere except `mount_scope`
+//! and `workflow_resume`. Folding it into `squad` would silently change CLI
+//! behaviour on both, so it is a third profile. See
 //! `assumptions.md` (F-13) for the developer-facing note.
 //!
 //! ## What is deliberately not here
@@ -121,8 +117,6 @@
 //! - **`supports_interactive_recovery`** and the PTY/IO gates. They report a
 //!   host *capability*, not a decision, and stay with the frontend.
 
-use crate::command::commands::agent_auth::AgentAuthDecision;
-use crate::command::commands::agent_setup::AgentSetupDecision;
 use crate::command::commands::exec_workflow::{WorkflowResumeDecision, WorkflowResumePrompt};
 use crate::command::commands::mount_scope::MountScopeDecision;
 use crate::command::commands::workflow_prerequisites::{GapChoice, ToolChoice};
@@ -185,8 +179,8 @@ impl HeadlessDefaults {
     }
 
     /// The CLI's policy when stdin is not a TTY or `--headless` is set:
-    /// squad's caution about the working tree, but the user's own host
-    /// credentials are never injected without them saying so.
+    /// squad's caution about the working tree, but an unchanged saved
+    /// workflow is resumed where it stopped.
     pub fn cli() -> Self {
         Self {
             profile: Profile::Cli,
@@ -203,24 +197,13 @@ impl HeadlessDefaults {
 
     // ─── Agent setup and auth ───────────────────────────────────────────────
 
-    /// Answer for `AgentSetupFrontend::ask_agent_setup`.
+    /// Whether an unattended run builds a missing agent image.
     ///
     /// `default_available` is consulted by the API profile alone: an HTTP
     /// caller that named an agent gets an error rather than a silent
     /// substitution when the default is not there to fall back to.
-    pub fn agent_setup(&self, default_available: bool) -> AgentSetupDecision {
-        match self.profile {
-            Profile::Api if !default_available => AgentSetupDecision::Abort,
-            _ => AgentSetupDecision::Setup,
-        }
-    }
-
-    /// Answer for `AgentAuthFrontend::ask_agent_auth_consent`.
-    pub fn agent_auth_consent(&self) -> AgentAuthDecision {
-        match self.profile {
-            Profile::Api | Profile::Squad => AgentAuthDecision::Accept,
-            Profile::Cli => AgentAuthDecision::DeclineOnce,
-        }
+    pub fn agent_setup(&self, default_available: bool) -> bool {
+        !matches!(self.profile, Profile::Api) || default_available
     }
 
     // ─── Workflow ───────────────────────────────────────────────────────────
@@ -386,11 +369,6 @@ impl HeadlessDefaults {
         true
     }
 
-    /// Answer for `ReadyFrontend::ask_run_audit_on_template`.
-    pub fn run_audit_on_template(&self) -> bool {
-        false
-    }
-
     // ─── Clean ──────────────────────────────────────────────────────────────
 
     /// Answer for `CleanCommandFrontend::confirm_deletion`.
@@ -419,6 +397,14 @@ impl HeadlessDefaults {
     /// invocation distinguishes a feature from a bug.
     pub fn spec_kind(&self) -> WorkItemKind {
         WorkItemKind::Task
+    }
+
+    // ─── Queue ──────────────────────────────────────────────────────────────
+
+    /// Answer for `CommandFrontend::confirm_queue_checkout` (and a `--json`
+    /// `queue pick`): a fresh clone never touches the user's checkout.
+    pub fn queue_checkout(&self) -> crate::command::worker::queue_source::CheckoutChoice {
+        crate::command::worker::queue_source::CheckoutChoice::FreshClone
     }
 
     // ─── Workflow prerequisites (WI 0149) ───────────────────────────────────
@@ -493,9 +479,6 @@ mod tests {
             row("agent_setup(unavailable)", &|p| {
                 format!("{:?}", p.agent_setup(false))
             }),
-            row("agent_auth_consent", &|p| {
-                format!("{:?}", p.agent_auth_consent())
-            }),
             row("confirm_resume", &|p| format!("{:?}", p.confirm_resume())),
             row("yolo_tick", &|p| format!("{:?}", p.yolo_tick())),
             row("pre_worktree_uncommitted_files", &|p| {
@@ -528,14 +511,12 @@ mod tests {
             row("create_dockerfile", &|p| {
                 format!("{:?}", p.create_dockerfile())
             }),
-            row("run_audit_on_template", &|p| {
-                format!("{:?}", p.run_audit_on_template())
-            }),
             row("confirm_deletion", &|p| {
                 format!("{:?}", p.confirm_deletion())
             }),
             row("delete_task_dir", &|p| format!("{:?}", p.delete_task_dir())),
             row("spec_kind", &|p| format!("{:?}", p.spec_kind())),
+            row("queue_checkout", &|p| format!("{:?}", p.queue_checkout())),
             row("prerequisite_credential_use", &|p| {
                 format!("{:?}", p.prerequisite_credential_use())
             }),
@@ -570,9 +551,8 @@ mod tests {
                 "mount_scope",
                 ["MountGitRoot", "MountCurrentDirOnly", "MountGitRoot"],
             ),
-            ("agent_setup(available)", ["Setup", "Setup", "Setup"]),
-            ("agent_setup(unavailable)", ["Abort", "Setup", "Setup"]),
-            ("agent_auth_consent", ["Accept", "Accept", "DeclineOnce"]),
+            ("agent_setup(available)", ["true", "true", "true"]),
+            ("agent_setup(unavailable)", ["false", "true", "true"]),
             ("confirm_resume", ["true", "false", "false"]),
             ("yolo_tick", ["Continue", "Continue", "Continue"]),
             (
@@ -603,10 +583,10 @@ mod tests {
             ("work_items_setup", ["None", "None", "None"]),
             ("dockerfile_setup", ["CreateNew", "CreateNew", "CreateNew"]),
             ("create_dockerfile", ["true", "true", "true"]),
-            ("run_audit_on_template", ["false", "false", "false"]),
             ("confirm_deletion", ["false", "false", "false"]),
             ("delete_task_dir", ["false", "false", "false"]),
             ("spec_kind", ["Task", "Task", "Task"]),
+            ("queue_checkout", ["FreshClone", "FreshClone", "FreshClone"]),
             ("prerequisite_credential_use", ["Deny", "Deny", "Deny"]),
             ("prerequisite_unresolved(static)", ["Fail", "Fail", "Fail"]),
             ("prerequisite_unresolved(assumed)", ["Warn", "Warn", "Warn"]),

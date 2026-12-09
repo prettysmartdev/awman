@@ -7,13 +7,15 @@ pub(super) async fn run(
     frontend: &mut dyn NewCommandFrontend,
 ) -> Result<NewOutcome, CommandError> {
     const LABEL: &str = "new workflow";
-    command.engines.require_container_runtime()?;
-    let title = f
-        .input
-        .title(f.non_interactive, || frontend.ask_workflow_title())?;
+    require_authoring_runtime(&command.engines, LABEL, frontend)?;
+    // Admit the launch before any question, and before the seed exists
+    // (WI 0118): nothing it decides depends on the answers.
+    let prepared = prepare_new(command, LABEL, f.global, frontend).await?;
+    let headless = command.modes.non_interactive;
+    let title = f.input.title(headless, || frontend.ask_workflow_title())?;
     let summary = f
         .input
-        .summary(f.non_interactive, || frontend.ask_workflow_summary())?;
+        .summary(headless, || frontend.ask_workflow_summary())?;
     let name = crate::command::work_item::spec_service::slugify(&title);
     // Project-owned setup keeps its workflows in the project folder's
     // `.awman/workflows`; nothing is written to a bound repository.
@@ -41,12 +43,10 @@ pub(super) async fn run(
         }
     };
     let root = if f.global {
-        crate::data::fs::data_paths::data_home(command.session.env())?
+        crate::data::fs::data_paths::data_home(command.session.env())?.into()
     } else {
         setup.path().to_path_buf()
     };
-    // Admit the launch before the seed exists (WI 0118).
-    let prepared = prepare_new(command, LABEL, frontend)?;
     require_destination(&prepared, f.global, &path, LABEL, frontend)?;
     let created_dirs = missing_dirs(&dir);
     write_seed(&root, &path, &seed)?;
@@ -55,12 +55,7 @@ pub(super) async fn run(
         crate::data::fs::edit_target::ArtifactKind::Workflow,
         &path,
         f.global,
-        NewSession {
-            headless: f.non_interactive,
-            yolo: f.yolo,
-            yolo_authorized: f.yolo_authorized,
-            summary,
-        },
+        summary,
         prepared,
         CreatedSeed {
             files: vec![(path.clone(), seed.into_bytes())],

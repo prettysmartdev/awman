@@ -33,6 +33,8 @@ pub struct WorktreeEntry {
     pub bare: bool,
     /// Git reports the registration as stale (its directory is gone).
     pub prunable: bool,
+    /// Git protects this checkout from removal until explicitly unlocked.
+    pub locked: bool,
 }
 
 /// Result of [`GitEngine::fetch_local_branch_ff`].
@@ -240,6 +242,7 @@ pub(super) fn parse_worktree_entries(stdout: &[u8]) -> Vec<WorktreeEntry> {
                 branch: None,
                 bare: false,
                 prunable: false,
+                locked: false,
             });
         } else if let Some(entry) = current.as_mut() {
             if let Some(branch) = field.strip_prefix(b"branch ") {
@@ -254,6 +257,8 @@ pub(super) fn parse_worktree_entries(stdout: &[u8]) -> Vec<WorktreeEntry> {
                 entry.bare = true;
             } else if field == b"prunable" || field.starts_with(b"prunable ") {
                 entry.prunable = true;
+            } else if field == b"locked" || field.starts_with(b"locked ") {
+                entry.locked = true;
             }
         }
     }

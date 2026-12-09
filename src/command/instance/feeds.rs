@@ -2,7 +2,7 @@
 //! design D9): `TabCommandFeeds` (formerly `frontend::tui::tabs::TabSharedState`,
 //! re-exported there under its old name), `ContainerSlotEvent`,
 //! `ContainerSlotIo`, `ContainerLifecycle`, `SharedWorkflowPresentation`,
-//! `AgentSignals`, the yolo/status/dashboard/ACP feeds and `TabFeeds` (the
+//! `AgentSignals`, the yolo/status/dashboard feeds and `TabFeeds` (the
 //! per-tab consumer bundle).
 //!
 //! Layer 2: these carry channel ends and shared handles, so they are not wire
@@ -21,7 +21,6 @@ use crate::data::launch_metadata::{LaunchId, LaunchMetadata};
 use crate::data::message::{UserMessage, UserMessageSink};
 use crate::data::program_status::EffectiveStatus;
 use crate::data::workflow_state::WorkflowState;
-use crate::engine::acp::{PermissionRequest, SessionUpdate};
 use crate::engine::agent_runtime::execution::StuckEvent;
 use crate::engine::git::GitDiffSummary;
 use tokio_util::sync::CancellationToken;
@@ -201,53 +200,6 @@ impl AgentSignals {
 /// Shared TUI context for `agents status`. The event loop refreshes this on
 /// every tick so the watch loop always sees live tab data.
 pub type SharedTuiContext = Arc<Mutex<crate::command::commands::agents::AgentsTuiContext>>;
-
-/// Upper bound on the rendered ACP update history kept per slot. Once full,
-/// the oldest entry is dropped as new ones arrive — a plain ring buffer.
-/// There is no raw terminal scrollback to fall back on for an ACP window, so
-/// this cap is the only backstop against unbounded growth.
-pub const ACP_HISTORY_LIMIT: usize = 2000;
-
-/// The producer half of an ACP (Agent Client Protocol) agent window.
-///
-/// Unlike a stdio slot there is no raw terminal byte stream and no vt100
-/// grid: the agent speaks structured [`SessionUpdate`] frames, which are kept
-/// here as a bounded history. A pending permission request is parked here
-/// while its modal is open.
-///
-/// The feed is shared (`Arc<Mutex<…>>`, see [`SharedAcpFeed`]) between the
-/// ACP frontend running on the engine task, which appends updates in
-/// `render_update`, and every view presenting the slot, which reads the
-/// history to draw the window on its next frame. Per-view navigation (the
-/// list scroll offset) is presenter state and lives with each view, never
-/// here, so two views of one slot scroll independently (WI 0142 D9).
-#[derive(Debug, Default)]
-pub struct AcpFeed {
-    /// Rendered update history, oldest first. Bounded to [`ACP_HISTORY_LIMIT`]
-    /// entries (a ring buffer).
-    pub history: std::collections::VecDeque<SessionUpdate>,
-    /// The permission request currently awaiting a user decision, if any. Set
-    /// when the modal opens and cleared when it resolves.
-    pub pending_permission: Option<PermissionRequest>,
-}
-
-impl AcpFeed {
-    /// Append an update, enforcing the [`ACP_HISTORY_LIMIT`] ring-buffer cap.
-    pub fn push_update(&mut self, update: SessionUpdate) {
-        self.history.push_back(update);
-        while self.history.len() > ACP_HISTORY_LIMIT {
-            self.history.pop_front();
-        }
-    }
-}
-
-/// Cross-thread handle to an ACP window's [`AcpFeed`]. Held by both the
-/// presenting slot (UI thread) and the ACP frontend (engine task).
-pub type SharedAcpFeed = Arc<Mutex<AcpFeed>>;
-
-/// Former names of [`AcpFeed`] / [`SharedAcpFeed`], kept for existing callers.
-pub type AcpSlotState = AcpFeed;
-pub type SharedAcpState = SharedAcpFeed;
 
 /// The agent window's PTY size `(cols, rows)` for one tab, as its presenting
 /// frontend last reported it (D8: the frontend chooses the size; the engine

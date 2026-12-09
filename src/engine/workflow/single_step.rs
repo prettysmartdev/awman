@@ -6,6 +6,7 @@
 //! code did before the move; methods it defines are `pub(super)` so the
 //! other halves of the engine can still call them.
 
+use super::factory::succeeded;
 use super::*;
 
 /// Resolved inputs for one launch. Scheduling and frontend notifications stay
@@ -82,7 +83,7 @@ impl WorkflowEngine {
     /// container; record Failed and attempt to save it before returning the
     /// factory error. A failed save is logged and resume handles the prior
     /// interrupted Running checkpoint.
-    pub(super) fn spawn_prepared_step(
+    pub(super) async fn spawn_prepared_step(
         &mut self,
         step: &WorkflowStep,
         prepared: PreparedStepLaunch,
@@ -90,11 +91,11 @@ impl WorkflowEngine {
         self.state
             .set_status(&step.name, StepState::Running { container_id: None });
         self.persist()?;
-        let execution = match self.agent_factory.execution_for_step(
-            step,
-            &self.session,
-            &prepared.runtime,
-        ) {
+        let execution = match self
+            .agent_factory
+            .execution_for_step(step, &self.session, &prepared.runtime)
+            .await
+        {
             Ok(execution) => execution,
             Err(error) => {
                 self.state.set_status(
@@ -166,13 +167,13 @@ impl WorkflowEngine {
             // A cancel that lands while the step was failing wins: no auth
             // retry, no abort_on_failure, no unattended retry.
             if self.cancel_requested() {
-                return Ok(IterationOutcome::Ended(self.cancel_run()?));
+                return Ok(IterationOutcome::Ended(self.cancel_run().await?));
             }
 
             let progress = self.workflow_progress_info();
             self.frontend.report_workflow_progress(&progress);
 
-            if exit_code != -1 && self.recover_auth_failure(&outcome.step_name)? {
+            if exit_code != -1 && self.recover_auth_failure(&outcome.step_name).await? {
                 self.state
                     .set_status(&outcome.step_name, StepState::Pending);
                 self.persist()?;
@@ -273,7 +274,7 @@ impl WorkflowEngine {
                 .expect("launch_step stored execution");
             let result = exec.wait().await;
             self.agent_factory
-                .execution_finished(exec.handle().clone())
+                .execution_finished(exec.handle().clone(), succeeded(&result))
                 .await;
             result
         };
@@ -298,7 +299,7 @@ impl WorkflowEngine {
             .report_step_launching(&step.name, prepared.attempt);
         self.frontend
             .report_step_status(&step, WorkflowStepStatus::Running);
-        let launch = match self.spawn_prepared_step(&step, prepared) {
+        let launch = match self.spawn_prepared_step(&step, prepared).await {
             Ok(launch) => launch,
             Err(error) => {
                 if matches!(
@@ -332,6 +333,8 @@ impl WorkflowEngine {
             stuck: false,
             yolo_deadline: None,
             countdown_kind: CountdownKind::StuckStep,
+            countdown_deferred: false,
+            countdown_dismissed_for: None,
             output_watch: None,
             last_report: None,
             reported_problem: None,
@@ -444,7 +447,9 @@ impl WorkflowEngine {
         let factory = self.agent_factory.clone();
         tokio::spawn(async move {
             let result = exec.wait().await;
-            factory.execution_finished(exec.handle().clone()).await;
+            factory
+                .execution_finished(exec.handle().clone(), succeeded(&result))
+                .await;
             let _ = wait_tx.send((exec, result));
         });
 
@@ -469,7 +474,7 @@ impl WorkflowEngine {
                 // already exited is finalised first.
                 _ = cancel.cancelled() => {
                     self.kill_current_container(&cancel_handle);
-                    return Ok(InterruptibleStepResult::WorkflowEnded(self.cancel_run()?));
+                    return Ok(InterruptibleStepResult::WorkflowEnded(self.cancel_run().await?));
                 }
                 Some(event) = Self::recv_stuck(&mut stuck_rx) => {
                     match event {

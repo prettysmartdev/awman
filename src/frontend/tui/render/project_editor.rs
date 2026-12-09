@@ -9,7 +9,10 @@ use crate::data::project::{
 use crate::frontend::tui::dialogs::project_editor::{
     display_value, DetailRow, ProjectDeleteConfirm, ProjectEditor, Screen, TextTarget,
 };
+use crate::frontend::tui::project_remediation::with_remediation;
 use crate::frontend::tui::text_edit::TextEdit;
+
+mod details;
 
 const HEADING: &str = "§ ";
 
@@ -18,6 +21,29 @@ fn scope_label(scope: BindingMountScope) -> &'static str {
         BindingMountScope::GitRoot => "Git root",
         BindingMountScope::Directory => "directory only",
     }
+}
+/// The repository menu's actions with their help text, in menu order (the
+/// order `ProjectEditor::repository_action` indexes).
+fn repository_actions(primary: bool, scope: BindingMountScope) -> [(String, &'static str); 3] {
+    [
+        (
+            if primary {
+                "Primary repository ✓"
+            } else {
+                "Make primary repository"
+            }
+            .into(),
+            "The default working directory for new sessions.",
+        ),
+        (
+            format!("Mount scope: {}", scope_label(scope)),
+            "Choose this directory only or the full Git root.",
+        ),
+        (
+            "Remove from project".into(),
+            "Keeps the repository and its files on disk.",
+        ),
+    ]
 }
 fn setup_label(source: SetupSource) -> &'static str {
     match source {
@@ -37,26 +63,9 @@ fn body(editor: &ProjectEditor) -> (Vec<String>, usize) {
             lines.push(String::new());
             lines.push("Choose how this repository is used by the project.".into());
             lines.push(String::new());
-            let actions = [
-                (
-                    if primary {
-                        "Primary repository ✓"
-                    } else {
-                        "Make primary repository"
-                    }
-                    .to_string(),
-                    "The default working directory for new sessions.".to_string(),
-                ),
-                (
-                    format!("Mount scope: {}", scope_label(scope)),
-                    "Choose this directory only or the full Git root.".to_string(),
-                ),
-                (
-                    "Remove from project".to_string(),
-                    "Keeps the repository and its files on disk.".to_string(),
-                ),
-            ];
-            for (i, (label, description)) in actions.into_iter().enumerate() {
+            for (i, (label, description)) in
+                repository_actions(primary, scope).into_iter().enumerate()
+            {
                 if i == editor.repository_action {
                     cursor_line = lines.len();
                 }
@@ -122,11 +131,6 @@ fn body(editor: &ProjectEditor) -> (Vec<String>, usize) {
                                 if new { " [new]" } else { "" },
                             ));
                             lines.push(format!("    mount scope: {}", scope_label(scope)));
-                            if selected && editor.may_edit_metadata() {
-                                lines.push(
-                                    "    [Enter] Repository settings   [p] Make primary".into(),
-                                );
-                            }
                             lines.push(String::new());
                         }
                         issues(editor, &ProjectEditorField::Repo(index), &mut lines);
@@ -205,7 +209,11 @@ fn hint(editor: &ProjectEditor, action: ProjectManagementAction) -> String {
 
 fn issues(editor: &ProjectEditor, field: &ProjectEditorField, lines: &mut Vec<String>) {
     for issue in editor.issues_for(field) {
-        lines.push(format!("    ! {} ({})", issue.message, issue.code));
+        lines.push(format!(
+            "    ! {} ({})",
+            with_remediation(&issue.message, issue.code),
+            issue.code
+        ));
     }
 }
 
@@ -263,7 +271,11 @@ fn review_lines(editor: &ProjectEditor, lines: &mut Vec<String>) {
     if !editor.issues.is_empty() {
         lines.push(format!("{HEADING}Problems"));
         for issue in &editor.issues {
-            lines.push(format!("! {} ({})", issue.message, issue.code));
+            lines.push(format!(
+                "! {} ({})",
+                with_remediation(&issue.message, issue.code),
+                issue.code
+            ));
         }
         lines.push(String::new());
     }
@@ -383,7 +395,11 @@ fn approval_lines(editor: &ProjectEditor, lines: &mut Vec<String>) {
         lines.push(String::new());
         lines.push(format!("{HEADING}Problems"));
         for issue in &review.issues {
-            lines.push(format!("! {} ({})", issue.message, issue.code));
+            lines.push(format!(
+                "! {} ({})",
+                with_remediation(&issue.message, issue.code),
+                issue.code
+            ));
         }
     }
     if !editor.approve_offered() {
@@ -450,10 +466,9 @@ fn styled(line: String) -> Line<'static> {
 
 /// Lines `text` occupies when wrapped at `width`.
 fn wrapped_rows(lines: &[Line], width: u16) -> usize {
-    lines
-        .iter()
-        .map(|line| line.width().max(1).div_ceil(width.max(1) as usize))
-        .sum()
+    Paragraph::new(lines.to_vec())
+        .wrap(Wrap { trim: false })
+        .line_count(width.max(1))
 }
 
 fn input_box(edit: &TextEdit, area: Rect, frame: &mut Frame) {
@@ -498,6 +513,13 @@ fn dialog_area(area: Rect, max_height: u16) -> Rect {
 }
 
 pub(super) fn render_editor(editor: &ProjectEditor, busy: bool, area: Rect, frame: &mut Frame) {
+    if editor.screen == Screen::Details
+        && !editor.confirm_discard
+        && ((area.width >= 94 && area.height >= 18) || (area.width >= 50 && area.height >= 24))
+    {
+        details::render(editor, busy, area, frame);
+        return;
+    }
     if editor.screen == Screen::Settings
         && !editor.confirm_discard
         && area.width >= 65
@@ -564,7 +586,16 @@ pub(super) fn render_editor(editor: &ProjectEditor, busy: bool, area: Rect, fram
     } else {
         body(editor)
     };
-    let text: Vec<Line> = lines.into_iter().map(styled).collect();
+    let cursor_line = lines
+        .iter()
+        .take(cursor_line)
+        .map(|line| line.split('\n').count())
+        .sum::<usize>();
+    let text: Vec<Line> = lines
+        .into_iter()
+        .flat_map(|line| line.split('\n').map(str::to_owned).collect::<Vec<_>>())
+        .map(styled)
+        .collect();
     let rows = wrapped_rows(&text, body_area.width);
     let cursor_rows = wrapped_rows(&text[..cursor_line.min(text.len())], body_area.width);
     let mut scroll = editor.scroll as usize;

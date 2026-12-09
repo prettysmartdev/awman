@@ -25,6 +25,8 @@ pub(crate) struct Store {
         Mutex<HashMap<String, crate::data::config::image_source::ImageSourceSpec>>,
     pub built: Mutex<Vec<String>>,
     pub source_build_recipes: Mutex<Vec<(BuildTarget, String)>>,
+    pub source_build_requests: Mutex<Vec<BuildRequest>>,
+    pub source_build_ignores: Mutex<Vec<Option<Vec<u8>>>>,
     pub imports: Mutex<Vec<String>>,
     pub import_requests: Mutex<Vec<ImageImportRequest>>,
     pub fail_build: std::sync::atomic::AtomicBool,
@@ -34,6 +36,8 @@ pub(crate) struct Store {
     pub import_entered: tokio::sync::Notify,
     pub release_import: (Mutex<bool>, std::sync::Condvar),
     pub hold_import: std::sync::atomic::AtomicBool,
+    /// The runtime's image store cannot be read.
+    pub store_unreadable: std::sync::atomic::AtomicBool,
 }
 pub(crate) fn identity(reference: &str) -> ImageIdentity {
     ImageIdentity {
@@ -206,6 +210,16 @@ impl LocalImageBuilder for Store {
             request.target.clone(),
             std::fs::read_to_string(&request.dockerfile).unwrap_or_default(),
         ));
+        self.source_build_requests
+            .lock()
+            .unwrap()
+            .push(request.clone());
+        let mut ignore = request.dockerfile.as_os_str().to_owned();
+        ignore.push(".dockerignore");
+        self.source_build_ignores
+            .lock()
+            .unwrap()
+            .push(std::fs::read(std::path::Path::new(&ignore)).ok());
         if self.fail_build.load(std::sync::atomic::Ordering::SeqCst) {
             return Err(EngineError::ImageBuildExitNonzero {
                 tag: request.reference.clone(),
@@ -231,6 +245,27 @@ impl LocalImageBuilder for Store {
     }
 }
 impl AgentRuntimeEngine for Store {
+    fn remove_agent_checked(
+        &self,
+        handle: &crate::data::session::AgentHandle,
+        execution: &str,
+    ) -> Result<(), crate::engine::error::EngineError> {
+        let _ = (handle, execution);
+        Err(crate::engine::error::EngineError::NotImplemented(
+            "identity-checked agent removal",
+        ))
+    }
+    fn import_image_in(
+        &self,
+        request: &crate::engine::agent_runtime::ImageImportRequest,
+        env: &crate::data::config::env::EnvSnapshot,
+        sink: &mut dyn crate::data::message::UserMessageSink,
+        cancel: &crate::engine::oci::CancelToken,
+    ) -> Result<crate::engine::agent_runtime::ImportedImage, crate::engine::error::EngineError>
+    {
+        let _ = env;
+        self.import_image_cancellable(request, sink, cancel)
+    }
     fn inspect_image(
         &self,
         tag: &str,
@@ -283,10 +318,31 @@ impl AgentRuntimeEngine for Store {
     fn is_available(&self) -> bool {
         true
     }
+    fn probe_agent_cli_version(
+        &self,
+        _tag: &str,
+        _pin: &crate::engine::agent::definition::CliMajorRequirement,
+    ) -> crate::engine::container::agent_version::CliVersionStatus {
+        crate::engine::container::agent_version::CliVersionStatus::Unknown {
+            reason: format!("{} cannot probe images", self.runtime_name()),
+        }
+    }
     fn image_exists(&self, tag: &str) -> Result<bool, EngineError> {
+        if self
+            .store_unreadable
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(EngineError::Other("image store unreadable".into()));
+        }
         Ok(self.installed.lock().unwrap().contains_key(tag))
     }
     fn image_identity(&self, tag: &str) -> Result<Option<ImageIdentity>, EngineError> {
+        if self
+            .store_unreadable
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(EngineError::Other("image store unreadable".into()));
+        }
         Ok(self.installed.lock().unwrap().get(tag).cloned())
     }
     fn image_matches_source(&self, request: &ImageImportRequest) -> Result<bool, EngineError> {
@@ -502,6 +558,7 @@ async fn repeated_launch_ready_and_preflight_reuse_current_images_without_import
     let mut first = preparer(&s, store.clone(), true, source.clone());
     let policy = first
         .missing_image_policy(&tag, "claude", BuildPolicy::CheckOnly)
+        .await
         .unwrap();
     assert_eq!(policy, BuildPolicy::SessionSetup);
     let mut initial = ProgressSink::default();
@@ -552,6 +609,7 @@ async fn repeated_launch_ready_and_preflight_reuse_current_images_without_import
             let mut prep = preparer(&s, store.clone(), true, source.clone());
             assert_eq!(
                 prep.missing_image_policy(&tag, "claude", BuildPolicy::CheckOnly)
+                    .await
                     .unwrap(),
                 BuildPolicy::SessionSetup
             );
@@ -794,8 +852,8 @@ async fn reuse_never_hides_changed_sources_content_receipts_or_explicit_refresh(
     s.finish();
 }
 
-#[test]
-fn missing_image_policy_preserves_installed_disabled_and_unconfigured_behavior() {
+#[tokio::test]
+async fn missing_image_policy_preserves_installed_disabled_and_unconfigured_behavior() {
     use crate::data::config::image_source::ImageSourceSpec;
     let s = TestSandbox::for_test(TestCase::component("engine::image_prep::contracts::missing_image_policy_preserves_installed_disabled_and_unconfigured_behavior"));
     let store = Arc::new(Store::default());
@@ -821,7 +879,7 @@ fn missing_image_policy_preserves_installed_disabled_and_unconfigured_behavior()
                 let mut prep = preparer(&s, store.clone(), enabled, source.clone());
                 for fallback in [BuildPolicy::CheckOnly, BuildPolicy::ImportOnly] {
                     assert_eq!(
-                        prep.missing_image_policy(&tag, "claude", fallback).unwrap(),
+                        prep.missing_image_policy(&tag, "claude", fallback).await.unwrap(),
                         if enabled && source.is_some() && (!installed || matches!(source, Some(crate::data::config::image_source::ImageSourceSpec::AppleStore { .. }) | Some(crate::data::config::image_source::ImageSourceSpec::DockerStore { .. }))) {
                             BuildPolicy::SessionSetup
                         } else {
@@ -838,13 +896,15 @@ fn missing_image_policy_preserves_installed_disabled_and_unconfigured_behavior()
 }
 
 fn build_spec(s: &TestSandbox, tag: &str, inputs: &str) -> ImageBuildSpec {
-    ImageBuildSpec {
-        request: BuildRequest::runtime(tag, &s.work().join("Dockerfile.dev"), &s.work(), false),
-        store: BuildStoreKey::AppleLocal,
-        inputs: crate::data::image_inputs::InputsHash::from_label(inputs),
-        repo: crate::data::image_inputs::RepoKey::from_label("example.test/team/repo"),
-        force: false,
-    }
+    crate::engine::agent::image_freshness::StagedBuild::unstaged(
+        BuildRequest::runtime(tag, &s.work().join("Dockerfile.dev"), &s.work(), false),
+        crate::data::image_inputs::InputsHash::from_label(inputs),
+    )
+    .spec(
+        &BuildStoreKey::AppleLocal,
+        &crate::data::image_inputs::RepoKey::from_label("example.test/team/repo"),
+        false,
+    )
 }
 
 #[test]
@@ -896,6 +956,43 @@ impl ImagePreparationSink for WaitSink {
 }
 
 #[tokio::test]
+async fn a_cancelled_lease_wait_is_an_acquisition_cancellation() {
+    let s = TestSandbox::for_test(TestCase::component(
+        "engine::image_prep::contracts::a_cancelled_lease_wait_is_an_acquisition_cancellation",
+    ));
+    let store = Arc::new(Store::default());
+    let prep = preparer(&s, store.clone(), false, None);
+    let cancel = prep.cancel_token();
+    let spec = build_spec(&s, "held:latest", "inputs");
+    // Another process holds the image's build lease.
+    let _held = prep
+        .build_locks
+        .try_lock(spec.store(), "held:latest")
+        .unwrap()
+        .unwrap();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let build = tokio::spawn(async move { prep.build_if_needed(spec, &mut WaitSink(tx)).await });
+    tokio::time::timeout(std::time::Duration::from_secs(3), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    cancel.cancel();
+    let error = tokio::time::timeout(std::time::Duration::from_secs(5), build)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap_err();
+    // Typed, so a rebuild reports cancellation (exit 130), never an
+    // `image_stale` warning or a build failure.
+    assert!(
+        matches!(error, EngineError::ImageAcquisitionCancelled),
+        "{error:?}"
+    );
+    assert!(store.built.lock().unwrap().is_empty());
+    s.finish();
+}
+
+#[tokio::test]
 async fn concurrent_runtime_builds_recheck_inputs_after_the_existing_lease() {
     let s = TestSandbox::for_test(TestCase::component("engine::image_prep::contracts::concurrent_runtime_builds_recheck_inputs_after_the_existing_lease"));
     let store = Arc::new(Store::default());
@@ -904,14 +1001,14 @@ async fn concurrent_runtime_builds_recheck_inputs_after_the_existing_lease() {
     let spec = build_spec(&s, "shared:latest", "inputs");
     let held = first
         .build_locks
-        .try_lock(&spec.store, "shared:latest")
+        .try_lock(spec.store(), "shared:latest")
         .unwrap()
         .unwrap();
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let other_spec = build_spec(&s, "docker.io/library/shared:latest", "inputs");
     // Use one installed tag; aliases already share the same lock key.
     assert_eq!(
-        AgentImagePreparer::normalize_build_reference(&other_spec.request.reference),
+        AgentImagePreparer::normalize_build_reference(other_spec.reference()),
         "shared:latest"
     );
     let second_spec = build_spec(&s, "shared:latest", "inputs");
@@ -992,58 +1089,6 @@ async fn failed_rebuild_preserves_old_image_and_releases_build_lease() {
         .unwrap(),
         ImageBuildOutcome::Built
     );
-    s.finish();
-}
-
-#[tokio::test]
-async fn source_build_labels_and_reuses_matching_inputs_under_lease() {
-    let s = TestSandbox::for_test(TestCase::component(
-        "engine::image_prep::contracts::source_build_labels_and_reuses_matching_inputs_under_lease",
-    ));
-    let store = Arc::new(Store::default());
-    let mut prep = preparer(&s, store.clone(), false, None);
-    let mut spec = build_spec(&s, "source:latest", "source-inputs");
-    spec.request.target = BuildTarget::Apple;
-    let first = prep
-        .build_source_if_needed(&spec, &mut Sink::default())
-        .await
-        .unwrap();
-    assert_eq!(first.outcome, ImageBuildOutcome::Built);
-    assert!(prep
-        .build_locks
-        .try_lock(&spec.store, "source:latest")
-        .unwrap()
-        .is_none());
-    drop(first);
-    store
-        .apple_unbound
-        .store(true, std::sync::atomic::Ordering::SeqCst);
-    let second = prep
-        .build_source_if_needed(&spec, &mut Sink::default())
-        .await
-        .unwrap();
-    assert_eq!(second.outcome, ImageBuildOutcome::Reused);
-    assert_eq!(
-        second.identity.manifest_digest(),
-        built_identity().manifest_digest()
-    );
-    assert_eq!(store.built.lock().unwrap().len(), 1);
-    drop(second);
-    store
-        .source_metadata
-        .lock()
-        .unwrap()
-        .get_mut("source:latest")
-        .unwrap()
-        .manifest_digest = None;
-    let legacy = prep
-        .build_source_if_needed(&spec, &mut Sink::default())
-        .await
-        .unwrap();
-    assert_eq!(legacy.outcome, ImageBuildOutcome::Built);
-    assert_eq!(legacy.identity, built_identity());
-    assert_eq!(store.built.lock().unwrap().len(), 2);
-    drop(legacy);
     s.finish();
 }
 
@@ -1169,24 +1214,25 @@ async fn builtin_local_builders_use_the_project_tag_for_agent_images() {
         ));
         let store = Arc::new(Store::default());
         let mut prep = preparer(&s, store.clone(), true, Some(source.clone()));
-        let project_tag = project_image_tag(&s.work());
-        let agent_tag = agent_image_tag(&s.work(), "claude");
-        std::fs::write(
-            s.work().join(".awman/Dockerfile.claude"),
-            format!("FROM {project_tag}\nRUN true\n"),
-        )
-        .unwrap();
+        // A paused squad task can retain the old shared workspace base name.
+        let root = s.work().join("tasks/fix-main-ci/workspace");
+        std::fs::create_dir_all(root.join(".awman")).unwrap();
+        std::fs::write(root.join("Dockerfile.dev"), "FROM scratch\n").unwrap();
+        prep.context.git_root = root.clone();
+        prep.context.project_dockerfile = root.join("Dockerfile.dev");
+        let project_tag = project_image_tag(&root);
+        let agent_tag = agent_image_tag(&root, "claude");
+        let recipe = "FROM awman-workspace:latest\nRUN true\n";
+        std::fs::write(root.join(".awman/Dockerfile.claude"), recipe).unwrap();
+        let ignore = b"private-input\n";
+        std::fs::write(root.join(".awman/Dockerfile.claude.dockerignore"), ignore).unwrap();
 
         let result = prep
             .prepare(
                 &AgentImageRequest {
                     tag: &agent_tag,
                     agent: "claude",
-                    policy: BuildPolicy::Ready {
-                        build: true,
-                        no_cache: false,
-                        refresh: false,
-                    },
+                    policy: BuildPolicy::SessionSetup,
                 },
                 &mut Sink::default(),
             )
@@ -1199,69 +1245,208 @@ async fn builtin_local_builders_use_the_project_tag_for_agent_images() {
             continue;
         }
         assert_eq!(result.build, StepStatus::Done, "{source:?}");
-        let recipes = store.source_build_recipes.lock().unwrap();
-        assert_eq!(recipes.len(), 2, "{source:?}");
-        assert_eq!(recipes[1].1, format!("FROM {project_tag}\nRUN true\n"));
-        assert!(match (&source, &recipes[1].0) {
-            (ImageSourceSpec::AppleStore { .. }, BuildTarget::Apple) => true,
-            (ImageSourceSpec::DockerStore { .. }, BuildTarget::Docker { endpoint }) => {
-                endpoint == docker_host
+        {
+            let recipes = store.source_build_recipes.lock().unwrap();
+            assert_eq!(recipes.len(), 2, "{source:?}");
+            {
+                // Base and agent alike build a private staged copy of the
+                // bytes their inputs label hashes, never the live recipe.
+                let requests = store.source_build_requests.lock().unwrap();
+                for request in requests.iter() {
+                    assert_eq!(
+                        request.dockerfile.parent(),
+                        Some(s.root().join("data/image-recipes").as_path()),
+                        "{} must build a staged copy",
+                        request.reference
+                    );
+                    assert_eq!(
+                        request.staged_recipe.as_deref(),
+                        Some(request.dockerfile.as_path())
+                    );
+                }
+                assert_eq!(
+                    requests[0].labels[crate::data::image_inputs::INPUTS_LABEL],
+                    crate::data::image_inputs::project_inputs(
+                        Some(b"FROM scratch\n"),
+                        &crate::data::image_inputs::DirBuildContext::new(&root),
+                    )
+                    .hash
+                    .as_str(),
+                    "the base label hashes the staged bytes"
+                );
             }
-            _ => false,
-        });
+            assert_eq!(recipes[0].1, "FROM scratch\n");
+            assert_eq!(recipes[1].1, format!("FROM {project_tag}\nRUN true\n"));
+            assert_eq!(
+                store.source_build_ignores.lock().unwrap()[1].as_deref(),
+                Some(ignore.as_slice()),
+                "the staged build must retain the recipe's ignore policy"
+            );
+            {
+                let requests = store.source_build_requests.lock().unwrap();
+                assert_eq!(requests[1].context, root);
+                assert_eq!(
+                    requests[1].dockerfile.parent(),
+                    Some(s.root().join("data/image-recipes").as_path()),
+                    "stage outside the build context in private awman storage"
+                );
+                assert!(
+                    !requests[1].dockerfile.exists(),
+                    "temporary recipe is removed"
+                );
+                let mut staged_ignore = requests[1].dockerfile.as_os_str().to_owned();
+                staged_ignore.push(".dockerignore");
+                assert!(!std::path::Path::new(&staged_ignore).exists());
+            }
+            assert_eq!(
+                std::fs::read_to_string(root.join(".awman/Dockerfile.claude")).unwrap(),
+                recipe,
+                "binding the build must not overwrite the saved recipe"
+            );
+            assert_eq!(
+                store.built.lock().unwrap().as_slice(),
+                [project_tag.clone(), agent_tag.clone()],
+                "build the task base before its agent"
+            );
+            assert_eq!(
+                store.imports.lock().unwrap().as_slice(),
+                std::slice::from_ref(&agent_tag)
+            );
+            let metadata = store.source_metadata.lock().unwrap();
+            assert_eq!(
+                metadata[&agent_tag].labels[crate::data::image_inputs::INPUTS_LABEL],
+                crate::data::image_inputs::agent_inputs_hash(
+                    recipe.as_bytes(),
+                    &metadata[&project_tag].id
+                )
+                .as_str(),
+                "freshness must hash the saved recipe, not its temporary build copy"
+            );
+            assert!(match (&source, &recipes[1].0) {
+                (ImageSourceSpec::AppleStore { .. }, BuildTarget::Apple) => true,
+                (ImageSourceSpec::DockerStore { .. }, BuildTarget::Docker { endpoint }) => {
+                    endpoint == docker_host
+                }
+                _ => false,
+            });
+        }
+        let reused = prep
+            .prepare(
+                &AgentImageRequest {
+                    tag: &agent_tag,
+                    agent: "claude",
+                    policy: BuildPolicy::SessionSetup,
+                },
+                &mut Sink::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(reused.build, StepStatus::Skipped);
+        assert_eq!(store.built.lock().unwrap().len(), 2);
+        assert_eq!(store.imports.lock().unwrap().len(), 1);
         s.finish();
     }
 }
 
-#[test]
-fn build_labels_use_layer_zero_hashes_and_explicit_lease_inputs() {
-    use crate::data::image_inputs::*;
-    let s = TestSandbox::for_test(TestCase::component("engine::image_prep::contracts::build_labels_use_layer_zero_hashes_and_explicit_lease_inputs"));
-    std::fs::write(
-        s.work().join("Dockerfile.dev"),
-        "FROM scratch\nCOPY tool /tool\n",
-    )
-    .unwrap();
-    std::fs::write(s.work().join("tool"), "one").unwrap();
-    let env = crate::data::config::env::EnvSnapshot::from_full_env(Default::default());
-    let request = BuildRequest::runtime(
-        "project:latest",
-        &s.work().join("Dockerfile.dev"),
-        &s.work(),
-        false,
-    );
-    let first =
-        super::freshness::label_build(&request, &env, |_| panic!("project has no base lookup"))
-            .unwrap();
-    let expected = project_inputs(
-        Some(b"FROM scratch\nCOPY tool /tool\n"),
-        &DirBuildContext::new(s.work()),
-    )
-    .hash;
-    assert_eq!(first.labels[INPUTS_LABEL], expected.as_str());
-    assert_eq!(first.labels[REPO_LABEL], RepoKey::local(&s.work()).as_str());
-    std::fs::write(s.work().join("tool"), "two").unwrap();
-    let changed = super::freshness::label_build(&request, &env, |_| Ok(None)).unwrap();
-    assert_ne!(first.labels[INPUTS_LABEL], changed.labels[INPUTS_LABEL]);
-    std::fs::create_dir_all(s.work().join(".awman")).unwrap();
-    let agent_file = s.work().join(".awman/Dockerfile.claude");
-    std::fs::write(&agent_file, "FROM project:latest\n").unwrap();
-    let request = BuildRequest::runtime("agent:latest", &agent_file, &s.work(), false);
-    let labels = super::freshness::label_build(&request, &env, |_| Ok(Some("project-id".into())))
-        .unwrap()
-        .labels;
+/// Round 6 finding 9: the local builder's check of what is installed under
+/// the tag runs on the blocking pool and fails closed. A failed lookup is
+/// neither "not installed" (which would re-import) nor reusable.
+#[tokio::test]
+async fn an_unreadable_installed_image_fails_local_preparation_closed() {
+    use crate::data::config::image_source::ImageSourceSpec;
+    let s = TestSandbox::for_test(TestCase::component(
+        "engine::image_prep::contracts::an_unreadable_installed_image_fails_local_preparation_closed",
+    ));
+    let store = Arc::new(Store::default());
+    let source = Some(ImageSourceSpec::AppleStore { reference: None });
+    let tag = crate::data::image_tags::agent_image_tag(&s.work(), "claude");
+    let request = AgentImageRequest {
+        tag: &tag,
+        agent: "claude",
+        policy: BuildPolicy::SessionSetup,
+    };
+    preparer(&s, store.clone(), true, source.clone())
+        .prepare(&request, &mut ProgressSink::default())
+        .await
+        .unwrap();
+    assert_eq!(store.imports.lock().unwrap().len(), 1);
+    store
+        .store_unreadable
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let outcome = preparer(&s, store.clone(), true, source)
+        .prepare(&request, &mut ProgressSink::default())
+        .await;
+    let text = match &outcome {
+        Ok(result) => format!("{result:?}"),
+        Err(error) => error.to_string(),
+    };
+    assert!(text.contains("could not verify image"), "{text}");
     assert_eq!(
-        labels[INPUTS_LABEL],
-        agent_inputs_hash(b"FROM project:latest\n", "project-id").as_str()
+        store.imports.lock().unwrap().len(),
+        1,
+        "nothing re-imported"
     );
-    let request = request.with_inputs(
-        &InputsHash::from_label("lease-inputs"),
-        &RepoKey::from_label("example.test/repo"),
+    s.finish();
+}
+
+/// Round 7 finding 3: a session-setup build that fails before staging (here
+/// a base recipe that is a FIFO, which the recipe reader refuses) keeps the
+/// installed image with an `image_stale` warning whose expected inputs are
+/// unknown. Nothing re-reads the recipe to fill them in, so nothing blocks
+/// on the FIFO, and an earlier request's inputs are never reported.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_build_that_fails_before_staging_warns_without_reading_the_recipe() {
+    use crate::data::config::image_source::ImageSourceSpec;
+    #[derive(Default)]
+    struct StaleSink(Vec<crate::data::execution_event::ImageStaleWarning>);
+    impl UserMessageSink for StaleSink {
+        fn write_message(&mut self, _: UserMessage) {}
+        fn replay_queued(&mut self) {}
+        fn report_image_stale(
+            &mut self,
+            warning: &crate::data::execution_event::ImageStaleWarning,
+        ) {
+            self.0.push(warning.clone());
+        }
+    }
+    impl ImagePreparationSink for StaleSink {
+        fn report_step(&mut self, _: &SetupStep, _: StepStatus) {}
+    }
+    let s = TestSandbox::for_test(TestCase::component(
+        "engine::image_prep::contracts::a_build_that_fails_before_staging_warns_without_reading_the_recipe",
+    ));
+    let store = Arc::new(Store::default());
+    let source = Some(ImageSourceSpec::AppleStore { reference: None });
+    let tag = crate::data::image_tags::agent_image_tag(&s.work(), "claude");
+    let request = AgentImageRequest {
+        tag: &tag,
+        agent: "claude",
+        policy: BuildPolicy::SessionSetup,
+    };
+    let mut prep = preparer(&s, store.clone(), true, source);
+    prep.prepare(&request, &mut StaleSink::default())
+        .await
+        .unwrap();
+    let dockerfile = s.work().join("Dockerfile.dev");
+    std::fs::remove_file(&dockerfile).unwrap();
+    nix::unistd::mkfifo(&dockerfile, nix::sys::stat::Mode::from_bits_truncate(0o600)).unwrap();
+    let mut sink = StaleSink::default();
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        prep.prepare(&request, &mut sink),
+    )
+    .await
+    .expect("a FIFO recipe must not block preparation")
+    .unwrap();
+    assert!(matches!(result.build, StepStatus::Warn(_)), "{result:?}");
+    assert_eq!(result.import, StepStatus::Done);
+    assert_eq!(sink.0.len(), 1, "{:?}", sink.0);
+    assert_eq!(sink.0[0].expected_inputs, None);
+    assert!(
+        sink.0[0].reason.contains("cannot be used"),
+        "{:?}",
+        sink.0[0]
     );
-    let labels = super::freshness::label_build(&request, &env, |_| panic!("explicit lease hash"))
-        .unwrap()
-        .labels;
-    assert_eq!(labels[INPUTS_LABEL], "lease-inputs");
-    assert_eq!(labels[REPO_LABEL], "example.test/repo");
     s.finish();
 }

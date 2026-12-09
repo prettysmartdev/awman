@@ -108,11 +108,24 @@ pub trait DaemonCommandFrontend: UserMessageSink + Send + Sync {
 pub struct DaemonCommand {
     verb: DaemonVerb,
     session: Session,
+    /// The invocation's interrupt (`Dispatch::with_cancellation`): it ends
+    /// `logs --follow`.
+    interrupt: tokio_util::sync::CancellationToken,
 }
 
 impl DaemonCommand {
     pub fn new(verb: DaemonVerb, session: Session) -> Self {
-        Self { verb, session }
+        Self {
+            verb,
+            session,
+            interrupt: tokio_util::sync::CancellationToken::new(),
+        }
+    }
+
+    /// Stop `logs --follow` when `interrupt` is cancelled.
+    pub fn with_interrupt(mut self, interrupt: tokio_util::sync::CancellationToken) -> Self {
+        self.interrupt = interrupt;
+        self
     }
 
     pub fn from_input(ctx: &BuildContext) -> Result<Self, CommandError> {
@@ -131,7 +144,7 @@ impl DaemonCommand {
             },
             _ => return Err(CommandError::unknown_command(&ctx.path())),
         };
-        Ok(Self::new(verb, ctx.session.clone()))
+        Ok(Self::new(verb, ctx.session.clone()).with_interrupt(ctx.cancel.clone()))
     }
 
     pub fn verb(&self) -> &DaemonVerb {
@@ -159,7 +172,8 @@ impl Command for DaemonCommand {
                 DaemonOutcome::Status(Box::new(status(self.session.env(), json).await?))
             }
             DaemonVerb::Logs { follow } => {
-                DaemonOutcome::Logs(logs(self.session.env(), follow, &mut *frontend).await?)
+                let stop = follow.then_some(&self.interrupt);
+                DaemonOutcome::Logs(logs(self.session.env(), stop, &mut *frontend).await?)
             }
         };
         frontend.replay_queued();
@@ -411,9 +425,11 @@ async fn status(env: &EnvSnapshot, json: bool) -> Result<DaemonStatusOutcome, Co
     })
 }
 
+/// Print the daemon log; with `follow`, keep printing appended lines until
+/// that token is cancelled.
 async fn logs(
     env: &EnvSnapshot,
-    follow: bool,
+    follow: Option<&tokio_util::sync::CancellationToken>,
     frontend: &mut dyn DaemonCommandFrontend,
 ) -> Result<DaemonLogsOutcome, CommandError> {
     let path = DataPaths::from_env(env)?.daemon().log_file();
@@ -425,7 +441,7 @@ async fn logs(
             }
             bytes.len() as u64
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound && !follow => {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && follow.is_none() => {
             return Ok(DaemonLogsOutcome {
                 log_file,
                 found: false,
@@ -434,13 +450,11 @@ async fn logs(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
         Err(e) => return Err(crate::data::error::DataError::io(&path, e).into()),
     };
-    if follow {
+    if let Some(stop) = follow {
         let mut pending = String::new();
-        let stop = tokio::signal::ctrl_c();
-        tokio::pin!(stop);
         loop {
             tokio::select! {
-                _ = &mut stop => break,
+                _ = stop.cancelled() => break,
                 _ = tokio::time::sleep(Duration::from_millis(250)) => {}
             }
             offset = follow_once(&path, offset, &mut pending, &mut |line| {

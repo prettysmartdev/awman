@@ -6,7 +6,7 @@
 //     the last remaining slot (relay.rs close_slot);
 //   - group_finished clears `dormant` on the remaining slots;
 //   - status_line appends, status_log_reset clears;
-//   - slot_acp_update appends to the slot's ACP history (bounded like
+//   - slot_acp_update appends to the slot's ACP history (bounded here by
 //     ACP_HISTORY_LIMIT);
 //   - deltas for unknown tabs/slots are ignored (as remote.rs does).
 // Unchanged sub-objects keep their identity so React can skip re-rendering.
@@ -19,7 +19,11 @@ import type {
   TabSnapshot,
 } from './types';
 
-/** Rust: command::instance::feeds::ACP_HISTORY_LIMIT */
+/**
+ * Client-side bound on a slot's ACP history. The wire contract
+ * (Rust: data::instance_snapshot::AcpSlotWire::history and the
+ * slot_acp_update delta) carries every update unbounded.
+ */
 export const ACP_HISTORY_LIMIT = 2000;
 /** Client-side bound on a tab's status log (render work + memory). */
 export const STATUS_LOG_LIMIT = 10_000;

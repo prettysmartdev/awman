@@ -139,7 +139,7 @@ mod tests {
                 git_source: None,
                 step_kind: kind,
                 phase: PhaseKind::Teardown,
-                container_home: Some("/root"),
+                container_home: Some(crate::engine::container::DEFAULT_CONTAINER_HOME),
                 remote: None,
                 session_git_socket: None,
             },

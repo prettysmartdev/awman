@@ -11,8 +11,6 @@ use std::{path::Path, sync::Arc};
 
 use crate::data::config::agents::LaunchMode;
 use crate::data::config::builtin_launch::BuiltinLaunchSettings;
-use crate::data::config::effective::EffectiveConfig;
-use crate::data::repo_dockerfile_paths::RepoDockerfilePaths;
 use crate::data::session::{AgentName, Session};
 use crate::data::setup_step::{AgentSetupStep, SetupStep};
 use crate::data::step_status::StepStatus;
@@ -27,12 +25,14 @@ use crate::engine::overlay::{ContextOverlay, DirectorySpec, OverlayEngine, Overl
 use crate::engine::sandbox::options::SandboxOption;
 use crate::engine::worker::lease_workspace::{read_only_unsupported, validate_workspace_mounts};
 
+pub mod audit;
 pub mod automation;
 pub mod custom;
 pub mod definition;
 pub mod download;
 pub mod first_party;
 pub mod frontend;
+pub mod host_settings;
 pub mod image_freshness;
 pub mod opencode_plan_guard;
 pub mod profile_state;
@@ -40,9 +40,10 @@ pub mod registry;
 pub mod sbx_contract;
 mod seeded_prompt;
 pub mod session_seed;
+mod workspace_trust;
 
 pub use definition::*;
-pub use frontend::AgentImageFrontend;
+pub use frontend::{AgentImageFrontend, AuditSession};
 pub use registry::{AgentRegistry, ResolvedAgent};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -60,6 +61,9 @@ pub struct DockerfilePreview {
     pub differs_from_render: bool,
     pub warnings: Vec<String>,
     rendered: Option<String>,
+    /// The recipe on disk when the preview was taken, read once through the
+    /// root's [`image_freshness::RecipeReader`].
+    existing: Option<Vec<u8>>,
 }
 
 impl PartialEq<DockerfileSync> for DockerfilePreview {
@@ -73,38 +77,47 @@ impl DockerfilePreview {
         self.action == DockerfileSync::Written && self.previous_hash.is_some()
     }
 
-    /// Bytes provisioning would leave on disk, without writing or downloading.
-    /// A missing download recipe remains unknown until preparation runs.
-    pub fn effective_bytes(&self, path: &Path) -> Result<Option<Vec<u8>>, EngineError> {
+    /// Bytes provisioning would leave on disk, without writing or
+    /// downloading: the render, or the recipe the preview read. A missing
+    /// download recipe remains unknown until preparation runs.
+    pub fn effective_bytes(&self) -> Option<Vec<u8>> {
         if self.action == DockerfileSync::Written {
-            return Ok(self.rendered.as_ref().map(|text| text.as_bytes().to_vec()));
+            return self.rendered.as_ref().map(|text| text.as_bytes().to_vec());
         }
-        match std::fs::read(path) {
-            Ok(bytes) => Ok(Some(bytes)),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(EngineError::io(path, e)),
-        }
+        self.existing.clone()
     }
 }
 
-/// Inspect without writing, so approval UIs can describe the Dockerfile actually used.
+/// Inspect without writing, so approval UIs can describe the Dockerfile
+/// actually used. The recipe is read through `recipes`, the one reader its
+/// hash and build use (confined for agent-writable setup). File I/O: call
+/// it on the blocking pool.
 pub fn preview_agent_dockerfile(
     def: &ResolvedAgent,
-    paths: &RepoDockerfilePaths,
+    recipes: &image_freshness::RecipeReader,
     project_tag: &str,
 ) -> Result<DockerfilePreview, EngineError> {
-    let path = paths.agent_dockerfile(&def.name);
-    let existing = match std::fs::read_to_string(&path) {
-        Ok(content) => Some(content),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-        Err(e) => return Err(EngineError::io(&path, e)),
-    };
+    let path = recipes.paths().agent_dockerfile(&def.name);
+    let existing_bytes = recipes.read(&path)?;
+    let existing = existing_bytes
+        .as_ref()
+        .map(|bytes| {
+            String::from_utf8(bytes.clone()).map_err(|_| EngineError::ImageRecipeUnusable {
+                path: path.clone(),
+                source: std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "it is not valid UTF-8",
+                ),
+            })
+        })
+        .transpose()?;
     let mut preview = DockerfilePreview {
         action: DockerfileSync::Written,
         previous_hash: existing.as_deref().and_then(custom::header_hash),
         differs_from_render: false,
         warnings: vec![],
         rendered: None,
+        existing: existing_bytes,
     };
     if matches!(def.image, AgentImageSource::Download) {
         if existing.is_some() {
@@ -137,40 +150,175 @@ pub fn preview_agent_dockerfile(
     Ok(preview)
 }
 
-/// Synchronize a generated Dockerfile without overwriting a hand-maintained one.
+/// Synchronize a generated Dockerfile without overwriting a hand-maintained
+/// one, in the root `recipes` reads. Reading the recipe and publishing a
+/// rendered or downloaded one are file I/O and run on the blocking pool;
+/// only the download itself is asynchronous.
 pub async fn provision_agent_dockerfile(
     def: &ResolvedAgent,
-    paths: &RepoDockerfilePaths,
+    recipes: &image_freshness::RecipeReader,
     project_tag: &str,
 ) -> Result<DockerfilePreview, EngineError> {
-    let path = paths.agent_dockerfile(&def.name);
-    let preview = preview_agent_dockerfile(def, paths, project_tag)?;
-    if preview.action == DockerfileSync::Written {
-        if let Some(content) = &preview.rendered {
-            download::publish_in_repo(paths.git_root(), &path, content.as_bytes())?;
-        } else {
-            download::download_agent_dockerfile(&def.name, paths.git_root(), &path, project_tag)
-                .await?;
-        }
+    let path = recipes.paths().agent_dockerfile(&def.name);
+    let preview = {
+        let (def, recipes, project_tag) = (def.clone(), recipes.clone(), project_tag.to_string());
+        on_blocking_pool(move || preview_agent_dockerfile(&def, &recipes, &project_tag)).await??
+    };
+    if preview.action != DockerfileSync::Written {
+        return Ok(preview);
     }
+    let body = match &preview.rendered {
+        Some(content) => content.as_bytes().to_vec(),
+        None => download::download_agent_dockerfile(&def.name, project_tag).await?,
+    };
+    let root = recipes.root().to_path_buf();
+    on_blocking_pool(move || download::publish_in_repo(&root, &path, &body)).await??;
     Ok(preview)
 }
 
-pub fn custom_build_failure(def: &AgentDefinition, error: impl std::fmt::Display) -> String {
+/// `error` from preparing `def`'s image: for a custom definition with a
+/// rendered recipe, wrapped with the `[image]` install steps to check.
+pub fn custom_build_error(def: &AgentDefinition, error: EngineError) -> EngineError {
+    // A cancelled preparation is not a build failure to explain.
+    if matches!(error, EngineError::ImageAcquisitionCancelled) {
+        return error;
+    }
     match (&def.origin, &def.image) {
         (AgentOrigin::Custom { path, .. }, AgentImageSource::Rendered { spec }) => {
-            format!(
-                "{error}\nCheck [image] in {}: smoke binary '{}' must be on PATH. Install steps:\n{}",
-                path.display(),
-                spec.binary,
-                spec.install
-                    .iter()
-                    .map(|s| format!("  {s}"))
-                    .collect::<Vec<_>>()
-                    .join("\n")
-            )
+            EngineError::CustomAgentImageFailed {
+                source: Box::new(error),
+                definition: path.clone(),
+                binary: spec.binary.clone(),
+                install: spec.install.clone(),
+            }
         }
-        _ => error.to_string(),
+        _ => error,
+    }
+}
+
+/// [`custom_build_error`]'s text, for callers that report a plain message.
+pub fn custom_build_failure(def: &AgentDefinition, error: impl std::fmt::Display) -> String {
+    custom_build_error(def, EngineError::Other(error.to_string())).to_string()
+}
+
+/// How a caller of [`AgentEngine::ensure_agent_image`] runs the agent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImageReadiness {
+    /// A launch: a stale or unlabeled image is rebuilt (a failed rebuild
+    /// keeps it and reports `image_stale`) and a missing one built. On an
+    /// importing runtime an installed image is only checked unless the
+    /// enabled local builder would prepare it.
+    Launch,
+    /// A workflow or squad step whose caller already refreshed its whole
+    /// agent pool's stale images once: a missing image is built, an
+    /// installed one kept. On an importing runtime the image is imported.
+    WorkflowStep,
+}
+
+/// Resolve `agent` for `session` on `runtime`: trust first, then the
+/// runtime paradigm, before options, kits, Dockerfiles or images can be
+/// prepared. Reads definition and trust files.
+fn resolve_for_runtime(
+    runtime: &dyn AgentRuntimeEngine,
+    session: &Session,
+    agent: &AgentName,
+) -> Result<ResolvedAgent, EngineError> {
+    let kit = runtime.capabilities().kit_declarative;
+    let def = AgentRegistry::resolve_for_session(session, agent).map_err(|error| {
+        if matches!(error, EngineError::UnknownAgent { .. }) {
+            AgentRegistry::unknown(
+                session.env(),
+                agent.as_str(),
+                Some(session.definition_root()),
+                kit,
+            )
+        } else {
+            error
+        }
+    })?;
+    if kit && def.is_custom() {
+        return Err(EngineError::CustomAgentRuntimeUnsupported {
+            name: def.name.clone(),
+            runtime: runtime.runtime_name().to_string(),
+        });
+    }
+    Ok(def)
+}
+
+/// [`AgentEngine::check_agent_cli`]'s rule for `runtime`. Runs the runtime
+/// CLI.
+fn agent_cli_check(
+    runtime: &dyn AgentRuntimeEngine,
+    def: &AgentDefinition,
+    tag: &str,
+) -> Result<(), EngineError> {
+    use crate::engine::container::agent_version::{mismatch_message, CliVersionStatus};
+    let Some(requirement) = def.cli_version.as_ref() else {
+        return Ok(());
+    };
+    match runtime.probe_agent_cli_version(tag, requirement) {
+        CliVersionStatus::Mismatch { found, expected } => Err(EngineError::Config(
+            mismatch_message(&def.display_name, &def.name, tag, &found, &expected),
+        )),
+        CliVersionStatus::Unknown { reason } => {
+            tracing::warn!(agent = %def.name, image = tag, %reason, "agent CLI version is unknown; continuing launch");
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Run blocking runtime CLI or file work on the blocking pool.
+async fn on_blocking_pool<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, EngineError> {
+    tokio::task::spawn_blocking(work)
+        .await
+        .map_err(|error| EngineError::Other(format!("agent image worker failed: {error}")))
+}
+
+/// Shows an image build of [`AgentEngine::ensure_agent_image`] as the
+/// agent setup's "building image" step, around its streamed output.
+struct BuildingImageStep<'a, S: ?Sized>(&'a mut S);
+
+impl<S> crate::data::message::UserMessageSink for BuildingImageStep<'_, S>
+where
+    S: crate::engine::image_prep::ImagePreparationSink + ?Sized,
+{
+    fn write_message(&mut self, message: crate::data::message::UserMessage) {
+        self.0.write_message(message);
+    }
+    fn replay_queued(&mut self) {
+        self.0.replay_queued();
+    }
+    fn report_image_stale(&mut self, warning: &crate::data::execution_event::ImageStaleWarning) {
+        self.0.report_image_stale(warning);
+    }
+}
+
+impl<S> crate::engine::image_prep::ImagePreparationSink for BuildingImageStep<'_, S>
+where
+    S: crate::engine::image_prep::ImagePreparationSink + ?Sized,
+{
+    fn report_step(&mut self, step: &SetupStep, status: StepStatus) {
+        self.0.report_step(step, status);
+    }
+    fn build_started(&mut self, tag: &str) {
+        self.0
+            .report_step(&AgentSetupStep::BuildingImage.into(), StepStatus::Running);
+        self.0.build_started(tag);
+    }
+    fn build_output(&mut self, line: &str) {
+        self.0.build_output(line);
+    }
+    fn build_finished(&mut self, tag: &str, error: Option<&str>) {
+        let status = match error {
+            Some(error) => StepStatus::Failed(error.to_string()),
+            None => StepStatus::Done,
+        };
+        self.0
+            .report_step(&AgentSetupStep::BuildingImage.into(), status);
+        self.0.build_finished(tag, error);
     }
 }
 
@@ -258,7 +406,7 @@ pub struct AgentRunOptions {
     /// Resolved context-directory overlays for this run.
     pub context_overlays: Vec<ContextOverlay>,
     /// `--agent-flag` values the command has scoped to this agent. `Some`
-    /// replaces the configured `agentFlags` entry; `None` resolves it from the
+    /// replaces the configured `agents.flags` entry; `None` resolves it from the
     /// session (see [`resolve_agent_flags`]).
     pub agent_flags: Option<Vec<String>>,
     /// Non-secret `KEY=VALUE` env from the run's workflow prerequisite grants
@@ -270,7 +418,7 @@ pub struct AgentRunOptions {
 }
 
 /// Extra user arguments appended to `agent`'s launch command: the run's
-/// explicit `--agent-flag` list, else the session's effective `agentFlags`.
+/// explicit `--agent-flag` list, else the session's effective `agents.flags`.
 impl AgentRunOptions {
     pub fn secret_env(&self) -> Vec<(String, crate::data::secret::SecretString)> {
         let granted = granted_env_names(self);
@@ -541,15 +689,25 @@ fn prepare_native_plan(
                 def.name, settings.home_relative_file
             ))
         })?;
+        // A `.jsonc` sibling is patched first; its notices are the ones that
+        // report an override when only that file exists.
         let jsonc = inner.with_extension("jsonc");
+        let mut notices = Vec::new();
         if inner.extension().is_some_and(|e| e == "json")
             && dir.join(&jsonc).symlink_metadata().is_ok()
         {
-            crate::engine::overlay::apply_native_settings_patch(dir, &jsonc, &settings.patch)?;
+            notices.extend(crate::engine::overlay::apply_native_settings_patch(
+                dir,
+                &jsonc,
+                &settings.patch,
+            )?);
         }
-        for notice in
-            crate::engine::overlay::apply_native_settings_patch(dir, inner, &settings.patch)?
-        {
+        notices.extend(crate::engine::overlay::apply_native_settings_patch(
+            dir,
+            inner,
+            &settings.patch,
+        )?);
+        for notice in notices {
             tracing::info!(agent = %def.name, "--plan: {notice}");
         }
     }
@@ -1116,210 +1274,240 @@ impl AgentEngine {
         &self.runtime
     }
 
-    /// [`Self::ensure_available`] with the session's own layered config and
-    /// the runtime's image probe — what every launch command must use. The
-    /// builtin runtime's image source and builder setting come from that
-    /// config, so passing anything else misreports a configured source.
-    pub async fn ensure_available_for_session(
+    /// [`Self::ensure_agent_image`] for a launch: what every launch command
+    /// must use. The builtin runtime's image source and builder setting come
+    /// from the session's own layered config.
+    pub async fn ensure_available_for_session<S>(
         &self,
         session: &Session,
         agent: &AgentName,
-        frontend: &mut dyn AgentImageFrontend,
-    ) -> Result<(), EngineError> {
-        let runtime = Arc::clone(&self.runtime);
-        self.ensure_available(
-            session,
-            agent,
-            &session.effective_config(),
-            frontend,
-            move |tag: &str| runtime.image_exists(tag).unwrap_or(false),
-        )
-        .await
+        cancel: &tokio_util::sync::CancellationToken,
+        sink: &mut S,
+    ) -> Result<(), EngineError>
+    where
+        S: crate::engine::image_prep::ImagePreparationSink + ?Sized,
+    {
+        self.ensure_agent_image(session, agent, ImageReadiness::Launch, cancel, sink)
+            .await
     }
 
-    /// Ensure the agent's Dockerfile and image are available locally. Reports
-    /// progress via `frontend`. Idempotent: when both Dockerfile and image
-    /// exist, no `report_step_status` calls fire.
+    /// The one Layer 1 entry that makes `agent`'s image ready to run for
+    /// `session`, keyed on the session's image setup root
+    /// ([`crate::engine::image_prep::image_setup_root`]): its git root, or
+    /// its project-owned setup folder.
     ///
-    /// `image_exists` is injected so callers in tests can avoid shelling out
-    /// to Docker. Production callers pass a closure over the session's
-    /// `ContainerRuntime::image_exists`.
-    pub async fn ensure_available(
+    /// A kit runtime launches the kit `awman ready` prepared and is skipped.
+    /// A lease session runs the content-keyed images lease provisioning
+    /// prepared (an agent outside them is refused). Otherwise the agent's
+    /// generated Dockerfile is synchronized first; a building runtime then
+    /// prepares the setup root's images through
+    /// [`image_freshness::prepare_session_images`] (a repository root needs
+    /// its project base from `awman ready --build` first) and an importing
+    /// runtime through the preparer of that root's image family. Every
+    /// lookup, file read and build runs on the blocking pool, under the
+    /// shared build leases, from staged recipes. Last, the CLI inside the
+    /// image must be the definition's pinned major.
+    ///
+    /// Errors are typed: a custom definition's build failure is wrapped
+    /// with its `[image]` install steps ([`custom_build_error`]). A fired
+    /// `cancel` (the invocation's) stops builds and imports and fails with
+    /// [`EngineError::ImageAcquisitionCancelled`].
+    pub async fn ensure_agent_image<S>(
         &self,
         session: &Session,
         agent: &AgentName,
-        config: &EffectiveConfig,
-        frontend: &mut dyn AgentImageFrontend,
-        image_exists: impl Fn(&str) -> bool,
-    ) -> Result<(), EngineError> {
-        if let Some(tag) = session
-            .lease_images()
-            .and_then(|images| images.agents.get(agent.as_str()))
-        {
+        readiness: ImageReadiness,
+        cancel: &tokio_util::sync::CancellationToken,
+        sink: &mut S,
+    ) -> Result<(), EngineError>
+    where
+        S: crate::engine::image_prep::ImagePreparationSink + ?Sized,
+    {
+        use crate::engine::agent_runtime::ImageAcquisition;
+        let acquisition = self.runtime.capabilities().image_acquisition;
+        if acquisition == ImageAcquisition::Kit {
+            return Ok(());
+        }
+        if cancel.is_cancelled() {
+            return Err(EngineError::ImageAcquisitionCancelled);
+        }
+        let def = self.resolve_definition_off_executor(session, agent).await?;
+        if let Some(images) = session.lease_images() {
             // Lease images are content-keyed and already provisioned, but the
-            // CLI inside still has to be the pinned major (same rule as the
-            // build and import paths below).
-            let def = self.resolve_definition(session, agent)?;
-            return self.check_agent_cli(&def, tag);
+            // CLI inside still has to be the pinned major.
+            let Some(tag) = images.agents.get(agent.as_str()) else {
+                return Err(EngineError::Config(format!(
+                    "agent '{agent}' was not provisioned for this lease; include it in the \
+                     workflow agent pool"
+                )));
+            };
+            return self.verify_agent_cli(&def, tag).await;
         }
-        if session.lease_images().is_some() {
-            return Err(EngineError::Config(format!("agent '{agent}' was not provisioned for this lease; include it in the workflow agent pool")));
-        }
-        let def = self.resolve_definition(session, agent)?;
-        let paths = RepoDockerfilePaths::new(session.git_root());
-        let project_tag = session.project_image_tag();
-        let agent_tag = session.agent_image_tag(agent.as_str());
-        let sync = provision_agent_dockerfile(&def, &paths, &project_tag).await?;
+        let root = crate::engine::image_prep::image_setup_root(session);
+        let recipes = image_freshness::RecipeReader::for_setup_root(&root);
+        let tag = session.agent_image_tag(agent.as_str());
+        let sync = provision_agent_dockerfile(&def, &recipes, &session.project_image_tag()).await?;
         for warning in &sync.warnings {
-            frontend.write_message(crate::data::message::UserMessage {
+            sink.write_message(crate::data::message::UserMessage {
                 level: crate::data::message::MessageLevel::Warning,
                 text: warning.clone(),
             });
         }
-        if sync.definition_changed() && def.is_custom() && image_exists(&agent_tag) {
-            frontend.write_message(crate::data::message::UserMessage {
+        let installed_before =
+            sync.definition_changed() && def.is_custom() && self.image_installed(&tag).await?;
+        let mut sink = BuildingImageStep(sink);
+        use crate::data::message::UserMessageSink as _;
+        let prepared = match acquisition {
+            ImageAcquisition::Import => {
+                self.import_agent_image(session, &root, &def, &tag, readiness, cancel, &mut sink)
+                    .await
+            }
+            _ => {
+                self.build_agent_image(session, &root, agent, readiness, cancel, &mut sink)
+                    .await
+            }
+        };
+        prepared.map_err(|error| custom_build_error(&def, error))?;
+        if installed_before {
+            sink.write_message(crate::data::message::UserMessage {
                 level: crate::data::message::MessageLevel::Warning,
-                text: format!("agent definition '{agent}' changed since its image was built; run 'awman ready --agent {agent} --build'"),
+                text: format!(
+                    "agent definition '{agent}' changed since its image was built; run 'awman \
+                     ready --agent {agent} --build'"
+                ),
             });
         }
-        if self.runtime.capabilities().image_acquisition
-            == crate::engine::agent_runtime::ImageAcquisition::Import
-        {
-            use crate::engine::image_prep::{
-                AgentImagePreparer, AgentImageRequest, BuildPolicy, ImageBuildContext,
-            };
-            let tag = session.agent_image_tag(agent.as_str());
-            let resolved = config.builtin_settings()?;
-            let mut preparer = AgentImagePreparer::new(
-                resolved,
-                self.runtime.clone(),
-                crate::data::fs::data_paths::data_home(config.env())?,
-                // Default agent = the configured one, as `ready` and preflight
-                // use it, so a single-image default source is refused for
-                // any other agent here too.
-                ImageBuildContext::for_session(session, session.configured_agent().as_str()),
-            )
-            .with_definition_env(session.env().clone())
-            .with_definition(def.clone());
-            // An enabled local builder checks source freshness even for an
-            // installed image. Preparation reuses current, provenance-matched
-            // images without importing. Without a usable builder, retain the
-            // normal check-only policy for installed images.
-
-            let policy =
-                preparer.missing_image_policy(&tag, agent.as_str(), BuildPolicy::CheckOnly)?;
-            let result = preparer
-                .prepare(
-                    &AgentImageRequest {
-                        tag: &tag,
-                        agent: agent.as_str(),
-                        policy,
-                    },
-                    frontend,
-                )
-                .await?;
-            return match (result.build, result.import) {
-                (StepStatus::Failed(error), _) => Err(EngineError::Other(format!(
-                    "failed to build image for agent '{agent}' ({tag}): {error}"
-                ))),
-                (_, StepStatus::Failed(error)) => Err(EngineError::Other(format!(
-                    "failed to import image for agent '{agent}' ({tag}): {error}"
-                ))),
-                (_, StepStatus::Warn(reason)) => Err(EngineError::Other(format!(
-                    "cannot import image for agent '{agent}' ({tag}): {reason}"
-                ))),
-                _ => self.check_agent_cli(&def, &tag),
-            };
+        if !self.image_installed(&tag).await? {
+            // A building runtime had no recipe to build the image from.
+            let dockerfile = recipes.paths().agent_dockerfile(agent.as_str());
+            let recipe = tokio::fs::try_exists(&dockerfile)
+                .await
+                .map_err(|e| EngineError::io(&dockerfile, e))?;
+            return Err(match acquisition {
+                ImageAcquisition::Build if !recipe => EngineError::AgentDockerfileMissing {
+                    agent: agent.to_string(),
+                    path: dockerfile,
+                },
+                _ => EngineError::ImageStageFailed {
+                    agent: Some(agent.to_string()),
+                    tag,
+                    stage: crate::engine::error::ImageStage::Missing,
+                    reason: "it was not prepared".into(),
+                },
+            });
         }
+        self.verify_agent_cli(&def, &tag).await
+    }
 
-        // Check for the project base image. If absent, fail with a structured
-        // error: agent images are layered FROM the project image.
+    /// A building runtime: the setup root's project image (a repository's
+    /// must already be installed) and `agent`'s image, decided and built by
+    /// [`image_freshness::prepare_session_images`].
+    async fn build_agent_image(
+        &self,
+        session: &Session,
+        root: &crate::data::project::SetupRoot,
+        agent: &AgentName,
+        readiness: ImageReadiness,
+        cancel: &tokio_util::sync::CancellationToken,
+        sink: &mut (impl crate::engine::image_prep::ImagePreparationSink + ?Sized),
+    ) -> Result<(), EngineError> {
+        // Agent images are layered FROM the project image. A repository's is
+        // built by `awman ready --build`; a project-owned setup folder's is
+        // part of its family and built here when missing.
         let project_tag = session.project_image_tag();
-        if !image_exists(&project_tag) {
+        if !root.is_project_owned() && !self.image_installed(&project_tag).await? {
             return Err(EngineError::AgentRequiresProjectImage { tag: project_tag });
         }
+        let inputs =
+            image_freshness::SessionImageInputs::for_setup_root(root, &session.effective_config())?;
+        // Whether an image that cannot be inspected fails closed follows
+        // from the inputs: a project-owned root pins the image identity it
+        // runs (F02) on every path; a repository keeps it with a warning.
+        let missing = match readiness {
+            ImageReadiness::Launch => image_freshness::MissingImages::Build,
+            ImageReadiness::WorkflowStep => image_freshness::MissingImages::BuildMissingOnly,
+        };
+        image_freshness::prepare_session_images_until(
+            self.runtime.clone(),
+            &inputs,
+            &[agent.to_string()],
+            missing,
+            cancel,
+            sink,
+        )
+        .await?;
+        Ok(())
+    }
 
-        // WI 0163: an installed named project or agent image whose inputs
-        // label does not match the working tree (or has none) is rebuilt
-        // under the shared build lease. A failed rebuild keeps the previous
-        // image and reports `image_stale`; a missing agent image is built
-        // below. Lease sessions run content-keyed tags lease provisioning
-        // already resolved, so they are not checked here.
-        if session.lease_images().is_none()
-            && self.runtime.capabilities().image_acquisition
-                == crate::engine::agent_runtime::ImageAcquisition::Build
-        {
-            let inputs = image_freshness::SessionImageInputs::for_repo(session.git_root(), config)?;
-            image_freshness::refresh_stale_images(
-                self.runtime.clone(),
-                &inputs,
-                &[agent.as_str().to_string()],
-                frontend,
-            )
-            .await?;
+    /// An importing runtime: `agent`'s image prepared by the preparer of the
+    /// setup root's image family with the session's builtin settings.
+    #[allow(clippy::too_many_arguments)]
+    async fn import_agent_image(
+        &self,
+        session: &Session,
+        root: &crate::data::project::SetupRoot,
+        def: &ResolvedAgent,
+        tag: &str,
+        readiness: ImageReadiness,
+        cancel: &tokio_util::sync::CancellationToken,
+        sink: &mut (impl crate::engine::image_prep::ImagePreparationSink + ?Sized),
+    ) -> Result<(), EngineError> {
+        use crate::engine::image_prep::{AgentImagePreparer, BuildPolicy, ImageBuildContext};
+        let config = session.effective_config();
+        let mut preparer = AgentImagePreparer::new(
+            config.builtin_settings()?,
+            self.runtime.clone(),
+            crate::data::fs::data_paths::data_home(config.env())?.into(),
+            // Default agent = the configured one, as `ready` and preflight
+            // use it, so a single-image default source is refused for any
+            // other agent here too.
+            ImageBuildContext::for_session(session, session.configured_agent().as_str()),
+        )
+        .with_setup_root(root.clone())
+        .with_definition_env(session.env().clone())
+        .with_definition(def.clone())
+        .with_cancel(cancel);
+        let fallback = match readiness {
+            ImageReadiness::Launch => BuildPolicy::CheckOnly,
+            ImageReadiness::WorkflowStep => BuildPolicy::ImportOnly,
+        };
+        preparer
+            .prepare_for_run(tag, &def.name, fallback, sink)
+            .await
+    }
+
+    /// Whether `tag` is installed, asked on the blocking pool. A failed
+    /// lookup fails closed with [`EngineError::ImageUnverifiable`].
+    pub(crate) async fn image_installed(&self, tag: &str) -> Result<bool, EngineError> {
+        let (runtime, lookup) = (self.runtime.clone(), tag.to_string());
+        on_blocking_pool(move || runtime.image_exists(&lookup))
+            .await?
+            .map_err(|source| EngineError::ImageUnverifiable {
+                tag: tag.to_string(),
+                source: Box::new(source),
+            })
+    }
+
+    /// [`Self::resolve_definition`] on the blocking pool: resolution reads
+    /// definition and trust files.
+    pub(crate) async fn resolve_definition_off_executor(
+        &self,
+        session: &Session,
+        agent: &AgentName,
+    ) -> Result<ResolvedAgent, EngineError> {
+        let (session, agent) = (session.clone(), agent.clone());
+        let runtime = self.runtime.clone();
+        on_blocking_pool(move || resolve_for_runtime(runtime.as_ref(), &session, &agent)).await?
+    }
+
+    /// [`Self::check_agent_cli`] on the blocking pool: the probe runs the
+    /// runtime CLI.
+    async fn verify_agent_cli(&self, def: &ResolvedAgent, tag: &str) -> Result<(), EngineError> {
+        if def.cli_version.is_none() {
+            return Ok(());
         }
-
-        let paths = RepoDockerfilePaths::new(session.git_root());
-        let agent_dockerfile = paths.agent_dockerfile(agent.as_str());
-        let agent_tag = session.agent_image_tag(agent.as_str());
-
-        // Ensure agent image is built.
-        if !image_exists(&agent_tag) {
-            frontend.report_step_status(&AgentSetupStep::BuildingImage.into(), StepStatus::Running);
-            let _container = frontend.container_frontend();
-            let mut sink = |line: &str| {
-                frontend.report_step_status(&SetupStep::output(line), StepStatus::Running);
-            };
-            match self.runtime.build_image(
-                &crate::engine::container::BuildRequest::runtime(
-                    &agent_tag,
-                    &agent_dockerfile,
-                    session.git_root(),
-                    false,
-                ),
-                &mut sink,
-            ) {
-                Ok(()) => {
-                    frontend.report_step_status(
-                        &AgentSetupStep::BuildingImage.into(),
-                        StepStatus::Done,
-                    );
-                }
-                Err(EngineError::ImageBuildExitNonzero {
-                    exit_code, output, ..
-                }) => {
-                    let error = EngineError::AgentImageBuildFailed {
-                        agent: agent.as_str().to_string(),
-                        exit_code,
-                        output,
-                    };
-                    let message = custom_build_failure(&def, &error);
-                    frontend.report_step_status(
-                        &AgentSetupStep::BuildingImage.into(),
-                        StepStatus::Failed(message.clone()),
-                    );
-                    return Err(if def.is_custom() {
-                        EngineError::Other(message)
-                    } else {
-                        error
-                    });
-                }
-                Err(e) => {
-                    let msg = custom_build_failure(&def, &e);
-                    frontend.report_step_status(
-                        &AgentSetupStep::BuildingImage.into(),
-                        StepStatus::Failed(msg.clone()),
-                    );
-                    return Err(if def.is_custom() {
-                        EngineError::Other(msg)
-                    } else {
-                        e
-                    });
-                }
-            }
-        }
-
-        self.check_agent_cli(&def, &agent_tag)
+        let (runtime, def, tag) = (self.runtime.clone(), def.clone(), tag.to_string());
+        on_blocking_pool(move || agent_cli_check(runtime.as_ref(), &def, &tag)).await?
     }
 
     /// WI 0157: refuse to launch an image whose CLI reports the wrong
@@ -1327,20 +1515,7 @@ impl AgentEngine {
     /// (`cli_version.binary == interactive_entrypoint[0]`) inside the image,
     /// once per image identity. Probe failures warn and never gate launch.
     fn check_agent_cli(&self, def: &AgentDefinition, tag: &str) -> Result<(), EngineError> {
-        use crate::engine::container::agent_version::{mismatch_message, CliVersionStatus};
-        let Some(requirement) = def.cli_version.as_ref() else {
-            return Ok(());
-        };
-        match self.runtime.probe_agent_cli_version(tag, requirement) {
-            CliVersionStatus::Mismatch { found, expected } => Err(EngineError::Config(
-                mismatch_message(&def.display_name, &def.name, tag, &found, &expected),
-            )),
-            CliVersionStatus::Unknown { reason } => {
-                tracing::warn!(agent = %def.name, image = tag, %reason, "agent CLI version is unknown; continuing launch");
-                Ok(())
-            }
-            _ => Ok(()),
-        }
+        agent_cli_check(self.runtime.as_ref(), def, tag)
     }
 
     /// This session's builtin launch settings (default vCPUs and memory,
@@ -1370,25 +1545,7 @@ impl AgentEngine {
         session: &Session,
         agent: &AgentName,
     ) -> Result<ResolvedAgent, EngineError> {
-        let def = AgentRegistry::resolve_for_session(session, agent).map_err(|error| {
-            if matches!(error, EngineError::UnknownAgent { .. }) {
-                AgentRegistry::unknown(
-                    session.env(),
-                    agent.as_str(),
-                    Some(session.definition_root()),
-                    self.runtime.capabilities().kit_declarative,
-                )
-            } else {
-                error
-            }
-        })?;
-        if self.runtime.capabilities().kit_declarative && def.is_custom() {
-            return Err(EngineError::CustomAgentRuntimeUnsupported {
-                name: def.name.clone(),
-                runtime: self.runtime.runtime_name().to_string(),
-            });
-        }
-        Ok(def)
+        resolve_for_runtime(self.runtime.as_ref(), session, agent)
     }
 
     /// Discovery alone is insufficient: deleted, unapproved and unsupported agents
@@ -1571,7 +1728,7 @@ impl AgentEngine {
         options.extend(launch_argv_options(&def, run)?);
         seeded_prompt::stage_large_argv_prompt(session.env(), &def, run, &mut options)?;
 
-        // User-configured extra agent args (`agentFlags` / `--agent-flag`). One
+        // User-configured extra agent args (`agents.flags` / `--agent-flag`). One
         // that the entrypoint already carries for this launch (codex
         // `--no-daemon` on an interactive launch, cursor `--trust` on a
         // headless one) is dropped, not doubled; the command layer warns
@@ -1655,39 +1812,17 @@ impl AgentEngine {
         }
 
         // Overlays — agent settings + user-supplied dirs + skills.
-        // Prefer the running image's baked-in `$HOME` (the actual runtime
-        // authority) over what the local `Dockerfile.<agent>` says — the
-        // two can diverge when the Dockerfile was changed but the image
-        // hasn't been rebuilt yet, in which case mounting at the
-        // Dockerfile-derived path silently breaks credential passthrough.
-        let image_home = self.runtime.image_home_dir(&image_tag).ok().flatten();
-        if self.runtime.capabilities().image_acquisition
-            == crate::engine::agent_runtime::ImageAcquisition::Import
-            && image_home
-                .as_deref()
-                .is_none_or(|home| !home.starts_with('/'))
-        {
-            return Err(EngineError::Config(format!(
-                "builtin image {image_tag} has no absolute effective HOME: set `ENV HOME=/path` \
-                 in its Dockerfile, or give its USER an absolute home directory in /etc/passwd"
-            )));
-        }
-        let container_home = image_home.or_else(|| {
-            let home = session.env().home_dir().unwrap_or_default();
-            // The definition root is the invoking checkout for session worktrees, so a
-            // branch or PR cannot pick the credential mount point via its Dockerfile.
-            crate::engine::overlay::detect_container_home(
-                &home,
-                agent.as_str(),
-                session.definition_root(),
-            )
-        });
-        emit_read_only_workspace_env(
-            &def,
-            container_home.as_deref().unwrap_or("/root"),
-            self.read_only_workspace,
-            &mut options,
-        )?;
+        // Prefer the running image's `$HOME` (the actual runtime authority)
+        // over what the local `Dockerfile.<agent>` says — the two can diverge
+        // when the Dockerfile was changed but the image hasn't been rebuilt
+        // yet, in which case mounting at the Dockerfile-derived path silently
+        // breaks credential passthrough. An image whose home is unknown is
+        // refused (`ImageHomeUnknown`) rather than mounted at a guess.
+        let container_home = self.runtime.image_home_dir(&image_tag)?;
+        let guest_home = container_home
+            .as_deref()
+            .unwrap_or(crate::engine::container::DEFAULT_CONTAINER_HOME);
+        emit_read_only_workspace_env(&def, guest_home, self.read_only_workspace, &mut options)?;
         // Private writable mounts are definition facts. The generic mount
         // option owns each tempdir through the execution's guest-exit guard;
         // an OverlayEngine-wide TempDir would be shared across launches.
@@ -1706,7 +1841,7 @@ impl AgentEngine {
                     options.push(ContainerOption::EnvLiteral(
                         crate::engine::container::options::EnvLiteral {
                             key: var.clone(),
-                            value: Path::new(container_home.as_deref().unwrap_or("/root"))
+                            value: Path::new(guest_home)
                                 .join(&root.home_relative)
                                 .display()
                                 .to_string(),
@@ -1715,8 +1850,7 @@ impl AgentEngine {
                 }
             }
             for storage in &def.session_storage_dirs {
-                let guest = Path::new(container_home.as_deref().unwrap_or("/root"))
-                    .join(&storage.home_relative_path);
+                let guest = Path::new(guest_home).join(&storage.home_relative_path);
                 if let Some(var) = &storage.env_var {
                     options.push(ContainerOption::EnvLiteral(
                         crate::engine::container::options::EnvLiteral {
@@ -1759,8 +1893,7 @@ impl AgentEngine {
                     storage.home_relative_path
                 )));
             }
-            let guest_path =
-                std::path::Path::new(container_home.as_deref().unwrap_or("/root")).join(relative);
+            let guest_path = std::path::Path::new(guest_home).join(relative);
             let dir = tempfile::Builder::new()
                 .prefix("awman-session-storage-")
                 .tempdir_in(session.env().temp_dir())
@@ -1768,15 +1901,13 @@ impl AgentEngine {
             // One-way private copy of host state (opencode-v2's config). Never
             // copied back; the host files are never written.
             if let Some(seed) = &storage.seed_from_home {
-                session_seed::seed_with_data_home(
-                    session.env().home_dir().as_deref(),
-                    crate::data::fs::data_paths::data_home(session.env())
-                        .ok()
-                        .as_deref(),
+                host_settings::seed(
+                    &def,
+                    session.env().home_dir().as_ref(),
+                    Some(&*crate::data::fs::data_paths::data_home(session.env())?),
                     seed,
                     dir.path(),
-                    session_seed::SEED_MAX_ENTRIES,
-                    session_seed::SEED_MAX_BYTES,
+                    session.project_membership().is_some(),
                 )?;
             }
             private_dirs.push((storage.home_relative_path.clone(), dir.path().to_path_buf()));
@@ -1795,7 +1926,6 @@ impl AgentEngine {
         // Native plan prerequisites (WI 0070): verify the configuration the
         // plan selection relies on, then stage any private settings patch.
         // Both run before any container exists and never touch host files.
-        prepare_native_plan(session, &def, run, env_pass, &private_dirs)?;
         if let Some(view) = &view {
             crate::engine::container::options::validate_project_sources(
                 view.plan(),
@@ -1828,11 +1958,19 @@ impl AgentEngine {
                     .map(|repo| repo.host_path.as_path()),
                 cwd.as_deref(),
             );
-            dirs.check_repository_discovery(
+            let masks = dirs.repository_discovery(
                 &directories,
                 def.repo_skill_discovery.as_deref(),
                 Path::new(native),
             )?;
+            let temp_dir = session.env().temp_dir();
+            for source in masks {
+                options.push(ContainerOption::ProjectSkillMask(
+                    crate::engine::container::options::ProjectSkillMask::prepare(
+                        view, &source, &temp_dir,
+                    )?,
+                ));
+            }
         }
         let request = OverlayRequest {
             directories: run.directory_overlays.clone(),
@@ -1849,13 +1987,62 @@ impl AgentEngine {
         let mut request = request;
         request.materialize_credentials =
             matches!(&credentials.delivery, CredentialDelivery::File(_));
-        let (overlays, staged_credentials) = self.overlay_engine.build_scoped_profile_overlays(
+        let crate::engine::overlay::ResolvedOverlays {
+            overlays,
+            credentials: staged_credentials,
+            settings,
+            settings_skills,
+        } = self.overlay_engine.build_scoped_profile_overlays(
             session,
             &request,
             self.lease_workspace_scope.as_deref(),
             &run.command_mounts,
             run.profile_state.as_ref(),
         )?;
+        if matches!(def.settings_mount, definition::SettingsMount::Claude) {
+            options.push(ContainerOption::EnvLiteral(
+                crate::engine::container::options::EnvLiteral {
+                    key: "CLAUDE_CONFIG_DIR".into(),
+                    value: Path::new(guest_home).join(".claude").display().to_string(),
+                },
+            ));
+        }
+        if let Some(trust) = def
+            .host_settings
+            .as_ref()
+            .and_then(|spec| spec.trust.as_ref())
+        {
+            let paths = match &view {
+                Some(view) => std::iter::once(view.cwd().to_path_buf())
+                    .chain(view.additional_dirs().into_iter().map(|(path, _)| path))
+                    .collect(),
+                None => vec![Path::new(crate::data::workspace::WORKSPACE_GUEST_PATH).to_path_buf()],
+            };
+            let roots = settings
+                .iter()
+                .map(|staged| staged.guard.host_path().to_path_buf())
+                .chain(private_dirs.iter().map(|(_, root)| root.clone()))
+                .chain(
+                    run.profile_state
+                        .iter()
+                        .map(|profile| profile.run_dir.clone()),
+                )
+                .collect::<Vec<_>>();
+            workspace_trust::stage(trust, Path::new(guest_home), &paths, &overlays, &roots)?;
+        }
+
+        // OpenCode 1 now receives a private settings copy too. Validate the
+        // exact delivered bytes. Never trust a user mount as that copy.
+        if let Some(staged) = settings
+            .iter()
+            .find(|staged| staged.relative == Path::new(OPENCODE_GLOBAL_CONFIG))
+        {
+            private_dirs.push((
+                OPENCODE_GLOBAL_CONFIG.into(),
+                staged.guard.host_path().to_path_buf(),
+            ));
+        }
+        prepare_native_plan(session, &def, run, env_pass, &private_dirs)?;
         // Take each skill carrier now: if this build fails before a launch
         // owns it, dropping it here removes the staged copy.
         let mut skill_guards = std::collections::HashMap::new();
@@ -1867,20 +2054,39 @@ impl AgentEngine {
                 skill_guards.insert(spec.host_path.clone(), guard);
             }
         }
+        options.extend(
+            settings_skills
+                .into_iter()
+                .map(ContainerOption::SettingsSkillMount),
+        );
         if let Some(profile) = &run.profile_state {
             if let Some(spec) = &def.profile_state {
-                let home = Path::new(container_home.as_deref().unwrap_or("/root"));
+                let home = Path::new(guest_home);
                 for mount in &overlays {
+                    if skill_guards.contains_key(&mount.host_path)
+                        && session.project_membership().is_some()
+                        && def
+                            .skills_mount
+                            .as_ref()
+                            .is_some_and(|native| mount.container_path == home.join(native))
+                    {
+                        continue;
+                    }
                     for root in &spec.roots {
                         let guest = home.join(&root.home_relative);
                         if mount.container_path.starts_with(&guest)
                             || guest.starts_with(&mount.container_path)
                         {
-                            let expected = profile.run_dir.join(&root.home_relative);
-                            if mount.container_path != guest
-                                || comparable_host_path(&mount.host_path)
-                                    != comparable_host_path(&expected)
-                            {
+                            let relative = mount.container_path.strip_prefix(&guest).ok();
+                            let valid = relative.is_some_and(|relative| {
+                                let mut expected = profile.run_dir.join(&root.home_relative);
+                                if !relative.as_os_str().is_empty() {
+                                    expected.push(relative);
+                                }
+                                comparable_host_path(&mount.host_path)
+                                    == comparable_host_path(&expected)
+                            });
+                            if !valid {
                                 return Err(EngineError::Config("an overlay replaces private profile settings or history; remove the conflicting overlay".into()));
                             }
                         }
@@ -1889,6 +2095,9 @@ impl AgentEngine {
             }
         }
         let sanctioned_mounts = overlays.clone();
+        for staged in settings {
+            options.push(ContainerOption::RetainMountGuard(staged.guard));
+        }
         for spec in overlays {
             if let Some(guard) = skill_guards.remove(&spec.host_path) {
                 options.push(ContainerOption::RetainMountGuard(guard));
@@ -1994,15 +2203,6 @@ impl AgentEngine {
             }
         }
 
-        if let Some(view) = &view {
-            if matches!(def.settings_mount, definition::SettingsMount::Claude) {
-                trust_project_claude_paths(
-                    view,
-                    container_home.as_deref().unwrap_or("/root"),
-                    &mut options,
-                )?;
-            }
-        }
         if let Some(body) = session.inline_work_item() {
             options.push(ContainerOption::Overlay(
                 crate::engine::container::options::OverlaySpec {
@@ -2036,11 +2236,31 @@ impl AgentEngine {
             session,
             &def,
             run,
-            Path::new(container_home.as_deref().unwrap_or("/root")),
+            Path::new(guest_home),
             &private_dirs,
             &options,
         )?;
         Ok(options)
+    }
+
+    /// Resolve credentials at launch time using the runtime's delivery mode.
+    /// Prompted sessions and setup audits both use this before option building.
+    pub fn resolve_launch_credentials(
+        &self,
+        auth: &crate::engine::auth::AuthEngine,
+        session: &Session,
+        agent: &AgentName,
+    ) -> Result<AgentCredentials, EngineError> {
+        let credentials = auth.resolve_agent_auth(session, agent)?;
+        // Agent kits retain their env-only delivery; staged files are only
+        // supported by container-class runtimes.
+        if self.runtime.capabilities().kit_declarative
+            && matches!(credentials.delivery, CredentialDelivery::File(_))
+        {
+            auth.agent_env_credentials(agent)
+        } else {
+            Ok(credentials)
+        }
     }
 
     /// Cross-paradigm option builder. Maps a single `AgentRunOptions` (the same
@@ -2228,7 +2448,7 @@ impl AgentEngine {
         // Refuse configured flags before filtering managed tokens: even a
         // seemingly redundant flag has no reviewed published-workload route.
         if !agent_flags.is_empty() && route.agent_flags != SbxDelivery::Argv {
-            return Err(def.sbx_option_refusal("agentFlags"));
+            return Err(def.sbx_option_refusal("agent flags (`--agent-flag` or `agents.flags`)"));
         }
         if route.agent_flags == SbxDelivery::Argv {
             let managed = def.entrypoint_managed_flags(run.non_interactive);
@@ -3620,67 +3840,3 @@ mod native_plan_option_tests {
 }
 
 pub mod credential_routes;
-
-/// Stage trust for exactly the paths in this container; never edit the host's Claude config.
-fn trust_project_claude_paths(
-    view: &crate::data::project::ProjectLaunchView,
-    home: &str,
-    options: &mut Vec<ContainerOption>,
-) -> Result<(), EngineError> {
-    let guest = Path::new(home).join(".claude.json");
-    let index = options
-        .iter()
-        .position(|o| matches!(o, ContainerOption::Overlay(s) if s.container_path == guest));
-    let mut config = if let Some(i) = index {
-        let ContainerOption::Overlay(spec) = &options[i] else {
-            unreachable!()
-        };
-        let bytes =
-            std::fs::read(&spec.host_path).map_err(|e| EngineError::io(&spec.host_path, e))?;
-        serde_json::from_slice::<serde_json::Value>(&bytes)
-            .map_err(|e| EngineError::Config(format!("private Claude config: {e}")))?
-    } else {
-        serde_json::json!({})
-    };
-    let mut projects = serde_json::Map::new();
-    for path in std::iter::once(view.cwd().to_path_buf())
-        .chain(view.additional_dirs().into_iter().map(|(p, _)| p))
-    {
-        projects.insert(
-            path.display().to_string(),
-            serde_json::json!({"hasTrustDialogAccepted":true}),
-        );
-    }
-    if !config.is_object() {
-        return Err(EngineError::Config(
-            "private Claude config must be a JSON object".into(),
-        ));
-    }
-    config["projects"] = serde_json::Value::Object(projects);
-    let mut file = tempfile::Builder::new()
-        .prefix("awman-project-claude-")
-        .tempfile()
-        .map_err(|e| EngineError::Other(e.to_string()))?;
-    use std::io::Write as _;
-    file.write_all(
-        serde_json::to_string(&config)
-            .map_err(|e| EngineError::Config(e.to_string()))?
-            .as_bytes(),
-    )
-    .map_err(|e| EngineError::Other(e.to_string()))?;
-    if let Some(i) = index {
-        options.remove(i);
-    }
-    let host_path = file.path().to_path_buf();
-    options.push(ContainerOption::Overlay(
-        crate::engine::container::options::OverlaySpec {
-            host_path,
-            container_path: guest,
-            permission: crate::engine::container::options::OverlayPermission::ReadWrite,
-        },
-    ));
-    options.push(ContainerOption::RetainMountGuard(
-        crate::engine::container::options::MountGuard::new(file),
-    ));
-    Ok(())
-}

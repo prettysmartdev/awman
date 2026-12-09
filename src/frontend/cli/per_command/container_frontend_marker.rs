@@ -13,6 +13,13 @@ use crate::engine::agent_runtime::frontend::{AgentFrontend, AgentIo, AgentProgre
 use crate::frontend::cli::command_frontend::{CliFrontend, RawModeGuard};
 use crate::frontend::terminal_output_filter::HostOutputFilter;
 
+/// The host stream a container output drain writes to.
+#[derive(Debug, Clone, Copy)]
+enum HostStream {
+    Stdout,
+    Stderr,
+}
+
 #[async_trait]
 impl AgentFrontend for CliFrontend {
     fn stuck_timeout(&self) -> std::time::Duration {
@@ -55,55 +62,13 @@ impl CliFrontend {
     /// the writer task sees EOF (see `spawn_piped_docker` /
     /// `spawn_piped_apple`).
     pub(super) fn take_non_interactive_io(&mut self) -> AgentIo {
-        let (stdout_tx, mut stdout_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
-        let (stderr_tx, mut stderr_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+        let (stdout_tx, stdout_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+        let (stderr_tx, stderr_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
         let (stdin_tx, stdin_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
 
-        let tty = std::io::stdout().is_terminal();
-        let policy = self.host_output_policy;
         let suppress_stdout = self.worker_json;
-        tokio::spawn(async move {
-            let mut filter = tty.then(|| HostOutputFilter::new(policy));
-            while let Some(bytes) = stdout_rx.recv().await {
-                if suppress_stdout {
-                    continue;
-                }
-                let mut safe = Vec::new();
-                if let Some(filter) = filter.as_mut() {
-                    filter.feed(&bytes, &mut safe);
-                } else {
-                    safe = bytes;
-                }
-                let mut out = std::io::stdout().lock();
-                let _ = out.write_all(&safe);
-                let _ = out.flush();
-            }
-            if let Some(filter) = filter.as_mut() {
-                let mut safe = Vec::new();
-                filter.finish(&mut safe);
-                let _ = std::io::stdout().lock().write_all(&safe);
-            }
-        });
-
-        tokio::spawn(async move {
-            let mut filter = tty.then(|| HostOutputFilter::new(policy));
-            while let Some(bytes) = stderr_rx.recv().await {
-                let mut safe = Vec::new();
-                if let Some(filter) = filter.as_mut() {
-                    filter.feed(&bytes, &mut safe);
-                } else {
-                    safe = bytes;
-                }
-                let mut err = std::io::stderr().lock();
-                let _ = err.write_all(&safe);
-                let _ = err.flush();
-            }
-            if let Some(filter) = filter.as_mut() {
-                let mut safe = Vec::new();
-                filter.finish(&mut safe);
-                let _ = std::io::stderr().lock().write_all(&safe);
-            }
-        });
+        self.spawn_host_drain(stdout_rx, HostStream::Stdout, suppress_stdout);
+        self.spawn_host_drain(stderr_rx, HostStream::Stderr, false);
 
         AgentIo {
             stdout: stdout_tx,
@@ -115,11 +80,52 @@ impl CliFrontend {
         }
     }
 
+    /// Drain container output to the host `stream`, through the host output
+    /// filter when stdout is a terminal; `suppress` discards it instead.
+    fn spawn_host_drain(
+        &mut self,
+        mut rx: tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>,
+        stream: HostStream,
+        suppress: bool,
+    ) {
+        let tty = std::io::stdout().is_terminal();
+        let policy = self.host_output_policy;
+        self.track_output_drain(tokio::spawn(async move {
+            let write = |bytes: &[u8]| {
+                let mut out: Box<dyn Write> = match stream {
+                    HostStream::Stdout => Box::new(std::io::stdout().lock()),
+                    HostStream::Stderr => Box::new(std::io::stderr().lock()),
+                };
+                let _ = out.write_all(bytes);
+                let _ = out.flush();
+            };
+            let mut filter = tty.then(|| HostOutputFilter::new(policy));
+            while let Some(bytes) = rx.recv().await {
+                if suppress {
+                    continue;
+                }
+                match filter.as_mut() {
+                    Some(filter) => {
+                        let mut safe = Vec::new();
+                        filter.feed(&bytes, &mut safe);
+                        write(&safe);
+                    }
+                    None => write(&bytes),
+                }
+            }
+            if let Some(filter) = filter.as_mut() {
+                let mut safe = Vec::new();
+                filter.finish(&mut safe);
+                write(&safe);
+            }
+        }));
+    }
+
     /// Interactive: raw mode, PTY-bridged stdout/stderr, raw stdin reader,
     /// SIGWINCH-driven resize channel.
     pub(crate) fn take_interactive_io(&mut self) -> AgentIo {
-        let (stdout_tx, mut stdout_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
-        let (stderr_tx, mut stderr_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+        let (stdout_tx, stdout_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+        let (stderr_tx, stderr_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
         let (stdin_tx, stdin_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
         let (resize_tx, resize_rx) = tokio::sync::mpsc::unbounded_channel::<(u16, u16)>();
 
@@ -134,49 +140,9 @@ impl CliFrontend {
 
         let initial_size = crossterm::terminal::size().ok();
 
-        // Drain stdout to host stdout (unbuffered for raw mode).
-        let tty = std::io::stdout().is_terminal();
-        let policy = self.host_output_policy;
-        tokio::spawn(async move {
-            let mut filter = tty.then(|| HostOutputFilter::new(policy));
-            while let Some(bytes) = stdout_rx.recv().await {
-                let mut safe = Vec::new();
-                if let Some(filter) = filter.as_mut() {
-                    filter.feed(&bytes, &mut safe);
-                } else {
-                    safe = bytes;
-                }
-                let mut out = std::io::stdout().lock();
-                let _ = out.write_all(&safe);
-                let _ = out.flush();
-            }
-            if let Some(filter) = filter.as_mut() {
-                let mut safe = Vec::new();
-                filter.finish(&mut safe);
-                let _ = std::io::stdout().lock().write_all(&safe);
-            }
-        });
-
-        // Drain stderr to host stderr (unbuffered for raw mode).
-        tokio::spawn(async move {
-            let mut filter = tty.then(|| HostOutputFilter::new(policy));
-            while let Some(bytes) = stderr_rx.recv().await {
-                let mut safe = Vec::new();
-                if let Some(filter) = filter.as_mut() {
-                    filter.feed(&bytes, &mut safe);
-                } else {
-                    safe = bytes;
-                }
-                let mut err = std::io::stderr().lock();
-                let _ = err.write_all(&safe);
-                let _ = err.flush();
-            }
-            if let Some(filter) = filter.as_mut() {
-                let mut safe = Vec::new();
-                filter.finish(&mut safe);
-                let _ = std::io::stderr().lock().write_all(&safe);
-            }
-        });
+        // Drain container output to the host (unbuffered for raw mode).
+        self.spawn_host_drain(stdout_rx, HostStream::Stdout, false);
+        self.spawn_host_drain(stderr_rx, HostStream::Stderr, false);
 
         // Retain a sender clone so the workflow control board can rebind
         // stdio after temporarily releasing the terminal for a prompt.

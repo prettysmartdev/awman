@@ -13,7 +13,7 @@ use super::push_back::{
 use super::runtime::ApiSessionLifecycle;
 use crate::command::dispatch::{CommandOutcome, Dispatch, Engines};
 use crate::data::api_lifecycle_store::CommandLifecycleStore;
-use crate::data::command_status::{CommandCompletion, CommandStatus, CANCELLED_EXIT_CODE};
+use crate::data::command_status::{CommandCompletion, CommandStatus};
 use crate::data::execution_event::{
     CommandStatusKind, EventPayload, PhaseStatusKind, StepStatusKind, FIRST_ATTEMPT,
 };
@@ -369,7 +369,12 @@ impl QueuedCommandResult {
                 .unwrap_or_else(|| "step".into());
             result.outcome = Some(CommandStatusKind::Cancelled);
             result.failure = Some(failure(&stage, failure_codes::CANCELLED, "cancelled", None));
-            result.exit_code = Some(CANCELLED_EXIT_CODE);
+            // The one session rule: an agent's own nonzero exit is kept, a
+            // clean or missing one becomes the cancelled exit code.
+            result.exit_code = Some(crate::engine::agent_runtime::session::session_exit_code_of(
+                result.exit_code.filter(|code| *code != 0),
+                true,
+            ));
             result.error = Some("cancelled".into());
             result.cancelled_at = Some(requested_at.into());
             // Preserve WI 0135's legacy cancellation fields.
@@ -645,18 +650,19 @@ pub(crate) fn recover_automation_executions(
             }
             _ => None,
         };
-        let (status, kind, exit_code, failure_record) = match &end_failure {
-            _ if cancelled => (
-                CommandStatus::Cancelled,
-                CommandStatusKind::Aborted,
-                130,
-                None,
-            ),
-            None => (CommandStatus::Done, CommandStatusKind::Done, 0, None),
+        // The provider's exit died with the process: the one automation
+        // exit rule decides from the cancellation and the failure.
+        let exit_code = crate::command::automation::launch::automation_exit_code(
+            crate::command::automation::launch::ProviderExit::Unknown,
+            cancelled,
+            end_failure.is_some(),
+        );
+        let (status, kind, failure_record) = match &end_failure {
+            _ if cancelled => (CommandStatus::Cancelled, CommandStatusKind::Aborted, None),
+            None => (CommandStatus::Done, CommandStatusKind::Done, None),
             Some(f) => (
                 CommandStatus::Error,
                 CommandStatusKind::Error,
-                1,
                 Some(failure(
                     crate::data::fs::api_db::failure_stages::STEP,
                     crate::data::agent_failure::ALL
@@ -1297,9 +1303,7 @@ impl<F: ApiCommandFrontendFactory> QueueWorker<F> {
         if let Ok(Some(requested)) = self.lifecycle_store.cancel_requested_at(&secret_id) {
             cancel.cancel();
             let completion = QueuedCommandResult::new(
-                &Err(crate::command::error::CommandError::Other(
-                    "command cancelled".into(),
-                )),
+                &Err(crate::command::error::CommandError::Aborted),
                 &Ok(PushBackOutcome::NotConfigured),
             )
             .cancelled(&requested);
@@ -1744,6 +1748,7 @@ impl<F: ApiCommandFrontendFactory> QueueWorker<F> {
                         engines,
                         cancel,
                         self.paths.command_output_dir(&session_id, &command_id),
+                        crate::command::dispatch::CommandFrontend::kind(&frontend),
                     )),
                     frontend,
                 )
@@ -2210,7 +2215,7 @@ fn command_succeeded_for_push(
 ) -> bool {
     match result {
         Ok(CommandOutcome::ExecWorkflow(outcome)) => outcome.exit_code == Some(0),
-        Ok(CommandOutcome::ExecPrompt(outcome)) => outcome.exit_code == Some(0),
+        Ok(CommandOutcome::ExecPrompt(outcome)) => outcome.exit_code == 0,
         _ => false,
     }
 }
@@ -2426,6 +2431,43 @@ impl ContextFinishGuard {
 impl Drop for ContextFinishGuard {
     fn drop(&mut self) {
         self.finish();
+    }
+}
+
+#[cfg(test)]
+mod cancelled_result_tests {
+    use super::*;
+    use crate::data::command_status::CANCELLED_EXIT_CODE;
+
+    fn cancelled_with(exit_code: Option<i32>) -> (QueuedCommandResult, CommandResult) {
+        let completion = QueuedCommandResult::new(
+            &Err(crate::command::error::CommandError::Aborted),
+            &Ok(PushBackOutcome::NotConfigured),
+        )
+        .map_result(|result| result.exit_code = exit_code)
+        .cancelled("2026-01-01T00:00:00Z");
+        let result = read_command_result(&completion.result_json).unwrap();
+        (completion, result)
+    }
+
+    #[test]
+    fn a_cancelled_command_follows_the_one_session_exit_rule() {
+        // A clean, missing or cancel-seeded exit is the cancelled exit code.
+        for exit in [Some(0), None, Some(CANCELLED_EXIT_CODE)] {
+            let (completion, result) = cancelled_with(exit);
+            assert_eq!(result.exit_code, Some(CANCELLED_EXIT_CODE), "{exit:?}");
+            assert_eq!(completion.exit_code, CANCELLED_EXIT_CODE);
+            assert_eq!(completion.status, CommandStatus::Cancelled);
+            assert_eq!(result.outcome, Some(CommandStatusKind::Cancelled));
+            let failure = result.failure.unwrap();
+            assert_eq!(failure.code, failure_codes::CANCELLED);
+        }
+        // An agent's own nonzero exit is kept.
+        let (completion, result) = cancelled_with(Some(137));
+        assert_eq!(result.exit_code, Some(137));
+        assert_eq!(completion.exit_code, 137);
+        assert_eq!(result.outcome, Some(CommandStatusKind::Cancelled));
+        assert_eq!(result.failure.unwrap().code, failure_codes::CANCELLED);
     }
 }
 
@@ -2755,8 +2797,8 @@ mod automation_completion_tests {
                     crate::command::commands::chat::ChatOutcome {
                         automation: Some(finished.automation.clone()),
                         automation_final_message: finished.final_message.clone(),
-                        agent: None,
-                        exit_code: Some(0),
+                        agent: "claude".into(),
+                        exit_code: 0,
                     },
                 ))
             };

@@ -58,7 +58,7 @@ pub(super) fn snapshot(
     for (entry, repo, repos) in entries {
         let (view, _) = plan
             .step_view(repo, repos, plan.access())
-            .map_err(|e| CommandError::Other(e.to_string()))?;
+            .map_err(crate::engine::error::EngineError::from)?;
         let cwd = plan
             .pin()
             .bindings
@@ -80,7 +80,7 @@ pub(super) fn snapshot(
             CommandError::Other(format!("cannot seal project image {tag}: image is missing"))
         })?;
         plan.pin_image(tag, &metadata.id)
-            .map_err(|e| CommandError::Other(e.to_string()))?;
+            .map_err(crate::engine::error::EngineError::from)?;
         images.insert(tag.clone(), metadata.id);
     }
     let mut setup_files = BTreeMap::new();

@@ -9,6 +9,7 @@
 //! are already registered and call [`ApprovalReview`].
 use super::ops::{not_local_owner, ProjectOpError, ProjectOperations};
 use super::session::{is_protected, overlap_problems, RootCheck};
+use crate::data::project::ProjectErrorCode;
 use crate::data::project::{
     approval::{ApprovedBaseline, ProjectApprovalStore},
     BindingChange, BindingDiffBaseline, BindingDiffEntry, BindingDiffIssue, BindingMountScope,
@@ -45,11 +46,12 @@ impl<'a, 'o> ApprovalReview<'a, 'o> {
         if !self.ops.authorizer().is_local_owner() {
             return Err(not_local_owner("review the approval of"));
         }
-        let approvals = ProjectApprovalStore::from_env(self.ops.env())
-            .map_err(|e| ProjectOpError::new("project_unavailable", e.to_string()))?;
+        let approvals = ProjectApprovalStore::from_env(self.ops.env()).map_err(|e| {
+            ProjectOpError::new(ProjectErrorCode::ProjectUnavailable, e.to_string())
+        })?;
         let baseline = approvals
             .approved_baseline(record.metadata.id)
-            .map_err(|e| ProjectOpError::new("project_approval_baseline_invalid", e.to_string()))?;
+            .map_err(|e| ProjectOpError::new(ProjectErrorCode::ProjectApprovalBaselineInvalid, format!("{e}; check access to awman's private approval storage and repair or restore the reported file from a valid backup, then run `awman project approve {}` again", super::actions::shell_quote(record.metadata.name.as_str()))))?;
         let mut diff = binding_diff(
             baseline.as_ref(),
             &record.metadata,
@@ -71,8 +73,8 @@ impl<'a, 'o> ApprovalReview<'a, 'o> {
             let BindingSource::Local { root } = &repo.source else {
                 issues.push(issue(
                     repo,
-                    "project_binding_unavailable",
-                    "remote bindings need clone provisioning on this daemon, which is not available".into(),
+                    ProjectErrorCode::ProjectBindingUnavailable,
+                    "remote bindings need clone provisioning on this daemon, which is not available; clone the repository locally and have the owner replace this binding with the local checkout before approving".into(),
                 ));
                 continue;
             };
@@ -81,16 +83,16 @@ impl<'a, 'o> ApprovalReview<'a, 'o> {
                 Ok(c) => {
                     issues.push(issue(
                         repo,
-                        "project_binding_unavailable",
-                        format!("{} is not a directory", c.display()),
+                        ProjectErrorCode::ProjectBindingUnavailable,
+                        format!("{} is not a directory; restore the checkout directory or correct this binding in the project's config.json, then review approval again", c.display()),
                     ));
                     continue;
                 }
                 Err(e) => {
                     issues.push(issue(
                         repo,
-                        "project_binding_unavailable",
-                        format!("{}: {e}", root.display()),
+                        ProjectErrorCode::ProjectBindingUnavailable,
+                        format!("cannot open {}: {e}; restore access to the checkout or correct this binding in the project's config.json, then review approval again", root.display()),
                     ));
                     continue;
                 }
@@ -98,9 +100,9 @@ impl<'a, 'o> ApprovalReview<'a, 'o> {
             if &canonical != root {
                 issues.push(issue(
                     repo,
-                    "project_binding_symlink",
+                    ProjectErrorCode::ProjectBindingSymlink,
                     format!(
-                        "{} now resolves to {} (a symbolic link or reparse point changed)",
+                        "{} now resolves to {} (a symbolic link or reparse point changed); restore the original directory or have the owner update the binding to the intended real directory before reviewing approval again",
                         root.display(),
                         canonical.display()
                     ),
@@ -109,9 +111,9 @@ impl<'a, 'o> ApprovalReview<'a, 'o> {
             if is_protected(&canonical, self.ops.store(), Some(self.ops.env())) {
                 issues.push(issue(
                     repo,
-                    "project_binding_unauthorized",
+                    ProjectErrorCode::ProjectBindingUnauthorized,
                     format!(
-                        "{} is a protected awman or credential location",
+                        "{} is a protected awman or credential location; have the owner replace this binding with a repository or working directory outside these protected locations before approving",
                         canonical.display()
                     ),
                 ));
@@ -123,8 +125,8 @@ impl<'a, 'o> ApprovalReview<'a, 'o> {
                 if git_root.as_deref() != Some(canonical.as_path()) {
                     issues.push(issue(
                         repo,
-                        "project_binding_not_git_root",
-                        format!("{} is not a Git root", canonical.display()),
+                        ProjectErrorCode::ProjectBindingNotGitRoot,
+                        format!("{} is not a Git root; restore the checkout's Git metadata or have the owner correct the binding path and mount scope before approving", canonical.display()),
                     ));
                 }
             }
@@ -140,7 +142,7 @@ impl<'a, 'o> ApprovalReview<'a, 'o> {
         for (j, code, message) in overlap_problems(&roots) {
             issues.push(BindingDiffIssue {
                 binding: Some(metadata.repos[checks[j].0].id),
-                code: code.into(),
+                code,
                 message,
             });
         }
@@ -148,10 +150,10 @@ impl<'a, 'o> ApprovalReview<'a, 'o> {
     }
 }
 
-fn issue(repo: &RepoBinding, code: &str, message: String) -> BindingDiffIssue {
+fn issue(repo: &RepoBinding, code: ProjectErrorCode, message: String) -> BindingDiffIssue {
     BindingDiffIssue {
         binding: Some(repo.id),
-        code: code.into(),
+        code,
         message,
     }
 }

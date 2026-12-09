@@ -52,12 +52,6 @@ pub struct CliFrontend {
     /// `src/command/headless.rs` for the table and why the CLI's row differs
     /// from the API's and squad's.
     pub(crate) headless: HeadlessDefaults,
-    /// Receiver end of the background stdin-reader thread spawned for yolo
-    /// countdown input. `None` until the first `yolo_countdown_tick` call on a
-    /// TTY; consumed lines are mapped to `YoloTickOutcome` by the
-    /// `WorkflowFrontend` impl. Wrapped in `Mutex` to satisfy the `Sync` bound
-    /// on frontend traits (access is single-threaded in practice).
-    pub(crate) yolo_stdin_rx: Option<std::sync::Mutex<std::sync::mpsc::Receiver<String>>>,
     /// Throttle: last time a yolo countdown message was emitted to stderr.
     pub(crate) last_sink_message_time: Option<std::time::Instant>,
     /// One agent-status line per state change (OSC 7501), whichever path
@@ -68,6 +62,9 @@ pub struct CliFrontend {
     /// RAII guard that restores cooked mode when dropped. Present while a
     /// full-screen interactive container owns the terminal.
     pub(crate) raw_mode_guard: Option<RawModeGuard>,
+    /// Output consumers must finish before an audit restores cooked mode
+    /// and prints the rebuild/summary that follows it.
+    pub(crate) output_drains: Vec<tokio::task::JoinHandle<()>>,
     /// Shutdown flag for the interactive `/dev/stdin` reader thread. Set
     /// by `report_step_status` on a terminal status so the thread exits
     /// without waiting for a final keystroke; the thread polls this on
@@ -91,6 +88,8 @@ pub struct CliFrontend {
     pub(crate) host_output_policy: crate::data::terminal::HostOutputPolicy,
     pub(crate) acp_output_filter: Option<crate::frontend::terminal_output_filter::HostOutputFilter>,
     pub(crate) attach_exit_code: Arc<AtomicI32>,
+    /// The invocation's two-stage Ctrl-C (see `frontend::cli::interrupt`).
+    pub(crate) interrupt: super::interrupt::CliInterrupt,
 }
 
 #[async_trait::async_trait]
@@ -125,18 +124,11 @@ impl crate::command::commands::squad::commands::SquadCommandFrontend for CliFron
             "add an overlay ({} so far)? [dir()/ssh()/env()/skill() syntax, blank to finish]",
             existing.len()
         );
-        match super::per_command::helpers::read_line(&prompt) {
-            Some(s) if !s.trim().is_empty() => Ok(Some(s.trim().to_string())),
-            _ => Ok(None),
-        }
+        optional_line(&prompt)
     }
 
     fn confirm_non_git_workspace(&mut self, path: &Path) -> Result<bool, CommandError> {
-        self.interview_yes_no(&format!(
-            "{} is not the root of a Git repository. Keep this path? \
-             (no = choose a different one)",
-            path.display()
-        ))
+        self.interview_yes_no(&crate::command::prompts::squad_non_git_workspace(path))
     }
 
     fn confirm_parent_directory_workspace(
@@ -144,11 +136,9 @@ impl crate::command::commands::squad::commands::SquadCommandFrontend for CliFron
         path: &Path,
         current_dir: &Path,
     ) -> Result<bool, CommandError> {
-        self.interview_yes_no(&format!(
-            "{} is a parent directory of {}. Mount it anyway? \
-             (no = choose a different one)",
-            path.display(),
-            current_dir.display()
+        self.interview_yes_no(&crate::command::prompts::squad_parent_directory_workspace(
+            path,
+            current_dir,
         ))
     }
 
@@ -163,14 +153,14 @@ impl crate::command::commands::squad::commands::SquadCommandFrontend for CliFron
         let unavailable = || CommandError::InteractiveInputUnavailable {
             prompt: prompt.title.clone(),
         };
-        match super::per_command::helpers::read_line(&hint) {
+        match super::per_command::helpers::read_line(&hint)? {
             Some(typed) => prompt.resolve(&typed).ok_or_else(unavailable),
             None => Err(unavailable()),
         }
     }
 
     fn ask_task_repo(&mut self, current_dir: Option<&Path>) -> Result<PathBuf, CommandError> {
-        match super::per_command::helpers::read_line("repository directory [current dir]?") {
+        match super::per_command::helpers::read_line("repository directory [current dir]?")? {
             Some(s) if !s.trim().is_empty() => Ok(PathBuf::from(s.trim())),
             Some(_) => current_dir
                 .map(Path::to_path_buf)
@@ -182,26 +172,17 @@ impl crate::command::commands::squad::commands::SquadCommandFrontend for CliFron
     }
 
     fn ask_task_agent(&mut self) -> Result<Option<String>, CommandError> {
-        match super::per_command::helpers::read_line("leader agent (optional, Enter to skip)?") {
-            Some(s) if !s.trim().is_empty() => Ok(Some(s.trim().to_string())),
-            _ => Ok(None),
-        }
+        optional_line("leader agent (optional, Enter to skip)?")
     }
 
     fn ask_task_model(&mut self) -> Result<Option<String>, CommandError> {
-        match super::per_command::helpers::read_line("leader model (optional, Enter to skip)?") {
-            Some(s) if !s.trim().is_empty() => Ok(Some(s.trim().to_string())),
-            _ => Ok(None),
-        }
+        optional_line("leader model (optional, Enter to skip)?")
     }
 
     // ── Task agent pool (WI 0110) ──────────────────────────────────────
 
     fn ask_use_global_squad_config(&mut self) -> Result<bool, CommandError> {
-        self.interview_yes_no(
-            "use the global squad agent/model settings for this task? \
-             (no = choose this task's own agents and models)",
-        )
+        self.interview_yes_no(&crate::command::prompts::squad_use_global_config())
     }
 
     fn ask_agent_model(
@@ -213,10 +194,7 @@ impl crate::command::commands::squad::commands::SquadCommandFrontend for CliFron
             "add a model for {agent} ({} so far)? [blank to finish]",
             existing.len()
         );
-        match super::per_command::helpers::read_line(&prompt) {
-            Some(s) if !s.trim().is_empty() => Ok(Some(s.trim().to_string())),
-            _ => Ok(None),
-        }
+        optional_line(&prompt)
     }
 
     fn ask_additional_agent(
@@ -227,10 +205,7 @@ impl crate::command::commands::squad::commands::SquadCommandFrontend for CliFron
             "add another agent this task may use ({} so far)? [blank to finish]",
             existing.len()
         );
-        match super::per_command::helpers::read_line(&prompt) {
-            Some(s) if !s.trim().is_empty() => Ok(Some(s.trim().to_string())),
-            _ => Ok(None),
-        }
+        optional_line(&prompt)
     }
 
     // ── Task edit (WI 0110) ────────────────────────────────────────────
@@ -248,7 +223,8 @@ impl crate::command::commands::squad::commands::SquadCommandFrontend for CliFron
     }
 
     fn ask_edited_interval(&mut self, current: &str) -> Result<String, CommandError> {
-        match super::per_command::helpers::read_line(&format!("evaluation interval [{current}]?")) {
+        match super::per_command::helpers::read_line(&format!("evaluation interval [{current}]?"))?
+        {
             Some(s) if !s.trim().is_empty() => Ok(s.trim().to_string()),
             Some(_) => Ok(current.to_string()),
             None => Err(CommandError::InteractiveInputUnavailable {
@@ -258,46 +234,22 @@ impl crate::command::commands::squad::commands::SquadCommandFrontend for CliFron
     }
 
     fn ask_edited_agent(&mut self, current: Option<&str>) -> Result<Option<String>, CommandError> {
-        Ok(edited_optional(
-            "leader agent",
-            current,
-            super::per_command::helpers::read_line,
-        ))
+        edited_optional("leader agent", current)
     }
 
     fn ask_edited_model(&mut self, current: Option<&str>) -> Result<Option<String>, CommandError> {
-        Ok(edited_optional(
-            "leader model",
-            current,
-            super::per_command::helpers::read_line,
-        ))
+        edited_optional("leader model", current)
     }
 
     fn ask_replace_overlays(&mut self, current: &[String]) -> Result<bool, CommandError> {
-        let shown = if current.is_empty() {
-            "(none)".to_string()
-        } else {
-            current.join(", ")
-        };
-        self.interview_yes_no(&format!("replace the task's overlays? current: {shown}"))
+        self.interview_yes_no(&crate::command::prompts::squad_replace_overlays(current))
     }
 
     fn ask_replace_agent_pool(
         &mut self,
         current: &std::collections::BTreeMap<String, Vec<String>>,
     ) -> Result<bool, CommandError> {
-        let shown = if current.is_empty() {
-            "(inherits the global squad settings)".to_string()
-        } else {
-            current
-                .iter()
-                .map(|(agent, models)| format!("{agent}={}", models.join(",")))
-                .collect::<Vec<_>>()
-                .join(" ")
-        };
-        self.interview_yes_no(&format!(
-            "replace the task's agents and models? current: {shown}"
-        ))
+        self.interview_yes_no(&crate::command::prompts::squad_replace_agent_pool(current))
     }
 
     /// The choices are `prompt`'s (F-19). The old body read `"cwd"` and
@@ -312,20 +264,13 @@ impl crate::command::commands::squad::commands::SquadCommandFrontend for CliFron
 
     fn ask_delete_task_dir(
         &mut self,
-        _name: &str,
+        name: &str,
         path: &std::path::Path,
     ) -> Result<bool, CommandError> {
         if self.non_interactive {
             return Ok(self.headless.delete_task_dir());
         }
-        eprintln!(
-            "awman: also delete the task directory {}? [y/N]",
-            path.display()
-        );
-        match super::per_command::helpers::read_line("choice [y/N]:") {
-            Some(s) => Ok(matches!(s.trim().to_lowercase().as_str(), "y" | "yes")),
-            None => Ok(false),
-        }
+        self.pick_from_prompt(&crate::command::prompts::delete_task_dir(name, path))
     }
 }
 
@@ -346,6 +291,14 @@ impl Drop for RawModeGuard {
 }
 
 impl CliFrontend {
+    /// Track an output consumer for `wait_output_drained`. Finished ones are
+    /// dropped first, so steps that are never drained (workflow and parallel
+    /// steps) cannot grow the list without bound.
+    pub(crate) fn track_output_drain(&mut self, drain: tokio::task::JoinHandle<()>) {
+        self.output_drains.retain(|drain| !drain.is_finished());
+        self.output_drains.push(drain);
+    }
+
     pub fn with_argv(mut self, argv: &[String]) -> Result<Self, CommandError> {
         self.parsed_tail = CommandCatalogue::get().parse_cli_tail(argv)?;
         if self.parsed_tail.is_none() && self.command_path.as_slice() == ["exec", "prompt"] {
@@ -372,79 +325,84 @@ impl CliFrontend {
         self.command_path.as_slice() == ["attach"]
     }
 
-    /// A yes/no interview step that no profile answers.
-    ///
-    /// The squad interview's confirmations — keep a non-git path, mount a
-    /// parent directory, replace a task's overlays or its agent pool — have
-    /// no `HeadlessDefaults` row, because there is no answer that is right
-    /// for an absent user. A run that cannot ask says so, the way
-    /// `ask_task_name` already does, instead of answering on their behalf
-    /// (F-19; F-50 step 1 removes the per-prompt `stdin_is_tty()` test that
-    /// used to make the literal `false` here look like a policy).
-    ///
-    /// There is no Enter-default either: `yes_no_required` re-asks until the
-    /// answer is `y` or `n`, matching the TUI's `DialogRequest::YesNo`, whose
-    /// only non-answer is a dismissal.
     /// Render a `Prompt<D>`'s choices and read the user's pick.
     ///
     /// The one place the CLI turns a prompt into terminal lines: hotkey and
-    /// label per choice, then a typed key or a 1-based index. Nothing here is
-    /// copy — every word comes from `command::prompts` — and no answer is
-    /// invented: a run that cannot ask, or a stdin that ends, falls back to
-    /// `default_on_dismiss` and otherwise aborts (F-19).
-    pub(crate) fn pick_from_prompt<D: Clone>(&self, prompt: &Prompt<D>) -> Result<D, CommandError> {
-        let dismissed = || match prompt.default_on_dismiss.clone() {
+    /// label per choice, Esc named after the dismissal answer, then a typed
+    /// key or a 1-based index (`helpers::read_key_choice`, which a relayed
+    /// question reads through too). Nothing here is copy — every word comes
+    /// from `command::prompts` — and no answer is invented: a run that cannot
+    /// ask, or a stdin that ends, falls back to `default_on_dismiss` and
+    /// otherwise stops; Esc is the dismissal answer or `Aborted`; Ctrl-C is
+    /// always `Aborted` (F-19).
+    pub(crate) fn pick_from_prompt<D: Clone + PartialEq>(
+        &self,
+        prompt: &Prompt<D>,
+    ) -> Result<D, CommandError> {
+        use super::per_command::helpers::{read_key_choice, KeyAnswer};
+        let unavailable = || match prompt.default_on_dismiss.clone() {
             Some(value) => Ok(value),
             None => Err(CommandError::InteractiveInputUnavailable {
                 prompt: prompt.title.clone(),
             }),
         };
         if self.non_interactive {
-            return dismissed();
+            return unavailable();
         }
         eprintln!("awman: {}", prompt.title);
         if !prompt.body.is_empty() {
             eprintln!("awman: {}", prompt.body);
         }
-        for choice in &prompt.choices {
-            eprintln!("  [{}] {}", choice.key, choice.label);
-        }
-        let keys: String = prompt
-            .keys()
-            .into_iter()
-            .map(String::from)
-            .collect::<Vec<_>>()
-            .join("/");
-        let Some(typed) = super::per_command::helpers::read_line(&format!("choice [{keys}]:"))
-        else {
-            return dismissed();
-        };
-        let trimmed = typed.trim();
-        let by_key = trimmed
-            .chars()
-            .next()
-            .filter(|_| trimmed.chars().count() == 1)
-            .and_then(|key| prompt.answer_for_key(key));
-        match by_key.or_else(|| {
-            trimmed
-                .parse::<usize>()
-                .ok()
-                .and_then(|n| n.checked_sub(1))
-                .and_then(|i| prompt.answer_at(i))
-        }) {
-            Some(answer) => Ok(answer),
-            None => dismissed(),
+        let keys: Vec<(char, String)> = prompt
+            .choices
+            .iter()
+            .map(|choice| (choice.key, choice.label.clone()))
+            .collect();
+        let dismiss_label = crate::command::prompts::dismiss_label(prompt);
+        match read_key_choice(&keys, &dismiss_label, prompt.default_on_dismiss.is_some())? {
+            KeyAnswer::Key(key) => prompt.answer_for_key(key).ok_or(CommandError::Aborted),
+            KeyAnswer::Dismissed => prompt
+                .default_on_dismiss
+                .clone()
+                .ok_or(CommandError::Aborted),
+            KeyAnswer::Eof => unavailable(),
         }
     }
 
-    fn interview_yes_no(&self, prompt: &str) -> Result<bool, CommandError> {
-        let unavailable = || CommandError::InteractiveInputUnavailable {
-            prompt: prompt.to_string(),
-        };
-        if self.non_interactive {
-            return Err(unavailable());
+    /// Ask a `TextPrompt` on one line. The resolved answer (an empty one is
+    /// the default), or `None` when it was dismissed, the input ended, or it
+    /// was left empty with no default; `Aborted` on Ctrl-C.
+    pub(crate) fn ask_text_prompt(
+        &self,
+        prompt: &TextPrompt,
+    ) -> Result<Option<String>, CommandError> {
+        // The title once, the body, the default an empty line takes, and the
+        // CLI's own dismissal key.
+        let mut question = prompt.title.clone();
+        if !prompt.body.is_empty() {
+            question.push_str(": ");
+            question.push_str(&prompt.body);
         }
-        super::per_command::helpers::yes_no_required(prompt).ok_or_else(unavailable)
+        if let Some(default) = &prompt.default {
+            question.push_str(&format!(" [{default}]"));
+        }
+        question.push_str(" (Esc dismisses)");
+        Ok(super::per_command::helpers::read_line(&question)?
+            .and_then(|typed| prompt.resolve(&typed)))
+    }
+
+    /// A yes/no interview step that no profile answers.
+    ///
+    /// The squad interview's confirmations — keep a non-git path, mount a
+    /// parent directory, replace a task's overlays or its agent pool — have
+    /// no `HeadlessDefaults` row, because there is no answer that is right
+    /// for an absent user, and their prompts have no dismissal answer. A run
+    /// that cannot ask, or whose input ends, says so the way `ask_task_name`
+    /// does, instead of answering on the user's behalf (F-19). There is no
+    /// Enter-default either: an empty line asks again, Esc abandons the
+    /// interview and Ctrl-C stops the command.
+    fn interview_yes_no(&self, prompt: &Prompt<bool>) -> Result<bool, CommandError> {
+        self.pick_from_prompt(prompt)
     }
 
     pub fn new(matches: ArgMatches) -> Self {
@@ -465,11 +423,11 @@ impl CliFrontend {
             messages: CliUserMessageQueue::new(),
             non_interactive,
             headless: HeadlessDefaults::cli(),
-            yolo_stdin_rx: None,
             last_sink_message_time: None,
             status_gate: Default::default(),
             countdown_kind: Default::default(),
             raw_mode_guard: None,
+            output_drains: Vec::new(),
             stdin_reader_shutdown: None,
             stdin_reader_handle: None,
             container_stdin_tx: None,
@@ -480,6 +438,7 @@ impl CliFrontend {
             host_output_policy: crate::data::terminal::HostOutputPolicy::default(),
             acp_output_filter: None,
             attach_exit_code: Arc::new(AtomicI32::new(0)),
+            interrupt: super::interrupt::CliInterrupt::new(),
         }
     }
 
@@ -584,7 +543,7 @@ impl crate::command::dispatch::CliRelayFrontend for CliFrontend {
         request: crate::data::dialog::DialogRequest,
         interrupted: &tokio_util::sync::CancellationToken,
     ) -> crate::data::dialog::DialogResponse {
-        let _input = super::per_command::helpers::RelayInputGuard::new(interrupted);
+        let _input = super::per_command::helpers::InputInterruptGuard::new(interrupted);
         let response = super::per_command::relay::render_dialog(self, request, interrupted);
         if interrupted.is_cancelled() {
             crate::data::dialog::DialogResponse::Interrupted
@@ -649,32 +608,16 @@ impl CommandFrontend for CliFrontend {
         &mut self,
         items: &[crate::command::daemon_api::worker_pull::QueueRow],
     ) -> Result<Option<String>, CommandError> {
-        super::per_command::queue::picker(items)
-            .map(|row| Some(row.id))
-            .map_err(CommandError::Other)
+        Ok(super::per_command::queue::picker(items)?.map(|row| row.id))
     }
     fn confirm_queue_checkout(
         &mut self,
         prompt: &crate::data::prompt::Prompt<crate::command::worker::queue_source::CheckoutChoice>,
-    ) -> crate::command::worker::queue_source::CheckoutChoice {
-        use crate::command::worker::queue_source::CheckoutChoice;
+    ) -> Result<crate::command::worker::queue_source::CheckoutChoice, CommandError> {
         if self.non_interactive {
-            return CheckoutChoice::FreshClone;
+            return Ok(self.headless.queue_checkout());
         }
-        eprintln!("{}\n{}", prompt.title, prompt.body);
-        for choice in &prompt.choices {
-            eprintln!("[{}] {}", choice.key, choice.label);
-        }
-        let mut answer = String::new();
-        if std::io::stdin().read_line(&mut answer).is_err() {
-            return CheckoutChoice::FreshClone;
-        }
-        answer
-            .trim()
-            .chars()
-            .next()
-            .and_then(|key| prompt.answer_for_key(key))
-            .unwrap_or(CheckoutChoice::FreshClone)
+        self.pick_from_prompt(prompt)
     }
     fn bind_worker_run(
         &mut self,
@@ -723,8 +666,8 @@ impl CommandFrontend for CliFrontend {
 
     /// The CLI is the one frontend whose answer is not a property of its kind:
     /// it can ask a human only when stdin is a terminal.
-    fn confirm_browser_link(&mut self) -> Result<bool, CommandError> {
-        super::per_command::link::confirm()
+    fn confirm_browser_link(&mut self, prompt: &Prompt<bool>) -> Result<bool, CommandError> {
+        super::per_command::link::confirm(self, prompt, self.input_available())
     }
     fn read_link_token(&mut self) -> Result<String, CommandError> {
         super::per_command::link::read_token()
@@ -930,20 +873,7 @@ impl NewSpecFrontend for CliFrontend {
         if self.non_interactive {
             return Ok(self.headless.spec_kind());
         }
-        eprintln!("awman: {}?", prompt.title.to_lowercase());
-        for choice in &prompt.choices {
-            eprintln!("  [{}] {}", choice.key, choice.label);
-        }
-        let keys: String = prompt.keys().into_iter().collect();
-        let typed = super::per_command::helpers::read_line(&format!("choice [{keys}]:"));
-        let answer = typed
-            .as_deref()
-            .and_then(|s| s.trim().chars().next())
-            .and_then(|key| prompt.answer_for_key(key));
-        match answer.or(prompt.default_on_dismiss) {
-            Some(kind) => Ok(kind),
-            None => Err(CommandError::Aborted),
-        }
+        self.pick_from_prompt(prompt)
     }
 
     fn ask_spec_title(&mut self) -> Result<String, CommandError> {
@@ -960,7 +890,7 @@ impl NewSpecFrontend for CliFrontend {
 /// the user submitted an empty value). Used for prompts where there is no
 /// safe default — callers expect *something* to come back.
 fn require_named_input(prompt: &str) -> Result<String, CommandError> {
-    match super::per_command::helpers::read_line(prompt) {
+    match super::per_command::helpers::read_line(prompt)? {
         Some(s) if !s.is_empty() => Ok(s),
         _ => Err(CommandError::InteractiveInputUnavailable {
             prompt: prompt.to_string(),
@@ -971,7 +901,7 @@ fn require_named_input(prompt: &str) -> Result<String, CommandError> {
 /// Read multi-line input from stdin (until a blank line or EOF), but require a
 /// TTY so callers don't silently get `""` from a piped invocation.
 fn require_multiline_input(prompt: &str) -> Result<String, CommandError> {
-    match super::per_command::helpers::read_multiline(prompt) {
+    match super::per_command::helpers::read_multiline(prompt)? {
         Some(s) => Ok(s),
         None => Err(CommandError::InteractiveInputUnavailable {
             prompt: prompt.to_string(),
@@ -988,17 +918,21 @@ fn require_multiline_input(prompt: &str) -> Result<String, CommandError> {
 /// line-oriented prompt: blank already means "keep", so clearing needs a token
 /// of its own rather than a second question. The TUI needs no such token — its
 /// box arrives prefilled, so emptying it says the same thing.
-fn edited_optional(
-    label: &str,
-    current: Option<&str>,
-    read_line: fn(&str) -> Option<String>,
-) -> Option<String> {
+fn edited_optional(label: &str, current: Option<&str>) -> Result<Option<String>, CommandError> {
     let shown = current.unwrap_or("default");
-    match read_line(&format!("{label} [{shown}] ('-' to clear)?")) {
-        Some(value) if value.trim() == "-" => None,
-        Some(value) if !value.trim().is_empty() => Some(value.trim().to_string()),
+    let typed =
+        super::per_command::helpers::read_line(&format!("{label} [{shown}] ('-' to clear)?"))?;
+    Ok(match typed {
+        Some(value) if value == "-" => None,
+        Some(value) if !value.is_empty() => Some(value),
         _ => current.map(str::to_string),
-    }
+    })
+}
+
+/// An optional interview answer: the trimmed line, or `None` for a blank
+/// line, a dismissal or the end of input; `Aborted` on Ctrl-C.
+fn optional_line(prompt: &str) -> Result<Option<String>, CommandError> {
+    Ok(super::per_command::helpers::read_line(prompt)?.filter(|s| !s.is_empty()))
 }
 
 // `ApiServerStartCommandFrontend` requires a `serve_until_shutdown` method

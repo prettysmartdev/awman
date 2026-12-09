@@ -29,6 +29,10 @@ mod contracts {
             ));
         }
         let workflow = Workflow::parse(&source, WorkflowFormat::Toml)?;
+        let launched = workflow.launched_agents(
+            None,
+            &crate::data::RepoDockerfilePaths::new(session.git_root()),
+        )?;
         let flags = crate::command::commands::exec_workflow::ExecWorkflowCommandFlags {
             workflow: None,
             work_item: None,
@@ -39,6 +43,7 @@ mod contracts {
             yolo: false,
             yolo_authorized: false,
             auto: false,
+            auto_explicit: false,
             agent: None,
             model: None,
             launch_mode: None,
@@ -54,9 +59,9 @@ mod contracts {
             squad_task_prerequisites: None,
         };
         let plan = if origin == PrerequisiteOrigin::AssumedAll {
-            WorkflowPreflightPlan::dynamic(agents.to_vec(), session, &flags)?
+            WorkflowPreflightPlan::dynamic(agents.to_vec(), None, session, &flags)?
         } else {
-            WorkflowPreflightPlan::for_workflow(&workflow, session, &flags)?
+            WorkflowPreflightPlan::for_workflow(&workflow, &launched, session, None)
         };
         // These contracts exercise image lifecycle independently of credentials.
         let mut plan = plan;
@@ -80,10 +85,18 @@ mod contracts {
             return Ok(flow.preflight(&plan.needs, false));
         }
         let mut prepared = flow.prepare(&plan.needs, frontend)?;
-        plan.prepare_images(&mut prepared.report, engines, session, headless, frontend)
-            .await?;
+        plan.prepare_images(
+            &mut prepared.report,
+            engines,
+            session,
+            headless,
+            false,
+            &Default::default(),
+            frontend,
+        )
+        .await?;
         if origin == PrerequisiteOrigin::AssumedAll {
-            prepared.narrow_to(&workflow, session, &flags, frontend)?;
+            prepared.narrow_to(&workflow, &launched, session, frontend)?;
         }
         frontend.show_workflow_prerequisites(&prepared.report, PrerequisiteReportNext::Decided)?;
         Ok(prepared.report)
@@ -446,10 +459,10 @@ mod contracts {
             AgentRegistry::resolve_for_session(&session, &name).unwrap()
         };
         let def = approve("v1");
-        let paths = crate::data::RepoDockerfilePaths::new(&root);
-        let recipe_path = paths.agent_dockerfile("worker");
+        let recipes = crate::engine::agent::image_freshness::RecipeReader::repository(&root);
+        let recipe_path = recipes.paths().agent_dockerfile("worker");
         std::fs::remove_file(&recipe_path).unwrap();
-        provision_agent_dockerfile(&def, &paths, &session.project_image_tag())
+        provision_agent_dockerfile(&def, &recipes, &session.project_image_tag())
             .await
             .unwrap();
         let old_recipe = std::fs::read(&recipe_path).unwrap();
@@ -760,6 +773,435 @@ mod contracts {
             );
         }
         assert!(runtime.imports.lock().unwrap().is_empty());
+        s.finish();
+    }
+
+    /// Pin `session` to a project-owned setup folder (a `project` setup
+    /// source over the sandbox work tree), returning the folder.
+    #[cfg(unix)] // named projects are Unix-only
+    fn pin_project_owned(s: &TestSandbox, session: &mut Session) -> std::path::PathBuf {
+        use crate::data::mount_authority::MountAuthority;
+        use crate::data::project::*;
+        let store = ProjectStore::from_env(session.env()).unwrap();
+        let root = s.work().canonicalize().unwrap();
+        let binding = RepoBinding {
+            id: RepoBindingId::new(),
+            slug: RepoSlug::parse("api").unwrap(),
+            source: BindingSource::Local { root: root.clone() },
+            mount_scope: BindingMountScope::Directory,
+        };
+        let record = store
+            .create(NewProject {
+                name: ProjectName::parse("Payments").unwrap(),
+                primary_repo_id: binding.id,
+                repos: vec![binding.clone()],
+                setup_source: SetupSource::Project,
+                default_agent: None,
+            })
+            .unwrap();
+        let proof = crate::data::project::approval::AuthorizedProjectAccess::checked(
+            &record,
+            "local-owner".into(),
+            crate::data::project::approval::ProjectAction::Approve,
+        )
+        .unwrap();
+        let record = store.approve_authorized(&proof).unwrap();
+        let pinned = PinnedBinding {
+            id: binding.id,
+            slug: binding.slug.clone(),
+            mount_scope: binding.mount_scope,
+            host_root: root.clone(),
+            authority: MountAuthority::local_invocation(&root),
+            is_git: false,
+        };
+        let pin = ProjectPin {
+            project_id: record.metadata.id,
+            name: record.metadata.name.clone(),
+            dir_name: record.dir_name.clone(),
+            config_revision: record.revision.clone(),
+            metadata_digest: record.metadata.digest(),
+            setup_source: SetupSource::Project,
+            setup_root: SetupRoot::Project {
+                root: record.dir.clone(),
+                project_id: record.metadata.id,
+                dir_name: record.dir_name.clone(),
+            },
+            bindings: vec![pinned.clone()],
+            primary: pinned.id,
+            subdir: None,
+        };
+        session.set_project_membership(pin.membership()).unwrap();
+        session.pin_project(pin, &record).unwrap();
+        record.dir
+    }
+
+    /// Round 5 finding 1: workflow prerequisites make an image ready through
+    /// the one engine entry `chat` uses. A named project with project-owned
+    /// setup and no base image builds its base and agent image, as a launch
+    /// does, instead of being refused; a repository without its base is
+    /// still refused, naming `awman ready --build`.
+    #[cfg(unix)] // named projects are Unix-only
+    #[tokio::test]
+    async fn a_project_owned_workflow_builds_a_missing_base_like_a_launch() {
+        let s = TestSandbox::for_test(TestCase::component("command::commands::workflow_prerequisites::images::contracts::a_project_owned_workflow_builds_a_missing_base_like_a_launch"));
+        let (mut session, engines, runtime) = build_fixture(&s, &[]);
+        runtime.images.lock().unwrap().clear();
+        let folder = pin_project_owned(&s, &mut session);
+        assert!(session.setup_root().is_project_owned());
+        std::fs::create_dir_all(folder.join(".awman")).unwrap();
+        std::fs::write(folder.join("Dockerfile.dev"), "FROM scratch\n").unwrap();
+        let project_tag = session.project_image_tag();
+        std::fs::write(
+            folder.join(".awman/Dockerfile.claude"),
+            format!("FROM {project_tag}\n"),
+        )
+        .unwrap();
+        let agents = vec!["claude".to_string()];
+        let mut frontend = Frontend {
+            interactive: true,
+            accept: true,
+            ..Default::default()
+        };
+        let report = prepare_images(
+            &engines,
+            &session,
+            &agents,
+            PrerequisiteOrigin::Static,
+            false,
+            &mut frontend,
+        )
+        .await
+        .unwrap();
+        assert!(report.all_satisfied(), "{report:?}");
+        assert_eq!(
+            runtime.built(),
+            [project_tag, session.agent_image_tag("claude")]
+        );
+
+        // A repository's base is `awman ready --build`'s to build.
+        let (session, engines, runtime) = build_fixture(&s, &["claude"]);
+        runtime
+            .images
+            .lock()
+            .unwrap()
+            .remove(&session.project_image_tag());
+        let error = prepare_images(
+            &engines,
+            &session,
+            &agents,
+            PrerequisiteOrigin::Static,
+            false,
+            &mut frontend,
+        )
+        .await
+        .unwrap_err();
+        let CommandError::WorkflowPrerequisitesUnresolved { report } = error else {
+            panic!("unexpected error: {error}");
+        };
+        assert!(
+            report.checks[0].explanation.contains("awman ready --build"),
+            "{}",
+            report.checks[0].explanation
+        );
+        assert!(runtime.built().is_empty());
+        s.finish();
+    }
+
+    /// Round 5 finding 3: a squad run admits its generated workflow and makes
+    /// its images ready once. The workflow command it hands that workflow to
+    /// neither admits it again (no second ACP fallback warning) nor refreshes
+    /// a stale image a second time; without the caller's admission it does
+    /// both. Round 6 finding 2: the caller admits through the command's own
+    /// admission, and the command runs the workflow it was handed without
+    /// reading the file again, even when the file changed afterwards.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_caller_admitted_workflow_is_not_admitted_or_prepared_twice() {
+        use crate::command::commands::exec_workflow::{CallerAdmission, ExecWorkflowCommand};
+        use crate::command::commands::Command as _;
+        let s = TestSandbox::for_test(TestCase::component("command::commands::workflow_prerequisites::images::contracts::a_caller_admitted_workflow_is_not_admitted_or_prepared_twice"));
+        awman_test_support::fixtures::ConfigTree::new()
+            .global(serde_json::json!({"agents":{"acpFallback":"stdio"}}))
+            .write(&s, None);
+        let (session, engines, runtime) = build_fixture(&s, &["claude"]);
+        // The installed claude image no longer matches its recipe.
+        std::fs::write(
+            s.work().join(".awman/Dockerfile.claude"),
+            format!("FROM {}\nRUN echo changed\n", session.project_image_tag()),
+        )
+        .unwrap();
+        let path = s.work().join("workflow.toml");
+        std::fs::write(
+            &path,
+            "[[steps]]\nname = 'work'\nagent = 'claude'\nprompt = 'literal'\n",
+        )
+        .unwrap();
+        let flags = crate::command::commands::exec_workflow::ExecWorkflowCommandFlags {
+            workflow: Some(path.clone()),
+            work_item: None,
+            non_interactive: true,
+            plan: false,
+            allow_docker: false,
+            worktree: false,
+            yolo: false,
+            yolo_authorized: false,
+            auto: false,
+            auto_explicit: false,
+            agent: None,
+            model: None,
+            launch_mode: Some(crate::data::config::agents::LaunchMode::Acp),
+            overlay: vec![],
+            agent_flags: None,
+            max_concurrent: None,
+            dynamic: false,
+            leader: None,
+            on_dirty_merge_target: None,
+            on_merge_failure: None,
+            on_existing_worktree: None,
+            prerequisites: Default::default(),
+            squad_task_prerequisites: None,
+        };
+        let workflow = Workflow::load(&path).unwrap();
+        let mut caller = Frontend::default();
+        let command = ExecWorkflowCommand::new(flags.clone(), engines.clone(), session.clone());
+        let agents = {
+            let admission = command.run_admission().unwrap();
+            let launched = admission.launched(&workflow).unwrap();
+            let mut definitions = admission.launched_definitions(&launched).await.unwrap();
+            admission
+                .check(&workflow, &launched, &mut definitions, &mut caller)
+                .unwrap()
+        };
+        drop(command);
+        let run = |admitted: Option<CallerAdmission>| {
+            let (flags, engines, session) = (flags.clone(), engines.clone(), session.clone());
+            async move {
+                use crate::command::instance::feeds::TabCommandFeeds;
+                use crate::command::instance::frontend::{DialogChannels, InstanceCommandFrontend};
+                let feeds = TabCommandFeeds::new();
+                let log = feeds.status_log.clone();
+                let (requests, _requests_rx) = std::sync::mpsc::channel();
+                let (_responses, responses_rx) = std::sync::mpsc::channel();
+                let (stdout, _stdout_rx) = tokio::sync::mpsc::unbounded_channel();
+                let (stdin_tx, stdin_rx) = tokio::sync::mpsc::unbounded_channel();
+                let frontend = InstanceCommandFrontend::new(
+                    crate::command::dispatch::parsed_input::parse(
+                        "exec workflow",
+                        crate::command::dispatch::catalogue::CommandCatalogue::get(),
+                    )
+                    .unwrap(),
+                    DialogChannels::new(requests, responses_rx),
+                    crate::engine::agent_runtime::frontend::AgentIo {
+                        stdout: stdout.clone(),
+                        stderr: stdout,
+                        stdin_tx,
+                        stdin_rx,
+                        resize: None,
+                        initial_size: None,
+                    },
+                    feeds,
+                )
+                // A headless CLI: questions take the headless answers.
+                .with_kind(crate::command::dispatch::catalogue::FrontendKind::Cli)
+                .with_input_available(false);
+                let mut command = ExecWorkflowCommand::new(flags, engines, session);
+                if let Some(admitted) = admitted {
+                    command = command.with_caller_admission(admitted);
+                }
+                // The test runtime launches no agent: the run stops at its
+                // first step, after admission and image preparation.
+                let _ = command.run_with_frontend(Box::new(frontend)).await;
+                let output = log
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .map(|line| line.text.clone())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                output
+            }
+        };
+        // The file changes after admission: the command runs what was
+        // admitted and never reads it again.
+        std::fs::write(&path, "this is no longer a workflow").unwrap();
+        let output = run(Some(CallerAdmission {
+            workflow: workflow.clone(),
+            agents,
+            images_prepared: true,
+        }))
+        .await;
+        assert_eq!(output.matches("acpFallback").count(), 0, "admitted again");
+        assert!(!output.contains("loading workflow"), "read again: {output}");
+        // The test runtime refuses every agent build ("no agents"), so
+        // reaching it means the admitted step launched.
+        assert!(
+            output.contains("no agents"),
+            "the admitted workflow ran: {output}"
+        );
+        assert!(runtime.built().is_empty(), "prepared again");
+
+        // Without the caller's admission the command reads the file and does
+        // both itself.
+        let output = run(None).await;
+        assert!(output.contains("loading workflow"), "{output}");
+        std::fs::write(
+            &path,
+            "[[steps]]\nname = 'work'\nagent = 'claude'\nprompt = 'literal'\n",
+        )
+        .unwrap();
+        let output = run(None).await;
+        assert_eq!(output.matches("acpFallback").count(), 1);
+        assert_eq!(runtime.built(), [session.agent_image_tag("claude")]);
+        s.finish();
+    }
+
+    /// Round 6 finding 4: on a project-owned setup, an agent image the
+    /// workflow step or a launch cannot provide names the project and its
+    /// fix, whichever entry asked, with the engine's typed error as its
+    /// source; a staging refusal (a linked recipe) is such a failure, and a
+    /// cancellation keeps its own typed form.
+    #[cfg(unix)] // named projects are Unix-only
+    #[tokio::test]
+    async fn project_owned_image_failures_name_the_project_on_every_entry() {
+        use crate::command::project::agent_launch::image_error;
+        use crate::engine::error::EngineError;
+        let s = TestSandbox::for_test(TestCase::component("command::commands::workflow_prerequisites::images::contracts::project_owned_image_failures_name_the_project_on_every_entry"));
+        let (mut session, engines, runtime) = build_fixture(&s, &[]);
+        runtime.images.lock().unwrap().clear();
+        let folder = pin_project_owned(&s, &mut session);
+        std::fs::create_dir_all(folder.join(".awman")).unwrap();
+        std::fs::write(folder.join("Dockerfile.dev"), "FROM scratch\n").unwrap();
+        let recipe = folder.join(".awman/Dockerfile.claude");
+        std::fs::write(&recipe, format!("FROM {}\n", session.project_image_tag())).unwrap();
+        let agent_tag = session.agent_image_tag("claude");
+        runtime.fail(&agent_tag, true);
+        let mut sink = Frontend::default();
+        let unavailable = |error: &CommandError| match error {
+            CommandError::ProjectAgentImageUnavailable { source, .. } => Some(match **source {
+                EngineError::ImageBuildFailed { .. } => "build",
+                EngineError::ImageRecipeUnusable { .. } => "recipe",
+                _ => "other",
+            }),
+            _ => None,
+        };
+
+        // A workflow step.
+        let error = crate::command::commands::workflow_preflight::ensure_agent_image(
+            &engines,
+            "claude",
+            &session,
+            &Default::default(),
+            &mut sink,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(unavailable(&error), Some("build"), "{error:?}");
+        assert!(
+            error.to_string().contains("awman ready --project"),
+            "{error}"
+        );
+
+        // A launch, through the mapping every launch applies.
+        let name = crate::data::session::AgentName::new("claude").unwrap();
+        let error = engines
+            .agent_engine
+            .ensure_available_for_session(
+                &session,
+                &name,
+                &tokio_util::sync::CancellationToken::new(),
+                &mut crate::engine::image_prep::MessageSink(&mut sink),
+            )
+            .await
+            .unwrap_err();
+        let error = image_error(&session, error);
+        assert_eq!(unavailable(&error), Some("build"), "{error:?}");
+
+        // A recipe planted as a link is refused while staging: an image
+        // failure too, and nothing is built from it.
+        #[cfg(unix)]
+        {
+            runtime.fail(&agent_tag, false);
+            let outside = s.home().join("outside-recipe");
+            std::fs::write(&outside, "FROM scratch\nRUN echo secret-marker\n").unwrap();
+            std::fs::remove_file(&recipe).unwrap();
+            std::os::unix::fs::symlink(&outside, &recipe).unwrap();
+            let error = crate::command::commands::workflow_preflight::ensure_agent_image(
+                &engines,
+                "claude",
+                &session,
+                &Default::default(),
+                &mut sink,
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(unavailable(&error), Some("recipe"), "{error:?}");
+            assert!(runtime
+                .recipes
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|recipe| !recipe.contains("secret-marker")));
+        }
+
+        // Cancellation is not an image failure.
+        let error = image_error(&session, EngineError::ImageAcquisitionCancelled);
+        assert_eq!(unavailable(&error), None, "{error:?}");
+        assert!(matches!(
+            error,
+            CommandError::Engine(EngineError::ImageAcquisitionCancelled)
+        ));
+        s.finish();
+    }
+
+    /// Round 6 finding 6: a run whose images are pinned on its session (a
+    /// squad directory task's prepared set) is not refreshed or built again
+    /// by the workflow command, even when the caller did not mark them
+    /// prepared; only the pinned images' CLIs are checked.
+    #[tokio::test]
+    async fn a_pinned_session_is_never_refreshed_and_only_its_cli_is_checked() {
+        let s = TestSandbox::for_test(TestCase::component("command::commands::workflow_prerequisites::images::contracts::a_pinned_session_is_never_refreshed_and_only_its_cli_is_checked"));
+        let (mut session, engines, runtime) = build_fixture(&s, &["opencode"]);
+        let tag = session.agent_image_tag("opencode");
+        session.set_lease_images(crate::data::worker::lease_images::LeaseImageBinding {
+            project: session.project_image_tag(),
+            agents: [("opencode".to_string(), tag.clone())].into(),
+        });
+        // The working tree changed after the run pinned its images.
+        std::fs::write(
+            s.work().join(".awman/Dockerfile.opencode"),
+            format!("FROM {}\nRUN echo later\n", session.project_image_tag()),
+        )
+        .unwrap();
+        *runtime.cli_version_line.lock().unwrap() = Some("opencode 1.2.3".into());
+        let mut frontend = Frontend {
+            interactive: true,
+            accept: true,
+            ..Default::default()
+        };
+        let report = prepare_images(
+            &engines,
+            &session,
+            &["opencode".to_string()],
+            PrerequisiteOrigin::Static,
+            false,
+            &mut frontend,
+        )
+        .await
+        .unwrap();
+        assert!(report.all_satisfied(), "{report:?}");
+        assert!(runtime.built().is_empty(), "a pinned run is never rebuilt");
+        assert!(runtime
+            .version_probes
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(probed, binary)| *probed == tag && binary == "opencode"));
+        // Its image inputs carry the pin: an image it cannot inspect fails
+        // closed rather than being kept.
+        assert!(
+            crate::engine::agent::image_freshness::SessionImageInputs::for_session(&session)
+                .unwrap()
+                .fails_closed()
+        );
         s.finish();
     }
 }

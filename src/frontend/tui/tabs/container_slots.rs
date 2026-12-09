@@ -2,6 +2,7 @@
 //! shared-event queue, PTY output draining, and Ctrl-S slot cycling.
 
 use super::*;
+use std::sync::atomic::Ordering;
 
 impl Tab {
     /// Number of active (non-exited) container slots. `1` for plain
@@ -36,6 +37,66 @@ impl Tab {
     /// Immutable counterpart to [`focused_slot_mut`](Self::focused_slot_mut).
     pub fn focused_slot(&self) -> Option<&ContainerSlot> {
         self.container_slots.get(self.focused_slot_idx)
+    }
+
+    /// The focused window when it shows a parallel step (a step slot has a
+    /// non-empty `step_name`; the sequential backbone's is empty).
+    fn focused_step_slot_idx(&self) -> Option<usize> {
+        self.focused_slot()
+            .filter(|slot| !slot.step_name.is_empty())
+            .map(|_| self.focused_slot_idx)
+    }
+
+    /// The countdown the on-screen agent's dialog shows: the focused
+    /// parallel step's own, else the tab's sequential one. A step's
+    /// countdown only shows while its window is maximized (minimized bars
+    /// carry their own), and never once the user dismissed it.
+    pub fn on_screen_countdown(&self) -> Option<YoloState> {
+        match self.focused_step_slot_idx() {
+            Some(idx) => {
+                let slot = &self.container_slots[idx];
+                if !self.container_overlay_active() || slot.yolo_dismissed {
+                    return None;
+                }
+                slot.yolo_state.lock().ok().and_then(|g| g.clone())
+            }
+            None if self.yolo_dismissed => None,
+            None => self.shared.yolo_state.lock().ok().and_then(|g| g.clone()),
+        }
+    }
+
+    /// Esc or Ctrl-W on the countdown dialog: cancel the on-screen agent's
+    /// countdown — and only that one; background agents keep theirs — and
+    /// keep its dialog closed while Layer 2 acknowledges.
+    pub fn dismiss_on_screen_countdown(&mut self) {
+        if self.on_screen_countdown().is_none() {
+            return;
+        }
+        match self.focused_step_slot_idx() {
+            Some(idx) => {
+                let slot = &mut self.container_slots[idx];
+                slot.yolo_cancel_flag.store(true, Ordering::Relaxed);
+                slot.yolo_dismissed = true;
+            }
+            None => {
+                self.shared.yolo_cancel_flag.store(true, Ordering::Relaxed);
+                self.yolo_dismissed = true;
+            }
+        }
+    }
+
+    /// A dismissed sequential countdown is forgotten once it has ended, so
+    /// the next one shows.
+    pub fn settle_countdown_dismissal(&mut self) {
+        if self.yolo_dismissed
+            && self
+                .shared
+                .yolo_state
+                .lock()
+                .is_ok_and(|state| state.is_none())
+        {
+            self.yolo_dismissed = false;
+        }
     }
 
     /// Drain the shared parallel-slot event queue and update `container_slots`
@@ -306,6 +367,7 @@ impl Tab {
                 if let Some(slot) = self.step_slot_mut(&step_name, launch_id) {
                     slot.yolo_mode = true;
                     slot.yolo_cancel_flag = cancel_flag;
+                    slot.yolo_dismissed = false;
                 }
             }
             ContainerSlotEvent::YoloTick {
@@ -330,6 +392,7 @@ impl Tab {
             } => {
                 if let Some(slot) = self.step_slot_mut(&step_name, launch_id) {
                     slot.yolo_mode = false;
+                    slot.yolo_dismissed = false;
                     if let Ok(mut guard) = slot.yolo_state.lock() {
                         *guard = None;
                     }

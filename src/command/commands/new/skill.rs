@@ -129,25 +129,28 @@ pub(super) async fn run(
                 libraries: vec![pull_library_outcome(outcome)],
             })
         } else {
-            command.engines.require_container_runtime()?;
-            let title = f
-                .input
-                .title(f.non_interactive, || frontend.ask_skill_name())?;
-            let summary = f
-                .input
-                .summary(f.non_interactive, || frontend.ask_skill_summary())?;
+            require_authoring_runtime(&command.engines, "new skill", frontend)?;
+            // Admit the launch before any question, and before the seed
+            // exists (WI 0118): nothing it decides depends on the answers.
+            let prepared = prepare_new(command, "new skill", f.global, frontend).await?;
+            let headless = command.modes.non_interactive;
+            let title = f.input.title(headless, || frontend.ask_skill_name())?;
+            // Refuse a name that is too long before asking anything else.
             let name = crate::command::work_item::spec_service::slugify(&title);
             if name.len() > 64 {
-                return Err(CommandError::Other(
-                    "skill name must be at most 64 characters".into(),
-                ));
+                return Err(CommandError::InvalidArgumentValue {
+                    command: vec!["new".into(), "skill".into()],
+                    argument: "title".into(),
+                    reason: "the skill name must be at most 64 characters".into(),
+                });
             }
+            let summary = f.input.summary(headless, || frontend.ask_skill_summary())?;
             // Project-owned setup keeps skills in the project folder's
             // `.awman/skills`; a repository setup uses its `.claude/skills`.
             let setup = crate::command::project::authoring::authoring_setup_root(&command.session);
             let dirs = SkillDirs::from_setup_root(command.session.env(), &setup)?;
             let dir = if f.global {
-                dirs.global_dir()
+                dirs.global_dir().into()
             } else if setup.is_project_owned() {
                 setup.skills_dir()
             } else {
@@ -160,12 +163,10 @@ pub(super) async fn run(
                     .map_err(|e| CommandError::Other(e.to_string()))?;
             let seed = format!("---\n{metadata}---\n\n# {title}\n");
             let root = if f.global {
-                crate::data::fs::data_paths::data_home(command.session.env())?
+                crate::data::fs::data_paths::data_home(command.session.env())?.into()
             } else {
                 setup.path().to_path_buf()
             };
-            // Admit the launch before the seed exists (WI 0118).
-            let prepared = prepare_new(command, "new skill", frontend)?;
             require_destination(&prepared, f.global, &path, "new skill", frontend)?;
             let created_dirs = missing_dirs(&dir);
             write_seed(&root, &path, &seed)?;
@@ -174,12 +175,7 @@ pub(super) async fn run(
                 crate::data::fs::edit_target::ArtifactKind::Skill,
                 &path,
                 f.global,
-                NewSession {
-                    headless: f.non_interactive,
-                    yolo: f.yolo,
-                    yolo_authorized: f.yolo_authorized,
-                    summary,
-                },
+                summary,
                 prepared,
                 CreatedSeed {
                     files: vec![(path.clone(), seed.into_bytes())],

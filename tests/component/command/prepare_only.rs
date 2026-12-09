@@ -47,6 +47,36 @@ struct Runtime {
 }
 
 impl AgentRuntimeEngine for Runtime {
+    fn probe_agent_cli_version(
+        &self,
+        _: &str,
+        _: &awman::engine::agent::definition::CliMajorRequirement,
+    ) -> awman::engine::container::agent_version::CliVersionStatus {
+        awman::engine::container::agent_version::CliVersionStatus::Unknown {
+            reason: "test runtime".into(),
+        }
+    }
+    fn remove_agent_checked(
+        &self,
+        handle: &awman::data::session::AgentHandle,
+        execution: &str,
+    ) -> Result<(), awman::engine::error::EngineError> {
+        let _ = (handle, execution);
+        Err(awman::engine::error::EngineError::NotImplemented(
+            "identity-checked agent removal",
+        ))
+    }
+    fn import_image_in(
+        &self,
+        request: &awman::engine::agent_runtime::ImageImportRequest,
+        env: &awman::data::config::env::EnvSnapshot,
+        sink: &mut dyn awman::data::message::UserMessageSink,
+        cancel: &awman::engine::oci::CancelToken,
+    ) -> Result<awman::engine::agent_runtime::ImportedImage, awman::engine::error::EngineError>
+    {
+        let _ = env;
+        self.import_image_cancellable(request, sink, cancel)
+    }
     fn ready_agent(
         &self,
         _: &str,
@@ -57,6 +87,22 @@ impl AgentRuntimeEngine for Runtime {
     }
     fn image_exists(&self, _: &str) -> Result<bool, EngineError> {
         Ok(self.images_present)
+    }
+    /// A building runtime reports image metadata; one that cannot is
+    /// refused as unverifiable before any build.
+    fn inspect_image(
+        &self,
+        _: &str,
+    ) -> Result<Option<awman::engine::container::runtime::ImageMetadata>, EngineError> {
+        Ok(self
+            .images_present
+            .then(|| awman::engine::container::runtime::ImageMetadata {
+                id: format!("sha256:{}", "a".repeat(64)),
+                manifest_digest: None,
+                tags: vec![],
+                labels: Default::default(),
+                size_bytes: 0,
+            }))
     }
     fn image_home_dir(&self, _: &str) -> Result<Option<String>, EngineError> {
         Ok(Some("/home/awman".into()))
@@ -275,12 +321,17 @@ async fn prepare_only_with_an_audit_request_is_rejected_before_any_work() {
         "command::prepare_only::prepare_only_with_an_audit_request_is_rejected_before_any_work",
         true,
     );
-    // Direct construction bypasses the catalogue conflict; the engine still
-    // refuses an audit request under preparation-only.
+    // Direct construction bypasses the catalogue conflict; the command
+    // still refuses it as invalid usage before any work.
     let mut combined = flags(true, false);
     combined.refresh = true;
     let error = run(&f, combined).await.unwrap_err();
     assert!(error.to_string().contains("--prepare-only"), "{error}");
+    assert!(
+        matches!(error, CommandError::InvalidFlagValue { .. }),
+        "{error:?}"
+    );
+    assert_eq!(error.exit_code(), 2);
     assert!(f.runtime.builds.lock().unwrap().is_empty());
     assert!(!f.marker.exists());
 }
@@ -449,31 +500,28 @@ async fn prepare_only_never_registers_refresh_even_with_an_available_monitor() {
     drop(monitor);
 }
 
-/// Exercise the actual workflow factory at both authorized synchronous
-/// triggers. Agent execution is an owned fake Docker CLI, never a host agent.
+/// An expired, file-delivered Claude credential with an available refresh
+/// monitor, an owned fake host `claude` (the ping) and an owned fake Docker
+/// CLI whose `run` fails authentication. Never a real host agent.
 #[cfg(target_os = "linux")]
-#[tokio::test(flavor = "multi_thread")]
-async fn workflow_pre_step_and_post_exit_recovery_keep_the_sanctioned_ping() {
-    use awman::command::dispatch::Dispatch;
+struct ExpiredCredentialWorld {
+    session: Session,
+    engines: Engines,
+    monitor: Arc<awman::engine::credential_refresh::CredentialRefreshMonitor>,
+    ping: awman_test_support::fakes::FakeCli,
+    docker: awman_test_support::fakes::FakeCli,
+}
+
+#[cfg(target_os = "linux")]
+fn expired_credential_world(s: &TestSandbox, repo: &std::path::Path) -> ExpiredCredentialWorld {
     use awman::engine::{
         auth::credential::CredentialBinding,
         credential_refresh::{CredentialRefreshMonitor, MonitorConfig},
     };
     use std::time::Duration;
-    let s = support::sandbox(
-        "command::prepare_only::workflow_pre_step_and_post_exit_recovery_keep_the_sanctioned_ping",
-    );
-    let repo = RepoBuilder::new(&s, "workflow-ping")
-        .file("Dockerfile.dev", "FROM scratch\n")
-        .file(".awman/Dockerfile.claude", "FROM scratch\n")
-        .file(
-            "workflow.toml",
-            "[[steps]]\nname = 'owned-step'\nprompt = 'private task must stay in the container'\n",
-        )
-        .init();
     ConfigTree::new()
         .global(json!({"runtime":{"kind":"docker"},"agents":{"auth":{"mode":"keychain","refresh":{"enabled":true}}}}))
-        .write(&s, Some(repo.path()));
+        .write(s, Some(repo));
     let source = s.home().join(".claude/.credentials.json");
     std::fs::create_dir_all(source.parent().unwrap()).unwrap();
     std::fs::write(
@@ -508,7 +556,7 @@ async fn workflow_pre_step_and_post_exit_recovery_keep_the_sanctioned_ping() {
             .iter()
             .map(|(k, v)| (k.to_string_lossy().into(), v.to_string_lossy().into()))
             .collect(),
-        repo.path().to_path_buf(),
+        repo.to_path_buf(),
         vec![],
     );
     assert_eq!(
@@ -516,8 +564,8 @@ async fn workflow_pre_step_and_post_exit_recovery_keep_the_sanctioned_ping() {
         docker.exe()
     );
     let session = Session::open_at_git_root(
-        repo.path().to_path_buf(),
-        repo.path().to_path_buf(),
+        repo.to_path_buf(),
+        repo.to_path_buf(),
         SessionOpenOptions {
             env: Some(env.clone()),
             ..Default::default()
@@ -534,12 +582,108 @@ async fn workflow_pre_step_and_post_exit_recovery_keep_the_sanctioned_ping() {
         &env,
     );
     engines.credential_monitor = Some(monitor.clone());
-    // Keep the independent periodic trigger out of this synchronous-trigger
-    // test. The monitor's real lease/tick journey is covered in engine tests.
+    // Keep the independent periodic trigger out of these synchronous-trigger
+    // tests. The monitor's real lease/tick journey is covered in engine tests.
     engines.agent_engine = Arc::new(AgentEngine::new(
         engines.overlay_engine.clone(),
         engines.runtime.clone(),
     ));
+    ExpiredCredentialWorld {
+        session,
+        engines,
+        monitor,
+        ping,
+        docker,
+    }
+}
+
+/// `security.md` trigger (c) belongs to workflow steps alone: a prompted
+/// session whose credential has expired launches (and here fails
+/// authentication) without ever pinging the host agent or enrolling a
+/// refresh authority.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_prompted_session_with_an_expired_credential_never_pings_the_host_agent() {
+    use awman::command::dispatch::Dispatch;
+    let s = support::sandbox(
+        "command::prepare_only::a_prompted_session_with_an_expired_credential_never_pings_the_host_agent",
+    );
+    let repo = RepoBuilder::new(&s, "prompt-no-ping")
+        .file("Dockerfile.dev", "FROM scratch\n")
+        .file(".awman/Dockerfile.claude", "FROM scratch\n")
+        .init();
+    let ExpiredCredentialWorld {
+        session,
+        engines,
+        monitor,
+        ping,
+        docker,
+    } = expired_credential_world(&s, repo.path());
+    let args: Vec<String> = [
+        "--headless",
+        "--auto",
+        "--yolo=false",
+        "--agent",
+        "claude",
+        "private task must stay in the container",
+    ]
+    .into_iter()
+    .map(str::to_string)
+    .collect();
+    let bus = EventBus::new(1024);
+    let frontend = ApiDispatchFrontend::new("exec prompt", &args, bus.sender());
+    let dispatch = Dispatch::new(
+        frontend,
+        Arc::new(tokio::sync::RwLock::new(session)),
+        engines,
+    );
+    let run = Box::pin(dispatch.run_command(&["exec", "prompt"]));
+    let result = tokio::time::timeout(std::time::Duration::from_secs(12), run)
+        .await
+        .expect("the prompted session must finish inside the component deadline");
+    let runs = docker
+        .calls()
+        .into_iter()
+        .filter(|c| c.argv.first().is_some_and(|a| a == "run"))
+        .count();
+    assert_eq!(runs, 1, "the session reached its launch; result={result:?}");
+    assert!(
+        ping.calls().is_empty(),
+        "a prompted session never pings the host agent; result={result:?}"
+    );
+    assert!(
+        monitor.status().is_empty(),
+        "no refresh authority may be enrolled"
+    );
+    drop(monitor);
+    s.finish();
+}
+
+/// Exercise the actual workflow factory at both authorized synchronous
+/// triggers. Agent execution is an owned fake Docker CLI, never a host agent.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn workflow_pre_step_and_post_exit_recovery_keep_the_sanctioned_ping() {
+    use awman::command::dispatch::Dispatch;
+    use std::time::Duration;
+    let s = support::sandbox(
+        "command::prepare_only::workflow_pre_step_and_post_exit_recovery_keep_the_sanctioned_ping",
+    );
+    let repo = RepoBuilder::new(&s, "workflow-ping")
+        .file("Dockerfile.dev", "FROM scratch\n")
+        .file(".awman/Dockerfile.claude", "FROM scratch\n")
+        .file(
+            "workflow.toml",
+            "[[steps]]\nname = 'owned-step'\nprompt = 'private task must stay in the container'\n",
+        )
+        .init();
+    let ExpiredCredentialWorld {
+        session,
+        engines,
+        monitor,
+        ping,
+        docker,
+    } = expired_credential_world(&s, repo.path());
     let args = vec![
         "--headless".into(),
         "--auto".into(),

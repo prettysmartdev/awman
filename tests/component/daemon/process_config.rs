@@ -32,6 +32,36 @@ use std::sync::{
 
 struct Runtime(&'static str);
 impl AgentRuntimeEngine for Runtime {
+    fn probe_agent_cli_version(
+        &self,
+        _: &str,
+        _: &awman::engine::agent::definition::CliMajorRequirement,
+    ) -> awman::engine::container::agent_version::CliVersionStatus {
+        awman::engine::container::agent_version::CliVersionStatus::Unknown {
+            reason: "test runtime".into(),
+        }
+    }
+    fn remove_agent_checked(
+        &self,
+        handle: &awman::data::session::AgentHandle,
+        execution: &str,
+    ) -> Result<(), awman::engine::error::EngineError> {
+        let _ = (handle, execution);
+        Err(awman::engine::error::EngineError::NotImplemented(
+            "identity-checked agent removal",
+        ))
+    }
+    fn import_image_in(
+        &self,
+        request: &awman::engine::agent_runtime::ImageImportRequest,
+        env: &awman::data::config::env::EnvSnapshot,
+        sink: &mut dyn awman::data::message::UserMessageSink,
+        cancel: &awman::engine::oci::CancelToken,
+    ) -> Result<awman::engine::agent_runtime::ImportedImage, awman::engine::error::EngineError>
+    {
+        let _ = env;
+        self.import_image_cancellable(request, sink, cancel)
+    }
     fn runtime_name(&self) -> &'static str {
         self.0
     }
@@ -83,6 +113,14 @@ impl AgentRuntimeEngine for Runtime {
     }
     fn image_exists(&self, _: &str) -> Result<bool, EngineError> {
         panic!("no image probe")
+    }
+    /// A building runtime reports image metadata; this journey never
+    /// reads it.
+    fn inspect_image(
+        &self,
+        _: &str,
+    ) -> Result<Option<awman::engine::container::runtime::ImageMetadata>, EngineError> {
+        panic!("no image inspection in this journey")
     }
     fn image_home_dir(&self, _: &str) -> Result<Option<String>, EngineError> {
         panic!("no image probe")
@@ -326,47 +364,49 @@ fn dispatch_accepts_equal_effective_values_and_session_options_but_refuses_proce
         );
         assert_eq!(err.code(), "process_scoped_setting");
         assert_eq!(err.http_status(), 409);
-        assert!(err.to_string().contains("Restart the daemon or TUI"));
+        assert!(err.to_string().contains("Restart awman with `--set"));
     }
     assert!(built_command(&session, &engines, &["runtime.kind=invalid".into()]).is_err());
     s.finish();
 }
 
+/// Process-scoped keys are global-only, so a repository can never make the
+/// same command launch from a one-shot CLI and be refused by the TUI or
+/// daemon (design.md "Process-scoped and session-scoped settings").
 #[test]
-fn repository_state_directory_conflict_keeps_its_typed_error_and_can_be_overridden_to_match() {
-    let s = support::sandbox("daemon::process_config::repository_state_directory_conflict_keeps_its_typed_error_and_can_be_overridden_to_match");
-    write_config(&s, "builtin");
-    let repo = awman_test_support::fixtures::RepoBuilder::new(&s, "repository")
-        .file(
-            ".awman/config.json",
-            serde_json::to_string(&json!({
-                "runtime":{"builtin":{"stateDir":s.root().join("repo-state")}}
-            }))
-            .unwrap(),
-        )
-        .init();
-    let env = support::env_snapshot(&s);
-    let config = Engines::resolve_process_config(env.clone(), Default::default()).unwrap();
-    let engines = fake_engines(&config).unwrap();
-    let session = Session::open_at_git_root(
-        repo.path().to_path_buf(),
-        repo.path().to_path_buf(),
-        SessionOpenOptions {
-            env: Some(env),
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    let err = built_command(&session, &engines, &[]).err().unwrap();
-    assert!(matches!(
-        err,
-        CommandError::Engine(EngineError::BuiltinStateDirMismatch { .. })
-    ));
-    let matching = format!(
-        "runtime.builtin.stateDir={}",
-        config.builtin_state_dir().unwrap().display()
+fn repository_config_cannot_set_process_scoped_keys() {
+    let s = support::sandbox(
+        "daemon::process_config::repository_config_cannot_set_process_scoped_keys",
     );
-    assert!(built_command(&session, &engines, &[matching]).is_ok());
+    write_config(&s, "builtin");
+    for (name, value, key) in [
+        (
+            "state",
+            json!({"runtime":{"builtin":{"stateDir":s.root().join("repo-state")}}}),
+            "runtime.builtin.stateDir",
+        ),
+        (
+            "refresh",
+            json!({"agents":{"auth":{"refresh":{"tick":"5s"}}}}),
+            "agents.auth.refresh.tick",
+        ),
+    ] {
+        let repo = awman_test_support::fixtures::RepoBuilder::new(&s, name)
+            .file(".awman/config.json", serde_json::to_string(&value).unwrap())
+            .init();
+        let err = match Session::open_at_git_root(
+            repo.path().to_path_buf(),
+            repo.path().to_path_buf(),
+            SessionOpenOptions {
+                env: Some(support::env_snapshot(&s)),
+                ..Default::default()
+            },
+        ) {
+            Ok(_) => panic!("a repository process-scoped key is refused"),
+            Err(e) => e.to_string(),
+        };
+        assert!(err.contains(key) && err.contains("global config"), "{err}");
+    }
     s.finish();
 }
 

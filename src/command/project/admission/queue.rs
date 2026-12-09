@@ -2,6 +2,7 @@
 use super::*;
 use crate::command::{
     commands::exec_prompt::{ExecPromptCommand, ExecPromptCommandFlags},
+    commands::launch_policy::ModeRequest,
     dispatch::{BuiltCommand, CommandOutcome, Dispatch, DispatchFrontend},
 };
 
@@ -24,6 +25,7 @@ pub fn build(
     engines: Engines,
     cancel: tokio_util::sync::CancellationToken,
     output: std::path::PathBuf,
+    frontend: crate::command::dispatch::catalogue::FrontendKind,
 ) -> Result<BuiltCommand, CommandError> {
     let args: Vec<String> =
         serde_json::from_str(&command.args).map_err(|_| refusal(AdmissionRefusal::JobMismatch))?;
@@ -34,37 +36,32 @@ pub fn build(
     {
         return Err(refusal(AdmissionRefusal::Unsupported));
     }
-    let agent = admitted
-        .snapshot
-        .agents()
-        .next()
-        .ok_or_else(|| refusal(AdmissionRefusal::Unsupported))?
-        .to_owned();
+    let agent = admitted.primary_agent.as_str().to_owned();
     let access = admitted.snapshot.plan().access();
     admitted.output_dir = Some(output.clone());
     let flags = ExecPromptCommandFlags {
         prompt: Some(args[1].clone()),
-        non_interactive: true,
-        plan: false,
-        allow_docker: false,
-        yolo: false,
-        yolo_authorized: false,
-        auto: false,
-        auto_explicit: false,
-        agent: Some(agent),
-        model: None,
-        launch_mode: Some(LaunchMode::Stdio),
-        overlay: Vec::new(),
-        agent_flags: None,
-        work_item: None,
-        session_worktree: None,
-        automation: None,
+        output_dir: Some(output),
+        session: crate::command::launch::SessionLaunchFlags {
+            non_interactive: true,
+            // The frontend's default, as ordinary dispatch applies it. A default
+            // never authorizes a strict-mode agent.
+            yolo: ModeRequest {
+                value: crate::command::dispatch::projections::raw_args::frontend_bool_default(
+                    frontend, "yolo",
+                ),
+                explicit: false,
+            },
+            agent: Some(agent),
+            launch_mode: Some(LaunchMode::Stdio),
+            workspace_access: access,
+            cancel,
+            ..Default::default()
+        },
+        ..Default::default()
     };
     Ok(BuiltCommand::ExecPrompt(
         ExecPromptCommand::new(flags, engines, admitted.session.clone())
-            .with_workspace_access(access)
-            .with_cancellation(cancel)
-            .with_output_dir(Some(output))
             .with_admitted_project(admitted),
     ))
 }

@@ -6,8 +6,8 @@ use super::definition::AdditionalDirsMode;
 use super::definition::{
     AgentDefinition, AgentImageSource, AgentOrigin, AgentOutputFormat, CliMajorRequirement,
     CredentialSource, InteractiveModelFallback, InteractiveSeedDelivery, ModeRefusal, ModeSelector,
-    ModelFlagDelivery, NativePlanKind, NativePlanSpec, NativeSettingsPatch, PlanConfigGuard,
-    SelectorArity, SessionStorageDir, SettingsMount, SystemPromptMode,
+    ModelFlagDelivery, NativePlanKind, NativePlanSpec, NativeSettingsPatch, PermissionMode,
+    PlanConfigGuard, SelectorArity, SessionStorageDir, SettingsMount, SystemPromptMode,
 };
 
 /// The eight built-in agents. Same slice as the Layer 0 constant so Layer 0
@@ -72,12 +72,15 @@ fn duplicate_switch(flags: &[&str]) -> ModeSelector {
 fn base(name: &str, display_name: &str) -> AgentDefinition {
     AgentDefinition {
         additional_dirs: match name {
-            "claude" | "codex" | "copilot" => AdditionalDirsMode::Flag("--add-dir".into()),
+            "claude" | "codex" | "copilot" | "antigravity" => {
+                AdditionalDirsMode::Flag("--add-dir".into())
+            }
             _ => AdditionalDirsMode::Unsupported,
         },
         acp_additional_dirs: false,
         automation_adapter: automation_adapter(name),
         profile_state: profile_spec(name),
+        host_settings: Some(host_settings_spec(name)),
         native_resume: resume_spec(name),
         name: name.to_string(),
         display_name: display_name.to_string(),
@@ -137,6 +140,9 @@ fn base(name: &str, display_name: &str) -> AgentDefinition {
 pub fn first_party(name: &str) -> Option<AgentDefinition> {
     Some(match name {
         "claude" => AgentDefinition {
+            // End variadic options such as --add-dir before the task operand.
+            interactive_seed_delivery: InteractiveSeedDelivery::Flag("--".into()),
+            headless_prompt_flag: Some("--".into()),
             non_interactive_flag: Some("--print".into()),
             output_format: AgentOutputFormat::ClaudeStreamJson,
             native_plan: argv_plan(NativePlanKind::Plan, &["--permission-mode", "plan"]),
@@ -193,9 +199,19 @@ pub fn first_party(name: &str) -> Option<AgentDefinition> {
             // `--full-auto` is exec-only (and deprecated); the global flag
             // below is accepted by both interactive `codex` and `codex exec`.
             yolo_flags: strings(&["--dangerously-bypass-approvals-and-sandbox"]),
-            // Successor to the deprecated `--full-auto` preset: writes inside
-            // the workspace are auto-approved, escalations still prompt.
-            auto_flags: strings(&["--sandbox", "workspace-write"]),
+            // Codex's own auto preset: sandboxed writes and commands inside
+            // the workspace run without asking, and only a request to
+            // escalate past the sandbox prompts. The approval policy is set
+            // explicitly: on its own, `workspace-write` leaves it to Codex's
+            // directory-trust default, which asks before most commands in a
+            // workspace Codex has not been told to trust. `--config` (not
+            // `-a`) because both `codex` and `codex exec` accept it.
+            auto_flags: strings(&[
+                "--sandbox",
+                "workspace-write",
+                "--config",
+                "approval_policy=\"on-request\"",
+            ]),
             // TODO(acp): verify and wire up if/when codex ships ACP support
             supports_acp: false,
             // codex takes the system prompt as `--config developer_instructions=<text>`.
@@ -224,6 +240,13 @@ pub fn first_party(name: &str) -> Option<AgentDefinition> {
             non_interactive_flag: Some("run".into()),
             headless_prompt_in_argv: true,
             auto_flags: strings(&["--auto"]),
+            mode_refusals: vec![ModeRefusal {
+                mode: PermissionMode::Yolo,
+                reason: "agent 'opencode' (OpenCode 1.x) has no equivalent of --yolo. Use \
+                         --auto, or launch without a mode flag and set permissions in \
+                         opencode.json."
+                    .into(),
+            }],
             // The built-in Plan agent on the TUI and `run`; ACP selects the
             // advertised `plan` session mode. Tab/agent switch to Build later
             // is the provider's own transition.
@@ -303,7 +326,7 @@ pub fn first_party(name: &str) -> Option<AgentDefinition> {
             strict_modes: true,
             requires_private_session: true,
             mode_refusals: vec![ModeRefusal {
-                mode: "auto",
+                mode: PermissionMode::Auto,
                 reason: "agent 'opencode-v2' has no equivalent of --auto: OpenCode 2.x either \
                          asks for each permission or, with its own --auto, approves everything \
                          not explicitly denied. Use --yolo for that behaviour, or launch without \
@@ -370,6 +393,7 @@ pub fn first_party(name: &str) -> Option<AgentDefinition> {
         },
         "cursor" => AgentDefinition {
             interactive_entrypoint: strings(&["cursor-agent"]),
+            interactive_only_flags: strings(&["--trust"]),
             non_interactive_flag: Some("--print".into()),
             // Answers workspace trust (headless runs otherwise exit 1). This
             // is not `--force`.
@@ -394,7 +418,7 @@ pub fn first_party(name: &str) -> Option<AgentDefinition> {
             strict_modes: true,
             requires_private_session: true,
             mode_refusals: vec![ModeRefusal {
-                mode: "auto",
+                mode: PermissionMode::Auto,
                 reason: "agent 'cursor' has no verified equivalent of --auto. Launch without a \
                          mode flag to use Cursor's own allow-list approvals, or use --yolo to \
                          approve everything (--force)."
@@ -444,6 +468,13 @@ pub fn first_party(name: &str) -> Option<AgentDefinition> {
                 conflicting_switch(&["--allow-all"]),
             ],
             yolo_flags: strings(&["--yolo"]),
+            mode_refusals: vec![ModeRefusal {
+                mode: PermissionMode::Auto,
+                reason: "agent 'copilot' has no equivalent of --auto. Launch without a mode \
+                         flag to use Copilot's own approvals, or use --yolo to approve \
+                         everything."
+                    .into(),
+            }],
             // TODO(acp): verify and wire up if/when copilot ships ACP support
             supports_acp: false,
             system_prompt_delivery: SystemPromptMode::EnvDir {
@@ -739,6 +770,139 @@ fn profile_spec(name: &str) -> Option<super::profile_state::ProfileStateSpec> {
         },
         database_history: db,
     })
+}
+
+/// Only provider configuration is seeded from HOME. Runtime state is unknown
+/// by default, so new caches, databases and daemon sockets cannot enter a copy.
+fn host_settings_spec(name: &str) -> super::host_settings::HostSettingsSpec {
+    use super::host_settings::HostSettingsSpec;
+    let paths: &[&str] = match name {
+        "claude" => &[
+            ".claude/settings.json",
+            ".claude/settings.local.json",
+            ".claude/CLAUDE.md",
+            ".claude/rules",
+            ".claude/commands",
+            ".claude/agents",
+            ".claude/hooks",
+            ".claude/plugins",
+            ".claude/output-styles",
+            ".claude/skills",
+            ".claude/.mcp.json",
+        ],
+        "codex" => &[
+            ".codex/config.toml",
+            ".codex/managed_config.toml",
+            ".codex/requirements.toml",
+            ".codex/auth.json",
+            ".codex/AGENTS.md",
+            ".codex/AGENTS.override.md",
+            ".codex/rules",
+            ".codex/prompts",
+            ".codex/agents",
+            ".codex/hooks.json",
+            ".codex/hooks",
+            ".codex/plugins",
+            ".codex/skills",
+        ],
+        "opencode" | "opencode-v2" => &[
+            ".config/opencode/opencode.json",
+            ".config/opencode/opencode.jsonc",
+            ".config/opencode/tui.json",
+            ".config/opencode/tui.jsonc",
+            ".config/opencode/AGENTS.md",
+            ".config/opencode/agents",
+            ".config/opencode/agent",
+            ".config/opencode/commands",
+            ".config/opencode/command",
+            ".config/opencode/plugins",
+            ".config/opencode/plugin",
+            ".config/opencode/tools",
+            ".config/opencode/tool",
+            ".config/opencode/themes",
+            ".config/opencode/skills",
+            ".config/opencode/skill",
+            ".config/opencode/package.json",
+            ".local/share/opencode/auth.json",
+        ],
+        // Cursor's host settings and credentials are never seeded.
+        "cursor" => &[],
+        "copilot" => &[
+            ".copilot/config.json",
+            ".copilot/settings.json",
+            ".copilot/mcp-config.json",
+            ".copilot/lsp-config.json",
+            ".copilot/copilot-instructions.md",
+            ".copilot/instructions",
+            ".copilot/agents",
+            ".copilot/hooks",
+            ".copilot/extensions",
+            ".copilot/installed-plugins",
+            ".copilot/skills",
+            ".copilot/mcp-oauth-config",
+            ".copilot/mcp-secrets",
+        ],
+        "cline" => &[
+            ".cline/data/globalState.json",
+            ".cline/data/secrets.json",
+            ".cline/data/settings",
+        ],
+        "antigravity" => &[
+            ".gemini/settings.json",
+            ".gemini/GEMINI.md",
+            ".gemini/AGENTS.md",
+            ".gemini/config/config.json",
+            ".gemini/antigravity-cli/settings.json",
+            ".gemini/antigravity-cli/mcp_config.json",
+            ".gemini/antigravity-cli/rules",
+            ".gemini/antigravity-cli/agents",
+            ".gemini/antigravity-cli/hooks",
+            ".gemini/antigravity-cli/skills",
+            ".gemini/antigravity-cli/plugins",
+        ],
+        _ => &[],
+    };
+    HostSettingsSpec {
+        trust: {
+            use super::host_settings::{WorkspaceTrustFormat as Format, WorkspaceTrustSpec};
+            let mapping = match name {
+                "claude" => Some((
+                    super::profile_state::CLAUDE_RUNTIME_CONFIG,
+                    Format::ClaudeJson,
+                )),
+                "codex" => Some((".codex/config.toml", Format::CodexToml)),
+                "copilot" => Some((
+                    ".copilot/config.json",
+                    Format::JsonArray("trustedFolders".into()),
+                )),
+                "antigravity" => Some((
+                    ".gemini/antigravity-cli/settings.json",
+                    Format::JsonArray("trustedWorkspaces".into()),
+                )),
+                _ => None,
+            };
+            mapping.map(|(file, format)| WorkspaceTrustSpec {
+                file: file.into(),
+                format,
+            })
+        },
+        paths: strings(paths),
+        file_suffixes: if name == "codex" {
+            vec![(".codex".into(), ".config.toml".into())]
+        } else {
+            vec![]
+        },
+        excluded_names: if name == "claude" {
+            strings(&[".credentials.json"])
+        } else {
+            vec![]
+        },
+        skill_paths: if matches!(name, "opencode" | "opencode-v2") {
+            strings(&[".config/opencode/skill", ".config/opencode/skills"])
+        } else {
+            vec![]
+        },
+    }
 }
 
 #[cfg(test)]

@@ -127,8 +127,28 @@ impl ContainerBackend for DeferredBackend {
     fn inspect(&self, handle: &AgentHandle) -> Result<AgentDetail, EngineError> {
         self.get()?.inspect(handle)
     }
+    fn resource_label(
+        &self,
+        handle: &AgentHandle,
+        key: &str,
+    ) -> Result<Option<String>, EngineError> {
+        self.get()?.resource_label(handle, key)
+    }
     fn stop(&self, handle: &AgentHandle) -> Result<(), EngineError> {
         self.get()?.stop(handle)
+    }
+    fn remove_agent_checked(
+        &self,
+        handle: &AgentHandle,
+        execution: &str,
+    ) -> Result<(), EngineError> {
+        self.get()?.remove_agent_checked(handle, execution)
+    }
+    fn start_project_background(
+        &self,
+        options: ResolvedContainerOptions,
+    ) -> Result<String, EngineError> {
+        self.get()?.start_project_background(options)
     }
     fn remove_agent(&self, id: &str) -> Result<(), EngineError> {
         self.get()?.remove_agent(id)
@@ -145,11 +165,11 @@ impl ContainerBackend for DeferredBackend {
     fn image_home_dir(&self, tag: &str) -> Result<Option<String>, EngineError> {
         self.get()?.image_home_dir(tag)
     }
-    fn image_identity(&self, _tag: &str) -> Result<Option<ImageIdentity>, EngineError> {
-        self.get()?.image_identity(_tag)
+    fn image_identity(&self, tag: &str) -> Result<Option<ImageIdentity>, EngineError> {
+        self.get()?.image_identity(tag)
     }
-    fn image_matches_source(&self, _request: &ImageImportRequest) -> Result<bool, EngineError> {
-        self.get()?.image_matches_source(_request)
+    fn image_matches_source(&self, request: &ImageImportRequest) -> Result<bool, EngineError> {
+        self.get()?.image_matches_source(request)
     }
     fn build_image(
         &self,

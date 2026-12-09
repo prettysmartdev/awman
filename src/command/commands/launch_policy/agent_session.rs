@@ -1,25 +1,32 @@
 //! Shared container-agent launch and wait services for creation and editing.
 
+use std::sync::Arc;
+
 use tokio_util::sync::CancellationToken;
 
 use super::LaunchPolicy;
-use crate::command::commands::agent_setup::AgentLaunchFrontend;
 use crate::command::dispatch::Engines;
 use crate::command::error::CommandError;
+use crate::command::launch::LaunchReportFrontend;
+use crate::data::agent_policy::ResolvedAgentPolicy;
+use crate::data::config::overlays::ContextOverlaySpec;
 use crate::data::message::{MessageLevel, UserMessage};
 use crate::data::session::{AgentName, Session};
+use crate::data::workspace::WorkspaceAccess;
 use crate::engine::agent::AgentRunOptions;
 use crate::engine::agent_runtime::{AgentExitInfo, AgentInstance};
 use crate::engine::auth::AgentCredentials;
-use crate::engine::container::options::ContainerOption;
 use crate::engine::error::EngineError;
+use crate::engine::overlay::ContextOverlay;
 
 pub struct AgentSessionRequest<'a> {
     pub label: &'a str,
     pub agent: &'a AgentName,
-    /// The caller supplies the prompt, overlays and mode flags.
+    /// The caller supplies the prompt, overlays, mode flags and (in a named
+    /// project) the admitted plan.
     pub run_opts: AgentRunOptions,
-    pub credentials: Option<AgentCredentials>,
+    /// The policy step's decision (`PreparedAuthoring::policy`).
+    pub policy: ResolvedAgentPolicy,
 }
 
 #[derive(Debug)]
@@ -30,65 +37,53 @@ pub enum AgentSessionError {
     Wait(EngineError),
 }
 
-pub fn build_instance(
+pub async fn build_instance(
     engines: &Engines,
     session: &Session,
     request: &AgentSessionRequest<'_>,
-    frontend: &mut dyn AgentLaunchFrontend,
+    credentials: AgentCredentials,
+    frontend: &mut dyn LaunchReportFrontend,
 ) -> Result<Box<dyn AgentInstance>, CommandError> {
     let AgentSessionRequest {
         label,
         agent,
         run_opts,
-        credentials,
+        policy,
     } = request;
-    let built = match credentials {
-        Some(credentials) => engines.agent_engine.build_options_with_credentials(
-            session,
-            agent,
-            run_opts,
+    // The build step every launch shares (the same source identity guard,
+    // session environment and credential delivery as chat, workflow steps
+    // and audits): notices, the read-only report, the build, then the facts
+    // of what was built.
+    crate::command::launch::build_agent(
+        engines,
+        crate::command::launch::BuildRequest {
+            agent: (*agent).clone(),
+            run_opts: run_opts.clone(),
+            session: session.clone(),
+            launch_engine: launch_engine(engines, policy),
             credentials,
-        ),
-        None => engines.agent_engine.build_options(session, agent, run_opts),
-    };
-    let mut options = match built {
-        Ok(o) => o,
-        Err(e) => {
-            frontend.write_message(UserMessage {
-                level: MessageLevel::Error,
-                text: format!("{label}: failed to build agent options: {e}"),
-            });
-            return Err(CommandError::from(e));
-        }
-    };
-    if let Some(credentials) = credentials {
-        if !credentials.env_vars.is_empty()
-            && matches!(
-                credentials.delivery,
-                crate::engine::auth::CredentialDelivery::Env
-            )
-        {
-            options.push(ContainerOption::AgentCredentials {
-                env_vars: credentials.env_vars.clone(),
-            });
-        }
-    }
-    crate::engine::agent_runtime::ResolvedAgentOptions::container(options)
-        .and_then(|o| engines.runtime.build(o))
-        .map_err(|e| {
-            frontend.write_message(UserMessage {
-                level: MessageLevel::Error,
-                text: format!("{label}: failed to build container instance: {e}"),
-            });
-            CommandError::from(e)
-        })
+            policy: *policy,
+            step: None,
+            facts: crate::command::launch::launch_facts(engines, agent, run_opts),
+            squad: None,
+        },
+        frontend,
+    )
+    .await
+    .map_err(|e| {
+        frontend.write_message(UserMessage {
+            level: MessageLevel::Error,
+            text: format!("{label}: failed to build container instance: {e}"),
+        });
+        CommandError::from(e)
+    })
 }
 
 pub fn resolve_agent(
     session: &Session,
     flag: &Option<String>,
     label: &str,
-    frontend: &mut dyn AgentLaunchFrontend,
+    frontend: &mut dyn LaunchReportFrontend,
 ) -> Result<AgentName, CommandError> {
     LaunchPolicy::for_session(session)
         .resolve_agent(flag)
@@ -100,95 +95,145 @@ pub fn resolve_agent(
         })
 }
 
-pub fn resolve_credentials(
+/// The engine that enforces the access the policy step decided. It both
+/// resolves the credentials and builds, as in `chat`.
+fn launch_engine(
+    engines: &Engines,
+    policy: &ResolvedAgentPolicy,
+) -> Arc<crate::engine::agent::AgentEngine> {
+    crate::command::commands::workspace_access::agent_engine_for(
+        policy.workspace_access,
+        &engines.agent_engine,
+    )
+}
+
+/// The credentials step every launch shares, run after the image is ready.
+/// An authoring launch never refreshes on the host (only a workflow step
+/// runs the pre-step guard).
+pub async fn resolve_credentials(
     engines: &Engines,
     session: &Session,
     agent: &AgentName,
+    policy: &ResolvedAgentPolicy,
     label: &str,
-    frontend: &mut dyn AgentLaunchFrontend,
+    frontend: &mut dyn LaunchReportFrontend,
 ) -> Result<AgentCredentials, CommandError> {
-    engines
-        .auth_engine
-        .resolve_agent_auth(session, agent)
-        .map_err(|e| {
-            frontend.write_message(UserMessage {
-                level: MessageLevel::Error,
-                text: format!("{label}: failed to resolve agent auth: {e}"),
-            });
-            CommandError::from(e)
-        })
+    crate::command::launch::credentials::resolve(
+        engines,
+        &launch_engine(engines, policy),
+        session,
+        agent,
+    )
+    .await
+    .inspect_err(|e| {
+        frontend.write_message(UserMessage {
+            level: MessageLevel::Error,
+            text: format!("{label}: failed to resolve agent auth: {e}"),
+        });
+    })
 }
 
-/// Launch a container, own the PTY until its single wait completes, and request
-/// cancellation at most once. A wait error is distinct from a launch failure.
+/// An authoring launch's context overlays and system prompt. Resolution
+/// reads Git and creates directories, so it runs off the executor (as in
+/// `chat`) and its messages are replayed after.
+pub async fn resolve_context(
+    engines: &Engines,
+    session: &Session,
+    specs: &[ContextOverlaySpec],
+    agent: &AgentName,
+    access: Option<WorkspaceAccess>,
+    frontend: &mut dyn LaunchReportFrontend,
+) -> Result<(Vec<ContextOverlay>, Option<String>), CommandError> {
+    let (session, git, specs, agent) = (
+        session.clone(),
+        engines.git_engine.clone(),
+        specs.to_vec(),
+        agent.clone(),
+    );
+    let (resolved, messages) = crate::command::launch::off_executor(move || {
+        let policy = LaunchPolicy::for_session(&session).with_git(&git);
+        let policy = match access {
+            Some(access) => policy.with_workspace_access(access),
+            None => policy,
+        };
+        let mut messages = crate::command::launch::BufferedLaunchReports::default();
+        let resolved = policy.resolve_context_overlays(&specs, &agent, None, None, &mut messages);
+        Ok((resolved, messages))
+    })
+    .await?;
+    messages.replay(frontend);
+    resolved
+}
+
+/// Launch an agent, own its selected I/O until waiting and draining complete,
+/// and propagate cancellation through the shared session lifecycle. A wait
+/// error is distinct from a launch failure. The image is made ready, then the
+/// credentials are resolved, exactly as for chat (design.md "Agent launch
+/// pipeline").
 pub async fn run_agent_session(
     engines: &Engines,
     session: &Session,
     request: AgentSessionRequest<'_>,
     cancel: &CancellationToken,
-    frontend: &mut dyn AgentLaunchFrontend,
+    frontend: &mut dyn LaunchReportFrontend,
 ) -> Result<AgentExitInfo, AgentSessionError> {
-    engines
-        .require_container_runtime()
-        .map_err(CommandError::from)
-        .map_err(AgentSessionError::Launch)?;
-    // Every authoring/helper agent (new/edit workflow, skill, agent, spec)
-    // launches here: publish it as resolved, on the runtime it is built on.
-    frontend.report_launch(
-        crate::data::launch_metadata::LaunchFacts::agent(
-            request.agent.clone(),
-            request.run_opts.model.clone(),
-        )
-        .on_runtime(engines.runtime.runtime_kind())
-        .via(request.run_opts.launch_mode),
-    );
-    let instance =
-        build_instance(engines, session, &request, frontend).map_err(AgentSessionError::Launch)?;
-    frontend.write_message(UserMessage {
-        level: MessageLevel::Info,
-        text: "Launching agent container…".into(),
-    });
-    frontend.set_pty_active(true);
-    let cf = frontend.container_frontend_for_pty();
-    let mut execution = match instance.run_with_frontend(cf) {
-        Ok(execution) => execution,
-        Err(error) => {
-            frontend.set_pty_active(false);
-            frontend.replay_queued();
+    let label = request.label;
+    let launch_failed = |frontend: &mut dyn LaunchReportFrontend, error: CommandError| {
+        if !matches!(error, CommandError::Aborted) {
             frontend.write_message(UserMessage {
                 level: MessageLevel::Error,
-                text: format!("{}: failed to run container: {error}", request.label),
+                text: format!("{label}: failed to launch the agent: {error}"),
             });
-            return Err(AgentSessionError::Launch(CommandError::from(error)));
         }
+        AgentSessionError::Launch(error)
     };
-    frontend.set_stuck_sender(execution.stuck_sender());
-    let mut cancel_handle = execution.cancel_handle();
-    let wait = execution.wait();
-    tokio::pin!(wait);
-    let mut cancelled = false;
-    let result = loop {
-        tokio::select! {
-            result = &mut wait => break result,
-            _ = cancel.cancelled(), if !cancelled => {
-                cancelled = true;
-                if let Some(handle) = cancel_handle.take() {
-                    let result = tokio::task::spawn_blocking(move || handle.cancel()).await;
-                    if !matches!(result, Ok(Ok(()))) {
-                        frontend.write_message(UserMessage {
-                            level: MessageLevel::Warning,
-                            text: match result {
-                                Ok(Err(error)) => format!("Agent cancellation failed: {error}"),
-                                _ => "Agent cancellation task failed".into(),
-                            },
-                        });
-                    }
-                }
-            }
-        }
+    if cancel.is_cancelled() {
+        return Err(AgentSessionError::Launch(CommandError::Aborted));
+    }
+    if let Err(error) =
+        crate::command::launch::ensure_image(engines, session, request.agent, cancel, frontend)
+            .await
+    {
+        return Err(launch_failed(frontend, error));
+    }
+    let credentials = resolve_credentials(
+        engines,
+        session,
+        request.agent,
+        &request.policy,
+        label,
+        frontend,
+    )
+    .await
+    .map_err(AgentSessionError::Launch)?;
+    let instance = build_instance(engines, session, &request, credentials, frontend)
+        .await
+        .map_err(AgentSessionError::Launch)?;
+    if cancel.is_cancelled() {
+        return Err(AgentSessionError::Launch(CommandError::Aborted));
+    }
+    frontend.write_message(crate::command::launch::launching_message(engines));
+    let io = frontend.begin_agent_session();
+    let outcome = crate::engine::agent_runtime::session::run(
+        instance,
+        engines.runtime.clone(),
+        io,
+        cancel.cancelled(),
+        &mut crate::command::commands::agent_setup::LaunchSessionFrontend {
+            frontend: &mut *frontend,
+            label,
+            on_started: || {},
+        },
+    )
+    .await;
+    let outcome = match outcome {
+        Ok(outcome) => outcome,
+        Err(error) => return Err(launch_failed(frontend, error.into())),
     };
-    frontend.set_pty_active(false);
-    frontend.wait_output_drained().await;
-    frontend.replay_queued();
-    result.map_err(AgentSessionError::Wait)
+    let exit_code =
+        crate::engine::agent_runtime::session::session_exit_code(&outcome.exit, outcome.cancelled);
+    outcome
+        .exit
+        .map(|exit| AgentExitInfo { exit_code, ..exit })
+        .map_err(AgentSessionError::Wait)
 }

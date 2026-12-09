@@ -6,7 +6,7 @@ use super::app::App;
 use crate::command::commands::squad::commands::SquadConfirmDecision;
 use crate::command::dispatch::FrontendAction;
 
-use super::dialogs::{self, Dialog, DialogResponse};
+use super::dialogs::{self, workflow_choice_for_key, Dialog, DialogResponse, WorkflowChoice};
 use super::key_handler;
 
 /// Dismiss the active dialog, sending Dismissed to the command thread if needed.
@@ -88,7 +88,7 @@ pub(super) fn handle_dialog_submit(app: &mut App) {
         }
 
         Some(Dialog::WorkflowStepConfirm(_)) if is_command => {
-            app.send_dialog_response(DialogResponse::Char('>'));
+            app.send_dialog_response(DialogResponse::Workflow(WorkflowChoice::LaunchNext));
             app.active_dialog = None;
             app.command_dialog_active = false;
         }
@@ -500,7 +500,7 @@ pub(super) fn handle_dialog_char(app: &mut App, c: char) {
         Some(Dialog::WorkflowCancelConfirm) => match c {
             'y' | 'Y' => {
                 // Tell the engine to abort via the dialog response channel.
-                app.send_dialog_response(DialogResponse::Char('a'));
+                app.send_dialog_response(DialogResponse::Workflow(WorkflowChoice::Abort));
                 app.active_dialog = None;
                 app.command_dialog_active = false;
             }
@@ -576,34 +576,14 @@ pub(super) fn handle_dialog_char(app: &mut App, c: char) {
             }
             _ => {}
         },
-        Some(Dialog::YesNoCancel { .. }) if is_command => match c {
-            'y' => {
-                app.send_dialog_response(DialogResponse::Yes);
+        // A character answers the prompt's choice keyed to it; any other
+        // character is ignored.
+        Some(Dialog::MountScope(ref state)) => {
+            if let Some(decision) = state.prompt.answer_for_key(c) {
+                app.send_dialog_response(DialogResponse::MountScope(decision));
                 app.active_dialog = None;
                 app.command_dialog_active = false;
             }
-            'n' => {
-                app.send_dialog_response(DialogResponse::No);
-                app.active_dialog = None;
-                app.command_dialog_active = false;
-            }
-            _ => {}
-        },
-
-        Some(Dialog::MountScope { .. }) => {
-            app.send_dialog_response(DialogResponse::Char(c));
-            app.active_dialog = None;
-            app.command_dialog_active = false;
-        }
-        Some(Dialog::AgentSetup { .. }) => {
-            app.send_dialog_response(DialogResponse::Char(c));
-            app.active_dialog = None;
-            app.command_dialog_active = false;
-        }
-        Some(Dialog::AgentAuth { .. }) => {
-            app.send_dialog_response(DialogResponse::Char(c));
-            app.active_dialog = None;
-            app.command_dialog_active = false;
         }
         // A gated choice (approve) is ignored until the whole review has
         // been on screen; the others (decline) are always accepted.
@@ -632,16 +612,19 @@ pub(super) fn handle_dialog_char(app: &mut App, c: char) {
             }
         }
 
-        Some(Dialog::WorkflowControlBoard { .. }) => {
-            app.send_dialog_response(DialogResponse::Char(c));
-            app.active_dialog = None;
-            app.command_dialog_active = false;
+        // A character answers the choice Layer 2 keys to it, when the board
+        // offers that choice; any other character is ignored.
+        Some(Dialog::WorkflowControlBoard(ref state)) => {
+            if let Some(choice) = workflow_choice_for_key(&state.choices, c) {
+                app.send_dialog_response(DialogResponse::Workflow(choice));
+                app.active_dialog = None;
+                app.command_dialog_active = false;
+            }
         }
-        Some(Dialog::WorkflowYoloCountdown { .. }) => {
-            app.send_dialog_response(DialogResponse::Char(c));
-            app.active_dialog = None;
-            app.command_dialog_active = false;
-        }
+        // The countdown is modal: the agent beneath it takes no input while
+        // it is up. A character is swallowed and the dialog stays; only Esc,
+        // Ctrl-W and the navigation carve-outs act on it.
+        Some(Dialog::WorkflowYoloCountdown { .. }) => {}
 
         Some(Dialog::WorkflowStepConfirm(_)) => {
             // Only Ctrl+W is handled as a char here — it escalates to the full WCB.
@@ -733,26 +716,6 @@ pub(super) fn handle_dialog_char(app: &mut App, c: char) {
             }
         }
 
-        // `c`/`z` copy the key or the shell snippet to the clipboard without
-        // dismissing the dialog — the user may want both before pressing
-        // Enter, and a copy is not itself an acknowledgment of the notice.
-        Some(Dialog::Notice {
-            copy_key,
-            copy_zshrc_snippet,
-            ..
-        }) => {
-            let copy = match c {
-                'c' => copy_key.clone().map(|text| ("squad key", text)),
-                'z' => copy_zshrc_snippet
-                    .clone()
-                    .map(|text| ("zshrc snippet", text)),
-                _ => None,
-            };
-            if let Some((label, text)) = copy {
-                key_handler::copy_dialog_text_to_clipboard(app, label, &text);
-            }
-        }
-
         // ── Non-interactive / fallback dialogs ─────────────────────
         // The history modal is read-only: the arrow/page keys move through it
         // via `handle_dialog_scroll`, Enter opens a run's detail and Esc
@@ -764,7 +727,7 @@ pub(super) fn handle_dialog_char(app: &mut App, c: char) {
         | Some(Dialog::ListPicker { .. })
         | Some(Dialog::KindSelect { .. })
         | Some(Dialog::YesNo { .. })
-        | Some(Dialog::YesNoCancel { .. })
+        | Some(Dialog::Notice { .. })
         | Some(Dialog::FatalError { .. }) => {}
 
         None => {}

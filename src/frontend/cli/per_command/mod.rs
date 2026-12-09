@@ -21,19 +21,15 @@ pub(crate) mod squad;
 mod chat;
 mod clean;
 mod daemon;
-mod exec_prompt;
 mod exec_workflow;
 mod init;
 // WI 0118: project management rendering.
 mod project;
 pub(crate) mod ready;
-pub(crate) mod ready_source_prompt;
 pub(crate) mod relay;
 
 // Engine-level frontend trait impls used by multiple commands.
 mod acp_frontend;
-mod agent_auth;
-mod agent_setup;
 mod agent_trust;
 mod container_frontend_marker;
 mod mount_scope;
@@ -42,3 +38,6 @@ pub(crate) mod workflow_prerequisites;
 mod worktree_lifecycle_marker;
 
 pub mod link;
+
+#[cfg(test)]
+pub(crate) mod prompt_contracts;

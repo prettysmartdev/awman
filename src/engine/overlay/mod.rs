@@ -18,62 +18,6 @@ use crate::engine::container::options::{OverlayPermission, OverlaySpec};
 use crate::engine::error::EngineError;
 use crate::engine::overlay::prerequisite_grants::GrantTarget;
 
-/// Top-level entries in `~/.claude/` that the legacy code excludes when
-/// preparing a sanitized overlay copy. Single source of truth.
-pub const CLAUDE_DENYLIST: &[&str] = &[
-    "projects",
-    "sessions",
-    "session-env",
-    "debug",
-    "file-history",
-    "history.jsonl",
-    "telemetry",
-    "downloads",
-    "ide",
-    "shell-snapshots",
-    "paste-cache",
-    // The host copy contains the refresh token.  Containers receive only the
-    // awman-authored, refresh-token-free replacement planted below. The
-    // case-insensitive, every-depth guard in `is_denied_credential_name` is the
-    // real enforcement (INV-2); this entry keeps the exact top-level name in the
-    // single-source list.
-    ".credentials.json",
-];
-
-/// Credential filenames that must NEVER be copied into a staged Claude settings
-/// overlay at ANY recursion depth, matched case-insensitively so
-/// `.Credentials.json` (or any other case variant) cannot smuggle a copy of the
-/// host refresh token into the read-write `~/.claude` bind mount (INV-2).
-const CLAUDE_CREDENTIAL_DENYLIST: &[&str] = &[".credentials.json"];
-
-/// True when `name` is a host-credential filename we must never mount. Compared
-/// with `eq_ignore_ascii_case`, so case variants are rejected too.
-fn is_denied_credential_name(name: &str) -> bool {
-    CLAUDE_CREDENTIAL_DENYLIST
-        .iter()
-        .any(|denied| name.eq_ignore_ascii_case(denied))
-}
-
-/// Opaque filesystem identity used to reject a hard link or alias that points
-/// at the very same inode as the host `.credentials.json`, regardless of the
-/// name it wears. On unix this is `(dev, ino)`; elsewhere the canonical path.
-#[cfg(unix)]
-type FileIdentity = (u64, u64);
-#[cfg(not(unix))]
-type FileIdentity = PathBuf;
-
-#[cfg(unix)]
-fn file_identity(path: &Path) -> Option<FileIdentity> {
-    use std::os::unix::fs::MetadataExt;
-    // `metadata` follows symlinks intentionally: an alias pointing at the host
-    // credential resolves to the same (dev, ino) as the credential itself.
-    std::fs::metadata(path).ok().map(|m| (m.dev(), m.ino()))
-}
-#[cfg(not(unix))]
-fn file_identity(path: &Path) -> Option<FileIdentity> {
-    std::fs::canonicalize(path).ok()
-}
-
 // `ContextScope` and `DirectorySpec` are Layer 0: the overlay grammar in
 // `data::config::overlays` parses both, and a Layer 0 parser cannot name a
 // Layer 1 type (WI 0114 F-27). Re-exported here for one release so existing
@@ -121,6 +65,18 @@ pub struct OverlayRequest {
     pub definition: Option<std::sync::Arc<AgentDefinition>>,
 }
 
+/// The overlays of a container without an agent (workflow setup and
+/// teardown phases): no agent settings, credentials, skills or contexts.
+#[derive(Debug, Default, Clone)]
+pub struct PhaseOverlayRequest {
+    /// Inline directory specs (host:container[:perm]).
+    pub directories: Vec<DirectorySpec>,
+    /// Read-only credential mounts produced only by `ssh()` expressions.
+    pub ssh_directories: Vec<DirectorySpec>,
+    /// Override container `$HOME` (defaults to `/root`).
+    pub container_home: Option<String>,
+}
+
 /// Resolved directory overlay (after canonicalization + tilde expansion).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DirectoryOverlay {
@@ -154,6 +110,39 @@ pub struct StagedCredentialFile {
     pub fingerprint: CredentialFingerprint,
 }
 
+/// One private settings copy staged for a launch, owned by its guard: the
+/// copy is removed when the launch (or a failed build) drops it.
+#[derive(Debug, Clone)]
+pub struct StagedSettings {
+    /// The HOME-relative directory it is mounted at (`.claude`, say).
+    pub relative: PathBuf,
+    /// Where it is mounted in the guest.
+    pub guest_path: PathBuf,
+    pub guard: crate::engine::container::options::MountGuard,
+}
+
+impl StagedSettings {
+    /// The copy's read-write mount.
+    pub fn overlay(&self) -> OverlaySpec {
+        OverlaySpec {
+            host_path: self.guard.host_path().to_path_buf(),
+            container_path: self.guest_path.clone(),
+            permission: OverlayPermission::ReadWrite,
+        }
+    }
+}
+
+/// The overlays one request resolved, with the private settings copies they
+/// mount (owned here, so dropping this removes them) and the native skill
+/// directories validated for delivery inside one of those copies.
+#[derive(Debug, Default)]
+pub struct ResolvedOverlays {
+    pub overlays: Vec<OverlaySpec>,
+    pub credentials: Vec<StagedCredentialFile>,
+    pub settings: Vec<StagedSettings>,
+    pub settings_skills: Vec<crate::engine::container::options::SettingsSkillMount>,
+}
+
 pub struct OverlayEngine {
     env: Option<crate::data::config::env::EnvSnapshot>,
     auth_resolver: AuthPathResolver,
@@ -162,12 +151,6 @@ pub struct OverlayEngine {
     /// for testability; defaults to the real host-keychain reader.
     secret_files_provider: AgentSecretFilesProvider,
     credential_provider: AgentCredentialFileProvider,
-    /// Sanitized temp directories that back agent-settings overlays. Held
-    /// here so the directories live as long as this engine instance and are
-    /// removed on `Drop` (RAII via `tempfile::TempDir`). This prevents the
-    /// sanitized `~/.claude.json` and copied `~/.claude/` contents from
-    /// leaking to `/tmp` after process exit.
-    sanitized: std::sync::Mutex<Vec<tempfile::TempDir>>,
     skill_carriers:
         std::sync::Mutex<HashMap<PathBuf, crate::engine::container::options::MountGuard>>,
 }
@@ -176,7 +159,6 @@ impl std::fmt::Debug for OverlayEngine {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("OverlayEngine")
             .field("auth_resolver", &self.auth_resolver)
-            .field("sanitized", &"<TempDir guard>")
             .finish_non_exhaustive()
     }
 }
@@ -203,7 +185,9 @@ impl OverlayEngine {
         use crate::engine::workflow::step_commands::PushAuth;
 
         let mut out = GrantOverlays::none();
-        let home = target.container_home.unwrap_or("/root");
+        let home = target
+            .container_home
+            .unwrap_or(crate::engine::container::DEFAULT_CONTAINER_HOME);
         // The run-wide fixed identity reaches every setup/teardown container
         // (as `agent_container_env` does every agent container); a
         // `commit_changes` step also takes an identity resolved for its need.
@@ -456,7 +440,6 @@ impl OverlayEngine {
             auth_resolver,
             secret_files_provider: default_secret_files_provider(env),
             credential_provider,
-            sanitized: std::sync::Mutex::new(Vec::new()),
             skill_carriers: std::sync::Mutex::new(HashMap::new()),
         })
     }
@@ -469,7 +452,6 @@ impl OverlayEngine {
             auth_resolver,
             secret_files_provider: default_secret_files_provider(env),
             credential_provider,
-            sanitized: std::sync::Mutex::new(Vec::new()),
             skill_carriers: std::sync::Mutex::new(HashMap::new()),
         }
     }
@@ -494,52 +476,37 @@ impl OverlayEngine {
         self
     }
 
-    /// Track a sanitized tempdir so its cleanup is deferred until this
-    /// engine is dropped.
-    fn retain_tempdir(&self, dir: tempfile::TempDir) -> PathBuf {
-        let path = dir.path().to_path_buf();
-        if let Ok(mut guard) = self.sanitized.lock() {
-            guard.push(dir);
-        }
-        path
+    /// Directory expressions are untrusted; the separately supplied mounts
+    /// are authored by the command (outputs and verified worktree metadata).
+    /// An agent's overlays need [`Self::build_scoped_profile_overlays`],
+    /// whose result owns its settings copies.
+    pub fn build_scoped_overlays(
+        &self,
+        session: &Session,
+        request: PhaseOverlayRequest,
+        lease_scope: Option<&Path>,
+        command_mounts: &[DirectorySpec],
+    ) -> Result<Vec<OverlaySpec>, EngineError> {
+        let request = OverlayRequest {
+            directories: request.directories,
+            ssh_directories: request.ssh_directories,
+            container_home: request.container_home,
+            ..Default::default()
+        };
+        let resolved = self.build_scoped_profile_overlays(
+            session,
+            &request,
+            lease_scope,
+            command_mounts,
+            None,
+        )?;
+        Ok(resolved.overlays)
     }
 
     /// Build the resolved overlay set for a request. Deduplicated by
     /// canonicalized host path; most restrictive permission wins. In a named
     /// project each context directory keeps its own mount instead (see
-    /// `project_contexts`).
-    pub fn build_overlays(
-        &self,
-        session: &Session,
-        request: &OverlayRequest,
-    ) -> Result<Vec<OverlaySpec>, EngineError> {
-        self.build_overlays_with_credentials(session, request)
-            .map(|(overlays, _)| overlays)
-    }
-
-    /// Build overlays and report the refreshable credential files planted in
-    /// staged settings directories. `build_overlays` remains the compatible
-    /// convenience wrapper for callers that do not need the file metadata.
-    pub fn build_overlays_with_credentials(
-        &self,
-        session: &Session,
-        request: &OverlayRequest,
-    ) -> Result<(Vec<OverlaySpec>, Vec<StagedCredentialFile>), EngineError> {
-        self.build_scoped_overlays(session, request, None, &[])
-    }
-
-    /// Directory expressions are untrusted; the separately supplied mounts
-    /// are authored by the command (outputs and verified worktree metadata).
-    pub fn build_scoped_overlays(
-        &self,
-        session: &Session,
-        request: &OverlayRequest,
-        lease_scope: Option<&Path>,
-        command_mounts: &[DirectorySpec],
-    ) -> Result<(Vec<OverlaySpec>, Vec<StagedCredentialFile>), EngineError> {
-        self.build_scoped_profile_overlays(session, request, lease_scope, command_mounts, None)
-    }
-
+    /// `project_contexts`). The result owns the agent's settings copies.
     /// Profile mounts replace only the provider settings delivery. Other
     /// overlays and skill resolution still use the common path.
     pub fn build_scoped_profile_overlays(
@@ -549,14 +516,17 @@ impl OverlayEngine {
         lease_scope: Option<&Path>,
         command_mounts: &[DirectorySpec],
         profile: Option<&crate::engine::agent::profile_state::ProfileRunState>,
-    ) -> Result<(Vec<OverlaySpec>, Vec<StagedCredentialFile>), EngineError> {
+    ) -> Result<ResolvedOverlays, EngineError> {
         let lease_scope = lease_scope
             .map(std::fs::canonicalize)
             .transpose()
             .map_err(|e| EngineError::Config(format!("lease mount scope: {e}")))?;
         let mut by_key: HashMap<String, OverlaySpec> = HashMap::new();
         let mut staged_credentials = Vec::new();
+        let mut settings = Vec::new();
         let mut settings_keys = std::collections::HashSet::new();
+        // (settings mount, skill mount) guest paths, validated below.
+        let mut nested_skills = Vec::new();
         let project_context_home = ProjectContextHome::resolve(session)?;
 
         // 1. The typed ssh() grant takes the canonical SSH destination when
@@ -641,6 +611,10 @@ impl OverlayEngine {
         //    and the request's container_home so settings paths agree with
         //    user-supplied overlays.
         if let Some(agent) = &request.agent {
+            let container_home = request
+                .container_home
+                .as_deref()
+                .unwrap_or(crate::engine::container::DEFAULT_CONTAINER_HOME);
             let (agent_overlays, staged) = if let Some(profile) = profile {
                 self.profile_settings_overlays(
                     agent,
@@ -648,21 +622,30 @@ impl OverlayEngine {
                         .as_deref()
                         .ok_or_else(|| EngineError::Config("profile definition absent".into()))?,
                     profile,
-                    request.container_home.as_deref().unwrap_or("/root"),
+                    container_home,
                     request.materialize_credentials,
                 )?
-            } else {
-                self.agent_settings_overlays_with_credentials(
+            } else if let Some(definition) = definition.as_deref() {
+                let data_home = crate::data::fs::data_paths::data_home(session.env())?;
+                let (staged_settings, credentials) = self.agent_settings_overlays(
                     agent,
-                    definition.as_deref(),
-                    request.yolo,
-                    session.git_root(),
-                    request.container_home.as_deref(),
-                    request.materialize_credentials,
-                    crate::data::fs::data_paths::data_home(session.env())
-                        .ok()
-                        .as_deref(),
-                )?
+                    definition,
+                    Path::new(container_home),
+                    &data_home,
+                    agent_settings::SettingsDelivery {
+                        yolo: request.yolo,
+                        materialize_credentials: request.materialize_credentials,
+                        project: session.project_membership().is_some(),
+                    },
+                )?;
+                let overlays = staged_settings
+                    .iter()
+                    .map(StagedSettings::overlay)
+                    .collect();
+                settings = staged_settings;
+                (overlays, credentials)
+            } else {
+                (Vec::new(), Vec::new())
             };
             staged_credentials.extend(staged);
             for spec in agent_overlays {
@@ -673,8 +656,8 @@ impl OverlayEngine {
         }
 
         // 3. Skills. A named project delivers its one selected setup source
-        // (globals only on request); a Default session mounts the requested
-        // global skills.
+        // (globals only on request); a Default session mounts each requested
+        // global skill at the agent's native skills depth.
         if let Some(agent) = &request.agent {
             if session.project_membership().is_some() {
                 let pin = session.project().ok_or_else(|| {
@@ -685,8 +668,11 @@ impl OverlayEngine {
                     &pin.setup_root,
                 )
                 .map_err(EngineError::Data)?;
+                // Known adapters isolate native discovery through sealed masks
+                // in AgentEngine. Unknown adapters retain the source refusal.
                 if let Some(native) = definition
                     .as_ref()
+                    .filter(|def| def.repo_skill_discovery.is_none())
                     .and_then(|def| def.skills_mount.as_deref())
                 {
                     dirs.check_native_repo_sources(
@@ -704,10 +690,12 @@ impl OverlayEngine {
                     request.include_all_skills,
                     &request.named_skills,
                     &request.container_home,
-                    session.git_root(),
                 )? {
-                    self.separate_skill_settings_mount(&mut by_key, &settings_keys, &spec)?;
-                    skills::validate_skill_mount(&by_key, &spec)?;
+                    nested_skills.extend(self.prepare_nested_skill_mount(
+                        &by_key,
+                        &settings_keys,
+                        &spec,
+                    )?);
                     let key = OverlayPathResolver::conflict_key(&spec.host_path);
                     insert_or_merge(&mut by_key, key, spec);
                 }
@@ -719,8 +707,15 @@ impl OverlayEngine {
                     request.include_all_skills,
                     &request.named_skills,
                     &request.container_home,
-                    session.git_root(),
                 )? {
+                    // Each skill nests in the agent's private settings copy:
+                    // create its mount point there and pair the two, exactly
+                    // as a named project's carrier is.
+                    nested_skills.extend(self.prepare_nested_skill_mount(
+                        &by_key,
+                        &settings_keys,
+                        &spec,
+                    )?);
                     let key = OverlayPathResolver::conflict_key(&spec.host_path);
                     insert_or_merge(&mut by_key, key, spec);
                 }
@@ -769,7 +764,28 @@ impl OverlayEngine {
                 .cmp(&b.host_path)
                 .then_with(|| a.container_path.cmp(&b.container_path))
         });
-        Ok((out, staged_credentials))
+        // Pair the final specs: lease mounts may have been canonicalized.
+        let mount_at = |guest: &Path| {
+            out.iter()
+                .find(|spec| spec.container_path == guest)
+                .cloned()
+                .ok_or_else(|| EngineError::Config("a nested skill mount was lost".into()))
+        };
+        let settings_skills = nested_skills
+            .iter()
+            .map(|(parent, skill): &(PathBuf, PathBuf)| {
+                Ok(crate::engine::container::options::SettingsSkillMount::new(
+                    mount_at(parent)?,
+                    mount_at(skill)?,
+                ))
+            })
+            .collect::<Result<_, EngineError>>()?;
+        Ok(ResolvedOverlays {
+            overlays: out,
+            credentials: staged_credentials,
+            settings,
+            settings_skills,
+        })
     }
 
     fn validate_mount_source(&self, path: &Path) -> Result<(), EngineError> {
@@ -823,7 +839,7 @@ impl OverlayEngine {
         }
         // Expand ~/ in container path to the container home directory.
         let container_path = if spec.container.starts_with("~/") {
-            let home = container_home.unwrap_or("/root");
+            let home = container_home.unwrap_or(crate::engine::container::DEFAULT_CONTAINER_HOME);
             format!("{}{}", home, &spec.container[1..])
         } else {
             spec.container.clone()
@@ -834,121 +850,6 @@ impl OverlayEngine {
             permission: spec.permission,
         })
     }
-}
-
-fn copy_dir_all(src: &Path, dst: &Path) -> std::io::Result<()> {
-    std::fs::create_dir_all(dst)?;
-    if let Ok(entries) = std::fs::read_dir(src) {
-        for entry in entries.flatten() {
-            let target = dst.join(entry.file_name());
-            if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
-                copy_dir_all(&entry.path(), &target)?;
-            } else {
-                std::fs::copy(entry.path(), target)?;
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Recursively copy a subtree of the host `~/.claude` into a staged overlay
-/// while applying the credential guard at EVERY depth (INV-2, BLOCKING-1):
-/// files whose name matches the credential denylist (case-insensitively),
-/// symlinks and other non-regular entries, and any file sharing the host
-/// credential's inode identity are all skipped. Unlike `copy_dir_all` this
-/// never follows a symlink and never copies a nested `.credentials.json`.
-fn copy_claude_tree_secure(
-    src: &Path,
-    dst: &Path,
-    host_credential: &Option<FileIdentity>,
-) -> std::io::Result<()> {
-    std::fs::create_dir_all(dst)?;
-    if let Ok(entries) = std::fs::read_dir(src) {
-        for entry in entries.flatten() {
-            let name = entry.file_name();
-            let name_str = name.to_string_lossy();
-            if is_denied_credential_name(&name_str) {
-                continue;
-            }
-            let src_path = entry.path();
-            let Ok(meta) = std::fs::symlink_metadata(&src_path) else {
-                continue;
-            };
-            if meta.file_type().is_symlink() {
-                continue;
-            }
-            let target = dst.join(&name);
-            if meta.is_dir() {
-                copy_claude_tree_secure(&src_path, &target, host_credential)?;
-            } else if meta.is_file() {
-                let identity = file_identity(&src_path);
-                if identity.is_some() && identity == *host_credential {
-                    continue;
-                }
-                std::fs::copy(&src_path, &target)?;
-            }
-            // Any other file type is never mounted.
-        }
-    }
-    Ok(())
-}
-
-/// Parse a Dockerfile for the last non-root `USER` directive and return
-/// `/home/<name>`. Returns `None` when the file doesn't exist, can't be read,
-/// or only uses root.
-pub(crate) fn detect_home_from_dockerfile(path: &Path) -> Option<String> {
-    let content = std::fs::read_to_string(path).ok()?;
-    let mut result: Option<String> = None;
-    for line in content.lines() {
-        let trimmed = line.trim();
-        let upper = trimmed.to_uppercase();
-        if let Some(rest) = upper.strip_prefix("USER ") {
-            let name = rest.split_whitespace().next().unwrap_or("").trim();
-            if !name.is_empty() && name != "ROOT" && name != "0" {
-                let orig_rest = &trimmed[5..]; // skip "USER "
-                let orig_name = orig_rest.split_whitespace().next().unwrap_or("root");
-                result = Some(format!("/home/{orig_name}"));
-            } else {
-                // Switched back to root — reset.
-                result = None;
-            }
-        }
-    }
-    result
-}
-
-/// Resolve `agent` for an overlay entry point that was not handed a
-/// definition. The overlay engine holds no `EnvSnapshot`, so this reads the
-/// process environment (which honours `AWMAN_HOME`). `None` when the
-/// agent does not resolve; the caller degrades exactly as for an unknown name.
-fn resolve_definition(
-    env: &crate::data::config::env::EnvSnapshot,
-    agent: &AgentName,
-    git_root: &Path,
-) -> Option<std::sync::Arc<AgentDefinition>> {
-    AgentRegistry::resolve(env, agent, Some(git_root))
-        .ok()
-        .map(|resolved| resolved.definition())
-}
-
-/// Detect the container home directory by inspecting `Dockerfile.<agent>`.
-///
-/// Looks for a `USER <name>` directive (where `<name>` is not "root" or "0")
-/// in `Dockerfile.<agent>` files under `<git_root>/.awman/` and `<home>/.awman/`.
-/// Returns `Some("/home/<name>")` when found, `None` otherwise.
-pub(crate) fn detect_container_home(home: &Path, agent: &str, git_root: &Path) -> Option<String> {
-    let dockerfile_name = format!("Dockerfile.{agent}");
-    let search_dirs: Vec<PathBuf> = [git_root.join(".awman"), home.join(".awman")]
-        .into_iter()
-        .collect();
-
-    for dir in &search_dirs {
-        let path = dir.join(&dockerfile_name);
-        if let Some(home) = detect_home_from_dockerfile(&path) {
-            return Some(home);
-        }
-    }
-    None
 }
 
 /// Validate one segment of a `skill(...)` reference (a plain skill name, a

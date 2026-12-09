@@ -89,6 +89,36 @@ impl Runtime {
     }
 }
 impl AgentRuntimeEngine for Runtime {
+    fn probe_agent_cli_version(
+        &self,
+        _: &str,
+        _: &awman::engine::agent::definition::CliMajorRequirement,
+    ) -> awman::engine::container::agent_version::CliVersionStatus {
+        awman::engine::container::agent_version::CliVersionStatus::Unknown {
+            reason: "test runtime".into(),
+        }
+    }
+    fn remove_agent_checked(
+        &self,
+        handle: &awman::data::session::AgentHandle,
+        execution: &str,
+    ) -> Result<(), awman::engine::error::EngineError> {
+        let _ = (handle, execution);
+        Err(awman::engine::error::EngineError::NotImplemented(
+            "identity-checked agent removal",
+        ))
+    }
+    fn import_image_in(
+        &self,
+        request: &awman::engine::agent_runtime::ImageImportRequest,
+        env: &awman::data::config::env::EnvSnapshot,
+        sink: &mut dyn awman::data::message::UserMessageSink,
+        cancel: &awman::engine::oci::CancelToken,
+    ) -> Result<awman::engine::agent_runtime::ImportedImage, awman::engine::error::EngineError>
+    {
+        let _ = env;
+        self.import_image_cancellable(request, sink, cancel)
+    }
     fn runtime_name(&self) -> &'static str {
         "recording"
     }
@@ -295,27 +325,30 @@ fn input(title: &str) -> NewInput {
 
 const KINDS: [&str; 4] = ["spec", "workflow", "skill", "agent"];
 
+fn headless() -> awman::command::project::authoring::AuthoringModes {
+    awman::command::project::authoring::AuthoringModes {
+        non_interactive: true,
+        ..Default::default()
+    }
+}
+
 fn new_command(kind: &str) -> NewSubcommand {
     match kind {
         "spec" => NewSubcommand::Spec(NewSpecFlags {
             input: input("Release notes"),
-            non_interactive: true,
             ..Default::default()
         }),
         "workflow" => NewSubcommand::Workflow(NewWorkflowFlags {
             input: input("release-flow"),
-            non_interactive: true,
             format: "toml".into(),
             ..Default::default()
         }),
         "skill" => NewSubcommand::Skill(NewSkillFlags {
             input: input("release-skill"),
-            non_interactive: true,
             ..Default::default()
         }),
         "agent" => NewSubcommand::Agent(NewAgentFlags {
             input: input("unused"),
-            non_interactive: true,
             name: "release-bot".into(),
             ..Default::default()
         }),
@@ -367,6 +400,7 @@ async fn project_owned_setup_creates_and_edits_default_primary_work_items() {
     rt.watch(destination.clone());
     let error = NewCommand::new(
         new_command("spec"),
+        headless(),
         engines(&s, &f.session, rt.clone()),
         f.session.clone(),
     )
@@ -446,7 +480,7 @@ async fn new_in_a_project_tab_seeds_only_the_project_setup_after_admission() {
         let rt = Runtime::new(true);
         rt.watch(host.clone());
         let e = engines(&s, &f.session, rt.clone());
-        let error = NewCommand::new(new_command(kind), e, f.session.clone())
+        let error = NewCommand::new(new_command(kind), headless(), e, f.session.clone())
             .run_with_frontend(frontend("new"))
             .await
             .unwrap_err();
@@ -494,7 +528,7 @@ async fn new_with_a_primary_repo_setup_authors_the_primary_never_the_sibling() {
         let rt = Runtime::new(true);
         rt.watch(host.clone());
         let e = engines(&s, &f.session, rt.clone());
-        let error = NewCommand::new(new_command(kind), e, f.session.clone())
+        let error = NewCommand::new(new_command(kind), headless(), e, f.session.clone())
             .run_with_frontend(frontend("new"))
             .await
             .unwrap_err();
@@ -530,7 +564,7 @@ async fn assert_refused_before_seed(
     let context_before = tree(&context);
     inject(&f);
     let e = engines(&s, &f.session, rt.clone());
-    let error = NewCommand::new(new_command(kind), e, f.session.clone())
+    let error = NewCommand::new(new_command(kind), headless(), e, f.session.clone())
         .run_with_frontend(frontend("new"))
         .await
         .unwrap_err();
@@ -631,7 +665,7 @@ async fn a_pending_custom_agent_is_refused_before_any_seed() {
         let before = tree(&root);
         let rt = Runtime::new(true);
         let e = engines(&s, &f.session, rt.clone());
-        let error = NewCommand::new(new_command(kind), e, f.session.clone())
+        let error = NewCommand::new(new_command(kind), headless(), e, f.session.clone())
             .run_with_frontend(frontend("new"))
             .await
             .unwrap_err();

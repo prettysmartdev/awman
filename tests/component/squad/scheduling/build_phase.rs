@@ -6,7 +6,7 @@ use super::task;
 use crate::support;
 use awman::command::commands::mount_scope::MountScopeDecision;
 use awman::command::commands::squad::evaluation::{
-    LocalTaskEvaluator, SquadBuildLogs, SquadRunFrontends,
+    ImageSource, LocalTaskEvaluator, SquadBuildLogs, SquadRunFrontends,
 };
 use awman::command::commands::squad::gateway::{LocalTaskGateway, TaskGateway};
 use awman::command::commands::workflow_prerequisites::TaskPrerequisitePlan;
@@ -295,10 +295,26 @@ impl TaskEvaluator for PrepareThenHold {
         let mut logs = SquadBuildLogs::new(&self.env, &request.task.name, &request.run_id)
             .unwrap()
             .with_progress(request.progress.clone());
-        let prepared = self
+        let source = ImageSource::TaskContext(context.clone());
+        let prepared = match self
             .production
-            .prepare_run_images(&request, &mut session, &context, &mut Quiet, &mut logs)
-            .await;
+            .run_pool(&request, &session, &source, &mut Quiet)
+            .await
+        {
+            Ok(pool) => {
+                self.production
+                    .prepare_run_images(
+                        &request,
+                        &mut session,
+                        &context,
+                        &pool,
+                        &mut Quiet,
+                        &mut logs,
+                    )
+                    .await
+            }
+            Err(error) => Err(error),
+        };
         self.prepared.add_permits(1);
         self.finish.acquire().await.unwrap().forget();
         match prepared {

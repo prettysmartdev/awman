@@ -101,7 +101,7 @@ failure tails, and protects secrets spanning byte chunks.
     triggers are authorized, and no others:
     - (a) during `awman ready` under the default `PreparationPolicy::Full` (`ReadyPhase::CheckingLocalAgent`), once for the selected agent and each other repo agent discovered through `.awman/Dockerfile.<agent>`, after resolving its definition through the normal trust boundary; custom definitions without `[ping]` are skipped;
     - (b) periodically by the credential-refresh monitor's tick loop while credentialed agent sessions are live (`CredentialRefreshMonitor::tick`, which reaches the host through the `HostAgentPinger` it holds), bounded by the per-agent backoff and a per-tick timeout;
-    - (c) once, synchronously and time-bounded, as the workflow pre-step guard when a step's file-delivered credential is within the refresh threshold of expiry (`refresh_credential_blocking` from `exec_workflow.rs`); and
+    - (c) once, time-bounded (30 seconds), as the workflow pre-step guard when a step's file-delivered credential is within the refresh threshold of expiry (`command::launch::credentials::workflow_step_guard`, called only by the workflow step factory's step launch in `commands/exec_workflow/factory.rs`). Every other launch (chat, `exec prompt`, authoring, Dockerfile audits, squad and dynamic workflow leaders) resolves credentials through `credentials::resolve`, which cannot reach the host agent; and
     - (d) at most once per workflow step, as auth-failure recovery after a step exits with an authentication error the descriptor recognizes (`recover_auth_failure`).
 
     **Preparation-only operations are excluded.** `awman ready --prepare-only` selects `PreparationPolicy::ImagesOnly`, which never reaches `CheckingLocalAgent`, never constructs a ping, never registers credential refresh and never runs an agent audit (`--refresh` is rejected with it). It keeps definition trust, image inspection/build/import and registry authentication, and its summary reports authentication as `not_checked`. Only an explicit `--prepare-only` selects it; ordinary `ready` and daemon session setup keep the full checks, and no code infers preparation-only intent.
@@ -111,6 +111,7 @@ failure tails, and protects secrets spanning byte chunks.
     **Executable selection (first-party pings).** A scratch working directory does not constrain which program runs, so first-party pings resolve their executable through a dedicated installed-program resolver, never the general host-CLI lookup:
     - PATH entries that are empty, relative, or not absolute after snapshot resolution are skipped; they are never resolved against the invoking checkout or cwd.
     - Each remaining candidate is canonicalized (symlinks resolved). A candidate whose canonical path lies inside the session's canonical Git root or working directory, or inside any linked worktree of that repository, is refused; so is a symlink alias outside the checkout that resolves into it. Lookup continues with later PATH entries; only a validated installed candidate may execute.
+    - The excluded roots are one set for every trigger (`ready::host_agent::ping_excluded_roots`): the session's working directory, Git root and definition root, in a named project every pinned binding root and the project setup folder, and every checkout and Git directory a launch's workspace plan mounts. `ready` and every launch's credential monitor use that one helper.
     - The canonical path chosen by the resolver is the path that is spawned (argv-only, cleared environment plus the snapshot's spawn environment). There is no fallback to an unchecked name, relative path or `cwd`-joined path.
     - A missing program and a refused program are distinct, truthful results (`not installed` / `refused: resolves inside the checkout`); neither is reported as authenticated, and neither blocks container work.
     - Custom-definition `[ping]` commands keep their own trust rule (approval of the exact definition hash and resolved path, above). First-party lookup never inherits a custom approval, and the resolver does not widen or bypass custom trust.
@@ -176,6 +177,50 @@ The following rules refine the project contract below:
   Check-then-open is insufficient. Refuse multiply linked protected setup inputs and special files.
   Configuration validation, approval and hashing use the same bytes. Builds consume the verified
   recipe/context snapshot; a secure hash followed by a fresh unsafe path read is insufficient.
+  On Docker and Apple Containers, every image build of a session image pass
+  (`prepare_session_images`: launches, workflow steps, squad tasks) and of a setup-image pass
+  (`ready`, `init`, `project setup`) reads its project and agent recipes once, hashes those
+  bytes and builds a private staged copy of exactly them (`StagedBuild`), labelled with that
+  hash; neither pass hashes one read and hands the build CLI the live recipe. The same holds
+  for the builtin runtime's local-builder source builds (base and agent, including a
+  project-owned root's) and for a worker lease's content-keyed project and agent images, whose
+  checkout recipes are read as agent-writable setup (`SessionImageInputs::confined`: bounded,
+  regular files, never through a link). A builder never labels a build by re-reading its
+  recipe.
+  Every recipe host read (preview and provisioning of generated recipes, readiness hashes,
+  refreshes, staged builds, `ready --refresh`'s customised-Dockerfile check) goes through one
+  reader, `image_freshness::RecipeReader`, for every root. A repository is mounted read-write
+  into its agents' containers, so its recipes and links are agent-writable too. The reader opens
+  each recipe and both of its ignore files (the root `.dockerignore` and
+  `<recipe>.dockerignore`) through `DirBuildContext::open_file`: a held root, no-follow on every
+  component, reparse points refused on Windows, regular files only (a FIFO, device or
+  directory is never opened), at most 1 MiB; a refusal is `ImageRecipeUnusable`, whose text
+  never carries file contents. A project-owned setup folder and a worker lease's checkout
+  follow no link at all (a link in a parent component such as
+  `runtime.dockerfile = "link/Dockerfile"` is refused, not just a linked final file). A
+  repository follows a link only when it resolves lexically to a path inside the canonical
+  repository root; that path is then opened no-follow, so a link swapped in after resolution is
+  refused, and a link (or a configured path) out of the root is refused, never read. The lease
+  path reads its agent recipes through the same reader on the blocking pool.
+  Each recipe read resolves its root once (`RecipeReader::context_root`): a repository's root is
+  canonicalized (a link above the checkout, such as macOS's `/tmp` or a linked workspace folder,
+  is resolved; nothing below the root is followed by that step), and a project-owned or lease
+  root is used as given, with no link followed anywhere in its path. The recipe's `COPY`/`ADD`
+  sources are hashed below that resolved root, through the same held no-follow reads, and the
+  build is sent exactly that directory as its context, so the inputs label describes the
+  context that was built. awman's default project template is hashed and staged through the
+  same reader.
+  The ignore policy is part of the same single read: both ignore files are read with the
+  recipe, those bytes are what the inputs hash covers, and the effective policy (the
+  recipe-specific one, else the root's, else empty) is always written beside the staged copy
+  as `<staged>.dockerignore`, so the builder never reads a live ignore file that could have
+  changed after hashing. Only BuildKit reads a Dockerfile-specific ignore file, so awman's own
+  builds always use BuildKit: every Docker build command sets `DOCKER_BUILDKIT=1` over the
+  user's environment (a user's `DOCKER_BUILDKIT=0` never reaches it), the builtin local builder
+  builds through `docker buildx build`, and a Docker CLI that cannot use BuildKit refuses the
+  build with `BuildKitUnavailable` (naming the Docker Buildx fix) instead of falling back to
+  the classic builder, which would apply the live context-root `.dockerignore`. Apple's
+  `container build` always builds with BuildKit.
   Guest links do not grant host access; host readers never follow a link out of the setup root.
 - Approval binds UUID, canonical folder identity, metadata digest and authorizing principal/scope.
   Every typed edit requires an approved base and reauthorizes the entire result; a rename cannot
@@ -383,7 +428,8 @@ operation over the existing project operations and config service.
   available and why not (`ProjectActionProjection`). Frontends render controls and key hints only
   from it and treat a missing action as unavailable. The projection is presentation data: every
   operation re-checks authority when it runs, and an owner-only action has no disabled-but-callable
-  path for other callers. Observers read filtered state and can save nothing.
+  path for other callers. Observers read filtered state and can save nothing. A writable setup
+  lease blocks preview/save, not editing the local draft; action hints distinguish those states.
 
 ### Target-issued admission (WI 0118)
 
@@ -541,7 +587,10 @@ behalf of the invoking user, before any container exists.
   unattended/check-only runs must supply an exact scoped reference. With no verified candidate,
   lookup fails. A provider's ambiguous not-found/no-access response follows the same rule.
 - **No silent choice.** Several candidates are decided by a person in the prerequisite review or
-  fail the run. The choice is frozen: content and hash are captured once, delivered to containers
+  fail the run. Work-item ambiguity appears as an unmet check in the full startup summary;
+  Continue resolves that choice before credential questions in the same prerequisite flow.
+  Cancelling either dialog stops before image preparation or worktree allocation.
+  The choice is frozen: content and hash are captured once, delivered to containers
   from a private read-only file, and the stored identity (key and source id, which distinguish
   equal numbers from different bindings) is verified on resume.
 
@@ -550,7 +599,10 @@ behalf of the invoking user, before any container exists.
 A crashed process can leave a project lifecycle marker. awman removes one automatically only on
 proof, at startup and before a project mutation or deletion:
 
-- Reconciliation holds the project's lifecycle lock exclusively and the marker's owner lock.
+- Reconciliation holds the marker's owner lock and an exclusive launch-exclusion lock:
+  the setup lock for a writable-setup marker, otherwise the lifecycle lock. Idle tabs may
+  retain lifecycle leases during writable-setup recovery; a live or newly launching writer
+  cannot acquire its setup lease while the proof is collected.
 - **Owner absence** is proven by taking the marker's owner lock and finding the recorded session
   absent from live instance state: no instance whose owner lock is held lists it as a member tab.
   A held lock, a live record, unreadable instance state or an ambiguous owner is not proof. Other
@@ -559,7 +611,9 @@ proof, at startup and before a project mutation or deletion:
   label `awman.project=<project id>` (a superset of the marker's own containers). Inspection goes
   through `AgentRuntimeEngine` capability methods; Layer 2 never matches a concrete backend.
 - A launching lease records the runtime **endpoint identity** (`project_runtime_endpoint`; for
-  Docker the daemon ID) in its marker. Runtime absence is accepted only from that same endpoint: a
+  Docker the daemon ID; for builtin the canonical state directory and its device/inode identity)
+  in its marker. Builtin inspection includes all owners and stopped sandboxes in that catalog;
+  a catalog error is not an absence proof. Runtime absence is accepted only from that same endpoint: a
   different runtime, Docker context or `DOCKER_HOST`, or a launching marker with no recorded
   endpoint, is `RuntimeUnqueryable`. Startup reconciles every project under this rule.
 - Recovery is owner-local: only local-owner project operations and startup reconcile. Browser,
@@ -598,23 +652,65 @@ proof, at startup and before a project mutation or deletion:
   delivery mode is refused or reported, never silently dropped.
 - Primary-repository setup reads `<primary>/.claude/skills`. Selected setup skills are delivered
   automatically; global skills only through `skill(*)` or explicit names. A selected skill replaces
-  the whole same-named global skill including its helpers, a global plain skill wins over a whole
-  same-named library, and library children keep their `library/skill` name. The verified bytes are
-  staged into one private read-only directory mounted at the agent's native skills path. The
+  the whole same-named global skill including its helpers, and a global plain skill wins over a whole
+  same-named library. Every skill, library skills included, is delivered at the agent's native
+  depth under its own name (`<native>/<skill>/SKILL.md`, the only depth agents discover); two
+  different global skills that would share a name are refused, never shadowed. The verified bytes
+  are staged into one private read-only directory mounted at the agent's native skills path. The
   launch that mounts it owns that directory and it is removed when the launch releases it; the
-  overlay engine keeps no copy. A Default named skill is mounted from the canonical path its
-  confinement check approved. Default
-  sessions are unchanged: each requested global skill or library is mounted from its own
-  directory, and `skill(*)` mounts the global skills directory.
+  overlay engine keeps no copy. Default sessions mount each delivered skill read-only at
+  `<native>/<skill>` from the canonical path its confinement check approved: the global skills
+  directory for a hand-authored skill, the library's own directory for a library skill (a link out
+  of it refuses the launch). `skill(*)` mounts each hand-authored skill, never the managed
+  `.library` tree. An agent with no native skills directory refuses a launch that would deliver
+  skills. Mounts are emitted parent-first, so a skill inside the agent's settings copy is never
+  hidden by it.
+- Host settings delivery uses one bounded, private, no-follow copy path for every
+  container-class runtime and frontend, including setup/audit launches. Each built-in
+  definition positively selects its configuration, policy, customizations and permitted
+  credential files. Unknown host entries are not settings: exclude them before inspection
+  or traversal, rather than maintaining runtime filename exclusions. Never mount live
+  host settings as a fallback or silently replace unreadable policy with empty settings.
+  Selected symlinks, special files, hard links, entries another user owns and over-budget
+  files refuse the launch. Files a container can write (a repository's selected skills) are
+  pinned only in an awman-owned directory, never beside the source; where pinning needs one
+  filesystem (macOS `linkat` into `<data home>/tmp`), a repository on another volume is
+  refused with the fix rather than read unpinned.
+  Claude credentials remain excluded at every depth; only the existing access-token
+  materializer may plant them. Antigravity credentials use its existing secret provider.
+  Cursor still receives no host settings/auth; OpenCode 2 receives configuration only,
+  never the host credential database. Custom definitions explicitly select their entire
+  approved settings directory; unknown content there must fail validation, not be guessed
+  to be runtime state. Copies never write back to the host.
+- Agent settings remain writable directory mounts so atomic config replacement
+  works. A selected read-only skills directory may nest inside an owned private
+  settings directory through a typed, exact mount-pair exception; arbitrary
+  overlapping mounts remain refused. Never split settings into file mounts to
+  deliver skills. Startup folder trust is seeded only for the invocation's
+  actual cwd, repository roots and setup directory, through the agent's declared
+  native mechanism. This trust never changes tool approval or mount permissions,
+  and never writes to host settings. Claude's global config lives inside its
+  private `CLAUDE_CONFIG_DIR`; profile snapshots retain their canonical layout.
+  Empty private settings storage and launch-derived trust contain no host
+  configuration; queued admission still refuses unfrozen provider settings.
+- For named projects exclude replaced host skill subtrees before copying, including
+  nested native skill paths. Default sessions retain native skills. Explicit profile run
+  trees already have their own settings/history contract: never re-copy their history
+  through a settings/skill byte budget when composing mounts for project skills.
 - A home-directory skill mount does not isolate a provider that also discovers skills inside a
   bound repository. Each agent definition declares the repository-relative skill directories its
   CLI discovers (`repo_skill_discovery`, separate from its home `skills_mount`); a definition that
   does not (every custom agent) is checked against all known conventions. When any bound
   repository, or any directory from a repository root down to the launch's working directory,
-  exposes one of those directories (or the native path) that is not the selected source and there
-  is no typed grant that can mask it, the required delivery is refused with
-  `skill_delivery_unsupported` before launch; nested repository overlays are not permitted for
-  this. Named-project ACP and sandbox delivery remain capability refusals.
+  exposes one of those directories (or the native path), a known adapter masks that native
+  directory with an execution-private empty read-only directory. A sealed engine-owned mask
+  is the only permitted nested repository overlay: it must stay below an admitted repository,
+  may not hide the cwd, and its host destination chain must contain only real directories.
+  The final backend check revalidates that chain, the empty source, exact mount and access;
+  user overlays cannot mint masks or replace them. Selected skills are delivered from the frozen
+  home carrier, even when their original repository path is masked. Unknown discovery rules
+  retain the competing-source refusal. Unsafe mask paths fail with `skill_delivery_unsupported`.
+  Named-project ACP and sandbox delivery remain capability refusals.
 - Queued (target-admitted) jobs have no frozen skill delivery: a selected skills directory refuses
   admission, and one that appears later refuses dequeue and launch.
 - `edit` and `new` in a named project resolve and authorize the bindings, definition and Dockerfile
@@ -689,6 +785,19 @@ writable private copy of `known_hosts`. Credentialed Git transport uses private,
 controlled metadata, a pinned approved URL, no checkout hooks or URL rewrites,
 and no checkout-selected helpers or SSH commands. HTTPS helpers answer only for
 the approved host and path. New generated destinations require a fresh decision.
+
+A grant's own non-secret settings (`GIT_CONFIG_NOSYSTEM`, `GIT_CONFIG_GLOBAL`,
+`GIT_CONFIG_SYSTEM`, the `GIT_CONFIG_COUNT`/`KEY_n`/`VALUE_n` session helper,
+`GIT_DIR`, `GIT_WORK_TREE`, `GIT_TERMINAL_PROMPT`, `GH_PROMPT_DISABLED`,
+`GH_REPO`, `GH_HOST`) are awman-authored and reach the step container as
+`KEY=VALUE` literals. They are never passed by name: a name-passed value is set
+in the host runtime CLI's own environment, and the caller-env deny-list
+(`GIT_CONFIG_*`, `SSH_*` and the other client-configuring names) stays in force
+for every `env()` value and secret. A grant literal wins over an `env()` value,
+command secret or workflow-file step `env` entry of the same name, so a
+workflow cannot replace the settings that isolate the step's transport. Only
+tokens (`AWMAN_GIT_TOKEN`, `GH_TOKEN`) and the run's fixed identity are
+name-passed, keeping them out of argv and registered for output redaction.
 
 Host token tools are trusted installed programs outside Git checkouts. Known
 agent identities (including canonical paths and content hashes of configured

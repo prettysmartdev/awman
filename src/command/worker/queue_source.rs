@@ -80,23 +80,6 @@ pub trait QueueSource: Send + Sync {
 
 pub type SharedQueueSource = Arc<dyn QueueSource>;
 
-pub fn checkout_prompt(title: &str) -> crate::data::prompt::Prompt<CheckoutChoice> {
-    use crate::data::prompt::{Choice, Prompt};
-    Prompt::new(
-        "Run in your checkout?",
-        format!("{title} belongs to this repository."),
-        vec![
-            Choice::new(
-                'w',
-                "Run in a worktree of this checkout",
-                CheckoutChoice::Worktree,
-            ),
-            Choice::new('f', "Run in a fresh clone", CheckoutChoice::FreshClone),
-        ],
-        Some(CheckoutChoice::FreshClone),
-    )
-}
-
 pub fn close_prompt(title: &str) -> crate::data::prompt::Prompt<LeaseCloseChoice> {
     use crate::data::prompt::{Choice, Prompt};
     Prompt::new(

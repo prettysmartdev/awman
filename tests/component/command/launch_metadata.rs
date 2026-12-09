@@ -7,11 +7,11 @@
 //! production traits, in the order the workflow engine and the command
 //! factories call them, and read the queue. No TUI, no container.
 
-use awman::command::commands::agent_setup::HasAgentFrontend;
 use awman::command::commands::exec_workflow::ExecWorkflowCommandFrontend;
 use awman::command::dispatch::{catalogue::CommandCatalogue, parsed_input};
 use awman::command::instance::feeds::{ContainerSlotEvent, TabCommandFeeds};
 use awman::command::instance::frontend::{DialogChannels, InstanceCommandFrontend};
+use awman::command::launch::LaunchReports;
 use awman::data::config::agents::LaunchMode;
 use awman::data::config::runtime::RuntimeKind;
 use awman::data::launch_metadata::{LaunchFacts, LaunchId, LaunchMetadata, LaunchSubject};

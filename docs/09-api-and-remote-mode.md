@@ -182,9 +182,11 @@ as `[image] warning: …`):
 }
 ```
 
-`kind` is `project` or `agent`. `agent` is present only for agent images, and
-`installed_inputs` is omitted when the kept image has no inputs label. `reason`
-is one redacted line of at most 300 characters.
+`kind` is `project` or `agent`. `agent` is present only for agent images,
+`installed_inputs` is omitted when the kept image has no inputs label, and
+`expected_inputs` is omitted when the build failed before its inputs were read
+(for example, a Dockerfile that cannot be used). `reason` is one redacted line
+of at most 300 characters.
 
 The `listeners.network` object is keyed by listener name. Browser linking is
 available through the built-in loopback listener when it serves the engine and
@@ -686,7 +688,9 @@ response says `"effective": "next_checkpoint"`) but does not stop a running
 agent. A finished admission cannot be revoked.
 
 This supports only a single first-party, headless `exec prompt` job using a
-target-prepared immutable image, with credential delivery disabled. The target
+target-prepared immutable image, with credential delivery disabled. The job
+runs the agent the project was admitted for, with the same mode defaults as any
+other worker job (`--yolo` unless the agent has no equivalent). The target
 refuses workflows and workflow pools, custom agent definitions, API-key
 adoption, secrets or provider credentials, selected project skills or
 explicitly requested global skills, host agent settings or native host state,
@@ -1038,7 +1042,7 @@ Setup (cloning, for a remote session, then the same checks and image preparation
 | `merge_refs` | Branch names on `origin`, merged into the session branch in order before the session becomes `ready`. |
 | `push` | When `true`, the session branch is committed and pushed to `origin` after each successful `exec` workflow or prompt command. Default `false`. |
 
-**Repo context key** — a session body of either type can carry an optional `context_key`, such as `"context_key": "team-notes"`. The session's repo context then lives in the [keyed directory](#context-api) for that key instead of the one inferred from the repository's `origin`, so sessions on different clones or remotes can share notes. The key must match `^[a-z0-9][a-z0-9._-]{0,127}$`; an invalid key returns HTTP 400 `invalid_request` and creates no session. The key is echoed in the session's create and detail responses and survives a daemon restart. A `context_key` selects the directory only: the agent sees it when the command's overlays include `context(repo)` (see [Keyed repo context](08-overlays.md#keyed-repo-context)).
+**Repo context key** — a session body of either type can carry an optional `context_key`, such as `"context_key": "team-notes"`. The session's repo context then lives in the [keyed directory](#context-api) for that key instead of the one inferred from the repository's `origin`, so sessions on different clones or remotes can share notes. The key must match `^[a-z0-9][a-z0-9._-]{0,127}$`; an invalid key returns HTTP 400 `invalid_argument_value` and creates no session. The key is echoed in the session's create and detail responses and survives a daemon restart. A `context_key` selects the directory only: the agent sees it when the command's overlays include `context(repo)` (see [Keyed repo context](08-overlays.md#keyed-repo-context)).
 
 For a remote session, the optional `git_auth` object supplies credentials for
 clone, setup fetch, remote-ref lookup and host-side push-back:
@@ -1068,7 +1072,7 @@ credentialed session is used after its in-memory credential has been lost,
 admission fails fast with `credentials_lost` (HTTP 409) where possible; setup
 or a queued command interrupted by restart reports the same structured failure.
 
-`base_ref`, `merge_refs` and `push` are only valid on remote sessions (a local session returns HTTP 400), and each requires `branch` (HTTP 400 otherwise). A `branch` or `merge_refs` entry that is not a valid git branch name, or a malformed `base_ref`, is also rejected with HTTP 400. Merge targets reject `HEAD`, hexadecimal commit spellings (including abbreviated SHAs), and names advertised only as tags. A name that exists as both a branch and a tag selects the branch. An entirely missing ref fails during setup.
+`base_ref`, `merge_refs` and `push` are only valid on remote sessions (a local session returns HTTP 400 `session_field_remote_only`), and each requires `branch` (HTTP 400 otherwise). A `branch` or `merge_refs` entry that is not a valid git branch name, or a malformed `base_ref`, is also rejected with HTTP 400. Merge targets reject `HEAD`, hexadecimal commit spellings (including abbreviated SHAs), and names advertised only as tags. A name that exists as both a branch and a tag selects the branch. An entirely missing ref fails during setup.
 
 **Setup stages.** `GET /v1/worker/sessions/:id` reports the stage the session is in: `initializing`, `cloning_repository`, `setting_up_branch`, `merging_refs`, `running_ready`, then `ready` (or `failed`). The `merging_refs` stage runs only when `merge_refs` is non-empty; each ref is merged as `origin/<ref>` in order, and progress is reported per ref. If a ref does not exist on `origin`, or a merge conflicts, setup fails, the error names the stage (for a conflict it lists the conflicting paths), and the clone is deleted. Merge commits use your git identity (`user.name` / `user.email`) when configured, and a built-in awman identity otherwise.
 
@@ -1646,15 +1650,29 @@ table](#error-responses) already names a condition, the same code is used
 example `work_item_not_found`, `workflow_file_not_found`,
 `spec_template_missing`, `invalid_overlay_spec`, `missing_required_argument`,
 `invalid_flag_value`, `agent_not_found`, `agent_ambiguous` or
-`not_implemented`. An HTTP error returned at admission keeps its own class
-code from the error-code table (`invalid_request`, `not_found`, …) for
-conditions that table does not name.
+`not_implemented`. A launch refused before anything starts because the agent
+cannot honour the requested permission mode is `agent_mode_unsupported`; a
+workflow step that resolves to no agent is `workflow_step_without_agent`, and
+two steps that may run at once sharing one settings profile is
+`concurrent_settings_profile`. All three are stage `preflight`, exit code 2 and
+HTTP 400. A command failure reads the same whether it is refused at admission
+(session creation, argument validation or command admission) or reported in a
+queued command's result: the same `code` (`missing_required_flag`,
+`project_not_found`, `project_needs_approval`, …) and the same HTTP status,
+which is also its `error_status`. Malformed input with no more specific code
+(bad labels, a misplaced `work_item`) is `invalid_request` (400), and a
+failure of awman itself is `internal` (500). A
+project failure's status follows its code: `project_not_found` is 404,
+`project_binding_unauthorized` and `project_observer_forbidden` are 403, a
+conflict with the project's current state (`project_name_conflict`,
+`project_dir_conflict`, `project_revision_conflict`, `project_needs_approval`,
+`project_in_use`) is 409, and every other project code is 422.
 
 **Malformed `args`:** `POST /v1/worker/commands` and the nested command in `POST /v1/worker/runs` validate flags and positional arguments against the command catalogue before enqueueing. Unknown flags or invalid typed values return HTTP 400 without creating a command, for example:
 
 ```json
 {
-  "error": "unknown flag 'not-a-real-flag' for command [\"exec\", \"prompt\"]",
+  "error": "unknown flag '--not-a-real-flag' for command `exec prompt`\n  try `awman exec prompt --help`",
   "code": "unknown_flag"
 }
 ```
@@ -1937,7 +1955,7 @@ The `202` response means "stopping", not "stopped":
 
 Poll `GET /v1/worker/commands/<command-id>` until `status` is `cancelled`. Repeating the cancel while the command is still stopping returns `202` again and keeps the original `cancel_requested_at`. A command that finishes cleanly before the stop takes effect stays `done`; the cancel does not rewrite a completed result.
 
-A cancelled command has `status: "cancelled"` and `exit_code: 130`. Its `result` has `outcome: "cancelled"`, `failure.code: "cancelled"` (with the stage it was cancelled in) and the legacy `error: "cancelled"`. A command cancelled while running also carries `cancelled_at`.
+A cancelled command has `status: "cancelled"` and `exit_code: 130`, unless its agent had already exited with its own nonzero code, which is kept. Its `result` has `outcome: "cancelled"`, `failure.code: "cancelled"` (with the stage it was cancelled in) and the legacy `error: "cancelled"`. A command cancelled while running also carries `cancelled_at`.
 
 **Cancellation is not a failure.** A workflow's `on_failure` retry and remediation handling is not triggered, and `abort_on_failure` is not applied. For a workflow command that is cancelled partway through:
 
@@ -2774,6 +2792,7 @@ Where an agent's native lifecycle records are not available, awman reports
 conversation ID and snapshot, and `GET /v1/worker/commands/{id}/turns` pages the turn
 records (ascending command-wide ordinal, `limit` default 50, max 200, opaque `cursor`).
 Failure codes you may see in `result.failure` or a frame: `agent_mode_conflict`,
+`agent_mode_unsupported`,
 `native_capability_unavailable`, `native_session_not_found`, `settings_profile_busy`,
 `agent_not_ready`, `stale_execution`, `stale_revision`, `startup_timeout`,
 `status_support_insufficient`, `delivery_unknown`, `agent_turn_failed`,

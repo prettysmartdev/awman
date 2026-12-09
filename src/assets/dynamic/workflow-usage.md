@@ -223,6 +223,11 @@ waits for both inputs. A branch may contain its own chain of dependent steps.
 All branches still share one checkout, so parallel steps must not edit the same
 files, and available worker capacity may limit how many actually run at once.
 
+When the run uses a settings profile, it serves one agent at a time: steps that can
+run at the same time must not use the same agent with the same profile. awman
+rejects such a workflow with an error naming both steps; fix it with `depends_on`
+or by giving one step a different `agent`.
+
 ---
 
 ## Teardown Steps (`[[teardown]]`)

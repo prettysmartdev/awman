@@ -229,7 +229,8 @@ test.describe('reload-safe reauthorization (WI 0160)', () => {
     expect(seen.sent.filter(frame => frame.type === 'submit' || frame.type === 'dialog_response')).toEqual([]);
 
     // Answer once after the reload: exactly one answer reaches the engine and the dialog closes.
-    await page.getByRole('dialog', { name: 'Create Dockerfile?' }).getByRole('button', { name: 'No', exact: true }).click();
+    // The labels are the engine's (`command::prompts::create_dockerfile`); declining writes no file.
+    await page.getByRole('dialog', { name: 'Create Dockerfile?' }).getByRole('button', { name: 'Do not create it', exact: true }).click();
     await expect(page.getByRole('dialog', { name: 'Create Dockerfile?' })).toHaveCount(0);
     await page.reload();
     await expect(page.getByText(COPY.restored)).toBeVisible({ timeout: 20_000 });

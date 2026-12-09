@@ -37,7 +37,7 @@ impl WorkflowDirs {
 
     /// Same as [`from_process_env`] but reads from a supplied env snapshot.
     pub fn from_env(env: &EnvSnapshot, git_root: Option<PathBuf>) -> Result<Self, DataError> {
-        let global_home = crate::data::fs::data_paths::data_home(env)?;
+        let global_home = crate::data::fs::data_paths::data_home(env)?.into();
         Ok(Self {
             global_home,
             git_root,

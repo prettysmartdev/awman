@@ -167,7 +167,6 @@ async fn workflow_names_use_only_the_canonical_spelling_for_every_lifecycle_acti
             &mut frontend,
             ExistingWorktreeChoice::Explicit(ExistingWorktreeDecision::Resume),
         )
-        .await
         .unwrap();
     assert_eq!(kept, fresh);
     let recreated = resumed
@@ -175,7 +174,6 @@ async fn workflow_names_use_only_the_canonical_spelling_for_every_lifecycle_acti
             &mut frontend,
             ExistingWorktreeChoice::Explicit(ExistingWorktreeDecision::Recreate),
         )
-        .await
         .unwrap();
     assert_eq!(recreated, fresh);
     assert_eq!(resumed.branch(), fresh_branch);

@@ -531,7 +531,7 @@ async fn session_context_key_is_validated_stored_and_restored() {
         )
         .await;
         assert_eq!(code, 400, "{bad}: {refused}");
-        assert_eq!(refused["code"], "invalid_request", "{bad}");
+        assert_eq!(refused["code"], "invalid_argument_value", "{bad}");
     }
     let (_, sessions) = server.get("/v1/worker/sessions", Some(&key.key)).await;
     assert_eq!(

@@ -14,6 +14,10 @@ impl AgentImagePreparer {
         let tag = request.tag.to_string();
         let agent = request.agent;
         let mut policy = request.policy;
+        // A stale-image warning names only the inputs this request's own
+        // build staged, never an earlier agent's.
+        self.last_build_inputs = None;
+        self.last_installed_inputs = None;
         // On-demand preparation of an incompatible source is still an import,
         // without builder probes, provisioning, or a new build warning.
         if policy == BuildPolicy::SessionSetup
@@ -24,8 +28,6 @@ impl AgentImagePreparer {
         {
             policy = BuildPolicy::ImportOnly;
         }
-        let git_root_buf = self.context.git_root.clone();
-        let git_root = git_root_buf.as_path();
         let hint = self.context.hint(agent);
         let definition = self.definition(agent)?;
         // First-party downloads retain their existing on-demand behavior.
@@ -37,9 +39,7 @@ impl AgentImagePreparer {
             && !matches!(policy, BuildPolicy::CheckOnly | BuildPolicy::ImportOnly)
             && self.plan(&tag, agent).error.is_none()
         {
-            let sync = self
-                .provision_agent_dockerfile(frontend, git_root, agent, &hint.agent_dockerfile)
-                .await?;
+            let sync = self.provision_agent_dockerfile(frontend, agent).await?;
             if sync == crate::engine::agent::DockerfileSync::Written
                 && matches!(policy, BuildPolicy::Ready { .. })
             {
@@ -56,8 +56,7 @@ impl AgentImagePreparer {
             // Enabled builders must not run an older installation after a
             // failed import or a source change. Hold the source/reference
             // lease until the runtime verifies its installed provenance.
-            if !matches!(plan.selection, BuilderSelection::Disabled)
-                && self.runtime.image_exists(&tag)?
+            if !matches!(plan.selection, BuilderSelection::Disabled) && self.installed(&tag).await?
             {
                 if plan.error.is_some() || plan.pinned_default.is_some() {
                     return Err(EngineError::BuiltinImageNeedsPreparation { image: tag });
@@ -74,12 +73,16 @@ impl AgentImagePreparer {
                         immutable_export_selector: None,
                         registries: self.image_sources.registries.clone(),
                     };
-                    if !self.runtime.image_matches_source(&check)? {
+                    let runtime = self.runtime.clone();
+                    if !self
+                        .blocking(move || runtime.image_matches_source(&check))
+                        .await??
+                    {
                         return Err(EngineError::BuiltinImageNeedsPreparation { image: tag });
                     }
                 }
             }
-            if self.runtime.image_exists(&tag)? {
+            if self.installed(&tag).await? {
                 image_result.import = StepStatus::Done;
                 return Ok(image_result);
             }
@@ -95,21 +98,17 @@ impl AgentImagePreparer {
                 }
             });
         }
-        // Import mode keeps the runtime's concrete reason (e.g. /dev/kvm
-        // permission, test isolation) instead of a bare "not available".
-        if let Err(error) = self.runtime.availability() {
-            return Err(EngineError::Other(format!(
-                "{} is not available: {error}",
-                self.runtime.display_name()
-            )));
-        }
+        // Import mode keeps the runtime's typed, concrete reason (e.g.
+        // /dev/kvm permission, test isolation), asked on the blocking pool.
+        let runtime = self.runtime.clone();
+        self.blocking(move || runtime.availability()).await??;
 
         // A fixed default source cannot represent another agent. Decide
         // before opening a progress row, just as ready's old skip path did.
         if let Some(reason) = plan.pinned_default {
             if matches!(policy, BuildPolicy::Ready { .. })
                 && agent == self.context.default_agent
-                && !self.runtime.image_exists(&tag).unwrap_or(false)
+                && !self.installed(&tag).await?
                 || policy.allows_build() && matches!(plan.selection, BuilderSelection::Local(_))
             {
                 image_result.build = StepStatus::Failed(reason);
@@ -146,7 +145,7 @@ impl AgentImagePreparer {
             }),
         };
         let refresh = policy.refresh_import();
-        if !refresh && self.runtime.image_exists(&tag).unwrap_or(false) {
+        if !refresh && self.installed(&tag).await? {
             // Nothing configured to compare against: keep the image.
             let current = matches!(resolved, Err(EngineError::ImageSourceUnconfigured { .. }));
             if current {
@@ -161,13 +160,7 @@ impl AgentImagePreparer {
                 // The error carries the external build instruction; make
                 // sure the Dockerfile it names exists.
                 if policy.allows_build() {
-                    self.provision_agent_dockerfile(
-                        frontend,
-                        git_root,
-                        agent,
-                        &hint.agent_dockerfile,
-                    )
-                    .await?;
+                    self.provision_agent_dockerfile(frontend, agent).await?;
                 }
                 let text = e.to_string();
                 if policy.allows_build() && !matches!(policy, BuildPolicy::Ready { .. }) {
@@ -212,7 +205,7 @@ impl AgentImagePreparer {
                     }
                     Err(error) => {
                         if policy == BuildPolicy::SessionSetup
-                            && self.runtime.image_exists(&tag).unwrap_or(false)
+                            && self.installed(&tag).await?
                             && !self.cancel.is_cancelled()
                         {
                             let failed_base = self.base_results.iter_mut().find(|r| {
@@ -237,23 +230,12 @@ impl AgentImagePreparer {
                                 image,
                                 kind,
                                 agent: warning_agent,
+                                // Only the inputs this request staged; a
+                                // build that failed before staging has none.
                                 expected_inputs: self
                                     .last_build_inputs
                                     .as_ref()
-                                    .map(|inputs| inputs.as_str().to_string())
-                                    .unwrap_or_else(|| {
-                                        crate::data::image_inputs::project_inputs(
-                                            std::fs::read(&self.context.project_dockerfile)
-                                                .ok()
-                                                .as_deref(),
-                                            &crate::data::image_inputs::DirBuildContext::new(
-                                                &self.context.git_root,
-                                            ),
-                                        )
-                                        .hash
-                                        .as_str()
-                                        .to_string()
-                                    }),
+                                    .map(|inputs| inputs.as_str().to_string()),
                                 installed_inputs: self.last_installed_inputs.clone(),
                                 reason: crate::engine::agent::image_freshness::failure_reason(
                                     &EngineError::Other(error.clone()),
@@ -417,13 +399,7 @@ impl AgentImagePreparer {
                     // A missing source image is the common case; say how to
                     // produce it rather than only that it is missing.
                     if policy.allows_build() {
-                        self.provision_agent_dockerfile(
-                            frontend,
-                            git_root,
-                            agent,
-                            &hint.agent_dockerfile,
-                        )
-                        .await?;
+                        self.provision_agent_dockerfile(frontend, agent).await?;
                     }
                     frontend.write_message(UserMessage {
                         level: MessageLevel::Warning,
@@ -450,15 +426,14 @@ impl AgentImagePreparer {
         let reference = AgentImagePreparer::normalize_build_reference(&source.reference);
         let lease = self
             .build_lock(store.clone(), reference.clone(), frontend)
-            .await
-            .map_err(EngineError::Other)?;
+            .await?;
         let key = PendingBuildKey {
             store: store.clone(),
             reference,
             platform: source.platform.clone(),
             install_tag: tag.to_string(),
         };
-        let receipt = self.load_receipt(&key).await.map_err(EngineError::Other)?;
+        let receipt = self.load_receipt(&key).await?;
         let mut prepared = BuildPreparation::import_only(StepStatus::Skipped, None);
         prepared._leases.push(lease);
         if let Some(receipt) = receipt {

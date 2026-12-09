@@ -41,6 +41,49 @@ impl InitSummary {
             .find(|f| f.kind == crate::data::init_files::InitFileKind::ProjectDockerfile)
     }
 
+    /// Every step with its label, in run order.
+    pub fn steps(&self) -> [(&'static str, &StepStatus); 8] {
+        [
+            ("Configuration", &self.config),
+            ("aspec folder", &self.aspec_folder),
+            ("Dockerfile", &self.dockerfile),
+            ("Base image", &self.image_build),
+            ("Agent image", &self.agent_image_build),
+            ("Refresh agent", &self.audit),
+            ("Rebuild", &self.image_rebuild),
+            ("Work items", &self.work_items_setup),
+        ]
+    }
+
+    /// The failed steps that make the run a failure, with their reasons.
+    /// The optional aspec folder and work-items extras are reported but
+    /// never fail a run.
+    pub fn failed_steps(&self) -> impl Iterator<Item = (&'static str, &str)> {
+        let [config, _aspec, dockerfile, base, agent, refresh, rebuild, _work_items] = self.steps();
+        [config, dockerfile, base, agent, refresh, rebuild]
+            .into_iter()
+            .filter_map(|(label, status)| match status {
+                StepStatus::Failed(reason) => Some((label, reason.as_str())),
+                _ => None,
+            })
+    }
+
+    /// Whether the run failed: any of [`Self::failed_steps`].
+    pub fn failed(&self) -> bool {
+        self.failed_steps().next().is_some()
+    }
+
+    /// Whether preparing one of the images failed.
+    pub fn images_failed(&self) -> bool {
+        [
+            &self.image_build,
+            &self.agent_image_build,
+            &self.image_rebuild,
+        ]
+        .iter()
+        .any(|step| step.is_failed())
+    }
+
     /// The files init wrote (created or updated) — what a client commits.
     pub fn written_files(&self) -> impl Iterator<Item = &InitFile> {
         self.files.iter().filter(|f| f.status.is_written())

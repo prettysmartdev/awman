@@ -112,6 +112,39 @@ versions. Existing files are not deleted or renamed by path resolution.
 
 **Constraint**: Imports from Layers 0–1 + `crate::command::*` only
 
+**Core messages** (Layers 0–2: errors, warnings, hints, help text):
+- Name a fix as a full CLI command, e.g. `` run `awman ready --build` ``. A
+  command works from a shell whichever interface the user is in.
+- Never name interface-specific UI: TUI tabs, keys or screens; web buttons or
+  pages; editor sections such as Project settings.
+- A frontend that has its own way to do the fix appends that step itself,
+  keyed by the error's stable code or type (for example
+  `src/frontend/tui/project_remediation.rs`). It does not repeat a command the
+  core message already names. The CLI's own table
+  (`src/frontend/cli/mod.rs`, `cli_hint`) is keyed by code only, so a command
+  relayed from the daemon, which carries just its code and message, prints
+  the same text as one run in-process.
+- Error classification lives on the error: `exit_code`, `stage`, `code` and
+  `http_status` are methods of `CommandError` (and `exit_code` of
+  `EngineError` and `DataError`), with exhaustive matches. The API derives a
+  command failure's code and HTTP status from `CommandError::code` and
+  `CommandError::http_status` alone (`ApiError::from_command_error`), for
+  every admission stage (session creation, argument validation, command
+  admission) and queued results alike; malformed input with no more specific
+  variant is `CommandError::InvalidRequest`, never `Other`. A stored
+  automation command's exit code has one rule too
+  (`automation::launch::automation_exit_code`): the provider's nonzero exit
+  first, then a cancellation (130), and a failed automation is never 0 — for
+  a foreground run's profile completion (which reads the exit the run's
+  finish left) and for the daemon's crash recovery (exit unknown) alike. A
+  cancelled queued command follows the one session rule
+  (`session::session_exit_code_of`): an agent's own nonzero exit is kept,
+  anything else is 130, with `outcome: cancelled` and `failure.code:
+  cancelled`; a command cancelled before it ran is seeded as `Aborted`.
+  Project failures carry a typed
+  `ProjectErrorCode` (`src/data/project/error_code.rs`), whose wire spelling
+  and HTTP status are decided there once.
+
 ### Layer 3: Frontend (`src/frontend/`)
 - CLI (clap-based command-line interface)
 - TUI (Ratatui-based terminal UI)
@@ -122,8 +155,55 @@ versions. Existing files are not deleted or renamed by path resolution.
 
 **Frontends must NOT**:
 - Implement agent selection or default logic
-- Compute workflow step options
+- Compute workflow step options (a Workflow Control Board request carries
+  its choices with labels, availability and reasons; frontends add only
+  keys, glyphs and layout)
 - Validate unsupplied flags
+- Answer a typed dialog with a character: the mount-scope question carries
+  its `Prompt<D>` and is answered with its decision
+- Hold a key, label or dismissal answer of their own: every keyed question
+  is a Layer 2 `command::prompts` constructor, rendered by the instance
+  frontend's `pick_from_keyed_prompt` (TUI, web, relayed CLI) or the CLI's
+  `pick_from_prompt`, which both decode the key through the prompt, and
+  every text question a `TextPrompt` asked through `ask_text_prompt`. What
+  Esc is called comes from `prompts::dismiss_label` (the dismissal
+  answer's label, or `prompts::ABORT_LABEL` when dismissing aborts), so
+  `Custom` and `Review` requests always carry a `dismiss_label`. A question
+  is never a numbered list with a default row: a list of data rows
+  (`ListPicker`, e.g. the queue's work items) has no default, and a relayed
+  CLI asks again on a typo and treats an empty line as the dismissal. A
+  multi-question exchange (`ready`'s image-source setup) is sequenced once in
+  Layer 2 (`commands::ready::source_questions`) over each frontend's
+  renderers. Dismissing never writes: a dismissed question gives the
+  prompt's non-writing answer (init's Dockerfile question: `Skip`)
+
+**Interrupts.** Process signals belong to Layer 3; Layers 0–2 never read
+them. A frontend hands a command the invocation's cancellation token
+(`Dispatch::with_cancellation`), and the command observes it: an agent
+launch stops and removes its agent, a relayed CLI run forwards one `Cancel`
+to the daemon, a remote `--follow` or setup wait stops locally (the server
+job keeps running) and `daemon logs --follow` ends. The CLI's Ctrl-C has two
+stages (`src/frontend/cli/interrupt.rs`), read by a listener task of its own
+so they advance while the command blocks: the first cancels the token and
+the CLI waits for the command; the second exits 130 unless the command
+claimed it (`CliInterrupt::claim_force`) to finish its own forced stop, as
+the foreground daemon does (`DaemonStop { drain, force }`: drain, then
+`StopMode::Now`); any later one exits. CLI prompts on a terminal read keys
+in raw mode with the same token in scope (`InputInterruptGuard`), so Ctrl-C
+at a prompt is the first stage and the question is aborted
+(`CommandError::Aborted`, exit 130), never answered with its default. Every
+CLI prompt, picker, secret, countdown key and relayed question reads keys
+through one source (`per_command::helpers`), so Ctrl-C means the same
+everywhere; Esc is the prompt's dismissal answer and Ctrl-D the end of input.
+A command that waits on its own (`attach`, `agents --watch`) ends on a child of
+the same token and reads no SIGINT of its own; it may still read SIGTERM and
+SIGHUP. An instance dialog answered `Interrupted` (a relayed Ctrl-C, or
+Ctrl-C at any TUI command dialog — Esc is that dialog's dismissal) is
+`Aborted` too (`InstanceCommandFrontend::ask_dialog`). A question asked from
+async command code that blocks on the person's input (browser-link approval)
+is asked off the executor (`spawn_blocking`), as is blocking file I/O on a
+launch path (`launch::off_executor`). The daemon itself reads
+only SIGTERM, from a service manager.
 
 ### Layer 4: Binary (`src/main.rs`)
 - Single entry point
@@ -173,6 +253,10 @@ and logs remain runtime state on disk.
 
 ### Runtime backend operations
 
+Claude argv prompts follow an explicit `--` end-of-options marker, so variadic
+options such as `--add-dir` cannot consume the task as another directory.
+Stdin prompt delivery is unchanged.
+
 Container-tier agent launches keep initial prompts of at most 64 KiB in their
 normal delivery channel. Larger prompts that would be argv operands are staged
 verbatim in a private temporary file, mounted read-only, and replaced with a
@@ -207,12 +291,197 @@ kind. With `runtime.builtin.builder.enabled`, a command whose `BuildPolicy` allo
 may build through the local Docker Engine (Unix socket) or Apple Containers
 store selected by that image's resolved source, then import from that same
 source. `ready` (`Ready`), API session setup, and the agent availability check behind
-`chat`/`exec prompt` may build. With an enabled compatible local builder,
-`SessionSetup` checks source input hashes and builds missing or stale images,
+`chat`/`exec prompt` may build. Project-owned `ready --refresh`, `init` audits and
+`project setup` use this same preparer for bootstrap and post-audit images,
+including `project setup --build` without an audit. They never call the importing
+runtime's direct build operation.
+Only agent images are imported; the base stays in the selected source store.
+Bootstrap preparation must complete before the audit launches, and a successful
+audit forces a new preparation pass for every trusted project agent Dockerfile,
+whatever it edited. When an importing runtime cannot rebuild the default image
+(no source for it, or no local builder), the one typed check
+(`AgentImagePreparer::audit_rebuild_unavailable`) makes `init`, `project setup`
+and `ready --refresh` warn with the same `AuditRebuildUnavailable` text instead
+(`project setup` reports it as a failed rebuild).
+Every setup-image pass is one engine helper
+(`image_prep::setup_images::prepare_setup_images`) on either kind of runtime:
+`ready`'s own images (the base and the selected agent, or with `--build` every
+trusted agent Dockerfile), `init`'s audit bootstrap (the base, then the
+selected agent), the post-audit passes of `init`, `ready --refresh` and
+`project setup`, and `project setup --build` (the base, then the selected
+agent and every other trusted agent Dockerfile). It first asks the runtime's
+`availability()` on the blocking pool and fails the base with its typed reason.
+Each agent's definition is resolved again (an audit may have edited setup
+files) and its generated Dockerfile synchronized first. A building runtime
+keeps an installed image unless the `BuildPolicy` forces a build
+(`forces_build`: `ready --build`, `init`, `project setup` and every post-audit
+pass) or a custom definition's recipe was rewritten; API session setup
+(`SessionSetup`) also rebuilds a stale or unlabeled installed image in this
+same pass (a failed rebuild keeps it and reports `image_stale`), so session
+setup is one pass with no separate refresh before it. Every image is built as
+a staged `ImageBuildSpec` through `AgentImagePreparer::build_if_needed`
+(only a `StagedBuild` makes one: a recipe staged from the bytes it hashed,
+including awman's default project template for a root without one,
+`SessionImageInputs::stage_default_project`): its recipe read once through the
+root's one `RecipeReader`, hashed, and
+built from a private copy of exactly those bytes (an agent's pinned to the
+base tag) with that hash as its inputs label, under the cross-process build
+lease (an agent's build also holds the base's lease, keeping the parent it is
+hashed on fixed), with the preparer's child cancel token, and verified
+afterwards. The build context is validated once, by the runtime's own build
+on the blocking pool. No file read, image lookup or build blocks the executor.
+
+`image_freshness::RecipeReader` is the one reader of a root's recipes
+(`Dockerfile.dev` or `runtime.dockerfile`, `.awman/Dockerfile.<agent>` and
+their `.dockerignore` files): the generated-recipe preview and provisioning,
+the readiness review's hashes, every refresh, every staged build and `ready
+--refresh`'s customised-Dockerfile check read through it, so what is hashed is
+what is built. Every root is agent-writable (a repository is mounted
+read-write into its containers), so every read goes through
+`DirBuildContext::open_file` (a held root, every component no-follow, reparse
+points refused on Windows), regular files only, at most `MAX_RECIPE_BYTES`
+(1 MiB), never opening a FIFO; anything else is
+`ImageRecipeUnusable { path, source }`. A project-owned setup folder or a
+worker lease's checkout (`SessionImageInputs::recipes` when `setup_root` is
+set or the inputs are `confined`) follows no link. A repository follows a
+link only when it resolves lexically to a path inside the canonical root
+(`resolve_in_root`), which is then opened no-follow; a link or configured
+path out of the root is refused. The root itself is resolved once per recipe
+by `RecipeReader::context_root`: a repository's is canonicalized (a link
+above the checkout, such as macOS's `/tmp`, is resolved; its ancestors are
+not agent-writable), a confined root is used exactly as given and opened from
+`/` with no link followed in any component. `RecipeReader::read_recipe`
+returns a `Recipe`: the recipe bytes, both ignore files (`IgnorePolicies`:
+the root `.dockerignore` and `<recipe>.dockerignore`), read once, and that
+resolved root as `Recipe::context`. The `COPY`/`ADD` sources are hashed from
+`Recipe::context` (`Recipe::build_context`) and the staged build is sent that
+same directory as its context, so the hashed context is the built one, and a
+repository under a linked parent hashes its copied files instead of leaving
+them unreadable. awman's default project template is hashed and staged
+through the same reader (`RecipeReader::default_project`), so there is one
+way ignore files are read for hashing. The inputs hash
+covers exactly those policy bytes (`project_inputs_with`,
+`agent_inputs_hash_with`, which answer the two ignore paths from the read
+bytes instead of the live tree; a recipe without local `COPY`/`ADD` sources
+keeps its old hash), and staging always writes the effective policy
+(recipe-specific, else root, else empty) beside the copy as
+`<staged>.dockerignore`, so the builder never reads a live ignore file. That
+file is a BuildKit feature, so awman builds only with BuildKit: every Docker
+build command sets `DOCKER_BUILDKIT=1` over the inherited environment
+(`ContainerCli::build_command`; the builtin local builder's Docker commands
+likewise, and it builds through `docker buildx build`), and a Docker CLI
+without buildx refuses the build as
+`BuilderFailure::BuildKitUnavailable`, which names the fix; awman never
+falls back to the classic builder. Apple's `container build` always builds
+with BuildKit. A
+downloaded recipe is fetched asynchronously, read in chunks up to the same
+1 MiB bound (an oversize body is a failed download: the bundled template, else
+`AgentDockerfileDownloadFailed`), and published (`AgentRecipeUnwritable` on
+refusal) on the blocking pool. `AgentImagePreparer::prepare` asks whether a
+tag is installed only through `installed()` on the blocking pool (a failed
+lookup is `ImageUnverifiable`, never "absent"), and its stale-image warning's
+expected inputs are only the inputs this request staged (reset per request;
+omitted when the build failed before staging), never a re-read of the recipe.
+An
+importing runtime prepares each agent image through
+`AgentImagePreparer::prepare`. The pass returns each agent's outcome
+(prepared, failed with its typed `EngineError`, or skipped as untrusted;
+an importing stage failure is `ImageStageFailed`, an image without a usable
+source `ImageSourceMissing`); errors become text only in step statuses, where a
+stage failure shows its own reason. Callers differ only in the progress
+steps they report, the build policy and how they read the outcomes (`ready
+--build` counts an untrusted or failed other agent as a required failure on
+the pass's row, and its other-agent check does not decide those agents again;
+the others warn and skip it). Every agent failure is kept, never only the
+last. `ready` then verifies the selected agent's CLI inside its image, on the
+blocking pool. `InitEngine::rebuild_setup_images` is the one entry for
+`init`'s post-audit pass and `project setup --build`, so the command layer
+never chooses between building and importing. `project setup --build` runs
+after the audit unless a successful audit already prepared every image, in
+the same Ctrl-C-cancellable run. The invocation's cancel reaches the preparer
+as a child token: a cancelled invocation stops builds and imports, and a
+dropped preparation never cancels the invocation.
+
+Making one agent's image ready to run has one Layer 1 entry,
+`AgentEngine::ensure_agent_image` (launches through
+`ensure_available_for_session`; workflow prerequisites and squad steps
+through `workflow_preflight::ensure_agent_image`, a thin caller whose build
+output target maps onto `ImagePreparationSink::build_started`/`build_output`/
+`build_finished`). Workflow prerequisites
+(`WorkflowPreflightPlan::prepare_images`) add no image rule of their own:
+after the pool's one stale refresh they call that entry for every image
+check (keeping only the headless agent-setup gate, the import provenance
+re-check and the source guidance of their report), so a workflow prepares
+exactly what `chat` would, and every lookup they make runs on the blocking
+pool. The refresh and that entry take the run's cancellation token (an API
+cancel fires it and waits for the command): a fired token stops the builds
+and ends preparation with `Aborted`, never an unresolved prerequisite or
+an image failure. Squad passes a fresh token, because `squad cancel` drops
+the evaluation's future. It is keyed on the session's image setup root
+(`image_prep::image_setup_root`), the one rule every recipe read, provision,
+hash and build uses (the Dockerfile checks and the workflow refresh
+included): recipes are read from the root the image is built from. A kit runtime is skipped (the kit `awman
+ready` prepared runs); a lease session runs its provisioned content-keyed
+images and refuses an agent outside them. Otherwise the agent's generated
+Dockerfile is synchronized (a changed custom definition whose image was
+already installed warns, naming `awman ready --agent <name> --build`). A
+building runtime runs `image_freshness::prepare_session_images` for the setup
+root: a repository's project image must already be installed
+(`AgentRequiresProjectImage`, naming `awman ready --build`), a project-owned
+folder's is built when missing; a launch rebuilds a stale image with the
+warn-and-keep fallback and builds a missing one, while a workflow step only
+builds missing images because its caller refreshed the pool's stale images
+once. Whether an image whose metadata cannot be read fails closed is decided
+by the pass's inputs, not by the caller's mode (`MissingImages::{Skip, Build,
+BuildMissingOnly}` only says what happens to a missing image): a project-owned
+setup root and a run that pins image identity (a squad directory task,
+`SessionImageInputs::pinned`) fail with `ImageUnverifiable` on every path
+(launch, workflow pool refresh, workflow step), while a repository reuses it
+with a warning (WI 0163), reported once per pass. A repository whose base
+cannot be inspected keeps its installed agent images with that warning, but a
+missing agent image, whose inputs hash covers the base's id, fails as
+`ImageUnverifiable` naming the base. A session whose images are pinned (a squad
+directory task's prepared set, a worker lease's images, both carried on the
+session as its `LeaseImageBinding`) carries that pin into
+`SessionImageInputs::for_session`; its runs never refresh or build those
+images again and only check their CLIs. A building runtime always reports image metadata, so
+a typed metadata refusal there (a wrapper that did not forward
+`inspect_image`) is `ImageUnverifiable` too, never an unchecked build. An importing runtime prepares through
+the preparer of the root's image family (`with_setup_root`,
+`AgentImagePreparer::prepare_for_run`: the launch falls back to `CheckOnly`, a
+step to `ImportOnly`, and lost Apple Containers content is rebuilt once). Every
+failed or refused stage is a typed `EngineError` (`ImageStageFailed`,
+`ImageSourceMissing`, `ImageBuildFailed`, `ImageUnverifiable`; a custom
+definition's wrapped by `custom_build_error`); the command layer maps every
+image failure of a project-owned session to `ProjectAgentImageUnavailable`
+through one mapping (`agent_launch::image_error`) used by launches and by
+workflow prerequisites and squad steps alike, which names the project and its
+`awman ready --project … --build` fix and keeps the engine error as its source.
+`EngineError::is_image_failure` (beside the enum) decides what is an image
+failure, recipe staging (`ImageRecipeUnusable`, `AgentRecipeUnwritable`)
+included; cancellation keeps its own form. A
+cancelled wait for an image build lease is `ImageAcquisitionCancelled`, and a
+lease or receipt file that cannot be used is `EngineError::Data`. The CLI inside the image is then checked against the
+definition's pinned major. Definition resolution, image lookups, builds and the
+CLI probe all run on the blocking pool. `AgentImagePreparer::installed` follows
+the same fail-closed rule: a failed existence lookup is `ImageUnverifiable`,
+never "absent" (which would start a build or advise one) or "present"; the
+builtin local builder asks it (and the installed identity) on the blocking
+pool.
+
+With an enabled compatible local builder, `SessionSetup` checks source input
+hashes and builds missing or stale images,
 even when an older copy is installed. Workflow prerequisite solves (static,
 dynamic and worker leases) and squad evaluation use the same decision.
 The prerequisite review reports pending builds and imports before preparation.
-`ready --build` forces a refresh. Launches without a usable enabled builder
+`ready --build` forces a refresh. The builtin local builder builds the base
+and agent exactly as the runtime pass does: `SessionImageInputs::stage_project`
+and `read_agent_recipe` → `agent_inputs` → `stage_agent` read, hash and stage
+each recipe once under the source-store leases, the staged request is
+retargeted to the source store and labelled from those inputs
+(`BuildRequest::with_inputs`), and the host builder refuses an unlabelled
+request and checks a project-owned context. No builder or runtime derives
+labels by reading a recipe again. Launches without a usable enabled builder
 retain their check-only behavior. Other sources retain their normal import behavior and
 never select a substitute builder. Build and import remain separate stages;
 successful build alone is not readiness. Source acquisition is not required
@@ -233,6 +502,12 @@ local Apple, incompatible, unconfigured or disabled) from it, builds through
 the `LocalImageBuilder` handle when the policy allows, and acquires with
 provenance checks. `LocalImageBuilder` exposes build-time operations only; it
 cannot start or run an agent, which stays inside the builtin runtime.
+
+Local source builds bind an agent recipe's awman project-base `FROM` to the
+current image family's base tag, just like runtime builds. This includes
+older squad recipes naming `awman-workspace:latest`. Binding uses a private
+temporary recipe while the source-store base lease is held; the saved recipe
+and build context are unchanged, and freshness hashes use the saved inputs.
 
 Image-source configuration belongs to the data layer (which also resolves the
 session's builtin settings into process-wide and per-launch parts), acquisition,
@@ -325,6 +600,382 @@ Lower layers request input/output from higher layers via traits:
 This approach decouples business logic from presentation while preserving the ability to customize behavior per frontend.
 
 A command owns its frontend for its whole lifetime. Commands that hand the same frontend to several phases or runtimes hold it behind a shared handle (`SharedWorkflowFrontend`) and pass clones; they never reclaim it. In exchange, a runtime must drop the frontend no later than when `AgentExecution::wait()` resolves, when the `wait()` future is dropped, or when the execution is dropped.
+
+### Agent launch pipeline (WI 0165)
+
+Every agent launch is assembled from the same Layer 2 steps in
+`command::launch`, in the same order, whoever the caller is:
+
+- **Mount access** (`workspace_access::admit_workspace_access`): the access
+  the launch really gets (the requested access, read-only when the engine
+  already is) and its refusals (a runtime that cannot mount read-only,
+  `--allow-docker` with a read-only workspace). Every launch runs it before
+  its trust question, and it is the only place a launch's access is
+  decided; the policy step reports its result.
+- **Policy** (`LaunchPolicy::resolve_agent_policy`): the native start mode,
+  effective yolo/auto, strict-mode authorization, modes the agent cannot
+  deliver and transport, with the admitted mount access. It has no side
+  effects and is the only place those are decided.
+- **Credentials** (`launch::credentials::resolve`, async): resolve the
+  agent's credentials on the blocking pool, with the engine that enforces the
+  launch's decided access (the same engine the build step uses). It never
+  reaches the host agent. A workflow step alone calls
+  `launch::credentials::workflow_step_guard` instead: the same resolution,
+  and when a file-delivered credential is within the refresh threshold of
+  expiry, one bounded, advisory host refresh (`security.md` trigger (c),
+  its ping excluded from the session's and the step's plan roots) and a
+  second resolution. Chat, `exec prompt`, authoring, audits and squad and
+  dynamic leaders never refresh at launch; a live session is kept fresh by
+  the monitor's tick (trigger (b)).
+- **Build** (`launch::build_agent`): resolve the paradigm options from the
+  caller's run options and credentials, stamp a squad identity, then the same
+  launch notices, read-only and native-mode reports, the build, and the
+  launch facts only after the build (facts describe what was built, never
+  only what was requested). It is the only caller of
+  `AgentRuntimeEngine::build`. It is async for every caller: resolving
+  (image inspection, settings staging), the check and the build run on the
+  blocking pool with the reports buffered, and the reports are replayed into
+  the caller's frontend afterwards, in order, including those written before
+  a failure; the launch facts follow only on success. The workflow engine's
+  `AgentExecutionFactory` launch methods are async for the same reason, so
+  no step launch blocks the executor. Its frontend side is `LaunchReports`
+  (messages and reports, no terminal), so launchers without an agent window
+  of their own (the squad daemon's log, setup audits) report the same way;
+  `LaunchReportFrontend` adds the agent terminal.
+- **Run and stop** (`agent_runtime::session::run` for stdio,
+  `session::stop_cancelled_agent` for every cancellation): a cancelled agent
+  is interrupted, stopped and removed off the executor, and a failed stop is
+  shown to the user. The workflow engine stops a step, a parallel group's
+  survivors or an `on_failure` agent through
+  `AgentExecutionFactory::stop_agent`, which takes the execution's
+  `CancelHandle` and delegates to `stop_cancelled_agent` (no default; the
+  engine reports a failed stop through its `WorkflowFrontend`); the squad
+  countdown stops an expired leader the same way. Both native automation
+  routes stop through
+  `automation::launch::stop_by_deadline`: the same interrupt-then-stop,
+  then the agent's exit, both bounded by the one saved cancellation budget.
+
+`chat` and `exec prompt` (including queued project jobs) run the whole
+pipeline as one module. A caller describes *what* it wants as a
+`SessionLaunch`; the pipeline owns *how*:
+
+1. **Admit** (`SessionLaunch -> Admitted`). No side effects; the only
+   exceptions are the mount-scope and trust questions it may ask. Everything
+   that does not depend on the agent comes before the trust question: the
+   mount-access step, what the runtime can host
+   (`workspace_access::require_runtime_hosts`: a named project's workspace
+   and a linked worktree's Git directory, the same rule `exec workflow`
+   admission uses), overlays and context scopes, and the mount-scope
+   question (`MountScope::resolve` returns the decision, not just a path).
+   After trust review it resolves the agent's definition once (its ACP
+   support decides the transport), the policy, a named project's launch
+   plan, a queued job's whole re-verification
+   (project, sources and worktrees, definition and admitted image; once,
+   here), and the settings profile's checks that need nothing on disk
+   (`settings_profile::admit`). Every refusal happens before a worktree,
+   lease, profile, image, credential or container exists. Launch plans, the
+   job's re-verification and (in Prepare) context resolution read Git and
+   the filesystem, so they run on the blocking pool (`launch::off_executor`).
+2. **Prepare** (`Admitted -> Prepared`). Side effects in this fixed order,
+   each owned by the tail or a guard that undoes it if a later stage fails:
+   outputs, workspace (worktree, project checkouts, launch plan and leases),
+   settings profile, image readiness (`ensure_image`; a queued job launches
+   the immutable image it was admitted with), credentials, context overlays
+   and system prompt, then the complete `AgentRunOptions`. The invocation's
+   cancel is checked before the first step and between steps, and both slow
+   steps race it: image readiness receives the token
+   (`AgentEngine::ensure_agent_image` hands it to the preparer and to
+   `prepare_session_images_until`, so a build or import in progress stops)
+   and is dropped when it fires, and credential resolution is raced against
+   it. A cancel shows the shared `cancelled_message` once and is `Aborted`
+   (130); the tail undoes the worktrees, leases and profile already made.
+3. **Start** (`Prepared -> Started`). Checks for cancellation (a launch
+   cancelled while preparing starts nothing), then resolves the paradigm
+   options, checks a queued job's mount union against them, and builds.
+4. **Run** (`Started -> Ran`). Stdio and both automation routes take the
+   agent's terminal I/O through `begin_agent_session` and release it through
+   `finish_agent_session` after the output drained, on every path including
+   launch errors. ACP takes no terminal: its updates, permission requests and
+   diagnostics (including ACP stderr) go through the frontend's `AcpFrontend`
+   and never to host stderr. Its two input methods (`request_permission`,
+   `next_prompt`) are async, so a frontend waiting for the user never blocks
+   the executor and the launch's cancellation still fires.
+5. **Finish** (`LaunchTail`). Settles prelaunch worktrees, confirms the
+   native session, records the profile turn state by the one rule
+   (`launch::turn_state`, which workflow steps use too) and leaves the
+   profile. The first error always wins; later cleanup failures become
+   warnings attached to it.
+
+Both commands read their shared flags once (`launch::SessionLaunchFlags`,
+including the settings profile, workspace access and cancellation), and a
+`SessionLaunch` carries them unchanged; `exec prompt` adds only its task,
+output directory, prerequisites and a queued job's admission. Both present
+through the one `SessionLaunchFrontend` trait. A permission mode flag is one
+`ModeRequest` (its value and whether the caller supplied it) wherever it is
+read.
+
+`agents attach` builds nothing, but binds a running agent's terminal through
+the same `begin_agent_session` / `wait_output_drained` /
+`finish_agent_session` calls, so it presents and releases the terminal like
+every launcher. Its cancel ends only the local attach client, never the
+agent, so it does not use `session::run`, which stops a cancelled agent.
+
+Callers that launch several agents admit all of them before any side effect
+and then assemble each launch's run options themselves, because what they
+mount genuinely differs:
+
+- **Workflows** (`command::commands::workflow_admission`). One
+  `WorkflowAdmission` per invocation holds what every workflow of it is
+  admitted against: the flags, the `--overlay`s (parsed once and reused by
+  the run), the caller's `ProfileScope` (an unowned caller, or the owner with
+  the command's profile) and the `WorkflowAccess` (the command's access and a
+  named `--plan`), which it hands to the step factory so each step launches
+  with exactly the access it was admitted with. A static workflow is
+  admitted once, after one preflight plan names its agents for the trust
+  review: runtime (a named project on the daemon that owns its bindings,
+  setup/teardown containers and never with a command-level read-only
+  workspace, worktree Git mounts, and a worker lease's workflow policy:
+  no setup or teardown, only granted overlays), owner-local settings
+  profiles, a named project's `repo`/`repos` selectors, context scopes and
+  overlays (with the command's `--overlay`s), concurrent settings profiles,
+  every step and `on_failure` agent from its one resolved definition
+  (transport, the policy step with its mount access, and the settings
+  profile's checks that need nothing on disk, `settings_profile::admit`),
+  and a named project's launch plan for every agent. Every agent is named by
+  one precedence (`Workflow::launched_agents`: step, workflow, then the
+  invocation's configured agent; an `on_failure` agent that resolves to none
+  runs the fallback agent), returned as one `LaunchedAgent` list (label,
+  agent, and the step or remediation it came from) that admission, the
+  prerequisite plan and the Dockerfile check all read; an `on_failure` agent
+  is admitted with the access the step factory launches it with. A dynamic
+  run admits its leader and every agent offered to it (`check_dynamic`)
+  before the leader runs (a dynamic and a squad leader are offered the one
+  list `workflow_preflight::offered_agents` builds from the configured
+  agent-to-models map, matched case-insensitively, or from discovery: the
+  listing the leader is shown is the list admitted and prepared; the
+  command's overlays are collected once, `WorkflowAdmission::
+  collected_overlays`, and that set is both checked and launched with), then admits the generated workflow with the same
+  `check` inside the leader's repair loop, so the leader gets every refusal
+  back to correct, typed (`WorkflowRepairLoop::record` takes the
+  `CommandError` and renders it only for the repair prompt; an exhausted
+  budget is `WorkflowRepairExhausted`, which keeps the last refusal's class
+  and code); a resumed workflow is admitted the same way. Only a missing
+  project Dockerfile (`AgentDockerfilesMissing`) is checked after the loop:
+  the leader may not create one. Because the resume answer decides what is
+  admitted, a run plans its worktrees without side effects
+  (`ProjectWorktreePlan`, `WorktreeLifecycle::open` only compute paths and
+  names), asks its mount-scope, existing-worktree and resume questions from
+  the saved state at that path, admits, and only then takes the run lease,
+  discards a saved run the user chose not to resume, prepares
+  prerequisites and prepares worktrees, so a cancelled question leaves
+  nothing behind. The questions read the plan's primary; the leased set owns
+  it. Static and dynamic runs share that preparation
+  (`prepare_run_worktrees`: a named project's whole set through
+  `ProjectWorktreeSet::prepare`, the one path tests exercise too, or a
+  Default run's one worktree, both on the blocking pool; then
+  `ProjectRun::open` for the one immutable project plan and its leases). The
+  step factory resolves the same policy again for its run options (where it
+  can no longer refuse), then uses the shared credentials and build steps.
+  Every agent definition admission reads is resolved on the blocking pool
+  first (`WorkflowAdmission::definitions`, `AgentDefinitions`) and handed to
+  `check`, `check_dynamic` and `policy`, as the step factory resolves its
+  step's; a leader's `workflow.toml` is read off the executor too
+  (`load_generated_workflow`), and leader discovery
+  (`filter_available_agents`) and a squad import reuse resolved
+  definitions or run on the blocking pool. A run's frozen work item is
+  staged in one place for static and dynamic runs: after admission and the
+  prerequisite step, never under `--check-prerequisites`; the resume
+  question is keyed on its unstaged context (`frozen_work_item_context`).
+  The step factory's authentication recovery and agent stop are async, so
+  neither blocks
+  the executor.
+- **Authoring helpers** (`new`, `edit`, spec drafts) check the runtime rule
+  (`project::authoring::require_authoring_runtime`: a container-class
+  runtime) first, before any question or lookup. Their admission
+  (`project::authoring::prepare_authoring`, before any title, kind or
+  summary question, since none of its decisions depends on the answers, and
+  before any seed or draft exists; a destination check follows once the
+  path is known) refuses a command that writes the workspace
+  (`AuthoringRequest::writes_workspace`) under a read-only mount, runs the
+  mount-access step, then asks the mount-scope question
+  (`edit::require_repository_mount`: every authoring session mounts the
+  whole repository), then the trust review and the policy step, and admits a
+  named project's launch plan and leases; the trust check, policy, plan and project
+  store reads run off the executor, as does context resolution
+  (`agent_session::resolve_context`). They run the agent with
+  `launch_policy::agent_session::run_agent_session` (the shared
+  `session::run`): image readiness, then credentials (resolved by the
+  engine that enforces the decided access, which also builds), then the
+  build, as in Prepare. Each failure is reported once, by the step that
+  failed, with the command's label; `new spec` adds no second report. The one deliberate exception is a
+  remote work item's draft edit (`spec_service::run_remote_spec_edit`): its
+  draft must exist between credentials and the build, and its draft sync
+  runs beside the agent and reports to the frontend while the agent runs,
+  which the shared runner's exclusive hold on the frontend does not allow.
+  It uses the same image and credentials steps, launching message,
+  terminal hand-off and cancellation stop (`session::stop_cancelled_agent`)
+  as every launch.
+- **The dynamic leader's Workflow Control Board** (Ctrl-W, or a countdown's
+  board) maps its answer by one rule (`leader_board_outcome`): Esc keeps the
+  leader running and the frontend rebinds its PTY; advance, restart, pause
+  and abort stop it through the shared stop step; a board that could not be
+  read (Ctrl-C answers `Aborted`) stops the leader the same way and ends the
+  run with that error (130), as the static engine's board does. A leader
+  that the user aborted, that failed, or that exited without writing its
+  workflow ends the run typed (`DynamicLeaderAborted`, `DynamicLeaderFailed`,
+  `DynamicLeaderExited`, the last two naming `--leader`).
+- **Squad leaders** are admitted with their pool by the same
+  `WorkflowAdmission::check_dynamic` (squad's implied yolo), together with
+  the task's context scopes and a project job's agent, before any lease,
+  image, credential or container; then the shared credentials and build
+  steps run in the squad evaluator, and each generated workflow is admitted
+  inside the repair loop. The run's admission is the workflow command's own:
+  the evaluator builds the `ExecWorkflowCommand` its generated workflow runs
+  as first and admits through `ExecWorkflowCommand::run_admission` (the one
+  constructor, `ExecWorkflowCommand::admission`, with the command's flags,
+  profiles and access), so the leader, its pool and the generated workflow
+  are admitted with exactly what the command runs with. A run's leader is
+  resolved by one rule (`resolve_leader`, which also returns where the
+  leader came from: the task, `defaultLeader` or the session default): the
+  task's agent (a typed `SquadTaskAgentInvalid` names `awman squad edit`),
+  then `workflows.dynamic.defaultLeader`, then the session's default agent,
+  else `SquadLeaderMissing` naming `awman squad edit` and the
+  `awman config set … --task <task>` fixes; its model comes from the task,
+  the default leader, or `workflows.dynamic.agentsToModels` matched
+  case-insensitively. Both settings come from the task session's effective
+  config (the task's own file over a Git-backed task's repository file and
+  the global file, under env), read by the dynamic run's rules: the default
+  leader by `configured_default_leader` (one parse; a malformed value is
+  `DefaultLeaderInvalid` naming the layer and the command that rewrites it,
+  `--task <task>` for a squad task) and the pool by
+  `agents_section_for_leader` (a global map skips an agent with no recipe
+  with a warning, any other map fails). A leader chosen by `defaultLeader`
+  carries its `LeaderOrigin`, so `check_dynamic` attributes its refusal to
+  the setting (`LeaderConfigured`, naming the `--task`/`squad edit` fixes).
+  A run's pool is computed once (`LocalTaskEvaluator::run_pool`): the
+  leader, then the agents offered to it (that map, or discovery, which reads
+  recipes and definitions on the blocking pool). The task directory and its
+  image context are compared off the executor, and a path that does not
+  resolve is `SquadTaskContextMismatch`. A Git-backed task's pool agents need
+  their repository Dockerfile; a directory task's recipes are task-owned and
+  written by its image preparation, so its configured agents (and, without
+  a pool, its leader candidates) are checked by definition, and that one
+  list is what `prepare_run_images` prepares: a recipe the pool does not
+  offer is not built. A preparation failure keeps its type
+  (`SquadImagePreparationFailed` only adds the build log and reports the
+  wrapped failure's class, code, exit and stage), and the task-context and
+  legacy-recipe refusals are typed (`SquadTaskContextMismatch`,
+  `SquadLegacyRecipesRefused`). The evaluator makes the generated workflow's
+  images ready (refreshing a stale one once, reported against the run) and
+  hands the workflow to that command with its admission
+  (`with_caller_admission`: the workflow as admitted, its agents and whether
+  its images are prepared). The command runs that workflow: it never reads
+  `workflow.toml` again (the path only names the run's worktree and state)
+  and never admits it twice, so the run is neither admitted nor prepared
+  twice. A directory task's pinned images are handed over too
+  (`with_lease_images`) and keep their CLI check. A named-project task's leader may decide its
+  verdict, but a triggered project task is refused
+  (`SquadProjectWorkflowUnsupported`) before its workflow is validated or
+  any step image is built. The squad engine only seeds the task directory
+  and drives the built leader unattended.
+- **Readiness/setup audits.** The init and ready engines (Layer 1) own the
+  audit phase but not how its agent launches: Layer 2 hands them an
+  `AuditLauncher` (`launch::audit::CommandAuditLauncher`) through their
+  options, as it hands them the image builder. It runs the policy step (the
+  definition's `auto` mode as a default, so the agent can edit its
+  Dockerfile; never yolo), the credentials step (resolution only, off the
+  async executor) and the build step; the engine
+  runs the built agent with `session::run`. The frontend binds the audit's
+  I/O and session lifecycle with one required method,
+  `AgentImageFrontend::audit_session`: terminal frontends return the same
+  `LaunchSessionFrontend` lifecycle as every stdio launch, frontends with no
+  terminal return `AuditSession::detached`, and wrappers forward it. Its cancellation is the
+  invocation's token, handed down in the engine options like the launcher
+  (a closed tab, an API cancel request, or Ctrl-C in the CLI: the CLI
+  frontend cancels the command's token on Ctrl-C for a local run and waits
+  for the command, which stops and removes its audit agent; a relayed run
+  forwards the interrupt to the daemon). Layer 2 never reads process
+  signals (see "Interrupts" under Layer 3). Ready
+  carries the launcher, its project scope and the audit's `--allow-docker` /
+  `--headless` as `ReadyEngineOptions::refresh: Option<RefreshAudit>`, so a
+  run that cannot audit (session setup, plain `ready`) has none of them; init,
+  which may always audit, sets its project scope once the audit is accepted
+  and its plan admitted. A project audit is admitted by one helper
+  (`project::setup::admit_refresh_audit`: the refresh scope, then the launch
+  leases); `init` and `project setup` report a refusal as the audit's launch
+  failure (`admit_accepted_audit`), and `ready --refresh` fails with it. Both
+  engines map an audit's result to its step status with
+  `agent::audit::audit_status`. A launch failure (including an audit image
+  that could not be prepared, carrying its typed error), an agent failure and
+  a cancellation are reported as distinct `AuditRunFailure`s with one step
+  status each; `project setup` reports a cancellation as
+  `AuditOutcome::Cancelled`.
+
+Every agent launch therefore runs the same policy, credentials and build
+steps, and no code outside `launch::build_agent` builds an agent container.
+
+Strict-mode agents (OpenCode 2, Cursor) need an explicit `--yolo`; an implied
+yolo (API/worker defaults, `--dynamic`, squad) never authorizes them. The
+policy step refuses such a launch at admission: for a workflow, before its
+worktree exists.
+
+A permission mode the agent has no flags for is never silently dropped: an
+explicit `--yolo`/`--auto` is refused at admission (and an explicit `--yolo`
+again in the engine, as defense in depth: every launch has a policy step). A defaulted one is
+not in effect: no flag is passed, ACP permissions are not auto-approved, and
+the user is warned.
+
+Workflow steps cannot run over ACP: the workflow engine owns each step's
+execution, which ACP's driver would need to own. Workflow admission decides
+each agent's transport with the resolver `chat` uses
+(`LaunchPolicy::resolve_launch_mode`). When `agents.launchMode` is `acp`, it
+refuses a workflow with an agent that supports ACP before any container
+starts (`WorkflowAcpUnsupported`); an agent that lacks ACP follows
+`agents.acpFallback` (refused as `WorkflowAcpFallbackRefused`, or warned once
+per agent per invocation). `--automation` with an ACP launch is refused at
+admission.
+
+A dynamic run whose leader comes from `workflows.dynamic.defaultLeader`
+reports a leader that is unavailable as `LeaderConfigured`, naming the key
+and file and the `--leader` override (a squad run names the task's
+`--task` and `squad edit` fixes instead); it keeps the refusal's class,
+stage and code. The leader's origin travels with it (`LeaderChoice`/`LeaderOrigin`,
+carried in `LeaderSelection` and in the dynamic `WorkflowPreflightPlan`), and
+each of the leader's own failures is attributed where it arises: its trust
+review, its missing Dockerfile, its admission (`check_dynamic` admits the
+leader, attributed, then the offered agents, which are not) and its image
+preparation. A refusal of the run itself, or of an offered agent, is never
+attributed to the leader.
+
+A Default worktree run mounts the repository's common Git directory into
+every step (restricted by the step's access) and read-only into the dynamic
+leader. It is mounted at its host-absolute path, so only a Unix host does
+this: a Windows host's path has no spelling in a Linux guest, and its agents
+run without it.
+
+Agent settings, credentials and skills are mounted under the image's
+effective `HOME`, decided from the image alone, never guessed from a
+Dockerfile. Each backend returns it or refuses with `ImageHomeUnknown`:
+Docker and Apple read only the image config (a declared absolute `HOME`, else
+`/root` for a root user; a non-root user without a declared `HOME` is
+refused); builtin reads the image rootfs, so it also accepts the user's
+absolute home from `/etc/passwd` and refuses an image with neither.
+A missing image is `None`; a backend reports every other lookup failure (the
+CLI missing, failing or printing an unreadable config) as an error, and
+`ContainerRuntime::image_home_dir` is the one place those become "unknown"
+(the agent runs at `/root`).
+
+A settings profile serves one container at a time. Workflow admission
+(`Workflow::validate_concurrent_profiles`) refuses steps that may run at once
+with the same agent and profile, with an error naming both steps and the
+`depends_on` fix.
+
+Runtime wrappers (`DeferredBackend`, `CommandOwnedRuntime`) implement every
+backend operation explicitly. Operations whose absence changes behavior
+(`remove_agent_checked`, `import_image_in`, `probe_agent_cli_version`) have
+no trait default, so the
+compiler requires every runtime, wrapper and test double to implement or
+forward them.
 
 ### Workflow prerequisite lifecycle
 
@@ -539,6 +1190,13 @@ resource.
   the template, optional Dockerfile refresh agent, rebuild) parameterized by the setup root and the
   project's launch plan. The refresh agent is offered at creation, is never started implicitly by
   an unattended caller, and its launch, audit and rebuild failures are reported separately.
+- Refresh and ordinary stdio `exec prompt` sessions share credential resolution,
+  runtime option building, terminal binding, and one engine execution lifecycle.
+  That lifecycle owns launch, status subscription, waiting, cancellation (stop,
+  removal and reaping), output draining and terminal release. Refresh supplies
+  its setup prompt and restricted workspace plan, then rebuilds only after a
+  successful session; it must not maintain a separate agent runner. ACP and
+  durable automation retain their protocol-specific lifecycles.
 
 ### Configuration precedence
 
@@ -732,15 +1390,31 @@ identity do not depend on the workflow's steps.
   [Repository checkout naming](#repository-checkout-naming), prefixed with the project's directory
   name, under that binding's own repository key. A numbered local item from a non-effective source
   uses its stable key in the name instead of the bare number.
+- **Run lease.** Planning (`ProjectWorktreePlan`) has no side effects; the run lease, which
+  refuses a second invocation of the same run (`workflow_run_in_progress`), is taken after
+  admission and before anything is created, resumed, adopted or discarded.
 - **Order and base.** The plan is made for all bindings before any is created. The primary is
   prepared first (with its existing questions), then the secondaries in binding order, each from
   its own repository's `HEAD`. The base commit of every checkout is recorded.
-- **Dirty sources.** Uncommitted files in a source checkout are not carried into its worktree;
-  awman says so per repository and continues.
+- **Dirty sources.** Workflow prerequisites inspect every bound source checkout in binding order,
+  including the primary, before creating any worktree. Each dirty repository gets its own
+  repository-labelled choice: commit first, use the last commit without the uncommitted files,
+  or abort. Headless frontends apply their existing dirty-source policy per repository.
+  Cancellation stops before any worktree is allocated. Resumed worktrees retain their contents;
+  committing source changes does not copy them into an existing worktree.
 - **Collisions.** A fresh run stops when a secondary's worktree path already exists (another run
-  may own it). A branch that existed before the run is used but never deleted.
+  may own it). A branch that existed before the run is used but never deleted by rollback
+  or finalization.
 - **Reuse and resume.** Secondaries are reused only together with a reused primary; a resumed run
   gets exactly the checkouts it had, re-verified against their recorded identity.
+- **Recreation.** The explicit recreate policy or Recreate answer applies to the entire
+  run's existing checkout set. Under the run lease, verify every checkout's repository
+  ownership and expected run branch before deleting any checkout or branch. A foreign,
+  symlinked, switched or locked checkout refuses the whole operation. Discard the verified
+  worktrees and their branches, then create fresh checkouts from each source repository's
+  HEAD. Missing secondary checkouts are allocated normally; a pre-existing branch without
+  a checkout retains the collision policy above. Explicit recreation also handles remaining
+  secondaries when the primary was removed. Source-status cancellation precedes deletion.
 - **Rollback.** If preparation fails part-way, or the launch fails or is cancelled before the
   first container, awman removes only worktrees this attempt created that are clean, at their
   creation commit and unused, deletes a branch only if this attempt created it and it has not
@@ -835,8 +1509,10 @@ runtime's image build operation and does not use the builtin image builder.
 - The effective process config is resolved exactly once, from global file,
   environment and startup `--set` in the normal precedence, **before** any
   runtime, credential monitor or `Core` is constructed. A one-shot CLI invocation
-  includes its invocation repository layer before binding these settings; the
-  multi-session daemon and TUI use global/env/startup settings only. `Engines` keeps the
+  binds the same global/env/startup settings as the multi-session daemon and
+  TUI. Process-scoped keys are global-only: a repository or project layer that
+  sets one is a configuration error naming the key, so a command never
+  launches from one surface and is refused from another. `Engines` keeps the
   `ProcessBinding` it was built from, and construction fails if the engine it
   built does not report the bound `runtime_kind`. Daemon bootstrap uses that
   same resolved config; it never resolves a second, different one.
@@ -849,8 +1525,8 @@ runtime's image build operation and does not use the builtin image builder.
   ``` `<key>` is fixed for this awman process (running with <bound>; requested <requested>). Restart the daemon or TUI with `--set <key>=<requested>`, or change the global config and restart. ```
   Engines are never rebuilt or hot-swapped under live sessions.
 - A value the bound engine would ignore is never accepted silently, and no
-  other isolation backend is substituted. A repository-layer `runtime.builtin.stateDir`
-  that differs keeps its existing `BuiltinStateDirMismatch` refusal.
+  other isolation backend is substituted. `runtime.builtin.stateDir` is a
+  process-scoped key and is therefore global-only like the others.
 
 ### Store opening and legacy migration (A04, A10)
 
@@ -1022,6 +1698,7 @@ the length of the wire line it came from). No queue is unbounded.
 | transport stdout (container → client) | 1024 | 8 MiB | reader stops reading (backpressure) |
 | transport stdin (client → container) | 64 | 8 MiB | sender waits; cancellable |
 | transport stderr (diagnostics) | 1024 | 1 MiB | oldest dropped, with a counted "N bytes of agent stderr dropped" notice |
+| session diagnostics (stderr and protocol warnings awaiting the frontend) | 256 | — | newest dropped and counted; one "N agent diagnostics dropped" warning when the session's diagnostics are taken |
 | bulk updates (session updates, output chunks) | 1024 | 8 MiB | coalesce, then backpressure |
 | control (permission requests, responses to client requests, agent-initiated requests) | 64 | 8 MiB | `EngineError::AcpOverflow { queue }`: session cancelled, explicit failure |
 | pending client → agent requests | 64 | — | new request fails with `AcpOverflow` |
@@ -1055,3 +1732,60 @@ transport and execution without waiting for a wedged peer.
 - Cancellation never depends on queue space: every blocked send and receive
   selects on the session's cancellation token, and cancelling stops the reader
   task and releases what is queued.
+
+### Host settings delivery
+
+`AgentDefinition.host_settings` describes positive HOME-relative configuration
+selection for each first-party adapter. `engine::agent::host_settings` applies it
+before the shared secure session seed reader opens entries; both overlays and
+private session-storage seeds use it. Custom definitions select their declared
+settings root in full. All container-class runtimes receive private copies, with
+no write-back or live-directory fallback. Project skill replacement excludes
+native host skill paths at selection time. Profile run trees remain governed by
+the profile settings/history contract and are not re-snapshotted as host settings.
+Mount guards transfer staged settings ownership to the launch.
+
+Host trees are read by trust class, never by spelling:
+
+- **Host-owned roots** are `$HOME` and the host-owned parts of the data home
+  (global skills and libraries, profile generations) and the temporary
+  directory: trees no container can write. Each one is resolved once, where
+  it is produced (`EnvSnapshot::home_dir`, `data_home`, `temp_dir`), as a
+  typed trusted base (`path_guard::TrustedBase`), so system aliases such as
+  macOS `/var` or `/tmp`, a symlinked `/home`, or a relocated data home
+  resolve before any no-follow check. Paths below a base extend it lexically
+  and are never canonicalized again: every component is opened with no-follow
+  (a link below the base is refused, not followed) and every file with
+  `O_NOFOLLOW|O_NONBLOCK`, followed by an `fstat` regular-file check.
+  Existence checks use the same spelling as the reader. No pinning copy is
+  made, and nothing is ever staged beside or inside the root.
+- **Guest-writable roots** are repositories, context, outputs and profile run
+  trees. Their admitted roots are already canonical (mount authority). They
+  keep descriptor pinning against name exchange. On hosts without `O_PATH`,
+  the pin is staged in an awman-owned directory on the same filesystem: the
+  profile's `runs` directory for run trees, and `<data home>/tmp` (created
+  `0700`) for a repository's selected skills. `linkat` cannot cross
+  filesystems, so on such hosts (macOS) a repository on a different volume
+  from the data home cannot deliver its skills: the launch is refused,
+  naming the file and the fixes (move the repository to the data home's
+  volume, or install the skill in the global skill library). A host-owned
+  root never uses pinning.
+- **Host seeds follow the security contract.** Selected links, special files,
+  hard links, files owned by another user and over-budget entries refuse the
+  launch at once (see `security.md`). The refusal names the exact entry, the
+  reason, and how to fix it. Only a change of identity (device and inode) or
+  of size, times or link count while a file is read is retried: a host-owned
+  file (for example `~/.claude.json`, which host agents rewrite constantly) is
+  reread a bounded number of times before it counts as a refusal; a
+  guest-writable file is refused on its first change. Reading never creates
+  links or entries in any host-owned directory, so concurrent launches cannot
+  disturb each other's identity checks.
+
+Provider layouts were reviewed against the [Codex configuration reference](https://learn.chatgpt.com/docs/config-file/config-reference),
+[OpenCode configuration](https://opencode.ai/docs/config/),
+[Copilot configuration directory](https://docs.github.com/en/copilot/reference/copilot-cli-reference/cli-config-dir-reference),
+[Cline configuration](https://github.com/cline/cline/blob/main/docs/getting-started/config.mdx),
+and [Antigravity CLI settings](https://antigravity.google/docs/cli/using).
+Cursor intentionally retains its existing no-host-seed policy. Claude retains
+its settings transformations and separate access-token delivery while using
+the same bounded reader and explicit input selection as the other adapters.
