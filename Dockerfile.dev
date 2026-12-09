@@ -43,29 +43,22 @@ RUN printf '%s\n' \
 #                   x86_64-unknown-linux-musl target for the statically-linked
 #                   release binary (aspec/architecture/design.md).
 # clang/libclang/cmake: Linux builtin runtime and bindgen native builds.
-# openssh-server/git: boundary tier's owned SSH and HTTP Git servers.
 # procps          : test runner process/leak inspection.
 # perl            : shasum used by make test-artifact.
-# linux-perf/heaptrack: the profiling workflows in aspec/devops/localdev.md;
-#                   perf access and a display for heaptrack_gui are runtime needs.
-# Other utilities support payload extraction, shell lints and native diagnostics.
+# jq/ripgrep/unzip/zstd: everyday agent and payload-extraction utilities.
+# This image is a build-and-test toolset small enough for a builtin microVM.
+# Boundary, profiling and Docker-backed tiers run on hosts that grant them
+# (aspec/devops/localdev.md), so their servers and daemons aren't installed.
 RUN rm -rf /var/lib/apt/lists/* \
     && apt-get clean \
     && apt-get update \
     && apt-get install -y --no-install-recommends \
-        binutils \
         build-essential \
         ca-certificates \
         clang \
         cmake \
         curl \
-        file \
-        findutils \
-        gawk \
         git \
-        gzip \
-        heaptrack \
-        heaptrack-gui \
         jq \
         libclang-dev \
         libwayland-dev \
@@ -73,25 +66,16 @@ RUN rm -rf /var/lib/apt/lists/* \
         libxcb-render0-dev \
         libxcb-shape0-dev \
         libxcb-xfixes0-dev \
-        linux-perf \
         musl-tools \
         openssh-client \
-        openssh-server \
         perl \
         pkg-config \
         procps \
-        python3 \
         ripgrep \
-        stress-ng \
-        sudo \
-        tar \
         unzip \
-        util-linux \
         xz-utils \
         zstd \
     && sed -i 's|http://snapshot.debian.org|https://snapshot.debian.org|g' /etc/apt/sources.list.d/debian.sources \
-    && mkdir -p /run/sshd \
-    && rm -f /etc/ssh/ssh_host_* \
     && rm -rf /var/lib/apt/lists/*
 
 # The web gate runs in setup/teardown shells too, where per-user tool installs
@@ -132,24 +116,6 @@ RUN curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg \
     && apt-get install -y --no-install-recommends "gh=${GH_VERSION}" \
     && rm -rf /var/lib/apt/lists/*
 
-# Docker CLI and OCI-capable Buildx for builds, fixtures and boundary tests.
-# Supply a Docker endpoint/socket and its access permissions at runtime; this
-# image does not start a daemon. KVM tests additionally need /dev/kvm access.
-# Apple Containers/macOS signing and SBX validation run on the supported native
-# hosts described in localdev.md; sbx's Linux packages require Ubuntu >= 24.04.
-ARG DOCKER_CLI_VERSION=5:29.10.1-1~debian.12~bookworm
-ARG DOCKER_BUILDX_VERSION=0.39.1-1~debian.12~bookworm
-RUN curl -fsSL https://download.docker.com/linux/debian/gpg \
-        -o /usr/share/keyrings/docker.asc \
-    && chmod a+r /usr/share/keyrings/docker.asc \
-    && echo "deb [arch=$(dpkg --print-architecture) signed-by=/usr/share/keyrings/docker.asc] https://download.docker.com/linux/debian bookworm stable" \
-        > /etc/apt/sources.list.d/docker.list \
-    && apt-get update \
-    && apt-get install -y --no-install-recommends \
-        "docker-ce-cli=${DOCKER_CLI_VERSION}" \
-        "docker-buildx-plugin=${DOCKER_BUILDX_VERSION}" \
-    && rm -rf /var/lib/apt/lists/*
-
 # ── Create the awman user (idempotent in case base evolves) ───────────────────
 RUN { id -u awman >/dev/null 2>&1 \
        || useradd -m -s /bin/bash -d /home/awman awman 2>/dev/null \
@@ -168,7 +134,7 @@ ENV RUSTUP_HOME=/usr/local/rustup \
     CARGO_HOME=/usr/local/cargo \
     RUST_VERSION=1.94.0 \
     INSTALL_PATH=/usr/local/awman/bin \
-    PATH=/usr/local/cargo/bin:/usr/local/awman/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/usr/lib/git-core
+    PATH=/usr/local/cargo/bin:/usr/local/awman/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 
 # INSTALL_PATH is the Makefile's supported override: make install works as
 # awman without granting passwordless sudo or making /usr/local/bin writable.
@@ -184,7 +150,7 @@ RUN case "$(dpkg --print-architecture)" in \
     && echo "${rustup_sha%% *}  /tmp/rustup-init" | sha256sum -c - \
     && chmod +x /tmp/rustup-init \
     && /tmp/rustup-init --no-modify-path --profile minimal --default-toolchain "${RUST_VERSION}" -y \
-    && rustup component add rustfmt clippy llvm-tools-preview \
+    && rustup component add rustfmt clippy \
     && rustup target add "$musl_target" \
     && rm /tmp/rustup-init
 
@@ -217,45 +183,33 @@ RUN case "$(dpkg --print-architecture)" in \
     && chmod 0755 /usr/local/bin/cargo-nextest /usr/local/bin/shellcheck /usr/local/bin/actionlint \
     && rm /tmp/nextest.tar.gz /tmp/shellcheck.tar.xz /tmp/actionlint.tar.gz
 
+# cargo-deny backs the local gate's lint-deny suite.
 ARG CARGO_DENY_VERSION=0.19.0
-ARG CARGO_LLVM_COV_VERSION=0.6.21
-ARG CARGO_MUTANTS_VERSION=25.3.1
-ARG FLAMEGRAPH_VERSION=0.6.11
 RUN cargo install --locked --version "${CARGO_DENY_VERSION}" cargo-deny \
-    && cargo install --locked --version "${CARGO_LLVM_COV_VERSION}" cargo-llvm-cov \
-    && cargo install --locked --version "${CARGO_MUTANTS_VERSION}" cargo-mutants \
-    && cargo install --locked --version "${FLAMEGRAPH_VERSION}" flamegraph \
+    && rm -rf "$CARGO_HOME/registry" "$CARGO_HOME/git" \
     && chown -R awman:awman $RUSTUP_HOME $CARGO_HOME
 
 USER awman
 ENV HOME=/home/awman
 
 # Fail the image build if the final non-root user's non-login shell cannot
-# execute its tools. No Docker daemon, KVM device or display is needed here.
-RUN for tool in make cc c++ pkg-config clang cmake musl-gcc git git-http-backend \
-        ssh sshd shasum ps readelf python3 jq rg perf heaptrack heaptrack_gui \
-        stress-ng sudo curl tar xz unzip zstd node npm playwright rustup rustc cargo \
-        cargo-nextest cargo-deny cargo-llvm-cov cargo-mutants cargo-flamegraph \
-        shellcheck actionlint gh docker; do \
+# execute its tools.
+RUN for tool in make cc c++ pkg-config clang cmake musl-gcc git ssh shasum ps \
+        jq rg curl tar xz unzip zstd node npm playwright rustup rustc cargo \
+        cargo-nextest cargo-deny shellcheck actionlint gh; do \
         command -v "$tool" || { echo "Missing tool: $tool" >&2; exit 1; }; \
     done \
     && clang --version \
     && cmake --version \
-    && perf --version \
     && rustc --version \
     && cargo --version \
     && cargo fmt --version \
     && cargo clippy --version \
     && cargo nextest --version \
     && cargo deny --version \
-    && cargo llvm-cov --version \
-    && cargo mutants --version \
-    && cargo flamegraph --version \
     && shellcheck --version \
     && actionlint --version \
     && gh --version \
-    && docker --version \
-    && docker buildx version \
     && node --version \
     && npm --version \
     && playwright --version \
