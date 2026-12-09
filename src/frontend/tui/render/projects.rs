@@ -365,16 +365,15 @@ pub(super) fn render_modal(app: &App, area: Rect, frame: &mut Frame) {
         )
         .max(1);
     let dialog_area = dialogs::centered_fixed(width, height, area);
-    let title = if app.projects.wizard.is_some() {
-        "New project"
-    } else {
-        "New project tab"
+    let Some(w) = &app.projects.wizard else {
+        return;
     };
+    let title = "New project";
     let inner = dialogs::render_dialog_frame(title, Color::Cyan, dialog_area, frame);
     if inner.is_empty() {
         return;
     }
-    let (step, heading, lines, editor, scroll, footer) = if let Some(w) = &app.projects.wizard {
+    let (step, heading, lines, editor, scroll, footer) = {
         let (number, heading) = match w.page {
             Page::Name => (1, "Project name"),
             Page::Path => (2, "Repository or working directory"),
@@ -472,28 +471,6 @@ pub(super) fn render_modal(app: &App, area: Rect, frame: &mut Frame) {
             } else {
                 "[Enter] next  [Shift+Tab] back  [Esc] cancel"
             },
-        )
-    } else {
-        let picker = app.projects.tab_picker.as_ref().unwrap();
-        let mut lines = vec!["Choose a primary repository and optional subdirectory.".to_string()];
-        if let Some(repo) = app
-            .projects
-            .projection
-            .entry(app.projects.projection.selected)
-            .and_then(|e| e.repos.get(picker.primary))
-        {
-            lines.push(format!("Primary: {} — {}", repo.slug, repo.root_display));
-        }
-        if let Some(error) = &picker.error {
-            lines.push(format!("Error: {error}"));
-        }
-        (
-            "Project tab".to_string(),
-            "New tab",
-            lines,
-            Some(&picker.subdir),
-            0,
-            "[↑/↓] repository  [Enter] create  [Esc] cancel",
         )
     };
     frame.render_widget(

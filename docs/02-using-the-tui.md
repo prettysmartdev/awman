@@ -775,7 +775,7 @@ editable mode. **PgUp/PgDn** scroll long sections and dialogs.
 
 The tab bar shows only the selected project's tabs, and **Ctrl+A** / **Ctrl+D** cycle within it. Switching back to a project returns you to the tab you last used there. Tabs in other projects keep running, and their questions wait for you until you switch to them.
 
-**Ctrl+T** in a named project asks where the tab should start: choose the primary repository with **Up** / **Down**, optionally type a subdirectory relative to it, and press **Enter**. The tab gets every repository in the project whichever one you choose. A tab stays in its project; it cannot be moved. In Default, **Ctrl+T** asks for a working directory as usual.
+**Ctrl+T** in a named project opens a new tab straight away, with no dialog. Every tab gets all of the project's repositories and starts in its primary repository. A tab stays in its project; it cannot be moved. In Default, **Ctrl+T** asks for a working directory as usual.
 
 Selecting a project with no tabs opens a tab in its primary repository. Closing a project's last tab keeps the project; selecting it again opens a new tab. An unavailable project stays visible with its reason; press **x** in its empty view to close it from this TUI instance.
 
@@ -811,7 +811,7 @@ For workflow tabs, awman goes further: the [workflow control board](05-workflows
 
 | Key | Action |
 |-----|--------|
-| **Ctrl+T** | Open a new tab (prompts for working directory; in a [named project](#tabs-in-a-project), for the primary repository and subdirectory) |
+| **Ctrl+T** | Open a new tab (prompts for a working directory in Default; opens immediately in a [named project](#tabs-in-a-project)) |
 | **Ctrl+A** | Switch to the previous tab (within the selected project) |
 | **Ctrl+D** | Switch to the next tab (within the selected project) |
 | **Ctrl+P** | [Projects](#projects): create the first named project, or select a project in the strip |

@@ -234,7 +234,8 @@ async fn unavailable_project_can_be_closed_from_empty_view() {
     app.refresh_project_projection();
     assert!(draw(&mut app, 100, 30).contains("Close this project"));
     bare(&mut app, KeyCode::Enter);
-    assert!(app.projects.tab_picker.is_none());
+    settled(&mut app);
+    assert!(app.project_empty());
     bare(&mut app, KeyCode::Char('x'));
     settled(&mut app);
     assert_eq!(app.projects.projection.selected, None);
@@ -431,9 +432,15 @@ async fn project_switch_restores_last_tab_and_tab_cycles_stay_grouped() {
     assert!(!app.should_quit);
     assert!(app.project_empty());
     assert!(app.projects.projection.entry(Some(id)).is_some());
+    // Ctrl-T opens the project's tab straight away: no repository or
+    // subdirectory picker, because every tab gets the same repositories.
+    let before = app.tabs.len();
     ctrl(&mut app, 't');
-    assert!(app.projects.tab_picker.is_some());
-    bare(&mut app, KeyCode::Esc);
+    assert!(!app.projects.modal());
+    settled(&mut app);
+    assert_eq!(app.tabs.len(), before + 1);
+    assert!(!app.project_empty());
+    assert_eq!(app.projects.projection.selected, Some(id));
     drop(app);
     drop(backend);
     s.finish();
@@ -684,8 +691,8 @@ async fn overflow_plus_and_small_terminal_frames_remain_usable() {
 }
 
 #[tokio::test]
-async fn empty_project_and_picker_never_forward_to_a_hidden_pty() {
-    let s = crate::data::project::testing::sandbox(TestCase::component("frontend::tui::app::project_navigation::tests::empty_project_and_picker_never_forward_to_a_hidden_pty"));
+async fn empty_project_never_forwards_keys_to_a_hidden_pty() {
+    let s = crate::data::project::testing::sandbox(TestCase::component("frontend::tui::app::project_navigation::tests::empty_project_never_forwards_keys_to_a_hidden_pty"));
     let (mut app, _) = fixture(&s);
     let id = create(&mut app, draft(&s, "Payments", SetupSource::PrimaryRepo));
     app.tabs[0].start_container(
@@ -706,21 +713,9 @@ async fn empty_project_and_picker_never_forward_to_a_hidden_pty() {
     bare(&mut app, KeyCode::Char('x'));
     assert!(rx.try_recv().is_err());
     bare(&mut app, KeyCode::Enter);
-    assert!(app.projects.tab_picker.is_some());
-    app.projects
-        .tab_picker
-        .as_mut()
-        .unwrap()
-        .subdir
-        .set_text("../outside");
-    bare(&mut app, KeyCode::Enter);
     settled(&mut app);
     assert_eq!(app.projects.projection.selected, Some(id));
-    assert_eq!(
-        app.projects.tab_picker.as_ref().unwrap().subdir.text,
-        "../outside"
-    );
-    assert!(app.projects.tab_picker.as_ref().unwrap().error.is_some());
+    assert!(!app.project_empty());
     assert!(rx.try_recv().is_err());
     drop(app);
     s.finish();

@@ -45,7 +45,6 @@ pub struct ProjectNavigation {
     pub projection: ProjectsProjection,
     pub highlight: Option<usize>,
     pub wizard: Option<ProjectWizard>,
-    pub tab_picker: Option<ProjectTabPicker>,
     pub error: Option<String>,
     /// WI 0118: the project editor for a highlighted project (never switches to it).
     pub editor: Option<ProjectEditor>,
@@ -67,11 +66,6 @@ enum PendingOp {
     Approve,
     Delete,
 }
-pub struct ProjectTabPicker {
-    pub primary: usize,
-    pub subdir: TextEdit,
-    pub error: Option<String>,
-}
 // One reply is in flight at a time; boxing the opened tab buys nothing.
 #[allow(clippy::large_enum_variant)]
 enum Reply {
@@ -86,7 +80,6 @@ impl ProjectNavigation {
             projection,
             highlight: None,
             wizard: None,
-            tab_picker: None,
             error: None,
             editor: None,
             delete: None,
@@ -98,10 +91,7 @@ impl ProjectNavigation {
         self.pending.is_some()
     }
     pub fn modal(&self) -> bool {
-        self.wizard.is_some()
-            || self.tab_picker.is_some()
-            || self.editor.is_some()
-            || self.delete.is_some()
+        self.wizard.is_some() || self.editor.is_some() || self.delete.is_some()
     }
 }
 
@@ -230,17 +220,11 @@ impl App {
             self.open_project_tab_view(None, None);
         }
     }
+    /// Ctrl-T (or Enter on an empty project) in a named project. Every tab
+    /// in a project gets the same repositories and starts in its primary
+    /// repository, so there is nothing to ask: the tab opens straight away.
     pub fn offer_project_tab(&mut self) {
-        self.projects.tab_picker = Some(ProjectTabPicker {
-            primary: self
-                .projects
-                .projection
-                .entry(self.projects.projection.selected)
-                .and_then(|e| e.repos.iter().position(|r| r.is_primary))
-                .unwrap_or(0),
-            subdir: TextEdit::new(false),
-            error: None,
-        });
+        self.open_project_tab_view(None, None);
     }
 
     /// Runs before PTY forwarding. Existing command/local modals retain their keys.
@@ -270,42 +254,6 @@ impl App {
                 WizardAction::Finish => self.projects.wizard = None,
             }
             self.needs_redraw = true;
-            return true;
-        }
-        if let Some(picker) = self.projects.tab_picker.as_mut() {
-            let count = self
-                .projects
-                .projection
-                .entry(self.projects.projection.selected)
-                .map_or(0, |e| e.repos.len());
-            match key.code {
-                KeyCode::Esc => self.projects.tab_picker = None,
-                KeyCode::Up => picker.primary = picker.primary.saturating_sub(1),
-                KeyCode::Down => picker.primary = (picker.primary + 1).min(count.saturating_sub(1)),
-                KeyCode::Char(c)
-                    if !key.modifiers.contains(KeyModifiers::CONTROL) && !c.is_control() =>
-                {
-                    picker.subdir.insert_char(c)
-                }
-                KeyCode::Backspace => picker.subdir.backspace(),
-                KeyCode::Delete => picker.subdir.delete(),
-                KeyCode::Left => picker.subdir.move_left(),
-                KeyCode::Right => picker.subdir.move_right(),
-                KeyCode::Home => picker.subdir.move_home(),
-                KeyCode::End => picker.subdir.move_end(),
-                KeyCode::Enter => {
-                    let primary = self
-                        .projects
-                        .projection
-                        .entry(self.projects.projection.selected)
-                        .and_then(|e| e.repos.get(picker.primary))
-                        .map(|r| r.id);
-                    let subdir =
-                        (!picker.subdir.text.is_empty()).then(|| picker.subdir.text.clone());
-                    self.open_project_tab_view(primary, subdir);
-                }
-                _ => {}
-            }
             return true;
         }
         if self.projects.editor.is_some() {
@@ -871,15 +819,12 @@ impl App {
                 _ => {}
             },
             Reply::Tab { result: Err(error) } => {
-                if self.projects.wizard.is_none() && self.projects.tab_picker.is_none() {
+                if self.projects.wizard.is_none() {
                     self.status_bar.text = error.to_string();
                     self.projects.error = Some(error.to_string());
                 }
                 if let Some(wizard) = self.projects.wizard.as_mut() {
                     wizard.error = Some(error.to_string());
-                }
-                if let Some(picker) = self.projects.tab_picker.as_mut() {
-                    picker.error = Some(error.to_string());
                 }
             }
             Reply::Tab { result: Ok(opened) } => {
@@ -896,7 +841,6 @@ impl App {
                 } else {
                     self.projects.wizard = None;
                 }
-                self.projects.tab_picker = None;
                 self.refresh_project_projection();
                 self.bind_startup(self.active_tab, startup, Self::new_tab_pty_size());
             }
