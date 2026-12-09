@@ -42,7 +42,7 @@ impl Endpoint {
         let addr = listener.local_addr().unwrap();
         let server = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
         let client = rcgen::generate_simple_self_signed(vec!["awman-test-client".into()]).unwrap();
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let builder = rustls::ServerConfig::builder_with_provider(provider.clone())
             .with_safe_default_protocol_versions()
             .unwrap();
