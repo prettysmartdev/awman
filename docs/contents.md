@@ -12,6 +12,7 @@ Start with [Getting started](00-getting-started.md). Then use the guides for wha
 
 ## Get work done
 
+- [Projects](01-concepts.md#projects) — group repositories and run sessions or workflows across them.
 - [Workflows](05-workflows.md) — create and run repeatable, multi-step work.
 - [Dynamic workflows](06-dynamic-workflows.md) — let an agent design the steps for a work item.
 - [GitHub and Linear work items](10-github-integration.md) — use issue trackers as work items and use GitHub pull request worktrees.

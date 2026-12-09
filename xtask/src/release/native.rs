@@ -1302,6 +1302,10 @@ sweep() {
 case $cmd in
 docker-probe)
   command -v docker >/dev/null 2>&1 || { echo docker.server=no; exit 0; }
+  # Match RuntimeService in test/kit.rs: explicit endpoint, no context/config
+  # override. Otherwise admission can probe a different engine than the kit.
+  unset DOCKER_CONTEXT DOCKER_CONFIG DOCKER_API_VERSION
+  export DOCKER_HOST="${DOCKER_HOST-unix:///var/run/docker.sock}"
   if timeout --kill-after=5 20 docker version --format '{{.Server.Version}}' > /dev/null 2>&1; then echo docker.server=yes; else echo docker.server=no; fi
   ;;
 probe)
@@ -2321,6 +2325,52 @@ printf '{}' > "$AWMAN_KIT_OUT/result.json"
             "kill", "cleanup",
         ] {
             assert!(ssh_deadline(op) <= Duration::from_secs(1800), "{op}");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn docker_admission_probes_the_endpoint_the_native_kit_will_use() {
+        use awman_test_support::{TestCase, TestSandbox};
+        use std::os::unix::fs::PermissionsExt;
+
+        let mut s = TestSandbox::for_test(TestCase::component(
+            "release::native::tests::docker_admission_probes_the_endpoint_the_native_kit_will_use",
+        ));
+        let docker = s.bin().join("docker");
+        std::fs::write(
+            &docker,
+            r#"#!/bin/sh
+[ "$1" = version ] || exit 64
+[ -z "${DOCKER_CONTEXT+x}" ] || exit 65
+[ -z "${DOCKER_CONFIG+x}" ] || exit 66
+[ -z "${DOCKER_API_VERSION+x}" ] || exit 67
+[ "$DOCKER_HOST" = "$EXPECTED_ENGINE" ] || exit 68
+echo 29.0.0
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&docker, std::fs::Permissions::from_mode(0o700)).unwrap();
+        s.register_exe("docker", &docker);
+        for endpoint in [None, Some("unix:///tmp/release docker.sock")] {
+            let mut command = s
+                .command("sh")
+                .args(["-c", SUPERVISOR, "sup", "docker-probe"])
+                .env("DOCKER_CONTEXT", "unrelated-context")
+                .env("DOCKER_CONFIG", s.work().join("unrelated-config"))
+                .env("DOCKER_API_VERSION", "1.24")
+                .env(
+                    "EXPECTED_ENGINE",
+                    endpoint.unwrap_or("unix:///var/run/docker.sock"),
+                )
+                .env_remove("DOCKER_HOST")
+                .deadline(Duration::from_secs(5));
+            if let Some(endpoint) = endpoint {
+                command = command.env("DOCKER_HOST", endpoint);
+            }
+            let result = command.run();
+            result.assert_success();
+            assert_eq!(result.stdout_text().trim(), "docker.server=yes");
         }
     }
 

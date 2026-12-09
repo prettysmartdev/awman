@@ -1,8 +1,6 @@
-# awman 0.14: one daemon, many ways to work
+# awman 0.15: projects that span repositories, work that keeps running
 
-I've wanted awman to be useful wherever development work starts: at my keyboard, in CI, on a machine watching recurring chores, or on a worker taking jobs from a queue. Each of those needs more than a way to launch an agent. It needs a place to keep the job, a way to find out what happened, and clear rules for who can ask it to do what.
-
-v0.14 gives awman that foundation: one daemon for long-running work, with a versioned API that other tools can build on. The CLI, TUI, API, your squad, and workers are five ways to use the same command engine today. The daemon makes room for more experiences without asking each one to own the work itself.
+I keep running into tasks that don't fit inside one repository: an API change needs a client update, or a shared library needs changes in two services. I want an agent to see the pieces together, and I want to come back later without reconstructing where everything was running.
 
 ---
 
@@ -13,9 +11,19 @@ curl -s https://prettysmart.dev/install/awman.sh | sh
 
 ---
 
-## Give long-running work a home
+## Give the task its own project
 
-I want to be able to start a workflow, leave it running, and get an honest answer later about its state. The daemon now hosts the engine, worker, and squad features in one process. It owns accepted work, the associated state, and the capacity those features share. I can see which features are on, which jobs are running, and what needs attention with one set of commands:
+Previously, I had to think about each repository as a separate awman workspace. With projects in 0.15, I can group the repositories a task needs, choose a primary repository, and give the whole group a shared setup. My API and client keep their own Git histories, but an agent can work with both in one session.
+
+Press **Ctrl-P** in the TUI to create a project. The wizard asks which directories belong to it and whether setup should come from the primary repository or a project-owned folder. That second option is useful when no single repository describes the combined development environment. I can ask an isolated agent to adapt its Dockerfile with `ready --refresh` in the project tab.
+
+Each repository gets its own mount at `/workspace/repos/<slug>`. Adding two sibling repositories never grants their parent directory. I can share notes through project context, and workflows can choose a working repository for each step or limit the repositories that step can access. Isolated runs create worktrees for every writable Git repository, so a task spanning the API and client has somewhere separate to make both changes.
+
+Projects work with Docker, Apple Containers and the builtin runtime on macOS and Linux. Claude, Codex and Copilot support multiple repositories; other agents have restrictions described in the [project guide](../03-agent-sessions.md#which-agents-work-in-a-project). Ordinary shell sessions still use Default, so trying projects doesn't change my existing commands.
+
+## Give running work a home
+
+The other half arrived in 0.14: one daemon hosts the engine, worker and squad features. I used to have separate background services to manage. Now I have one place to inspect their status and shared capacity:
 
 ```sh
 awman daemon start --background
@@ -23,45 +31,26 @@ awman daemon status
 awman daemon logs --follow
 ```
 
-A TUI can use the daemon's engine, so an admitted command keeps running if a frontend connection drops. The worker accepts jobs sent over the API or claimed from a linked work server. Your squad is a group of agents you own for recurring tasks; its scheduled work runs through the same daemon. I no longer have to manage separate background services for those jobs. The daemon also applies one capacity limit across its enabled features, so a busy queue cannot silently compete with squad work outside my view.
+A TUI using the daemon's engine can disconnect while admitted work continues. A worker can accept jobs through the API or claim them from a linked work server. My squad is a group of agents handling recurring tasks, using that same daemon for its scheduled work.
 
-The CLI still works for a command I want to run and finish in my shell. That matters too: a persistent daemon is available when the job needs one, while a one-shot command remains simple to use in a script.
+The versioned API matters here. A client can follow resumable events, retry a request with an idempotency key, or cancel a run explicitly. That lets a CI integration or another interface reconnect to existing work instead of guessing whether it should start again. The CLI remains useful for a command I want to finish in my shell.
 
-## An API other experiences can rely on
+## Smaller things that make daily use easier
 
-The API is what makes this more than a new process name. Its routes live under `/v1`; status reports the API protocol and capabilities, so a client can check what this daemon supports. Requests and results have defined shapes, resource IDs are opaque, and errors carry stable codes. A client can follow a run through resumable events, cancel it explicitly, and use an idempotency key when it must retry a request.
+Across these releases, Linux x86_64 gained experimental builtin microVMs with KVM, and experimental Docker Sandboxes support returned for selected agents. Squad history now shows workflow progress, and reconnecting to a terminal replays recent output.
 
-Those details save real work. A CI job can submit a workflow and retrieve its result without parsing terminal output. A remote client can reconnect to the event stream after a network interruption instead of launching another copy of the task. A new interface can ask the daemon for a session, a terminal, or a job's status rather than trying to manage an agent process on its own.
-
-With a remote target configured, the CLI client uses that API too:
+Linear issues can drive work too:
 
 ```sh
-awman remote exec workflow ./workflow.toml --work-item github:84 --follow
+awman exec workflow --dynamic --work-item linear:ENG-123
 ```
 
-The daemon keeps access deliberate. Its local listener is for the owner. A configured network listener uses TLS and named API keys, and it exposes only the features selected for that listener. The same API can support a small local tool or a larger integration without making every daemon capability public.
-
-## Five ways to put the engine to work
-
-The **CLI** is for a one-off command or a script that needs an exit status. The **TUI** is for watching agents, reviewing progress, and controlling a workflow while it runs. The **API** is for CI and other programs that need structured results. **Your squad** takes recurring tasks you describe and evaluates them on a schedule. A **worker** accepts work offered by a server, either automatically or when you pick an item from the queue.
-
-These are different experiences for different moments of the same development workflow. I can create a work item and run it from the shell, watch another run in the TUI, or let a worker claim one from a team queue:
-
-```sh
-awman new spec
-awman exec workflow --dynamic --work-item 0042
-awman link https://work.example.com --name team
-awman queue
-```
-
-What I care about is that each job still goes through awman's command engine. Workflow steps, results, and setup requirements have one meaning, whether a person typed the command or another system submitted it. That makes an unattended run easier to understand when I inspect it later.
-
-## Keep the same boundaries as awman grows
-
-Every agent still runs in an isolated container or microVM. Before a workflow starts, awman checks the images, Git identity, credentials, and overlays it will need. A compatible local builder can refresh stale images, and unchanged ones can be reused. The worker reviews secrets and overlays for each item instead of handing every incoming job the machine's whole environment. Linux x86_64 with KVM can now use the experimental builtin microVM runtime, alongside Apple Silicon Macs.
-
-I want future interfaces to inherit these boundaries from the engine and daemon. The prerelease web app and a Kubernetes operator are two more modalities coming soon. Both can use the stable API to offer a different experience while awman continues to own execution, state, and isolation.
+Set `LINEAR_API_KEY` in awman's environment first. Agent-assisted creation and editing cover specs, workflows, skills and agent definitions. The latest launch changes make prerequisite review and cancellation consistent across those paths, and fix pulled skills appearing at the wrong directory depth.
 
 ---
 
-See the [release notes](../releases/v0.14.0.md) for command and checkout changes before upgrading. Source and issues at [github.com/prettysmartdev/awman](https://github.com/prettysmartdev/awman). More at [prettysmart.dev](https://prettysmart.dev). Feedback, issues, and contributions are welcome.
+Projects are where I'm spending more of my time now: keeping the task's repositories together, with the daemon there when work needs to outlive a connection. Read the [0.14 upgrade notes](../releases/v0.14.0.md#upgrade-notes) and [0.15 release notes](../releases/v0.15.0.md) before updating older scripts.
+
+---
+
+Source and issues at [github.com/prettysmartdev/awman](https://github.com/prettysmartdev/awman). More at [prettysmart.dev](https://prettysmart.dev). Feedback and contributions welcome.

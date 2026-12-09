@@ -26,10 +26,11 @@ pub const TIPS: &[&str] = &[
     "Built-in agents: Claude, Codex, OpenCode 1.x and 2.x, Cursor, Copilot, Cline and Antigravity.",
     // ── Agent sessions ───────────────────────────────────────────────────────
     "`awman chat` opens an interactive chat session with your configured agent.",
-    "`awman chat --plan` starts the agent in read-only plan mode.",
+    "`awman chat --plan` selects the agent's planning mode; named projects also get read-only mounts.",
     "`awman chat --agent codex --model <model>` overrides the agent and model for one session.",
     "`awman exec prompt \"<text>\"` sends a one-shot prompt to the agent.",
     "`awman exec prompt --work-item github:42` uses a GitHub issue as the prompt.",
+    "`awman exec prompt --work-item linear:ENG-123` uses a Linear issue as the prompt.",
     "`--yolo` enables fully autonomous mode; `--auto` enables auto permission mode.",
     "`--agent-flag=--verbose` passes an extra argument straight to the agent command.",
     "`--set agents.launchMode=acp` launches the agent over ACP instead of a raw terminal.",
@@ -46,6 +47,8 @@ pub const TIPS: &[&str] = &[
     "`awman exec workflow <file> --on-existing-worktree resume` skips the existing-worktree question.",
     "`awman exec workflow <file> --on-merge-failure agent` has an agent fix a failed merge-back.",
     "Workflow files can be TOML or YAML, with optional setup and teardown phases.",
+    "Project workflow entries use `repo` for the working directory and `repos` to limit access.",
+    "Use `--work-item repo:web:local:42` to select item 42 in a project's web repository.",
     "`awman new workflow` asks for a title and summary, then an agent authors the workflow.",
     "`awman new workflow --global` saves the workflow to `~/.awman/workflows/` for every repo.",
     // ── Specs and skills ─────────────────────────────────────────────────────
@@ -61,6 +64,12 @@ pub const TIPS: &[&str] = &[
     "`awman edit workflow <name>` lets an agent update an existing workflow.",
     "`awman edit skill <name>` lets an agent revise an existing skill.",
     "`awman edit agent <name>` lets an agent revise a custom agent definition.",
+    // ── Projects ─────────────────────────────────────────────────────────────
+    "`awman project list` shows your named projects; shell agent sessions use Default.",
+    "`awman project show <name>` shows a project's repositories and setup source.",
+    "`awman project edit <name> --name <new-name>` renames a project without changing its identity.",
+    "`awman project setup --audit` adapts project-owned setup from a named-project tab.",
+    "The `context(project)` overlay shares notes across a named project's repositories.",
     // ── Overlays ─────────────────────────────────────────────────────────────
     "`--overlay \"dir(~/notes:/mnt/notes:ro)\"` mounts a host directory into the agent read-only.",
     "The `ssh()` overlay gives the agent your SSH keys so it can push to remotes.",
@@ -92,7 +101,7 @@ pub const TIPS: &[&str] = &[
     "Agent tasks run inside Docker, Apple Containers, Docker Sandboxes or builtin microVMs.",
     "`awman config set runtime.kind apple --global` switches to Apple Containers.",
     "`awman config set runtime.kind sbx --global` selects experimental Docker Sandboxes.",
-    "On Apple Silicon Macs, the experimental `builtin` runtime runs each agent in a microVM.",
+    "The experimental `builtin` runtime runs microVMs on Apple Silicon and Linux x86_64 with KVM.",
     "The builtin runtime's `network` setting can be `public`, `allowlist` or `none`.",
     "awman mounts only your confirmed workspace; overlays can grant other paths explicitly.",
     "`--allow-docker` mounts the host Docker socket into the agent; use it only when needed.",

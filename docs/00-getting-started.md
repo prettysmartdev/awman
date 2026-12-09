@@ -72,9 +72,11 @@ Everything above runs in the **Default** project, which needs no setup: the repo
 
 1. Run `awman` and press **Ctrl-P**.
 2. Follow the wizard: name the project, add each repository, pick the primary one, and choose where the project's setup comes from.
-3. Open the project's first tab and type `chat`.
+3. In the first tab, which opens automatically, run `ready --refresh` if you chose project-owned setup and want an agent to adapt its Dockerfile to all the repositories. Then type `chat`.
 
 Every repository in the project is mounted in the agent's container, under `/workspace/repos/<slug>`. Named projects work from the TUI and the web app, on the Docker, Apple Containers and builtin runtimes, and not all agents support them. Check [which agents work in a project](03-agent-sessions.md#which-agents-work-in-a-project) before you start. See [Projects in the TUI](02-using-the-tui.md#projects) for the full walkthrough.
+
+You can also run `exec workflow --dynamic --work-item <ref>` in a project tab. The workflow can coordinate changes across the project's repositories; explicit `repo:<slug>:<ref>` work-item references resolve duplicate numbers. See [Workflows in a project](05-workflows.md#workflows-in-a-project). **Ctrl-T** opens another tab directly in the selected named project.
 
 ## Use a work server
 
