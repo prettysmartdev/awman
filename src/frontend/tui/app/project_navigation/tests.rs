@@ -359,7 +359,8 @@ async fn sidebar_highlight_cancel_confirm_and_plus_do_not_move_existing_tabs() {
     settled(&mut app);
     assert_eq!(app.projects.projection.selected, Some(id));
     assert_eq!(app.projects.highlight, None);
-    assert!(!app.project_empty());
+    // Switching to a project never opens a tab for the user.
+    assert!(app.project_empty());
     ctrl(&mut app, 'p');
     assert_eq!(app.projects.highlight, Some(1));
     bare(&mut app, KeyCode::Up);
@@ -432,6 +433,23 @@ async fn project_switch_restores_last_tab_and_tab_cycles_stay_grouped() {
     assert!(!app.should_quit);
     assert!(app.project_empty());
     assert!(app.projects.projection.entry(Some(id)).is_some());
+    // Leaving the emptied project and coming back keeps it empty: switching
+    // never opens a tab on the user's behalf.
+    let before = app.tabs.len();
+    ctrl(&mut app, 'p');
+    assert_eq!(app.projects.highlight, Some(1));
+    bare(&mut app, KeyCode::Up);
+    ctrl(&mut app, 'p');
+    settled(&mut app);
+    assert_eq!(app.projects.projection.selected, None);
+    ctrl(&mut app, 'p');
+    bare(&mut app, KeyCode::Down);
+    bare(&mut app, KeyCode::Enter);
+    settled(&mut app);
+    settled(&mut app);
+    assert_eq!(app.projects.projection.selected, Some(id));
+    assert!(app.project_empty());
+    assert_eq!(app.tabs.len(), before);
     // Ctrl-T opens the project's tab straight away: no repository or
     // subdirectory picker, because every tab gets the same repositories.
     let before = app.tabs.len();

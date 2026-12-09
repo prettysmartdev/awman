@@ -813,7 +813,8 @@ impl App {
                         self.active_tab = idx;
                     }
                     self.projects.highlight = None;
-                    self.open_empty_selected_project_tab();
+                    // Switching never opens a tab: a project whose tabs were
+                    // all closed stays in its empty state until the user asks.
                 }
                 ProjectResponse::Done => self.refresh_project_projection(),
                 _ => {}

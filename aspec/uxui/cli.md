@@ -728,7 +728,8 @@ unsupported-attachment error; named sessions are never relabeled Default.
 - **Background work is never interrupted.** Tabs of other projects keep
   running and reporting; a project's square shows pending attention and
   leads back to it without switching automatically. An empty project is
-  kept; in the TUI, selecting it again opens a tab if it is available. An
+  kept; in the TUI, selecting it again shows its empty state and never opens
+  a tab by itself (Enter or Ctrl-T opens one). An
   unavailable empty project can be closed from the TUI without deleting its files.
 - **Broken projects are shown, not hidden.** A malformed, unsupported,
   unapproved or missing project is listed as unavailable with its reason,

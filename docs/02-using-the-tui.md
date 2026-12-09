@@ -777,7 +777,7 @@ The tab bar shows only the selected project's tabs, and **Ctrl+A** / **Ctrl+D** 
 
 **Ctrl+T** in a named project opens a new tab straight away, with no dialog. Every tab gets all of the project's repositories and starts in its primary repository. A tab stays in its project; it cannot be moved. In Default, **Ctrl+T** asks for a working directory as usual.
 
-Selecting a project with no tabs opens a tab in its primary repository. Closing a project's last tab keeps the project; selecting it again opens a new tab. An unavailable project stays visible with its reason; press **x** in its empty view to close it from this TUI instance.
+Closing a project's last tab keeps the project in an empty state, which lists the keys you can use there. Switching away and back leaves it empty; awman never opens a tab for you. Press **Enter** or **Ctrl+T** to open one. An unavailable project stays visible with its reason; press **x** in its empty view to close it from this TUI instance.
 
 awman remembers the selected project for the next time you start it in the same place, but it does not reopen tabs.
 
