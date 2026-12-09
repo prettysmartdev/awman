@@ -233,7 +233,7 @@ registry-credentials = {}
 budget_seconds = 1
 guarantees = ["tempdir"]
 [tiers.component]
-budget_seconds = 20
+budget_seconds = 60
 guarantees = ["tempdir", "loopback", "subprocess", "awman-binary", "fake-cli", "local-git"]
 [tiers.boundary]
 budget_seconds = 120

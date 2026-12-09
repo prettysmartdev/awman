@@ -155,7 +155,7 @@ mod tests {
     #[test]
     fn budgets_follow_the_manifest() {
         assert_eq!(Tier::Unit.budget(), Duration::from_secs(1));
-        assert_eq!(Tier::Component.budget(), Duration::from_secs(20));
+        assert_eq!(Tier::Component.budget(), Duration::from_secs(60));
         assert_eq!(Tier::Boundary.budget(), Duration::from_secs(120));
         assert_eq!(Tier::Guest.budget(), Duration::from_secs(300));
         assert_eq!(Tier::Artifact.budget(), Duration::from_secs(300));
