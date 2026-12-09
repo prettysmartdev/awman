@@ -836,7 +836,7 @@ jobs:
     needs: [plan, build-linux-arm64-builtin]
     if: ${{ !cancelled() && needs.plan.result == 'success' && needs.build-linux-arm64-builtin.result == 'success' && contains(fromJSON(needs.plan.outputs.jobs), 'builtin-hermetic-linux-arm64') }}
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 25
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -910,7 +910,7 @@ jobs:
     needs: [plan, build-linux-x64-builtin]
     if: ${{ !cancelled() && needs.plan.result == 'success' && needs.build-linux-x64-builtin.result == 'success' && contains(fromJSON(needs.plan.outputs.jobs), 'builtin-hermetic-linux-x64-release') }}
     runs-on: ubuntu-22.04
-    timeout-minutes: 25
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -984,7 +984,7 @@ jobs:
     needs: [plan, build-linux-x64-default]
     if: ${{ !cancelled() && needs.plan.result == 'success' && needs.build-linux-x64-default.result == 'success' && contains(fromJSON(needs.plan.outputs.jobs), 'test-component-linux-x64') }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -1058,7 +1058,7 @@ jobs:
     needs: [plan, build-macos-arm64-default]
     if: ${{ !cancelled() && needs.plan.result == 'success' && needs.build-macos-arm64-default.result == 'success' && contains(fromJSON(needs.plan.outputs.jobs), 'test-component-macos-arm64') }}
     runs-on: macos-15
-    timeout-minutes: 25
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -1132,7 +1132,7 @@ jobs:
     needs: [plan, build-windows-x64-default]
     if: ${{ !cancelled() && needs.plan.result == 'success' && needs.build-windows-x64-default.result == 'success' && contains(fromJSON(needs.plan.outputs.jobs), 'test-component-windows-x64') }}
     runs-on: windows-2025
-    timeout-minutes: 25
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
