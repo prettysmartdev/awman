@@ -193,42 +193,127 @@ fn management_hints(projection: &ProjectsProjection, highlight: usize) -> String
         .collect()
 }
 
+/// Width of the key column in the empty state's shortcut list. Every
+/// shortcut row is padded to the same width, so centring keeps the keys and
+/// their descriptions in aligned columns.
+const EMPTY_KEY_WIDTH: usize = 14;
+const EMPTY_ACTION_WIDTH: usize = 30;
+
+/// One aligned "key  action" row of the empty state.
+fn empty_shortcut(key: &str, action: &str) -> Line<'static> {
+    Line::from(vec![
+        Span::styled(
+            format!("{key:>EMPTY_KEY_WIDTH$}"),
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::raw("   "),
+        Span::raw(format!("{action:<EMPTY_ACTION_WIDTH$}")),
+    ])
+}
+
+/// The empty project view: what the project is, why it has nothing to show,
+/// and the keys that work here. Only keys `App::handle_project_key` honours in
+/// an empty project are listed.
+fn empty_lines(
+    name: &str,
+    status: Option<&ProjectEntryStatus>,
+    status_text: &str,
+) -> Vec<Line<'static>> {
+    let dim = Style::default().fg(Color::DarkGray);
+    let mut lines = vec![
+        Line::from(Span::styled(
+            name.to_string(),
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        )),
+        Line::from(Span::styled("No tabs open", dim)),
+        Line::default(),
+    ];
+    match status {
+        Some(ProjectEntryStatus::Unavailable { message, .. }) => {
+            lines.push(Line::from(Span::styled(
+                message.clone(),
+                Style::default().fg(Color::Red),
+            )));
+            lines.push(Line::default());
+            lines.push(empty_shortcut("x", "Close this project"));
+        }
+        Some(ProjectEntryStatus::NeedsApproval) => {
+            lines.push(Line::from(Span::styled(
+                "This project's metadata needs approval before tabs can open.",
+                Style::default().fg(Color::Yellow),
+            )));
+            lines.push(Line::default());
+        }
+        _ => lines.push(empty_shortcut("Enter / Ctrl-T", "Open a new tab")),
+    }
+    lines.push(empty_shortcut("Ctrl-P", "Switch or create a project"));
+    lines.push(empty_shortcut("Ctrl-C", "Quit"));
+    if matches!(status, None | Some(ProjectEntryStatus::Ready)) {
+        lines.push(Line::default());
+        lines.push(Line::from(Span::styled("In a tab, try", dim)));
+        lines.push(Line::from(vec![
+            Span::styled("chat", Style::default().fg(Color::Green)),
+            Span::styled("  ·  ", dim),
+            Span::styled("exec workflow", Style::default().fg(Color::Green)),
+            Span::styled("  ·  ", dim),
+            Span::styled("new spec", Style::default().fg(Color::Green)),
+            Span::styled("  ·  ", dim),
+            Span::styled("ready", Style::default().fg(Color::Green)),
+        ]));
+    }
+    if !status_text.is_empty() {
+        lines.push(Line::default());
+        lines.push(Line::from(Span::styled(
+            status_text.to_string(),
+            Style::default().fg(Color::Yellow),
+        )));
+    }
+    lines
+}
+
 pub(super) fn render_empty(app: &App, area: Rect, frame: &mut Frame) {
     let entry = app
         .projects
         .projection
         .entry(app.projects.projection.selected);
     let name = entry.map_or("Default", |e| e.name.as_str());
-    let unavailable = entry.is_some_and(|e| !matches!(&e.status, ProjectEntryStatus::Ready));
-    let mut lines = vec![Line::from(format!("{name}: no tabs"))];
-    if unavailable {
-        lines.push(Line::from("[ x Close this project ]"));
-    } else {
-        lines.push(Line::from("[ + Create tab ]  Enter / Ctrl-T"));
-    }
-    lines.push(Line::from("Ctrl-P: projects"));
-    if let Some(entry) = entry {
-        match &entry.status {
-            ProjectEntryStatus::Unavailable { message, .. } => {
-                lines.push(Line::from(message.clone()))
-            }
-            ProjectEntryStatus::NeedsApproval => {
-                lines.push(Line::from("Metadata needs approval before launching tabs."))
-            }
-            _ => {}
-        }
-    }
-    if !app.status_bar.text.is_empty() {
-        lines.push(Line::from(app.status_bar.text.clone()));
-    }
+    let status = entry.map(|e| &e.status);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(Color::DarkGray))
+        .title(Span::styled(
+            format!(" {name} "),
+            Style::default().add_modifier(Modifier::BOLD),
+        ));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    let lines = empty_lines(name, status, &app.status_bar.text);
+    // Centre the whole block vertically; each line is centred horizontally.
+    // Lines wider than the panel wrap, so count the rows they will take.
+    let rows: u16 = lines
+        .iter()
+        .map(|line| {
+            let width = line.width().max(1) as u16;
+            width.div_ceil(inner.width.max(1))
+        })
+        .sum();
+    let height = rows.min(inner.height);
+    let content = Rect::new(
+        inner.x,
+        inner.y + (inner.height - height) / 2,
+        inner.width,
+        height,
+    );
     frame.render_widget(
-        Paragraph::new(lines).wrap(Wrap { trim: false }).block(
-            Block::default()
-                .borders(Borders::ALL)
-                .border_type(BorderType::Rounded)
-                .title(name),
-        ),
-        area,
+        Paragraph::new(lines)
+            .alignment(Alignment::Center)
+            .wrap(Wrap { trim: false }),
+        content,
     );
     if let Some(highlight) = app.projects.highlight {
         let row = Rect::new(

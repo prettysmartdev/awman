@@ -177,6 +177,48 @@ async fn returning_to_a_selected_empty_project_opens_its_first_tab() {
 }
 
 #[tokio::test]
+async fn an_empty_project_centres_its_name_and_the_keys_that_work_there() {
+    let s = crate::data::project::testing::sandbox(TestCase::component("frontend::tui::app::project_navigation::tests::an_empty_project_centres_its_name_and_the_keys_that_work_there"));
+    let (mut app, backend) = fixture(&s);
+    create(&mut app, draft(&s, "Payments", SetupSource::Project));
+    assert!(app.project_empty());
+    let (width, height) = (100u16, 30u16);
+    let screen = draw(&mut app, width, height);
+    let rows: Vec<String> = screen
+        .chars()
+        .collect::<Vec<_>>()
+        .chunks(width as usize)
+        .map(|row| row.iter().collect())
+        .collect();
+    let row_of = |text: &str| {
+        rows.iter()
+            .position(|row| row.contains(text))
+            .unwrap_or_else(|| panic!("{text:?} missing:\n{}", rows.join("\n")))
+    };
+    for hint in [
+        "Open a new tab",
+        "Switch or create a project",
+        "Quit",
+        "In a tab, try",
+    ] {
+        row_of(hint);
+    }
+    // Vertically centred: the "No tabs open" heading sits well below the top
+    // border and the hints end well above the bottom one.
+    let heading = row_of("No tabs open");
+    let last = row_of("exec workflow");
+    assert!(heading >= 5, "heading at row {heading}");
+    assert!(last + 5 < height as usize, "hints end at row {last}");
+    // Shortcut rows are padded to one width, so their keys line up.
+    let open = &rows[row_of("Open a new tab")];
+    let quit = &rows[row_of("Quit")];
+    assert_eq!(open.find("Open a new tab"), quit.find("Quit"));
+    drop(app);
+    drop(backend);
+    s.finish();
+}
+
+#[tokio::test]
 async fn unavailable_project_can_be_closed_from_empty_view() {
     let s = crate::data::project::testing::sandbox(TestCase::component("frontend::tui::app::project_navigation::tests::unavailable_project_can_be_closed_from_empty_view"));
     let (mut app, backend) = fixture(&s);
