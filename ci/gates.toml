@@ -335,6 +335,8 @@ filter = "test(/^worker::tests::/)"
 # `cfg(target_os = "linux")` by design: the payload needs the Linux host's /bin/sh,
 # /proc, setsid and GNU timeout. They run in the linux-x64 cell of this suite and are
 # absent, not passing, in the macOS and Windows cells.
+# The release fake-world tests take 14-18s each on hosted Windows runners, so the
+# component tier's 20s per-test budget is too tight there.
 [suites.unit-xtask]
 tier = "component"
 kind = "nextest"
@@ -344,6 +346,7 @@ contracts = ["unit-xtask"]
 requires = []
 paths = []
 always = true
+budget_seconds = 60
 
 [suites.unit-awman-builtin]
 tier = "component"

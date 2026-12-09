@@ -179,8 +179,11 @@ const LINT: &str = r##"  lint:
 @@RUST@@
       - name: Compute the cache key
         id: cache-key
-        run: echo "key=$(cargo xtask ci cache-key --build @@BUILD@@ --scope lint)" >> "$GITHUB_OUTPUT"
-      - name: Restore the cargo and build cache (exact key, no fallback)
+        run: |
+          key=$(cargo xtask ci cache-key --build @@BUILD@@ --scope lint)
+          echo "key=$key" >> "$GITHUB_OUTPUT"
+          echo "prefix=${key%-*}-" >> "$GITHUB_OUTPUT"
+      - name: Restore the cargo and build cache (nearest earlier key on a miss)
         id: cache
         uses: @@CACHE_RESTORE@@
         with:
@@ -189,6 +192,7 @@ const LINT: &str = r##"  lint:
             ~/.cargo/git
             target
           key: ${{ steps.cache-key.outputs.key }}
+          restore-keys: ${{ steps.cache-key.outputs.prefix }}
       - name: Install pinned tools (shellcheck, actionlint, cargo-deny)
         run: |
           cargo xtask ci install-tool shellcheck
@@ -254,7 +258,7 @@ fn build_job(m: &Manifest, id: &str) -> String {
         "!cancelled() && needs.plan.result == 'success' && contains(fromJSON(needs.plan.outputs.builds), '{id}')"
     );
     let mut s = format!(
-        "  {job}:\n    name: Build {id}\n    needs: plan\n    if: ${{{{ {cond} }}}}\n    runs-on: {}\n    timeout-minutes: 30\n",
+        "  {job}:\n    name: Build {id}\n    needs: plan\n    if: ${{{{ {cond} }}}}\n    runs-on: {}\n    timeout-minutes: 60\n",
         runs_on(&p.runs_on)
     );
     if !smoke {
@@ -272,7 +276,7 @@ fn build_job(m: &Manifest, id: &str) -> String {
     s.push_str(&indent(&rust(&p.toolchain, &extra), 6));
     s.push('\n');
     s.push_str(&format!(
-        "      - name: Compute the cache key\n        id: cache-key\n        run: echo \"key=$(cargo xtask ci cache-key --build {id})\" >> \"$GITHUB_OUTPUT\"\n      - name: Restore the cargo and build cache (exact key, no fallback)\n        id: cache\n        uses: {CACHE_RESTORE}\n        with:\n          path: |\n            ~/.cargo/registry\n            ~/.cargo/git\n            target\n          key: ${{{{ steps.cache-key.outputs.key }}}}\n"
+        "      - name: Compute the cache key\n        id: cache-key\n        run: |\n          key=$(cargo xtask ci cache-key --build {id})\n          echo \"key=$key\" >> \"$GITHUB_OUTPUT\"\n          echo \"prefix=${{key%-*}}-\" >> \"$GITHUB_OUTPUT\"\n      - name: Restore the cargo and build cache (nearest earlier key on a miss)\n        id: cache\n        uses: {CACHE_RESTORE}\n        with:\n          path: |\n            ~/.cargo/registry\n            ~/.cargo/git\n            target\n          key: ${{{{ steps.cache-key.outputs.key }}}}\n          restore-keys: ${{{{ steps.cache-key.outputs.prefix }}}}\n"
     ));
     if smoke {
         let triple = b.target.clone().unwrap_or_else(|| p.triple.clone());

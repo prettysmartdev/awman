@@ -165,8 +165,11 @@ jobs:
           components: rustfmt, clippy
       - name: Compute the cache key
         id: cache-key
-        run: echo "key=$(cargo xtask ci cache-key --build linux-x64-default --scope lint)" >> "$GITHUB_OUTPUT"
-      - name: Restore the cargo and build cache (exact key, no fallback)
+        run: |
+          key=$(cargo xtask ci cache-key --build linux-x64-default --scope lint)
+          echo "key=$key" >> "$GITHUB_OUTPUT"
+          echo "prefix=${key%-*}-" >> "$GITHUB_OUTPUT"
+      - name: Restore the cargo and build cache (nearest earlier key on a miss)
         id: cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -175,6 +178,7 @@ jobs:
             ~/.cargo/git
             target
           key: ${{ steps.cache-key.outputs.key }}
+          restore-keys: ${{ steps.cache-key.outputs.prefix }}
       - name: Install pinned tools (shellcheck, actionlint, cargo-deny)
         run: |
           cargo xtask ci install-tool shellcheck
@@ -213,7 +217,7 @@ jobs:
     needs: plan
     if: ${{ !cancelled() && needs.plan.result == 'success' && contains(fromJSON(needs.plan.outputs.builds), 'linux-arm64-builtin') }}
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 30
+    timeout-minutes: 60
     outputs:
       archive_sha256: ${{ steps.digests.outputs.archive_sha256 }}
       expected_sha256: ${{ steps.digests.outputs.expected_sha256 }}
@@ -230,8 +234,11 @@ jobs:
           toolchain: "1.94.0"
       - name: Compute the cache key
         id: cache-key
-        run: echo "key=$(cargo xtask ci cache-key --build linux-arm64-builtin)" >> "$GITHUB_OUTPUT"
-      - name: Restore the cargo and build cache (exact key, no fallback)
+        run: |
+          key=$(cargo xtask ci cache-key --build linux-arm64-builtin)
+          echo "key=$key" >> "$GITHUB_OUTPUT"
+          echo "prefix=${key%-*}-" >> "$GITHUB_OUTPUT"
+      - name: Restore the cargo and build cache (nearest earlier key on a miss)
         id: cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -240,6 +247,7 @@ jobs:
             ~/.cargo/git
             target
           key: ${{ steps.cache-key.outputs.key }}
+          restore-keys: ${{ steps.cache-key.outputs.prefix }}
       - name: Prepare the verified builtin payload
         run: bash tools/msb-payloads/fetch.sh aarch64-unknown-linux-gnu
       - name: Install the pinned test runner
@@ -304,7 +312,7 @@ jobs:
     needs: plan
     if: ${{ !cancelled() && needs.plan.result == 'success' && contains(fromJSON(needs.plan.outputs.builds), 'linux-x64-builtin') }}
     runs-on: ubuntu-22.04
-    timeout-minutes: 30
+    timeout-minutes: 60
     outputs:
       archive_sha256: ${{ steps.digests.outputs.archive_sha256 }}
       expected_sha256: ${{ steps.digests.outputs.expected_sha256 }}
@@ -321,8 +329,11 @@ jobs:
           toolchain: "1.94.0"
       - name: Compute the cache key
         id: cache-key
-        run: echo "key=$(cargo xtask ci cache-key --build linux-x64-builtin)" >> "$GITHUB_OUTPUT"
-      - name: Restore the cargo and build cache (exact key, no fallback)
+        run: |
+          key=$(cargo xtask ci cache-key --build linux-x64-builtin)
+          echo "key=$key" >> "$GITHUB_OUTPUT"
+          echo "prefix=${key%-*}-" >> "$GITHUB_OUTPUT"
+      - name: Restore the cargo and build cache (nearest earlier key on a miss)
         id: cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -331,6 +342,7 @@ jobs:
             ~/.cargo/git
             target
           key: ${{ steps.cache-key.outputs.key }}
+          restore-keys: ${{ steps.cache-key.outputs.prefix }}
       - name: Prepare the verified builtin payload
         run: bash tools/msb-payloads/fetch.sh x86_64-unknown-linux-gnu
       - name: Install the pinned test runner
@@ -395,7 +407,7 @@ jobs:
     needs: plan
     if: ${{ !cancelled() && needs.plan.result == 'success' && contains(fromJSON(needs.plan.outputs.builds), 'linux-x64-default') }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 60
     outputs:
       archive_sha256: ${{ steps.digests.outputs.archive_sha256 }}
       expected_sha256: ${{ steps.digests.outputs.expected_sha256 }}
@@ -412,8 +424,11 @@ jobs:
           toolchain: "1.94.0"
       - name: Compute the cache key
         id: cache-key
-        run: echo "key=$(cargo xtask ci cache-key --build linux-x64-default)" >> "$GITHUB_OUTPUT"
-      - name: Restore the cargo and build cache (exact key, no fallback)
+        run: |
+          key=$(cargo xtask ci cache-key --build linux-x64-default)
+          echo "key=$key" >> "$GITHUB_OUTPUT"
+          echo "prefix=${key%-*}-" >> "$GITHUB_OUTPUT"
+      - name: Restore the cargo and build cache (nearest earlier key on a miss)
         id: cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -422,6 +437,7 @@ jobs:
             ~/.cargo/git
             target
           key: ${{ steps.cache-key.outputs.key }}
+          restore-keys: ${{ steps.cache-key.outputs.prefix }}
       - name: Install the pinned test runner
         run: cargo xtask test install-runner
       - name: Build the nextest archive and the debug binary
@@ -484,7 +500,7 @@ jobs:
     needs: plan
     if: ${{ !cancelled() && needs.plan.result == 'success' && contains(fromJSON(needs.plan.outputs.builds), 'linux-x64-musl-static') }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 60
     steps:
       - name: Check out the commit under test
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -498,8 +514,11 @@ jobs:
           targets: x86_64-unknown-linux-musl
       - name: Compute the cache key
         id: cache-key
-        run: echo "key=$(cargo xtask ci cache-key --build linux-x64-musl-static)" >> "$GITHUB_OUTPUT"
-      - name: Restore the cargo and build cache (exact key, no fallback)
+        run: |
+          key=$(cargo xtask ci cache-key --build linux-x64-musl-static)
+          echo "key=$key" >> "$GITHUB_OUTPUT"
+          echo "prefix=${key%-*}-" >> "$GITHUB_OUTPUT"
+      - name: Restore the cargo and build cache (nearest earlier key on a miss)
         id: cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -508,6 +527,7 @@ jobs:
             ~/.cargo/git
             target
           key: ${{ steps.cache-key.outputs.key }}
+          restore-keys: ${{ steps.cache-key.outputs.prefix }}
       - name: Install the static C toolchain
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends musl-tools
       - name: Build the distribution executable (x86_64-unknown-linux-musl)
@@ -549,7 +569,7 @@ jobs:
     needs: plan
     if: ${{ !cancelled() && needs.plan.result == 'success' && contains(fromJSON(needs.plan.outputs.builds), 'macos-arm64-default') }}
     runs-on: macos-15
-    timeout-minutes: 30
+    timeout-minutes: 60
     outputs:
       archive_sha256: ${{ steps.digests.outputs.archive_sha256 }}
       expected_sha256: ${{ steps.digests.outputs.expected_sha256 }}
@@ -566,8 +586,11 @@ jobs:
           toolchain: "1.94.0"
       - name: Compute the cache key
         id: cache-key
-        run: echo "key=$(cargo xtask ci cache-key --build macos-arm64-default)" >> "$GITHUB_OUTPUT"
-      - name: Restore the cargo and build cache (exact key, no fallback)
+        run: |
+          key=$(cargo xtask ci cache-key --build macos-arm64-default)
+          echo "key=$key" >> "$GITHUB_OUTPUT"
+          echo "prefix=${key%-*}-" >> "$GITHUB_OUTPUT"
+      - name: Restore the cargo and build cache (nearest earlier key on a miss)
         id: cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -576,6 +599,7 @@ jobs:
             ~/.cargo/git
             target
           key: ${{ steps.cache-key.outputs.key }}
+          restore-keys: ${{ steps.cache-key.outputs.prefix }}
       - name: Install the pinned test runner
         run: cargo xtask test install-runner
       - name: Build the nextest archive and the debug binary
@@ -638,7 +662,7 @@ jobs:
     needs: plan
     if: ${{ !cancelled() && needs.plan.result == 'success' && contains(fromJSON(needs.plan.outputs.builds), 'windows-x64-default') }}
     runs-on: windows-2025
-    timeout-minutes: 30
+    timeout-minutes: 60
     outputs:
       archive_sha256: ${{ steps.digests.outputs.archive_sha256 }}
       expected_sha256: ${{ steps.digests.outputs.expected_sha256 }}
@@ -655,8 +679,11 @@ jobs:
           toolchain: "1.94.0"
       - name: Compute the cache key
         id: cache-key
-        run: echo "key=$(cargo xtask ci cache-key --build windows-x64-default)" >> "$GITHUB_OUTPUT"
-      - name: Restore the cargo and build cache (exact key, no fallback)
+        run: |
+          key=$(cargo xtask ci cache-key --build windows-x64-default)
+          echo "key=$key" >> "$GITHUB_OUTPUT"
+          echo "prefix=${key%-*}-" >> "$GITHUB_OUTPUT"
+      - name: Restore the cargo and build cache (nearest earlier key on a miss)
         id: cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -665,6 +692,7 @@ jobs:
             ~/.cargo/git
             target
           key: ${{ steps.cache-key.outputs.key }}
+          restore-keys: ${{ steps.cache-key.outputs.prefix }}
       - name: Install the pinned test runner
         run: cargo xtask test install-runner
       - name: Build the nextest archive and the debug binary

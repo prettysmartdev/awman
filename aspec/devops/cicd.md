@@ -241,11 +241,13 @@ and break a sequence of measured main-gate budget overruns.
   `stable` branch head and always given an explicit `toolchain:`. The workflow lint
   rejects a tag or branch reference. Update a pin by resolving the new tag to its
   commit and editing the manifest or renderer, not the YAML.
-- Caches (`actions/cache`) are restored by an exact key built from the schema,
-  build cell, platform image, triple, toolchain, profile, features, packages,
-  nextest pin, manifest version, `Cargo.lock`, `rust-toolchain.toml` and
-  `.cargo/config.toml`, with no restore-key fallback, and saved only on pushes to
-  `main`. Release builds use no cache at all.
+- Caches (`actions/cache`) are keyed by the schema, build cell, platform image,
+  triple, toolchain, profile, features, packages, nextest pin, manifest version,
+  `Cargo.lock`, `rust-toolchain.toml` and `.cargo/config.toml`. On a miss the
+  newest cache for the same scope, build cell and toolchain is restored instead
+  (cargo rebuilds what changed), so a dependency change does not force a cold
+  build. Caches are saved only on pushes to `main`. Release builds use no cache
+  at all. Build jobs allow 60 minutes so a genuinely cold build still finishes.
 
 ## Runners and trust
 

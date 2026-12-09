@@ -1,6 +1,8 @@
 //! Cache keys and statistics. A key covers every input that can change what a
-//! cached `target/` or registry means, and is used WITHOUT `restore-keys`, so a
-//! toolchain or lockfile change can never be served a stale prefix match.
+//! cached `target/` or registry means. Workflows restore the exact key, falling
+//! back to the newest cache under the same `awman-v<schema>-<scope>-<build>-<toolchain>-`
+//! prefix: cargo's own fingerprints rebuild whatever the changed inputs touch, and
+//! a cold build after every lockfile change was too slow for CI (issue #136).
 
 use super::args::Args;
 use crate::manifest::{self, Manifest};
