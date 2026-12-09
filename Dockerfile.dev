@@ -1,4 +1,4 @@
-FROM debian:bookworm-slim
+FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
 
 # Strict shell for every RUN: -e fails fast, -o pipefail propagates errors
 # through `curl | bash`-style pipelines so a partial download cannot silently
@@ -13,6 +13,26 @@ ENV DEBIAN_FRONTEND=noninteractive \
 ENTRYPOINT []
 CMD ["/bin/bash"]
 
+# Freeze Debian packages (including transitive and Playwright dependencies) to
+# one signed repository snapshot. Refresh this date and the base digest together.
+# HTTP bootstraps ca-certificates; apt still verifies Debian's signed metadata.
+ARG DEBIAN_SNAPSHOT=20261201T000000Z
+RUN printf '%s\n' \
+        'Types: deb' \
+        "URIs: http://snapshot.debian.org/archive/debian/${DEBIAN_SNAPSHOT}/" \
+        'Suites: bookworm bookworm-updates' \
+        'Components: main' \
+        'Signed-By: /usr/share/keyrings/debian-archive-keyring.gpg' \
+        'Check-Valid-Until: no' \
+        '' \
+        'Types: deb' \
+        "URIs: http://snapshot.debian.org/archive/debian-security/${DEBIAN_SNAPSHOT}/" \
+        'Suites: bookworm-security' \
+        'Components: main' \
+        'Signed-By: /usr/share/keyrings/debian-archive-keyring.gpg' \
+        'Check-Valid-Until: no' \
+        > /etc/apt/sources.list.d/debian.sources
+
 # ── System packages (must run as root — apt-get requires it) ──────────────────
 # build-essential : C compiler + linker required by Rust crates that call `cc`
 #                   (portable-pty, ring, etc.).  Also brings in `make`.
@@ -22,24 +42,56 @@ CMD ["/bin/bash"]
 # musl-tools      : musl-gcc cross-compiler; required to build the
 #                   x86_64-unknown-linux-musl target for the statically-linked
 #                   release binary (aspec/architecture/design.md).
-# openssh-client   : SSH client for git push over SSH in setup/teardown steps.
+# clang/libclang/cmake: Linux builtin runtime and bindgen native builds.
+# openssh-server/git: boundary tier's owned SSH and HTTP Git servers.
+# procps          : test runner process/leak inspection.
+# perl            : shasum used by make test-artifact.
+# linux-perf/heaptrack: the profiling workflows in aspec/devops/localdev.md;
+#                   perf access and a display for heaptrack_gui are runtime needs.
+# Other utilities support payload extraction, shell lints and native diagnostics.
 RUN rm -rf /var/lib/apt/lists/* \
     && apt-get clean \
     && apt-get update \
     && apt-get install -y --no-install-recommends \
+        binutils \
         build-essential \
         ca-certificates \
+        clang \
+        cmake \
         curl \
+        file \
+        findutils \
+        gawk \
         git \
+        gzip \
+        heaptrack \
+        heaptrack-gui \
+        jq \
+        libclang-dev \
         libwayland-dev \
         libxcb1-dev \
         libxcb-render0-dev \
         libxcb-shape0-dev \
         libxcb-xfixes0-dev \
+        linux-perf \
         musl-tools \
         openssh-client \
+        openssh-server \
+        perl \
         pkg-config \
+        procps \
+        python3 \
+        ripgrep \
+        stress-ng \
+        sudo \
+        tar \
+        unzip \
+        util-linux \
         xz-utils \
+        zstd \
+    && sed -i 's|http://snapshot.debian.org|https://snapshot.debian.org|g' /etc/apt/sources.list.d/debian.sources \
+    && mkdir -p /run/sshd \
+    && rm -f /etc/ssh/ssh_host_* \
     && rm -rf /var/lib/apt/lists/*
 
 # The web gate runs in setup/teardown shells too, where per-user tool installs
@@ -62,20 +114,40 @@ RUN case "$(dpkg --print-architecture)" in \
 # Match web/e2e/package.json. Browser binaries and their system libraries must
 # survive a fresh agent HOME, just like the compiler and Node installation.
 ENV PLAYWRIGHT_BROWSERS_PATH=/opt/ms-playwright
-RUN npm exec --yes --package=playwright@1.65.2 -- playwright install --with-deps chromium firefox \
+RUN npm install --global --ignore-scripts --no-audit --no-fund playwright@1.65.2 \
+    && playwright install --with-deps chromium firefox \
     && chmod -R a+rX /opt/ms-playwright \
     && npm cache clean --force \
     && rm -rf /var/lib/apt/lists/*
 
 # ── GitHub CLI (must run as root — writes to /etc/apt) ────────────────────────
-# scripts/release.sh calls `gh auth status`, `gh release create`, etc.
+# xtask release and CI failure reproduction use gh.
 # Pin the official GitHub apt repository so the version is controlled.
+ARG GH_VERSION=2.106.1
 RUN curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg \
         -o /usr/share/keyrings/githubcli-archive-keyring.gpg \
     && echo "deb [arch=$(dpkg --print-architecture) signed-by=/usr/share/keyrings/githubcli-archive-keyring.gpg] https://cli.github.com/packages stable main" \
         > /etc/apt/sources.list.d/github-cli.list \
     && apt-get update \
-    && apt-get install -y --no-install-recommends gh \
+    && apt-get install -y --no-install-recommends "gh=${GH_VERSION}" \
+    && rm -rf /var/lib/apt/lists/*
+
+# Docker CLI and OCI-capable Buildx for builds, fixtures and boundary tests.
+# Supply a Docker endpoint/socket and its access permissions at runtime; this
+# image does not start a daemon. KVM tests additionally need /dev/kvm access.
+# Apple Containers/macOS signing and SBX validation run on the supported native
+# hosts described in localdev.md; sbx's Linux packages require Ubuntu >= 24.04.
+ARG DOCKER_CLI_VERSION=5:29.10.1-1~debian.12~bookworm
+ARG DOCKER_BUILDX_VERSION=0.39.1-1~debian.12~bookworm
+RUN curl -fsSL https://download.docker.com/linux/debian/gpg \
+        -o /usr/share/keyrings/docker.asc \
+    && chmod a+r /usr/share/keyrings/docker.asc \
+    && echo "deb [arch=$(dpkg --print-architecture) signed-by=/usr/share/keyrings/docker.asc] https://download.docker.com/linux/debian bookworm stable" \
+        > /etc/apt/sources.list.d/docker.list \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends \
+        "docker-ce-cli=${DOCKER_CLI_VERSION}" \
+        "docker-buildx-plugin=${DOCKER_BUILDX_VERSION}" \
     && rm -rf /var/lib/apt/lists/*
 
 # ── Create the awman user (idempotent in case base evolves) ───────────────────
@@ -83,28 +155,114 @@ RUN { id -u awman >/dev/null 2>&1 \
        || useradd -m -s /bin/bash -d /home/awman awman 2>/dev/null \
        || useradd -s /bin/bash -d /home/awman awman ; } \
     && mkdir -p /home/awman \
-    && chown -R awman:awman /home/awman
+    && chown -R awman:awman /home/awman \
+    && install -d -o awman -g awman /usr/local/awman/bin
 
 # ── Rust toolchain (installed as root, then ownership transferred to awman) ───
 # Pin to the MSRV declared in Cargo.toml (rust-version = "1.94.0").
 # RUSTUP_HOME and CARGO_HOME are placed under /usr/local so the installation
 # is shared across all users without needing per-user ~/.cargo in PATH.
-# The x86_64-unknown-linux-musl target is added for the statically-linked
-# release binary required by aspec/architecture/design.md.
+# The native musl target matches Debian's musl-gcc (x86_64 on amd64, aarch64 on
+# arm64); the manifest's static release smoke specifically runs on amd64.
 ENV RUSTUP_HOME=/usr/local/rustup \
     CARGO_HOME=/usr/local/cargo \
     RUST_VERSION=1.94.0 \
-    PATH=/usr/local/cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+    INSTALL_PATH=/usr/local/awman/bin \
+    PATH=/usr/local/cargo/bin:/usr/local/awman/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/usr/lib/git-core
 
-RUN curl -sSf https://sh.rustup.rs \
-        | sh -s -- --no-modify-path --default-toolchain ${RUST_VERSION} -y \
-    && rustup target add x86_64-unknown-linux-musl \
+# INSTALL_PATH is the Makefile's supported override: make install works as
+# awman without granting passwordless sudo or making /usr/local/bin writable.
+ARG RUSTUP_VERSION=1.28.2
+RUN case "$(dpkg --print-architecture)" in \
+        amd64) rust_host=x86_64-unknown-linux-gnu; musl_target=x86_64-unknown-linux-musl ;; \
+        arm64) rust_host=aarch64-unknown-linux-gnu; musl_target=aarch64-unknown-linux-musl ;; \
+        *) echo 'Unsupported Rust architecture' >&2; exit 1 ;; \
+    esac \
+    && rustup_url="https://static.rust-lang.org/rustup/archive/${RUSTUP_VERSION}/${rust_host}/rustup-init" \
+    && curl -fsSL "$rustup_url" -o /tmp/rustup-init \
+    && rustup_sha=$(curl -fsSL "${rustup_url}.sha256") \
+    && echo "${rustup_sha%% *}  /tmp/rustup-init" | sha256sum -c - \
+    && chmod +x /tmp/rustup-init \
+    && /tmp/rustup-init --no-modify-path --profile minimal --default-toolchain "${RUST_VERSION}" -y \
+    && rustup component add rustfmt clippy llvm-tools-preview \
+    && rustup target add "$musl_target" \
+    && rm /tmp/rustup-init
+
+# ci/gates.toml is the source of these versions and archive digests. Install
+# outside /workspace and HOME so mounts, cargo clean and fresh agent homes do
+# not hide the tools. xtask accepts the pinned nextest found on PATH.
+ARG NEXTEST_VERSION=0.9.150
+ARG SHELLCHECK_VERSION=0.11.0
+ARG ACTIONLINT_VERSION=1.7.7
+RUN case "$(dpkg --print-architecture)" in \
+        amd64) rust_host=x86_64-unknown-linux-gnu; sc_arch=x86_64; go_arch=amd64; \
+            nextest_sha=b0959bc64232974224cf9fb22c915845398c0e8668fa7831eb5b43fb1eef781f; \
+            shellcheck_sha=8c3be12b05d5c177a04c29e3c78ce89ac86f1595681cab149b65b97c4e227198; \
+            actionlint_sha=023070a287cd8cccd71515fedc843f1985bf96c436b7effaecce67290e7e0757 ;; \
+        arm64) rust_host=aarch64-unknown-linux-gnu; sc_arch=aarch64; go_arch=arm64; \
+            nextest_sha=9164568e9840c6509177086828ac7d3178c2d8feb0658b4d2bff62fa620e98c8; \
+            shellcheck_sha=12b331c1d2db6b9eb13cfca64306b1b157a86eb69db83023e261eaa7e7c14588; \
+            actionlint_sha=401942f9c24ed71e4fe71b76c7d638f66d8633575c4016efd2977ce7c28317d0 ;; \
+        *) echo 'Unsupported tooling architecture' >&2; exit 1 ;; \
+    esac \
+    && curl -fsSL "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-${NEXTEST_VERSION}/cargo-nextest-${NEXTEST_VERSION}-${rust_host}.tar.gz" -o /tmp/nextest.tar.gz \
+    && echo "${nextest_sha}  /tmp/nextest.tar.gz" | sha256sum -c - \
+    && tar -xzf /tmp/nextest.tar.gz --no-same-owner -C /usr/local/bin cargo-nextest \
+    && curl -fsSL "https://github.com/koalaman/shellcheck/releases/download/v${SHELLCHECK_VERSION}/shellcheck-v${SHELLCHECK_VERSION}.linux.${sc_arch}.tar.xz" -o /tmp/shellcheck.tar.xz \
+    && echo "${shellcheck_sha}  /tmp/shellcheck.tar.xz" | sha256sum -c - \
+    && tar -xJf /tmp/shellcheck.tar.xz --no-same-owner --strip-components=1 -C /usr/local/bin "shellcheck-v${SHELLCHECK_VERSION}/shellcheck" \
+    && curl -fsSL "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/actionlint_${ACTIONLINT_VERSION}_linux_${go_arch}.tar.gz" -o /tmp/actionlint.tar.gz \
+    && echo "${actionlint_sha}  /tmp/actionlint.tar.gz" | sha256sum -c - \
+    && tar -xzf /tmp/actionlint.tar.gz --no-same-owner -C /usr/local/bin actionlint \
+    && chmod 0755 /usr/local/bin/cargo-nextest /usr/local/bin/shellcheck /usr/local/bin/actionlint \
+    && rm /tmp/nextest.tar.gz /tmp/shellcheck.tar.xz /tmp/actionlint.tar.gz
+
+ARG CARGO_DENY_VERSION=0.19.0
+ARG CARGO_LLVM_COV_VERSION=0.6.21
+ARG CARGO_MUTANTS_VERSION=25.3.1
+ARG FLAMEGRAPH_VERSION=0.6.11
+RUN cargo install --locked --version "${CARGO_DENY_VERSION}" cargo-deny \
+    && cargo install --locked --version "${CARGO_LLVM_COV_VERSION}" cargo-llvm-cov \
+    && cargo install --locked --version "${CARGO_MUTANTS_VERSION}" cargo-mutants \
+    && cargo install --locked --version "${FLAMEGRAPH_VERSION}" flamegraph \
     && chown -R awman:awman $RUSTUP_HOME $CARGO_HOME
 
 USER awman
 ENV HOME=/home/awman
 
-# Mount the complete Cargo workspace here, including crates/awman-cli and
-# crates/awman-host-shims. The root manifest selects all three packages;
-# cargo build still emits just target/<profile>/awman. No worker image is needed.
+# Fail the image build if the final non-root user's non-login shell cannot
+# execute its tools. No Docker daemon, KVM device or display is needed here.
+RUN for tool in make cc c++ pkg-config clang cmake musl-gcc git git-http-backend \
+        ssh sshd shasum ps readelf python3 jq rg perf heaptrack heaptrack_gui \
+        stress-ng sudo curl tar xz unzip zstd node npm playwright rustup rustc cargo \
+        cargo-nextest cargo-deny cargo-llvm-cov cargo-mutants cargo-flamegraph \
+        shellcheck actionlint gh docker; do \
+        command -v "$tool" || { echo "Missing tool: $tool" >&2; exit 1; }; \
+    done \
+    && clang --version \
+    && cmake --version \
+    && perf --version \
+    && rustc --version \
+    && cargo --version \
+    && cargo fmt --version \
+    && cargo clippy --version \
+    && cargo nextest --version \
+    && cargo deny --version \
+    && cargo llvm-cov --version \
+    && cargo mutants --version \
+    && cargo flamegraph --version \
+    && shellcheck --version \
+    && actionlint --version \
+    && gh --version \
+    && docker --version \
+    && docker buildx version \
+    && node --version \
+    && npm --version \
+    && playwright --version \
+    && test -w "$INSTALL_PATH" \
+    && test -r /opt/ms-playwright
+
+# Mount the complete Cargo workspace here. Install the checkout's locked npm
+# dependencies as documented in localdev.md before running make test-web.
+# cargo build emits target/<profile>/awman. No worker image is needed.
 WORKDIR /workspace
