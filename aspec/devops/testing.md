@@ -505,6 +505,11 @@ Every selected suite must contain tests. The runner captures compiled inventory,
 
 Tests own their private HOME, Git configuration, processes and sockets through TestSandbox. The runner watches the real Git configuration for changes and checks for run-owned process leaks on Linux. It does not watch the operator's live `.awman` tree: an ordinary session may update its heartbeat or disk while tests run. Child environment and capability checks remain the test escape boundary. An unexpected write to the operator's `.awman` by a test child is no longer caught by the runner's filesystem canary; restore that detection only with ownership attribution, not a snapshot of unrelated user activity. This is test resource ownership, not a sandbox for hostile native code; never run an untrusted PR on a privileged host.
 
+On macOS every runner invocation defaults to a short, owner-only root under
+`/private/tmp`, including hosted artifact tests. The ambient `/var/folders/...`
+temporary directory is too long for the socket-path contract. An explicit
+`AWMAN_TEST_TMPROOT` is still honored and must fit the applicable socket budget.
+
 `--shuffle-seed` changes suite invocation order. It does not randomize tests inside a nextest invocation. Record repeats, time and failures accurately; a single clean run is not p95 or a long-term flake-rate measurement.
 
 The Actions controller authenticates service run, attempt, job roles and artifact digests, downloads evidence independently, and compares selected compiled tests with passing JUnit. Native results, SBX smoke records and diagnostic evidence directories are operator evidence and cannot authorize CI publication. The release checks below are separate from the hosted gates.

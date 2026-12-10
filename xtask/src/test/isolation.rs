@@ -118,7 +118,16 @@ impl Run {
         let root = builder.tempdir_in(
             std::env::var_os("AWMAN_TEST_TMPROOT")
                 .map(PathBuf::from)
-                .unwrap_or_else(std::env::temp_dir),
+                .unwrap_or_else(|| {
+                    // macOS's ambient /var/folders/.../T is too long even
+                    // for TestSandbox's short-socket fallback. Every suite
+                    // needs a usable private root, not only native VM kits.
+                    if cfg!(target_os = "macos") {
+                        PathBuf::from("/tmp")
+                    } else {
+                        std::env::temp_dir()
+                    }
+                }),
         )?;
         for dir in ["home", "awman", "tmp", "config", "data", "cache"] {
             let mut builder = std::fs::DirBuilder::new();
@@ -418,6 +427,18 @@ mod tests {
         );
         assert!(Path::new(vars[std::ffi::OsStr::new("AWMAN_TEST_TMPROOT")])
             .starts_with(run.root.path()));
+        #[cfg(target_os = "macos")]
+        assert!(
+            Path::new(vars[std::ffi::OsStr::new("AWMAN_TEST_TMPROOT")])
+                .canonicalize()
+                .unwrap()
+                .join("aw-XXXXXXXX")
+                .as_os_str()
+                .len()
+                + 25
+                <= super::super::temp_root::APPLE_SOCKET_LIMIT,
+            "the runner must leave room for TestSandbox's fallback directory and socket name"
+        );
         assert_eq!(vars[std::ffi::OsStr::new("AWMAN_TEST_ISOLATION")], "1");
         #[cfg(unix)]
         {
