@@ -42,8 +42,8 @@
     "awman-macos-arm64": 48446915582,
     "awman-windows-amd64.exe": 48446923332
   },
-  "draft_id": null,
-  "seal_sha256": null,
+  "draft_id": 476080934,
+  "seal_sha256": "e4395f66557c4addd9c3434666cb77c055611f15065900dda285e2193249f38b",
   "started": "2026-12-10T01:15:15.701112Z",
   "decided_at": "2026-12-09T17:56:03Z"
 }

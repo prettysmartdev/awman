@@ -1,0 +1,48 @@
+{
+  "schema": 1,
+  "version": "v0.15.0",
+  "repository_id": 1180183833,
+  "commit": "9be6e4467c45963273764c0b876ec8722d6ef167",
+  "tree": "b8edd6794f01c51648ad57c39ee2b9061b770bfd",
+  "plan_sha256": "9cff40ccb2903b5bb25c0ddff5be2a01c5c86bedf8c2b88c6e731c64d66dfe3c",
+  "policy_sha256": "bc38ccf2e03b43dd12683073910a00a5f82fbec11135769bc478326692e88e5e",
+  "release_id": 476080934,
+  "assets": [
+    {
+      "name": "SHA256SUMS",
+      "asset_id": 858285351,
+      "sha256": "ef44b6399e3125c0400fc2361c820c69d3d5509ebbb86926454cf69700ca762e",
+      "size": 342
+    },
+    {
+      "name": "awman-linux-amd64",
+      "asset_id": 858264413,
+      "sha256": "0dad940502a5fad18fe698d6b5420be6e51937aba633599bdd8caee9a11d3a4d",
+      "size": 139305408
+    },
+    {
+      "name": "awman-linux-arm64",
+      "asset_id": 858271841,
+      "sha256": "253fc1ee4cc103ecf2d415fc51d40808327abcdc270e0d812a61074faca429e1",
+      "size": 55881080
+    },
+    {
+      "name": "awman-macos-arm64",
+      "asset_id": 858275063,
+      "sha256": "cd4c922af7ad2f32e29b23dd68bdb12f4d5728f51810e17b226cfb6f3c83a1de",
+      "size": 127248512
+    },
+    {
+      "name": "awman-windows-amd64.exe",
+      "asset_id": 858281418,
+      "sha256": "6df3e3df3131b33639b1ce12e497d9ec720aad3604d0be77ed44f93e9a264599",
+      "size": 72534528
+    },
+    {
+      "name": "release-evidence.json",
+      "asset_id": 858285398,
+      "sha256": "45defb934161101d5caedb5f8c8ff481ccc740b8cbc5b3aefe02c1bfcc63706f",
+      "size": 12702
+    }
+  ]
+}
