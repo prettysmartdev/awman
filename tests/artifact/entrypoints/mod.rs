@@ -1,5 +1,45 @@
 use crate::support;
 
+/// Validate the native session fixture before a release reaches real hosts.
+/// Reading config needs neither a guest fixture nor a running runtime.
+#[test]
+fn native_session_fixture_configuration_is_valid() {
+    let mut s = support::sandbox("entrypoints::native_session_fixture_configuration_is_valid");
+    let a = support::artifact(&mut s);
+    let archive = s.root().join("unused-image.tar");
+    std::fs::write(&archive, []).unwrap();
+    let repo = support::session::prepare(&s, &archive, "claude", "#!/bin/sh\nexit 0\n");
+    for runtime in ["builtin", "docker", "apple"] {
+        if runtime != "builtin" {
+            support::runtime_smoke::configure(
+                &s,
+                &repo,
+                &s.root().join("synthetic-agent"),
+                runtime,
+            );
+        }
+        let out = support::run_artifact(&s, &a)
+            .current_dir(&repo)
+            // Inspect every fixture on all shipping platforms. Docker's
+            // config command needs no service; builtin/Apple require a host.
+            .args([
+                "--set",
+                "runtime.kind=docker",
+                "config",
+                "get",
+                "agents.auth.refresh.enabled",
+                "--json",
+            ])
+            .run();
+        out.assert_success();
+        let value: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(value["effective_value"], "false", "{runtime}: {value}");
+        assert_eq!(value["global_value"], "false", "{runtime}: {value}");
+        assert!(value["repo_value"].is_null(), "{runtime}: {value}");
+    }
+    support::no_helpers(&s);
+}
+
 /// Prove shipping bytes reach SBX agent admission without a debug/test switch.
 /// Cursor is refused before CLI access, so no SBX service or provider is needed.
 #[test]

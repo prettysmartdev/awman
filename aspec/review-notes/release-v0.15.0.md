@@ -129,3 +129,33 @@ attempts), its `JSON=1` detail, and `make release-status VERSION=v0.15.0`.
 The default state root is the clone's Git common directory under `awman-release/`.
 No release ledger or verified finish exists for this preparation; publication
 phases and cohort p50/p95 remain UNMEASURED. Copy the ledger before abandonment.
+
+## Native fixture correction after the first release attempt
+
+Generation 1 at `0cf412ec` passed hosted CI and all completed artifact checks,
+but the Linux KVM offline-session check rejected its repository config:
+`agents.auth.refresh.enabled` is process-scoped and global-only. The builtin
+session and Docker/Apple smoke fixtures still wrote that setting into the
+repository. Move it into each sandbox's private global config; retain auth
+mode and the synthetic guest overlay in repository config. The production
+configuration restriction is correct and unchanged.
+
+A new `artifact-entrypoints` test loads the actual native fixture configurations
+through the candidate's `config get --json` interface, verifies refresh is
+false and global, and uses a startup Docker selection so this configuration
+check runs on every shipping platform without a live engine. The Docker/Apple
+fixture writer is shared with this early check rather than copied into it.
+The suite's existing manifest filter includes the new test.
+
+The focused check reproduced the scope rejection before the fixture fix, and
+the corrected builtin, Docker and Apple configurations pass. All entrypoint
+tests pass against a locally compiled candidate from the same source commit;
+format and manifest checks pass. The monitoring environment cannot execute the
+hosted ARM64 artifact because its glibc predates the artifact's requirements.
+This local verification is not native release evidence: the superseding release
+must still build its own exact artifacts and pass every required host check.
+
+The failed generation's logs and timing reports are retained under the private
+release state and `target/release-prep-v0.15.0/`. This fixture correction changes
+the source commit and therefore requires `SUPERSEDE=1` after the current
+controller exits. Preserve `LINUX_HOST` and the original decision timestamp.

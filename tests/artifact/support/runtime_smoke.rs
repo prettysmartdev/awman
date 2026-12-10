@@ -5,8 +5,30 @@ use awman_test_support::fixtures::RepoBuilder;
 use awman_test_support::{Exit, TestSandbox};
 use runtime_owned::{Reservation, Service};
 use serde_json::{json, Value};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
+
+/// Shared with the hosted config check so native fixtures obey layer scope.
+pub fn configure(s: &TestSandbox, repo: &Path, synthetic: &Path, runtime: &str) {
+    std::fs::write(
+        repo.join(".awman/config.json"),
+        serde_json::to_vec(&json!({
+            "agents":{"default":"claude","auth":{"mode":"none"}},
+            "overlays":[format!("dir({}:/usr/local/bin/claude:ro)", synthetic.display())]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        s.awman_home().join("config.json"),
+        serde_json::to_vec(&json!({
+            "runtime":{"kind":runtime},
+            "agents":{"auth":{"refresh":{"enabled":false}}}
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+}
 
 struct Cli<'a> {
     sandbox: &'a TestSandbox,
@@ -221,20 +243,7 @@ pub fn smoke(runtime: &str, id: &'static str) {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&synthetic, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
-    std::fs::write(
-        repo.path().join(".awman/config.json"),
-        serde_json::to_vec(&json!({
-            "agents":{"default":"claude","auth":{"mode":"none","refresh":{"enabled":false}}},
-            "overlays":[format!("dir({}:/usr/local/bin/claude:ro)", synthetic.display())]
-        }))
-        .unwrap(),
-    )
-    .unwrap();
-    std::fs::write(
-        s.awman_home().join("config.json"),
-        serde_json::to_vec(&json!({"runtime":{"kind":runtime}})).unwrap(),
-    )
-    .unwrap();
+    configure(&s, repo.path(), &synthetic, runtime);
     // ImagesOnly retains runtime selection and prepare/build, and cannot invoke
     // a host provider ping. The synthetic executable is never on host PATH.
     let ready_span = timing::Span::new(&s, "check.ready", "runtime-prepare-only");
