@@ -1053,13 +1053,12 @@ mod linear_sync {
             self.replace_draft(text.as_bytes());
         }
         fn replace_draft(&self, bytes: &[u8]) {
-            use std::io::Write;
             // Retry/conflict tests need a complete editor save. Truncating the
             // live inode races the polling reader and correctly emits a read
             // warning before the upload warning that these tests assert.
-            let mut staged = tempfile::NamedTempFile::new_in(self.path.parent().unwrap()).unwrap();
-            staged.write_all(bytes).unwrap();
-            staged.persist(&self.path).unwrap();
+            // Reuse the production writer's bounded Windows rename handling:
+            // a reader may briefly prevent replacing the old destination.
+            awman::data::fs::config_file::write_config_bytes_atomically(&self.path, bytes).unwrap();
         }
         fn updates(&self) -> usize {
             self.api

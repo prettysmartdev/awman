@@ -405,6 +405,13 @@ fn resolve_symlinks(path: &Path) -> Result<std::path::PathBuf, DataError> {
 /// Existing permissions are preserved and a new file gets the umask default;
 /// symlinks, special files and targets the user cannot write refuse.
 pub fn write_config_file_atomically(path: &Path, content: &str) -> Result<(), DataError> {
+    write_config_bytes_atomically(path, content.as_bytes())
+}
+
+/// The same atomic, mode-preserving write for complete serialized bytes.
+/// This does not parse their encoding, so editor fixtures can also use it to
+/// publish a complete invalid encoding and exercise the reader's refusal.
+pub fn write_config_bytes_atomically(path: &Path, content: &[u8]) -> Result<(), DataError> {
     let metadata = match std::fs::symlink_metadata(path) {
         Ok(metadata) => {
             if metadata.file_type().is_symlink() {
@@ -482,7 +489,7 @@ pub fn write_config_file_atomically(path: &Path, content: &str) -> Result<(), Da
         .tempfile_in(parent)
         .map_err(|e| DataError::io(path, e))?;
     temporary
-        .write_all(content.as_bytes())
+        .write_all(content)
         .map_err(|e| DataError::io(path, e))?;
     if let Some(metadata) = metadata {
         temporary
