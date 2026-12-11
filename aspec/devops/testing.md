@@ -275,6 +275,9 @@ held and lost, leaks, the panic message with its location and a `reproduce`
 command. Call `evidence::note("seed", …)` or `sandbox.note("vm", …)` to add
 facts a reader will need.
 
+The runner resolves `--evidence-dir` to an absolute path before starting test
+binaries, so package working directories cannot strand their failure records.
+
 `assert_golden(path, actual)` compares against a checked-in file. It rewrites
 the file only when `INSTA_UPDATE=always` is set and never when `CI` is set.
 

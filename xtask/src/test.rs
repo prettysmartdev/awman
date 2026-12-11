@@ -574,7 +574,10 @@ fn run_suites(root: &Path, o: &Options) -> Result<ExitCode> {
                 .env(&m.test_env["artifact_sha256"], digest);
         }
         if let Some(dir) = &o.evidence_dir {
-            command.env(&m.test_env["evidence"], dir);
+            // Cargo/nextest runs each binary from its package directory. A
+            // relative path would strand failure records below that directory
+            // instead of beside the run.json and JUnit we actually upload.
+            command.env(&m.test_env["evidence"], std::path::absolute(dir)?);
         }
         let expected = if let Some(dir) = o
             .evidence_dir

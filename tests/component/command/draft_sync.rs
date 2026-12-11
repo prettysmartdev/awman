@@ -1050,7 +1050,16 @@ mod linear_sync {
             }
         }
         fn edit(&self, text: &str) {
-            std::fs::write(&self.path, text).unwrap();
+            self.replace_draft(text.as_bytes());
+        }
+        fn replace_draft(&self, bytes: &[u8]) {
+            use std::io::Write;
+            // Retry/conflict tests need a complete editor save. Truncating the
+            // live inode races the polling reader and correctly emits a read
+            // warning before the upload warning that these tests assert.
+            let mut staged = tempfile::NamedTempFile::new_in(self.path.parent().unwrap()).unwrap();
+            staged.write_all(bytes).unwrap();
+            staged.persist(&self.path).unwrap();
         }
         fn updates(&self) -> usize {
             self.api
@@ -1071,7 +1080,10 @@ mod linear_sync {
                 .unwrap()
                 .unwrap()
             {
-                DraftSyncEvent::Warning { message } => message,
+                DraftSyncEvent::Warning { message } => {
+                    self.sandbox.note("last_draft_warning", &message);
+                    message
+                }
                 other => panic!("{other:?}"),
             }
         }
@@ -1090,6 +1102,38 @@ mod linear_sync {
             "description":description,"url":"https://linear.app/acme/issue/ENG-123/some-title",
             "team":{"id":linear::TEAM_ID,"key":linear::TEAM_KEY,"name":linear::TEAM_NAME}
         }}}})
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn rejected_read_warns_before_upload_and_atomic_save_resumes_sync() {
+        let mut f = LinearDraft::start("command::draft_sync::linear_sync::rejected_read_warns_before_upload_and_atomic_save_resumes_sync").await;
+        f.api.script(
+            "AwmanIssueUpdate",
+            Reply::WithHeaders(429, vec![("Retry-After".into(), "2".into())], json!({})),
+        );
+        f.replace_draft(&[0xff]);
+        let warning = f.warning().await;
+        assert!(warning.contains("not valid UTF-8"), "{warning}");
+        assert_eq!(f.updates(), 0, "an unsafe read never reaches the provider");
+        f.edit("Complete saved version");
+        let warning = f.warning().await;
+        assert!(warning.contains("rate limit"), "{warning}");
+        assert_eq!(f.updates(), 1);
+        let outcome = f
+            .running
+            .take()
+            .unwrap()
+            .stop()
+            .await
+            .unwrap()
+            .final_upload()
+            .await
+            .unwrap();
+        assert!(outcome.uploaded);
+        assert_eq!(outcome.issue.unwrap().body, "Complete saved version");
+        assert_eq!(f.updates(), 2);
+        assert!(!f.path.exists());
+        f.finish().await;
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1181,12 +1225,22 @@ mod linear_sync {
         f.api
             .script("AwmanIssueUpdate", Reply::Json(503, json!({})));
         f.edit("First version");
-        assert!(f.warning().await.contains("rate limit"));
-        let limited_at = tokio::time::Instant::now();
+        let warning = f.warning().await;
+        assert!(warning.contains("rate limit"), "{warning}");
+        let limited_at = f.api.requests().last().unwrap().observed_at;
         f.edit("Newest version");
         assert_eq!(f.updates(), 1, "no immediate retry or loop");
         f.wait_updates(2).await;
-        assert!(limited_at.elapsed() >= Duration::from_millis(1800));
+        let updates: Vec<_> = f
+            .api
+            .requests()
+            .into_iter()
+            .filter(|request| request.operation == "AwmanIssueUpdate")
+            .collect();
+        assert!(
+            updates[1].observed_at.duration_since(limited_at) >= Duration::from_secs(2),
+            "the actual retry request must respect Retry-After even if warning delivery is delayed"
+        );
         // The final upload bypasses delay but still fetches and checks the remote.
         f.api.edit(linear::ISSUE_ID, |issue| {
             issue.description = Some("Competing edit during retry".into())
